@@ -384,9 +384,11 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
   测试证明等价后才作为优化。
 - 修改、删除、重命名必须使旧 posting、locations、refs/targets 同步失效；
   generation 内 SQLite 与 trigram 一致后才发布。
-- **旧 posting 失效（M4 开放设计）**：推荐 delta segment + 变更/删除 tombstone，
-  查询按 doc 的最新 segment/tombstone 过滤，并与 SQLite 同代发布；该格式定稿前，
-  不声称修改/删除已可正确增量。
+- **旧 posting 失效（M4 已实现）**：delta segment 带单调 `seq`，doc 级
+  replacement/deletion 状态；查询取该 doc 最新有效 segment 的 posting，再经
+  `content.bin` 精确验证。segment 数超过阈值时 compaction 为全量 base 并清空状态。
+  增量与全量重建的规范化 SQLite、搜索与 xref 结果由 `incremental_matches_full_rebuild`
+  对拍验证；性能见 `tools/bench-incremental.ps1`。
 - 变更检测默认严格模式用内容 hash；`size+mtime` 快速模式（`--fast`）是**未来选项，尚未实现**，
   并有“同尺寸同 mtime 改写”的测试证明严格模式能发现。
 - 撤回“1000 文件 <2s”的指标：在明确是否包含发现、全局重解析和发布之前不再承诺。
