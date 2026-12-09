@@ -73,11 +73,18 @@ where
     let pool = Arc::clone(&st.pool);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let searcher = pool.acquire();
+        let searcher = pool
+            .acquire()
+            .ok_or_else(|| ApiError::internal("no idle connection".into()))?;
         f(&searcher)
     })
     .await
     .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?
+}
+
+/// Clamp a requested worker count to what the pool can actually serve.
+pub fn effective_workers(requested: usize, available: usize) -> usize {
+    requested.clamp(1, MAX_WORKERS).min(available.max(1))
 }
 
 pub struct ServerOptions {
@@ -102,6 +109,7 @@ pub fn router_with_workers(
     static_dir: Option<PathBuf>,
     workers: usize,
 ) -> Router {
+    let workers = effective_workers(workers, pool.workers());
     let state = AppState::new(pool, workers);
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
@@ -136,8 +144,12 @@ pub fn router_with_workers(
 
 /// Open the index and serve until the process is stopped.
 pub fn serve(opts: &ServerOptions) -> Result<()> {
-    let pool = SearcherPool::open(&opts.index_dir, opts.workers.max(1))?;
-    let app = router_with_workers(pool, opts.static_dir.clone(), opts.workers.max(1));
+    // Clamp before the pool opens any connection: a huge worker setting must
+    // not create thousands of SQLite connections at startup.
+    let workers = opts.workers.clamp(1, MAX_WORKERS);
+    let pool = SearcherPool::open(&opts.index_dir, workers)?;
+    let workers = effective_workers(workers, pool.workers());
+    let app = router_with_workers(pool, opts.static_dir.clone(), workers);
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let addr: SocketAddr = format!("{}:{}", opts.bind, opts.port)
@@ -826,4 +838,20 @@ pub fn manifest_root(index_dir: &Path) -> Option<PathBuf> {
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(gen_dir.join("manifest.json")).ok()?).ok()?;
     manifest["root"].as_str().map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_count_is_bounded() {
+        assert_eq!(effective_workers(0, 8), 1);
+        assert_eq!(effective_workers(1, 8), 1);
+        assert_eq!(effective_workers(4, 8), 4);
+        // Never exceed the hard cap or the available connections.
+        assert_eq!(effective_workers(10_000, 8), 8);
+        assert_eq!(effective_workers(10_000, 10_000), MAX_WORKERS);
+        assert_eq!(effective_workers(4, 0), 1);
+    }
 }

@@ -75,20 +75,17 @@ impl SearcherPool {
     }
 
     /// Take a connection for the duration of a blocking task.
-    pub fn acquire(self: &Arc<Self>) -> PooledSearcher {
-        let store = self
-            .idle
-            .lock()
-            .unwrap()
-            .pop()
-            .expect("pool must own at least one connection");
-        PooledSearcher {
+    /// `None` only if the pool was emptied by a bug; callers should treat it
+    /// as an internal error.
+    pub fn acquire(self: &Arc<Self>) -> Option<PooledSearcher> {
+        let store = self.idle.lock().unwrap().pop()?;
+        Some(PooledSearcher {
             pool: Arc::clone(self),
             searcher: Some(Searcher {
                 snapshot: Arc::clone(&self.snapshot),
                 store,
             }),
-        }
+        })
     }
 }
 

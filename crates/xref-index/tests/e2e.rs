@@ -755,7 +755,7 @@ fn pool_does_not_serialize_work() {
             let pool = Arc::clone(&pool);
             let state = Arc::clone(&state);
             std::thread::spawn(move || {
-                let s = pool.acquire();
+                let s = pool.acquire().expect("pool has idle connections");
                 let (m, cv) = &*state;
                 let mut active = m.lock().unwrap();
                 *active += 1;
