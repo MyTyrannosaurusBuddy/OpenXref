@@ -18,6 +18,7 @@ use xref_core::Language;
 use xref_parse::{parse_file, ParsedFile, ParsedSymbol};
 use xref_search::{IndexBuilder, TrigramIndex};
 
+use crate::docids::DocIdAllocator;
 use crate::facts::{FactsCache, FactsStats};
 use crate::resolver::{self, ResolveReport};
 use crate::store::{FileInsert, Store};
@@ -62,6 +63,7 @@ pub struct IndexReport {
 #[derive(Debug, Clone)]
 struct FileInput {
     rel: String,
+    doc_id: u32,
     repo: Option<String>,
     lang: Language,
     size: u64,
@@ -114,6 +116,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         &discovered,
         opts.max_file_size,
         &gen_dir.join(content_name),
+        &opts.out_dir,
     )?;
     if inputs.is_empty() {
         anyhow::bail!("no indexable files under {}", root.display());
@@ -204,9 +207,9 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     store.set_meta("generation", &gen_id)?;
 
     store.begin()?;
-    for (i, (inp, work)) in inputs.iter().zip(&works).enumerate() {
+    for (inp, work) in inputs.iter().zip(&works) {
         let fid = store.insert_file(&FileInsert {
-            doc_id: i as u32,
+            doc_id: inp.doc_id,
             path: &inp.rel,
             repo: inp.repo.as_deref(),
             lang: inp.lang.name(),
@@ -286,10 +289,10 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
 
     // 6. Trigram segment from the pack (same bytes as parse/hash).
     let mut builder = IndexBuilder::new();
-    for (i, inp) in inputs.iter().enumerate() {
+    for inp in &inputs {
         let bytes = pack_range(&content, inp);
         let text = std::str::from_utf8(bytes).unwrap_or("");
-        builder.add_doc(i as u32, text);
+        builder.add_doc(inp.doc_id, text);
     }
     let segment = builder.build();
     let seg_name = "seg-0000.xtg";
@@ -364,11 +367,15 @@ fn capture_files(
     discovered: &[PathBuf],
     max_size: u64,
     pack_path: &Path,
+    index_root: &Path,
 ) -> Result<Vec<FileInput>> {
     use std::io::Write;
     let mut writer = std::io::BufWriter::new(fs::File::create(pack_path)?);
     let mut inputs = Vec::new();
     let mut offset: u64 = 0;
+    // Stable doc ids across generations; the allocator is its own SQLite
+    // database, so unpublished allocations are harmless holes.
+    let mut docids = DocIdAllocator::open(index_root)?;
     // AOSP repo checkout: attribute files to their git project. A missing
     // manifest yields an empty map; a present but broken one fails the build.
     let projects = crate::repo::load_projects(root)?;
@@ -403,6 +410,7 @@ fn capture_files(
         inputs.push(FileInput {
             lang: detect(Path::new(&rel)),
             repo: crate::repo::project_for(&projects, &rel).map(|s| s.to_string()),
+            doc_id: docids.allocate(&rel)?,
             rel,
             // Actual captured length, not meta.len(): the file may change
             // between metadata() and read().

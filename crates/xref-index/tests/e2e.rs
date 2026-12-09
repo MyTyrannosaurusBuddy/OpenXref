@@ -873,6 +873,85 @@ fn corrupt_facts_fall_back_to_parsing() {
 }
 
 #[test]
+fn doc_ids_are_stable_and_never_reused() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    write(root.path(), "b/c.c", "int c(void) { return 0; }\n");
+
+    let ids = |s: &Searcher| -> std::collections::HashMap<String, u32> {
+        s.store()
+            .conn()
+            .prepare("SELECT path, doc_id FROM files")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let first = ids(&Searcher::open(root.path(), idx.path()).unwrap());
+    assert_eq!(first.len(), 2);
+
+    // Rebuild: identical ids.
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let second = ids(&Searcher::open(root.path(), idx.path()).unwrap());
+    assert_eq!(first, second);
+
+    // Rename: the new path gets a new id.
+    std::fs::rename(root.path().join("a.c"), root.path().join("d.c")).unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let renamed = ids(&Searcher::open(root.path(), idx.path()).unwrap());
+    assert_ne!(renamed["d.c"], first["a.c"]);
+    assert_eq!(renamed["b/c.c"], first["b/c.c"]);
+
+    // Rename back: the original id returns.
+    std::fs::rename(root.path().join("d.c"), root.path().join("a.c")).unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let reverted = ids(&Searcher::open(root.path(), idx.path()).unwrap());
+    assert_eq!(reverted["a.c"], first["a.c"]);
+
+    // A deleted file's id is not handed to another file.
+    let deleted = first["b/c.c"];
+    std::fs::remove_file(root.path().join("b/c.c")).unwrap();
+    write(root.path(), "e.c", "int e(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let after = ids(&Searcher::open(root.path(), idx.path()).unwrap());
+    assert_ne!(after["e.c"], deleted);
+}
+
+#[test]
+fn rebuild_keeps_search_results_equivalent() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int needle(void) { return 1; }\n");
+    write(
+        root.path(),
+        "b.c",
+        "int caller(void) { return needle(); }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let before = {
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        let out = s.search(&parse_query("needle"), 100).unwrap();
+        out.hits
+            .iter()
+            .map(|h| (h.path.clone(), h.line, h.col))
+            .collect::<Vec<_>>()
+    };
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let after = {
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        let out = s.search(&parse_query("needle"), 100).unwrap();
+        out.hits
+            .iter()
+            .map(|h| (h.path.clone(), h.line, h.col))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(before, after);
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
