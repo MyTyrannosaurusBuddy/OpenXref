@@ -327,6 +327,38 @@ async fn cors_is_off_by_default_and_explicitly_allowlisted() {
 }
 
 #[tokio::test]
+async fn cors_preflight_is_allowlisted() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.txt", "x\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app =
+        xref_server::router_with_workers(pool, None, 2, vec!["http://trusted.example".to_string()]);
+    let preflight = |origin: &'static str| {
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/api/v1/stats")
+            .header("Origin", origin)
+            .header("Access-Control-Request-Method", "GET")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let res = app
+        .clone()
+        .oneshot(preflight("http://trusted.example"))
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+    assert_eq!(
+        res.headers().get("access-control-allow-origin").unwrap(),
+        "http://trusted.example"
+    );
+    let res = app.oneshot(preflight("http://evil.example")).await.unwrap();
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
 async fn symbols_and_refs_paginate() {
     let f = fixture(&[(
         "a.c",

@@ -1,5 +1,6 @@
-import { basicSetup, EditorView } from 'codemirror'
+import { EditorView, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor, keymap } from '@codemirror/view'
 import { Compartment, EditorState } from '@codemirror/state'
+import { history, defaultKeymap, historyKeymap } from '@codemirror/commands'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { cpp } from '@codemirror/lang-cpp'
 import { java } from '@codemirror/lang-java'
@@ -130,11 +131,22 @@ const statsEl = document.getElementById('stats') as HTMLDivElement
 const treeEl = document.getElementById('tree') as HTMLElement
 const resultsEl = document.getElementById('results') as HTMLDivElement
 const editorEl = document.getElementById('editor') as HTMLDivElement
+const filebarEl = document.getElementById('filebar') as HTMLDivElement
 const welcomeEl = document.getElementById('welcome') as HTMLDivElement
 const xrefEl = document.getElementById('xref') as HTMLElement
 
 let snapshotId = ''
 let currentPath: string | null = null
+/** Absolute source line (0-based) of the first line in the editor. */
+let currentStartLine = 0
+let currentTotalLines = 0
+
+/** Lines loaded before/after a target line. */
+const WINDOW_BEFORE = 200
+const WINDOW_SIZE = 1000
+
+// The gutter renders absolute source line numbers for the loaded window.
+let gutterOffset = 0
 
 const langCompartment = new Compartment()
 
@@ -162,7 +174,13 @@ const view = new EditorView({
   state: EditorState.create({
     doc: '',
     extensions: [
-      basicSetup,
+      lineNumbers({ formatNumber: (n) => String(n + gutterOffset) }),
+      highlightActiveLineGutter(),
+      highlightActiveLine(),
+      drawSelection(),
+      dropCursor(),
+      history(),
+      keymap.of([...defaultKeymap, ...historyKeymap]),
       oneDark,
       langCompartment.of([]),
       EditorView.domEventHandlers({
@@ -170,8 +188,8 @@ const view = new EditorView({
           const pos = v.posAtCoords({ x: event.clientX, y: event.clientY })
           if (pos == null || !currentPath) return false
           const line = v.state.doc.lineAt(pos)
-          // CodeMirror positions are UTF-16 code units: exactly what the API wants.
-          void showXref(line.number - 1, pos - line.from)
+          // Absolute 0-based line and UTF-16 character.
+          void showXref(currentStartLine + line.number - 1, pos - line.from)
           return false
         },
       }),
@@ -191,6 +209,7 @@ function show(which: 'welcome' | 'results' | 'editor') {
   welcomeEl.hidden = which !== 'welcome'
   resultsEl.hidden = which !== 'results'
   editorEl.hidden = which !== 'editor'
+  filebarEl.hidden = which !== 'editor'
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +254,7 @@ function renderResults(res: SearchResponse) {
     for (const h of hits) {
       const row = el('button', 'hit')
       row.append(el('span', 'ln', String(h.start_line + 1)), el('span', 'tx', h.text))
-      row.onclick = () => void openFile(path, h.start_line)
+      row.onclick = () => void openFile(path, h.start_line, h.start_character)
       group.appendChild(row)
     }
     resultsEl.appendChild(group)
@@ -246,26 +265,36 @@ function renderResults(res: SearchResponse) {
 }
 
 // ---------------------------------------------------------------------------
-// File viewer
+// File viewer (bounded window around the target line)
 // ---------------------------------------------------------------------------
 
-async function openFile(path: string, line0?: number) {
+/**
+ * Open a file. With a target line, load a bounded window around it and
+ * remember its absolute start; without one, start at the beginning.
+ */
+async function openFile(path: string, targetLine0?: number, targetChar?: number) {
   try {
+    const start = targetLine0 !== undefined ? Math.max(0, targetLine0 - WINDOW_BEFORE) : 0
+    const end = start + WINDOW_SIZE
     const res = await api<FileResponse>(
-      `/api/v1/file?path=${qs(path)}&start_line=0&end_line=100000` +
+      `/api/v1/file?path=${qs(path)}&start_line=${start}&end_line=${end}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
     currentPath = path
+    currentStartLine = res.start_line
+    currentTotalLines = res.total_lines
+    gutterOffset = res.start_line
     show('editor')
-    let content = res.lines.join('\n')
-    if (res.end_line < res.total_lines) {
-      content += `\n\n// … file truncated at line ${res.end_line} of ${res.total_lines}\n`
-    }
+    filebarEl.textContent =
+      `${path} · lines ${res.start_line + 1}–${res.end_line} of ${res.total_lines}`
     view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: content },
+      changes: { from: 0, to: view.state.doc.length, insert: res.lines.join('\n') },
       effects: langCompartment.reconfigure(langExt(res.lang)),
     })
-    if (line0 !== undefined) scrollToLine(line0 + 1)
+    if (targetLine0 !== undefined) {
+      scrollToAbsolute(targetLine0)
+      if (targetChar !== undefined) void showXref(targetLine0, targetChar)
+    }
     clearXref()
   } catch (e) {
     resultsEl.replaceChildren(el('div', 'error', String(e)))
@@ -273,9 +302,15 @@ async function openFile(path: string, line0?: number) {
   }
 }
 
-function scrollToLine(line1: number) {
-  if (line1 < 1 || line1 > view.state.doc.lines) return
-  const l = view.state.doc.line(line1)
+/** Scroll to an absolute 0-based source line, reopening the window if needed. */
+function scrollToAbsolute(line0: number) {
+  const rel1 = line0 - currentStartLine + 1
+  if (rel1 < 1 || rel1 > view.state.doc.lines) {
+    // Outside the loaded window: reload centered on the target.
+    if (currentPath) void openFile(currentPath, line0)
+    return
+  }
+  const l = view.state.doc.line(rel1)
   view.dispatch({
     selection: { anchor: l.from },
     effects: EditorView.scrollIntoView(l.from, { y: 'center' }),

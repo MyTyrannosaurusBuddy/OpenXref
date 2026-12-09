@@ -1,8 +1,7 @@
 //! xref-server: JSON API over the index plus static hosting of the web UI.
 //!
 //! `/api/v1` is the contract: 0-based UTF-16 line/character coordinates,
-//! snapshot-scoped ids, bounded pagination. The legacy `/api` routes remain
-//! only until the CLI/UI migration completes (M3).
+//! snapshot-scoped ids, bounded pagination.
 //!
 //! Requests are served from an immutable snapshot shared by a pool of
 //! read-only SQLite connections. Blocking work runs on `spawn_blocking`
