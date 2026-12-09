@@ -171,8 +171,12 @@ mod tests {
         let c = FactsCache::new(dir.path());
         let k = FactsCache::key(Language::C, "abc");
         c.put(&k, &sample("f")).unwrap();
+        // Copy the entry to another key's path: the embedded key no longer
+        // matches, so it must be treated as a miss.
         let other = FactsCache::key(Language::C, "xyz");
-        fs::rename(c.path_for(&k), c.path_for(&other)).unwrap();
+        let other_path = c.path_for(&other);
+        std::fs::create_dir_all(other_path.parent().unwrap()).unwrap();
+        std::fs::copy(c.path_for(&k), &other_path).unwrap();
         assert!(c.get(&other).is_none());
     }
 
