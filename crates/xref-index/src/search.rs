@@ -32,11 +32,42 @@ pub struct Searcher {
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub path: String,
+    /// 1-based line (display).
     pub line: u32,
-    /// 1-based byte column in the line.
+    /// 1-based byte column in the line (display).
     pub col: u32,
+    /// Absolute byte range in the file.
+    pub start_byte: u32,
+    pub end_byte: u32,
     pub text: String,
     pub kind: String,
+}
+
+/// Convert a byte offset to an LSP-style position: 0-based line and
+/// 0-based UTF-16 code-unit character. Offsets on a char boundary are
+/// expected; others are rounded down.
+pub fn byte_to_utf16_position(text: &str, byte: usize) -> (u32, u32) {
+    let mut byte = byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    let before = &text[..byte];
+    let line = before.bytes().filter(|b| *b == b'\n').count() as u32;
+    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let character = text[line_start..byte].encode_utf16().count() as u32;
+    (line, character)
+}
+
+/// Convert a 0-based UTF-16 character in `line` to a 1-based byte column.
+pub fn utf16_to_byte_col(line: &str, character: u32) -> u32 {
+    let mut units = 0u32;
+    for (i, ch) in line.char_indices() {
+        if units >= character {
+            return i as u32 + 1;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    line.len() as u32 + 1
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,6 +171,11 @@ impl Searcher {
     }
 
     pub fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    /// Stable identifier of the loaded snapshot.
+    pub fn snapshot_id(&self) -> &str {
         &self.generation
     }
 
@@ -313,6 +349,8 @@ impl Searcher {
                         path: meta.path.clone(),
                         line: line_no,
                         col,
+                        start_byte: start as u32,
+                        end_byte: m.end() as u32,
                         text: snippet(line_text, start - line_start, 200),
                         kind: "match".to_string(),
                     });
@@ -545,6 +583,32 @@ mod tests {
         assert!(s.starts_with('…'));
         assert!(s.ends_with('…'));
         assert!(s.chars().count() <= 102);
+    }
+
+    #[test]
+    fn utf16_positions_match_lsp_semantics() {
+        // CJK: 1 UTF-16 unit each; emoji (non-BMP): 2 units; tab: 1.
+        let text = "ab\n中x😀\tend\n";
+        let line1 = text.find("中").unwrap();
+        assert_eq!(byte_to_utf16_position(text, line1), (1, 0));
+        let emoji = text.find("😀").unwrap();
+        assert_eq!(byte_to_utf16_position(text, emoji), (1, 2));
+        let after_emoji = emoji + "😀".len();
+        assert_eq!(byte_to_utf16_position(text, after_emoji), (1, 4));
+        let tab = text.find('\t').unwrap();
+        assert_eq!(byte_to_utf16_position(text, tab), (1, 4));
+        // Roundtrip into byte columns (1-based).
+        assert_eq!(utf16_to_byte_col("中x😀\tend", 2), 5); // after 中x
+        assert_eq!(utf16_to_byte_col("中x😀\tend", 4), 9); // after emoji
+    }
+
+    #[test]
+    fn utf16_handles_crlf_and_out_of_range() {
+        let text = "a\r\nb\r\n";
+        let b = text.find('b').unwrap();
+        assert_eq!(byte_to_utf16_position(text, b), (1, 0));
+        assert_eq!(byte_to_utf16_position(text, text.len() + 5), (2, 0));
+        assert_eq!(utf16_to_byte_col("ab", 99), 3);
     }
 
     #[test]

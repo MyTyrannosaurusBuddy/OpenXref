@@ -1,5 +1,10 @@
 //! xref-server: JSON API over the index plus static hosting of the web UI.
+//!
+//! `/api/v1` is the contract: 0-based UTF-16 line/character coordinates,
+//! snapshot-scoped ids, bounded pagination. The legacy `/api` routes remain
+//! only until the CLI/UI migration completes (M3).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -17,10 +22,17 @@ use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
-use xref_index::search::Searcher;
+use xref_index::search::{byte_to_utf16_position, utf16_to_byte_col, Searcher};
 use xref_search::parse_query;
 
 type Shared = Arc<Mutex<Searcher>>;
+
+/// Server-side caps.
+const MAX_SEARCH_LIMIT: usize = 200;
+const MAX_OFFSET: usize = 10_000;
+const MAX_FILE_LINES: usize = 5_000;
+const DEFAULT_FILE_LINES: usize = 2_000;
+const MAX_TREE_DEPTH: usize = 3;
 
 pub struct ServerOptions {
     pub root: PathBuf,
@@ -33,14 +45,26 @@ pub struct ServerOptions {
 /// Build the axum app. Exposed for tests.
 pub fn router(searcher: Searcher, static_dir: Option<PathBuf>) -> Router {
     let state: Shared = Arc::new(Mutex::new(searcher));
-    let api = Router::new()
+    let v1 = Router::new()
+        .route("/api/v1/search", get(v1_search))
+        .route("/api/v1/file", get(v1_file))
+        .route("/api/v1/tree", get(v1_tree))
+        .route("/api/v1/xref", get(v1_xref))
+        .route("/api/v1/symbols", get(v1_symbols))
+        .route("/api/v1/refs", get(v1_refs))
+        .route("/api/v1/stats", get(v1_stats));
+    // Legacy routes: removed in a separate cleanup commit once the UI and
+    // CLI use /api/v1 exclusively.
+    let legacy = Router::new()
         .route("/api/search", get(api_search))
         .route("/api/file", get(api_file))
         .route("/api/tree", get(api_tree))
         .route("/api/symbol", get(api_symbol))
         .route("/api/xref", get(api_xref))
         .route("/api/refs", get(api_refs))
-        .route("/api/stats", get(api_stats))
+        .route("/api/stats", get(api_stats));
+    let api = v1
+        .merge(legacy)
         .layer(CorsLayer::permissive())
         .with_state(state);
     match static_dir {
@@ -62,11 +86,328 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
             .parse()
             .map_err(|e| anyhow::anyhow!("bad bind address: {e}"))?;
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        println!("xref listening on http://{addr}");
+        println!("OpenXref listening on http://{addr}");
         axum::serve(listener, app).await?;
         Ok::<_, anyhow::Error>(())
     })
 }
+
+// ---------------------------------------------------------------------------
+// v1 helpers
+// ---------------------------------------------------------------------------
+
+/// Validate a request's snapshot id against the loaded snapshot.
+fn check_snapshot(searcher: &Searcher, snapshot_id: Option<&str>) -> Result<(), ApiError> {
+    if let Some(sid) = snapshot_id {
+        if sid != searcher.snapshot_id() {
+            return Err(ApiError::conflict(format!(
+                "snapshot {sid} is not the loaded snapshot {}",
+                searcher.snapshot_id()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// File content from the snapshot, cached per request.
+fn file_text<'a>(
+    searcher: &Searcher,
+    cache: &'a mut HashMap<String, String>,
+    path: &str,
+) -> Result<&'a str, ApiError> {
+    if !cache.contains_key(path) {
+        let bytes = searcher.read_file(path)?;
+        cache.insert(
+            path.to_string(),
+            String::from_utf8_lossy(&bytes).into_owned(),
+        );
+    }
+    Ok(cache.get(path).unwrap())
+}
+
+// ---------------------------------------------------------------------------
+// /api/v1 handlers
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct V1Search {
+    q: String,
+    snapshot_id: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn v1_search(
+    State(st): State<Shared>,
+    Query(p): Query<V1Search>,
+) -> Result<Json<Value>, ApiError> {
+    let searcher = st.lock().unwrap();
+    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
+    let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
+    let query = parse_query(&p.q);
+    let out = searcher.search(&query, limit + offset)?;
+
+    let mut cache: HashMap<String, String> = HashMap::new();
+    let mut hits = Vec::new();
+    for h in out.hits.iter().skip(offset).take(limit) {
+        let text = file_text(&searcher, &mut cache, &h.path)?;
+        let (sl, sc) = byte_to_utf16_position(text, h.start_byte as usize);
+        let (el, ec) = byte_to_utf16_position(text, h.end_byte as usize);
+        hits.push(json!({
+            "path": h.path, "kind": h.kind, "text": h.text,
+            "start_byte": h.start_byte, "end_byte": h.end_byte,
+            "start_line": sl, "start_character": sc,
+            "end_line": el, "end_character": ec,
+        }));
+    }
+    let complete = !out.truncated && out.hits.len() <= offset + hits.len();
+    let next_offset = if complete {
+        Value::Null
+    } else {
+        json!(offset + hits.len())
+    };
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "hits": hits,
+        "next_offset": next_offset,
+        "complete": complete,
+        "truncated": out.truncated,
+        "candidate_files": out.candidate_files,
+        "scanned_files": out.scanned_files,
+        "full_scan": out.full_scan,
+    })))
+}
+
+#[derive(Deserialize)]
+struct V1File {
+    path: String,
+    snapshot_id: Option<String>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+}
+
+async fn v1_file(
+    State(st): State<Shared>,
+    Query(p): Query<V1File>,
+) -> Result<Json<Value>, ApiError> {
+    let searcher = st.lock().unwrap();
+    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    let meta = searcher.store().file_by_path(&p.path)?;
+    let bytes = searcher.read_file(&p.path)?;
+    let content = String::from_utf8_lossy(&bytes);
+    let all: Vec<&str> = content.split('\n').collect();
+    let start = p.start_line.unwrap_or(0).min(all.len());
+    let want_end = p
+        .end_line
+        .unwrap_or(start + DEFAULT_FILE_LINES)
+        .min(start + MAX_FILE_LINES)
+        .min(all.len());
+    let lines: Vec<&str> = all[start..want_end].to_vec();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "path": p.path,
+        "lang": meta.map(|m| m.lang),
+        "encoding": "utf-8-lossy",
+        "start_line": start,
+        "end_line": want_end,
+        "total_lines": all.len(),
+        "lines": lines,
+    })))
+}
+
+#[derive(Deserialize)]
+struct V1Tree {
+    snapshot_id: Option<String>,
+    path: Option<String>,
+    depth: Option<usize>,
+}
+
+async fn v1_tree(
+    State(st): State<Shared>,
+    Query(p): Query<V1Tree>,
+) -> Result<Json<Value>, ApiError> {
+    let searcher = st.lock().unwrap();
+    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    let depth = p.depth.unwrap_or(1).clamp(1, MAX_TREE_DEPTH);
+    let entries: Vec<Value> = searcher
+        .tree(p.path.as_deref().unwrap_or(""), depth)
+        .into_iter()
+        .map(|e| json!({ "path": e.path, "dir": e.is_dir, "lang": e.lang }))
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "entries": entries,
+    })))
+}
+
+#[derive(Deserialize)]
+struct V1Xref {
+    path: String,
+    line: u32,
+    character: u32,
+    snapshot_id: Option<String>,
+}
+
+async fn v1_xref(
+    State(st): State<Shared>,
+    Query(p): Query<V1Xref>,
+) -> Result<Json<Value>, ApiError> {
+    let searcher = st.lock().unwrap();
+    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    let meta = searcher
+        .store()
+        .file_by_path(&p.path)?
+        .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
+    let content = String::from_utf8_lossy(&searcher.read_file(&p.path)?).into_owned();
+    let line_text = content
+        .split('\n')
+        .nth(p.line as usize)
+        .unwrap_or("")
+        .trim_end_matches('\r');
+    let byte_col = utf16_to_byte_col(line_text, p.character);
+
+    let x = searcher.store().xref_at(meta.id, p.line + 1, byte_col)?;
+    let targets: Vec<Value> = x
+        .targets
+        .iter()
+        .map(|t| {
+            json!({
+                "symbol_id": t.symbol_id, "rank": t.rank, "confidence": t.confidence,
+                "name": t.name, "kind": t.kind, "path": t.path, "role": t.role,
+                "line": t.line - 1, "character": t.col - 1,
+            })
+        })
+        .collect();
+    let refs: Vec<Value> = x
+        .refs
+        .iter()
+        .map(|r| {
+            json!({
+                "symbol_id": r.symbol_id, "path": r.path, "kind": r.kind,
+                "status": r.status, "confidence": r.confidence,
+                "line": r.line - 1, "character": r.col - 1,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "status": x.status,
+        "targets": targets,
+        "references": refs,
+        "refs_for": if x.status == "resolved" { x.targets.first().map(|t| t.symbol_id) } else { None },
+        "refs_endpoint": "/api/v1/refs",
+        "via_reference": x.via_ref,
+        "candidate_count": x.candidate_count,
+        "candidates_truncated": x.candidates_truncated,
+    })))
+}
+
+#[derive(Deserialize)]
+struct V1Symbols {
+    name: String,
+    snapshot_id: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn v1_symbols(
+    State(st): State<Shared>,
+    Query(p): Query<V1Symbols>,
+) -> Result<Json<Value>, ApiError> {
+    let searcher = st.lock().unwrap();
+    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    let limit = p.limit.unwrap_or(50).clamp(1, 500);
+    let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
+    let rows = searcher
+        .store()
+        .search_symbols(&p.name, limit + offset + 1)?;
+    let symbols: Vec<Value> = rows
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|s| {
+            json!({
+                "symbol_id": s.id, "name": s.name, "kind": s.kind, "path": s.path,
+                "line": s.line - 1, "character": s.col - 1,
+            })
+        })
+        .collect();
+    let next_offset = if rows.len() > offset + symbols.len() {
+        json!(offset + symbols.len())
+    } else {
+        Value::Null
+    };
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "symbols": symbols,
+        "next_offset": next_offset,
+    })))
+}
+
+#[derive(Deserialize)]
+struct V1Refs {
+    symbol_id: i64,
+    snapshot_id: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn v1_refs(
+    State(st): State<Shared>,
+    Query(p): Query<V1Refs>,
+) -> Result<Json<Value>, ApiError> {
+    let searcher = st.lock().unwrap();
+    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    let limit = p.limit.unwrap_or(100).clamp(1, 1000);
+    let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
+    let all = searcher.store().refs_for_symbol(p.symbol_id)?;
+    let references: Vec<Value> = all
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|r| {
+            json!({
+                "path": r.path, "kind": r.kind, "status": r.status,
+                "confidence": r.confidence,
+                "line": r.line - 1, "character": r.col - 1,
+            })
+        })
+        .collect();
+    let complete = all.len() <= offset + references.len();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "references": references,
+        "next_offset": if complete { Value::Null } else { json!(offset + references.len()) },
+        "complete": complete,
+    })))
+}
+
+#[derive(Deserialize)]
+struct V1Stats {
+    snapshot_id: Option<String>,
+}
+
+async fn v1_stats(
+    State(st): State<Shared>,
+    Query(p): Query<V1Stats>,
+) -> Result<Json<Value>, ApiError> {
+    let searcher = st.lock().unwrap();
+    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    let (files, symbols, refs) = searcher.store().counts()?;
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "generation": searcher.generation(),
+        "files": files,
+        "symbols": symbols,
+        "refs": refs,
+        "indexed_files": searcher.file_count(),
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Legacy handlers (removed after the CLI/UI migration)
+// ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct SearchParams {
@@ -173,7 +514,10 @@ async fn api_tree(
 ) -> Result<Json<Value>, ApiError> {
     let searcher = st.lock().unwrap();
     let entries: Vec<Value> = searcher
-        .tree(p.path.as_deref().unwrap_or(""), p.depth.unwrap_or(1))
+        .tree(
+            p.path.as_deref().unwrap_or(""),
+            p.depth.unwrap_or(1).min(MAX_TREE_DEPTH),
+        )
         .into_iter()
         .map(|e| {
             json!({
@@ -225,7 +569,7 @@ async fn api_xref(
     let store = searcher.store();
     let meta = store
         .file_by_path(&p.path)?
-        .ok_or_else(|| anyhow::anyhow!("file not found: {}", p.path))?;
+        .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
     let x = store.xref_at(meta.id, p.line, p.col)?;
     let targets: Vec<Value> = x
         .targets
@@ -297,17 +641,33 @@ async fn api_stats(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
     })))
 }
 
-struct ApiError(anyhow::Error);
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
 
-impl From<anyhow::Error> for ApiError {
-    fn from(e: anyhow::Error) -> Self {
-        Self(e)
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn not_found(message: String) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message,
+        }
+    }
+    fn conflict(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message,
+        }
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let msg = format!("{:#}", self.0);
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        let msg = format!("{:#}", e);
         let status = if msg.contains("not found") || msg.contains("does not exist") {
             StatusCode::NOT_FOUND
         } else if msg.contains("invalid path") || msg.contains("escapes") {
@@ -315,7 +675,16 @@ impl IntoResponse for ApiError {
         } else {
             StatusCode::INTERNAL_SERVER_ERROR
         };
-        (status, Json(json!({ "error": msg }))).into_response()
+        Self {
+            status,
+            message: msg,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
     }
 }
 
