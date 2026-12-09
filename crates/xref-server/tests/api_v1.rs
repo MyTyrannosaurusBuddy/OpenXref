@@ -34,7 +34,7 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
     build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
     let pool = SearcherPool::open(idx.path(), 4).unwrap();
     let snapshot = pool.snapshot_id().to_string();
-    let app = xref_server::router_with_workers(pool, None, 4);
+    let app = xref_server::router_with_workers(pool, None, 4, Vec::new());
     Fixture {
         _root: root,
         _idx: idx,
@@ -286,6 +286,44 @@ async fn per_file_cap_does_not_loop() {
     assert_eq!(last["complete"], false);
     assert_eq!(last["truncated"], true);
     assert_eq!(last["next_offset"], Value::Null);
+}
+
+#[tokio::test]
+async fn cors_is_off_by_default_and_explicitly_allowlisted() {
+    async fn origin_header(app: &axum::Router, origin: &str) -> Option<String> {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stats")
+                    .header("Origin", origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        res.headers()
+            .get("access-control-allow-origin")
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    let f = fixture(&[("a.txt", "x\n")]);
+    assert_eq!(origin_header(&f.app, "http://any.example").await, None);
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.txt", "x\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app =
+        xref_server::router_with_workers(pool, None, 2, vec!["http://trusted.example".to_string()]);
+    assert_eq!(
+        origin_header(&app, "http://trusted.example")
+            .await
+            .as_deref(),
+        Some("http://trusted.example")
+    );
+    assert_eq!(origin_header(&app, "http://evil.example").await, None);
 }
 
 #[tokio::test]

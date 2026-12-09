@@ -64,6 +64,10 @@ enum Cmd {
         /// Directory with the built web UI (index.html).
         #[arg(long)]
         static_dir: Option<PathBuf>,
+        /// Exact origin(s) allowed for CORS, e.g. http://localhost:5173.
+        /// Repeatable; omitted means CORS is disabled.
+        #[arg(long = "cors-origin")]
+        cors_origin: Vec<String>,
     },
 }
 
@@ -166,6 +170,7 @@ fn main() -> Result<()> {
             port,
             bind,
             static_dir,
+            cors_origin,
         } => {
             let root = resolve_root(root, &index);
             xref_server::serve(&xref_server::ServerOptions {
@@ -177,6 +182,7 @@ fn main() -> Result<()> {
                 workers: std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(4),
+                cors_origins: cors_origin,
             })?;
         }
     }

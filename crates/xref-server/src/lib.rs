@@ -24,7 +24,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 use xref_index::search::{
@@ -94,6 +94,8 @@ pub struct ServerOptions {
     pub port: u16,
     pub bind: String,
     pub workers: usize,
+    /// Exact origins allowed for cross-origin requests. Empty = CORS off.
+    pub cors_origins: Vec<String>,
 }
 
 /// Build the axum app. Exposed for tests.
@@ -101,13 +103,14 @@ pub fn router(pool: Arc<SearcherPool>, static_dir: Option<PathBuf>) -> Router {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    router_with_workers(pool, static_dir, workers)
+    router_with_workers(pool, static_dir, workers, Vec::new())
 }
 
 pub fn router_with_workers(
     pool: Arc<SearcherPool>,
     static_dir: Option<PathBuf>,
     workers: usize,
+    cors_origins: Vec<String>,
 ) -> Router {
     let workers = effective_workers(workers, pool.workers());
     let state = AppState::new(pool, workers);
@@ -129,10 +132,19 @@ pub fn router_with_workers(
         .route("/api/xref", get(api_xref))
         .route("/api/refs", get(api_refs))
         .route("/api/stats", get(api_stats));
-    let api = v1
-        .merge(legacy)
-        .layer(CorsLayer::permissive())
-        .with_state(state);
+    let mut api = v1.merge(legacy).with_state(state);
+    // CORS is off by default; only explicitly allowlisted origins are served.
+    if !cors_origins.is_empty() {
+        let origins: Vec<axum::http::HeaderValue> =
+            cors_origins.iter().filter_map(|o| o.parse().ok()).collect();
+        if !origins.is_empty() {
+            api = api.layer(
+                CorsLayer::new()
+                    .allow_origin(AllowOrigin::list(origins))
+                    .allow_methods([axum::http::Method::GET]),
+            );
+        }
+    }
     match static_dir {
         Some(dir) => {
             let index = dir.join("index.html");
@@ -149,7 +161,12 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
     let workers = opts.workers.clamp(1, MAX_WORKERS);
     let pool = SearcherPool::open(&opts.index_dir, workers)?;
     let workers = effective_workers(workers, pool.workers());
-    let app = router_with_workers(pool, opts.static_dir.clone(), workers);
+    let app = router_with_workers(
+        pool,
+        opts.static_dir.clone(),
+        workers,
+        opts.cors_origins.clone(),
+    );
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let addr: SocketAddr = format!("{}:{}", opts.bind, opts.port)
