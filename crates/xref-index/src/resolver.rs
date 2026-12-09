@@ -265,14 +265,11 @@ fn merge_declarations(
     Ok(n)
 }
 
-/// Signature compatibility for declaration/definition merging. Missing or
-/// differing parameter lists are treated as incompatible (conservative).
+/// Signature compatibility for declaration/definition merging. Only two
+/// present and equal parameter lists are compatible: a missing list is never
+/// evidence. (Variable declarations may be merged per kind in a later design.)
 fn params_compatible(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) => x == y,
-        (None, None) => true,
-        _ => false,
-    }
+    matches!((a, b), (Some(x), Some(y)) if x == y)
 }
 
 fn files_connected(
@@ -500,6 +497,15 @@ mod tests {
         let d = &x.targets[0];
         assert_eq!(d.path, "src/main.c");
         assert_eq!(d.line, 10);
+    }
+
+    #[test]
+    fn params_compatibility_is_conservative() {
+        assert!(params_compatible(Some("(int x)"), Some("(int x)")));
+        assert!(!params_compatible(Some("(int x)"), Some("(char *s)")));
+        assert!(!params_compatible(None, None));
+        assert!(!params_compatible(Some("(int)"), None));
+        assert!(!params_compatible(None, Some("(int)")));
     }
 
     #[test]
