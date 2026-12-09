@@ -408,27 +408,6 @@ fn collect_compatible(
     false
 }
 
-fn files_connected(
-    a: &HashSet<i64>,
-    b: &HashSet<i64>,
-    include_map: &HashMap<i64, HashSet<i64>>,
-) -> bool {
-    for x in a {
-        for y in b {
-            if x == y {
-                return true;
-            }
-            if include_map.get(x).map(|s| s.contains(y)).unwrap_or(false) {
-                return true;
-            }
-            if include_map.get(y).map(|s| s.contains(x)).unwrap_or(false) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Files reachable from `start` through include edges, within depth limit.
 fn reachable_files(start: i64, include_map: &HashMap<i64, HashSet<i64>>) -> HashSet<i64> {
     let mut seen = HashSet::new();
@@ -693,3 +672,4 @@ mod tests {
         assert_eq!(rep.unresolved, 1);
     }
 }
+
