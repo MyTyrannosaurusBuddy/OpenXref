@@ -10,7 +10,7 @@ use xref_index::search::Searcher;
 use xref_search::parse_query;
 
 #[derive(Parser)]
-#[command(name = "xref", version, about = "Code search and cross-reference engine")]
+#[command(name = "xref", version, about = "OpenXref: code search and cross-reference engine")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

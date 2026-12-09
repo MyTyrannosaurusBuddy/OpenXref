@@ -1,18 +1,21 @@
-# 设计文档：xref — 开源代码交叉引用与检索系统
+# 设计文档：OpenXref — 开源代码交叉引用与检索系统
 
 > 定位：单机可跑、可扩展到 AOSP 规模的代码搜索与交叉引用工具。
 > 对标 cs.android.com / OpenGrok，补齐“语义交叉引用 + 现代 UI + 开源”的缺口。
+>
+> 状态（2026-12）：经多轮评审冻结。本文档区分 **【已验证】**（有代码与测试）
+> 与 **【目标】**（设计已接受、尚未实现或尚未验证）。
 
 ## 1. 目标与非目标
 
 ### 目标
 
-1. **检索**：子串、正则、布尔查询、字段过滤（`file:` `lang:` `path:`），百万文件毫秒级。
-2. **交叉引用**：符号定义/引用/实现/继承/调用关系，可跨文件跨仓库跳转。
-3. **代码浏览**：文件树、语法高亮、面包屑、引用计数、行内跳转。
-4. **增量索引**：按文件内容 hash 只重索引变化文件。
+1. **检索**：子串、正则、布尔查询、字段过滤（`file:` `lang:` `path:`），大库低延迟。
+2. **交叉引用**：符号定义/候选/引用可跨文件跨仓库跳转，候选集显式可见。
+3. **代码浏览**：文件树、语法高亮、xref 面板。
+4. **增量索引**： correctness-first，见 §11。
 5. **多仓库**：原生支持 AOSP repo 风格的多 git 仓库超级项目。
-6. **可扩展语义**：分层索引，语法级打底，编译级精确索引可导入（SCIP/Kythe）。
+6. **可扩展语义**：分层索引，语法级打底，编译级精确索引可导入（SCIP）。
 
 ### 非目标（第一版）
 
@@ -20,6 +23,7 @@
 - 不做跨版本 diff/blame 的完整实现（先留接口）。
 - 不在本机环境里跑完整 AOSP 构建（没有 AOSP 源码树，验证用开源仓库 + 基准外推）。
 - 不做 IDE 协议（LSP）服务端。
+- 不做权限、多租户、分布式 fan-out（M6 之后）。
 
 ## 2. 总体架构
 
@@ -30,17 +34,18 @@
                  │      → name resolution → persist             │
                  └───────┬──────────────────────┬───────────────┘
                          │                      │
-                 ┌───────▼────────┐    ┌────────▼─────────┐
-                 │  SQLite 元数据  │    │ trigram 倒排文件  │
-                 │  files/symbols  │    │ (mmap, 可增量合并) │
-                 │  refs/edges     │    └────────┬─────────┘
-                 └───────┬────────┘             │
+              ┌──────────▼──────────┐  ┌────────▼─────────┐
+              │ SQLite 元数据/符号图 │  │ trigram 倒排文件  │
+              │ files/symbols/refs  │  │ (mmap, 不可变)    │
+              │ ref_targets         │  └────────┬─────────┘
+              └──────────┬──────────┘           │
+                         │   ┌──────────────────▼──────────┐
+                         │   │ content.bin (原始字节 pack)  │
+                         │   └──────────────────┬──────────┘
                          └──────────┬───────────┘
                                     │
                          ┌──────────▼──────────┐
-                         │  HTTP 服务 (axum)    │
-                         │  search / file /     │
-                         │  tree / xref API     │
+                         │  HTTP API v1 (axum) │
                          └──────────┬──────────┘
                                     │
                          ┌──────────▼──────────┐
@@ -53,10 +58,11 @@
 | 层 | 来源 | 覆盖 | 精度 | 成本 |
 |---|---|---|---|---|
 | L0 文本 | 所有文件 | 100% | 子串/正则 | 低 |
-| L1 语法 | tree-sitter | 常见语言 | 启发式名称解析 | 中 |
-| L2 语义 | SCIP / Kythe / clangd | 按项目导入 | 编译级精确 | 高 |
+| L1 语法 | tree-sitter | 常见语言 | 启发式名称解析，四态显式 | 中 |
+| L2 语义 | SCIP 导入（Kythe 为未来方向） | 按项目导入 | 由 indexer 元数据决定 | 高 |
 
-UI 对每个引用显示置信度（L1 启发式 vs L2 精确），并允许用户查看候选定义。
+UI 显示每个引用的状态与置信度枚举（heuristic / exact），并允许查看候选定义。
+**L1 的“必须准确”只适用于 §7.4 写死的最小 fixture 前提，不是对整个语言特性的保证。**
 
 ## 3. 技术栈
 
@@ -64,42 +70,75 @@ UI 对每个引用显示置信度（L1 启发式 vs L2 精确），并允许用�
 |---|---|---|
 | 索引器/服务 | Rust（axum, rusqlite, tree-sitter, rayon, clap） | 性能、单二进制部署、本机工具链已验证 |
 | 元数据/图存储 | SQLite（WAL） | 嵌入式、事务、零运维；接口抽象后可换 |
-| 文本索引 | 自研 trigram 倒排（mmap） | 参考 Zoekt 设计；不受 Go 工具链约束；增量友好 |
-| 解析 | tree-sitter（C/C++/Java/Kotlin/Python/TS 等） | 增量、容错、多语言 |
-| 精确索引 | SCIP 导入（后续），Kythe/Kzip 兼容 | 生态活跃、协议简单 |
+| 文本索引 | 自研 trigram 倒排（mmap，不可变快照） | 参考 Zoekt 设计；不受 Go 工具链约束；见 §5.4 |
+| 内容存储 | 不可变 `content.bin` pack | 保证 snapshot 与工作树解耦（§4） |
+| 解析 | tree-sitter（C/C++/Java/Python/JS/TS/Rust） | 容错、多语言、批量索引足够快 |
+| 精确索引 | SCIP 导入（M5），Kythe 仅保留未来方向 | 生态活跃、协议简单 |
 | 前端 | TypeScript + Vite + CodeMirror 6 | 轻量、可控、无重框架 |
 | 测试 | Rust 内建 test + 集成 fixtures | TDD |
 
-## 4. 数据模型
+## 4. 快照与一致性模型（冻结）
 
-> 经评审冻结（M2）：符号身份、位置、引用、候选目标分离；坐标以字节区间为存储真值。
+一个 **generation**（快照）目录包含：
 
-SQLite 主库（每个索引快照一个目录）：
+```
+generations/<gen-id>/
+  manifest.json     # format, generation, created_ms, root, snapshot_id,
+                    # files/symbols/refs 计数, segments[], content 元信息
+  index.sqlite      # 元数据与符号图
+  seg-0000.xtg      # trigram 倒排 segment
+  content.bin       # 原始文件字节 pack
+```
+
+- **发布**：在临时目录完成全部写入 → SQLite checkpoint/close → manifest 校验 →
+  原子替换 `CURRENT` 指针（写 `CURRENT.tmp` 后 rename）。M1 不实现旧代回收。
+- **请求一致性**：每个请求开始时固定 `snapshot_id`；所有 DB id 仅在该 snapshot 内有效。
+  同一 snapshot 内 offset 分页稳定；换 snapshot 后 offset 不保证。
+- **内容一致性**：候选正则验证与 file API **只读 content.bin**，不读可变工作树。
+  索引发布后源码树被修改不影响已发布 snapshot。
+- **单 shard（M1）**：posting 中的 u32 是 generation 内 doc_id；SQLite `files` 保存
+  doc_id ↔ file 映射。分片与 fan-out 属 M6，不提前实现。
+- **M1 内容策略**：全量复制进 content.bin；不做压缩/CAS/跨代去重。M4 允许 unchanged
+  文件引用旧 pack 中的区间。
+
+## 5. 数据模型（冻结）
+
+### 5.1 坐标约定
+
+- **存储真值**：UTF-8 字节偏移，**0-based、半开区间** `[start_byte, end_byte)`。
+- **HTTP API**：LSP 风格 `line/character`，均 **0-based**；`character` 是
+  **UTF-16 code unit**；range 半开。仅 UI 展示时 line +1。
+- tree-sitter（字节偏移）、SCIP（UTF-8/UTF-16 视 indexer）、CodeMirror 6（UTF-16）
+  各自在边界转换。必须有 ASCII、CJK、emoji、tab、CRLF、多行 range 的转换测试。
+
+### 5.2 SQLite schema（目标 v2）
 
 ```sql
 CREATE TABLE files (
-  id       INTEGER PRIMARY KEY,
-  path     TEXT NOT NULL,            -- 原始大小写, '/' 分隔
-  path_key TEXT NOT NULL UNIQUE,     -- 查找键: Linux 区分大小写; Windows/macOS 可折叠
-  repo     TEXT,
-  lang     TEXT NOT NULL,
-  size     INTEGER NOT NULL,
-  mtime    INTEGER NOT NULL,
-  hash     TEXT NOT NULL,
-  indexed_at INTEGER NOT NULL
+  id             INTEGER PRIMARY KEY,
+  path           TEXT NOT NULL,          -- 原始大小写, '/' 分隔
+  path_key       TEXT NOT NULL UNIQUE,   -- 查找键: Linux 区分大小写; Windows/macOS 折叠
+  repo           TEXT,
+  lang           TEXT NOT NULL,
+  size           INTEGER NOT NULL,
+  mtime          INTEGER NOT NULL,
+  hash           TEXT NOT NULL,
+  content_offset INTEGER NOT NULL,      -- content.bin 内偏移
+  content_length INTEGER NOT NULL,
+  indexed_at     INTEGER NOT NULL
 );
 
--- 逻辑符号身份: 不含位置
+-- 逻辑符号身份: 不含位置. key 只承诺 snapshot 内唯一.
 CREATE TABLE symbols (
   id        INTEGER PRIMARY KEY,
-  scheme    TEXT NOT NULL,          -- l1 | scip | kythe
-  key       TEXT NOT NULL,          -- scheme 内唯一键(snapshot 内唯一)
+  scheme    TEXT NOT NULL,             -- l1 | scip
+  key       TEXT NOT NULL,             -- L1 语言相关启发式; L2 为 SCIP 原 symbol
   lang      TEXT NOT NULL,
   name      TEXT NOT NULL,
   kind      TEXT NOT NULL,
   container TEXT,
   signature TEXT,
-  origin    TEXT NOT NULL,          -- tree-sitter | scip-java | clangd ...
+  origin    TEXT NOT NULL,             -- tree-sitter | scip-java | ...
   UNIQUE(scheme, key)
 );
 CREATE INDEX idx_symbols_name ON symbols(name);
@@ -111,28 +150,23 @@ CREATE TABLE symbol_locations (
   file_id    INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
   start_byte INTEGER NOT NULL,
   end_byte   INTEGER NOT NULL,
-  line       INTEGER NOT NULL,
-  col        INTEGER NOT NULL,
-  end_line   INTEGER NOT NULL,
-  end_col    INTEGER NOT NULL,
-  role       TEXT NOT NULL          -- definition | declaration
+  role       TEXT NOT NULL             -- definition | declaration
 );
 CREATE INDEX idx_symloc_symbol ON symbol_locations(symbol_id);
 CREATE INDEX idx_symloc_file ON symbol_locations(file_id);
 
 -- 引用出现位置: 不存唯一 symbol_id
 CREATE TABLE refs (
-  id         INTEGER PRIMARY KEY,
-  file_id    INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  start_byte INTEGER NOT NULL,
-  end_byte   INTEGER NOT NULL,
-  line       INTEGER NOT NULL,
-  col        INTEGER NOT NULL,
-  end_line   INTEGER NOT NULL,
-  end_col    INTEGER NOT NULL,
-  name       TEXT NOT NULL,
-  kind       TEXT NOT NULL,
-  resolution_status TEXT NOT NULL DEFAULT 'unresolved'  -- unresolved|resolved|ambiguous|unsupported
+  id                  INTEGER PRIMARY KEY,
+  file_id             INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  start_byte          INTEGER NOT NULL,
+  end_byte            INTEGER NOT NULL,
+  name                TEXT NOT NULL,
+  kind                TEXT NOT NULL,
+  enclosing_key       TEXT,           -- 作用域栈路径, 如 "Widget::draw"
+  enclosing_symbol_id INTEGER REFERENCES symbols(id),  -- 仅在能确定时回填
+  resolution_status   TEXT NOT NULL DEFAULT 'unresolved'
+    -- resolved | ambiguous | unresolved | unsupported
 );
 CREATE INDEX idx_refs_file ON refs(file_id);
 CREATE INDEX idx_refs_name ON refs(name);
@@ -143,19 +177,10 @@ CREATE TABLE ref_targets (
   symbol_id  INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
   rank       INTEGER NOT NULL,
   origin     TEXT NOT NULL,
-  confidence TEXT NOT NULL,        -- heuristic | exact
+  confidence TEXT NOT NULL,           -- heuristic | exact
   PRIMARY KEY (ref_id, symbol_id)
 );
 CREATE INDEX idx_reftargets_symbol ON ref_targets(symbol_id);
-
-CREATE TABLE edges (
-  src   INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
-  dst   INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
-  kind  TEXT NOT NULL,
-  layer INTEGER NOT NULL DEFAULT 1,
-  UNIQUE(src, dst, kind)
-);
-CREATE INDEX idx_edges_dst ON edges(dst, kind);
 
 CREATE TABLE includes (
   file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -167,172 +192,219 @@ CREATE TABLE includes (
 );
 ```
 
-**trigram 索引格式**（自研二进制，mmap）：
+- **不建 `edges` 表**。calls/extends/implements 等语义边由
+  `refs(kind) + enclosing_symbol_id + ref_targets` 查询派生；确有性能需求再物化。
+- `enclosing_symbol_id` **不得**按“名字+最近行”回填。提取器在 tree-sitter 作用域栈上
+  记录 `enclosing_key`（完整 scope path）；resolver 仅按同一语言的作用域规则回填，
+  无法确定则 NULL，必要时状态为 `unsupported`。
+- `line/col` 不在存储中重复保存；展示坐标由字节区间按需换算（可加缓存列，但不是真值）。
+
+### 5.3 符号 key
+
+- L1：`<lang>|<scope path>|<kind>|<name>`，语言相关启发式；同语言规则能证明 key 相同时
+  才跨文件合并（如头文件声明与源文件定义）。Java 重载在缺类型/签名证据时**不合并为
+  一个确定目标**，而是保留为多个候选（ambiguous）。
+- L2：保留 SCIP 原 symbol 字符串。SCIP `local ...` 只在 Document 内唯一，导入时用
+  document 作用域构造内部 key，同时保留原 symbol。SCIP 本身不保证 exact，精度由具体
+  indexer 与导入元数据标记。
+
+### 5.4 trigram 索引格式
+
+自研二进制（mmap），M1 为单 segment、不可变：
 
 ```
-header: magic "XTG1", version, ngrams, total_postings, files_count
-ngram table: sorted [gram: u32, offset: u64, count: u32]
-postings: 按 gram 分组、升序的 file_id: u32 数组
+header: magic "XTG1", version, ngram_count, doc_count
+ngram table: sorted [gram: u32, count: u32, offset: u64]
+postings: 按 gram 分组、升序的 doc_id: u32 数组
 ```
 
-- 查询：从模式中提取必要 trigram → 取 posting list → AND/OR 合并 → 候选文件 → 逐文件正则验证。
-- 增量：新文件写入新 segment；查询时合并 segment；后台 LSM 式合并（第一版先支持重建）。
+- 查询：从模式中提取必要 trigram → posting AND/OR → 候选文件 → 用 content.bin 验证。
+- 不可变性：segment 一旦发布不修改；增量（M4）通过新 segment + manifest 切换实现，
+  旧 segment 在旧代回收前保持只读。M1 不支持在线合并。
+- posting 目前定长 u32（无压缩）；压缩/去重属规模优化，待基准证明需要。
 
-## 5. 索引管道
+## 6. 索引管道
 
-1. **发现**：`walkdir` 遍历，尊重 `.gitignore` / 内置排除（二进制、超大文件、`out/`）。
-2. **语言检测**：扩展名 + shebang + 文件名（`Android.bp` 等）。
-3. **变更检测**：`size + mtime` 快速判断，变化时算内容 hash。
-4. **解析**（rayon 并行）：tree-sitter 语法树 → 提取
-   - 定义：函数、类、方法、字段、宏、命名空间、类型别名、模块
-   - 引用：标识符 token、调用、继承/实现、include/import
-   - 结构：所在作用域栈、容器符号
-5. **名称解析**（全局两遍）：
-   - 第一遍收集全部定义，建立 `name → [symbol]` 倒排。
-   - 第二遍对每个引用做候选筛选：
-     a. 同文件作用域链（最近声明优先）；
-     b. include/import 可达集合（C/C++ 头文件、Java import、Python import）；
-     c. 同包/同目录优先；
-     d. 全局同名唯一 → 直接链接；
-     e. 多候选 → 记录候选集合，`symbol_id` 取最优，UI 显示“N 个候选”。
-6. **持久化**：单写线程批量事务写 SQLite；trigram 收集后写 segment。
+1. **发现**：`ignore` crate 遍历，尊重 `.gitignore`，排除 `.git`/`.repo`/`out`/
+   `node_modules`/`target` 等；符号链接策略显式化（默认不跟随，防环）。
+2. **语言检测**：扩展名 + 文件名（`Android.bp` 等）。
+3. **过滤**：二进制嗅探（前 8 KiB 含 NUL）、大小上限、**M1 仅索引合法 UTF-8**
+   （非 UTF-8 计数并跳过）。
+4. **解析**（rayon 并行）：tree-sitter → 定义（函数/类/方法/字段/宏/命名空间/别名）、
+   引用（标识符 token，按父节点分类 call/extends/implements）、include/import、
+   作用域栈（仅对定义与 `enclosing_key` 计算）。
+5. **名称解析**（全局两遍，见 §7）。
+6. **持久化**：单写线程事务写 SQLite；内容写 content.bin；trigram 收集后写 segment；
+   最后写 manifest 并原子切换 `CURRENT`。
 
-### 符号唯一标识（USR）
+## 7. 名称解析与精度边界
 
-```
-<lang>|<repo>/<path>|<kind>|<container>|<qualified-name>|<signature-hash>
-```
+### 7.1 证据顺序（短路）
 
-- 重载函数：语法级用参数列表文本 hash 近似；L2 导入时用 SCIP 的 symbol 字符串替换。
-- 跨文件合并：同一 `usr` 的多个声明（头文件声明 + 源文件定义）通过 `merge_key`
-  （名字 + 容器 + 签名）合并为一个 symbol，保留全部位置。
+1. 同文件且同一 enclosing 作用域（`enclosing_key` 与 symbol container 按语言规则匹配）。
+2. include/import 可达集合（C/C++ 头文件、Java package/import、Python module）。
+3. 同目录/同包。
+4. 全局同名唯一。
+5. 无局部证据：保留全局候选集，状态 `ambiguous`（不猜一个定义）。
 
-## 6. 查询语言
+### 7.2 四态语义（冻结）
 
-对齐 cs.android.com 的常用能力：
+| 状态 | 含义 |
+|---|---|
+| `resolved` | 恰好一个目标 |
+| `ambiguous` | 至少两个候选 |
+| `unresolved` | 构造受支持且尝试过解析，但没有候选 |
+| `unsupported` | 语言/构造未实现，或输入信息不足，不能尝试 |
+
+动态属性访问等未实现解析的构造标 `unsupported`，不得与“找了但没有”混用。
+
+### 7.3 置信度
+
+`confidence` 是枚举：`heuristic`（L1）/ `exact`（L2，由 indexer 元数据决定）。
+`rank` 只用于确定性展示，不把最优候选当事实。
+
+### 7.4 M2 最小 fixture 矩阵
+
+每种语言至少 1 个“必须 resolved”和 2 个“必须 ambiguous/unresolved/unsupported”：
+
+| 语言 | 必须 resolved（最小前提） | 必须 ambiguous / unresolved / unsupported |
+|---|---|---|
+| C | 同文件 static 函数定义 → 同文件调用；`#include "相对路径头"` 且头内唯一同名声明 | 头文件声明 + 多源文件定义 → ambiguous；include 不在索引 → unresolved；条件编译可见性未知 → ambiguous/unsupported |
+| C++ | 同上 + 类内方法与定义的 enclosing 匹配 | 重载、模板、宏展开 → ambiguous/unsupported |
+| Java | 同类字段/方法；同 package 且 import 精确到类 | 方法重载缺类型证据 → ambiguous；星号 import 同名多候选 → ambiguous |
+| Python | 同模块函数/类引用；`from x import y` 且 x.py 已索引且 y 唯一 | shadowing/rebinding（局部变量、参数、后续赋值）→ ambiguous；动态属性 `x.foo` → unsupported |
+
+其它必须覆盖的测试：一个符号多个声明位置、嵌套 enclosing、新增定义使旧“唯一”解析失效、
+同尺寸同 mtime 文件改写。
+
+## 8. 查询语言
 
 ```
 foo bar              隐式 AND 子串
 "foo bar"            短语
-/foo.*bar/           正则
-file:\.h$            文件路径过滤(子串或正则)
+/foo.*bar/           正则（Rust regex 方言；不支持的构造降级为字面量并标记）
+file:\.h$            文件路径过滤（子串或正则）
 -path:test/          排除路径
 lang:c++             语言过滤
-sym:main             符号名过滤
+sym:main             符号名过滤（符号端点）
 case:yes             大小写敏感
 ```
 
 解析为 AST：`And([Substr("foo"), Substr("bar"), FileFilter(...)])`。
+无可用 trigram、长度 <3、宽泛正则必须允许全扫描或返回 `broad_query` 标记，
+**不得错误返回空集**。
 
-## 7. HTTP API
+## 9. HTTP API v1（冻结契约）
+
+所有端点默认绑定 `127.0.0.1`。非法路径、绝对路径、`..` 一律拒绝（400）；不存在为 404。
 
 ```
-GET /api/search?q=&offset=&limit=      → { matches: [{file, line, col, snippet, symbol?}], total, … }
-GET /api/file?path=                   → { content, lang, symbols, refs }
-GET /api/tree?path=&depth=             → 目录树
-GET /api/symbol?name=&kind=            → 符号列表
-GET /api/xref?file=&line=&col=         → { definition, references[] }
-GET /api/refs?id=                      → 某符号的全部引用
-GET /api/def?file=&line=&col=          → 光标处符号的定义
-GET /api/stats                        → 索引统计(文件数/符号数/引用数/耗时)
+GET /api/v1/search?q=&limit=&offset=
+  → { snapshot_id, hits: [{ path, start_byte, end_byte,
+        start_line, start_character, end_line, end_character, text, kind }],
+      next_offset, complete, truncated, candidate_files, scanned_files,
+      full_scan, degraded }
+  排序: (path, start_byte, start_line). limit 按 match 计数并有服务端上限.
+  total 省略或为 null. offset 仅在同一 snapshot 内稳定.
+  超时或全扫描预算耗尽: complete=false / truncated=true, 不得伪装成完整空结果.
+
+GET /api/v1/file?path=&start_line=&end_line=
+  → { snapshot_id, path, lang, encoding, start_line, lines: [...] }
+  有界行范围(服务端上限), 不默认返回任意超大文件.
+
+GET /api/v1/tree?path=&depth=1
+  → { snapshot_id, entries: [{ path, dir, lang }] }    每层懒加载, depth 有上限.
+
+GET /api/v1/xref?path=&line=&character=
+  → { snapshot_id, definition: {...} | null, references: [...], via_reference }
+
+GET /api/v1/symbols?name=&limit=
+  → { snapshot_id, symbols: [...] }
+
+GET /api/v1/symbols/{id}/refs?limit=&offset=
+  → { snapshot_id, references: [...], next_offset, complete }
+
+GET /api/v1/stats
+  → { snapshot_id, generation, files, symbols, refs, indexed_files }
 ```
 
-## 8. 前端（Web UI）
+【已验证】的旧实现使用 `/api/...` 与 1-based 字节列；按本契约的 v1 改造与前端适配
+属于 M3 的后续代码工作，不在本次文档验收范围内。
+
+## 10. 前端（Web UI）
 
 - 布局：顶部搜索框；左侧文件树；中间代码视图；右侧引用/结果面板。
-- CodeMirror 6 代码视图：语法高亮、行号、可点击 token（定义跳转、引用高亮）。
-- 搜索结果：文件分组、上下文行、匹配高亮、键盘导航（`j/k`、`Enter`）。
-- 交叉引用：光标处显示“定义: file:line”，引用列表可跳转。
-- 无框架、无 CDN 依赖，Vite 构建后由 axum 静态托管。
+- CodeMirror 6：语法高亮、行号、点击 token（定义跳转、引用高亮）。
+- 搜索结果：文件分组、上下文行、匹配高亮、键盘导航。
+- 交叉引用：定义/候选/引用列表可跳转。
+- 无框架、无 CDN 依赖（vanilla TS），Vite 构建后由 axum 静态托管。
 
-## 9. 规模与增量
+## 11. 规模、增量与多版本
 
-- **分片**：索引按顶层目录/仓库分片，查询 fan-out 合并。
-- **多版本**：每个快照独立索引目录；文件内容按 hash 去重（CAS）。
-- **并行**：解析 rayon 线程池；SQLite 单写者；trigram 写入独立文件。
-- **内存**：trigram 查询走 mmap；SQLite 页缓存按需配置。
-- **长期目标指标**（尚未在 AOSP 规模验证，不作为已达成事实）：
-  - 索引吞吐：≥ 1 MB/s/核（L1 解析）
-  - 查询延迟：selective 查询（候选 < 1% 文件）P50 < 50ms；broad 查询单独报告，允许降级为流式/超时
-  - 冷缓存与暖缓存分别报告；中型仓库结果不外推 AOSP
+- **M4 correctness-first 增量（冻结）**：只对 dirty files 复用发现、解析与事实提取；
+  **全局 resolution 默认重跑**。按名称失效/依赖闭包只有在对拍测试证明等价后才作为优化。
+- 修改、删除、重命名必须使旧 posting、locations、refs/targets 同步失效；
+  generation 内 SQLite 与 trigram 一致后才发布。
+- 变更检测默认严格模式用内容 hash；`size+mtime` 只是显式快速模式，并有
+  “同尺寸同 mtime 改写”的测试。
+- 撤回“1000 文件 <2s”的指标：在明确是否包含发现、全局重解析和发布之前不再承诺。
+- **分片**：按顶层目录/仓库分片与 fan-out 属 M6；M1 单 shard。
+- **多版本**：每个快照独立索引目录；M4 起 unchanged 文件引用旧 content pack；
+  旧代回收与保留策略属 M6。
+- **长期目标指标**（未在 AOSP 规模验证，不作为已达成事实）：
+  - 查询延迟：selective 查询（候选 < 1% 文件）P50 < 50ms；broad 查询单独报告，允许降级/超时。
+  - 冷缓存与暖缓存分别报告；中型仓库结果不外推 AOSP。
 
-## 10. 里程碑
+## 12. 里程碑与验收（冻结）
 
-| 里程碑 | 内容 | 状态 |
+| 里程碑 | 范围 | 验收 |
 |---|---|---|
-| M0 | 调研 + 设计 + 评审 | 进行中（评审未定稿） |
-| M1 | 索引器：发现/解析/存储 + trigram 检索 | 进行中（trigram/解析核心已实现并测试，管道待验证） |
-| M2 | 语法级交叉引用（C/C++/Java/Python） | 部分（解析已实现，解析器/数据模型按评审重构中） |
-| M3 | Web UI（搜索 + 浏览 + 跳转） | 未开始 |
-| M4 | 增量索引 + AOSP repo manifest 支持 | 未开始 |
-| M5 | SCIP 导入（L2 精确索引） | 未开始（接口预留） |
-| M6 | 分布式分片、多版本、权限 | 未开始 |
+| **M0** | 调研 + 设计 + 评审 | 两份文档修订并通过最终全文复审 |
+| **M1** | 发现/检测、SQLite files、content+trigram 快照、查询解析、CLI 搜索、全扫描 oracle | 固定硬件/语料/查询集；记录 selective/broad、冷/暖缓存、P50/P95、RSS、索引体积、候选数、降级数；正确性优先于任意延迟数字。tree-sitter 与 xref 不在 M1 |
+| **M2** | 语法级符号/引用/能力矩阵：C/C++、Java、Python 最小 fixture | §7.4 矩阵；四态语义；多声明位置、嵌套 enclosing、新增定义使旧唯一解析失效；真实仓库抽样按语言报样本量与结果，不给无依据的总正确率 |
+| **M3** | axum API v1 + vanilla TS/CM6 | 搜索、浏览、定义/候选/引用跳转；不引入 React；不做编辑、权限、多版本 |
+| **M4** | repo manifest + correctness-first 增量 | §11；默认全局 resolution 重跑；内容 hash 严格模式 |
+| **M5** | SCIP importer | 仅 SCIP；Kythe 仅保留未来方向；`local` 按 document 限定；精度由 indexer 元数据决定 |
+| **M6** | 分布式分片、多版本、权限 | 后续 |
 
-## 11. 验证计划
+## 13. 当前已验证能力与基准
 
-1. **单元测试**：trigram 查询分解与合并、查询语言解析、名称解析优先级、增量判断。
-2. **集成测试**：索引一个 fixture 仓库，断言定义/引用链接。
-3. **真实代码验证**：索引本仓库 + 一个中型开源项目，人工核对跳转正确率。
-4. **性能基准**：`cargo bench` / 脚本记录索引吞吐与查询 P50/P95，外推 AOSP 规模。
-5. **端到端**：启动服务，浏览器/HTTP 验证搜索与交叉引用。
+【已验证】（有代码与测试，2026-12）：
 
-## 12. 风险与开放问题
+- trigram 索引与查询（子串/正则/字段过滤）、查询语言解析。
+- tree-sitter 解析：C、C++、Java、Python、JS/TS、Rust。
+- SQLite 符号/引用存储（当前实现为评审前版本，含 edges 表与旧坐标；v2 改造见 §12 M3）。
+- 启发式名称解析（同文件 → include 可达 → 同目录 → 全局唯一；无证据时 ambiguous）。
+- axum 服务与 Web UI 端到端（搜索 → 打开文件 → 点击标识符 → 定义/引用面板）。
+- 36 个 Rust 测试通过，clippy 零警告。
+
+初步基准（开发机，**非 AOSP 验证**）：
+
+- 硬件：Intel Core Ultra 7 255H（16 核），32GB，Windows。
+- 语料：Redis 源码（`git clone --depth 1`），1899 个索引文件（908 个被解析，16 个跳过），
+  9.28 万符号，53.8 万引用，trigram 10.9 MB，索引 17.4 s
+  （解析 8.0s / 写库 4.6s / 名称解析 3.9s / trigram 0.8s）。
+- 查询（HTTP，暖缓存，7 次中位数）：`zmalloc` 3.6ms；`int` 2.2ms；
+  `/ae?sort\w+\(/` 84.4ms；`ab`（无 trigram，全扫描）2.3ms。
+- **不能线性外推到 AOSP**（上亿行、数百万文件）。
+
+## 14. 风险
 
 | 风险 | 缓解 |
 |---|---|
-| 语法级名称解析精度有限（重载、宏、模板） | 显示置信度与候选；L2 用 SCIP/clangd 精确化 |
+| 语法级名称解析精度有限（重载、宏、模板、shadowing） | 四态 + 候选集显式；L2 用 SCIP 精确化 |
 | AOSP 全量规模验证需要代码与时间 | 用开源仓库测吞吐并外推；分片设计预留 |
-| Windows 路径大小写/编码 | 保留原始路径；查找键按文件系统配置折叠（Windows/macOS）或区分大小写（Linux）；统一 UTF-8 存储 |
+| Windows 路径大小写/编码 | 保留原始路径；查找键按文件系统配置；UTF-8 存储 |
 | SQLite 大库写入吞吐 | 批量事务、WAL、按分片拆库 |
-| tree-sitter grammar 质量参差 | 语言插件化，按语言启用；缺失语言退回 L0 |
-| 多版本索引存储膨胀 | 内容寻址去重 + 快照引用计数 |
+| tree-sitter grammar 质量参差 | 语���插件化；缺失语言退回 L0 |
+| 多版本索引存储膨胀 | content pack 跨代引用 + 快照引用计数（M4/M6） |
+| 不可变快照与工作树漂移 | content.bin 作为唯一读取源（§4） |
 
-## 13. 开放决策（评审关注点）
+## 15. 剩余开放问题
 
-1. trigram 索引第一版用 SQLite 表还是自定义 mmap 文件？（本文档选后者，MVP 可先简化）
-2. 名称解析是否引入“候选集”模型，还是第一版只做唯一匹配？
-3. 前端是否需要 React，还是 vanilla TS + CodeMirror 足够？
-4. SCIP 与 Kythe 两个 L2 格式都支持，还是先 SCIP？
+设计层面的主要决策已冻结。剩余实现级问题在对应里程碑解决：
 
-## 14. M1 冻结结论与初步基准（2026-12）
-
-### 14.1 评审冻结（M1）
-
-1. **正确性 oracle**：主 oracle 为项目内的全量扫描实现（同一文件集合、同一 regex/大小写语义）；ripgrep 只做第二 oracle。M1 仅索引合法 UTF-8，非 UTF-8 文件计数并跳过。
-2. **基准口径**：固定查询集，报告冷/暖缓存、候选文件数、结果数、超时/降级次数。无可用 trigram、长度 <3、宽泛正则必须明确允许全扫描或返回 broad_query 标记，**不能错误返回空集**。
-3. **原子发布**：generation 目录 + 原子替换 `CURRENT` 指针；服务请求固定 snapshot id。M1 不实现旧代回收。
-4. 存储替换（SQLite posting 等）留到基准证明有瓶颈之后，不保留双实现承诺。
-
-### 14.2 当前实现边界
-
-- trigram：单 segment、不可变快照、只读 mmap；posting 为定长 u32（未压缩）。
-- 增量：未实现（每次全量重建，M4）。
-- 非 UTF-8：跳过并计数（`skipped_files`）。
-- 无字面量/短查询：全扫描并在结果中标记 `full_scan`；不支持的正则降级为字面量并标记 `degraded`。
-- 路径：保留原始大小写；查找键按文件系统约定（Windows/macOS 折叠，Linux 区分）。
-
-### 14.3 初步基准（开发机，非 AOSP 验证）
-
-硬件：Intel Core Ultra 7 255H（16 核），32GB，Windows。
-
-语料：Redis 源码（git clone --depth 1），1899 个索引文件（908 个被解析，16 个跳过），
-9.28 万符号，53.8 万引用，trigram 索引 10.9 MB。
-
-索引耗时 17.4 s：
-| 阶段 | 耗时 |
-|---|---|
-| 解析（tree-sitter） | 8.0 s |
-| 写库（SQLite） | 4.6 s |
-| 名称解析 | 3.9 s |
-| trigram 构建 | 0.8 s |
-
-查询延迟（HTTP API，暖缓存，7 次中位数）：
-| 查询 | 类型 | P50 |
-|---|---|---|
-| `zmalloc` | selective 子串 | 3.6 ms |
-| `int` | broad 子串 | 2.2 ms |
-| `/ae?sort\w+\(/` | 正则 | 84.4 ms |
-| `ab` | 无 trigram，全扫描 | 2.3 ms |
-
-**明确限制**：以上是约 1900 文件的中型仓库数据点，不能线性外推到 AOSP（上亿行、数百万文件）。
-posting 去重/压缩、内容内联、分片、增量索引都是达到 AOSP 规模前的必要工作（M4+）。
+1. trigram posting 是否压缩（delta+varint）——由基准决定，不预先承诺。
+2. content pack 的压缩与 CAS 去重形式——M4。
+3. SCIP importer 的 document 键细节——M5。
+4. 分布式分片与多版本的存储形态——M6。

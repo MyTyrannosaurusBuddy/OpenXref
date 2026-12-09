@@ -1,7 +1,8 @@
-# xref
+# OpenXref
 
 Open-source code search and cross-reference engine, in the spirit of
 [cs.android.com](https://cs.android.com) and [OpenGrok](https://github.com/oracle/opengrok).
+CLI command: `xref`.
 
 `xref` indexes a source tree and serves:
 
