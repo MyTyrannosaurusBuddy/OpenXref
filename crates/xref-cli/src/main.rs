@@ -88,6 +88,10 @@ fn main() -> Result<()> {
                 r.refs, r.resolve.resolved, r.resolve.ambiguous, r.resolve.unresolved
             );
             println!("includes:   {}", r.includes);
+            println!(
+                "facts:      {} hits, {} misses",
+                r.facts.hits, r.facts.misses
+            );
             println!("trigram:    {:.1} MB", r.trigram_bytes as f64 / 1e6);
             println!("elapsed:    {} ms", r.elapsed_ms);
         }

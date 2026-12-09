@@ -832,6 +832,47 @@ fn broken_manifest_fails_the_build() {
 }
 
 #[test]
+fn facts_cache_reuses_unchanged_files() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    write(root.path(), "b.py", "def b():\n    return 1\n");
+    let first = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert_eq!(first.facts.hits, 0);
+    assert_eq!(first.facts.misses, 2);
+
+    let second = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert_eq!(second.facts.hits, 2);
+    assert_eq!(second.facts.misses, 0);
+    assert_eq!(second.symbols, first.symbols);
+
+    // One changed file: only that file is re-parsed.
+    write(root.path(), "a.c", "int a(void) { return 1; }\n");
+    let third = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert_eq!(third.facts.hits, 1);
+    assert_eq!(third.facts.misses, 1);
+}
+
+#[test]
+fn corrupt_facts_fall_back_to_parsing() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    for entry in walkdir::WalkDir::new(idx.path().join("facts"))
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false))
+    {
+        std::fs::write(entry.path(), b"garbage").unwrap();
+    }
+    let again = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert_eq!(again.facts.hits, 0);
+    assert_eq!(again.facts.misses, 1);
+    assert!(again.symbols > 0);
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;

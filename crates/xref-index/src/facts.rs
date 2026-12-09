@@ -1,0 +1,202 @@
+//! Content-addressed cache of per-file parse facts.
+//!
+//! A cache entry is valid only for the exact combination
+//! `content hash + detected language + facts schema version + extractor
+//! version`: the same bytes may parse differently as C or Python, and a
+//! changed extraction rule invalidates old facts.
+//!
+//! Entries are immutable JSON files sharded by key prefix. Writers use a
+//! unique temporary file and an atomic rename, so concurrent builds never
+//! observe partial entries; a corrupt entry is treated as a miss.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use xref_core::Language;
+use xref_parse::ParsedFile;
+
+/// Bump when the serialized shape of `ParsedFile` changes.
+pub const FACTS_SCHEMA_VERSION: u32 = 1;
+/// Bump when extraction rules (queries, classification, scopes) change.
+pub const EXTRACTOR_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    key: String,
+    facts: ParsedFile,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FactsStats {
+    pub hits: usize,
+    pub misses: usize,
+}
+
+pub struct FactsCache {
+    dir: PathBuf,
+}
+
+impl FactsCache {
+    pub fn new(index_root: &Path) -> Self {
+        Self {
+            dir: index_root.join("facts"),
+        }
+    }
+
+    /// Cache key: every input that can change the parse result.
+    pub fn key(lang: Language, content_hash: &str) -> String {
+        format!(
+            "v{FACTS_SCHEMA_VERSION}-e{EXTRACTOR_VERSION}-{}-{content_hash}",
+            lang.name()
+        )
+    }
+
+    fn path_for(&self, key: &str) -> PathBuf {
+        // Shard by the first two characters to keep directories small.
+        let shard = &key[..2.min(key.len())];
+        self.dir.join(shard).join(format!("{key}.json"))
+    }
+
+    /// Load facts for `key`; any error (missing, corrupt, mismatched) is a miss.
+    pub fn get(&self, key: &str) -> Option<ParsedFile> {
+        let data = fs::read(self.path_for(key)).ok()?;
+        let entry: Entry = serde_json::from_slice(&data).ok()?;
+        if entry.key != key {
+            return None;
+        }
+        Some(entry.facts)
+    }
+
+    /// Store facts atomically. Concurrent writers of the same key produce the
+    /// same content, and rename is atomic, so the last one wins harmlessly.
+    pub fn put(&self, key: &str, facts: &ParsedFile) -> Result<()> {
+        let path = self.path_for(key);
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        let entry = Entry {
+            key: key.to_string(),
+            facts: facts.clone(),
+        };
+        let tmp = dir.join(format!(
+            ".{key}.{}.{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::write(&tmp, serde_json::to_vec(&entry)?)?;
+        fs::rename(&tmp, &path).with_context(|| format!("publish {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xref_parse::ParsedSymbol;
+    use xref_parse::Pos;
+
+    fn sample(name: &str) -> ParsedFile {
+        ParsedFile {
+            lang: Some(Language::C),
+            symbols: vec![ParsedSymbol {
+                name: name.to_string(),
+                kind: xref_core::SymbolKind::Function,
+                pos: Pos {
+                    line: 1,
+                    col: 1,
+                    end_line: 1,
+                    end_col: 5,
+                    start_byte: 0,
+                    end_byte: 4,
+                },
+                container: None,
+                scope: vec![],
+                signature: None,
+                params: None,
+                internal_linkage: false,
+                is_local: false,
+                declaration: false,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = FactsCache::new(dir.path());
+        let k = FactsCache::key(Language::C, "abc");
+        assert!(c.get(&k).is_none());
+        c.put(&k, &sample("f")).unwrap();
+        assert_eq!(c.get(&k).unwrap().symbols[0].name, "f");
+    }
+
+    #[test]
+    fn key_depends_on_language_and_content() {
+        assert_ne!(
+            FactsCache::key(Language::C, "abc"),
+            FactsCache::key(Language::Python, "abc")
+        );
+        assert_ne!(
+            FactsCache::key(Language::C, "abc"),
+            FactsCache::key(Language::C, "abd")
+        );
+    }
+
+    #[test]
+    fn corrupt_entry_is_a_miss_and_can_be_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = FactsCache::new(dir.path());
+        let k = FactsCache::key(Language::C, "abc");
+        c.put(&k, &sample("f")).unwrap();
+        fs::write(c.path_for(&k), b"{not json").unwrap();
+        assert!(c.get(&k).is_none());
+        c.put(&k, &sample("g")).unwrap();
+        assert_eq!(c.get(&k).unwrap().symbols[0].name, "g");
+    }
+
+    #[test]
+    fn mismatched_key_in_entry_is_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = FactsCache::new(dir.path());
+        let k = FactsCache::key(Language::C, "abc");
+        c.put(&k, &sample("f")).unwrap();
+        let other = FactsCache::key(Language::C, "xyz");
+        fs::rename(c.path_for(&k), c.path_for(&other)).unwrap();
+        assert!(c.get(&other).is_none());
+    }
+
+    #[test]
+    fn concurrent_writers_leave_a_valid_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = std::sync::Arc::new(FactsCache::new(dir.path()));
+        let k = FactsCache::key(Language::C, "abc");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let c = std::sync::Arc::clone(&c);
+                let k = k.clone();
+                std::thread::spawn(move || {
+                    c.put(&k, &sample(&format!("f{i}"))).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            c.get(&k).is_some(),
+            "entry must be valid after concurrent writes"
+        );
+        // No temporary files are left behind.
+        let leftovers = walkdir::WalkDir::new(dir.path())
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+}

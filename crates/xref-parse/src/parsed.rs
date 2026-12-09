@@ -2,8 +2,10 @@
 
 use xref_core::{Language, RefKind, SymbolKind};
 
+use serde::{Deserialize, Serialize};
+
 /// 1-based line, 1-based byte column. Byte offsets are the stored truth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Pos {
     pub line: u32,
     pub col: u32,
@@ -13,7 +15,7 @@ pub struct Pos {
     pub end_byte: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedSymbol {
     pub name: String,
     pub kind: SymbolKind,
@@ -33,7 +35,7 @@ pub struct ParsedSymbol {
     pub declaration: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedRef {
     pub name: String,
     pub kind: RefKind,
@@ -75,7 +77,7 @@ pub fn decode_scope(s: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Include {
     pub kind: RefKind,
     /// Header path (`stdio.h`) or import target (`java.util.List`).
@@ -85,7 +87,7 @@ pub struct Include {
     pub pos: Pos,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ParsedFile {
     pub lang: Option<Language>,
     pub symbols: Vec<ParsedSymbol>,

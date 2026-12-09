@@ -18,6 +18,7 @@ use xref_core::Language;
 use xref_parse::{parse_file, ParsedFile, ParsedSymbol};
 use xref_search::{IndexBuilder, TrigramIndex};
 
+use crate::facts::{FactsCache, FactsStats};
 use crate::resolver::{self, ResolveReport};
 use crate::store::{FileInsert, Store};
 
@@ -52,6 +53,7 @@ pub struct IndexReport {
     pub refs: u64,
     pub includes: usize,
     pub resolve: ResolveReport,
+    pub facts: FactsStats,
     pub elapsed_ms: u128,
     pub trigram_bytes: u64,
 }
@@ -145,14 +147,36 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     let content = unsafe { Mmap::map(&content_file)? };
     let content_bytes = content.len() as u64;
 
-    // 3. Hash + parse from the pack (single source of bytes).
+    // 3. Hash + parse from the pack (single source of bytes). Parse facts are
+    //    cached by content hash + language + schema/extractor versions, so
+    //    unchanged files are not re-parsed.
+    let cache = FactsCache::new(&out_dir);
+    let fact_hits = std::sync::atomic::AtomicUsize::new(0);
+    let fact_misses = std::sync::atomic::AtomicUsize::new(0);
     let works: Vec<FileWork> = inputs
         .par_iter()
         .map(|inp| {
+            use std::sync::atomic::Ordering;
             let bytes = pack_range(&content, inp);
             let hash = blake3::hash(bytes).to_hex().to_string();
             let parsed = if inp.lang.is_parsed() {
-                parse_file(inp.lang, bytes)
+                let key = FactsCache::key(inp.lang, &hash);
+                match cache.get(&key) {
+                    Some(facts) => {
+                        fact_hits.fetch_add(1, Ordering::Relaxed);
+                        facts
+                    }
+                    None => {
+                        fact_misses.fetch_add(1, Ordering::Relaxed);
+                        let facts = parse_file(inp.lang, bytes);
+                        // A failed cache write must not fail the build; the
+                        // next run simply re-parses.
+                        if let Err(e) = cache.put(&key, &facts) {
+                            eprintln!("xref: facts cache write failed: {e}");
+                        }
+                        facts
+                    }
+                }
             } else {
                 ParsedFile {
                     lang: Some(inp.lang),
@@ -162,6 +186,10 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             FileWork { hash, parsed }
         })
         .collect();
+    let facts = FactsStats {
+        hits: fact_hits.load(std::sync::atomic::Ordering::Relaxed),
+        misses: fact_misses.load(std::sync::atomic::Ordering::Relaxed),
+    };
     let parsed_files = works
         .iter()
         .filter(|w| w.parsed.lang.map(|l| l.is_parsed()).unwrap_or(false))
@@ -324,6 +352,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         refs,
         includes: include_count,
         resolve,
+        facts,
         elapsed_ms,
         trigram_bytes,
     })
