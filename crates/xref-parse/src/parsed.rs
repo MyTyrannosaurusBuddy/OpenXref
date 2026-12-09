@@ -23,6 +23,14 @@ pub struct ParsedSymbol {
     /// Full enclosing scope path, outermost first.
     pub scope: Vec<String>,
     pub signature: Option<String>,
+    /// Normalized parameter list (methods/functions), when available.
+    pub params: Option<String>,
+    /// C/C++ `static` (internal linkage) symbol.
+    pub internal_linkage: bool,
+    /// Nearest enclosing scope is a function/method (local symbol).
+    pub is_local: bool,
+    /// This location is a declaration without a body.
+    pub declaration: bool,
 }
 
 #[derive(Debug, Clone)]

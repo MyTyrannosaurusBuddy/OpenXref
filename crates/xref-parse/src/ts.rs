@@ -78,7 +78,11 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
 
         if is_def {
             let scope = scope_path(node, source, lang);
-            let sym_kind = symbol_kind(&kind);
+            let (sym_kind, declaration) = if is_function_declaration(node) {
+                (SymbolKind::Function, true)
+            } else {
+                (symbol_kind(&kind), false)
+            };
             def_positions.insert((pos.line, pos.col));
             out.symbols.push(ParsedSymbol {
                 name,
@@ -87,6 +91,11 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 container: scope.last().cloned(),
                 scope,
                 signature: signature_of(node, source),
+                params: params_of(node, source),
+                internal_linkage: matches!(lang, Language::C | Language::Cpp)
+                    && cpp_internal_linkage(node, source),
+                is_local: nearest_scope_is_function(node),
+                declaration,
             });
         } else {
             // Reference scopes are not used by the L1 resolver; skip the
@@ -210,6 +219,93 @@ fn signature_of(node: Node, source: &[u8]) -> Option<String> {
         s = s.chars().take(160).collect::<String>() + "…";
     }
     Some(s)
+}
+
+/// A C/C++ `declaration` whose declarator is a function declarator is a
+/// function *declaration* (no body), not a variable.
+fn is_function_declaration(node: Node) -> bool {
+    if node.kind() != "declaration" {
+        return false;
+    }
+    let mut d = node.child_by_field_name("declarator");
+    while let Some(n) = d {
+        if n.kind() == "function_declarator" {
+            return true;
+        }
+        d = n.child_by_field_name("declarator");
+    }
+    false
+}
+
+/// Normalized parameter list, following the declarator chain.
+fn params_of(node: Node, source: &[u8]) -> Option<String> {
+    if let Some(p) = node.child_by_field_name("parameters") {
+        let t = p.utf8_text(source).ok()?;
+        return Some(t.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    node.child_by_field_name("declarator")
+        .and_then(|d| params_of(d, source))
+}
+
+/// Whether the nearest enclosing named scope is a function/method.
+fn nearest_scope_is_function(node: Node) -> bool {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if is_scope_kind(Language::Other, n.kind()) {
+            return is_function_scope(n.kind());
+        }
+        cur = n.parent();
+    }
+    false
+}
+
+fn is_function_scope(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_definition"
+            | "method_declaration"
+            | "constructor_declaration"
+            | "function_declaration"
+            | "method_definition"
+            | "arrow_function"
+            | "function_expression"
+            | "function_item"
+    )
+}
+
+/// C/C++ internal linkage: `static` at file/namespace scope, or any symbol
+/// inside an anonymous namespace. A `static` class member is *not* internal.
+fn cpp_internal_linkage(node: Node, source: &[u8]) -> bool {
+    let mut has_static = false;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "storage_class_specifier" {
+            if let Ok(t) = child.utf8_text(source) {
+                if t.trim() == "static" {
+                    has_static = true;
+                }
+            }
+        }
+    }
+    let mut in_class = false;
+    let mut anon_ns = false;
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "class_specifier" | "struct_specifier" | "union_specifier" => {
+                in_class = true;
+                break;
+            }
+            "namespace_definition" => {
+                if n.child_by_field_name("name").is_none() {
+                    anon_ns = true;
+                }
+            }
+            _ => {}
+        }
+        cur = n.parent();
+    }
+    anon_ns || (has_static && !in_class)
 }
 
 fn symbol_kind(kind: &str) -> SymbolKind {

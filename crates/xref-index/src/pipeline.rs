@@ -210,7 +210,11 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 sym.pos.col,
                 sym.pos.end_line,
                 sym.pos.end_col,
-                "definition",
+                if sym.declaration {
+                    "declaration"
+                } else {
+                    "definition"
+                },
             )?;
         }
         for r in &work.parsed.refs {
@@ -433,18 +437,32 @@ fn discover_files(root: &Path, max_size: u64) -> Result<Vec<PathBuf>> {
 /// namespace members are project-level and merge by language evidence.
 fn make_key(lang: Language, rel_path: &str, sym: &ParsedSymbol) -> String {
     let scope = sym.scope.join("::");
-    let file_part = if matches!(lang, Language::C | Language::Cpp) && sym.scope.is_empty() {
+    // Local and internal-linkage symbols are file-scoped; everything else is
+    // project-level and merges only on language evidence.
+    let file_part = if sym.internal_linkage || sym.is_local {
         format!("{rel_path}|")
     } else {
         String::new()
     };
+    // Parameter lists disambiguate overloads where declarations and
+    // definitions share syntax (Java, Kotlin, Python). C/C++ declaration and
+    // definition parameter text may differ, so it is not used there yet.
+    let sig = match lang {
+        Language::Java | Language::Kotlin | Language::Python => sym
+            .params
+            .as_deref()
+            .map(|p| format!("#{p}"))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
     format!(
-        "{}|{}{}|{}|{}",
+        "{}|{}{}|{}|{}{}",
         lang.name(),
         file_part,
         scope,
         sym.kind.as_str(),
-        sym.name
+        sym.name,
+        sig
     )
 }
 

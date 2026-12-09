@@ -340,6 +340,141 @@ fn global_limit_boundary_sets_truncated() {
     assert!(over.truncated, "one past the limit must be truncated");
 }
 
+// ---------------------------------------------------------------------------
+// M2: symbol identity fixtures
+// ---------------------------------------------------------------------------
+
+fn ref_pos(s: &Searcher, path: &str, name: &str) -> (i64, u32, u32) {
+    s.store()
+        .conn()
+        .query_row(
+            "SELECT r.file_id, r.line, r.col FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path=?1 AND r.name=?2 ORDER BY r.line, r.col LIMIT 1",
+            rusqlite::params![path, name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn same_named_static_functions_stay_distinct() {
+    let files = [
+        (
+            "a.c",
+            "static int helper(void) { return 1; }\nint a(void) { return helper(); }\n",
+        ),
+        (
+            "b.c",
+            "static int helper(void) { return 2; }\nint b(void) { return helper(); }\n",
+        ),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let n: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(DISTINCT s.id) FROM symbols s WHERE s.name='helper'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2, "static helpers in different files must not merge");
+
+    for path in ["a.c", "b.c"] {
+        let (fid, line, col) = ref_pos(&s, path, "helper");
+        let x = s.store().xref_at(fid, line, col).unwrap();
+        assert_eq!(
+            x.def.expect("resolved").path,
+            path,
+            "call in {path} must target its own file"
+        );
+    }
+}
+
+#[test]
+fn java_overloads_are_not_merged() {
+    let src =
+        "class Over {\n  int f(int x) { return x; }\n  int f(String y) { return y.length(); }\n}\n";
+    let (_root, _idx, s) = indexed(&[("Over.java", src)]);
+    let n: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM symbols WHERE name='f'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(n >= 2, "overloads must stay distinct, got {n}");
+}
+
+#[test]
+fn cpp_static_member_is_not_file_scoped() {
+    let src = "class Counter { static int count; };\nstatic int file_fn() { return 0; }\nnamespace { int anon_fn() { return 0; } }\n";
+    let (_root, _idx, s) = indexed(&[("a.cpp", src)]);
+    let key = |name: &str| -> String {
+        s.store()
+            .conn()
+            .query_row(
+                "SELECT key FROM symbols WHERE name=?1 LIMIT 1",
+                rusqlite::params![name],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(
+        !key("count").contains("a.cpp"),
+        "static member must not be file-scoped: {}",
+        key("count")
+    );
+    assert!(
+        key("file_fn").contains("a.cpp"),
+        "file-scope static must be file-scoped: {}",
+        key("file_fn")
+    );
+    assert!(
+        key("anon_fn").contains("a.cpp"),
+        "anonymous namespace must be file-scoped: {}",
+        key("anon_fn")
+    );
+}
+
+#[test]
+fn external_linkage_declaration_and_definition_merge() {
+    let files = [
+        ("a.h", "int shared_fn(int x);\n"),
+        (
+            "a.c",
+            "#include \"a.h\"\nint shared_fn(int x) { return x; }\n",
+        ),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let (n, locs): (i64, i64) = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(DISTINCT s.id), COUNT(l.id) FROM symbols s
+             JOIN symbol_locations l ON l.symbol_id=s.id WHERE s.name='shared_fn'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(n, 1, "external declaration+definition must merge");
+    assert_eq!(locs, 2, "both locations are kept");
+    let mut roles: Vec<String> = s
+        .store()
+        .conn()
+        .prepare(
+            "SELECT DISTINCT l.role FROM symbol_locations l
+             JOIN symbols s ON s.id=l.symbol_id WHERE s.name='shared_fn'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    roles.sort();
+    assert_eq!(roles, vec!["declaration", "definition"]);
+}
+
 #[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
