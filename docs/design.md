@@ -171,6 +171,8 @@ CREATE TABLE refs (
   enclosing_symbol_id INTEGER REFERENCES symbols(id),  -- 仅在能确定时回填
   resolution_status   TEXT NOT NULL DEFAULT 'unresolved'
     -- resolved | ambiguous | unresolved | unsupported
+  candidate_count     INTEGER,        -- 可得时的候选总数(可大于存储上限)
+  candidates_truncated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_refs_file ON refs(file_id);
 CREATE INDEX idx_refs_name ON refs(name);
@@ -205,11 +207,14 @@ CREATE TABLE includes (
 
 ### 5.3 符号 key
 
-- L1：`<lang>|<scope path>|<kind>|<name>`，可归一化时追加 `<signature-disambiguator>`。
-  - 同语言规则能证明 key 相同时才跨文件合并（如头文件声明与源文件定义）。
-  - 证据不足时为每个声明构造带位置/序号的区分 key（`#<line>:<col>`），让它们成为
-    多个候选；**绝不先合并再声称 ambiguous**。
-  - Java/C++ 重载在有签名证据前保留为多个候选。
+- L1：`<lang>|<scope path>|<kind>|<name>` + 消歧后缀。
+  - 项目级符号（external linkage）：可归一化时追加 `<signature-disambiguator>`；
+    只有同语言规则能证明 key 相同时才跨文件合并（如头文件声明与源文件定义）。
+  - local/internal-linkage 符号（static、匿名命名空间、函数内局部符号）：key 必须包含
+    规范化文件路径（或 file 作用域 id）与词法作用域，不能只靠名字+签名。
+  - 证据不足的声明：区分 key 至少包含 `file path + start_byte`（必要时再加 role/kind），
+    **不能只含行列**（行例会跨文件碰撞）。
+  - Java/C++ 重载在有签名证据前保留为多个候选；**绝不先合并再声称 ambiguous**。
 - L2：保留 SCIP 原 symbol 字符串。SCIP `local ...` 只在 Document 内唯一，导入时用
   document 作用域构造内部 key，同时保留原 symbol。SCIP 本身不保证 exact，精度由具体
   indexer 与导入元数据标记。
@@ -278,7 +283,7 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 | C | 同文件 static 函数定义 → 同文件调用；`#include "相对路径头"` 且头内唯一同名声明 | 头文件声明 + 多源文件定义 → ambiguous；include 不在索引 → unresolved；条件编译可见性未知 → ambiguous/unsupported |
 | C++ | 同上 + 类内方法与定义的 enclosing 匹配 | 重载、模板、宏展开 → ambiguous/unsupported |
 | Java | 同类、同 kind、唯一且**无重载/shadowing** 的字段/方法；同 package 且 import 精确到类 | 方法重载缺类型证据 → ambiguous；星号 import 同名多候选 → ambiguous |
-| Python | 同模块、唯一且**已排除 shadowing/rebinding** 的函数/类引用；`from x import y` 且 x.py 已索引且 y 唯一 | shadowing/rebinding（局部变量、参数、后续赋值）→ ambiguous；动态属性 `x.foo` → unsupported |
+| Python | 同模块、唯一且**已排除 shadowing/rebinding** 的函数/类引用；`from x import y` 且 x.py 已索引且 y 唯一 | 已确定遮蔽：按 §7.4 末段 resolved/unsupported；未实现的遮蔽解析 → unsupported；仅真正无法判定的动态 rebinding → ambiguous；动态属性 `x.foo` → unsupported |
 
 遮蔽语义已确定时：若已实现则 `resolved` 到局部符号，未实现则 `unsupported`，
 不故意返回 ambiguous。
@@ -292,7 +297,7 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 foo bar              隐式 AND 子串
 "foo bar"            短语
 /foo.*bar/           正则（Rust regex 方言；不支持的构造返回 400）
-file:\.h$            文件路径过滤（子串或正则）
+file:\.h$            路径过滤：未锚定 Rust regex（普通串即子串）
 -path:test/          排除路径
 lang:c++             语言过滤
 sym:main             符号名过滤（符号端点）
@@ -310,7 +315,7 @@ case:yes             大小写敏感
 ## 9. HTTP API v1（冻结契约）
 
 所有端点默认绑定 `127.0.0.1`。非法路径、绝对路径、`..` 一律拒绝（400）；不存在为 404。
-分页与所有 DB id 请求必须携带 `snapshot_id`；缺省仅表示“请求开始时解析 CURRENT”。
+首次请求可缺省 `snapshot_id`（表示请求开始时解析 CURRENT）；后续分页与 DB id 请求必须携带。
 snapshot_id 不匹配返回 409。
 
 ```
@@ -333,20 +338,22 @@ GET /api/v1/tree?path=&snapshot_id=&depth=1
 GET /api/v1/xref?path=&line=&character=&snapshot_id=
   → { snapshot_id, status, targets: [{ symbol_id, rank, confidence,
         name, kind, path, line, character }],
-      refs_endpoint }     status 取四态; 不再只有单个 definition.
+      candidate_count, candidates_truncated, refs_endpoint }
+  status 取四态; 不再只有单个 definition.
 
 GET /api/v1/symbols?name=&snapshot_id=&limit=&offset=
   → { snapshot_id, symbols: [...], next_offset }
 
 GET /api/v1/refs?symbol_id=&snapshot_id=&limit=&offset=
-  → { snapshot_id, references: [...], next_offset, complete }
+  → { snapshot_id, references: [{ path, line, character, kind,
+        resolution_status, confidence }], next_offset, complete }
 
 GET /api/v1/stats?snapshot_id=
   → { snapshot_id, generation, files, symbols, refs, indexed_files }
 ```
 
 schema v2 改造归属：content/doc_id/pack → M1；symbol/ref/enclosing → M2；API v1 → M3。
-【已验证】的旧实现使用 `/api/...` 与 1-based 字节列，且存在 §16 所列已知 P0。
+【原型现状】的旧实现使用 `/api/...` 与 1-based 字节列，且存在 §16 所列已知 P0。
 
 ## 10. 前端（Web UI）
 
@@ -388,7 +395,7 @@ schema v2 改造归属：content/doc_id/pack → M1；symbol/ref/enclosing → M
 | **M5** | SCIP importer | 仅 SCIP；Kythe 仅保留未来方向；`local` 按 document 限定；精度由 indexer 元数据决定 |
 | **M6** | 分布式分片、多版本、权限 | 后续 |
 
-## 13. 当前已验证能力与基准
+## 13. 原型现状与基准
 
 【原型链路已跑通】（有代码与测试，但存在 §16 已知 P0，尚未通过新的 correctness gate）：
 
@@ -406,7 +413,8 @@ schema v2 改造归属：content/doc_id/pack → M1；symbol/ref/enclosing → M
   9.28 万符号，53.8 万引用，trigram 10.9 MB，索引 17.4 s
   （解析 8.0s / 写库 4.6s / 名称解析 3.9s / trigram 0.8s）。
 - 查询（HTTP，暖缓存，7 次中位数）：`zmalloc` 3.6ms；`int` 2.2ms；
-  `/ae?sort\w+\(/` 84.4ms；`ab`（无 trigram，全扫描）2.3ms。
+  `/ae?sort\w+\(/` 84.4ms。
+  （`ab` 数据点已删除：旧实现可能走空候选，结果不正确，性能数据无效。）
 - **不能线性外推到 AOSP**（上亿行、数百万文件）。
 
 ## 14. 风险
