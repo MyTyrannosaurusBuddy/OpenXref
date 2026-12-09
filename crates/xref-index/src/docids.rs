@@ -42,7 +42,8 @@ impl DocIdAllocator {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA foreign_keys=ON;",
+             PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;",
         )?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self { conn })
@@ -72,7 +73,10 @@ impl DocIdAllocator {
                     .query_row("SELECT value FROM meta WHERE key='next_id'", [], |r| {
                         r.get(0)
                     })?;
-            let id = u32::try_from(next).context("doc id exhausted")?;
+            // IndexBuilder::doc_count() is `max_doc + 1` in u32, so
+            // u32::MAX itself cannot be assigned without overflowing it.
+            anyhow::ensure!(next < u32::MAX as i64, "doc id exhausted");
+            let id = next as u32;
             self.conn.execute(
                 "INSERT INTO docids(path, doc_id) VALUES(?1, ?2)",
                 params![path, next],
@@ -170,25 +174,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Prime the db so all threads open an existing file.
         DocIdAllocator::open(dir.path()).unwrap();
-        let handles: Vec<_> = (0..8)
-            .map(|t| {
-                let dir = dir.path().to_path_buf();
-                std::thread::spawn(move || {
-                    let mut a = DocIdAllocator::open(&dir).unwrap();
-                    (0..25)
-                        .map(|i| a.allocate(&format!("f{t}_{i}.c")).unwrap())
-                        .collect::<Vec<u32>>()
+        // Repeat to exercise lock contention beyond a single lucky run;
+        // busy_timeout bounds waiting.
+        for round in 0..3 {
+            let handles: Vec<_> = (0..8)
+                .map(|t| {
+                    let dir = dir.path().to_path_buf();
+                    std::thread::spawn(move || {
+                        let mut a = DocIdAllocator::open(&dir).unwrap();
+                        (0..25)
+                            .map(|i| a.allocate(&format!("f{round}_{t}_{i}.c")).unwrap())
+                            .collect::<Vec<u32>>()
+                    })
                 })
-            })
-            .collect();
-        let mut all: Vec<u32> = handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect();
-        all.sort_unstable();
-        let n = all.len();
-        all.dedup();
-        assert_eq!(all.len(), n, "doc ids must be unique");
+                .collect();
+            let mut all: Vec<u32> = handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect();
+            all.sort_unstable();
+            let n = all.len();
+            all.dedup();
+            assert_eq!(all.len(), n, "doc ids must be unique (round {round})");
+        }
     }
 
     #[test]
@@ -230,16 +238,17 @@ mod tests {
         a.conn
             .execute(
                 "UPDATE meta SET value=?1 WHERE key='next_id'",
-                params![u32::MAX as i64],
+                params![u32::MAX as i64 - 1],
             )
             .unwrap();
-        // The last usable id is u32::MAX.
-        assert_eq!(a.allocate("last.c").unwrap(), u32::MAX);
+        // The last usable id is u32::MAX - 1: IndexBuilder::doc_count() is
+        // max_doc + 1 in u32 and would overflow on u32::MAX.
+        assert_eq!(a.allocate("last.c").unwrap(), u32::MAX - 1);
         let err = a.allocate("beyond.c").unwrap_err().to_string();
         assert!(err.contains("exhausted"), "unexpected error: {err}");
         // No wraparound: the exhausted id is not handed out again.
-        assert_eq!(a.allocate("last.c").unwrap(), u32::MAX);
-        assert_eq!(a.allocated().unwrap(), u32::MAX as u64 + 1);
+        assert_eq!(a.allocate("last.c").unwrap(), u32::MAX - 1);
+        assert_eq!(a.allocated().unwrap(), u32::MAX as u64);
     }
 
     #[test]

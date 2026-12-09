@@ -509,6 +509,21 @@ mod tests {
     }
 
     #[test]
+    fn doc_id_near_u32_max_does_not_overflow() {
+        // The allocator never hands out u32::MAX; the last id is MAX-1 and
+        // doc_count() must stay representable.
+        let mut b = IndexBuilder::new();
+        b.add_doc(u32::MAX - 1, "hello world");
+        let data = b.build();
+        let idx = TrigramIndex::open(&data).unwrap();
+        assert_eq!(idx.doc_count(), u32::MAX);
+        assert_eq!(
+            idx.and_candidates(&trigram_bytes("hello")),
+            vec![u32::MAX - 1]
+        );
+    }
+
+    #[test]
     fn rejects_garbage() {
         assert!(matches!(
             TrigramIndex::open(b"nope"),
