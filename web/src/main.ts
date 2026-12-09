@@ -43,18 +43,21 @@ interface FileResponse {
   total_lines: number
   lines: string[]
 }
+interface TargetLocation {
+  path: string
+  start_line: number
+  start_character: number
+  end_line: number
+  end_character: number
+}
 interface Target {
   symbol_id: number
   rank: number
   confidence: string
   name: string
   kind: string
-  path: string
   role: string
-  start_line: number
-  start_character: number
-  end_line: number
-  end_character: number
+  location: TargetLocation | null
 }
 interface XrefResponse {
   snapshot_id: string
@@ -362,9 +365,12 @@ function renderXref(res: XrefResponse) {
     head.appendChild(el('div', 'xref-title', `Choose a target (${res.targets.length})`))
     for (const t of res.targets) {
       const b = el('button', 'xref-target')
+      const loc = t.location
+        ? `${t.location.path}:${t.location.start_line + 1}:${t.location.start_character + 1} · ${t.role}`
+        : 'external · no location'
       b.append(
         el('span', 'xref-name', `${t.kind} ${t.name}`),
-        el('span', 'xref-target-loc', `${t.path}:${t.start_line + 1}:${t.start_character + 1} · ${t.role}`),
+        el('span', 'xref-target-loc', loc),
       )
       b.onclick = () => void loadRefs(t.symbol_id, `${t.kind} ${t.name}`)
       head.appendChild(b)
@@ -375,9 +381,13 @@ function renderXref(res: XrefResponse) {
 
   const t = res.targets[0]
   head.append(el('div', 'xref-name', `${t.kind} ${t.name}`))
-  const loc = el('button', 'xref-loc', `${t.path}:${t.start_line + 1}:${t.start_character + 1}`)
-  loc.onclick = () => void openFile(t.path, t.start_line)
-  head.appendChild(loc)
+  if (t.location) {
+    const loc = el('button', 'xref-loc', `${t.location.path}:${t.location.start_line + 1}:${t.location.start_character + 1}`)
+    loc.onclick = () => void openFile(t.location!.path, t.location!.start_line)
+    head.appendChild(loc)
+  } else {
+    head.appendChild(el('div', 'xref-target-loc', 'external · no location'))
+  }
   xrefEl.appendChild(head)
   if (res.refs_for != null) void loadRefs(res.refs_for, '')
 }

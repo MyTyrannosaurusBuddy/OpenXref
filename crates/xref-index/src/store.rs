@@ -685,13 +685,15 @@ impl Store {
                         confidence: "heuristic".to_string(),
                         name: r.get(1)?,
                         kind: r.get(2)?,
-                        path: r.get(3)?,
-                        line: r.get(4)?,
-                        col: r.get(5)?,
-                        end_line: r.get(6)?,
-                        end_col: r.get(7)?,
-                        start_byte: r.get(8)?,
-                        end_byte: r.get(9)?,
+                        location: Some(XrefLocSpan {
+                            path: r.get(3)?,
+                            line: r.get(4)?,
+                            col: r.get(5)?,
+                            end_line: r.get(6)?,
+                            end_col: r.get(7)?,
+                            start_byte: r.get(8)?,
+                            end_byte: r.get(9)?,
+                        }),
                         role: r.get(10)?,
                     })
                 },
@@ -724,37 +726,61 @@ impl Store {
     }
 
     fn targets_for_ref(&self, ref_id: i64) -> Result<Vec<XrefTarget>> {
+        // LEFT JOIN: a placeholder symbol has no location and must still be
+        // returned as a target.
         let mut stmt = self.conn.prepare(
             "SELECT t.symbol_id, t.rank, t.confidence, s.name, s.kind,
                     f.path, l.line, l.col, l.end_line, l.end_col,
                     l.start_byte, l.end_byte, l.role
              FROM ref_targets t
              JOIN symbols s ON s.id = t.symbol_id
-             JOIN symbol_locations l ON l.id = (
+             LEFT JOIN symbol_locations l ON l.id = (
                  SELECT l2.id FROM symbol_locations l2 WHERE l2.symbol_id = s.id
                  ORDER BY CASE l2.role WHEN 'definition' THEN 0 ELSE 1 END, l2.id
                  LIMIT 1
              )
-             JOIN files f ON f.id = l.file_id
+             LEFT JOIN files f ON f.id = l.file_id
              WHERE t.ref_id=?1
              ORDER BY t.rank, t.symbol_id
              LIMIT 100",
         )?;
         let rows = stmt.query_map(params![ref_id], |r| {
+            let path: Option<String> = r.get(5)?;
+            let line: Option<u32> = r.get(6)?;
+            let col: Option<u32> = r.get(7)?;
+            let end_line: Option<u32> = r.get(8)?;
+            let end_col: Option<u32> = r.get(9)?;
+            let start_byte: Option<u32> = r.get(10)?;
+            let end_byte: Option<u32> = r.get(11)?;
+            // All-or-nothing: a partial row is treated as no location.
+            let location = match (path, line, col, end_line, end_col, start_byte, end_byte) {
+                (
+                    Some(path),
+                    Some(line),
+                    Some(col),
+                    Some(end_line),
+                    Some(end_col),
+                    Some(start_byte),
+                    Some(end_byte),
+                ) => Some(XrefLocSpan {
+                    path,
+                    line,
+                    col,
+                    end_line,
+                    end_col,
+                    start_byte,
+                    end_byte,
+                }),
+                _ => None,
+            };
             Ok(XrefTarget {
                 symbol_id: r.get(0)?,
                 rank: r.get(1)?,
                 confidence: r.get(2)?,
                 name: r.get(3)?,
                 kind: r.get(4)?,
-                path: r.get(5)?,
-                line: r.get(6)?,
-                col: r.get(7)?,
-                end_line: r.get(8)?,
-                end_col: r.get(9)?,
-                start_byte: r.get(10)?,
-                end_byte: r.get(11)?,
-                role: r.get(12)?,
+                location,
+                role: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1000,6 +1026,14 @@ pub struct XrefTarget {
     pub confidence: String,
     pub name: String,
     pub kind: String,
+    /// One optional location: either every field is present or none is.
+    /// External / placeholder symbols have no location.
+    pub location: Option<XrefLocSpan>,
+    pub role: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct XrefLocSpan {
     pub path: String,
     pub line: u32,
     pub col: u32,
@@ -1007,7 +1041,6 @@ pub struct XrefTarget {
     pub end_col: u32,
     pub start_byte: u32,
     pub end_byte: u32,
-    pub role: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1134,6 +1167,63 @@ mod tests {
             .unwrap();
         let rows = s.symbols_by_name().unwrap();
         assert_eq!(rows["f"].len(), 1);
+    }
+
+    #[test]
+    fn external_target_keeps_a_nullable_location() {
+        let (_d, mut s) = tmp_store();
+        let fid = s
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "a.c",
+                repo: None,
+                lang: "c",
+                size: 1,
+                mtime: 1,
+                hash: "h",
+                is_ascii: true,
+                content_pack: "gen-1",
+                content_offset: 0,
+                content_length: 1,
+            })
+            .unwrap();
+        // An external symbol has no local location.
+        let ext = s
+            .upsert_symbol(
+                "scip", "cxx ext#", "c", "ext", "class", None, None, None, None, "scip",
+            )
+            .unwrap();
+        let ref_id = s
+            .insert_ref(
+                fid,
+                0,
+                1,
+                1,
+                1,
+                1,
+                2,
+                "ext",
+                "reference",
+                None,
+                STATUS_UNRESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id,
+            symbol_id: ext,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+        let x = s.xref_at(fid, 1, 1).unwrap();
+        assert_eq!(x.targets.len(), 1);
+        assert_eq!(x.targets[0].name, "ext");
+        assert!(
+            x.targets[0].location.is_none(),
+            "external target must keep location=None"
+        );
     }
 
     #[test]

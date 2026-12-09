@@ -207,7 +207,7 @@ async fn xref_symbols_and_refs_report_utf16_positions() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["status"], "resolved");
-    assert_eq!(v["targets"][0]["start_character"], def_char);
+    assert_eq!(v["targets"][0]["location"]["start_character"], def_char);
 }
 
 #[tokio::test]

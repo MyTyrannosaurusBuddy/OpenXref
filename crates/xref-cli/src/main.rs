@@ -134,10 +134,16 @@ fn main() -> Result<()> {
             let x = s.store().xref_at(meta.id, line, col)?;
             println!("status: {}", x.status);
             for t in &x.targets {
-                println!(
-                    "target: {} {} at {}:{}:{} (rank {}, {})",
-                    t.kind, t.name, t.path, t.line, t.col, t.rank, t.confidence
-                );
+                match &t.location {
+                    Some(l) => println!(
+                        "target: {} {} at {}:{}:{} (rank {}, {})",
+                        t.kind, t.name, l.path, l.line, l.col, t.rank, t.confidence
+                    ),
+                    None => println!(
+                        "target: {} {} (external, no location) (rank {}, {})",
+                        t.kind, t.name, t.rank, t.confidence
+                    ),
+                }
             }
             if x.status == "resolved" {
                 let page = match x.targets.first() {

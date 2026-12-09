@@ -594,7 +594,10 @@ mod tests {
         // The resolved target is the one in util.h.
         let x = s.xref_at(main, 5, 3).unwrap();
         assert_eq!(x.status, STATUS_RESOLVED);
-        assert_eq!(x.targets[0].path, "src/util.h");
+        assert_eq!(
+            x.targets[0].location.as_ref().map(|l| l.path.as_str()),
+            Some("src/util.h")
+        );
     }
 
     #[test]
@@ -633,8 +636,9 @@ mod tests {
         resolve(&mut s).unwrap();
         let x = s.xref_at(main, 20, 3).unwrap();
         let d = &x.targets[0];
-        assert_eq!(d.path, "src/main.c");
-        assert_eq!(d.line, 10);
+        let loc = d.location.as_ref().expect("definition location");
+        assert_eq!(loc.path, "src/main.c");
+        assert_eq!(loc.line, 10);
     }
 
     #[test]

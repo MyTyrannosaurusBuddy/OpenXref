@@ -255,10 +255,10 @@ fn indexes_fixture_and_supports_search_and_xref() {
     let x = searcher.store().xref_at(fid, line, col).unwrap();
     assert!(!x.targets.is_empty(), "definition resolved");
     let def = &x.targets[0];
+    let def_path = def.location.as_ref().map(|l| l.path.as_str());
     assert!(
-        def.path == "src/util.h" || def.path == "src/util.c",
-        "def path: {}",
-        def.path
+        def_path == Some("src/util.h") || def_path == Some("src/util.c"),
+        "def path: {def_path:?}"
     );
     assert!(x.via_ref);
 }
@@ -385,7 +385,8 @@ fn same_named_static_functions_stay_distinct() {
         let (fid, line, col) = ref_pos(&s, path, "helper");
         let x = s.store().xref_at(fid, line, col).unwrap();
         assert_eq!(
-            x.targets[0].path, path,
+            x.targets[0].location.as_ref().map(|l| l.path.as_str()),
+            Some(path),
             "call in {path} must target its own file"
         );
     }
@@ -931,7 +932,7 @@ fn rebuild_keeps_search_and_xref_results_equivalent() {
         "int caller(void) { return needle(); }\n",
     );
 
-    type Xref = (String, Vec<(String, String, u32, String)>);
+    type Xref = (String, Vec<(String, Option<String>, Option<u32>, String)>);
     let snapshot = |s: &Searcher| -> (Vec<(String, u32, u32)>, Xref) {
         let out = s.search(&parse_query("needle"), 100).unwrap();
         let search = out
@@ -944,7 +945,15 @@ fn rebuild_keeps_search_and_xref_results_equivalent() {
         let targets = x
             .targets
             .iter()
-            .map(|t| (t.name.clone(), t.path.clone(), t.line, t.role.clone()))
+            .map(|t| {
+                let loc = t.location.as_ref();
+                (
+                    t.name.clone(),
+                    loc.map(|l| l.path.clone()),
+                    loc.map(|l| l.line),
+                    t.role.clone(),
+                )
+            })
             .collect::<Vec<_>>();
         (search, (x.status, targets))
     };

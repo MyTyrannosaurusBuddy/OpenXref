@@ -372,14 +372,24 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut targets: Vec<Value> = Vec::new();
     for t in &x.targets {
-        let text = file_text(searcher, &mut cache, &t.path)?;
-        let (sl, sc) = byte_to_utf16_position(text, t.start_byte as usize);
-        let (el, ec) = byte_to_utf16_position(text, t.end_byte as usize);
+        let location = match &t.location {
+            Some(l) => {
+                let text = file_text(searcher, &mut cache, &l.path)?;
+                let (sl, sc) = byte_to_utf16_position(text, l.start_byte as usize);
+                let (el, ec) = byte_to_utf16_position(text, l.end_byte as usize);
+                Some(json!({
+                    "path": l.path,
+                    "start_byte": l.start_byte, "end_byte": l.end_byte,
+                    "start_line": sl, "start_character": sc,
+                    "end_line": el, "end_character": ec,
+                }))
+            }
+            None => None,
+        };
         targets.push(json!({
             "symbol_id": t.symbol_id, "rank": t.rank, "confidence": t.confidence,
-            "name": t.name, "kind": t.kind, "path": t.path, "role": t.role,
-            "start_byte": t.start_byte, "end_byte": t.end_byte,
-            "start_line": sl, "start_character": sc, "end_line": el, "end_character": ec,
+            "name": t.name, "kind": t.kind, "role": t.role,
+            "location": location,
         }));
     }
     Ok(Json(json!({
