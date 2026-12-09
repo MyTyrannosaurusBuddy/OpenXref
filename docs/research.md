@@ -78,9 +78,9 @@ AOSP 官方代码搜索站。公开可观察到的能力：
 | ripgrep | 不建索引 | 零成本 | O(代码量)，大库上无法交互式 |
 
 **结论**：trigram 倒排是代码检索的最佳平衡点：
-- 任意子串查询可分解为 trigram 的 AND/OR；
-- 正则先提取必要 trigram 字面量做预过滤，再用正则引擎验证；
-- 追加索引只需处理新增文件，天然支持增量。
+- ≥3 字节且能提取必要条件的模式可预过滤为 trigram 的 AND/OR；其余模式全扫描；
+- 正则先提取必要 trigram 字面量做预过滤，最终仍用正则引擎按原语义验证；
+- 新增文件可追加；修改/删除必须失效旧 posting（tombstone/合并），不是天然增量。
 
 MVP 决策（评审后冻结）：文本索引自研 trigram，但 M1 只做**不可变全量快照 + 原子发布**（generation 目录 + `CURRENT` 指针），单 segment、只读 mmap；不做 segment 在线合并、增量、分片。SQLite 只存元数据与符号图。
 
@@ -93,16 +93,16 @@ MVP 决策（评审后冻结）：文本索引自研 trigram，但 M1 只做**�
 | PostgreSQL | 服务化、并发好 | 运维重、部署复杂 |
 | 自定义 mmap 列存 | 读性能最佳、内存映射 | 开发成本高，适合后期优化 |
 
-**结论**：MVP 用 SQLite（WAL）+ 自研 trigram 表；规模验证后再评估 mmap 列存。
+**结论**：元数据用 SQLite（WAL）；文本索引为自研不可变 mmap trigram 快照（M1 冻结），不保留双实现。
 
 ## 4. AOSP 的特殊性
 
 1. **多仓库**：`.repo/manifest.xml` 描述数百个 git 项目，需要路径→仓库映射；
    交叉引用必须跨仓库。
 2. **规模**：完整检出 100GB 量级，文件数百万，代码十亿行量级。必须：
-   - 增量索引（按文件 hash/mtime）；
+   - 增量索引（默认内容 hash；显式快速模式才用 size+mtime）；
    - 索引与查询分离，可水平分片；
-   - 查询走倒排索引，不能全量扫描。
+   - 查询走倒排索引；无法提取必要条件的模式允许明确标记的全扫描/降级，不能错误返回空集。
 3. **多语言**：C/C++、Java、Kotlin、Python、Go、Rust、Shell、Make/Blueprint 等。
 4. **构建信息可得**：Soong 可生成 `compile_commands.json`（C/C++ 精确索引），
    Java/Kotlin 可用 soong 的 javac 参数构造 classpath（SCIP-java 需要）。
@@ -131,10 +131,11 @@ MVP 决策（评审后冻结）：文本索引自研 trigram，但 M1 只做**�
    - L1：语法层（tree-sitter）覆盖常见语言，启发式名称解析；
    - L2：语义层（SCIP/Kythe/clangd）按需导入，覆盖关键项目。
 2. **不自造完整 Kythe**：兼容其数据模型思路即可，L2 直接支持导入 SCIP
-   （生态更活跃）并保留 Kythe 导入器。
+   （生态更活跃）；Kythe 仅保留为未来方向。
 3. **检索层自研 trigram**（Rust），参考 Zoekt 的设计而非依赖它（Go 工具链且
    分片运维复杂）。
-4. **存储从 SQLite 起步**，接口抽象，保留迁移到 mmap 列存的可能。
+4. **元数据存 SQLite**；文本索引为自研不可变 mmap trigram 快照（M1 冻结），
+   接口抽象但不保留双实现。
 5. **UI 必须是一等公民**：AOSP 的“惊艳”很大程度来自交互（高亮、跳转、引用计数、
    文件树、快捷键）。
 

@@ -10,7 +10,7 @@
 
 ### 目标
 
-1. **检索**：子串、正则、布尔查询、字段过滤（`file:` `lang:` `path:`），大库低延迟。
+1. **检索**：子串、正则、隐式 AND 与路径否定、字段过滤（`file:` `lang:` `path:`），大库低延迟。（M1 不提供 OR/NOT 语法）
 2. **交叉引用**：符号定义/候选/引用可跨文件跨仓库跳转，候选集显式可见。
 3. **代码浏览**：文件树、语法高亮、xref 面板。
 4. **增量索引**： correctness-first，见 §11。
@@ -21,7 +21,7 @@
 
 - 不做在线代码编辑、不做代码评审（Gerrit 的职责）。
 - 不做跨版本 diff/blame 的完整实现（先留接口）。
-- 不在本机环境里跑完整 AOSP 构建（没有 AOSP 源码树，验证用开源仓库 + 基准外推）。
+- 不在本机环境里跑完整 AOSP 构建（没有 AOSP 源码树；验证用开源仓库实测并报告，不外推 AOSP）。
 - 不做 IDE 协议（LSP）服务端。
 - 不做权限、多租户、分布式 fan-out（M6 之后）。
 
@@ -57,7 +57,7 @@
 
 | 层 | 来源 | 覆盖 | 精度 | 成本 |
 |---|---|---|---|---|
-| L0 文本 | 所有文件 | 100% | 子串/正则 | 低 |
+| L0 文本 | 所有通过过滤的文本文件 | 被索引文件 | 子串/正则 | 低 |
 | L1 语法 | tree-sitter | 常见语言 | 启发式名称解析，四态显式 | 中 |
 | L2 语义 | SCIP 导入（Kythe 为未来方向） | 按项目导入 | 由 indexer 元数据决定 | 高 |
 
@@ -87,7 +87,8 @@ generations/<gen-id>/
                     # files/symbols/refs 计数, segments[], content 元信息
   index.sqlite      # 元数据与符号图
   seg-0000.xtg      # trigram 倒排 segment
-  content.bin       # 原始文件字节 pack
+  content.bin       # 原始文件字节 pack; 逻辑 pack id "content.bin" 由
+                    # manifest 映射到实际 generation/pack
 ```
 
 - **发布**：在临时目录完成全部写入 → SQLite checkpoint/close → manifest 校验 →
@@ -96,8 +97,9 @@ generations/<gen-id>/
   同一 snapshot 内 offset 分页稳定；换 snapshot 后 offset 不保证。
 - **内容一致性**：候选正则验证与 file API **只读 content.bin**，不读可变工作树。
   索引发布后源码树被修改不影响已发布 snapshot。
-- **单 shard（M1）**：posting 中的 u32 是 generation 内 doc_id；SQLite `files` 保存
-  doc_id ↔ file 映射。分片与 fan-out 属 M6，不提前实现。
+- **单 shard（M1）**：posting 中的 u32 是 generation 内 doc_id；SQLite `files.doc_id`
+  保存该映射（单 shard 内唯一、不复用），`files.content_pack` 标识内容所属 pack。
+  分片与 fan-out 属 M6，不提前实现。
 - **M1 内容策略**：全量复制进 content.bin；不做压缩/CAS/跨代去重。M4 允许 unchanged
   文件引用旧 pack 中的区间。
 
@@ -116,14 +118,16 @@ generations/<gen-id>/
 ```sql
 CREATE TABLE files (
   id             INTEGER PRIMARY KEY,
+  doc_id         INTEGER NOT NULL UNIQUE, -- trigram posting 中的 u32 doc id
   path           TEXT NOT NULL,          -- 原始大小写, '/' 分隔
-  path_key       TEXT NOT NULL UNIQUE,   -- 查找键: Linux 区分大小写; Windows/macOS 折叠
+  path_key       TEXT NOT NULL UNIQUE,   -- 查找键: 按实际文件系统配置折叠或不折叠
   repo           TEXT,
   lang           TEXT NOT NULL,
   size           INTEGER NOT NULL,
   mtime          INTEGER NOT NULL,
   hash           TEXT NOT NULL,
-  content_offset INTEGER NOT NULL,      -- content.bin 内偏移
+  content_pack   TEXT NOT NULL,          -- M1 固定 'content.bin'; M4 可引用旧 pack
+  content_offset INTEGER NOT NULL,      -- pack 内偏移
   content_length INTEGER NOT NULL,
   indexed_at     INTEGER NOT NULL
 );
@@ -201,9 +205,11 @@ CREATE TABLE includes (
 
 ### 5.3 符号 key
 
-- L1：`<lang>|<scope path>|<kind>|<name>`，语言相关启发式；同语言规则能证明 key 相同时
-  才跨文件合并（如头文件声明与源文件定义）。Java 重载在缺类型/签名证据时**不合并为
-  一个确定目标**，而是保留为多个候选（ambiguous）。
+- L1：`<lang>|<scope path>|<kind>|<name>`，可归一化时追加 `<signature-disambiguator>`。
+  - 同语言规则能证明 key 相同时才跨文件合并（如头文件声明与源文件定义）。
+  - 证据不足时为每个声明构造带位置/序号的区分 key（`#<line>:<col>`），让它们成为
+    多个候选；**绝不先合并再声称 ambiguous**。
+  - Java/C++ 重载在有签名证据前保留为多个候选。
 - L2：保留 SCIP 原 symbol 字符串。SCIP `local ...` 只在 Document 内唯一，导入时用
   document 作用域构造内部 key，同时保留原 symbol。SCIP 本身不保证 exact，精度由具体
   indexer 与导入元数据标记。
@@ -271,8 +277,11 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 |---|---|---|
 | C | 同文件 static 函数定义 → 同文件调用；`#include "相对路径头"` 且头内唯一同名声明 | 头文件声明 + 多源文件定义 → ambiguous；include 不在索引 → unresolved；条件编译可见性未知 → ambiguous/unsupported |
 | C++ | 同上 + 类内方法与定义的 enclosing 匹配 | 重载、模板、宏展开 → ambiguous/unsupported |
-| Java | 同类字段/方法；同 package 且 import 精确到类 | 方法重载缺类型证据 → ambiguous；星号 import 同名多候选 → ambiguous |
-| Python | 同模块函数/类引用；`from x import y` 且 x.py 已索引且 y 唯一 | shadowing/rebinding（局部变量、参数、后续赋值）→ ambiguous；动态属性 `x.foo` → unsupported |
+| Java | 同类、同 kind、唯一且**无重载/shadowing** 的字段/方法；同 package 且 import 精确到类 | 方法重载缺类型证据 → ambiguous；星号 import 同名多候选 → ambiguous |
+| Python | 同模块、唯一且**已排除 shadowing/rebinding** 的函数/类引用；`from x import y` 且 x.py 已索引且 y 唯一 | shadowing/rebinding（局部变量、参数、后续赋值）→ ambiguous；动态属性 `x.foo` → unsupported |
+
+遮蔽语义已确定时：若已实现则 `resolved` 到局部符号，未实现则 `unsupported`，
+不故意返回 ambiguous。
 
 其它必须覆盖的测试：一个符号多个声明位置、嵌套 enclosing、新增定义使旧“唯一”解析失效、
 同尺寸同 mtime 文件改写。
@@ -282,7 +291,7 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 ```
 foo bar              隐式 AND 子串
 "foo bar"            短语
-/foo.*bar/           正则（Rust regex 方言；不支持的构造降级为字面量并标记）
+/foo.*bar/           正则（Rust regex 方言；不支持的构造返回 400）
 file:\.h$            文件路径过滤（子串或正则）
 -path:test/          排除路径
 lang:c++             语言过滤
@@ -290,16 +299,22 @@ sym:main             符号名过滤（符号端点）
 case:yes             大小写敏感
 ```
 
-解析为 AST：`And([Substr("foo"), Substr("bar"), FileFilter(...)])`。
-无可用 trigram、长度 <3、宽泛正则必须允许全扫描或返回 `broad_query` 标记，
-**不得错误返回空集**。
+- 布尔能力如实为：隐式 AND + `-path:` 否定；M1 不提供 OR/NOT 语法。
+- 不支持的 regex 构造（look-around、backreference 等）直接返回 400，**不降级为字面量**。
+- gram 定义为连续 3 个 UTF-8 字节的定长编码；模式长度 <3 字节时回退全扫描。
+- 默认大小写不敏感；无法安全构造必要 gram（如非 ASCII 折叠）时扩大候选或全扫描，
+  最终验证始终执行原正则并遵循其 case 语义。
+- 无可用 trigram、宽泛正则：允许全扫描或返回 `broad_query` 标记，
+  **不得错误返回空集**。
 
 ## 9. HTTP API v1（冻结契约）
 
 所有端点默认绑定 `127.0.0.1`。非法路径、绝对路径、`..` 一律拒绝（400）；不存在为 404。
+分页与所有 DB id 请求必须携带 `snapshot_id`；缺省仅表示“请求开始时解析 CURRENT”。
+snapshot_id 不匹配返回 409。
 
 ```
-GET /api/v1/search?q=&limit=&offset=
+GET /api/v1/search?q=&snapshot_id=&limit=&offset=
   → { snapshot_id, hits: [{ path, start_byte, end_byte,
         start_line, start_character, end_line, end_character, text, kind }],
       next_offset, complete, truncated, candidate_files, scanned_files,
@@ -308,28 +323,30 @@ GET /api/v1/search?q=&limit=&offset=
   total 省略或为 null. offset 仅在同一 snapshot 内稳定.
   超时或全扫描预算耗尽: complete=false / truncated=true, 不得伪装成完整空结果.
 
-GET /api/v1/file?path=&start_line=&end_line=
+GET /api/v1/file?path=&snapshot_id=&start_line=&end_line=
   → { snapshot_id, path, lang, encoding, start_line, lines: [...] }
   有界行范围(服务端上限), 不默认返回任意超大文件.
 
-GET /api/v1/tree?path=&depth=1
+GET /api/v1/tree?path=&snapshot_id=&depth=1
   → { snapshot_id, entries: [{ path, dir, lang }] }    每层懒加载, depth 有上限.
 
-GET /api/v1/xref?path=&line=&character=
-  → { snapshot_id, definition: {...} | null, references: [...], via_reference }
+GET /api/v1/xref?path=&line=&character=&snapshot_id=
+  → { snapshot_id, status, targets: [{ symbol_id, rank, confidence,
+        name, kind, path, line, character }],
+      refs_endpoint }     status 取四态; 不再只有单个 definition.
 
-GET /api/v1/symbols?name=&limit=
-  → { snapshot_id, symbols: [...] }
+GET /api/v1/symbols?name=&snapshot_id=&limit=&offset=
+  → { snapshot_id, symbols: [...], next_offset }
 
-GET /api/v1/symbols/{id}/refs?limit=&offset=
+GET /api/v1/refs?symbol_id=&snapshot_id=&limit=&offset=
   → { snapshot_id, references: [...], next_offset, complete }
 
-GET /api/v1/stats
+GET /api/v1/stats?snapshot_id=
   → { snapshot_id, generation, files, symbols, refs, indexed_files }
 ```
 
-【已验证】的旧实现使用 `/api/...` 与 1-based 字节列；按本契约的 v1 改造与前端适配
-属于 M3 的后续代码工作，不在本次文档验收范围内。
+schema v2 改造归属：content/doc_id/pack → M1；symbol/ref/enclosing → M2；API v1 → M3。
+【已验证】的旧实现使用 `/api/...` 与 1-based 字节列，且存在 §16 所列已知 P0。
 
 ## 10. 前端（Web UI）
 
@@ -341,10 +358,14 @@ GET /api/v1/stats
 
 ## 11. 规模、增量与多版本
 
-- **M4 correctness-first 增量（冻结）**：只对 dirty files 复用发现、解析与事实提取；
-  **全局 resolution 默认重跑**。按名称失效/依赖闭包只有在对拍测试证明等价后才作为优化。
+- **M4 correctness-first 增量（冻结）**：只对 dirty files 重新发现、读取、解析与事实提取；
+  **unchanged files 复用文件级事实**；全局 resolution 默认重跑。按名称失效/依赖闭包只有在对拍
+  测试证明等价后才作为优化。
 - 修改、删除、重命名必须使旧 posting、locations、refs/targets 同步失效；
   generation 内 SQLite 与 trigram 一致后才发布。
+- **旧 posting 失效（M4 开放设计）**：推荐 delta segment + 变更/删除 tombstone，
+  查询按 doc 的最新 segment/tombstone 过滤，并与 SQLite 同代发布；该格式定稿前，
+  不声称修改/删除已可正确增量。
 - 变更检测默认严格模式用内容 hash；`size+mtime` 只是显式快速模式，并有
   “同尺寸同 mtime 改写”的测试。
 - 撤回“1000 文件 <2s”的指标：在明确是否包含发现、全局重解析和发布之前不再承诺。
@@ -369,14 +390,14 @@ GET /api/v1/stats
 
 ## 13. 当前已验证能力与基准
 
-【已验证】（有代码与测试，2026-12）：
+【原型链路已跑通】（有代码与测试，但存在 §16 已知 P0，尚未通过新的 correctness gate）：
 
 - trigram 索引与查询（子串/正则/字段过滤）、查询语言解析。
 - tree-sitter 解析：C、C++、Java、Python、JS/TS、Rust。
-- SQLite 符号/引用存储（当前实现为评审前版本，含 edges 表与旧坐标；v2 改造见 §12 M3）。
+- SQLite 符号/引用存储（当前实现为评审前版本，含 edges 表与旧坐标；v2 改造见 §16.7）。
 - 启发式名称解析（同文件 → include 可达 → 同目录 → 全局唯一；无证据时 ambiguous）。
 - axum 服务与 Web UI 端到端（搜索 → 打开文件 → 点击标识符 → 定义/引用面板）。
-- 36 个 Rust 测试通过，clippy 零警告。
+- 36 个 Rust 测试通过，clippy 零警告（工程健康，不构成搜索结果正确性的证明）。
 
 初步基准（开发机，**非 AOSP 验证**）：
 
@@ -393,10 +414,10 @@ GET /api/v1/stats
 | 风险 | 缓解 |
 |---|---|
 | 语法级名称解析精度有限（重载、宏、模板、shadowing） | 四态 + 候选集显式；L2 用 SCIP 精确化 |
-| AOSP 全量规模验证需要代码与时间 | 用开源仓库测吞吐并外推；分片设计预留 |
+| AOSP 全量规模验证需要代码与时间 | 用开源仓库实测并报告，不外推 AOSP；分片设计预留 |
 | Windows 路径大小写/编码 | 保留原始路径；查找键按文件系统配置；UTF-8 存储 |
 | SQLite 大库写入吞吐 | 批量事务、WAL、按分片拆库 |
-| tree-sitter grammar 质量参差 | 语���插件化；缺失语言退回 L0 |
+| tree-sitter grammar 质量参差 | 语言插件化；缺失语言退回 L0 |
 | 多版本索引存储膨胀 | content pack 跨代引用 + 快照引用计数（M4/M6） |
 | 不可变快照与工作树漂移 | content.bin 作为唯一读取源（§4） |
 
@@ -408,3 +429,52 @@ GET /api/v1/stats
 2. content pack 的压缩与 CAS 去重形式——M4。
 3. SCIP importer 的 document 键细节——M5。
 4. 分布式分片与多版本的存储形态——M6。
+
+## 16. 正确性 gate、安全与资源约束（最终补充）
+
+### 16.1 搜索正确性 gate（M1 必过）
+
+- Candidate Planner 基于 `regex-syntax` HIR，生成保守的 `All/None/Gram/And/Or`：
+  - `All` 在 AND 中是单位元、在 OR 中吸收；任何无法证明必要的约束一律返回 `All`。
+  - `None` 表示可证明不匹配。
+- Exact Evaluator 必须先验证**完整查询 AST**，再收集高亮；不能只验证单个 pattern。
+- 回归 fixture（必须）：
+  1. `ab`：literal 非空但 gram 为空 → 全扫描，不能返回空集。
+  2. `abcdef|xy`：`xy` 分支没有字面量 → 不得被 `abcdef` 错约束。
+  3. `foo abcd`：文件必须同时匹配两个 pattern，不能只匹配其一。
+- 随机小语料对全扫描 oracle 做差分测试（同一文件集合、同一 regex/大小写语义）。
+
+### 16.2 符号身份（M2 必过）
+
+- 两个不同 C 文件的同名同签名 static 函数必须保持不同 SymbolId，各自调用解析到本文件。
+- 声明位置默认独立，只有证据充分才合并。
+
+### 16.3 候选截断
+
+- 允许有界存储，但必须提供 `candidate_count`（可得时）与 `candidates_truncated=true`；
+  状态只能是 `ambiguous`；API/UI 不得声称展示全部候选，不得升级为 resolved/heuristic 单跳。
+
+### 16.4 M3 安全边界
+
+- file/tree/xref 仅允许 snapshot 中明确收录的文件；未收录一律 404。
+- content pack 是唯一内容源。
+- 默认不启用 CORS；跨源访问只能显式 allowlist。loopback 不能代替授权边界。
+- 保留请求大小、分页与查询预算限制。
+
+### 16.5 M3 并发与加载路径
+
+- 不可变 snapshot 可被只读请求共享；不得用全局互斥锁串行化所有搜索/SQLite。
+- 阻塞/CPU 工作进入有并发上限的 blocking worker；SQLite 使用与 worker 匹配的只读连接。
+- trigram 完整性与 range 校验在 snapshot 加载时做一次，不在每次查询重扫全 gram 表。
+- 在线热切换可在 M4 实现，不要求 ArcSwap 等具体 crate。
+
+### 16.6 资源红线（规模验收前）
+
+- 索引管道必须有界队列/批次与可配置内存预算。
+- posting 构建超预算时采用外部排序/分段写出。
+- 记录峰值 RSS。
+- 本轮不承诺 delta 压缩、位置 trigram、字符串字典或特定 compaction 策略。
+
+### 16.7 v2 改造归属
+
+content/doc_id/pack → M1；symbol/ref/enclosing → M2；API v1 → M3。
