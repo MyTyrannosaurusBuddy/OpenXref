@@ -810,6 +810,28 @@ fn repo_manifest_attributes_files_to_projects() {
 }
 
 #[test]
+fn broken_manifest_fails_the_build() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int f(void) { return 0; }\n");
+    // Missing include: a manifest exists but cannot be parsed.
+    write(
+        root.path(),
+        ".repo/manifest.xml",
+        r#"<manifest><include name="missing.xml"/></manifest>"#,
+    );
+    assert!(build_index(&IndexOptions::new(root.path(), idx.path())).is_err());
+
+    // Invalid XML fails too.
+    write(root.path(), ".repo/manifest.xml", "<manifest><project");
+    assert!(build_index(&IndexOptions::new(root.path(), idx.path())).is_err());
+
+    // No manifest at all is fine.
+    std::fs::remove_dir_all(root.path().join(".repo")).unwrap();
+    assert!(build_index(&IndexOptions::new(root.path(), idx.path())).is_ok());
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;

@@ -340,8 +340,9 @@ fn capture_files(
     let mut writer = std::io::BufWriter::new(fs::File::create(pack_path)?);
     let mut inputs = Vec::new();
     let mut offset: u64 = 0;
-    // AOSP repo checkout: attribute files to their git project.
-    let projects = crate::repo::load_projects(root).unwrap_or_default();
+    // AOSP repo checkout: attribute files to their git project. A missing
+    // manifest yields an empty map; a present but broken one fails the build.
+    let projects = crate::repo::load_projects(root)?;
     for abs in discovered {
         let Ok(meta) = fs::metadata(abs) else {
             continue;
