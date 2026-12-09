@@ -1,6 +1,7 @@
 //! xref-index: indexing pipeline, storage and search over an indexed tree.
 
 pub mod pipeline;
+pub mod repo;
 pub mod resolver;
 pub mod search;
 pub mod store;

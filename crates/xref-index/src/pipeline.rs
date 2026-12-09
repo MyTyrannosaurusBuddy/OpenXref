@@ -60,6 +60,7 @@ pub struct IndexReport {
 #[derive(Debug, Clone)]
 struct FileInput {
     rel: String,
+    repo: Option<String>,
     lang: Language,
     size: u64,
     mtime: i64,
@@ -179,7 +180,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         let fid = store.insert_file(&FileInsert {
             doc_id: i as u32,
             path: &inp.rel,
-            repo: None,
+            repo: inp.repo.as_deref(),
             lang: inp.lang.name(),
             size: inp.size,
             mtime: inp.mtime,
@@ -339,6 +340,8 @@ fn capture_files(
     let mut writer = std::io::BufWriter::new(fs::File::create(pack_path)?);
     let mut inputs = Vec::new();
     let mut offset: u64 = 0;
+    // AOSP repo checkout: attribute files to their git project.
+    let projects = crate::repo::load_projects(root).unwrap_or_default();
     for abs in discovered {
         let Ok(meta) = fs::metadata(abs) else {
             continue;
@@ -369,6 +372,7 @@ fn capture_files(
             .unwrap_or(0);
         inputs.push(FileInput {
             lang: detect(Path::new(&rel)),
+            repo: crate::repo::project_for(&projects, &rel).map(|s| s.to_string()),
             rel,
             // Actual captured length, not meta.len(): the file may change
             // between metadata() and read().

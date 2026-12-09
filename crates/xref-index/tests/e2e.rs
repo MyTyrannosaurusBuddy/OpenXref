@@ -779,6 +779,37 @@ fn pool_does_not_serialize_work() {
 }
 
 #[test]
+fn repo_manifest_attributes_files_to_projects() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        ".repo/manifest.xml",
+        r#"<manifest><project name="proj/a" path="a"/></manifest>"#,
+    );
+    write(root.path(), "a/src/x.c", "int f(void) { return 0; }\n");
+    write(root.path(), "other/y.c", "int g(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows: Vec<(String, Option<String>)> = s
+        .store()
+        .conn()
+        .prepare("SELECT path, repo FROM files ORDER BY path")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("a/src/x.c".to_string(), Some("proj/a".to_string())),
+            ("other/y.c".to_string(), None),
+        ]
+    );
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
