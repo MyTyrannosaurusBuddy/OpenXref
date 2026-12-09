@@ -371,6 +371,22 @@ fn stored_hash_matches_content_pack() {
 }
 
 #[test]
+fn truncated_content_pack_fails_to_open() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.txt", "hello\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let gen = idx.path().join("generations").join(current.trim());
+    let pack = gen.join("content.bin");
+    let data = fs::read(&pack).unwrap();
+    assert!(data.len() > 1);
+    // One byte short: recorded ranges no longer fit.
+    fs::write(&pack, &data[..data.len() - 1]).unwrap();
+    assert!(Searcher::open(root.path(), idx.path()).is_err());
+}
+
+#[test]
 fn corrupt_generation_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

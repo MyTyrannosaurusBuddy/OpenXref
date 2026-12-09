@@ -93,6 +93,42 @@ impl Searcher {
         let metas = store.all_files()?;
         let doc_to_file: HashMap<u32, i64> = metas.iter().map(|f| (f.doc_id, f.id)).collect();
         let files: HashMap<i64, FileMeta> = metas.into_iter().map(|f| (f.id, f)).collect();
+        for meta in files.values() {
+            let pack = content.get(&meta.content_pack).with_context(|| {
+                format!(
+                    "missing content pack '{}' for {}",
+                    meta.content_pack, meta.path
+                )
+            })?;
+            let end = meta
+                .content_offset
+                .checked_add(meta.content_length)
+                .with_context(|| {
+                    format!(
+                        "content range overflow for {} (pack '{}')",
+                        meta.path, meta.content_pack
+                    )
+                })?;
+            if end > pack.len() as u64 {
+                anyhow::bail!(
+                    "content range out of bounds for {} in pack '{}': {}..{} > {}",
+                    meta.path,
+                    meta.content_pack,
+                    meta.content_offset,
+                    end,
+                    pack.len()
+                );
+            }
+            if meta.size != meta.content_length {
+                anyhow::bail!(
+                    "content length mismatch for {} in pack '{}': size {} != range {}",
+                    meta.path,
+                    meta.content_pack,
+                    meta.size,
+                    meta.content_length
+                );
+            }
+        }
         Ok(Self {
             store,
             segments,

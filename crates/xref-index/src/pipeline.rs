@@ -74,8 +74,23 @@ struct FileWork {
     parsed: ParsedFile,
 }
 
-pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
-    let start = Instant::now();
+/// A captured tree: the content pack is written and immutable from here on.
+/// Splitting capture from analysis lets tests (and future incremental builds)
+/// mutate the working tree without affecting the build.
+pub(crate) struct CapturedTree {
+    root: PathBuf,
+    out_dir: PathBuf,
+    gen_dir: PathBuf,
+    gen_id: String,
+    content_name: &'static str,
+    inputs: Vec<FileInput>,
+    discovered_count: usize,
+    started: Instant,
+}
+
+/// Phase 1: read every file exactly once into the content pack.
+pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
+    let started = Instant::now();
     let root = opts.root.canonicalize().context("canonicalize root")?;
     if !root.is_dir() {
         anyhow::bail!("root is not a directory: {}", root.display());
@@ -91,11 +106,40 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
 
     // 2. Capture each file exactly once into the immutable content pack.
     let content_name = "content.bin";
-    let content_path = gen_dir.join(content_name);
-    let inputs = capture_files(&root, &discovered, opts.max_file_size, &content_path)?;
+    let inputs = capture_files(
+        &root,
+        &discovered,
+        opts.max_file_size,
+        &gen_dir.join(content_name),
+    )?;
     if inputs.is_empty() {
         anyhow::bail!("no indexable files under {}", root.display());
     }
+    Ok(CapturedTree {
+        root,
+        out_dir: opts.out_dir.clone(),
+        gen_dir,
+        gen_id,
+        content_name,
+        inputs,
+        discovered_count,
+        started,
+    })
+}
+
+/// Phase 2: analyze the captured bytes, store, resolve and publish.
+pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
+    let CapturedTree {
+        root,
+        out_dir,
+        gen_dir,
+        gen_id,
+        content_name,
+        inputs,
+        discovered_count,
+        started,
+    } = tree;
+    let content_path = gen_dir.join(content_name);
     let content_file = fs::File::open(&content_path)?;
     let content = unsafe { Mmap::map(&content_file)? };
     let content_bytes = content.len() as u64;
@@ -252,11 +296,11 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
         "manifest self-check failed"
     );
 
-    let tmp = opts.out_dir.join("CURRENT.tmp");
+    let tmp = out_dir.join("CURRENT.tmp");
     fs::write(&tmp, &gen_id)?;
-    fs::rename(&tmp, opts.out_dir.join("CURRENT")).context("publish CURRENT (atomic rename)")?;
+    fs::rename(&tmp, out_dir.join("CURRENT")).context("publish CURRENT (atomic rename)")?;
 
-    let elapsed_ms = start.elapsed().as_millis();
+    let elapsed_ms = started.elapsed().as_millis();
     Ok(IndexReport {
         generation: gen_id,
         files: inputs.len(),
@@ -313,7 +357,9 @@ fn capture_files(
         inputs.push(FileInput {
             lang: detect(Path::new(&rel)),
             rel,
-            size: meta.len(),
+            // Actual captured length, not meta.len(): the file may change
+            // between metadata() and read().
+            size: bytes.len() as u64,
             mtime,
             is_ascii: bytes.is_ascii(),
             content_offset: offset,
@@ -407,4 +453,81 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// One-shot helper: capture then analyze.
+pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
+    finish_index(capture_tree(opts)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::Searcher;
+    use xref_search::parse_query;
+
+    fn write(root: &Path, rel: &str, content: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn captured_bytes_are_the_only_source() {
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "src/a.c",
+            "int original_fn(void) { return 0; }\n",
+        );
+
+        let opts = IndexOptions::new(root.path(), idx.path());
+        let captured = capture_tree(&opts).unwrap();
+
+        // Mutate, delete and add files after capture, before analysis.
+        write(
+            root.path(),
+            "src/a.c",
+            "int changed_fn(void) { return 1; }\n",
+        );
+        write(root.path(), "src/b.c", "int added_fn(void) { return 2; }\n");
+
+        let report = finish_index(captured).unwrap();
+        assert_eq!(report.files, 1, "only captured files are indexed");
+
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        assert_eq!(
+            s.search(&parse_query("original_fn"), 10)
+                .unwrap()
+                .hits
+                .len(),
+            1,
+            "parse and trigram must use the captured bytes"
+        );
+        assert!(s
+            .search(&parse_query("changed_fn"), 10)
+            .unwrap()
+            .hits
+            .is_empty());
+        assert!(s
+            .search(&parse_query("added_fn"), 10)
+            .unwrap()
+            .hits
+            .is_empty());
+
+        // DB hash and size match the pack range.
+        let content = s.read_file("src/a.c").unwrap();
+        let (hash, size): (String, i64) = s
+            .store()
+            .conn()
+            .query_row(
+                "SELECT hash, size FROM files WHERE path='src/a.c'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(hash, blake3::hash(&content).to_hex().to_string());
+        assert_eq!(size as u64, content.len() as u64);
+    }
 }
