@@ -31,9 +31,16 @@ impl std::fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
+/// One loaded trigram segment and its generation sequence.
+pub struct LoadedSegment {
+    pub seq: u32,
+    pub mmap: Mmap,
+}
+
 /// Immutable per-snapshot data, shared by all read workers.
 pub struct SnapshotData {
-    segments: Vec<Mmap>,
+    segments: Vec<LoadedSegment>,
+    doc_states: HashMap<u32, crate::segments::DocState>,
     content: HashMap<String, Mmap>,
     files: HashMap<i64, FileMeta>,
     doc_to_file: HashMap<u32, i64>,
@@ -189,15 +196,30 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
     let gen_dir = index_dir.join("generations").join(current.trim());
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(gen_dir.join("manifest.json"))?)?;
-    let mut segments = Vec::new();
+    let mut segments: Vec<LoadedSegment> = Vec::new();
+    let mut seen_seqs = HashSet::new();
     if let Some(arr) = manifest["segments"].as_array() {
         for s in arr {
             let name = s["name"].as_str().context("segment name")?;
+            let seq = s["seq"].as_u64().unwrap_or(0) as u32;
+            anyhow::ensure!(seen_seqs.insert(seq), "duplicate segment seq {seq}");
             let f = fs::File::open(gen_dir.join(name))?;
             let mmap = unsafe { Mmap::map(&f)? };
             // Validate structure once at load, not per query.
             TrigramIndex::open(&mmap[..]).with_context(|| format!("segment {name}"))?;
-            segments.push(mmap);
+            segments.push(LoadedSegment { seq, mmap });
+        }
+    }
+    let mut doc_states: HashMap<u32, crate::segments::DocState> = HashMap::new();
+    if let Some(states) = manifest["doc_states"].as_array() {
+        for st in states {
+            let ds: crate::segments::DocState =
+                serde_json::from_value(st.clone()).context("invalid doc state in manifest")?;
+            anyhow::ensure!(
+                doc_states.insert(ds.doc_id, ds.clone()).is_none(),
+                "duplicate doc state for {}",
+                ds.doc_id
+            );
         }
     }
     let mut content: HashMap<String, Mmap> = HashMap::new();
@@ -261,6 +283,7 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
     }
     Ok(Arc::new(SnapshotData {
         segments,
+        doc_states,
         content,
         files,
         doc_to_file,
@@ -507,9 +530,13 @@ impl Searcher {
             Constraint::All => Ok(None),
             _ => {
                 let mut union: HashSet<u32> = HashSet::new();
-                for mmap in &self.snapshot.segments {
-                    let idx = TrigramIndex::open(&mmap[..])?;
-                    union.extend(eval_in_segment(&idx, c));
+                for seg in &self.snapshot.segments {
+                    let idx = TrigramIndex::open(&seg.mmap[..])?;
+                    let mut hits = eval_in_segment(&idx, c);
+                    // Hide postings superseded by a newer generation, then
+                    // still verify against content.bin before reporting.
+                    hits.retain(|d| doc_is_current(&self.snapshot.doc_states, *d, seg.seq));
+                    union.extend(hits);
                 }
                 Ok(Some(union))
             }
@@ -619,6 +646,19 @@ fn eval_in_segment(idx: &TrigramIndex, c: &Constraint) -> Vec<u32> {
             }
             set.into_iter().collect()
         }
+    }
+}
+
+/// Whether a posting from `segment_seq` is current for `doc_id`.
+fn doc_is_current(
+    states: &HashMap<u32, crate::segments::DocState>,
+    doc_id: u32,
+    segment_seq: u32,
+) -> bool {
+    match states.get(&doc_id) {
+        None => true,
+        Some(st) if st.deleted => false,
+        Some(st) => segment_seq >= st.replaced_below_seq,
     }
 }
 
