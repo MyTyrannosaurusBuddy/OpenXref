@@ -596,6 +596,38 @@ fn incompatible_signatures_do_not_merge() {
 }
 
 #[test]
+fn cpp_overloads_stay_distinct_and_ambiguous() {
+    let src = "class Calc {\npublic:\n  int add(int a) { return a; }\n  int add(double b) { return (int)b; }\n  int use() { return add(1); }\n};\n";
+    let (_root, _idx, s) = indexed(&[("Calc.cpp", src)]);
+    let n: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM symbols WHERE name='add'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(n >= 2, "C++ overloads must stay distinct, got {n}");
+    let (fid, line, col) = ref_pos(&s, "Calc.cpp", "add");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "ambiguous", "targets: {:?}", x.targets);
+    assert!(x.targets.len() >= 2, "targets: {:?}", x.targets);
+}
+
+#[test]
+fn cpp_cv_qualified_overloads_stay_distinct() {
+    let src = "class Q {\npublic:\n  int f() { return 0; }\n  int f() const { return 1; }\n};\n";
+    let (_root, _idx, s) = indexed(&[("Q.cpp", src)]);
+    let n: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM symbols WHERE name='f'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 2, "f() and f() const must stay distinct");
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;

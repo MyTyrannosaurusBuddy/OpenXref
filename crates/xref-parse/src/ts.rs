@@ -237,11 +237,32 @@ fn is_function_declaration(node: Node) -> bool {
     false
 }
 
-/// Normalized parameter list, following the declarator chain.
+/// Normalized parameter list plus trailing cv/ref qualifiers, following the
+/// declarator chain. `f()` and `f() const` must produce different signatures.
 fn params_of(node: Node, source: &[u8]) -> Option<String> {
     if let Some(p) = node.child_by_field_name("parameters") {
-        let t = p.utf8_text(source).ok()?;
-        return Some(t.split_whitespace().collect::<Vec<_>>().join(" "));
+        let mut s = p
+            .utf8_text(source)
+            .ok()?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(
+                child.kind(),
+                "type_qualifier" | "ref_qualifier" | "noexcept"
+            ) {
+                if let Ok(t) = child.utf8_text(source) {
+                    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !t.is_empty() {
+                        s.push(' ');
+                        s.push_str(&t);
+                    }
+                }
+            }
+        }
+        return Some(s);
     }
     node.child_by_field_name("declarator")
         .and_then(|d| params_of(d, source))

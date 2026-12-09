@@ -441,14 +441,14 @@ fn make_key(lang: Language, rel_path: &str, sym: &ParsedSymbol) -> String {
     // Every location is independent by default. Declaration/definition pairs
     // are merged later, only with evidence (same file or include/import
     // reachability), so unrelated same-named symbols stay separate candidates.
-    let sig = match lang {
-        Language::Java | Language::Kotlin | Language::Python => sym
-            .params
-            .as_deref()
-            .map(|p| format!("#{p}"))
-            .unwrap_or_default(),
-        _ => String::new(),
-    };
+    // Parameter lists disambiguate overloads in every language. If a
+    // declaration and definition differ textually, they stay separate
+    // (conservative: never merge on a guess).
+    let sig = sym
+        .params
+        .as_deref()
+        .map(|p| format!("#{p}"))
+        .unwrap_or_default();
     format!(
         "{}|{}|{}|{}|{}{}",
         lang.name(),
