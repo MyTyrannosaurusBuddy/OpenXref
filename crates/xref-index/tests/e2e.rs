@@ -413,10 +413,12 @@ fn java_overloads_are_not_merged() {
         "both overloads must be candidates: {:?}",
         x.targets
     );
-    assert!(
-        x.refs.is_empty(),
-        "ambiguous must not embed rank-0 references"
-    );
+    // Clients page references through the bounded refs path instead.
+    let page = s
+        .store()
+        .refs_for_symbol_page(x.targets[0].symbol_id, 10, 0)
+        .unwrap();
+    assert!(page.len() <= 10);
 }
 
 #[test]

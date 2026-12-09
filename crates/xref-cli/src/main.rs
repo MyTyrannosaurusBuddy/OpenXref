@@ -131,8 +131,12 @@ fn main() -> Result<()> {
                     t.kind, t.name, t.path, t.line, t.col, t.rank, t.confidence
                 );
             }
-            println!("references: {}", x.refs.len());
-            for r in x.refs {
+            let page = match x.targets.first() {
+                Some(t) => s.store().refs_for_symbol_page(t.symbol_id, 51, 0)?,
+                None => Vec::new(),
+            };
+            println!("references: {} (first page)", page.len());
+            for r in page.into_iter().take(50) {
                 println!(
                     "  {}:{}:{} ({}{})",
                     r.path,

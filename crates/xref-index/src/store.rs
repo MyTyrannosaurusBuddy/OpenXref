@@ -620,17 +620,14 @@ impl Store {
     }
 
     /// Resolve the cursor position to a four-state status plus ranked
-    /// candidate targets. References are only embedded when the status is
-    /// `resolved`; an ambiguous result requires the client to pick a target
-    /// and query its references.
+    /// candidate targets. References are not embedded: clients page them
+    /// through `refs_for_symbol_page` using the target's symbol id.
     pub fn xref_at(&self, file_id: i64, line: u32, col: u32) -> Result<XrefResult> {
         // 1. Cursor inside a symbol definition/declaration.
         if let Some(t) = self.target_at_symbol(file_id, line, col)? {
-            let refs = self.refs_for_symbol(t.symbol_id)?;
             return Ok(XrefResult {
                 status: STATUS_RESOLVED.to_string(),
                 targets: vec![t],
-                refs,
                 via_ref: false,
                 candidate_count: Some(1),
                 candidates_truncated: false,
@@ -649,18 +646,9 @@ impl Store {
             } else {
                 m.status
             };
-            let refs = if status == STATUS_RESOLVED {
-                match targets.first() {
-                    Some(t) => self.refs_for_symbol(t.symbol_id)?,
-                    None => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            };
             return Ok(XrefResult {
                 status,
                 targets,
-                refs,
                 via_ref: true,
                 candidate_count: m.candidate_count,
                 candidates_truncated: truncated,
@@ -669,7 +657,6 @@ impl Store {
         Ok(XrefResult {
             status: STATUS_UNRESOLVED.to_string(),
             targets: Vec::new(),
-            refs: Vec::new(),
             via_ref: false,
             candidate_count: None,
             candidates_truncated: false,
@@ -1027,7 +1014,6 @@ pub struct XrefTarget {
 pub struct XrefResult {
     pub status: String,
     pub targets: Vec<XrefTarget>,
-    pub refs: Vec<XrefLocation>,
     pub via_ref: bool,
     pub candidate_count: Option<u32>,
     pub candidates_truncated: bool,

@@ -71,13 +71,15 @@ pub fn byte_to_utf16_position(text: &str, byte: usize) -> (u32, u32) {
 }
 
 /// Convert a 0-based UTF-16 character in `line` to a 1-based byte column.
+/// A position inside a surrogate pair rounds down to the character start.
 pub fn utf16_to_byte_col(line: &str, character: u32) -> u32 {
     let mut units = 0u32;
     for (i, ch) in line.char_indices() {
-        if units >= character {
+        let next = units + ch.len_utf16() as u32;
+        if character < next {
             return i as u32 + 1;
         }
-        units += ch.len_utf16() as u32;
+        units = next;
     }
     line.len() as u32 + 1
 }
@@ -621,6 +623,15 @@ mod tests {
         assert_eq!(byte_to_utf16_position(text, b), (1, 0));
         assert_eq!(byte_to_utf16_position(text, text.len() + 5), (2, 0));
         assert_eq!(utf16_to_byte_col("ab", 99), 3);
+    }
+
+    #[test]
+    fn utf16_to_byte_rounds_down_inside_surrogate_pairs() {
+        // "😀x": emoji at byte col 1, x at byte col 5.
+        assert_eq!(utf16_to_byte_col("😀x", 0), 1);
+        assert_eq!(utf16_to_byte_col("😀x", 1), 1); // middle of the pair
+        assert_eq!(utf16_to_byte_col("😀x", 2), 5);
+        assert_eq!(utf16_to_byte_col("😀x", 3), 6); // end of line
     }
 
     #[test]

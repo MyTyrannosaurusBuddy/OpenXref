@@ -296,23 +296,10 @@ async fn v1_xref(
             "start_line": sl, "start_character": sc, "end_line": el, "end_character": ec,
         }));
     }
-    let mut refs: Vec<Value> = Vec::new();
-    for r in &x.refs {
-        let text = file_text(&searcher, &mut cache, &r.path)?;
-        let (sl, sc) = byte_to_utf16_position(text, r.start_byte as usize);
-        let (el, ec) = byte_to_utf16_position(text, r.end_byte as usize);
-        refs.push(json!({
-            "symbol_id": r.symbol_id, "path": r.path, "kind": r.kind,
-            "status": r.status, "confidence": r.confidence,
-            "start_byte": r.start_byte, "end_byte": r.end_byte,
-            "start_line": sl, "start_character": sc, "end_line": el, "end_character": ec,
-        }));
-    }
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "status": x.status,
         "targets": targets,
-        "references": refs,
         "refs_for": if x.status == "resolved" { x.targets.first().map(|t| t.symbol_id) } else { None },
         "refs_endpoint": "/api/v1/refs",
         "via_reference": x.via_ref,
@@ -610,21 +597,31 @@ async fn api_xref(
             })
         })
         .collect();
-    let refs: Vec<Value> = x
-        .refs
-        .into_iter()
-        .map(|r| {
-            json!({
-                "path": r.path, "line": r.line, "col": r.col,
-                "end_line": r.end_line, "end_col": r.end_col,
-                "kind": r.kind, "confidence": r.confidence
-            })
-        })
-        .collect();
+    // Legacy response: page references through the bounded SQL path.
+    let (refs, refs_complete) = match x.targets.first() {
+        Some(t) => {
+            let page = store.refs_for_symbol_page(t.symbol_id, 101, 0)?;
+            let complete = page.len() <= 100;
+            let vals: Vec<Value> = page
+                .into_iter()
+                .take(100)
+                .map(|r| {
+                    json!({
+                        "path": r.path, "line": r.line, "col": r.col,
+                        "end_line": r.end_line, "end_col": r.end_col,
+                        "kind": r.kind, "confidence": r.confidence
+                    })
+                })
+                .collect();
+            (vals, complete)
+        }
+        None => (Vec::new(), true),
+    };
     Ok(Json(json!({
         "status": x.status,
         "targets": targets,
         "references": refs,
+        "refs_complete": refs_complete,
         "via_reference": x.via_ref,
         "candidate_count": x.candidate_count,
         "candidates_truncated": x.candidates_truncated

@@ -165,8 +165,10 @@ async fn xref_ambiguous_has_no_embedded_refs() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["status"], "ambiguous");
     assert!(v["targets"].as_array().unwrap().len() >= 2);
-    assert!(v["references"].as_array().unwrap().is_empty());
+    // References are never embedded: the client pages /api/v1/refs instead.
+    assert!(v.get("references").is_none());
     assert_eq!(v["refs_for"], Value::Null);
+    assert_eq!(v["refs_endpoint"], "/api/v1/refs");
 }
 
 /// Independent UTF-16 oracle: char count plus one per non-BMP char.
