@@ -126,6 +126,7 @@ CREATE TABLE files (
   size           INTEGER NOT NULL,
   mtime          INTEGER NOT NULL,
   hash           TEXT NOT NULL,
+  is_ascii       INTEGER NOT NULL,      -- 文件内容字节是否纯 ASCII
   content_pack   TEXT NOT NULL,          -- M1 固定 'content.bin'; M4 可引用旧 pack
   content_offset INTEGER NOT NULL,      -- pack 内偏移
   content_length INTEGER NOT NULL,
@@ -142,6 +143,7 @@ CREATE TABLE symbols (
   kind      TEXT NOT NULL,
   container TEXT,
   signature TEXT,
+  params    TEXT,                     -- 归一化参数列表(+cv/ref 限定)
   origin    TEXT NOT NULL,             -- tree-sitter | scip-java | ...
   UNIQUE(scheme, key)
 );
@@ -167,7 +169,7 @@ CREATE TABLE refs (
   end_byte            INTEGER NOT NULL,
   name                TEXT NOT NULL,
   kind                TEXT NOT NULL,
-  enclosing_key       TEXT,           -- 作用域栈路径, 如 "Widget::draw"
+  enclosing_key       TEXT,           -- 无歧义编码的作用域路径, 如 "5:Widget3:draw"
   enclosing_symbol_id INTEGER REFERENCES symbols(id),  -- 仅在能确定时回填
   resolution_status   TEXT NOT NULL DEFAULT 'unresolved'
     -- resolved | ambiguous | unresolved | unsupported
@@ -207,14 +209,11 @@ CREATE TABLE includes (
 
 ### 5.3 符号 key
 
-- L1：`<lang>|<scope path>|<kind>|<name>` + 消歧后缀。
-  - 项目级符号（external linkage）：可归一化时追加 `<signature-disambiguator>`；
-    只有同语言规则能证明 key 相同时才跨文件合并（如头文件声明与源文件定义）。
-  - local/internal-linkage 符号（static、匿名命名空间、函数内局部符号）：key 必须包含
-    规范化文件路径（或 file 作用域 id）与词法作用域，不能只靠名字+签名。
-  - 证据不足的声明：区分 key 至少包含 `file path + start_byte`（必要时再加 role/kind），
-    **不能只含行列**（行例会跨文件碰撞）。
-  - Java/C++ 重载在有签名证据前保留为多个候选；**绝不先合并再声称 ambiguous**。
+- **位置默认独立**：L1 key 总含规范化文件路径：`<lang>|<file>|<scope path>|<kind>|<name>#<params>`。
+- 声明/定义按证据合并（`merge` 阶段）：只有 role 为 `declaration` 的符号，且存在**恰好一个**
+  同文件或 include/import 连通的 definition，并且 `params` 完全相同（双方都存在且相等）时，
+  才合并进该 definition。两个独立 definition 永不合并。
+- 参数列表 + 尾部 cv/ref 限定参与 key：`f()` 与 `f() const` 不同，重载不合并。
 - L2：保留 SCIP 原 symbol 字符串。SCIP `local ...` 只在 Document 内唯一，导入时用
   document 作用域构造内部 key，同时保留原 symbol。SCIP 本身不保证 exact，精度由具体
   indexer 与导入元数据标记。
@@ -290,6 +289,19 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 
 其它必须覆盖的测试：一个符号多个声明位置、嵌套 enclosing、新增定义使旧“唯一”解析失效、
 同尺寸同 mtime 文件改写。
+
+### 7.5 当前能力矩阵（实现事实，不是语言级保证）
+
+| 能力 | 状态 |
+|---|---|
+| C/C++ 参数与 cv/ref 重载身份 | 已实现（key 层） |
+| 重载引用的多候选 | 已实现（`ambiguous` + 候选列表） |
+| 声明/定义按 include 证据合并 | 已实现（参数列表必须完全相同） |
+| static / 匿名 namespace 文件级隔离 | 已实现 |
+| enclosing 作用域回填 | 已实现（container+name 精确匹配，歧义为 NULL） |
+| 动态属性访问 | 已实现为 `unsupported`（不猜） |
+| Python shadowing/rebinding | 部分：局部符号按文件+作用域独立；确定性遮蔽语义待补 |
+| SCIP / Kythe 导入 | 未实现（M5） |
 
 ## 8. 查询语言
 
@@ -404,7 +416,7 @@ schema v2 改造归属：content/doc_id/pack → M1；symbol/ref/enclosing → M
 - SQLite 符号/引用存储（当前实现为评审前版本，含 edges 表与旧坐标；v2 改造见 §16.7）。
 - 启发式名称解析（同文件 → include 可达 → 同目录 → 全局唯一；无证据时 ambiguous）。
 - axum 服务与 Web UI 端到端（搜索 → 打开文件 → 点击标识符 → 定义/引用面板）。
-- 36 个 Rust 测试通过，clippy 零警告（工程健康，不构成搜索结果正确性的证明）。
+- 80 个 Rust 测试通过（截至 M2 中段），clippy 零警告（工程健康，不构成搜索或解析正确性的证明）。
 
 初步基准（开发机，**非 AOSP 验证**）：
 

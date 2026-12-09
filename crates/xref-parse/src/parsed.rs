@@ -42,6 +42,9 @@ pub struct ParsedRef {
     /// Unambiguous encoding (length-prefixed segments) of the enclosing
     /// scope path, e.g. `5:Widget3:draw`.
     pub enclosing_key: Option<String>,
+    /// A construct we cannot resolve yet (e.g. dynamic member access).
+    /// Recorded as `unsupported`, never guessed.
+    pub unsupported: bool,
 }
 
 /// Encode a scope path without assuming names lack separators.

@@ -338,11 +338,12 @@ impl Store {
         name: &str,
         kind: &str,
         enclosing_key: Option<&str>,
+        status: &str,
     ) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,name,kind,resolution_status,enclosing_key)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![file_id, start_byte, end_byte, line, col, end_line, end_col, name, kind, STATUS_UNRESOLVED, enclosing_key],
+            params![file_id, start_byte, end_byte, line, col, end_line, end_col, name, kind, status, enclosing_key],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -1116,7 +1117,7 @@ mod tests {
         s.insert_symbol_location(sym, fid, 20, 25, 3, 5, 3, 6, "definition")
             .unwrap();
         let ref_id = s
-            .insert_ref(fid, 100, 101, 10, 2, 10, 3, "f", "call", None)
+            .insert_ref(fid, 100, 101, 10, 2, 10, 3, "f", "call", None, "unresolved")
             .unwrap();
         s.apply_resolutions(&[Resolution {
             ref_id,

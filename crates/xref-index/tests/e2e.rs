@@ -664,6 +664,34 @@ fn ambiguous_enclosing_is_not_guessed() {
 }
 
 #[test]
+fn dynamic_member_access_is_unsupported() {
+    let src = "class T { int n; int get() { return this.n; } }\n";
+    let (_root, _idx, s) = indexed(&[("T.java", src)]);
+    let status: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT r.resolution_status FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='T.java' AND r.name='n' AND r.kind='reference' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "unsupported");
+    // No target is guessed for it.
+    let n: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM ref_targets t JOIN refs r ON r.id=t.ref_id WHERE r.name='n'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;

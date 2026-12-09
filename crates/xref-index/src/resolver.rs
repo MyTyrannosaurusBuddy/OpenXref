@@ -501,8 +501,20 @@ mod tests {
         let (_d, mut s, main, _util, _other) = setup();
         s.insert_include(main, "util.h", true, "include", 1, 10)
             .unwrap();
-        s.insert_ref(main, 20, 26, 5, 3, 5, 9, "helper", "call", None)
-            .unwrap();
+        s.insert_ref(
+            main,
+            20,
+            26,
+            5,
+            3,
+            5,
+            9,
+            "helper",
+            "call",
+            None,
+            "unresolved",
+        )
+        .unwrap();
         let rep = resolve(&mut s).unwrap();
         assert_eq!(rep.resolved, 1);
         let sym = s
@@ -535,8 +547,20 @@ mod tests {
             .unwrap();
         s.insert_symbol_location(local, main, 100, 107, 10, 1, 10, 7, "definition")
             .unwrap();
-        s.insert_ref(main, 200, 206, 20, 3, 20, 9, "helper", "call", None)
-            .unwrap();
+        s.insert_ref(
+            main,
+            200,
+            206,
+            20,
+            3,
+            20,
+            9,
+            "helper",
+            "call",
+            None,
+            "unresolved",
+        )
+        .unwrap();
         resolve(&mut s).unwrap();
         let x = s.xref_at(main, 20, 3).unwrap();
         let d = &x.targets[0];
@@ -556,8 +580,20 @@ mod tests {
     #[test]
     fn unresolved_when_no_candidate() {
         let (_d, mut s, main, _u, _o) = setup();
-        s.insert_ref(main, 10, 16, 1, 1, 1, 8, "nosuch", "call", None)
-            .unwrap();
+        s.insert_ref(
+            main,
+            10,
+            16,
+            1,
+            1,
+            1,
+            8,
+            "nosuch",
+            "call",
+            None,
+            "unresolved",
+        )
+        .unwrap();
         let rep = resolve(&mut s).unwrap();
         assert_eq!(rep.resolved, 0);
         assert_eq!(rep.unresolved, 1);

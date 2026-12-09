@@ -230,6 +230,11 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 &r.name,
                 r.kind.as_str(),
                 r.enclosing_key.as_deref(),
+                if r.unsupported {
+                    crate::store::STATUS_UNSUPPORTED
+                } else {
+                    crate::store::STATUS_UNRESOLVED
+                },
             )?;
         }
         for inc in &work.parsed.includes {

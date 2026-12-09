@@ -108,6 +108,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 pos,
                 scope: Vec::new(),
                 enclosing_key: enclosing_key(node, source, lang, &mut scope_cache),
+                unsupported: is_dynamic_member(node),
             });
         }
     }
@@ -241,6 +242,22 @@ fn enclosing_key(
         cur = n.parent();
     }
     None
+}
+
+/// Member access on a value (`x.foo`): the field name is dynamic and cannot
+/// be resolved without type information.
+fn is_dynamic_member(node: Node) -> bool {
+    let Some(p) = node.parent() else {
+        return false;
+    };
+    match p.kind() {
+        "attribute" => p.child_by_field_name("attribute") == Some(node), // Python
+        "field_access" => p.child_by_field_name("field") == Some(node),  // Java
+        "member_expression" => p.child_by_field_name("property") == Some(node), // JS/TS
+        "field_expression" => p.child_by_field_name("field") == Some(node), // C/C++
+        "selector_expression" => p.child_by_field_name("field") == Some(node), // Rust
+        _ => false,
+    }
 }
 
 fn signature_of(node: Node, source: &[u8]) -> Option<String> {
