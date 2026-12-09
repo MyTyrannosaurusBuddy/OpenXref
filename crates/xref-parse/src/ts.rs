@@ -1,0 +1,483 @@
+//! tree-sitter driven extraction of definitions, references and includes.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+use streaming_iterator::StreamingIterator;
+use tree_sitter::{Node, Parser, Query, QueryCursor};
+use xref_core::{Language, RefKind, SymbolKind};
+
+use crate::langs::{config_for, is_ident_kind, is_scope_kind};
+use crate::parsed::{Include, ParsedFile, ParsedRef, ParsedSymbol, Pos};
+
+/// Parse one file. Returns an empty result for unsupported languages.
+pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
+    let mut out = ParsedFile {
+        lang: Some(lang),
+        ..Default::default()
+    };
+    let Some(cfg) = config_for(lang) else {
+        return out;
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&cfg.ts).is_err() {
+        return out;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return out;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        out.errors = 1;
+    }
+    let Some(query) = query_for(lang) else {
+        return out;
+    };
+
+    let mut def_positions: HashSet<(u32, u32)> = HashSet::new();
+    let mut seen: HashSet<(u32, u32, String, String)> = HashSet::new();
+
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, root, source);
+    while let Some(m) = matches.next() {
+        let mut main: Option<(Node, bool, String)> = None;
+        let mut name_cap: Option<(String, Node)> = None;
+        for cap in m.captures {
+            let cname = query.capture_names()[cap.index as usize];
+            if cname == "name" {
+                if let Ok(text) = cap.node.utf8_text(source) {
+                    name_cap = Some((text.to_string(), cap.node));
+                }
+            } else if let Some(rest) = cname.strip_prefix("definition.") {
+                main = Some((cap.node, true, rest.to_string()));
+            } else if let Some(rest) = cname.strip_prefix("reference.") {
+                main = Some((cap.node, false, rest.to_string()));
+            }
+        }
+        let Some((node, is_def, kind)) = main else {
+            continue;
+        };
+        let (name, name_node) = match name_cap {
+            Some(n) => n,
+            None if is_def => match ident_node(node, source) {
+                Some(n) => n,
+                None => continue,
+            },
+            None => match node.utf8_text(source) {
+                Ok(t) => (t.to_string(), node),
+                Err(_) => continue,
+            },
+        };
+        if name.is_empty() || name.len() > 256 {
+            continue;
+        }
+        let pos = pos_of(name_node);
+        if !seen.insert((pos.line, pos.col, name.clone(), kind.clone())) {
+            continue;
+        }
+
+        if is_def {
+            let scope = scope_path(node, source, lang);
+            let sym_kind = symbol_kind(&kind);
+            def_positions.insert((pos.line, pos.col));
+            out.symbols.push(ParsedSymbol {
+                name,
+                kind: sym_kind,
+                pos,
+                container: scope.last().cloned(),
+                scope,
+                signature: signature_of(node, source),
+            });
+        } else {
+            // Reference scopes are not used by the L1 resolver; skip the
+            // ancestor walk (it dominates parse time on large files).
+            out.refs.push(ParsedRef {
+                name,
+                kind: ref_kind(node),
+                pos,
+                scope: Vec::new(),
+            });
+        }
+    }
+
+    // A token that is both a definition and a reference is a definition.
+    out.refs
+        .retain(|r| !def_positions.contains(&(r.pos.line, r.pos.col)));
+
+    out.includes = extract_includes(lang, root, source);
+    out
+}
+
+fn query_for(lang: Language) -> Option<&'static Query> {
+    static CACHE: OnceLock<HashMap<Language, Query>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        let mut map = HashMap::new();
+        for l in [
+            Language::C,
+            Language::Cpp,
+            Language::Java,
+            Language::Python,
+            Language::JavaScript,
+            Language::TypeScript,
+            Language::Rust,
+        ] {
+            if let Some(cfg) = config_for(l) {
+                match Query::new(&cfg.ts, cfg.query) {
+                    Ok(q) => {
+                        map.insert(l, q);
+                    }
+                    Err(e) => eprintln!("xref-parse: query for {l} failed to compile: {e}"),
+                }
+            }
+        }
+        map
+    });
+    cache.get(&lang)
+}
+
+fn pos_of(node: Node) -> Pos {
+    let s = node.start_position();
+    let e = node.end_position();
+    Pos {
+        line: s.row as u32 + 1,
+        col: s.column as u32 + 1,
+        end_line: e.row as u32 + 1,
+        end_col: e.column as u32 + 1,
+        start_byte: node.start_byte() as u32,
+        end_byte: node.end_byte() as u32,
+    }
+}
+
+/// Find the defining identifier of a declaration node.
+fn ident_node<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, Node<'a>)> {
+    if is_ident_kind(node.kind()) {
+        if let Ok(t) = node.utf8_text(source) {
+            if !t.is_empty() {
+                return Some((t.to_string(), node));
+            }
+        }
+    }
+    // Prefer explicit fields that name a declaration.
+    for field in ["name", "declarator", "type"] {
+        if let Some(child) = node.child_by_field_name(field) {
+            if let Some(found) = ident_node(child, source) {
+                return Some(found);
+            }
+        }
+    }
+    // Fallback: first identifier-ish child (bounded depth via recursion).
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if is_ident_kind(child.kind()) {
+            if let Ok(t) = child.utf8_text(source) {
+                if !t.is_empty() {
+                    return Some((t.to_string(), child));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Enclosing named scopes, outermost first.
+fn scope_path(node: Node, source: &[u8], lang: Language) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if is_scope_kind(lang, n.kind()) {
+            if let Some((name, _)) = ident_node(n, source) {
+                // ident_node may pick a return type for odd nodes; only keep
+                // plausible identifiers.
+                if !name.contains(' ') && !name.contains('\n') {
+                    out.push(name);
+                }
+            }
+        }
+        cur = n.parent();
+    }
+    out.reverse();
+    out
+}
+
+fn signature_of(node: Node, source: &[u8]) -> Option<String> {
+    let text = node.utf8_text(source).ok()?;
+    let first = text.lines().next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let mut s = first.to_string();
+    if s.chars().count() > 160 {
+        s = s.chars().take(160).collect::<String>() + "…";
+    }
+    Some(s)
+}
+
+fn symbol_kind(kind: &str) -> SymbolKind {
+    match kind {
+        "function" => SymbolKind::Function,
+        "method" => SymbolKind::Method,
+        "class" => SymbolKind::Class,
+        "struct" => SymbolKind::Struct,
+        "interface" => SymbolKind::Interface,
+        "enum" => SymbolKind::Enum,
+        "trait" => SymbolKind::Trait,
+        "field" => SymbolKind::Field,
+        "variable" => SymbolKind::Variable,
+        "macro" => SymbolKind::Macro,
+        "namespace" => SymbolKind::Namespace,
+        "type_alias" => SymbolKind::TypeAlias,
+        "module" => SymbolKind::Module,
+        "constructor" => SymbolKind::Constructor,
+        _ => SymbolKind::Other,
+    }
+}
+
+/// Classify a reference by its immediate syntactic context.
+fn ref_kind(node: Node) -> RefKind {
+    let parent = match node.parent() {
+        Some(p) => p,
+        None => return RefKind::Reference,
+    };
+    match parent.kind() {
+        "call_expression" | "method_invocation" | "function_call" | "object_creation_expression" => {
+            RefKind::Call
+        }
+        "superclass" => RefKind::Extends,
+        "super_interfaces" | "extends_interfaces" => RefKind::Implements,
+        _ => RefKind::Reference,
+    }
+}
+
+fn extract_includes(lang: Language, root: Node, source: &[u8]) -> Vec<Include> {
+    let mut out = Vec::new();
+    walk(root, &mut |n| {
+        let kind = n.kind();
+        let interesting = match lang {
+            Language::C | Language::Cpp => kind == "preproc_include",
+            Language::Java => kind == "import_declaration",
+            Language::Python => kind == "import_statement" || kind == "import_from_statement",
+            Language::JavaScript | Language::TypeScript => kind == "import_statement",
+            Language::Rust => kind == "use_declaration",
+            _ => false,
+        };
+        if !interesting {
+            return;
+        }
+        let Ok(raw) = n.utf8_text(source) else {
+            return;
+        };
+        let pos = pos_of(n);
+        for (target, quoted) in parse_include_text(lang, raw) {
+            out.push(Include {
+                kind: if matches!(lang, Language::C | Language::Cpp) {
+                    RefKind::Include
+                } else {
+                    RefKind::Import
+                },
+                target,
+                quoted,
+                pos,
+            });
+        }
+    });
+    out
+}
+
+/// Extract the imported/ included target(s) from a declaration's source text.
+fn parse_include_text(lang: Language, raw: &str) -> Vec<(String, bool)> {
+    let raw = raw.trim();
+    match lang {
+        Language::C | Language::Cpp => {
+            // #include "foo/bar.h" | #include <foo/bar.h>
+            if let Some(rest) = raw.strip_prefix("#include").map(str::trim) {
+                if let Some(inner) = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+                    return vec![(inner.to_string(), true)];
+                }
+                if let Some(inner) = rest.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
+                    return vec![(inner.to_string(), false)];
+                }
+            }
+            Vec::new()
+        }
+        Language::Java => {
+            let t = raw
+                .trim_start_matches("import")
+                .trim_start_matches("static")
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            if t.is_empty() {
+                Vec::new()
+            } else {
+                vec![(t.to_string(), false)]
+            }
+        }
+        Language::Python => {
+            if let Some(rest) = raw.strip_prefix("from ") {
+                // from .foo.bar import baz
+                let module = rest.split_whitespace().next().unwrap_or("");
+                if module.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(module.trim_end_matches(',').to_string(), true)]
+                }
+            } else if let Some(rest) = raw.strip_prefix("import ") {
+                rest.split(',')
+                    .filter_map(|part| {
+                        let p = part.trim();
+                        let p = p.split_whitespace().next().unwrap_or("");
+                        if p.is_empty() {
+                            None
+                        } else {
+                            Some((p.to_string(), false))
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        Language::JavaScript | Language::TypeScript => {
+            // import x from "spec" | import "spec"
+            let mut out = Vec::new();
+            let bytes = raw.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    let quote = bytes[i];
+                    if let Some(end) = raw[i + 1..].find(quote as char) {
+                        out.push((raw[i + 1..i + 1 + end].to_string(), true));
+                        i += end + 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            out
+        }
+        Language::Rust => {
+            let t = raw.trim_start_matches("use").trim().trim_end_matches(';').trim();
+            if t.is_empty() {
+                Vec::new()
+            } else {
+                vec![(t.to_string(), false)]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn walk(node: Node, f: &mut impl FnMut(Node)) {
+    f(node);
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk(child, f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_c_definitions_and_refs() {
+        let src = br#"
+#include <stdio.h>
+#include "local.h"
+
+struct point { int x; int y; };
+
+int add(int a, int b) { return a + b; }
+
+int main(void) {
+    struct point p;
+    p.x = add(1, 2);
+    printf("%d", p.x);
+    return 0;
+}
+"#;
+        let pf = parse_file(Language::C, src);
+        assert_eq!(pf.errors, 0);
+        let names: Vec<_> = pf.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"add"), "symbols: {names:?}");
+        assert!(names.contains(&"main"), "symbols: {names:?}");
+        assert!(names.contains(&"point"), "symbols: {names:?}");
+        assert!(names.contains(&"x"), "symbols: {names:?}");
+        let ref_names: Vec<_> = pf.refs.iter().map(|r| r.name.as_str()).collect();
+        assert!(ref_names.contains(&"printf"), "refs: {ref_names:?}");
+        let includes: Vec<_> = pf.includes.iter().map(|i| i.target.as_str()).collect();
+        assert_eq!(includes, vec!["stdio.h", "local.h"]);
+        assert!(pf.includes[1].quoted);
+    }
+
+    #[test]
+    fn parses_java() {
+        let src = br#"
+package com.example;
+import java.util.List;
+
+public class Greeter {
+    private String name;
+    public Greeter(String name) { this.name = name; }
+    public String greet(int times) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < times; i++) sb.append("hi ");
+        return sb.toString();
+    }
+}
+"#;
+        let pf = parse_file(Language::Java, src);
+        let names: Vec<_> = pf.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"Greeter"), "symbols: {names:?}");
+        assert!(names.contains(&"greet"), "symbols: {names:?}");
+        assert!(names.contains(&"name"), "symbols: {names:?}");
+        assert_eq!(pf.includes[0].target, "java.util.List");
+    }
+
+    #[test]
+    fn parses_python() {
+        let src = br#"
+import os
+from .util import helper
+
+class Thing:
+    def method(self, x):
+        return helper(x) + os.sep
+"#;
+        let pf = parse_file(Language::Python, src);
+        let names: Vec<_> = pf.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"Thing"), "symbols: {names:?}");
+        assert!(names.contains(&"method"), "symbols: {names:?}");
+        let includes: Vec<_> = pf.includes.iter().map(|i| i.target.as_str()).collect();
+        assert_eq!(includes, vec!["os", ".util"]);
+        // method is contained in Thing
+        let m = pf.symbols.iter().find(|s| s.name == "method").unwrap();
+        assert_eq!(m.container.as_deref(), Some("Thing"));
+    }
+
+    #[test]
+    fn parses_cpp_class() {
+        let src = br#"
+namespace app {
+class Widget {
+public:
+    void draw();
+    int size() const { return 42; }
+};
+void Widget::draw() {}
+}
+"#;
+        let pf = parse_file(Language::Cpp, src);
+        let names: Vec<_> = pf.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"Widget"), "symbols: {names:?}");
+        assert!(names.contains(&"draw"), "symbols: {names:?}");
+        assert!(names.contains(&"size"), "symbols: {names:?}");
+        assert!(names.contains(&"app"), "symbols: {names:?}");
+    }
+
+    #[test]
+    fn garbage_input_does_not_panic() {
+        let pf = parse_file(Language::C, b"\xff\xfe not really c \x00 {{{");
+        assert!(pf.errors > 0 || pf.symbols.is_empty());
+    }
+}

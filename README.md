@@ -1,0 +1,110 @@
+# xref
+
+Open-source code search and cross-reference engine, in the spirit of
+[cs.android.com](https://cs.android.com) and [OpenGrok](https://github.com/oracle/opengrok).
+
+`xref` indexes a source tree and serves:
+
+- **Text search** over an in-memory-mapped trigram index: substrings, regexes,
+  boolean terms, `file:` / `lang:` / `path:` filters.
+- **Symbol search** and **cross-references**: go to definition, find references,
+  with heuristic confidence for the syntax-level layer.
+- **Code browsing**: file tree, syntax-highlighted viewer, xref side panel.
+- **Multi-repository trees** (AOSP repo checkouts): paths are relative to the
+  index root, so hundreds of git projects form one searchable corpus.
+
+## Architecture
+
+```
+source tree ──► indexer (Rust)
+                  discover → detect lang → tree-sitter parse
+                  → name resolution → SQLite + trigram segment
+                                        │
+                          ┌─────────────┴─────────────┐
+                     SQLite (symbols, refs)     trigram segment (mmap)
+                          └─────────────┬─────────────┘
+                                        │
+                              HTTP API (axum) ──► web UI (TypeScript + CodeMirror 6)
+```
+
+Semantic layers:
+
+| Layer | Source | Coverage | Precision |
+|---|---|---|---|
+| L0 | trigram text index | all files | substring / regex |
+| L1 | tree-sitter | C, C++, Java, Python, JS/TS, Rust | heuristic name resolution |
+| L2 | SCIP / Kythe import (planned) | per project | compiler-grade |
+
+See [docs/design.md](docs/design.md) (Chinese) for the full design and
+[docs/research.md](docs/research.md) for the survey of prior art.
+
+## Quick start
+
+Requirements: Rust (MSVC toolchain on Windows plus a C compiler for
+tree-sitter grammars), Node.js for the web UI.
+
+```sh
+# Build the CLI
+cargo build --release -p xref-cli
+
+# Index a tree (default output: .xref)
+xref index /path/to/source -o /path/to/source/.xref
+
+# Search
+xref search "pthread_mutex" -i /path/to/source/.xref
+xref search "/\bfopen\s*\(/" -i .xref
+xref search "helper file:src/*.h" -i .xref
+
+# Cross-references at file:line:col (1-based)
+xref xref src/util.c 42 7 -i .xref
+
+# Serve the API + web UI
+xref serve -i .xref --static-dir web/dist --port 7890
+```
+
+On Windows, set `CC=gcc` (or any working C compiler) if the MSVC C toolchain
+is not installed.
+
+## Web UI
+
+```sh
+cd web
+npm install
+npm run build     # or: npm run dev (proxies /api to :7890)
+```
+
+## Query syntax
+
+```
+foo bar               implicit AND, substring
+"foo bar"             exact phrase
+/foo.*bar/            regex (Rust regex dialect; unsupported constructs degrade to literal)
+file:\.h$             path filter (regex or substring)
+-path:test/           exclude paths
+lang:c++              language filter
+sym:main              symbol filter (symbol endpoint)
+case:yes              case-sensitive
+```
+
+## Status
+
+| Area | State |
+|---|---|
+| Trigram search + query language | working, tested |
+| tree-sitter parsing (C/C++/Java/Python/JS/TS/Rust) | working, tested |
+| SQLite symbol/reference model | working, tested |
+| Heuristic xref resolution | working, tested |
+| Web UI (search / browse / xref) | working |
+| Incremental indexing | planned (M4) |
+| SCIP import (L2) | planned (M5) |
+| Distributed sharding / multi-version | planned (M6) |
+
+## Development
+
+```sh
+cargo test        # Rust workspace
+cargo clippy      # lints
+cd web && npm run build
+```
+
+Licensed under Apache-2.0.

@@ -1,0 +1,11 @@
+[package]
+name = "xref-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xref-core = { path = "../xref-core" }
+regex.workspace = true
+thiserror.workspace = true
+serde.workspace = true

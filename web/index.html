@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>xref · code search & cross-reference</title>
+  </head>
+  <body>
+    <div id="app">
+      <header>
+        <div class="brand">xref</div>
+        <input
+          id="search"
+          placeholder="Search  foo bar · &quot;exact phrase&quot; · /regex/ · file:*.h · lang:c++ · -path:test/"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <div id="stats"></div>
+      </header>
+      <main>
+        <aside id="tree" aria-label="Files"></aside>
+        <section id="viewer">
+          <div id="welcome">
+            <h1>xref</h1>
+            <p>Code search and cross-reference.</p>
+            <ul>
+              <li>Type a query and press <kbd>Enter</kbd></li>
+              <li>Click an identifier in the code to see its definition and references</li>
+            </ul>
+          </div>
+          <div id="results" hidden></div>
+          <div id="editor" hidden></div>
+        </section>
+        <aside id="xref" aria-label="Cross references">
+          <div class="xref-empty">Cross references appear here.</div>
+        </aside>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

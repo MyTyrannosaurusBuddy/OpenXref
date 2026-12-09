@@ -1,0 +1,19 @@
+[package]
+name = "xref-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xref"
+path = "src/main.rs"
+
+[dependencies]
+xref-core = { path = "../xref-core" }
+xref-search = { path = "../xref-search" }
+xref-index = { path = "../xref-index" }
+xref-parse = { path = "../xref-parse" }
+anyhow.workspace = true
+clap.workspace = true
+tokio = { version = "1.54.1", features = ["full"] }
+xref-server = { version = "0.1.0", path = "../xref-server" }

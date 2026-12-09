@@ -1,0 +1,169 @@
+//! `xref` command line: index, search, xref and serve.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use xref_index::pipeline::{build_index, IndexOptions};
+use xref_index::search::Searcher;
+use xref_search::parse_query;
+
+#[derive(Parser)]
+#[command(name = "xref", version, about = "Code search and cross-reference engine")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Build a full index snapshot for a source tree.
+    Index {
+        /// Source tree to index.
+        root: PathBuf,
+        /// Index output directory.
+        #[arg(short, long, default_value = ".xref")]
+        out: PathBuf,
+    },
+    /// Run a text query against an index.
+    Search {
+        /// Query: words, "phrases", /regexes/, file:..., lang:..., -path:...
+        query: Vec<String>,
+        #[arg(short, long, default_value = ".xref")]
+        index: PathBuf,
+        #[arg(short, long)]
+        root: Option<PathBuf>,
+        #[arg(short, long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show cross-references at a file position (1-based line and column).
+    Xref {
+        file: String,
+        line: u32,
+        col: u32,
+        #[arg(short, long, default_value = ".xref")]
+        index: PathBuf,
+        #[arg(short, long)]
+        root: Option<PathBuf>,
+    },
+    /// Serve the JSON API and the web UI.
+    Serve {
+        #[arg(short, long, default_value = ".xref")]
+        index: PathBuf,
+        #[arg(short, long)]
+        root: Option<PathBuf>,
+        #[arg(short, long, default_value_t = 7890)]
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        /// Directory with the built web UI (index.html).
+        #[arg(long)]
+        static_dir: Option<PathBuf>,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Index { root, out } => {
+            let opts = IndexOptions::new(&root, &out);
+            let r = build_index(&opts)?;
+            println!("generation: {}", r.generation);
+            println!(
+                "files:      {} ({} parsed, {} skipped)",
+                r.files, r.parsed_files, r.skipped_files
+            );
+            println!("symbols:    {}", r.symbols);
+            println!(
+                "refs:       {} ({} resolved, {} ambiguous, {} unresolved)",
+                r.refs, r.resolve.resolved, r.resolve.ambiguous, r.resolve.unresolved
+            );
+            println!("includes:   {}", r.includes);
+            println!("trigram:    {:.1} MB", r.trigram_bytes as f64 / 1e6);
+            println!("elapsed:    {} ms", r.elapsed_ms);
+        }
+        Cmd::Search {
+            query,
+            index,
+            root,
+            limit,
+        } => {
+            let root = resolve_root(root, &index);
+            let s = Searcher::open(&root, &index)?;
+            let q = parse_query(&query.join(" "));
+            let out = s.search(&q, limit)?;
+            for h in &out.hits {
+                println!("{}:{}:{}: {}", h.path, h.line, h.col, h.text.trim());
+            }
+            eprintln!(
+                "-- {} hits in {} files ({} candidates, {} scanned{}), generation {}",
+                out.hits.len(),
+                out.files_matched,
+                out.candidate_files,
+                out.scanned_files,
+                if out.full_scan { ", full scan" } else { "" },
+                s.generation()
+            );
+        }
+        Cmd::Xref {
+            file,
+            line,
+            col,
+            index,
+            root,
+        } => {
+            let root = resolve_root(root, &index);
+            let s = Searcher::open(&root, &index)?;
+            let meta = s
+                .store()
+                .file_by_path(&file)?
+                .ok_or_else(|| anyhow::anyhow!("file not found: {file}"))?;
+            let x = s.store().xref_at(meta.id, line, col)?;
+            match x.def {
+                Some(d) => {
+                    println!(
+                        "definition: {} {} at {}:{}:{}",
+                        d.kind, d.name, d.path, d.line, d.col
+                    );
+                    println!("references: {}", x.refs.len());
+                    for r in x.refs {
+                        println!(
+                            "  {}:{}:{} ({}{})",
+                            r.path,
+                            r.line,
+                            r.col,
+                            r.kind,
+                            r.confidence
+                                .map(|c| format!(", {c}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+                None => println!("no definition or resolved reference at {file}:{line}:{col}"),
+            }
+        }
+        Cmd::Serve {
+            index,
+            root,
+            port,
+            bind,
+            static_dir,
+        } => {
+            let root = resolve_root(root, &index);
+            xref_server::serve(&xref_server::ServerOptions {
+                root,
+                index_dir: index,
+                static_dir,
+                port,
+                bind,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_root(root: Option<PathBuf>, index: &Path) -> PathBuf {
+    root.or_else(|| xref_server::manifest_root(index))
+        .unwrap_or_else(|| PathBuf::from("."))
+}

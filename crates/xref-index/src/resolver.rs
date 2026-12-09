@@ -1,0 +1,353 @@
+//! Heuristic name resolution: link reference sites to symbol definitions.
+//!
+//! This is the L1 (syntactic) layer. Evidence is scored so that the UI can
+//! show a confidence value and callers can prefer precise L2 data later.
+//!
+//! Evidence (highest first):
+//!   100  definition in the same file
+//!    50  definition in a file reachable through include/import
+//!    20  definition in the same directory
+//!    10  the name is globally unique in the index
+//!     1  everything else
+//!
+//! Ties are broken by source distance (nearest definition wins).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use anyhow::Result;
+
+use crate::store::{Store, STATUS_AMBIGUOUS, STATUS_RESOLVED};
+
+#[derive(Debug, Default, Clone)]
+pub struct ResolveReport {
+    pub refs: usize,
+    pub resolved: usize,
+    pub unresolved: usize,
+    pub ambiguous: usize,
+}
+
+/// Maximum include-graph depth for reachability.
+const MAX_INCLUDE_DEPTH: usize = 4;
+
+/// file_id -> name -> [(symbol_id, line)]
+type FileNameIndex = HashMap<i64, HashMap<String, Vec<(i64, u32)>>>;
+
+pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
+    let symbols_by_name = store.symbols_by_name()?;
+    let refs = store.unresolved_refs()?;
+    let includes = store.all_includes()?;
+    let paths = store.file_paths()?;
+
+    let mut path_to_id: HashMap<String, i64> = HashMap::new();
+    let mut basename_to_ids: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut dir_of: HashMap<i64, String> = HashMap::new();
+    let mut by_dir: HashMap<String, Vec<i64>> = HashMap::new();
+    for (id, p) in &paths {
+        let key = p.to_lowercase();
+        path_to_id.insert(key.clone(), *id);
+        let base = key.rsplit('/').next().unwrap_or(&key).to_string();
+        basename_to_ids.entry(base).or_default().push(*id);
+        let dir = key
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_default();
+        by_dir.entry(dir.clone()).or_default().push(*id);
+        dir_of.insert(*id, dir);
+    }
+
+    // Direct include edges: file -> set of included files.
+    let mut include_map: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for (file_id, target, quoted) in &includes {
+        let from_path = match paths.get(file_id) {
+            Some(p) => p,
+            None => continue,
+        };
+        let targets =
+            resolve_include_target(target, *quoted, from_path, &path_to_id, &basename_to_ids);
+        include_map.entry(*file_id).or_default().extend(targets);
+    }
+
+    // Per-file name index: file_id -> name -> [(symbol_id, line)].
+    let mut by_file: FileNameIndex = HashMap::new();
+    for c in symbols_by_name.values().flatten() {
+        by_file
+            .entry(c.file_id)
+            .or_default()
+            .entry(c.name.clone())
+            .or_default()
+            .push((c.id, c.line));
+    }
+    let unique_names: HashSet<&str> = symbols_by_name
+        .iter()
+        .filter(|(_, v)| {
+            let mut ids: HashSet<i64> = HashSet::new();
+            v.iter().all(|s| ids.insert(s.id)) && ids.len() == 1
+        })
+        .map(|(k, _)| k.as_str())
+        .collect();
+
+    let mut updates: Vec<(i64, i64, i32, &str)> = Vec::new();
+    let mut report = ResolveReport {
+        refs: refs.len(),
+        ..Default::default()
+    };
+    let mut reach_cache: HashMap<i64, HashSet<i64>> = HashMap::new();
+
+    for r in &refs {
+        let Some(candidates) = symbols_by_name.get(&r.name) else {
+            report.unresolved += 1;
+            continue;
+        };
+        if candidates.is_empty() {
+            report.unresolved += 1;
+            continue;
+        }
+        let reachable = reach_cache
+            .entry(r.file_id)
+            .or_insert_with(|| reachable_files(r.file_id, &include_map));
+
+        // Short-circuiting evidence search: strongest evidence first.
+        let mut scored: Vec<(i32, u32, i64)> = Vec::new();
+        collect_from_file(&mut scored, &by_file, r.file_id, &r.name, r.line, 101);
+        if scored.is_empty() {
+            for fid in reachable.iter() {
+                collect_from_file(&mut scored, &by_file, *fid, &r.name, r.line, 51);
+            }
+        }
+        if scored.is_empty() {
+            if let Some(ids) = dir_of.get(&r.file_id).and_then(|d| by_dir.get(d)) {
+                for fid in ids {
+                    collect_from_file(&mut scored, &by_file, *fid, &r.name, r.line, 21);
+                }
+            }
+        }
+        if scored.is_empty() && unique_names.contains(r.name.as_str()) {
+            for c in candidates {
+                scored.push((11, c.line.abs_diff(r.line), c.id));
+            }
+        }
+        // No local evidence and not globally unique: keep the global
+        // candidates as an explicit ambiguous set instead of guessing.
+        let mut no_evidence = false;
+        if scored.is_empty() {
+            for c in candidates {
+                scored.push((1, c.line.abs_diff(r.line), c.id));
+            }
+            no_evidence = true;
+        }
+        if scored.is_empty() {
+            report.unresolved += 1;
+            continue;
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        // Best entry per symbol (a symbol may have several locations).
+        let mut top: Vec<(i32, u32, i64)> = Vec::with_capacity(scored.len().min(16));
+        for c in scored {
+            if !top.iter().any(|o| o.2 == c.2) {
+                top.push(c);
+            }
+        }
+        let best_score = top[0].0;
+        let tied = top.iter().filter(|c| c.0 == best_score).count();
+        let status = if no_evidence || tied > 1 {
+            report.ambiguous += 1;
+            STATUS_AMBIGUOUS
+        } else {
+            report.resolved += 1;
+            STATUS_RESOLVED
+        };
+        for (rank, c) in top.iter().take(3).enumerate() {
+            updates.push((r.id, c.2, rank as i32, status));
+        }
+    }
+
+    store.apply_resolutions(&updates)?;
+    Ok(report)
+}
+
+/// Push all symbols named `name` defined in `file_id`, scored at `base`.
+fn collect_from_file(
+    scored: &mut Vec<(i32, u32, i64)>,
+    by_file: &FileNameIndex,
+    file_id: i64,
+    name: &str,
+    line: u32,
+    base: i32,
+) {
+    if let Some(m) = by_file.get(&file_id) {
+        if let Some(v) = m.get(name) {
+            for (id, l) in v {
+                scored.push((base, l.abs_diff(line), *id));
+            }
+        }
+    }
+}
+
+/// Files reachable from `start` through include edges, within depth limit.
+fn reachable_files(start: i64, include_map: &HashMap<i64, HashSet<i64>>) -> HashSet<i64> {
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back((start, 0usize));
+    seen.insert(start);
+    while let Some((f, depth)) = queue.pop_front() {
+        if depth >= MAX_INCLUDE_DEPTH {
+            continue;
+        }
+        if let Some(next) = include_map.get(&f) {
+            for &n in next {
+                if seen.insert(n) {
+                    queue.push_back((n, depth + 1));
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Map an include/import target to candidate file ids.
+fn resolve_include_target(
+    target: &str,
+    quoted: bool,
+    from_path: &str,
+    path_to_id: &HashMap<String, i64>,
+    basename_to_ids: &HashMap<String, Vec<i64>>,
+) -> Vec<i64> {
+    let mut out = Vec::new();
+    let target_lc = target.to_lowercase().replace('\\', "/");
+    let from_dir = from_path
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("");
+
+    // 1. Relative to the including file (quoted includes, python relative).
+    if quoted || target_lc.starts_with('.') {
+        let mut rel_dir = from_dir.to_string();
+        let mut t = target_lc.as_str();
+        while let Some(rest) = t.strip_prefix("../") {
+            rel_dir = rel_dir.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+            t = rest;
+        }
+        let t = t.trim_start_matches("./");
+        let joined = if rel_dir.is_empty() {
+            t.to_string()
+        } else {
+            format!("{rel_dir}/{t}")
+        };
+        if let Some(id) = path_to_id.get(&joined) {
+            out.push(*id);
+        }
+        // Java-style dotted import: com.example.Foo -> com/example/Foo.java
+        let dotted = joined.replace('.', "/");
+        for suffix in [".java", ".kt", ".py"] {
+            if let Some(id) = path_to_id.get(&(dotted.clone() + suffix)) {
+                out.push(*id);
+            }
+        }
+    }
+
+    // 2. Exact path match anywhere (e.g. #include "system/core/libcutils/x.h").
+    if let Some(id) = path_to_id.get(&target_lc) {
+        out.push(*id);
+    }
+    // Path suffix match for directory-ish targets.
+    if target_lc.ends_with('/') {
+        for (p, id) in path_to_id {
+            if p.starts_with(&target_lc) {
+                out.push(*id);
+            }
+        }
+    }
+
+    // 3. Basename match (headers, modules).
+    let base = target_lc.rsplit('/').next().unwrap_or(&target_lc);
+    if let Some(ids) = basename_to_ids.get(base) {
+        out.extend(ids);
+    }
+    // Java dotted imports: match by trailing path components.
+    if target_lc.contains('.') && !target_lc.contains('/') {
+        let as_path = target_lc.replace('.', "/");
+        for (p, id) in path_to_id {
+            if p.ends_with(&format!("{as_path}.java")) || p.ends_with(&format!("{as_path}.kt")) {
+                out.push(*id);
+            }
+        }
+    }
+
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn setup() -> (tempfile::TempDir, Store, i64, i64, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::create(&dir.path().join("t.db")).unwrap();
+        let main = s.insert_file("src/main.c", None, "c", 1, 1, "h1").unwrap();
+        let util_h = s.insert_file("src/util.h", None, "c", 1, 1, "h2").unwrap();
+        let other = s.insert_file("other/thing.c", None, "c", 1, 1, "h3").unwrap();
+
+        let helper = s
+            .upsert_symbol("l1", "c::helper", "c", "helper", "function", None, None, "tree-sitter")
+            .unwrap();
+        s.insert_symbol_location(helper, util_h, 0, 6, 1, 5, 1, 11, "definition")
+            .unwrap();
+        // A same-named symbol far away: must not win.
+        let decoy = s
+            .upsert_symbol("l1", "c::helper::decoy", "c", "helper", "function", None, None, "tree-sitter")
+            .unwrap();
+        s.insert_symbol_location(decoy, other, 10, 17, 2, 1, 2, 7, "definition")
+            .unwrap();
+        (dir, s, main, util_h, other)
+    }
+
+    #[test]
+    fn resolves_through_include() {
+        let (_d, mut s, main, _util, _other) = setup();
+        s.insert_include(main, "util.h", true, "include", 1, 10)
+            .unwrap();
+        s.insert_ref(main, 20, 26, 5, 3, 5, 9, "helper", "call").unwrap();
+        let rep = resolve(&mut s).unwrap();
+        assert_eq!(rep.resolved, 1);
+        let sym = s
+            .symbol_by_id(
+                s.unresolved_refs().unwrap().first().map(|_| 0).unwrap_or(0),
+            )
+            .unwrap();
+        // unresolved_refs is empty after resolution:
+        assert!(s.unresolved_refs().unwrap().is_empty());
+        let _ = sym;
+        // The resolved target is the one in util.h.
+        let x = s.xref_at(main, 5, 3).unwrap();
+        assert_eq!(x.def.unwrap().path, "src/util.h");
+    }
+
+    #[test]
+    fn same_file_wins() {
+        let (_d, mut s, main, _util, _other) = setup();
+        let local = s
+            .upsert_symbol("l1", "c::main::helper", "c", "helper", "function", None, None, "tree-sitter")
+            .unwrap();
+        s.insert_symbol_location(local, main, 100, 107, 10, 1, 10, 7, "definition")
+            .unwrap();
+        s.insert_ref(main, 200, 206, 20, 3, 20, 9, "helper", "call").unwrap();
+        resolve(&mut s).unwrap();
+        let x = s.xref_at(main, 20, 3).unwrap();
+        let d = x.def.unwrap();
+        assert_eq!(d.path, "src/main.c");
+        assert_eq!(d.line, 10);
+    }
+
+    #[test]
+    fn unresolved_when_no_candidate() {
+        let (_d, mut s, main, _u, _o) = setup();
+        s.insert_ref(main, 10, 16, 1, 1, 1, 8, "nosuch", "call").unwrap();
+        let rep = resolve(&mut s).unwrap();
+        assert_eq!(rep.resolved, 0);
+        assert_eq!(rep.unresolved, 1);
+    }
+}
+

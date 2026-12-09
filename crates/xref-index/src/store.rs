@@ -1,0 +1,757 @@
+//! SQLite storage for file metadata, symbol identities, locations and
+//! reference targets.
+//!
+//! Model (frozen in review):
+//! - `symbols` is a logical identity, with no location.
+//! - `symbol_locations` maps a symbol to any number of declaration/definition
+//!   sites (byte ranges are the stored truth).
+//! - `refs` describes occurrence sites only.
+//! - `ref_targets` holds 0..N candidate targets per reference with rank and
+//!   confidence (`heuristic` / `exact`).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+
+use xref_core::path::path_lookup_key;
+
+pub const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS files (
+  id         INTEGER PRIMARY KEY,
+  path       TEXT NOT NULL,
+  path_key   TEXT NOT NULL UNIQUE,
+  repo       TEXT,
+  lang       TEXT NOT NULL,
+  size       INTEGER NOT NULL,
+  mtime      INTEGER NOT NULL,
+  hash       TEXT NOT NULL,
+  indexed_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS symbols (
+  id        INTEGER PRIMARY KEY,
+  scheme    TEXT NOT NULL,
+  key       TEXT NOT NULL,
+  lang      TEXT NOT NULL,
+  name      TEXT NOT NULL,
+  kind      TEXT NOT NULL,
+  container TEXT,
+  signature TEXT,
+  origin    TEXT NOT NULL,
+  UNIQUE(scheme, key)
+);
+CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+
+CREATE TABLE IF NOT EXISTS symbol_locations (
+  id         INTEGER PRIMARY KEY,
+  symbol_id  INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+  file_id    INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  start_byte INTEGER NOT NULL,
+  end_byte   INTEGER NOT NULL,
+  line       INTEGER NOT NULL,
+  col        INTEGER NOT NULL,
+  end_line   INTEGER NOT NULL,
+  end_col    INTEGER NOT NULL,
+  role       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_symloc_symbol ON symbol_locations(symbol_id);
+CREATE INDEX IF NOT EXISTS idx_symloc_file ON symbol_locations(file_id);
+
+CREATE TABLE IF NOT EXISTS refs (
+  id         INTEGER PRIMARY KEY,
+  file_id    INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  start_byte INTEGER NOT NULL,
+  end_byte   INTEGER NOT NULL,
+  line       INTEGER NOT NULL,
+  col        INTEGER NOT NULL,
+  end_line   INTEGER NOT NULL,
+  end_col    INTEGER NOT NULL,
+  name       TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  resolution_status TEXT NOT NULL DEFAULT 'unresolved'
+);
+CREATE INDEX IF NOT EXISTS idx_refs_file ON refs(file_id);
+CREATE INDEX IF NOT EXISTS idx_refs_name ON refs(name);
+
+CREATE TABLE IF NOT EXISTS ref_targets (
+  ref_id     INTEGER NOT NULL REFERENCES refs(id) ON DELETE CASCADE,
+  symbol_id  INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+  rank       INTEGER NOT NULL,
+  origin     TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  PRIMARY KEY (ref_id, symbol_id)
+);
+CREATE INDEX IF NOT EXISTS idx_reftargets_symbol ON ref_targets(symbol_id);
+
+CREATE TABLE IF NOT EXISTS edges (
+  src   INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+  dst   INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+  kind  TEXT NOT NULL,
+  layer INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(src, dst, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst, kind);
+
+CREATE TABLE IF NOT EXISTS includes (
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  target  TEXT NOT NULL,
+  quoted  INTEGER NOT NULL,
+  kind    TEXT NOT NULL,
+  line    INTEGER NOT NULL,
+  col     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_includes_file ON includes(file_id);
+"#;
+
+/// Resolution status values stored in `refs.resolution_status`.
+pub const STATUS_UNRESOLVED: &str = "unresolved";
+pub const STATUS_RESOLVED: &str = "resolved";
+pub const STATUS_AMBIGUOUS: &str = "ambiguous";
+pub const STATUS_UNSUPPORTED: &str = "unsupported";
+
+#[derive(Debug, Clone)]
+pub struct SymbolRow {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub file_id: i64,
+    pub line: u32,
+    pub col: u32,
+    pub container: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefRow {
+    pub id: i64,
+    pub file_id: i64,
+    pub name: String,
+    pub kind: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileMeta {
+    pub id: i64,
+    pub path: String,
+    pub lang: String,
+    pub size: u64,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn create(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA temp_store=MEMORY;",
+        )?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("open {}", path.display()))?;
+        Ok(Self { conn })
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn begin(&mut self) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    pub fn commit(&mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn insert_file(
+        &mut self,
+        path: &str,
+        repo: Option<&str>,
+        lang: &str,
+        size: u64,
+        mtime: i64,
+        hash: &str,
+    ) -> Result<i64> {
+        let path_key = path_lookup_key(path);
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO files(path,path_key,repo,lang,size,mtime,hash,indexed_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(path_key) DO UPDATE SET
+               path=excluded.path, repo=excluded.repo, lang=excluded.lang,
+               size=excluded.size, mtime=excluded.mtime, hash=excluded.hash,
+               indexed_at=excluded.indexed_at",
+            params![path, path_key, repo, lang, size as i64, mtime, hash, now],
+        )?;
+        let id = self.conn.query_row(
+            "SELECT id FROM files WHERE path_key=?1",
+            params![path_key],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// Upsert a logical symbol identity and return its id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_symbol(
+        &mut self,
+        scheme: &str,
+        key: &str,
+        lang: &str,
+        name: &str,
+        kind: &str,
+        container: Option<&str>,
+        signature: Option<&str>,
+        origin: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO symbols(scheme,key,lang,name,kind,container,signature,origin)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(scheme,key) DO UPDATE SET
+               container=COALESCE(symbols.container, excluded.container),
+               signature=COALESCE(symbols.signature, excluded.signature)",
+            params![scheme, key, lang, name, kind, container, signature, origin],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT id FROM symbols WHERE scheme=?1 AND key=?2",
+            params![scheme, key],
+            |r| r.get(0),
+        )?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_symbol_location(
+        &mut self,
+        symbol_id: i64,
+        file_id: i64,
+        start_byte: u32,
+        end_byte: u32,
+        line: u32,
+        col: u32,
+        end_line: u32,
+        end_col: u32,
+        role: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO symbol_locations
+             (symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![symbol_id, file_id, start_byte, end_byte, line, col, end_line, end_col, role],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_ref(
+        &mut self,
+        file_id: i64,
+        start_byte: u32,
+        end_byte: u32,
+        line: u32,
+        col: u32,
+        end_line: u32,
+        end_col: u32,
+        name: &str,
+        kind: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,name,kind,resolution_status)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![file_id, start_byte, end_byte, line, col, end_line, end_col, name, kind, STATUS_UNRESOLVED],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn insert_include(
+        &mut self,
+        file_id: i64,
+        target: &str,
+        quoted: bool,
+        kind: &str,
+        line: u32,
+        col: u32,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO includes(file_id,target,quoted,kind,line,col) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![file_id, target, quoted as i32, kind, line, col],
+        )?;
+        Ok(())
+    }
+
+    /// All symbol definition locations, indexed by name.
+    pub fn symbols_by_name(&self) -> Result<HashMap<String, Vec<SymbolRow>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, s.container
+             FROM symbols s JOIN symbol_locations l ON l.symbol_id = s.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SymbolRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                file_id: r.get(3)?,
+                line: r.get(4)?,
+                col: r.get(5)?,
+                container: r.get(6)?,
+            })
+        })?;
+        let mut map: HashMap<String, Vec<SymbolRow>> = HashMap::new();
+        for row in rows {
+            let row = row?;
+            map.entry(row.name.clone()).or_default().push(row);
+        }
+        Ok(map)
+    }
+
+    pub fn unresolved_refs(&self) -> Result<Vec<RefRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_id, name, kind, line, col FROM refs WHERE resolution_status=?1",
+        )?;
+        let rows = stmt.query_map(params![STATUS_UNRESOLVED], |r| {
+            Ok(RefRow {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                name: r.get(2)?,
+                kind: r.get(3)?,
+                line: r.get(4)?,
+                col: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// (file_id, target, quoted) for every include/import edge.
+    pub fn all_includes(&self) -> Result<Vec<(i64, String, bool)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_id, target, quoted FROM includes")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i32>(2)? != 0))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn all_files(&self) -> Result<Vec<FileMeta>> {
+        let mut stmt = self.conn.prepare("SELECT id, path, lang, size FROM files")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(FileMeta {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                lang: r.get(2)?,
+                size: r.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn file_paths(&self) -> Result<HashMap<i64, String>> {
+        let mut stmt = self.conn.prepare("SELECT id, path FROM files")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+    }
+
+    pub fn file_by_path(&self, path: &str) -> Result<Option<FileMeta>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, path, lang, size FROM files WHERE path_key=?1",
+                params![path_lookup_key(path)],
+                |r| {
+                    Ok(FileMeta {
+                        id: r.get(0)?,
+                        path: r.get(1)?,
+                        lang: r.get(2)?,
+                        size: r.get::<_, i64>(3)? as u64,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Symbols defined in one file (for the code viewer).
+    pub fn symbols_in_file(&self, file_id: i64) -> Result<Vec<SymbolAt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.name, s.kind, l.line, l.col, l.end_line, l.end_col
+             FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
+             WHERE l.file_id=?1 ORDER BY l.line, l.col",
+        )?;
+        let rows = stmt.query_map(params![file_id], |r| {
+            Ok(SymbolAt {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                line: r.get(3)?,
+                col: r.get(4)?,
+                end_line: r.get(5)?,
+                end_col: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// References in one file with their resolution status.
+    pub fn refs_in_file(&self, file_id: i64) -> Result<Vec<RefAt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.name, r.kind, r.line, r.col, r.end_line, r.end_col,
+                    r.resolution_status, t.symbol_id
+             FROM refs r LEFT JOIN ref_targets t ON t.ref_id=r.id AND t.rank=0
+             WHERE r.file_id=?1 ORDER BY r.line, r.col",
+        )?;
+        let rows = stmt.query_map(params![file_id], |r| {
+            Ok(RefAt {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                line: r.get(3)?,
+                col: r.get(4)?,
+                end_line: r.get(5)?,
+                end_col: r.get(6)?,
+                status: r.get(7)?,
+                target: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Record candidate targets for references and update their status.
+    /// Each tuple is (ref_id, symbol_id, rank, status).
+    pub fn apply_resolutions(&mut self, updates: &[(i64, i64, i32, &str)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut ins = tx.prepare(
+                "INSERT OR IGNORE INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 VALUES(?1,?2,?3,'l1','heuristic')",
+            )?;
+            let mut upd = tx.prepare("UPDATE refs SET resolution_status=?2 WHERE id=?1")?;
+            for (ref_id, sym_id, rank, status) in updates {
+                ins.execute(params![ref_id, sym_id, rank])?;
+                if *rank == 0 {
+                    upd.execute(params![ref_id, status])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn counts(&self) -> Result<(u64, u64, u64)> {
+        let files: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
+        let symbols: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM symbols", [], |r| r.get(0))?;
+        let refs: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM refs", [], |r| r.get(0))?;
+        Ok((files as u64, symbols as u64, refs as u64))
+    }
+
+    /// Resolve the cursor position: a definition whose byte range contains
+    /// the cursor, or a reference (followed to its best-ranked target), plus
+    /// all references of the resulting symbol.
+    pub fn xref_at(&self, file_id: i64, line: u32, col: u32) -> Result<XrefResult> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, l.end_line, l.end_col, f.path
+             FROM symbols s
+             JOIN symbol_locations l ON l.symbol_id = s.id
+             JOIN files f ON f.id = l.file_id
+             WHERE l.file_id=?1
+               AND (l.line < ?2 OR (l.line = ?2 AND l.col <= ?3))
+               AND (l.end_line > ?2 OR (l.end_line = ?2 AND l.end_col >= ?3))
+             ORDER BY (l.end_byte - l.start_byte) ASC
+             LIMIT 1",
+        )?;
+        let def = stmt
+            .query_row(params![file_id, line, col], |r| {
+                Ok(XrefSymbol {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    file_id: r.get(3)?,
+                    line: r.get(4)?,
+                    col: r.get(5)?,
+                    end_line: r.get(6)?,
+                    end_col: r.get(7)?,
+                    path: r.get(8)?,
+                })
+            })
+            .optional()?;
+        let (def, via_ref) = if def.is_none() {
+            let target: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT t.symbol_id
+                     FROM refs r JOIN ref_targets t ON t.ref_id=r.id
+                     WHERE r.file_id=?1
+                       AND (r.line < ?2 OR (r.line = ?2 AND r.col <= ?3))
+                       AND (r.end_line > ?2 OR (r.end_line = ?2 AND r.end_col >= ?3))
+                     ORDER BY t.rank ASC LIMIT 1",
+                    params![file_id, line, col],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match target {
+                Some(sym_id) => (self.symbol_by_id(sym_id)?, true),
+                None => (None, false),
+            }
+        } else {
+            (def, false)
+        };
+        let refs = match &def {
+            Some(d) => self.refs_for_symbol(d.id)?,
+            None => Vec::new(),
+        };
+        Ok(XrefResult { def, refs, via_ref })
+    }
+
+    pub fn symbol_by_id(&self, id: i64) -> Result<Option<XrefSymbol>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, l.end_line, l.end_col, f.path
+                 FROM symbols s
+                 JOIN symbol_locations l ON l.symbol_id = s.id
+                 JOIN files f ON f.id = l.file_id
+                 WHERE s.id=?1 LIMIT 1",
+                params![id],
+                |r| {
+                    Ok(XrefSymbol {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        kind: r.get(2)?,
+                        file_id: r.get(3)?,
+                        line: r.get(4)?,
+                        col: r.get(5)?,
+                        end_line: r.get(6)?,
+                        end_col: r.get(7)?,
+                        path: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn refs_for_symbol(&self, symbol_id: i64) -> Result<Vec<XrefLocation>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.line, r.col, r.end_line, r.end_col, f.path, r.kind, t.confidence
+             FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id
+             JOIN files f ON f.id=r.file_id
+             WHERE t.symbol_id=?1 ORDER BY f.path, r.line, r.col",
+        )?;
+        let rows = stmt.query_map(params![symbol_id], |r| {
+            Ok(XrefLocation {
+                line: r.get(0)?,
+                col: r.get(1)?,
+                end_line: r.get(2)?,
+                end_col: r.get(3)?,
+                path: r.get(4)?,
+                kind: r.get(5)?,
+                confidence: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn search_symbols(&self, name: &str, limit: usize) -> Result<Vec<XrefSymbol>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, l.end_line, l.end_col, f.path
+             FROM symbols s
+             JOIN symbol_locations l ON l.symbol_id = s.id
+             JOIN files f ON f.id = l.file_id
+             WHERE s.name LIKE ?1 ESCAPE '\\'
+             ORDER BY (s.name = ?2) DESC, length(s.name), s.name
+             LIMIT ?3",
+        )?;
+        let like = format!("%{}%", escape_like(name));
+        let rows = stmt.query_map(params![like, name, limit as i64], |r| {
+            Ok(XrefSymbol {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                file_id: r.get(3)?,
+                line: r.get(4)?,
+                col: r.get(5)?,
+                end_line: r.get(6)?,
+                end_col: r.get(7)?,
+                path: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+#[derive(Debug, Clone)]
+pub struct XrefSymbol {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub file_id: i64,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct XrefLocation {
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub path: String,
+    pub kind: String,
+    pub confidence: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SymbolAt {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefAt {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub status: String,
+    pub target: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct XrefResult {
+    pub def: Option<XrefSymbol>,
+    pub refs: Vec<XrefLocation>,
+    pub via_ref: bool,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(&dir.path().join("t.db")).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn inserts_and_reads_files() {
+        let (_d, mut s) = tmp_store();
+        let id = s.insert_file("src/a.c", None, "c", 10, 1, "abc").unwrap();
+        let files = s.all_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id, id);
+        assert_eq!(files[0].path, "src/a.c");
+        // Lookup key follows the file system's case convention.
+        let id2 = s.insert_file("SRC/A.C", None, "c", 10, 1, "abc").unwrap();
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(id, id2);
+        } else {
+            assert_ne!(id, id2);
+        }
+    }
+
+    #[test]
+    fn symbol_upsert_merges_by_scheme_key() {
+        let (_d, mut s) = tmp_store();
+        let fid = s.insert_file("a.c", None, "c", 1, 1, "h").unwrap();
+        let a = s
+            .upsert_symbol("l1", "c::f", "c", "f", "function", None, Some("int f()"), "tree-sitter")
+            .unwrap();
+        let b = s
+            .upsert_symbol("l1", "c::f", "c", "f", "function", None, None, "tree-sitter")
+            .unwrap();
+        assert_eq!(a, b);
+        s.insert_symbol_location(a, fid, 0, 5, 1, 1, 1, 6, "definition")
+            .unwrap();
+        let rows = s.symbols_by_name().unwrap();
+        assert_eq!(rows["f"].len(), 1);
+    }
+
+    #[test]
+    fn xref_follows_reference_to_definition() {
+        let (_d, mut s) = tmp_store();
+        let fid = s.insert_file("a.c", None, "c", 1, 1, "h").unwrap();
+        let sym = s
+            .upsert_symbol("l1", "c::f", "c", "f", "function", None, None, "tree-sitter")
+            .unwrap();
+        s.insert_symbol_location(sym, fid, 20, 25, 3, 5, 3, 6, "definition")
+            .unwrap();
+        let ref_id = s
+            .insert_ref(fid, 100, 101, 10, 2, 10, 3, "f", "call")
+            .unwrap();
+        s.apply_resolutions(&[(ref_id, sym, 0, STATUS_RESOLVED)])
+            .unwrap();
+        let x = s.xref_at(fid, 10, 2).unwrap();
+        assert_eq!(x.def.unwrap().name, "f");
+        assert!(x.via_ref);
+        assert_eq!(s.refs_for_symbol(sym).unwrap().len(), 1);
+        assert!(s.unresolved_refs().unwrap().is_empty());
+    }
+}

@@ -1,0 +1,177 @@
+//! Language detection from file names and extensions.
+
+use std::fmt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    C,
+    Cpp,
+    Java,
+    Kotlin,
+    Python,
+    JavaScript,
+    TypeScript,
+    Rust,
+    Go,
+    Shell,
+    Make,
+    Blueprint,
+    Markdown,
+    Xml,
+    Json,
+    Other,
+}
+
+impl Language {
+    /// Stable short name used in indexes and query filters.
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::C => "c",
+            Language::Cpp => "c++",
+            Language::Java => "java",
+            Language::Kotlin => "kotlin",
+            Language::Python => "python",
+            Language::JavaScript => "javascript",
+            Language::TypeScript => "typescript",
+            Language::Rust => "rust",
+            Language::Go => "go",
+            Language::Shell => "shell",
+            Language::Make => "make",
+            Language::Blueprint => "blueprint",
+            Language::Markdown => "markdown",
+            Language::Xml => "xml",
+            Language::Json => "json",
+            Language::Other => "other",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Language> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "c" => Language::C,
+            "c++" | "cpp" | "cxx" | "cc" => Language::Cpp,
+            "java" => Language::Java,
+            "kotlin" | "kt" => Language::Kotlin,
+            "python" | "py" => Language::Python,
+            "javascript" | "js" => Language::JavaScript,
+            "typescript" | "ts" => Language::TypeScript,
+            "rust" | "rs" => Language::Rust,
+            "go" => Language::Go,
+            "shell" | "sh" | "bash" => Language::Shell,
+            "make" => Language::Make,
+            "blueprint" | "bp" => Language::Blueprint,
+            "markdown" | "md" => Language::Markdown,
+            "xml" => Language::Xml,
+            "json" => Language::Json,
+            "other" => Language::Other,
+            _ => return None,
+        })
+    }
+
+    /// Whether a tree-sitter grammar is wired up for this language in xref-parse.
+    pub fn is_parsed(self) -> bool {
+        matches!(
+            self,
+            Language::C
+                | Language::Cpp
+                | Language::Java
+                | Language::Kotlin
+                | Language::Python
+                | Language::JavaScript
+                | Language::TypeScript
+                | Language::Rust
+        )
+    }
+}
+
+impl fmt::Display for Language {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Detect a language from a path (file name takes precedence over extension).
+pub fn detect(path: &Path) -> Language {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+
+    // Exact file names first.
+    match file_name {
+        "Android.bp" | "Blueprints" => return Language::Blueprint,
+        "Android.mk" | "Makefile" | "makefile" | "GNUmakefile" => return Language::Make,
+        "CMakeLists.txt" => return Language::Make,
+        _ => {}
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "c" => Language::C,
+        "h" => {
+            // Headers: default to C; callers may refine using the repo mix.
+            Language::C
+        }
+        "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "inl" | "inc" => Language::Cpp,
+        "java" => Language::Java,
+        "kt" | "kts" => Language::Kotlin,
+        "py" | "pyi" | "pyw" => Language::Python,
+        "js" | "mjs" | "cjs" | "jsx" => Language::JavaScript,
+        "ts" | "mts" | "cts" | "tsx" => Language::TypeScript,
+        "rs" => Language::Rust,
+        "go" => Language::Go,
+        "sh" | "bash" | "zsh" | "fish" => Language::Shell,
+        "mk" => Language::Make,
+        "bp" => Language::Blueprint,
+        "md" | "markdown" => Language::Markdown,
+        "xml" | "xsd" | "xsl" => Language::Xml,
+        "json" | "jsonc" => Language::Json,
+        _ => Language::Other,
+    }
+}
+
+/// Languages whose source text is always UTF-8-ish and worth parsing.
+pub fn is_source(lang: Language) -> bool {
+    !matches!(lang, Language::Other | Language::Markdown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn detects_common_languages() {
+        let cases = [
+            ("src/main.c", Language::C),
+            ("src/foo.cc", Language::Cpp),
+            ("src/Foo.java", Language::Java),
+            ("src/Foo.kt", Language::Kotlin),
+            ("tools/x.py", Language::Python),
+            ("web/app.ts", Language::TypeScript),
+            ("web/app.js", Language::JavaScript),
+            ("kernel/lib.rs", Language::Rust),
+            ("Android.bp", Language::Blueprint),
+            ("Android.mk", Language::Make),
+            ("README.md", Language::Markdown),
+        ];
+        for (p, want) in cases {
+            assert_eq!(detect(&PathBuf::from(p)), want, "path {p}");
+        }
+    }
+
+    #[test]
+    fn roundtrips_names() {
+        for lang in [Language::C, Language::Cpp, Language::Java, Language::Kotlin, Language::Python] {
+            assert_eq!(Language::from_name(lang.name()), Some(lang));
+        }
+    }
+}

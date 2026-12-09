@@ -1,0 +1,54 @@
+//! Language-agnostic parse output.
+
+use xref_core::{Language, RefKind, SymbolKind};
+
+/// 1-based line, 1-based byte column. Byte offsets are the stored truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pos {
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedSymbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub pos: Pos,
+    /// Nearest enclosing named scope (class / namespace / function).
+    pub container: Option<String>,
+    /// Full enclosing scope path, outermost first.
+    pub scope: Vec<String>,
+    pub signature: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedRef {
+    pub name: String,
+    pub kind: RefKind,
+    pub pos: Pos,
+    pub scope: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Include {
+    pub kind: RefKind,
+    /// Header path (`stdio.h`) or import target (`java.util.List`).
+    pub target: String,
+    /// True for `#include "x"`, false for `#include <x>`.
+    pub quoted: bool,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedFile {
+    pub lang: Option<Language>,
+    pub symbols: Vec<ParsedSymbol>,
+    pub refs: Vec<ParsedRef>,
+    pub includes: Vec<Include>,
+    /// 1 if the tree contains syntax errors.
+    pub errors: usize,
+}

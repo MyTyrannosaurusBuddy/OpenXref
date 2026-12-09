@@ -1,0 +1,23 @@
+[package]
+name = "xref-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xref-core = { path = "../xref-core" }
+xref-search = { path = "../xref-search" }
+xref-parse = { path = "../xref-parse" }
+anyhow.workspace = true
+blake3.workspace = true
+rayon.workspace = true
+walkdir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+ignore = "0.4.35"
+memmap2.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
