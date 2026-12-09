@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::Result;
 
-use crate::store::{Store, STATUS_AMBIGUOUS, STATUS_RESOLVED};
+use crate::store::{Resolution, Store, STATUS_AMBIGUOUS, STATUS_RESOLVED};
 
 #[derive(Debug, Default, Clone)]
 pub struct ResolveReport {
@@ -86,7 +86,7 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         .map(|(k, _)| k.as_str())
         .collect();
 
-    let mut updates: Vec<(i64, i64, i32, &str)> = Vec::new();
+    let mut updates: Vec<Resolution> = Vec::new();
     let mut report = ResolveReport {
         refs: refs.len(),
         ..Default::default()
@@ -156,8 +156,18 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
             report.resolved += 1;
             STATUS_RESOLVED
         };
+        // Keep the top candidates (deterministic order), rank 0 is primary.
+        let candidate_count = top.len() as u32;
+        let truncated = top.len() > 3;
         for (rank, c) in top.iter().take(3).enumerate() {
-            updates.push((r.id, c.2, rank as i32, status));
+            updates.push(Resolution {
+                ref_id: r.id,
+                symbol_id: c.2,
+                rank: rank as i32,
+                status,
+                candidate_count: Some(candidate_count),
+                truncated,
+            });
         }
     }
 

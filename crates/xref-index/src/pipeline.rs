@@ -99,7 +99,7 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
         let fid = store.insert_file(&w.rel, None, w.lang.name(), w.size, w.mtime, &w.hash)?;
         file_ids.push(fid);
         for sym in &w.parsed.symbols {
-            let key = make_key(w.lang, sym);
+            let key = make_key(w.lang, &w.rel, sym);
             let sid = store.upsert_symbol(
                 "l1",
                 &key,
@@ -279,14 +279,22 @@ fn process_file(root: &Path, abs: PathBuf, max_size: u64) -> Option<FileWork> {
     })
 }
 
-/// L1 symbol identity key (scheme `l1`). Deliberately excludes the file so
-/// that a header declaration and a source definition merge. (Overloads may
-/// collide; an L2 import replaces this with compiler-grade identities.)
-fn make_key(lang: Language, sym: &ParsedSymbol) -> String {
+/// L1 symbol identity key (scheme `l1`).
+///
+/// C/C++ file-level symbols may have internal linkage (`static`), so they are
+/// file-scoped: identical names in different files stay distinct. Class and
+/// namespace members are project-level and merge by language evidence.
+fn make_key(lang: Language, rel_path: &str, sym: &ParsedSymbol) -> String {
     let scope = sym.scope.join("::");
+    let file_part = if matches!(lang, Language::C | Language::Cpp) && sym.scope.is_empty() {
+        format!("{rel_path}|")
+    } else {
+        String::new()
+    };
     format!(
-        "{}|{}|{}|{}",
+        "{}|{}{}|{}|{}",
         lang.name(),
+        file_part,
         scope,
         sym.kind.as_str(),
         sym.name

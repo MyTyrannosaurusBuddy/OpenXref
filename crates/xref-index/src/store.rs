@@ -75,7 +75,10 @@ CREATE TABLE IF NOT EXISTS refs (
   end_col    INTEGER NOT NULL,
   name       TEXT NOT NULL,
   kind       TEXT NOT NULL,
-  resolution_status TEXT NOT NULL DEFAULT 'unresolved'
+  resolution_status TEXT NOT NULL DEFAULT 'unresolved',
+    -- resolved | ambiguous | unresolved | unsupported
+  candidate_count   INTEGER,
+  candidates_truncated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_refs_file ON refs(file_id);
 CREATE INDEX IF NOT EXISTS idx_refs_name ON refs(name);
@@ -454,19 +457,27 @@ impl Store {
     }
 
     /// Record candidate targets for references and update their status.
-    /// Each tuple is (ref_id, symbol_id, rank, status).
-    pub fn apply_resolutions(&mut self, updates: &[(i64, i64, i32, &str)]) -> Result<()> {
+    /// Only the rank-0 update writes the ref's resolution metadata.
+    pub fn apply_resolutions(&mut self, updates: &[Resolution]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
             let mut ins = tx.prepare(
                 "INSERT OR IGNORE INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
                  VALUES(?1,?2,?3,'l1','heuristic')",
             )?;
-            let mut upd = tx.prepare("UPDATE refs SET resolution_status=?2 WHERE id=?1")?;
-            for (ref_id, sym_id, rank, status) in updates {
-                ins.execute(params![ref_id, sym_id, rank])?;
-                if *rank == 0 {
-                    upd.execute(params![ref_id, status])?;
+            let mut upd = tx.prepare(
+                "UPDATE refs SET resolution_status=?2, candidate_count=?3, candidates_truncated=?4
+                 WHERE id=?1",
+            )?;
+            for u in updates {
+                ins.execute(params![u.ref_id, u.symbol_id, u.rank])?;
+                if u.rank == 0 {
+                    upd.execute(params![
+                        u.ref_id,
+                        u.status,
+                        u.candidate_count,
+                        u.truncated as i32
+                    ])?;
                 }
             }
         }
@@ -676,6 +687,17 @@ pub struct RefAt {
     pub target: Option<i64>,
 }
 
+/// One candidate update produced by name resolution.
+#[derive(Debug, Clone)]
+pub struct Resolution {
+    pub ref_id: i64,
+    pub symbol_id: i64,
+    pub rank: i32,
+    pub status: &'static str,
+    pub candidate_count: Option<u32>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct XrefResult {
     pub def: Option<XrefSymbol>,
@@ -746,8 +768,15 @@ mod tests {
         let ref_id = s
             .insert_ref(fid, 100, 101, 10, 2, 10, 3, "f", "call")
             .unwrap();
-        s.apply_resolutions(&[(ref_id, sym, 0, STATUS_RESOLVED)])
-            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id,
+            symbol_id: sym,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
         let x = s.xref_at(fid, 10, 2).unwrap();
         assert_eq!(x.def.unwrap().name, "f");
         assert!(x.via_ref);

@@ -9,3 +9,4 @@ xref-core = { path = "../xref-core" }
 regex.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+regex-syntax = "0.8.12"

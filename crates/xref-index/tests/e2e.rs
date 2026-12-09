@@ -1,16 +1,183 @@
 //! End-to-end: build an index over a fixture tree, then search and xref it.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+use regex::RegexBuilder;
 use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::Searcher;
+use xref_search::query::Pattern;
 use xref_search::parse_query;
 
 fn write(root: &Path, rel: &str, content: &str) {
     let p = root.join(rel);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, content).unwrap();
+}
+
+fn indexed(files: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, Searcher) {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    for (rel, content) in files {
+        write(root.path(), rel, content);
+    }
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+    (root, idx, searcher)
+}
+
+fn hit_paths(searcher: &Searcher, q: &str) -> HashSet<String> {
+    searcher
+        .search(&parse_query(q), 100_000)
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|h| h.path)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// M1 correctness gate: regressions for the known P0 bugs.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn short_literal_without_trigram_must_not_return_empty() {
+    // "ab" has a literal but no trigram: the index cannot constrain it.
+    // The old planner called and_candidates([]) and returned no files.
+    let (_root, _idx, s) = indexed(&[("a.txt", "xxabyy\n"), ("b.txt", "nothing\n")]);
+    let paths = hit_paths(&s, "ab");
+    assert!(paths.contains("a.txt"), "hits: {paths:?}");
+}
+
+#[test]
+fn alternation_branch_without_literal_must_not_be_constrained() {
+    // "abcdef|xy": the xy branch has no >=3-byte literal, so the whole
+    // alternation is unconstrained (All), not filtered by "abcdef".
+    let (_root, _idx, s) = indexed(&[("only_xy.txt", "xy\n"), ("has_abcdef.txt", "abcdef\n")]);
+    let paths = hit_paths(&s, "/abcdef|xy/");
+    assert!(paths.contains("only_xy.txt"), "hits: {paths:?}");
+    assert!(paths.contains("has_abcdef.txt"), "hits: {paths:?}");
+}
+
+#[test]
+fn multiple_terms_require_all_of_them_per_file() {
+    // Counterexample: contains foo, abc and bcd (so the trigram candidates
+    // match) but NOT the contiguous literal "abcd". The old evaluator
+    // collected per-pattern hits without requiring the full AND.
+    let files = [
+        ("counter.txt", "foo abc bcd\n"),
+        ("both.txt", "foo abcd\n"),
+        ("only_foo.txt", "foo\n"),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let paths = hit_paths(&s, "foo abcd");
+    assert!(!paths.contains("counter.txt"), "hits: {paths:?}");
+    assert!(!paths.contains("only_foo.txt"), "hits: {paths:?}");
+    assert!(paths.contains("both.txt"), "hits: {paths:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Randomized differential test against a full-scan oracle.
+// ---------------------------------------------------------------------------
+
+fn line_starts(content: &str) -> Vec<usize> {
+    let mut v = vec![0usize];
+    for (i, b) in content.bytes().enumerate() {
+        if b == b'\n' {
+            v.push(i + 1);
+        }
+    }
+    v
+}
+
+/// Full-scan oracle: same file set and regex/case semantics as the engine.
+/// Returns the set of (path, line, 1-based byte column) match starts.
+fn oracle(files: &[(&str, &str)], q: &str) -> HashSet<(String, u32, u32)> {
+    let query = parse_query(q);
+    let mut out = HashSet::new();
+    for (path, content) in files {
+        let starts = line_starts(content);
+        let mut per_pattern: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut all_match = true;
+        for p in query.patterns() {
+            let expr = match p {
+                Pattern::Substring(s) | Pattern::Phrase(s) => regex::escape(s),
+                Pattern::Regex(r) => r.clone(),
+            };
+            let re = RegexBuilder::new(&expr)
+                .case_insensitive(!query.case_sensitive)
+                .multi_line(true)
+                .build()
+                .unwrap();
+            let spans: Vec<(u32, u32)> = re
+                .find_iter(content)
+                .map(|m| {
+                    let start = m.start();
+                    let li = match starts.binary_search(&start) {
+                        Ok(i) => i,
+                        Err(i) => i.saturating_sub(1),
+                    };
+                    (li as u32 + 1, (start - starts[li]) as u32 + 1)
+                })
+                .collect();
+            if spans.is_empty() {
+                all_match = false;
+                break;
+            }
+            per_pattern.push(spans);
+        }
+        if all_match {
+            for spans in per_pattern {
+                for (l, c) in spans {
+                    out.insert((path.to_string(), l, c));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn randomized_differential_against_full_scan_oracle() {
+    // Deterministic LCG so failures are reproducible.
+    let mut state: u64 = 0x5eed_1234;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as u32
+    };
+    let alphabet: Vec<char> = "abABc dfoo/12_".chars().collect();
+    let mut owned: Vec<(String, String)> = Vec::new();
+    for i in 0..24 {
+        let len = 5 + (next() % 180) as usize;
+        let content: String = (0..len)
+            .map(|_| alphabet[(next() as usize) % alphabet.len()])
+            .collect();
+        owned.push((format!("f{i:02}.txt"), content));
+    }
+    let files: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let (_root, _idx, s) = indexed(&files);
+
+    let queries = [
+        "ab", "AB", "abc", "foo", "abcd|foo", "/a.c/", "ab cd", "foo ab", "o", "/ab+c/",
+        "case:yes AB", "d foo", "/f.o/",
+    ];
+    for q in queries {
+        let got: HashSet<(String, u32, u32)> = s
+            .search(&parse_query(q), 100_000)
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|h| (h.path, h.line, h.col))
+            .collect();
+        let want = oracle(&files, q);
+        assert_eq!(got, want, "query {q:?} diverges from oracle");
+    }
 }
 
 #[test]

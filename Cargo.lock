@@ -1415,6 +1415,7 @@ name = "xref-search"
 version = "0.1.0"
 dependencies = [
  "regex",
+ "regex-syntax",
  "serde",
  "thiserror",
  "xref-core",

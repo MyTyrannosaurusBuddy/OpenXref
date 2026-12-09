@@ -8,9 +8,9 @@ use anyhow::{Context, Result};
 use memmap2::Mmap;
 use regex::{Regex, RegexBuilder};
 use xref_search::{
+    candidate::{self, Constraint},
     query::{Pattern, Query},
-    required_literals,
-    trigram::{trigram_bytes, TrigramIndex},
+    trigram::TrigramIndex,
 };
 
 use crate::store::{FileMeta, Store};
@@ -93,9 +93,9 @@ impl Searcher {
 
     /// Execute a query, returning up to `limit` hits.
     pub fn search(&self, q: &Query, limit: usize) -> Result<SearchOutcome> {
-        // 1. Compile patterns.
-        let mut compiled: Vec<(Regex, Pattern)> = Vec::new();
-        let mut degraded = false;
+        // 1. Compile patterns. Unsupported regex dialects are an error: we
+        //    never silently change the query's semantics.
+        let mut compiled: Vec<Regex> = Vec::new();
         for p in q.patterns() {
             let expr = match p {
                 Pattern::Substring(s) | Pattern::Phrase(s) => regex::escape(s),
@@ -105,74 +105,48 @@ impl Searcher {
                 .case_insensitive(!q.case_sensitive)
                 .multi_line(true)
                 .size_limit(10 * 1024 * 1024)
-                .build();
-            match re {
-                Ok(re) => compiled.push((re, p.clone())),
-                Err(_) => {
-                    // Unsupported regex dialect: fall back to a literal search
-                    // and flag the result as degraded.
-                    degraded = true;
-                    if let Ok(re) = RegexBuilder::new(&regex::escape(p.text()))
-                        .case_insensitive(!q.case_sensitive)
-                        .multi_line(true)
-                        .build()
-                    {
-                        compiled.push((re, Pattern::Substring(p.text().to_string())));
-                    }
-                }
-            }
+                .build()
+                .map_err(|e| anyhow::anyhow!("unsupported regex: {e}"))?;
+            compiled.push(re);
+        }
+        if compiled.is_empty() {
+            return Ok(SearchOutcome::default());
         }
 
-        // 2. Collect guaranteed / heuristic literals for the trigram prefilter.
-        let mut must_lits: Vec<String> = Vec::new();
-        let mut should_lits: Vec<String> = Vec::new();
+        // 2. Conservative trigram constraint from the HIR of every pattern.
+        let mut parts: Vec<Constraint> = Vec::new();
         for p in q.patterns() {
             match p {
-                Pattern::Substring(s) | Pattern::Phrase(s) => must_lits.push(s.clone()),
+                Pattern::Substring(s) | Pattern::Phrase(s) => {
+                    if !q.case_sensitive && !s.is_ascii() {
+                        // Unicode case folding cannot be guaranteed by the
+                        // ASCII-folded byte index.
+                        parts.push(Constraint::All);
+                    } else {
+                        parts.push(candidate::literal(s.as_bytes()));
+                    }
+                }
                 Pattern::Regex(r) => {
-                    let req = required_literals(r);
-                    must_lits.extend(req.must);
-                    should_lits.extend(req.should);
-                }
-            }
-        }
-        // Case folding is only guaranteed for ASCII; non-ASCII queries fall
-        // back to a full scan rather than risking false negatives.
-        if must_lits
-            .iter()
-            .chain(&should_lits)
-            .any(|l| !l.is_ascii())
-        {
-            must_lits.clear();
-            should_lits.clear();
-        }
-
-        // 3. Candidate file ids from all segments (union: a file lives in one segment).
-        let use_index = !must_lits.is_empty() || !should_lits.is_empty();
-        let mut candidate: Option<HashSet<u32>> = None;
-        if use_index {
-            let mut set: HashSet<u32> = HashSet::new();
-            for mmap in &self.segments {
-                let idx = TrigramIndex::open(&mmap[..])?;
-                if !must_lits.is_empty() {
-                    let mut grams: Vec<u32> = Vec::new();
-                    for l in &must_lits {
-                        grams.extend(trigram_bytes(&l.to_ascii_lowercase()));
-                    }
-                    set.extend(idx.and_candidates(&grams));
-                } else {
-                    for l in &should_lits {
-                        let grams = trigram_bytes(&l.to_ascii_lowercase());
-                        set.extend(idx.and_candidates(&grams));
+                    if !q.case_sensitive && !r.is_ascii() {
+                        parts.push(Constraint::All);
+                    } else {
+                        parts.push(
+                            candidate::for_regex(r)
+                                .map_err(|e| anyhow::anyhow!("unsupported regex: {e}"))?,
+                        );
                     }
                 }
             }
-            candidate = Some(set);
         }
+        let constraint = Constraint::and(parts);
+        let candidate = self.eval_constraint(&constraint)?;
         let full_scan = candidate.is_none();
-        let candidate_files = candidate.as_ref().map(|s| s.len()).unwrap_or(self.files.len());
+        let candidate_files = candidate
+            .as_ref()
+            .map(|s| s.len())
+            .unwrap_or(self.files.len());
 
-        // 4. File-level filters.
+        // 3. File-level filters.
         let file_res: Vec<Regex> = q.file_filters().map(compile_filter).collect();
         let neg_res: Vec<Regex> = q.neg_paths().map(compile_filter).collect();
         let langs: Vec<String> = q.langs().map(|s| s.to_lowercase()).collect();
@@ -183,7 +157,8 @@ impl Searcher {
         };
         ids.sort_unstable();
 
-        // 5. Verify candidates by reading file contents.
+        // 4. Exact evaluation: a file must match the complete query (every
+        //    pattern) before any hit is collected.
         let mut hits: Vec<SearchHit> = Vec::new();
         let mut files_matched: HashSet<i64> = HashSet::new();
         let mut scanned = 0usize;
@@ -210,7 +185,13 @@ impl Searcher {
             let text = String::from_utf8_lossy(&bytes);
             let line_starts = line_starts(&bytes);
 
-            for (re, _p) in &compiled {
+            // Verify the full query first (implicit AND over all patterns).
+            if !compiled.iter().all(|re| re.is_match(&text)) {
+                continue;
+            }
+            files_matched.insert(id);
+
+            for re in &compiled {
                 for m in re.find_iter(&text).take(PER_FILE_MATCH_CAP) {
                     let start = m.start();
                     let line_idx = match line_starts.binary_search(&start) {
@@ -235,7 +216,6 @@ impl Searcher {
                         text: snippet(line_text, start - line_start, 200),
                         kind: "match".to_string(),
                     });
-                    files_matched.insert(id);
                     if hits.len() >= limit {
                         truncated = true;
                         break 'files;
@@ -254,8 +234,24 @@ impl Searcher {
             scanned_files: scanned,
             truncated,
             full_scan,
-            degraded,
+            degraded: false,
         })
+    }
+
+    /// Evaluate a trigram constraint across all segments.
+    /// `None` means unconstrained (every file is a candidate).
+    fn eval_constraint(&self, c: &Constraint) -> Result<Option<HashSet<u32>>> {
+        match c {
+            Constraint::All => Ok(None),
+            _ => {
+                let mut union: HashSet<u32> = HashSet::new();
+                for mmap in &self.segments {
+                    let idx = TrigramIndex::open(&mmap[..])?;
+                    union.extend(eval_in_segment(&idx, c));
+                }
+                Ok(Some(union))
+            }
+        }
     }
 
     /// File contents, path-checked against the index root.
@@ -331,8 +327,58 @@ pub struct TreeEntry {
     pub lang: Option<String>,
 }
 
-fn line_starts(bytes: &[u8]) -> Vec<usize> {
-    let mut v = vec![0usize];
+/// Evaluate a constraint inside one segment's posting lists.
+fn eval_in_segment(idx: &TrigramIndex, c: &Constraint) -> Vec<u32> {
+    match c {
+        // As a child of And/Or a full range is a safe superset.
+        Constraint::All => (0..idx.doc_count()).collect(),
+        Constraint::None => Vec::new(),
+        Constraint::Gram(g) => idx.postings(*g),
+        Constraint::And(parts) => {
+            let mut acc: Option<Vec<u32>> = None;
+            for p in parts {
+                if matches!(p, Constraint::All) {
+                    continue;
+                }
+                let s = eval_in_segment(idx, p);
+                acc = Some(match acc {
+                    None => s,
+                    Some(prev) => intersect_sorted(&prev, &s),
+                });
+                if acc.as_ref().map(|v| v.is_empty()).unwrap_or(false) {
+                    break;
+                }
+            }
+            acc.unwrap_or_default()
+        }
+        Constraint::Or(parts) => {
+            let mut set = std::collections::BTreeSet::new();
+            for p in parts {
+                set.extend(eval_in_segment(idx, p));
+            }
+            set.into_iter().collect()
+        }
+    }
+}
+
+fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+fn line_starts(bytes: &[u8]) -> Vec<usize> {    let mut v = vec![0usize];
     for (i, b) in bytes.iter().enumerate() {
         if *b == b'\n' {
             v.push(i + 1);
