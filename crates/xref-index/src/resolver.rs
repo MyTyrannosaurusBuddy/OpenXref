@@ -291,14 +291,30 @@ fn resolve_include_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Store;
+    use crate::store::{FileInsert, Store};
+
+    fn add_file(s: &mut Store, path: &str, doc_id: u32) -> i64 {
+        s.insert_file(&FileInsert {
+            doc_id,
+            path,
+            repo: None,
+            lang: "c",
+            size: 1,
+            mtime: 1,
+            hash: "h",
+            content_pack: "content.bin",
+            content_offset: 0,
+            content_length: 1,
+        })
+        .unwrap()
+    }
 
     fn setup() -> (tempfile::TempDir, Store, i64, i64, i64) {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::create(&dir.path().join("t.db")).unwrap();
-        let main = s.insert_file("src/main.c", None, "c", 1, 1, "h1").unwrap();
-        let util_h = s.insert_file("src/util.h", None, "c", 1, 1, "h2").unwrap();
-        let other = s.insert_file("other/thing.c", None, "c", 1, 1, "h3").unwrap();
+        let main = add_file(&mut s, "src/main.c", 0);
+        let util_h = add_file(&mut s, "src/util.h", 1);
+        let other = add_file(&mut s, "other/thing.c", 2);
 
         let helper = s
             .upsert_symbol("l1", "c::helper", "c", "helper", "function", None, None, "tree-sitter")

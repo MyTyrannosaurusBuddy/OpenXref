@@ -14,7 +14,7 @@ use xref_parse::{parse_file, ParsedFile, ParsedSymbol};
 use xref_search::IndexBuilder;
 
 use crate::resolver::{self, ResolveReport};
-use crate::store::Store;
+use crate::store::{FileInsert, Store};
 
 pub const INDEX_FORMAT: u32 = 1;
 
@@ -93,10 +93,33 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
     store.set_meta("root", &root.display().to_string())?;
     store.set_meta("generation", &gen_id)?;
 
+    // Immutable content pack: every indexed byte lives here, so a published
+    // snapshot never depends on the (mutable) working tree.
+    let content_name = "content.bin";
+    let mut content_writer =
+        std::io::BufWriter::new(fs::File::create(gen_dir.join(content_name))?);
+    let mut content_offset: u64 = 0;
+
     store.begin()?;
     let mut file_ids: Vec<i64> = Vec::with_capacity(works.len());
-    for w in &works {
-        let fid = store.insert_file(&w.rel, None, w.lang.name(), w.size, w.mtime, &w.hash)?;
+    for (i, w) in works.iter().enumerate() {
+        use std::io::Write;
+        let bytes = fs::read(&w.abs).with_context(|| format!("read {}", w.abs.display()))?;
+        content_writer.write_all(&bytes)?;
+        let doc_id = i as u32;
+        let fid = store.insert_file(&FileInsert {
+            doc_id,
+            path: &w.rel,
+            repo: None,
+            lang: w.lang.name(),
+            size: w.size,
+            mtime: w.mtime,
+            hash: &w.hash,
+            content_pack: content_name,
+            content_offset,
+            content_length: bytes.len() as u64,
+        })?;
+        content_offset += bytes.len() as u64;
         file_ids.push(fid);
         for sym in &w.parsed.symbols {
             let key = make_key(w.lang, &w.rel, sym);
@@ -148,15 +171,25 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
     }
     store.commit()?;
 
+    // Flush and fsync the content pack before the manifest is published.
+    {
+        use std::io::Write;
+        content_writer.flush()?;
+        let f = content_writer
+            .into_inner()
+            .map_err(|e| anyhow::anyhow!("flush content pack: {e}"))?;
+        f.sync_all()?;
+    }
+
     // 4. Name resolution (L1).
     let resolve = resolver::resolve(&mut store)?;
 
     // 5. Trigram segment (re-read contents streaming; keeps peak memory low).
     let mut builder = IndexBuilder::new();
-    for (w, fid) in works.iter().zip(&file_ids) {
+    for (i, w) in works.iter().enumerate() {
         if let Ok(bytes) = fs::read(&w.abs) {
             let text = String::from_utf8_lossy(&bytes);
-            builder.add_doc(*fid as u32, &text);
+            builder.add_doc(i as u32, &text);
         }
     }
     let segment = builder.build();
@@ -176,6 +209,10 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
         "symbols": symbols,
         "refs": refs,
         "segments": [{ "name": seg_name, "docs": files }],
+        "content": {
+            "default": content_name,
+            "packs": [{ "id": content_name, "file": content_name, "bytes": content_offset }],
+        },
     });
     fs::write(
         gen_dir.join("manifest.json"),

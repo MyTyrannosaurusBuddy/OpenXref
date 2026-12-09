@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use memmap2::Mmap;
@@ -19,10 +19,13 @@ use crate::store::{FileMeta, Store};
 const PER_FILE_MATCH_CAP: usize = 500;
 
 pub struct Searcher {
-    root: PathBuf,
     store: Store,
     segments: Vec<Mmap>,
+    /// Content packs, logical id -> mapped bytes (M1: one pack).
+    content: HashMap<String, Mmap>,
     files: HashMap<i64, FileMeta>,
+    /// trigram doc id -> files.id
+    doc_to_file: HashMap<u32, i64>,
     generation: String,
 }
 
@@ -50,7 +53,7 @@ pub struct SearchOutcome {
 }
 
 impl Searcher {
-    pub fn open(root: &Path, index_dir: &Path) -> Result<Self> {
+    pub fn open(_root: &Path, index_dir: &Path) -> Result<Self> {
         let current = fs::read_to_string(index_dir.join("CURRENT"))
             .context("read CURRENT (is the index built?)")?;
         let gen_dir = index_dir.join("generations").join(current.trim());
@@ -64,17 +67,25 @@ impl Searcher {
                 segments.push(unsafe { Mmap::map(&f)? });
             }
         }
+        let mut content: HashMap<String, Mmap> = HashMap::new();
+        if let Some(packs) = manifest["content"]["packs"].as_array() {
+            for p in packs {
+                let id = p["id"].as_str().context("content pack id")?;
+                let file = p["file"].as_str().context("content pack file")?;
+                let f = fs::File::open(gen_dir.join(file))?;
+                content.insert(id.to_string(), unsafe { Mmap::map(&f)? });
+            }
+        }
         let store = Store::open(&gen_dir.join("index.sqlite"))?;
-        let files = store
-            .all_files()?
-            .into_iter()
-            .map(|f| (f.id, f))
-            .collect();
+        let metas = store.all_files()?;
+        let doc_to_file: HashMap<u32, i64> = metas.iter().map(|f| (f.doc_id, f.id)).collect();
+        let files: HashMap<i64, FileMeta> = metas.into_iter().map(|f| (f.id, f)).collect();
         Ok(Self {
-            root: root.to_path_buf(),
             store,
             segments,
+            content,
             files,
+            doc_to_file,
             generation: current.trim().to_string(),
         })
     }
@@ -152,7 +163,10 @@ impl Searcher {
         let langs: Vec<String> = q.langs().map(|s| s.to_lowercase()).collect();
 
         let mut ids: Vec<i64> = match candidate {
-            Some(set) => set.into_iter().map(|d| d as i64).collect(),
+            Some(set) => set
+                .into_iter()
+                .filter_map(|d| self.doc_to_file.get(&d).copied())
+                .collect(),
             None => self.files.keys().copied().collect(),
         };
         ids.sort_unstable();
@@ -179,11 +193,11 @@ impl Searcher {
                 continue;
             }
             scanned += 1;
-            let Ok(bytes) = fs::read(self.abspath(&meta.path)) else {
+            let Some(bytes) = self.content_bytes(meta) else {
                 continue;
             };
-            let text = String::from_utf8_lossy(&bytes);
-            let line_starts = line_starts(&bytes);
+            let text = String::from_utf8_lossy(bytes);
+            let line_starts = line_starts(bytes);
 
             // Verify the full query first (implicit AND over all patterns).
             if !compiled.iter().all(|re| re.is_match(&text)) {
@@ -254,10 +268,24 @@ impl Searcher {
         }
     }
 
-    /// File contents, path-checked against the index root.
+    /// File contents from the immutable content pack. Paths not in the
+    /// snapshot are an error (404 at the API).
     pub fn read_file(&self, rel: &str) -> Result<Vec<u8>> {
-        let full = self.checked_path(rel)?;
-        Ok(fs::read(full)?)
+        let meta = self
+            .store
+            .file_by_path(rel)?
+            .with_context(|| format!("file not found: {rel}"))?;
+        let bytes = self
+            .content_bytes(&meta)
+            .with_context(|| format!("content missing for {rel}"))?;
+        Ok(bytes.to_vec())
+    }
+
+    fn content_bytes(&self, meta: &FileMeta) -> Option<&[u8]> {
+        let pack = self.content.get(&meta.content_pack)?;
+        let start = meta.content_offset as usize;
+        let end = start.checked_add(meta.content_length as usize)?;
+        pack.get(start..end)
     }
 
     /// Directory listing derived from the file table.
@@ -298,25 +326,6 @@ impl Searcher {
         }
         out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.path.cmp(&b.path)));
         out
-    }
-
-    fn abspath(&self, rel: &str) -> PathBuf {
-        self.root
-            .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
-    }
-
-    fn checked_path(&self, rel: &str) -> Result<PathBuf> {
-        let clean = xref_core::path::clean_rel_path(rel)
-            .with_context(|| format!("invalid path: {rel}"))?;
-        let full = self
-            .root
-            .join(clean.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let canon = full.canonicalize().context("path does not exist")?;
-        let root_canon = self.root.canonicalize()?;
-        if !canon.starts_with(&root_canon) {
-            anyhow::bail!("path escapes index root");
-        }
-        Ok(canon)
     }
 }
 

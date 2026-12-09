@@ -24,15 +24,19 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 CREATE TABLE IF NOT EXISTS files (
-  id         INTEGER PRIMARY KEY,
-  path       TEXT NOT NULL,
-  path_key   TEXT NOT NULL UNIQUE,
-  repo       TEXT,
-  lang       TEXT NOT NULL,
-  size       INTEGER NOT NULL,
-  mtime      INTEGER NOT NULL,
-  hash       TEXT NOT NULL,
-  indexed_at INTEGER NOT NULL
+  id             INTEGER PRIMARY KEY,
+  doc_id         INTEGER NOT NULL UNIQUE,
+  path           TEXT NOT NULL,
+  path_key       TEXT NOT NULL UNIQUE,
+  repo           TEXT,
+  lang           TEXT NOT NULL,
+  size           INTEGER NOT NULL,
+  mtime          INTEGER NOT NULL,
+  hash           TEXT NOT NULL,
+  content_pack   TEXT NOT NULL,
+  content_offset INTEGER NOT NULL,
+  content_length INTEGER NOT NULL,
+  indexed_at     INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS symbols (
@@ -143,9 +147,27 @@ pub struct RefRow {
 #[derive(Debug, Clone)]
 pub struct FileMeta {
     pub id: i64,
+    pub doc_id: u32,
     pub path: String,
     pub lang: String,
     pub size: u64,
+    pub content_pack: String,
+    pub content_offset: u64,
+    pub content_length: u64,
+}
+
+/// Input for `Store::insert_file`.
+pub struct FileInsert<'a> {
+    pub doc_id: u32,
+    pub path: &'a str,
+    pub repo: Option<&'a str>,
+    pub lang: &'a str,
+    pub size: u64,
+    pub mtime: i64,
+    pub hash: &'a str,
+    pub content_pack: &'a str,
+    pub content_offset: u64,
+    pub content_length: u64,
 }
 
 pub struct Store {
@@ -206,25 +228,33 @@ impl Store {
             .optional()?)
     }
 
-    pub fn insert_file(
-        &mut self,
-        path: &str,
-        repo: Option<&str>,
-        lang: &str,
-        size: u64,
-        mtime: i64,
-        hash: &str,
-    ) -> Result<i64> {
-        let path_key = path_lookup_key(path);
+    pub fn insert_file(&mut self, f: &FileInsert<'_>) -> Result<i64> {
+        let path_key = path_lookup_key(f.path);
         let now = now_ms();
         self.conn.execute(
-            "INSERT INTO files(path,path_key,repo,lang,size,mtime,hash,indexed_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+            "INSERT INTO files(doc_id,path,path_key,repo,lang,size,mtime,hash,
+                               content_pack,content_offset,content_length,indexed_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
              ON CONFLICT(path_key) DO UPDATE SET
-               path=excluded.path, repo=excluded.repo, lang=excluded.lang,
-               size=excluded.size, mtime=excluded.mtime, hash=excluded.hash,
-               indexed_at=excluded.indexed_at",
-            params![path, path_key, repo, lang, size as i64, mtime, hash, now],
+               doc_id=excluded.doc_id, path=excluded.path, repo=excluded.repo,
+               lang=excluded.lang, size=excluded.size, mtime=excluded.mtime,
+               hash=excluded.hash, content_pack=excluded.content_pack,
+               content_offset=excluded.content_offset,
+               content_length=excluded.content_length, indexed_at=excluded.indexed_at",
+            params![
+                f.doc_id,
+                f.path,
+                path_key,
+                f.repo,
+                f.lang,
+                f.size as i64,
+                f.mtime,
+                f.hash,
+                f.content_pack,
+                f.content_offset as i64,
+                f.content_length as i64,
+                now
+            ],
         )?;
         let id = self.conn.query_row(
             "SELECT id FROM files WHERE path_key=?1",
@@ -375,13 +405,20 @@ impl Store {
     }
 
     pub fn all_files(&self) -> Result<Vec<FileMeta>> {
-        let mut stmt = self.conn.prepare("SELECT id, path, lang, size FROM files")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, doc_id, path, lang, size, content_pack, content_offset, content_length
+             FROM files",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok(FileMeta {
                 id: r.get(0)?,
-                path: r.get(1)?,
-                lang: r.get(2)?,
-                size: r.get::<_, i64>(3)? as u64,
+                doc_id: r.get(1)?,
+                path: r.get(2)?,
+                lang: r.get(3)?,
+                size: r.get::<_, i64>(4)? as u64,
+                content_pack: r.get(5)?,
+                content_offset: r.get::<_, i64>(6)? as u64,
+                content_length: r.get::<_, i64>(7)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -397,14 +434,19 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, path, lang, size FROM files WHERE path_key=?1",
+                "SELECT id, doc_id, path, lang, size, content_pack, content_offset, content_length
+                 FROM files WHERE path_key=?1",
                 params![path_lookup_key(path)],
                 |r| {
                     Ok(FileMeta {
                         id: r.get(0)?,
-                        path: r.get(1)?,
-                        lang: r.get(2)?,
-                        size: r.get::<_, i64>(3)? as u64,
+                        doc_id: r.get(1)?,
+                        path: r.get(2)?,
+                        lang: r.get(3)?,
+                        size: r.get::<_, i64>(4)? as u64,
+                        content_pack: r.get(5)?,
+                        content_offset: r.get::<_, i64>(6)? as u64,
+                        content_length: r.get::<_, i64>(7)? as u64,
                     })
                 },
             )
@@ -725,13 +767,41 @@ mod tests {
     #[test]
     fn inserts_and_reads_files() {
         let (_d, mut s) = tmp_store();
-        let id = s.insert_file("src/a.c", None, "c", 10, 1, "abc").unwrap();
+        let id = s
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "src/a.c",
+                repo: None,
+                lang: "c",
+                size: 10,
+                mtime: 1,
+                hash: "abc",
+                content_pack: "content.bin",
+                content_offset: 0,
+                content_length: 10,
+            })
+            .unwrap();
         let files = s.all_files().unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].id, id);
+        assert_eq!(files[0].doc_id, 0);
         assert_eq!(files[0].path, "src/a.c");
+        assert_eq!(files[0].content_length, 10);
         // Lookup key follows the file system's case convention.
-        let id2 = s.insert_file("SRC/A.C", None, "c", 10, 1, "abc").unwrap();
+        let id2 = s
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "SRC/A.C",
+                repo: None,
+                lang: "c",
+                size: 10,
+                mtime: 1,
+                hash: "abc",
+                content_pack: "content.bin",
+                content_offset: 0,
+                content_length: 10,
+            })
+            .unwrap();
         if cfg!(any(windows, target_os = "macos")) {
             assert_eq!(id, id2);
         } else {
@@ -742,7 +812,20 @@ mod tests {
     #[test]
     fn symbol_upsert_merges_by_scheme_key() {
         let (_d, mut s) = tmp_store();
-        let fid = s.insert_file("a.c", None, "c", 1, 1, "h").unwrap();
+        let fid = s
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "a.c",
+                repo: None,
+                lang: "c",
+                size: 1,
+                mtime: 1,
+                hash: "h",
+                content_pack: "content.bin",
+                content_offset: 0,
+                content_length: 1,
+            })
+            .unwrap();
         let a = s
             .upsert_symbol("l1", "c::f", "c", "f", "function", None, Some("int f()"), "tree-sitter")
             .unwrap();
@@ -759,7 +842,20 @@ mod tests {
     #[test]
     fn xref_follows_reference_to_definition() {
         let (_d, mut s) = tmp_store();
-        let fid = s.insert_file("a.c", None, "c", 1, 1, "h").unwrap();
+        let fid = s
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "a.c",
+                repo: None,
+                lang: "c",
+                size: 1,
+                mtime: 1,
+                hash: "h",
+                content_pack: "content.bin",
+                content_offset: 0,
+                content_length: 1,
+            })
+            .unwrap();
         let sym = s
             .upsert_symbol("l1", "c::f", "c", "f", "function", None, None, "tree-sitter")
             .unwrap();

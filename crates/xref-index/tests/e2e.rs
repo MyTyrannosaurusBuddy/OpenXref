@@ -250,6 +250,29 @@ fn indexes_fixture_and_supports_search_and_xref() {
 }
 
 #[test]
+fn snapshot_content_is_immutable() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.txt", "original_marker\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    // Mutate the working tree after the snapshot was published.
+    write(root.path(), "a.txt", "changed_marker\n");
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(s.search(&parse_query("original_marker"), 10).unwrap().hits.len(), 1);
+    assert!(s.search(&parse_query("changed_marker"), 10).unwrap().hits.is_empty());
+    let content = String::from_utf8(s.read_file("a.txt").unwrap()).unwrap();
+    assert!(content.contains("original_marker"));
+}
+
+#[test]
+fn unknown_or_escaping_paths_are_rejected() {
+    let (_root, _idx, s) = indexed(&[("a.txt", "hello\n")]);
+    assert!(s.read_file("nope.txt").is_err());
+    assert!(s.read_file("../outside.txt").is_err());
+    assert!(s.read_file("/etc/passwd").is_err());
+}
+
+#[test]
 fn index_is_deterministic_and_paths_are_relative() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
