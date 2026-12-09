@@ -22,7 +22,7 @@ use crate::resolver::{self, ResolveReport};
 use crate::store::{FileInsert, Store};
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 2;
+pub const INDEX_FORMAT: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -199,6 +199,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 sym.kind.as_str(),
                 sym.container.as_deref(),
                 sym.signature.as_deref(),
+                sym.params.as_deref(),
                 "tree-sitter",
             )?;
             store.insert_symbol_location(

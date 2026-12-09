@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS symbols (
   kind      TEXT NOT NULL,
   container TEXT,
   signature TEXT,
+  params    TEXT,
   origin    TEXT NOT NULL,
   UNIQUE(scheme, key)
 );
@@ -280,15 +281,17 @@ impl Store {
         kind: &str,
         container: Option<&str>,
         signature: Option<&str>,
+        params: Option<&str>,
         origin: &str,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO symbols(scheme,key,lang,name,kind,container,signature,origin)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+            "INSERT INTO symbols(scheme,key,lang,name,kind,container,signature,params,origin)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(scheme,key) DO UPDATE SET
                container=COALESCE(symbols.container, excluded.container),
-               signature=COALESCE(symbols.signature, excluded.signature)",
-            params![scheme, key, lang, name, kind, container, signature, origin],
+               signature=COALESCE(symbols.signature, excluded.signature),
+               params=COALESCE(symbols.params, excluded.params)",
+            params![scheme, key, lang, name, kind, container, signature, params, origin],
         )?;
         Ok(self.conn.query_row(
             "SELECT id FROM symbols WHERE scheme=?1 AND key=?2",
@@ -432,7 +435,7 @@ impl Store {
     /// and/or a definition of the symbol.
     pub fn symbol_file_roles(&self) -> Result<Vec<SymbolFileRole>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.name, s.kind, l.file_id,
+            "SELECT s.id, s.name, s.kind, s.params, l.file_id,
                     MAX(CASE WHEN l.role='declaration' THEN 1 ELSE 0 END),
                     MAX(CASE WHEN l.role='definition' THEN 1 ELSE 0 END)
              FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
@@ -443,9 +446,10 @@ impl Store {
                 symbol_id: r.get(0)?,
                 name: r.get(1)?,
                 kind: r.get(2)?,
-                file_id: r.get(3)?,
-                has_decl: r.get::<_, i64>(4)? != 0,
-                has_def: r.get::<_, i64>(5)? != 0,
+                params: r.get(3)?,
+                file_id: r.get(4)?,
+                has_decl: r.get::<_, i64>(5)? != 0,
+                has_def: r.get::<_, i64>(6)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -604,7 +608,9 @@ impl Store {
     }
 
     /// Resolve the cursor position to a four-state status plus ranked
-    /// candidate targets, and the references of the best target.
+    /// candidate targets. References are only embedded when the status is
+    /// `resolved`; an ambiguous result requires the client to pick a target
+    /// and query its references.
     pub fn xref_at(&self, file_id: i64, line: u32, col: u32) -> Result<XrefResult> {
         // 1. Cursor inside a symbol definition/declaration.
         if let Some(t) = self.target_at_symbol(file_id, line, col)? {
@@ -614,20 +620,38 @@ impl Store {
                 targets: vec![t],
                 refs,
                 via_ref: false,
+                candidate_count: Some(1),
+                candidates_truncated: false,
             });
         }
         // 2. Cursor inside a reference: follow its ranked targets.
-        if let Some((ref_id, status)) = self.ref_at(file_id, line, col)? {
-            let targets = self.targets_for_ref(ref_id)?;
-            let refs = match targets.first() {
-                Some(t) => self.refs_for_symbol(t.symbol_id)?,
-                None => Vec::new(),
+        if let Some(m) = self.ref_at(file_id, line, col)? {
+            let targets = self.targets_for_ref(m.id)?;
+            let truncated = m.candidates_truncated
+                || m.candidate_count
+                    .map(|c| c as usize > targets.len())
+                    .unwrap_or(false);
+            // A truncated candidate set can never be claimed as resolved.
+            let status = if truncated {
+                STATUS_AMBIGUOUS.to_string()
+            } else {
+                m.status
+            };
+            let refs = if status == STATUS_RESOLVED {
+                match targets.first() {
+                    Some(t) => self.refs_for_symbol(t.symbol_id)?,
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
             };
             return Ok(XrefResult {
                 status,
                 targets,
                 refs,
                 via_ref: true,
+                candidate_count: m.candidate_count,
+                candidates_truncated: truncated,
             });
         }
         Ok(XrefResult {
@@ -635,6 +659,8 @@ impl Store {
             targets: Vec::new(),
             refs: Vec::new(),
             via_ref: false,
+            candidate_count: None,
+            candidates_truncated: false,
         })
     }
 
@@ -642,7 +668,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT s.id, s.name, s.kind, f.path, l.line, l.col, l.end_line, l.end_col
+                "SELECT s.id, s.name, s.kind, f.path, l.line, l.col, l.end_line, l.end_col, l.role
                  FROM symbols s
                  JOIN symbol_locations l ON l.symbol_id = s.id
                  JOIN files f ON f.id = l.file_id
@@ -664,24 +690,33 @@ impl Store {
                         col: r.get(5)?,
                         end_line: r.get(6)?,
                         end_col: r.get(7)?,
+                        role: r.get(8)?,
                     })
                 },
             )
             .optional()?)
     }
 
-    fn ref_at(&self, file_id: i64, line: u32, col: u32) -> Result<Option<(i64, String)>> {
+    fn ref_at(&self, file_id: i64, line: u32, col: u32) -> Result<Option<RefMeta>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, resolution_status FROM refs
+                "SELECT id, resolution_status, candidate_count, candidates_truncated
+                 FROM refs
                  WHERE file_id=?1
                    AND (line < ?2 OR (line = ?2 AND col <= ?3))
                    AND (end_line > ?2 OR (end_line = ?2 AND end_col >= ?3))
                  ORDER BY (end_byte - start_byte) ASC
                  LIMIT 1",
                 params![file_id, line, col],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(RefMeta {
+                        id: r.get(0)?,
+                        status: r.get(1)?,
+                        candidate_count: r.get::<_, Option<i64>>(2)?.map(|c| c as u32),
+                        candidates_truncated: r.get::<_, i64>(3)? != 0,
+                    })
+                },
             )
             .optional()?)
     }
@@ -689,15 +724,18 @@ impl Store {
     fn targets_for_ref(&self, ref_id: i64) -> Result<Vec<XrefTarget>> {
         let mut stmt = self.conn.prepare(
             "SELECT t.symbol_id, t.rank, t.confidence, s.name, s.kind,
-                    f.path, l.line, l.col, l.end_line, l.end_col
+                    f.path, l.line, l.col, l.end_line, l.end_col, l.role
              FROM ref_targets t
              JOIN symbols s ON s.id = t.symbol_id
-             JOIN symbol_locations l ON l.id =
-                 (SELECT MIN(l2.id) FROM symbol_locations l2 WHERE l2.symbol_id = s.id)
+             JOIN symbol_locations l ON l.id = (
+                 SELECT l2.id FROM symbol_locations l2 WHERE l2.symbol_id = s.id
+                 ORDER BY CASE l2.role WHEN 'definition' THEN 0 ELSE 1 END, l2.id
+                 LIMIT 1
+             )
              JOIN files f ON f.id = l.file_id
              WHERE t.ref_id=?1
              ORDER BY t.rank
-             LIMIT 10",
+             LIMIT 100",
         )?;
         let rows = stmt.query_map(params![ref_id], |r| {
             Ok(XrefTarget {
@@ -711,6 +749,7 @@ impl Store {
                 col: r.get(7)?,
                 end_line: r.get(8)?,
                 end_col: r.get(9)?,
+                role: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -745,7 +784,8 @@ impl Store {
 
     pub fn refs_for_symbol(&self, symbol_id: i64) -> Result<Vec<XrefLocation>> {
         let mut stmt = self.conn.prepare(
-            "SELECT r.line, r.col, r.end_line, r.end_col, f.path, r.kind, t.confidence
+            "SELECT t.symbol_id, r.line, r.col, r.end_line, r.end_col, f.path,
+                    r.kind, r.resolution_status, t.confidence
              FROM ref_targets t
              JOIN refs r ON r.id=t.ref_id
              JOIN files f ON f.id=r.file_id
@@ -753,13 +793,15 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![symbol_id], |r| {
             Ok(XrefLocation {
-                line: r.get(0)?,
-                col: r.get(1)?,
-                end_line: r.get(2)?,
-                end_col: r.get(3)?,
-                path: r.get(4)?,
-                kind: r.get(5)?,
-                confidence: r.get(6)?,
+                symbol_id: r.get(0)?,
+                line: r.get(1)?,
+                col: r.get(2)?,
+                end_line: r.get(3)?,
+                end_col: r.get(4)?,
+                path: r.get(5)?,
+                kind: r.get(6)?,
+                status: r.get(7)?,
+                confidence: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -814,12 +856,14 @@ pub struct XrefSymbol {
 
 #[derive(Debug, Clone)]
 pub struct XrefLocation {
+    pub symbol_id: Option<i64>,
     pub line: u32,
     pub col: u32,
     pub end_line: u32,
     pub end_col: u32,
     pub path: String,
     pub kind: String,
+    pub status: Option<String>,
     pub confidence: Option<String>,
 }
 
@@ -852,6 +896,7 @@ pub struct SymbolFileRole {
     pub symbol_id: i64,
     pub name: String,
     pub kind: String,
+    pub params: Option<String>,
     pub file_id: i64,
     pub has_decl: bool,
     pub has_def: bool,
@@ -869,6 +914,14 @@ pub struct Resolution {
 }
 
 #[derive(Debug, Clone)]
+struct RefMeta {
+    id: i64,
+    status: String,
+    candidate_count: Option<u32>,
+    candidates_truncated: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct XrefTarget {
     pub symbol_id: i64,
     pub rank: i32,
@@ -880,6 +933,7 @@ pub struct XrefTarget {
     pub col: u32,
     pub end_line: u32,
     pub end_col: u32,
+    pub role: String,
 }
 
 #[derive(Debug, Clone)]
@@ -888,6 +942,8 @@ pub struct XrefResult {
     pub targets: Vec<XrefTarget>,
     pub refs: Vec<XrefLocation>,
     pub via_ref: bool,
+    pub candidate_count: Option<u32>,
+    pub candidates_truncated: bool,
 }
 
 fn now_ms() -> i64 {
@@ -981,6 +1037,7 @@ mod tests {
                 "function",
                 None,
                 Some("int f()"),
+                None,
                 "tree-sitter",
             )
             .unwrap();
@@ -991,6 +1048,7 @@ mod tests {
                 "c",
                 "f",
                 "function",
+                None,
                 None,
                 None,
                 "tree-sitter",
@@ -1028,6 +1086,7 @@ mod tests {
                 "c",
                 "f",
                 "function",
+                None,
                 None,
                 None,
                 "tree-sitter",

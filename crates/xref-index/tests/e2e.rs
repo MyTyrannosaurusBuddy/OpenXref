@@ -413,6 +413,10 @@ fn java_overloads_are_not_merged() {
         "both overloads must be candidates: {:?}",
         x.targets
     );
+    assert!(
+        x.refs.is_empty(),
+        "ambiguous must not embed rank-0 references"
+    );
 }
 
 #[test]
@@ -520,6 +524,75 @@ fn adding_a_definition_breaks_global_uniqueness() {
     let x = s.store().xref_at(fid, line, col).unwrap();
     assert_eq!(x.status, "ambiguous", "targets: {:?}", x.targets);
     assert!(x.targets.len() >= 2, "targets: {:?}", x.targets);
+}
+
+#[test]
+fn declaration_only_duplicates_do_not_break_the_build() {
+    // Two declarations of the same name in connected headers, no definition.
+    // Merging must never pick an already-deleted symbol as canonical.
+    let files = [
+        ("a.h", "int only_decl(int x);\n"),
+        ("b.h", "#include \"a.h\"\nint only_decl(int x);\n"),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let n: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE name='only_decl'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(n >= 1);
+}
+
+#[test]
+fn multiple_connected_definitions_stay_ambiguous() {
+    // A shared header declaration included by two files that each define the
+    // name: the declaration must not merge into an arbitrary definition.
+    let files = [
+        ("shared.h", "int multi(int x);\n"),
+        (
+            "a.c",
+            "#include \"shared.h\"\nstatic int multi(int x) { return 1; }\n",
+        ),
+        (
+            "b.c",
+            "#include \"shared.h\"\nstatic int multi(int x) { return 2; }\n",
+        ),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let n: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM symbols WHERE name='multi'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 3, "1 declaration + 2 definitions must stay separate");
+}
+
+#[test]
+fn incompatible_signatures_do_not_merge() {
+    let files = [
+        ("a.h", "int incompat(int x);\n"),
+        (
+            "a.c",
+            "#include \"a.h\"\nint incompat(char *s) { return 0; }\n",
+        ),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let n: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE name='incompat'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2, "different parameter lists must not merge");
 }
 
 #[test]

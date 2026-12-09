@@ -212,6 +212,7 @@ fn merge_declarations(
     struct Info {
         name: String,
         kind: String,
+        params: Option<String>,
         files: HashSet<i64>,
         has_decl: bool,
         has_def: bool,
@@ -221,6 +222,9 @@ fn merge_declarations(
         let e = by_symbol.entry(r.symbol_id).or_default();
         e.name = r.name;
         e.kind = r.kind;
+        if e.params.is_none() {
+            e.params = r.params;
+        }
         e.files.insert(r.file_id);
         e.has_decl |= r.has_decl;
         e.has_def |= r.has_def;
@@ -232,42 +236,43 @@ fn merge_declarations(
             .or_default()
             .push((id, info));
     }
-    let mut merged = 0usize;
+
+    // Pure planning first: never pick a target from a stale snapshot while
+    // mutating. A declaration merges only into exactly one compatible,
+    // connected definition; two independent definitions stay ambiguous.
+    let mut merges: Vec<(i64, i64)> = Vec::new(); // declaration -> definition
     for entries in groups.into_values() {
-        let defs: Vec<(i64, HashSet<i64>)> = entries
-            .iter()
-            .filter(|(_, i)| i.has_def)
-            .map(|(id, i)| (*id, i.files.clone()))
-            .collect();
+        let defs: Vec<&(i64, Info)> = entries.iter().filter(|(_, i)| i.has_def).collect();
         for (id, info) in &entries {
             if info.has_def || !info.has_decl {
                 continue;
             }
-            // Prefer a connected definition, else a connected declaration.
-            let mut target: Option<i64> = defs
+            let connected: Vec<i64> = defs
                 .iter()
-                .filter(|(_, files)| files_connected(&info.files, files, include_map))
-                .map(|(id, _)| *id)
-                .min();
-            if target.is_none() {
-                target = entries
-                    .iter()
-                    .filter(|(oid, oi)| {
-                        *oid != *id
-                            && !oi.has_def
-                            && oi.has_decl
-                            && files_connected(&info.files, &oi.files, include_map)
-                    })
-                    .map(|(oid, _)| *oid)
-                    .min();
-            }
-            if let Some(canon) = target {
-                store.merge_symbols(&[*id], canon)?;
-                merged += 1;
+                .filter(|(_, d)| files_connected(&info.files, &d.files, include_map))
+                .filter(|(_, d)| params_compatible(info.params.as_deref(), d.params.as_deref()))
+                .map(|(did, _)| *did)
+                .collect();
+            if connected.len() == 1 {
+                merges.push((*id, connected[0]));
             }
         }
     }
-    Ok(merged)
+    let n = merges.len();
+    for (decl, def) in merges {
+        store.merge_symbols(&[decl], def)?;
+    }
+    Ok(n)
+}
+
+/// Signature compatibility for declaration/definition merging. Missing or
+/// differing parameter lists are treated as incompatible (conservative).
+fn params_compatible(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn files_connected(
@@ -424,6 +429,7 @@ mod tests {
                 "function",
                 None,
                 None,
+                None,
                 "tree-sitter",
             )
             .unwrap();
@@ -437,6 +443,7 @@ mod tests {
                 "c",
                 "helper",
                 "function",
+                None,
                 None,
                 None,
                 "tree-sitter",
@@ -478,6 +485,7 @@ mod tests {
                 "c",
                 "helper",
                 "function",
+                None,
                 None,
                 None,
                 "tree-sitter",

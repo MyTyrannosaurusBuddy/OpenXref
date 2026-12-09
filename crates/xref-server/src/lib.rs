@@ -234,7 +234,8 @@ async fn api_xref(
             json!({
                 "symbol_id": t.symbol_id, "rank": t.rank, "confidence": t.confidence,
                 "name": t.name, "kind": t.kind, "path": t.path,
-                "line": t.line, "col": t.col, "end_line": t.end_line, "end_col": t.end_col
+                "line": t.line, "col": t.col, "end_line": t.end_line, "end_col": t.end_col,
+                "role": t.role
             })
         })
         .collect();
@@ -253,7 +254,9 @@ async fn api_xref(
         "status": x.status,
         "targets": targets,
         "references": refs,
-        "via_reference": x.via_ref
+        "via_reference": x.via_ref,
+        "candidate_count": x.candidate_count,
+        "candidates_truncated": x.candidates_truncated
     })))
 }
 
