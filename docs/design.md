@@ -171,7 +171,7 @@ CREATE TABLE refs (
   kind                TEXT NOT NULL,
   enclosing_key       TEXT,           -- 无歧义编码的作用域路径, 如 "5:Widget3:draw"
   enclosing_symbol_id INTEGER REFERENCES symbols(id),  -- 仅在能确定时回填
-  resolution_status   TEXT NOT NULL DEFAULT 'unresolved'
+  resolution_status   TEXT NOT NULL DEFAULT 'unresolved',
     -- resolved | ambiguous | unresolved | unsupported
   candidate_count     INTEGER,        -- 可得时的候选总数(可大于存储上限)
   candidates_truncated INTEGER NOT NULL DEFAULT 0

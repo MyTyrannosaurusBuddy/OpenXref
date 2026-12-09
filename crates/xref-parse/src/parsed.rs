@@ -59,17 +59,18 @@ pub fn encode_scope(segs: &[String]) -> String {
 }
 
 /// Decode a path produced by [`encode_scope`].
+///
+/// Returns `None` for malformed input, including a length that splits a
+/// UTF-8 character (never panics on corrupt index data).
 pub fn decode_scope(s: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut rest = s;
     while !rest.is_empty() {
         let (len, tail) = rest.split_once(':')?;
         let len: usize = len.parse().ok()?;
-        if tail.len() < len {
-            return None;
-        }
-        out.push(tail[..len].to_string());
-        rest = &tail[len..];
+        let seg = tail.get(..len)?;
+        rest = tail.get(len..)?;
+        out.push(seg.to_string());
     }
     Some(out)
 }
@@ -92,4 +93,25 @@ pub struct ParsedFile {
     pub includes: Vec<Include>,
     /// 1 if the tree contains syntax errors.
     pub errors: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_encoding_roundtrips_unicode() {
+        let segs = vec!["Widget".to_string(), "名字".to_string(), "draw".to_string()];
+        assert_eq!(decode_scope(&encode_scope(&segs)), Some(segs));
+    }
+
+    #[test]
+    fn decode_scope_rejects_malformed_input() {
+        assert_eq!(decode_scope("3:ab"), None); // shorter than the length
+        assert_eq!(decode_scope("x:abc"), None); // non-numeric length
+        assert_eq!(decode_scope("5:abc"), None); // longer than the tail
+                                                 // "é" is 2 bytes: a length of 1 would split the character.
+        assert_eq!(decode_scope("1:é"), None);
+        assert_eq!(decode_scope(""), Some(vec![]));
+    }
 }
