@@ -66,7 +66,7 @@ pub fn read_index<R: Read>(
         let field = tag >> 3;
         match field {
             // Index: metadata=1, documents=2, external_symbols=3.
-            1 | 2 | 3 => {
+            1..=3 => {
                 let len = is.read_raw_varint64().context("read SCIP field length")?;
                 if field == 2 {
                     anyhow::ensure!(
