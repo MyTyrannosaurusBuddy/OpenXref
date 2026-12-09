@@ -387,9 +387,15 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 - **旧 posting 失效（M4 开放设计）**：推荐 delta segment + 变更/删除 tombstone，
   查询按 doc 的最新 segment/tombstone 过滤，并与 SQLite 同代发布；该格式定稿前，
   不声称修改/删除已可正确增量。
-- 变更检测默认严格模式用内容 hash；`size+mtime` 只是显式快速模式，并有
-  “同尺寸同 mtime 改写”的测试。
+- 变更检测默认严格模式用内容 hash；`size+mtime` 快速模式（`--fast`）是**未来选项，尚未实现**，
+  并有“同尺寸同 mtime 改写”的测试证明严格模式能发现。
 - 撤回“1000 文件 <2s”的指标：在明确是否包含发现、全局重解析和发布之前不再承诺。
+- **跨代 content pack 复用**：unchanged 文件引用父代不可变 pack；manifest 的
+  `content.packs` 聚合所有仍被引用的 pack。旧代在 M4 不回收（GC 属 M6）。
+- **服务语义**：发布后**重启可见**（`CURRENT` 指针），不做热切换；后续若需要热切换另行设计。
+- **格式**：`INDEX_FORMAT=7`；不兼容的旧索引在打开时明确拒绝并提示重建。
+- **性能记录**：`tools/bench-incremental.ps1` 分项记录 discover/capture/parse/store/
+  resolve/trigram/publish 以及各代索引体积，只记录不下结论。
 - **分片**：按顶层目录/仓库分片与 fan-out 属 M6；M1 单 shard。
 - **多版本**：每个快照独立索引目录；M4 起 unchanged 文件引用旧 content pack；
   旧代回收与保留策略属 M6。
@@ -405,7 +411,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 | **M1** | 发现/检测、SQLite files、content+trigram 快照、查询解析、CLI 搜索、全扫描 oracle | 固定硬件/语料/查询集；记录 selective/broad、冷/暖缓存、P50/P95、RSS、索引体积、候选数、降级数；正确性优先于任意延迟数字。tree-sitter 与 xref 不在 M1 |
 | **M2** | 语法级符号/引用/能力矩阵：C/C++、Java、Python 最小 fixture | §7.4 矩阵；四态语义；多声明位置、嵌套 enclosing、新增定义使旧唯一解析失效；真实仓库抽样按语言报样本量与结果，不给无依据的总正确率 |
 | **M3** | axum API v1 + vanilla TS/CM6 | 搜索、浏览、定义/候选/引用跳转；不引入 React；不做编辑、权限、多版本 |
-| **M4** | repo manifest + correctness-first 增量 | §11；默认全局 resolution 重跑；内容 hash 严格模式 |
+| **M4** | repo manifest + correctness-first 增量 | 已实现：repo manifest；facts 缓存；稳定 doc_id；delta segment + tombstone；真实 compaction；跨代 content pack 复用；重启可见。严格模式默认内容 hash（`--fast` 为**未来选项**，尚未实现）。对拍测试覆盖修改/删除/新增/重命名/空文件/同尺寸同 mtime/二进制↔文本，并与全量重建逐项一致。性能记录见 `tools/bench-incremental.ps1`（只记录，不设门槛） |
 | **M5** | SCIP importer | 仅 SCIP；Kythe 仅保留未来方向；`local` 按 document 限定；精度由 indexer 元数据决定 |
 | **M6** | 分布式分片、多版本、权限 | 后续 |
 
@@ -448,9 +454,10 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 设计层面的主要决策已冻结。剩余实现级问题在对应里程碑解决：
 
 1. trigram posting 是否压缩（delta+varint）——由基准决定，不预先承诺。
-2. content pack 的压缩与 CAS 去重形式——M4。
+2. content pack 的压缩与跨代 GC 形式——M6。
 3. SCIP importer 的 document 键细节——M5。
 4. 分布式分片与多版本的存储形态——M6。
+5. `--fast`（size+mtime）变更检测——未来选项，未实现。
 
 ## 16. 正确性 gate、安全与资源约束（最终补充）
 

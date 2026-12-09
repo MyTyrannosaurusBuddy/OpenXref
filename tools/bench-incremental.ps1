@@ -33,16 +33,14 @@ function Show-Sizes {
   $docidFile = Join-Path $xrefPath 'docids.sqlite'
   $docidBytes = if (Test-Path $docidFile) { (Get-Item $docidFile).Length } else { 0 }
   $total = (Get-ChildItem $xrefPath -Recurse -File | Measure-Object Length -Sum).Sum
-  # Referenced packs: every generation mentioned by the manifest that still has a pack.
-  $manifest = Get-Content (Join-Path $genDir 'manifest.json') -Raw
-  $packGens = [regex]::Matches($manifest, '"generation":\s*"([^"]+)"') |
-    ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-  $packBytes = 0
-  $packCount = 0
-  foreach ($g in $packGens) {
-    $f = Join-Path $xrefPath "generations\$g\content.bin"
-    if (Test-Path $f) { $packBytes += (Get-Item $f).Length; $packCount++ }
-  }
+  # Referenced content packs only: parse the manifest and walk
+  # content.packs (segment generations are not content references).
+  $manifestJson = Get-Content (Join-Path $genDir 'manifest.json') -Raw | ConvertFrom-Json
+  $packs = @($manifestJson.content.packs) |
+    Group-Object { $_.id } |
+    ForEach-Object { $_.Group[0] }
+  $packBytes = ($packs | ForEach-Object { [int64]$_.bytes } | Measure-Object -Sum).Sum
+  $packCount = @($packs).Count
   Write-Host ("  sizes: current_generation={0:N0}B referenced_packs={1:N0}B ({2} packs) facts={3:N0}B docids={4:N0}B total={5:N0}B" -f $genBytes, $packBytes, $packCount, $factsBytes, $docidBytes, $total)
 }
 
