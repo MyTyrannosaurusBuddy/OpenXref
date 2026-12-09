@@ -85,7 +85,7 @@ fn attr(e: &quick_xml::events::BytesStart, key: &str) -> Result<String> {
     for a in e.attributes() {
         let a = a?;
         if a.key.as_ref() == key {
-            let v = a.normalized_value()?;
+            let v = a.normalized_value(quick_xml::XmlVersion::Xml10)?;
             return Ok(v.into_owned());
         }
     }
