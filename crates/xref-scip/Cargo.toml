@@ -1,0 +1,10 @@
+[package]
+name = "xref-scip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+protobuf = "3.7.2"
+scip = "0.10.0"
