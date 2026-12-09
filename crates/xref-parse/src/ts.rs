@@ -296,10 +296,8 @@ fn cpp_internal_linkage(node: Node, source: &[u8]) -> bool {
                 in_class = true;
                 break;
             }
-            "namespace_definition" => {
-                if n.child_by_field_name("name").is_none() {
-                    anon_ns = true;
-                }
+            "namespace_definition" if n.child_by_field_name("name").is_none() => {
+                anon_ns = true;
             }
             _ => {}
         }
