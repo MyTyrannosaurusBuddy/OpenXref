@@ -227,12 +227,17 @@ async fn api_xref(
         .file_by_path(&p.path)?
         .ok_or_else(|| anyhow::anyhow!("file not found: {}", p.path))?;
     let x = store.xref_at(meta.id, p.line, p.col)?;
-    let def = x.def.map(|d| {
-        json!({
-            "id": d.id, "name": d.name, "kind": d.kind, "path": d.path,
-            "line": d.line, "col": d.col, "end_line": d.end_line, "end_col": d.end_col
+    let targets: Vec<Value> = x
+        .targets
+        .iter()
+        .map(|t| {
+            json!({
+                "symbol_id": t.symbol_id, "rank": t.rank, "confidence": t.confidence,
+                "name": t.name, "kind": t.kind, "path": t.path,
+                "line": t.line, "col": t.col, "end_line": t.end_line, "end_col": t.end_col
+            })
         })
-    });
+        .collect();
     let refs: Vec<Value> = x
         .refs
         .into_iter()
@@ -245,7 +250,10 @@ async fn api_xref(
         })
         .collect();
     Ok(Json(json!({
-        "definition": def, "references": refs, "via_reference": x.via_ref
+        "status": x.status,
+        "targets": targets,
+        "references": refs,
+        "via_reference": x.via_ref
     })))
 }
 

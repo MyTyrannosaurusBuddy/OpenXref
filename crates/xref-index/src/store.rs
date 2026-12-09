@@ -428,6 +428,64 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// One row per (symbol, file) with whether that file holds a declaration
+    /// and/or a definition of the symbol.
+    pub fn symbol_file_roles(&self) -> Result<Vec<SymbolFileRole>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.name, s.kind, l.file_id,
+                    MAX(CASE WHEN l.role='declaration' THEN 1 ELSE 0 END),
+                    MAX(CASE WHEN l.role='definition' THEN 1 ELSE 0 END)
+             FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
+             GROUP BY s.id, l.file_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SymbolFileRole {
+                symbol_id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                file_id: r.get(3)?,
+                has_decl: r.get::<_, i64>(4)? != 0,
+                has_def: r.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Merge `ids` into `canonical`: move locations and targets, drop symbols.
+    pub fn merge_symbols(&mut self, ids: &[i64], canonical: i64) -> Result<()> {
+        let ids: Vec<i64> = ids.iter().copied().filter(|i| *i != canonical).collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let list = ids
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            &format!(
+                "UPDATE symbol_locations SET symbol_id={canonical} WHERE symbol_id IN ({list})"
+            ),
+            [],
+        )?;
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT ref_id,{canonical},rank,origin,confidence FROM ref_targets
+                 WHERE symbol_id IN ({list})"
+            ),
+            [],
+        )?;
+        tx.execute(
+            &format!("DELETE FROM ref_targets WHERE symbol_id IN ({list})"),
+            [],
+        )?;
+        tx.execute(&format!("DELETE FROM symbols WHERE id IN ({list})"), [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn file_paths(&self) -> Result<HashMap<i64, String>> {
         let mut stmt = self.conn.prepare("SELECT id, path FROM files")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -545,62 +603,117 @@ impl Store {
         Ok((files as u64, symbols as u64, refs as u64))
     }
 
-    /// Resolve the cursor position: a definition whose byte range contains
-    /// the cursor, or a reference (followed to its best-ranked target), plus
-    /// all references of the resulting symbol.
+    /// Resolve the cursor position to a four-state status plus ranked
+    /// candidate targets, and the references of the best target.
     pub fn xref_at(&self, file_id: i64, line: u32, col: u32) -> Result<XrefResult> {
+        // 1. Cursor inside a symbol definition/declaration.
+        if let Some(t) = self.target_at_symbol(file_id, line, col)? {
+            let refs = self.refs_for_symbol(t.symbol_id)?;
+            return Ok(XrefResult {
+                status: STATUS_RESOLVED.to_string(),
+                targets: vec![t],
+                refs,
+                via_ref: false,
+            });
+        }
+        // 2. Cursor inside a reference: follow its ranked targets.
+        if let Some((ref_id, status)) = self.ref_at(file_id, line, col)? {
+            let targets = self.targets_for_ref(ref_id)?;
+            let refs = match targets.first() {
+                Some(t) => self.refs_for_symbol(t.symbol_id)?,
+                None => Vec::new(),
+            };
+            return Ok(XrefResult {
+                status,
+                targets,
+                refs,
+                via_ref: true,
+            });
+        }
+        Ok(XrefResult {
+            status: STATUS_UNRESOLVED.to_string(),
+            targets: Vec::new(),
+            refs: Vec::new(),
+            via_ref: false,
+        })
+    }
+
+    fn target_at_symbol(&self, file_id: i64, line: u32, col: u32) -> Result<Option<XrefTarget>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT s.id, s.name, s.kind, f.path, l.line, l.col, l.end_line, l.end_col
+                 FROM symbols s
+                 JOIN symbol_locations l ON l.symbol_id = s.id
+                 JOIN files f ON f.id = l.file_id
+                 WHERE l.file_id=?1
+                   AND (l.line < ?2 OR (l.line = ?2 AND l.col <= ?3))
+                   AND (l.end_line > ?2 OR (l.end_line = ?2 AND l.end_col >= ?3))
+                 ORDER BY (l.end_byte - l.start_byte) ASC
+                 LIMIT 1",
+                params![file_id, line, col],
+                |r| {
+                    Ok(XrefTarget {
+                        symbol_id: r.get(0)?,
+                        rank: 0,
+                        confidence: "heuristic".to_string(),
+                        name: r.get(1)?,
+                        kind: r.get(2)?,
+                        path: r.get(3)?,
+                        line: r.get(4)?,
+                        col: r.get(5)?,
+                        end_line: r.get(6)?,
+                        end_col: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    fn ref_at(&self, file_id: i64, line: u32, col: u32) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, resolution_status FROM refs
+                 WHERE file_id=?1
+                   AND (line < ?2 OR (line = ?2 AND col <= ?3))
+                   AND (end_line > ?2 OR (end_line = ?2 AND end_col >= ?3))
+                 ORDER BY (end_byte - start_byte) ASC
+                 LIMIT 1",
+                params![file_id, line, col],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    fn targets_for_ref(&self, ref_id: i64) -> Result<Vec<XrefTarget>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, l.end_line, l.end_col, f.path
-             FROM symbols s
-             JOIN symbol_locations l ON l.symbol_id = s.id
+            "SELECT t.symbol_id, t.rank, t.confidence, s.name, s.kind,
+                    f.path, l.line, l.col, l.end_line, l.end_col
+             FROM ref_targets t
+             JOIN symbols s ON s.id = t.symbol_id
+             JOIN symbol_locations l ON l.id =
+                 (SELECT MIN(l2.id) FROM symbol_locations l2 WHERE l2.symbol_id = s.id)
              JOIN files f ON f.id = l.file_id
-             WHERE l.file_id=?1
-               AND (l.line < ?2 OR (l.line = ?2 AND l.col <= ?3))
-               AND (l.end_line > ?2 OR (l.end_line = ?2 AND l.end_col >= ?3))
-             ORDER BY (l.end_byte - l.start_byte) ASC
-             LIMIT 1",
+             WHERE t.ref_id=?1
+             ORDER BY t.rank
+             LIMIT 10",
         )?;
-        let def = stmt
-            .query_row(params![file_id, line, col], |r| {
-                Ok(XrefSymbol {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    kind: r.get(2)?,
-                    file_id: r.get(3)?,
-                    line: r.get(4)?,
-                    col: r.get(5)?,
-                    end_line: r.get(6)?,
-                    end_col: r.get(7)?,
-                    path: r.get(8)?,
-                })
+        let rows = stmt.query_map(params![ref_id], |r| {
+            Ok(XrefTarget {
+                symbol_id: r.get(0)?,
+                rank: r.get(1)?,
+                confidence: r.get(2)?,
+                name: r.get(3)?,
+                kind: r.get(4)?,
+                path: r.get(5)?,
+                line: r.get(6)?,
+                col: r.get(7)?,
+                end_line: r.get(8)?,
+                end_col: r.get(9)?,
             })
-            .optional()?;
-        let (def, via_ref) = if def.is_none() {
-            let target: Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT t.symbol_id
-                     FROM refs r JOIN ref_targets t ON t.ref_id=r.id
-                     WHERE r.file_id=?1
-                       AND (r.line < ?2 OR (r.line = ?2 AND r.col <= ?3))
-                       AND (r.end_line > ?2 OR (r.end_line = ?2 AND r.end_col >= ?3))
-                     ORDER BY t.rank ASC LIMIT 1",
-                    params![file_id, line, col],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match target {
-                Some(sym_id) => (self.symbol_by_id(sym_id)?, true),
-                None => (None, false),
-            }
-        } else {
-            (def, false)
-        };
-        let refs = match &def {
-            Some(d) => self.refs_for_symbol(d.id)?,
-            None => Vec::new(),
-        };
-        Ok(XrefResult { def, refs, via_ref })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn symbol_by_id(&self, id: i64) -> Result<Option<XrefSymbol>> {
@@ -734,6 +847,16 @@ pub struct RefAt {
     pub target: Option<i64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SymbolFileRole {
+    pub symbol_id: i64,
+    pub name: String,
+    pub kind: String,
+    pub file_id: i64,
+    pub has_decl: bool,
+    pub has_def: bool,
+}
+
 /// One candidate update produced by name resolution.
 #[derive(Debug, Clone)]
 pub struct Resolution {
@@ -746,8 +869,23 @@ pub struct Resolution {
 }
 
 #[derive(Debug, Clone)]
+pub struct XrefTarget {
+    pub symbol_id: i64,
+    pub rank: i32,
+    pub confidence: String,
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct XrefResult {
-    pub def: Option<XrefSymbol>,
+    pub status: String,
+    pub targets: Vec<XrefTarget>,
     pub refs: Vec<XrefLocation>,
     pub via_ref: bool,
 }
@@ -910,7 +1048,9 @@ mod tests {
         }])
         .unwrap();
         let x = s.xref_at(fid, 10, 2).unwrap();
-        assert_eq!(x.def.unwrap().name, "f");
+        assert_eq!(x.status, STATUS_RESOLVED);
+        assert_eq!(x.targets.len(), 1);
+        assert_eq!(x.targets[0].name, "f");
         assert!(x.via_ref);
         assert_eq!(s.refs_for_symbol(sym).unwrap().len(), 1);
         assert!(s.unresolved_refs().unwrap().is_empty());

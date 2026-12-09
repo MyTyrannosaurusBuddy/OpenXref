@@ -253,7 +253,8 @@ fn indexes_fixture_and_supports_search_and_xref() {
         )
         .unwrap();
     let x = searcher.store().xref_at(fid, line, col).unwrap();
-    let def = x.def.expect("definition resolved");
+    assert!(!x.targets.is_empty(), "definition resolved");
+    let def = &x.targets[0];
     assert!(
         def.path == "src/util.h" || def.path == "src/util.c",
         "def path: {}",
@@ -384,8 +385,7 @@ fn same_named_static_functions_stay_distinct() {
         let (fid, line, col) = ref_pos(&s, path, "helper");
         let x = s.store().xref_at(fid, line, col).unwrap();
         assert_eq!(
-            x.def.expect("resolved").path,
-            path,
+            x.targets[0].path, path,
             "call in {path} must target its own file"
         );
     }
@@ -393,8 +393,7 @@ fn same_named_static_functions_stay_distinct() {
 
 #[test]
 fn java_overloads_are_not_merged() {
-    let src =
-        "class Over {\n  int f(int x) { return x; }\n  int f(String y) { return y.length(); }\n}\n";
+    let src = "class Over {\n  int f(int x) { return x; }\n  int f(String y) { return y.length(); }\n  int g() { return f(1); }\n}\n";
     let (_root, _idx, s) = indexed(&[("Over.java", src)]);
     let n: i64 = s
         .store()
@@ -404,36 +403,15 @@ fn java_overloads_are_not_merged() {
         })
         .unwrap();
     assert!(n >= 2, "overloads must stay distinct, got {n}");
-}
 
-#[test]
-fn cpp_static_member_is_not_file_scoped() {
-    let src = "class Counter { static int count; };\nstatic int file_fn() { return 0; }\nnamespace { int anon_fn() { return 0; } }\n";
-    let (_root, _idx, s) = indexed(&[("a.cpp", src)]);
-    let key = |name: &str| -> String {
-        s.store()
-            .conn()
-            .query_row(
-                "SELECT key FROM symbols WHERE name=?1 LIMIT 1",
-                rusqlite::params![name],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
+    // A call keeps both overloads as candidates and is ambiguous.
+    let (fid, line, col) = ref_pos(&s, "Over.java", "f");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "ambiguous", "targets: {:?}", x.targets);
     assert!(
-        !key("count").contains("a.cpp"),
-        "static member must not be file-scoped: {}",
-        key("count")
-    );
-    assert!(
-        key("file_fn").contains("a.cpp"),
-        "file-scope static must be file-scoped: {}",
-        key("file_fn")
-    );
-    assert!(
-        key("anon_fn").contains("a.cpp"),
-        "anonymous namespace must be file-scoped: {}",
-        key("anon_fn")
+        x.targets.len() >= 2,
+        "both overloads must be candidates: {:?}",
+        x.targets
     );
 }
 
@@ -512,6 +490,36 @@ fn external_linkage_declaration_and_definition_merge() {
         .collect();
     roles.sort();
     assert_eq!(roles, vec!["declaration", "definition"]);
+}
+
+#[test]
+fn adding_a_definition_breaks_global_uniqueness() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a/x.c", "int helper(void) { return 1; }\n");
+    write(
+        root.path(),
+        "c/use.c",
+        "int main(void) { return helper(); }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    {
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        let (fid, line, col) = ref_pos(&s, "c/use.c", "helper");
+        let x = s.store().xref_at(fid, line, col).unwrap();
+        assert_eq!(x.status, "resolved", "targets: {:?}", x.targets);
+        assert_eq!(x.targets.len(), 1);
+    }
+
+    // A second definition elsewhere, with no include/import/same-package or
+    // same-directory evidence, must turn the old unique resolution ambiguous.
+    write(root.path(), "b/y.c", "int helper(void) { return 2; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (fid, line, col) = ref_pos(&s, "c/use.c", "helper");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "ambiguous", "targets: {:?}", x.targets);
+    assert!(x.targets.len() >= 2, "targets: {:?}", x.targets);
 }
 
 #[test]

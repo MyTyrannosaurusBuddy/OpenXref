@@ -437,16 +437,9 @@ fn discover_files(root: &Path, max_size: u64) -> Result<Vec<PathBuf>> {
 /// namespace members are project-level and merge by language evidence.
 fn make_key(lang: Language, rel_path: &str, sym: &ParsedSymbol) -> String {
     let scope = sym.scope.join("::");
-    // Local and internal-linkage symbols are file-scoped; everything else is
-    // project-level and merges only on language evidence.
-    let file_part = if sym.internal_linkage || sym.is_local {
-        format!("{rel_path}|")
-    } else {
-        String::new()
-    };
-    // Parameter lists disambiguate overloads where declarations and
-    // definitions share syntax (Java, Kotlin, Python). C/C++ declaration and
-    // definition parameter text may differ, so it is not used there yet.
+    // Every location is independent by default. Declaration/definition pairs
+    // are merged later, only with evidence (same file or include/import
+    // reachability), so unrelated same-named symbols stay separate candidates.
     let sig = match lang {
         Language::Java | Language::Kotlin | Language::Python => sym
             .params
@@ -456,9 +449,9 @@ fn make_key(lang: Language, rel_path: &str, sym: &ParsedSymbol) -> String {
         _ => String::new(),
     };
     format!(
-        "{}|{}{}|{}|{}{}",
+        "{}|{}|{}|{}|{}{}",
         lang.name(),
-        file_part,
+        rel_path,
         scope,
         sym.kind.as_str(),
         sym.name,

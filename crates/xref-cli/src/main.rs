@@ -124,25 +124,23 @@ fn main() -> Result<()> {
                 .file_by_path(&file)?
                 .ok_or_else(|| anyhow::anyhow!("file not found: {file}"))?;
             let x = s.store().xref_at(meta.id, line, col)?;
-            match x.def {
-                Some(d) => {
-                    println!(
-                        "definition: {} {} at {}:{}:{}",
-                        d.kind, d.name, d.path, d.line, d.col
-                    );
-                    println!("references: {}", x.refs.len());
-                    for r in x.refs {
-                        println!(
-                            "  {}:{}:{} ({}{})",
-                            r.path,
-                            r.line,
-                            r.col,
-                            r.kind,
-                            r.confidence.map(|c| format!(", {c}")).unwrap_or_default()
-                        );
-                    }
-                }
-                None => println!("no definition or resolved reference at {file}:{line}:{col}"),
+            println!("status: {}", x.status);
+            for t in &x.targets {
+                println!(
+                    "target: {} {} at {}:{}:{} (rank {}, {})",
+                    t.kind, t.name, t.path, t.line, t.col, t.rank, t.confidence
+                );
+            }
+            println!("references: {}", x.refs.len());
+            for r in x.refs {
+                println!(
+                    "  {}:{}:{} ({}{})",
+                    r.path,
+                    r.line,
+                    r.col,
+                    r.kind,
+                    r.confidence.map(|c| format!(", {c}")).unwrap_or_default()
+                );
             }
         }
         Cmd::Serve {

@@ -24,6 +24,8 @@ pub struct ResolveReport {
     pub resolved: usize,
     pub unresolved: usize,
     pub ambiguous: usize,
+    /// Declaration/definition symbols merged by evidence.
+    pub merged: usize,
 }
 
 /// Maximum include-graph depth for reachability.
@@ -33,7 +35,6 @@ const MAX_INCLUDE_DEPTH: usize = 4;
 type FileNameIndex = HashMap<i64, HashMap<String, Vec<(i64, u32)>>>;
 
 pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
-    let symbols_by_name = store.symbols_by_name()?;
     let refs = store.unresolved_refs()?;
     let includes = store.all_includes()?;
     let paths = store.file_paths()?;
@@ -67,6 +68,11 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         include_map.entry(*file_id).or_default().extend(targets);
     }
 
+    // Merge declaration/definition pairs that share a file or are connected
+    // by include/import edges. Unrelated same-named symbols stay separate.
+    let merged = merge_declarations(store, &include_map)?;
+    let symbols_by_name = store.symbols_by_name()?;
+
     // Per-file name index: file_id -> name -> [(symbol_id, line)].
     let mut by_file: FileNameIndex = HashMap::new();
     for c in symbols_by_name.values().flatten() {
@@ -89,6 +95,7 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     let mut updates: Vec<Resolution> = Vec::new();
     let mut report = ResolveReport {
         refs: refs.len(),
+        merged,
         ..Default::default()
     };
     let mut reach_cache: HashMap<i64, HashSet<i64>> = HashMap::new();
@@ -191,6 +198,97 @@ fn collect_from_file(
             }
         }
     }
+}
+
+/// Merge declaration-only symbols into a definition (or another declaration)
+/// when they share a file or are connected through include/import edges.
+/// Two independent definitions are never merged: they stay separate
+/// candidates.
+fn merge_declarations(
+    store: &mut Store,
+    include_map: &HashMap<i64, HashSet<i64>>,
+) -> Result<usize> {
+    #[derive(Default)]
+    struct Info {
+        name: String,
+        kind: String,
+        files: HashSet<i64>,
+        has_decl: bool,
+        has_def: bool,
+    }
+    let mut by_symbol: HashMap<i64, Info> = HashMap::new();
+    for r in store.symbol_file_roles()? {
+        let e = by_symbol.entry(r.symbol_id).or_default();
+        e.name = r.name;
+        e.kind = r.kind;
+        e.files.insert(r.file_id);
+        e.has_decl |= r.has_decl;
+        e.has_def |= r.has_def;
+    }
+    let mut groups: HashMap<(String, String), Vec<(i64, Info)>> = HashMap::new();
+    for (id, info) in by_symbol {
+        groups
+            .entry((info.name.clone(), info.kind.clone()))
+            .or_default()
+            .push((id, info));
+    }
+    let mut merged = 0usize;
+    for entries in groups.into_values() {
+        let defs: Vec<(i64, HashSet<i64>)> = entries
+            .iter()
+            .filter(|(_, i)| i.has_def)
+            .map(|(id, i)| (*id, i.files.clone()))
+            .collect();
+        for (id, info) in &entries {
+            if info.has_def || !info.has_decl {
+                continue;
+            }
+            // Prefer a connected definition, else a connected declaration.
+            let mut target: Option<i64> = defs
+                .iter()
+                .filter(|(_, files)| files_connected(&info.files, files, include_map))
+                .map(|(id, _)| *id)
+                .min();
+            if target.is_none() {
+                target = entries
+                    .iter()
+                    .filter(|(oid, oi)| {
+                        *oid != *id
+                            && !oi.has_def
+                            && oi.has_decl
+                            && files_connected(&info.files, &oi.files, include_map)
+                    })
+                    .map(|(oid, _)| *oid)
+                    .min();
+            }
+            if let Some(canon) = target {
+                store.merge_symbols(&[*id], canon)?;
+                merged += 1;
+            }
+        }
+    }
+    Ok(merged)
+}
+
+fn files_connected(
+    a: &HashSet<i64>,
+    b: &HashSet<i64>,
+    include_map: &HashMap<i64, HashSet<i64>>,
+) -> bool {
+    for x in a {
+        for y in b {
+            if x == y {
+                return true;
+            }
+            if include_map.get(x).map(|s| s.contains(y)).unwrap_or(false) {
+                return true;
+            }
+            if include_map.get(y).map(|s| s.contains(x)).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Files reachable from `start` through include edges, within depth limit.
@@ -366,7 +464,8 @@ mod tests {
         let _ = sym;
         // The resolved target is the one in util.h.
         let x = s.xref_at(main, 5, 3).unwrap();
-        assert_eq!(x.def.unwrap().path, "src/util.h");
+        assert_eq!(x.status, STATUS_RESOLVED);
+        assert_eq!(x.targets[0].path, "src/util.h");
     }
 
     #[test]
@@ -390,7 +489,7 @@ mod tests {
             .unwrap();
         resolve(&mut s).unwrap();
         let x = s.xref_at(main, 20, 3).unwrap();
-        let d = x.def.unwrap();
+        let d = &x.targets[0];
         assert_eq!(d.path, "src/main.c");
         assert_eq!(d.line, 10);
     }

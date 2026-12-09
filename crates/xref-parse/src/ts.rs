@@ -575,6 +575,28 @@ void Widget::draw() {}
     }
 
     #[test]
+    fn cpp_linkage_classification() {
+        let src = br#"class Counter { static int count; };
+static int file_fn() { return 0; }
+namespace { int anon_fn() { return 0; } }
+"#;
+        let pf = parse_file(Language::Cpp, src);
+        let get = |name: &str| pf.symbols.iter().find(|s| s.name == name).unwrap();
+        assert!(
+            !get("count").internal_linkage,
+            "class static member is not internal linkage"
+        );
+        assert!(
+            get("file_fn").internal_linkage,
+            "file-scope static is internal linkage"
+        );
+        assert!(
+            get("anon_fn").internal_linkage,
+            "anonymous namespace is internal linkage"
+        );
+    }
+
+    #[test]
     fn garbage_input_does_not_panic() {
         let pf = parse_file(Language::C, b"\xff\xfe not really c \x00 {{{");
         assert!(pf.errors > 0 || pf.symbols.is_empty());
