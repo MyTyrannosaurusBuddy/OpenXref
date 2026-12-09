@@ -509,9 +509,11 @@ mod tests {
 
     #[test]
     fn streaming_counts_defaulted_encodings() {
-        let mut index = Index::default();
-        index.metadata = Some(Metadata::default()).into();
-        index.documents.push(Document::default()); // unspecified encoding
+        let index = Index {
+            metadata: Some(Metadata::default()).into(),
+            documents: vec![Document::default()], // unspecified encoding
+            ..Default::default()
+        };
         let bytes = index.write_to_bytes().unwrap();
         let (meta, docs, _) = collect_stream(bytes, &StreamLimits::default()).unwrap();
         assert_eq!(meta.defaulted_encodings, 1);
@@ -599,13 +601,15 @@ mod tests {
 
     #[test]
     fn external_symbols_are_bounded() {
-        let mut index = Index::default();
-        for i in 0..3 {
-            index.external_symbols.push(SymbolInformation {
-                symbol: format!("cxx ext{i}#"),
-                ..Default::default()
-            });
-        }
+        let index = Index {
+            external_symbols: (0..3)
+                .map(|i| SymbolInformation {
+                    symbol: format!("cxx ext{i}#"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
         let bytes = index.write_to_bytes().unwrap();
         let limits = StreamLimits {
             max_external_symbols: 2,
