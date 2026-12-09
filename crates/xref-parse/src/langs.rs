@@ -67,7 +67,7 @@ pub fn is_ident_kind(kind: &str) -> bool {
 pub fn is_scope_kind(_lang: Language, kind: &str) -> bool {
     matches!(
         kind,
-        // C / C++
+        // C / C++ / Python share `function_definition`.
         "function_definition"
             | "struct_specifier"
             | "union_specifier"

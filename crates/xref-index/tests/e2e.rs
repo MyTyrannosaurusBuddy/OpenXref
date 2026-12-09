@@ -438,6 +438,45 @@ fn cpp_static_member_is_not_file_scoped() {
 }
 
 #[test]
+fn python_locals_in_different_functions_stay_distinct() {
+    let src = "\
+def f1():
+    value = 1
+    return value
+
+def f2():
+    value = 2
+    return value
+
+class A:
+    def m1(self):
+        value = 3
+        return value
+    def m2(self):
+        value = 4
+        return value
+";
+    let (_root, _idx, s) = indexed(&[("m.py", src)]);
+    let rows: Vec<(i64, String)> = s
+        .store()
+        .conn()
+        .prepare("SELECT id, key FROM symbols WHERE name='value'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let ids: HashSet<i64> = rows.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids.len(), 4, "per-function locals must not merge: {rows:?}");
+    for scope in ["f1", "f2", "m1", "m2"] {
+        assert!(
+            rows.iter().any(|(_, key)| key.contains(scope)),
+            "no key scoped to {scope}: {rows:?}"
+        );
+    }
+}
+
+#[test]
 fn external_linkage_declaration_and_definition_merge() {
     let files = [
         ("a.h", "int shared_fn(int x);\n"),

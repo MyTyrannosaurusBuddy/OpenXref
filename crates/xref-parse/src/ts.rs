@@ -94,7 +94,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 params: params_of(node, source),
                 internal_linkage: matches!(lang, Language::C | Language::Cpp)
                     && cpp_internal_linkage(node, source),
-                is_local: nearest_scope_is_function(node),
+                is_local: nearest_scope_is_function(node, lang),
                 declaration,
             });
         } else {
@@ -248,10 +248,10 @@ fn params_of(node: Node, source: &[u8]) -> Option<String> {
 }
 
 /// Whether the nearest enclosing named scope is a function/method.
-fn nearest_scope_is_function(node: Node) -> bool {
+fn nearest_scope_is_function(node: Node, lang: Language) -> bool {
     let mut cur = node.parent();
     while let Some(n) = cur {
-        if is_scope_kind(Language::Other, n.kind()) {
+        if is_scope_kind(lang, n.kind()) {
             return is_function_scope(n.kind());
         }
         cur = n.parent();
