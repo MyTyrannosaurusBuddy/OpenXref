@@ -480,37 +480,32 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Merge `ids` into `canonical`: move locations and targets, drop symbols.
-    pub fn merge_symbols(&mut self, ids: &[i64], canonical: i64) -> Result<()> {
-        let ids: Vec<i64> = ids.iter().copied().filter(|i| *i != canonical).collect();
-        if ids.is_empty() {
+    /// Merge declaration symbols into their definitions in one transaction.
+    /// Each tuple is (declaration, definition); definitions are never deleted.
+    pub fn merge_symbols_batch(&mut self, merges: &[(i64, i64)]) -> Result<()> {
+        if merges.is_empty() {
             return Ok(());
         }
-        let list = ids
-            .iter()
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
         let tx = self.conn.transaction()?;
-        tx.execute(
-            &format!(
-                "UPDATE symbol_locations SET symbol_id={canonical} WHERE symbol_id IN ({list})"
-            ),
-            [],
-        )?;
-        tx.execute(
-            &format!(
+        {
+            let mut loc =
+                tx.prepare("UPDATE symbol_locations SET symbol_id=?2 WHERE symbol_id=?1")?;
+            let mut ins = tx.prepare(
                 "INSERT OR IGNORE INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
-                 SELECT ref_id,{canonical},rank,origin,confidence FROM ref_targets
-                 WHERE symbol_id IN ({list})"
-            ),
-            [],
-        )?;
-        tx.execute(
-            &format!("DELETE FROM ref_targets WHERE symbol_id IN ({list})"),
-            [],
-        )?;
-        tx.execute(&format!("DELETE FROM symbols WHERE id IN ({list})"), [])?;
+                 SELECT ref_id,?2,rank,origin,confidence FROM ref_targets WHERE symbol_id=?1",
+            )?;
+            let mut delt = tx.prepare("DELETE FROM ref_targets WHERE symbol_id=?1")?;
+            let mut dels = tx.prepare("DELETE FROM symbols WHERE id=?1")?;
+            for (decl, def) in merges {
+                if decl == def {
+                    continue;
+                }
+                loc.execute(params![decl, def])?;
+                ins.execute(params![decl, def])?;
+                delt.execute(params![decl])?;
+                dels.execute(params![decl])?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }

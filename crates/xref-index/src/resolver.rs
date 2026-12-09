@@ -34,7 +34,7 @@ const MAX_INCLUDE_DEPTH: usize = 4;
 /// file_id -> name -> [(symbol_id, line)]
 type FileNameIndex = HashMap<i64, HashMap<String, Vec<(i64, u32)>>>;
 
-/// file_id -> (container, name) -> symbol ids
+/// file_id -> (scope, name) -> symbol ids
 type ScopeIndex = HashMap<i64, HashMap<(Option<String>, String), Vec<i64>>>;
 
 pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
@@ -82,17 +82,21 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     let mut sym_by_scope_name: ScopeIndex = HashMap::new();
     let mut sym_by_path: HashMap<i64, HashMap<String, Vec<i64>>> = HashMap::new();
     for c in symbols_by_name.values().flatten() {
+        let scope_segs = match c.scope.as_deref() {
+            Some(s) => match xref_parse::parsed::decode_scope(s) {
+                Some(v) => v,
+                // Corrupt scope: give this symbol no enclosing evidence.
+                None => continue,
+            },
+            None => Vec::new(),
+        };
         sym_by_scope_name
             .entry(c.file_id)
             .or_default()
             .entry((c.scope.clone(), c.name.clone()))
             .or_default()
             .push(c.id);
-        let mut segs = c
-            .scope
-            .as_deref()
-            .and_then(xref_parse::parsed::decode_scope)
-            .unwrap_or_default();
+        let mut segs = scope_segs;
         segs.push(c.name.clone());
         let enc = xref_parse::parsed::encode_scope(&segs);
         sym_by_path
@@ -299,28 +303,80 @@ fn merge_declarations(
     // Pure planning first: never pick a target from a stale snapshot while
     // mutating. A declaration merges only into exactly one compatible,
     // connected definition; two independent definitions stay ambiguous.
+    //
+    // Connectivity is looked up through file adjacency (same file, direct
+    // include, or reverse include) instead of scanning every definition, so
+    // large name groups stay near-linear.
+    let mut rev_include: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for (f, incs) in include_map {
+        for i in incs {
+            rev_include.entry(*i).or_default().insert(*f);
+        }
+    }
     let mut merges: Vec<(i64, i64)> = Vec::new(); // declaration -> definition
     for entries in groups.into_values() {
-        let defs: Vec<&(i64, Info)> = entries.iter().filter(|(_, i)| i.has_def).collect();
+        let defs: Vec<(i64, &Info)> = entries
+            .iter()
+            .filter(|(_, i)| i.has_def)
+            .map(|(id, i)| (*id, i))
+            .collect();
+        if defs.is_empty() {
+            continue;
+        }
+        let mut def_by_file: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut def_params: HashMap<i64, Option<&str>> = HashMap::new();
+        for (did, dinfo) in &defs {
+            def_params.insert(*did, dinfo.params.as_deref());
+            for f in &dinfo.files {
+                def_by_file.entry(*f).or_default().push(*did);
+            }
+        }
         for (id, info) in &entries {
             if info.has_def || !info.has_decl {
                 continue;
             }
-            let connected: Vec<i64> = defs
-                .iter()
-                .filter(|(_, d)| files_connected(&info.files, &d.files, include_map))
-                .filter(|(_, d)| params_compatible(info.params.as_deref(), d.params.as_deref()))
-                .map(|(did, _)| *did)
-                .collect();
-            if connected.len() == 1 {
-                merges.push((*id, connected[0]));
+            let mut compatible: HashSet<i64> = HashSet::new();
+            'files: for f in &info.files {
+                if collect_compatible(
+                    def_by_file.get(f),
+                    info.params.as_deref(),
+                    &def_params,
+                    &mut compatible,
+                ) {
+                    break 'files;
+                }
+                if let Some(incs) = include_map.get(f) {
+                    for g in incs {
+                        if collect_compatible(
+                            def_by_file.get(g),
+                            info.params.as_deref(),
+                            &def_params,
+                            &mut compatible,
+                        ) {
+                            break 'files;
+                        }
+                    }
+                }
+                if let Some(revs) = rev_include.get(f) {
+                    for g in revs {
+                        if collect_compatible(
+                            def_by_file.get(g),
+                            info.params.as_deref(),
+                            &def_params,
+                            &mut compatible,
+                        ) {
+                            break 'files;
+                        }
+                    }
+                }
+            }
+            if compatible.len() == 1 {
+                merges.push((*id, *compatible.iter().next().unwrap()));
             }
         }
     }
     let n = merges.len();
-    for (decl, def) in merges {
-        store.merge_symbols(&[decl], def)?;
-    }
+    store.merge_symbols_batch(&merges)?;
     Ok(n)
 }
 
@@ -329,6 +385,27 @@ fn merge_declarations(
 /// evidence. (Variable declarations may be merged per kind in a later design.)
 fn params_compatible(a: Option<&str>, b: Option<&str>) -> bool {
     matches!((a, b), (Some(x), Some(y)) if x == y)
+}
+
+/// Add signature-compatible definition ids. Returns true once more than one
+/// candidate exists (the caller can stop: only "exactly one" merges).
+fn collect_compatible(
+    ids: Option<&Vec<i64>>,
+    params: Option<&str>,
+    def_params: &HashMap<i64, Option<&str>>,
+    compatible: &mut HashSet<i64>,
+) -> bool {
+    if let Some(ids) = ids {
+        for did in ids {
+            if params_compatible(params, def_params[did]) {
+                compatible.insert(*did);
+                if compatible.len() > 1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn files_connected(

@@ -213,20 +213,25 @@ fn scope_path(node: Node, source: &[u8], lang: Language) -> Vec<String> {
 }
 
 /// Enclosing scope path of a reference, encoded unambiguously.
-/// Cached per scope node: many references share the same function/class.
+/// Cached with path compression: every visited node maps to the result, so
+/// each AST node is walked at most once per file.
 fn enclosing_key(
     node: Node,
     source: &[u8],
     lang: Language,
     cache: &mut HashMap<(usize, usize), Option<String>>,
 ) -> Option<String> {
+    let mut chain: Vec<(usize, usize)> = Vec::new();
     let mut cur = node.parent();
-    while let Some(n) = cur {
+    let result = loop {
+        let Some(n) = cur else {
+            break None;
+        };
+        let k = (n.start_byte(), n.end_byte());
+        if let Some(v) = cache.get(&k) {
+            break v.clone();
+        }
         if is_scope_kind(lang, n.kind()) {
-            let k = (n.start_byte(), n.end_byte());
-            if let Some(v) = cache.get(&k) {
-                return v.clone();
-            }
             let mut segs = scope_path(n, source, lang);
             if let Some((name, _)) = ident_node(n, source) {
                 segs.push(name);
@@ -237,11 +242,15 @@ fn enclosing_key(
                 Some(crate::parsed::encode_scope(&segs))
             };
             cache.insert(k, encoded.clone());
-            return encoded;
+            break encoded;
         }
+        chain.push(k);
         cur = n.parent();
+    };
+    for k in chain {
+        cache.insert(k, result.clone());
     }
-    None
+    result
 }
 
 /// Member access on a value (`x.foo`): the field name is dynamic and cannot
