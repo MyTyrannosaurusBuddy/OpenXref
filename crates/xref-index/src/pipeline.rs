@@ -22,7 +22,7 @@ use crate::resolver::{self, ResolveReport};
 use crate::store::{FileInsert, Store};
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 5;
+pub const INDEX_FORMAT: u32 = 6;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {

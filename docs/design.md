@@ -298,7 +298,7 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 | 重载引用的多候选 | 已实现（`ambiguous` + 候选列表） |
 | 声明/定义按 include 证据合并 | 已实现（参数列表必须完全相同） |
 | static / 匿名 namespace 文件级隔离 | 已实现 |
-| enclosing 作用域回填 | 已实现（container+name 精确匹配，歧义为 NULL） |
+| enclosing 作用域回填 | 已实现（完整 scope path 精确匹配，歧义为 NULL） |
 | 动态属性访问 | 已实现为 `unsupported`（不猜） |
 | Python shadowing/rebinding | 部分：局部/参数作用域唯一时有效；闭包、global/nonlocal、动态 rebinding 未覆盖 |
 | 已知错误 resolved（open） | C++ 类型名→构造函数；跨函数/跨文件同名局部变量按距离选择；宏包裹定义使 enclosing 失效 |
@@ -365,7 +365,8 @@ GET /api/v1/stats?snapshot_id=
   → { snapshot_id, generation, files, symbols, refs, indexed_files }
 ```
 
-schema v2 改造归属：content/doc_id/pack → M1；symbol/ref/enclosing → M2；API v1 → M3。
+schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/enclosing → M2
+（已完成）；API v1 → M3（未完成）。
 【原型现状】的旧实现使用 `/api/...` 与 1-based 字节列，且存在 §16 所列已知 P0。
 
 ## 10. 前端（Web UI）
@@ -414,10 +415,10 @@ schema v2 改造归属：content/doc_id/pack → M1；symbol/ref/enclosing → M
 
 - trigram 索引与查询（子串/正则/字段过滤）、查询语言解析。
 - tree-sitter 解析：C、C++、Java、Python、JS/TS、Rust。
-- SQLite 符号/引用存储（当前实现为评审前版本，含 edges 表与旧坐标；v2 改造见 §16.7）。
+- SQLite 符号/引用存储（v2 模型已落地：content pack、字节区间、enclosing、候选目标；见 §16.7）。
 - 启发式名称解析（同文件 → include 可达 → 同目录 → 全局唯一；无证据时 ambiguous）。
 - axum 服务与 Web UI 端到端（搜索 → 打开文件 → 点击标识符 → 定义/引用面板）。
-- 80 个 Rust 测试通过（截至 M2 中段），clippy 零警告（工程健康，不构成搜索或解析正确性的证明）。
+- 84 个 Rust 测试通过（截至 M2 收尾），clippy 零警告（工程健康，不构成搜索或解析正确性的证明）。
 
 初步基准（开发机，**非 AOSP 验证**）：
 
@@ -498,4 +499,5 @@ schema v2 改造归属：content/doc_id/pack → M1；symbol/ref/enclosing → M
 
 ### 16.7 v2 改造归属
 
-content/doc_id/pack → M1；symbol/ref/enclosing → M2；API v1 → M3。
+content/doc_id/pack → M1（已完成）；symbol/ref/enclosing/候选 → M2（已完成，
+`INDEX_FORMAT=6`）；API v1（snapshot、0-based UTF-16 坐标、分页）→ M3（未完成）。

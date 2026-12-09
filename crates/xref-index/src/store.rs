@@ -102,15 +102,6 @@ CREATE TABLE IF NOT EXISTS ref_targets (
 );
 CREATE INDEX IF NOT EXISTS idx_reftargets_symbol ON ref_targets(symbol_id);
 
-CREATE TABLE IF NOT EXISTS edges (
-  src   INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
-  dst   INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
-  kind  TEXT NOT NULL,
-  layer INTEGER NOT NULL DEFAULT 1,
-  UNIQUE(src, dst, kind)
-);
-CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst, kind);
-
 CREATE TABLE IF NOT EXISTS includes (
   file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
   target  TEXT NOT NULL,
