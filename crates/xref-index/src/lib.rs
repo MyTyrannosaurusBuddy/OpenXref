@@ -6,5 +6,7 @@ pub mod search;
 pub mod store;
 
 pub use pipeline::{build_index, IndexOptions, IndexReport};
-pub use search::{SearchHit, SearchOutcome, Searcher};
+pub use search::{
+    byte_to_utf16_position, utf16_to_byte_col, QueryError, SearchHit, SearchOutcome, Searcher,
+};
 pub use store::Store;

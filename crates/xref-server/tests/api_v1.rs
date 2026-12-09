@@ -100,8 +100,10 @@ async fn search_exact_limit_is_complete() {
     assert_eq!(exact["complete"], true);
     assert_eq!(exact["truncated"], false);
     let (_, over) = get(&f.app, "/api/v1/search?q=x&limit=1").await;
+    // More results exist (`next_offset`), but nothing was dropped by a cap.
     assert_eq!(over["complete"], false);
-    assert_eq!(over["truncated"], true);
+    assert_eq!(over["next_offset"], 1);
+    assert_eq!(over["truncated"], false);
 }
 
 #[tokio::test]
@@ -165,6 +167,123 @@ async fn xref_ambiguous_has_no_embedded_refs() {
     assert!(v["targets"].as_array().unwrap().len() >= 2);
     assert!(v["references"].as_array().unwrap().is_empty());
     assert_eq!(v["refs_for"], Value::Null);
+}
+
+/// Independent UTF-16 oracle: char count plus one per non-BMP char.
+fn utf16_len(s: &str) -> u32 {
+    (s.chars().count() + s.chars().filter(|c| c.len_utf16() == 2).count()) as u32
+}
+
+#[tokio::test]
+async fn xref_symbols_and_refs_report_utf16_positions() {
+    let src = "int f(void) { /*中😀*/ int value = 1; int use = value; return use; }\n";
+    let f = fixture(&[("u.c", src)]);
+    let line = src.trim_end();
+    let def_byte = line.find("value").unwrap();
+    let ref_byte = line.rfind("value").unwrap();
+    let def_char = utf16_len(&line[..def_byte]);
+    let ref_char = utf16_len(&line[..ref_byte]);
+
+    // symbols endpoint
+    let (s, v) = get(&f.app, "/api/v1/symbols?name=value").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["symbols"][0]["start_line"], 0);
+    assert_eq!(v["symbols"][0]["start_character"], def_char);
+    let sym = v["symbols"][0]["symbol_id"].as_i64().unwrap();
+
+    // refs endpoint
+    let (s, v) = get(&f.app, &format!("/api/v1/refs?symbol_id={sym}")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["references"][0]["start_line"], 0);
+    assert_eq!(v["references"][0]["start_character"], ref_char);
+
+    // xref endpoint, cursor inside the reference
+    let (s, v) = get(
+        &f.app,
+        &format!("/api/v1/xref?path=u.c&line=0&character={}", ref_char + 1),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["status"], "resolved");
+    assert_eq!(v["targets"][0]["start_character"], def_char);
+}
+
+#[tokio::test]
+async fn file_rejects_reverse_or_out_of_range_lines() {
+    let f = fixture(&[("a.txt", "l0\r\nl1\r\nl2\r\n"), ("empty.txt", "")]);
+    let (s, _) = get(&f.app, "/api/v1/file?path=a.txt&start_line=10&end_line=5").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = get(&f.app, "/api/v1/file?path=a.txt&start_line=99").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // CRLF content keeps the \r in the line but positions are byte-accurate.
+    let (s, v) = get(&f.app, "/api/v1/file?path=a.txt&start_line=1&end_line=2").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["lines"][0], "l1\r");
+    // Empty file: exactly one (empty) line.
+    let (s, v) = get(&f.app, "/api/v1/file?path=empty.txt").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["lines"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unsupported_regex_is_a_query_error() {
+    let f = fixture(&[("a.txt", "hello\n")]);
+    let (s, v) = get(&f.app, "/api/v1/search?q=%2Fhello(%3F%3Dx)%2F").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "body: {v}");
+}
+
+/// Follow next_offset until null, asserting progress and no duplicates.
+async fn drain_pages(app: &axum::Router, base: &str) -> Vec<(String, u32, u32)> {
+    let mut offset = 0usize;
+    let mut seen: Vec<(String, u32, u32)> = Vec::new();
+    loop {
+        let (s, v) = get(app, &format!("{base}&offset={offset}")).await;
+        assert_eq!(s, StatusCode::OK);
+        let hits = v["hits"].as_array().unwrap();
+        for h in hits {
+            seen.push((
+                h["path"].as_str().unwrap().to_string(),
+                h["start_line"].as_u64().unwrap() as u32,
+                h["start_character"].as_u64().unwrap() as u32,
+            ));
+        }
+        let next = &v["next_offset"];
+        if next.is_null() {
+            break;
+        }
+        let n = next.as_u64().unwrap() as usize;
+        assert_ne!(n, offset, "empty page with the same offset");
+        assert!(n > offset);
+        assert!(!hits.is_empty(), "non-null next_offset with an empty page");
+        offset = n;
+        assert!(offset < 10_000, "runaway pagination");
+    }
+    let uniq: std::collections::HashSet<_> = seen.iter().collect();
+    assert_eq!(uniq.len(), seen.len(), "duplicate hits across pages");
+    seen
+}
+
+#[tokio::test]
+async fn pagination_loop_matches_the_full_result() {
+    let f = fixture(&[("a.txt", "x1\nx2\n"), ("b.txt", "x3\nx4\nx5\n")]);
+    let full = drain_pages(&f.app, "/api/v1/search?q=x&limit=100").await;
+    let paged = drain_pages(&f.app, "/api/v1/search?q=x&limit=2").await;
+    assert_eq!(full.len(), 5);
+    assert_eq!(full, paged);
+}
+
+#[tokio::test]
+async fn per_file_cap_does_not_loop() {
+    let content = "needle\n".repeat(501);
+    let f = fixture(&[("a.txt", &content)]);
+    // The API caps a page at 200, so the 500 per-file cap is reached across
+    // pages; the exact 500/501 boundary is covered by the Searcher test.
+    let seen = drain_pages(&f.app, "/api/v1/search?q=needle&limit=200").await;
+    assert_eq!(seen.len(), 500);
+    let (_, last) = get(&f.app, "/api/v1/search?q=needle&limit=200&offset=400").await;
+    assert_eq!(last["complete"], false);
+    assert_eq!(last["truncated"], true);
+    assert_eq!(last["next_offset"], Value::Null);
 }
 
 #[tokio::test]

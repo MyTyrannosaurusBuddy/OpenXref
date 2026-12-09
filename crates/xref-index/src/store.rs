@@ -680,7 +680,8 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT s.id, s.name, s.kind, f.path, l.line, l.col, l.end_line, l.end_col, l.role
+                "SELECT s.id, s.name, s.kind, f.path, l.line, l.col, l.end_line, l.end_col,
+                        l.start_byte, l.end_byte, l.role
                  FROM symbols s
                  JOIN symbol_locations l ON l.symbol_id = s.id
                  JOIN files f ON f.id = l.file_id
@@ -702,7 +703,9 @@ impl Store {
                         col: r.get(5)?,
                         end_line: r.get(6)?,
                         end_col: r.get(7)?,
-                        role: r.get(8)?,
+                        start_byte: r.get(8)?,
+                        end_byte: r.get(9)?,
+                        role: r.get(10)?,
                     })
                 },
             )
@@ -736,7 +739,8 @@ impl Store {
     fn targets_for_ref(&self, ref_id: i64) -> Result<Vec<XrefTarget>> {
         let mut stmt = self.conn.prepare(
             "SELECT t.symbol_id, t.rank, t.confidence, s.name, s.kind,
-                    f.path, l.line, l.col, l.end_line, l.end_col, l.role
+                    f.path, l.line, l.col, l.end_line, l.end_col,
+                    l.start_byte, l.end_byte, l.role
              FROM ref_targets t
              JOIN symbols s ON s.id = t.symbol_id
              JOIN symbol_locations l ON l.id = (
@@ -746,7 +750,7 @@ impl Store {
              )
              JOIN files f ON f.id = l.file_id
              WHERE t.ref_id=?1
-             ORDER BY t.rank
+             ORDER BY t.rank, t.symbol_id
              LIMIT 100",
         )?;
         let rows = stmt.query_map(params![ref_id], |r| {
@@ -761,21 +765,29 @@ impl Store {
                 col: r.get(7)?,
                 end_line: r.get(8)?,
                 end_col: r.get(9)?,
-                role: r.get(10)?,
+                start_byte: r.get(10)?,
+                end_byte: r.get(11)?,
+                role: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// A symbol with its representative location (definition first).
     pub fn symbol_by_id(&self, id: i64) -> Result<Option<XrefSymbol>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, l.end_line, l.end_col, f.path
+                "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, l.end_line, l.end_col,
+                        l.start_byte, l.end_byte, l.role, f.path
                  FROM symbols s
-                 JOIN symbol_locations l ON l.symbol_id = s.id
+                 JOIN symbol_locations l ON l.id = (
+                     SELECT l2.id FROM symbol_locations l2 WHERE l2.symbol_id = s.id
+                     ORDER BY CASE l2.role WHEN 'definition' THEN 0 ELSE 1 END, l2.id
+                     LIMIT 1
+                 )
                  JOIN files f ON f.id = l.file_id
-                 WHERE s.id=?1 LIMIT 1",
+                 WHERE s.id=?1",
                 params![id],
                 |r| {
                     Ok(XrefSymbol {
@@ -787,7 +799,10 @@ impl Store {
                         col: r.get(5)?,
                         end_line: r.get(6)?,
                         end_col: r.get(7)?,
-                        path: r.get(8)?,
+                        start_byte: r.get(8)?,
+                        end_byte: r.get(9)?,
+                        role: r.get(10)?,
+                        path: r.get(11)?,
                     })
                 },
             )
@@ -796,12 +811,14 @@ impl Store {
 
     pub fn refs_for_symbol(&self, symbol_id: i64) -> Result<Vec<XrefLocation>> {
         let mut stmt = self.conn.prepare(
-            "SELECT t.symbol_id, r.line, r.col, r.end_line, r.end_col, f.path,
+            "SELECT t.symbol_id, r.line, r.col, r.end_line, r.end_col,
+                    r.start_byte, r.end_byte, f.path,
                     r.kind, r.resolution_status, t.confidence
              FROM ref_targets t
              JOIN refs r ON r.id=t.ref_id
              JOIN files f ON f.id=r.file_id
-             WHERE t.symbol_id=?1 ORDER BY f.path, r.line, r.col",
+             WHERE t.symbol_id=?1
+             ORDER BY f.path, r.line, r.col, r.id",
         )?;
         let rows = stmt.query_map(params![symbol_id], |r| {
             Ok(XrefLocation {
@@ -810,23 +827,70 @@ impl Store {
                 col: r.get(2)?,
                 end_line: r.get(3)?,
                 end_col: r.get(4)?,
-                path: r.get(5)?,
-                kind: r.get(6)?,
-                status: r.get(7)?,
-                confidence: r.get(8)?,
+                start_byte: r.get(5)?,
+                end_byte: r.get(6)?,
+                path: r.get(7)?,
+                kind: r.get(8)?,
+                status: r.get(9)?,
+                confidence: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// One page of a symbol's references, bounded in SQL. Fetch
+    /// `limit + 1` rows to detect whether more remain.
+    pub fn refs_for_symbol_page(
+        &self,
+        symbol_id: i64,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<XrefLocation>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.symbol_id, r.line, r.col, r.end_line, r.end_col,
+                    r.start_byte, r.end_byte, f.path,
+                    r.kind, r.resolution_status, t.confidence
+             FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id
+             JOIN files f ON f.id=r.file_id
+             WHERE t.symbol_id=?1
+             ORDER BY f.path, r.line, r.col, r.id
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![symbol_id, limit as i64, offset as i64], |r| {
+            Ok(XrefLocation {
+                symbol_id: r.get(0)?,
+                line: r.get(1)?,
+                col: r.get(2)?,
+                end_line: r.get(3)?,
+                end_col: r.get(4)?,
+                start_byte: r.get(5)?,
+                end_byte: r.get(6)?,
+                path: r.get(7)?,
+                kind: r.get(8)?,
+                status: r.get(9)?,
+                confidence: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Search symbols by name. Each row is one symbol with a single
+    /// representative location (definition first), ordered by a total order
+    /// (exact name, length, name, symbol id) so pages are stable.
     pub fn search_symbols(&self, name: &str, limit: usize) -> Result<Vec<XrefSymbol>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, l.end_line, l.end_col, f.path
+            "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, l.end_line, l.end_col,
+                    l.start_byte, l.end_byte, l.role, f.path
              FROM symbols s
-             JOIN symbol_locations l ON l.symbol_id = s.id
+             JOIN symbol_locations l ON l.id = (
+                 SELECT l2.id FROM symbol_locations l2 WHERE l2.symbol_id = s.id
+                 ORDER BY CASE l2.role WHEN 'definition' THEN 0 ELSE 1 END, l2.id
+                 LIMIT 1
+             )
              JOIN files f ON f.id = l.file_id
              WHERE s.name LIKE ?1 ESCAPE '\\'
-             ORDER BY (s.name = ?2) DESC, length(s.name), s.name
+             ORDER BY (s.name = ?2) DESC, length(s.name), s.name, s.id
              LIMIT ?3",
         )?;
         let like = format!("%{}%", escape_like(name));
@@ -840,7 +904,10 @@ impl Store {
                 col: r.get(5)?,
                 end_line: r.get(6)?,
                 end_col: r.get(7)?,
-                path: r.get(8)?,
+                start_byte: r.get(8)?,
+                end_byte: r.get(9)?,
+                role: r.get(10)?,
+                path: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -863,6 +930,9 @@ pub struct XrefSymbol {
     pub col: u32,
     pub end_line: u32,
     pub end_col: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub role: String,
     pub path: String,
 }
 
@@ -873,6 +943,8 @@ pub struct XrefLocation {
     pub col: u32,
     pub end_line: u32,
     pub end_col: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
     pub path: String,
     pub kind: String,
     pub status: Option<String>,
@@ -946,6 +1018,8 @@ pub struct XrefTarget {
     pub col: u32,
     pub end_line: u32,
     pub end_col: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
     pub role: String,
 }
 

@@ -18,6 +18,18 @@ use crate::store::{FileMeta, Store};
 /// Hard cap on matches considered per file (protects against pathological regexes).
 const PER_FILE_MATCH_CAP: usize = 500;
 
+/// A user-facing query error (invalid regex, bad filter, ...). Maps to 400.
+#[derive(Debug, Clone)]
+pub struct QueryError(pub String);
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "query error: {}", self.0)
+    }
+}
+
+impl std::error::Error for QueryError {}
+
 pub struct Searcher {
     store: Store,
     segments: Vec<Mmap>,
@@ -202,7 +214,7 @@ impl Searcher {
                 .multi_line(true)
                 .size_limit(10 * 1024 * 1024)
                 .build()
-                .map_err(|e| anyhow::anyhow!("unsupported regex: {e}"))?;
+                .map_err(|e| QueryError(format!("unsupported regex: {e}")))?;
             compiled.push(re);
         }
         if compiled.is_empty() {
@@ -225,7 +237,7 @@ impl Searcher {
                 Pattern::Regex(r) => {
                     parts.push(
                         candidate::for_regex_case(r, q.case_sensitive)
-                            .map_err(|e| anyhow::anyhow!("unsupported regex: {e}"))?,
+                            .map_err(|e| QueryError(format!("unsupported regex: {e}")))?,
                     );
                 }
             }
@@ -542,7 +554,7 @@ fn compile_filter(s: &str) -> Result<Regex> {
     RegexBuilder::new(s)
         .case_insensitive(true)
         .build()
-        .with_context(|| format!("invalid path filter regex: {s}"))
+        .map_err(|e| QueryError(format!("invalid path filter regex {s:?}: {e}")).into())
 }
 
 /// Center a one-line snippet around `col` (byte offset in line).

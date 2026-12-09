@@ -589,12 +589,8 @@ mod tests {
         .unwrap();
         let rep = resolve(&mut s).unwrap();
         assert_eq!(rep.resolved, 1);
-        let sym = s
-            .symbol_by_id(s.unresolved_refs().unwrap().first().map(|_| 0).unwrap_or(0))
-            .unwrap();
         // unresolved_refs is empty after resolution:
         assert!(s.unresolved_refs().unwrap().is_empty());
-        let _ = sym;
         // The resolved target is the one in util.h.
         let x = s.xref_at(main, 5, 3).unwrap();
         assert_eq!(x.status, STATUS_RESOLVED);

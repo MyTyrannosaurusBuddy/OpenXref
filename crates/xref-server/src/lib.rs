@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
-use xref_index::search::{byte_to_utf16_position, utf16_to_byte_col, Searcher};
+use xref_index::search::{byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher};
 use xref_search::parse_query;
 
 type Shared = Arc<Mutex<Searcher>>;
@@ -146,7 +146,7 @@ async fn v1_search(
     let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
     let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
     let query = parse_query(&p.q);
-    let out = searcher.search(&query, limit + offset)?;
+    let out = searcher.search(&query, limit + offset + 1)?;
 
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut hits = Vec::new();
@@ -161,12 +161,15 @@ async fn v1_search(
             "end_line": el, "end_character": ec,
         }));
     }
-    let complete = !out.truncated && out.hits.len() <= offset + hits.len();
-    let next_offset = if complete {
-        Value::Null
-    } else {
+    // `has_more` is about retained hits; `complete` also covers local caps.
+    // A per-file cap can make the result incomplete with no next page.
+    let has_more = out.hits.len() > offset + hits.len();
+    let next_offset = if has_more {
         json!(offset + hits.len())
+    } else {
+        Value::Null
     };
+    let complete = !out.truncated && !has_more;
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "hits": hits,
@@ -193,21 +196,27 @@ async fn v1_file(
 ) -> Result<Json<Value>, ApiError> {
     let searcher = st.lock().unwrap();
     check_snapshot(&searcher, p.snapshot_id.as_deref())?;
-    let meta = searcher.store().file_by_path(&p.path)?;
+    let meta = searcher
+        .store()
+        .file_by_path(&p.path)?
+        .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
     let bytes = searcher.read_file(&p.path)?;
     let content = String::from_utf8_lossy(&bytes);
     let all: Vec<&str> = content.split('\n').collect();
-    let start = p.start_line.unwrap_or(0).min(all.len());
-    let want_end = p
-        .end_line
-        .unwrap_or(start + DEFAULT_FILE_LINES)
-        .min(start + MAX_FILE_LINES)
-        .min(all.len());
+    let start = p.start_line.unwrap_or(0);
+    let end = p.end_line.unwrap_or(start + DEFAULT_FILE_LINES);
+    if start > all.len() || end < start {
+        return Err(ApiError::bad_request(format!(
+            "invalid line range: start={start}, end={end}, total={}",
+            all.len()
+        )));
+    }
+    let want_end = end.min(start + MAX_FILE_LINES).min(all.len());
     let lines: Vec<&str> = all[start..want_end].to_vec();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "path": p.path,
-        "lang": meta.map(|m| m.lang),
+        "lang": meta.lang,
         "encoding": "utf-8-lossy",
         "start_line": start,
         "end_line": want_end,
@@ -260,36 +269,45 @@ async fn v1_xref(
         .file_by_path(&p.path)?
         .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
     let content = String::from_utf8_lossy(&searcher.read_file(&p.path)?).into_owned();
-    let line_text = content
-        .split('\n')
-        .nth(p.line as usize)
-        .unwrap_or("")
-        .trim_end_matches('\r');
+    let lines: Vec<&str> = content.split('\n').collect();
+    if p.line as usize >= lines.len() {
+        return Err(ApiError::bad_request(format!(
+            "line {} is out of range ({} lines)",
+            p.line,
+            lines.len()
+        )));
+    }
+    let line_text = lines[p.line as usize].trim_end_matches('\r');
     let byte_col = utf16_to_byte_col(line_text, p.character);
 
     let x = searcher.store().xref_at(meta.id, p.line + 1, byte_col)?;
-    let targets: Vec<Value> = x
-        .targets
-        .iter()
-        .map(|t| {
-            json!({
-                "symbol_id": t.symbol_id, "rank": t.rank, "confidence": t.confidence,
-                "name": t.name, "kind": t.kind, "path": t.path, "role": t.role,
-                "line": t.line - 1, "character": t.col - 1,
-            })
-        })
-        .collect();
-    let refs: Vec<Value> = x
-        .refs
-        .iter()
-        .map(|r| {
-            json!({
-                "symbol_id": r.symbol_id, "path": r.path, "kind": r.kind,
-                "status": r.status, "confidence": r.confidence,
-                "line": r.line - 1, "character": r.col - 1,
-            })
-        })
-        .collect();
+    let mut cache: HashMap<String, String> = HashMap::new();
+    // start_byte/end_byte are the stored truth; line/character are derived
+    // from the target file's snapshot content (UTF-16, 0-based).
+    let mut targets: Vec<Value> = Vec::new();
+    for t in &x.targets {
+        let text = file_text(&searcher, &mut cache, &t.path)?;
+        let (sl, sc) = byte_to_utf16_position(text, t.start_byte as usize);
+        let (el, ec) = byte_to_utf16_position(text, t.end_byte as usize);
+        targets.push(json!({
+            "symbol_id": t.symbol_id, "rank": t.rank, "confidence": t.confidence,
+            "name": t.name, "kind": t.kind, "path": t.path, "role": t.role,
+            "start_byte": t.start_byte, "end_byte": t.end_byte,
+            "start_line": sl, "start_character": sc, "end_line": el, "end_character": ec,
+        }));
+    }
+    let mut refs: Vec<Value> = Vec::new();
+    for r in &x.refs {
+        let text = file_text(&searcher, &mut cache, &r.path)?;
+        let (sl, sc) = byte_to_utf16_position(text, r.start_byte as usize);
+        let (el, ec) = byte_to_utf16_position(text, r.end_byte as usize);
+        refs.push(json!({
+            "symbol_id": r.symbol_id, "path": r.path, "kind": r.kind,
+            "status": r.status, "confidence": r.confidence,
+            "start_byte": r.start_byte, "end_byte": r.end_byte,
+            "start_line": sl, "start_character": sc, "end_line": el, "end_character": ec,
+        }));
+    }
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "status": x.status,
@@ -322,17 +340,20 @@ async fn v1_symbols(
     let rows = searcher
         .store()
         .search_symbols(&p.name, limit + offset + 1)?;
-    let symbols: Vec<Value> = rows
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|s| {
-            json!({
-                "symbol_id": s.id, "name": s.name, "kind": s.kind, "path": s.path,
-                "line": s.line - 1, "character": s.col - 1,
-            })
-        })
-        .collect();
+    let mut cache: HashMap<String, String> = HashMap::new();
+    let mut symbols: Vec<Value> = Vec::new();
+    for s in rows.iter().skip(offset).take(limit) {
+        let text = file_text(&searcher, &mut cache, &s.path)?;
+        let (sl, sc) = byte_to_utf16_position(text, s.start_byte as usize);
+        let (el, ec) = byte_to_utf16_position(text, s.end_byte as usize);
+        symbols.push(json!({
+            "symbol_id": s.id, "name": s.name, "kind": s.kind,
+            "path": s.path, "role": s.role,
+            "start_byte": s.start_byte, "end_byte": s.end_byte,
+            "start_line": sl, "start_character": sc,
+            "end_line": el, "end_character": ec,
+        }));
+    }
     let next_offset = if rows.len() > offset + symbols.len() {
         json!(offset + symbols.len())
     } else {
@@ -340,6 +361,8 @@ async fn v1_symbols(
     };
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
+        // Each entry is one symbol with its representative location
+        // (definition first); pages are ordered by (name, symbol id).
         "symbols": symbols,
         "next_offset": next_offset,
     })))
@@ -361,20 +384,24 @@ async fn v1_refs(
     check_snapshot(&searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, 1000);
     let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
-    let all = searcher.store().refs_for_symbol(p.symbol_id)?;
-    let references: Vec<Value> = all
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|r| {
-            json!({
-                "path": r.path, "kind": r.kind, "status": r.status,
-                "confidence": r.confidence,
-                "line": r.line - 1, "character": r.col - 1,
-            })
-        })
-        .collect();
-    let complete = all.len() <= offset + references.len();
+    // Bounded in SQL: read limit+1 rows to know whether more remain.
+    let page = searcher
+        .store()
+        .refs_for_symbol_page(p.symbol_id, limit + 1, offset)?;
+    let mut cache: HashMap<String, String> = HashMap::new();
+    let mut references: Vec<Value> = Vec::new();
+    for r in page.iter().take(limit) {
+        let text = file_text(&searcher, &mut cache, &r.path)?;
+        let (sl, sc) = byte_to_utf16_position(text, r.start_byte as usize);
+        let (el, ec) = byte_to_utf16_position(text, r.end_byte as usize);
+        references.push(json!({
+            "path": r.path, "kind": r.kind, "status": r.status,
+            "confidence": r.confidence,
+            "start_byte": r.start_byte, "end_byte": r.end_byte,
+            "start_line": sl, "start_character": sc, "end_line": el, "end_character": ec,
+        }));
+    }
+    let complete = page.len() <= limit;
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "references": references,
@@ -663,21 +690,28 @@ impl ApiError {
             message,
         }
     }
+    fn bad_request(message: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message,
+        }
+    }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        let msg = format!("{:#}", e);
-        let status = if msg.contains("not found") || msg.contains("does not exist") {
-            StatusCode::NOT_FOUND
-        } else if msg.contains("invalid path") || msg.contains("escapes") {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
-        Self {
-            status,
-            message: msg,
+        // Typed errors first: never guess the status from message text.
+        if let Some(q) = e.downcast_ref::<QueryError>() {
+            return ApiError::bad_request(q.0.clone());
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::NotFound {
+                return ApiError::not_found(format!("{:#}", e));
+            }
+        }
+        ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("{:#}", e),
         }
     }
 }
