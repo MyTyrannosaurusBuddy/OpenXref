@@ -36,6 +36,8 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
 
     let mut def_positions: HashSet<(u32, u32)> = HashSet::new();
     let mut seen: HashSet<(u32, u32, String, String)> = HashSet::new();
+    // Enclosing scope paths are computed once per scope node.
+    let mut scope_cache: HashMap<(usize, usize), Option<String>> = HashMap::new();
 
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, root, source);
@@ -98,13 +100,14 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 declaration,
             });
         } else {
-            // Reference scopes are not used by the L1 resolver; skip the
-            // ancestor walk (it dominates parse time on large files).
+            // Reference scopes are not used for candidate ranking; only the
+            // unambiguous enclosing scope path is recorded.
             out.refs.push(ParsedRef {
                 name,
                 kind: ref_kind(node),
                 pos,
                 scope: Vec::new(),
+                enclosing_key: enclosing_key(node, source, lang, &mut scope_cache),
             });
         }
     }
@@ -206,6 +209,38 @@ fn scope_path(node: Node, source: &[u8], lang: Language) -> Vec<String> {
     }
     out.reverse();
     out
+}
+
+/// Enclosing scope path of a reference, encoded unambiguously.
+/// Cached per scope node: many references share the same function/class.
+fn enclosing_key(
+    node: Node,
+    source: &[u8],
+    lang: Language,
+    cache: &mut HashMap<(usize, usize), Option<String>>,
+) -> Option<String> {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if is_scope_kind(lang, n.kind()) {
+            let k = (n.start_byte(), n.end_byte());
+            if let Some(v) = cache.get(&k) {
+                return v.clone();
+            }
+            let mut segs = scope_path(n, source, lang);
+            if let Some((name, _)) = ident_node(n, source) {
+                segs.push(name);
+            }
+            let encoded = if segs.is_empty() {
+                None
+            } else {
+                Some(crate::parsed::encode_scope(&segs))
+            };
+            cache.insert(k, encoded.clone());
+            return encoded;
+        }
+        cur = n.parent();
+    }
+    None
 }
 
 fn signature_of(node: Node, source: &[u8]) -> Option<String> {

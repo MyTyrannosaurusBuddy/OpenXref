@@ -39,6 +39,36 @@ pub struct ParsedRef {
     pub kind: RefKind,
     pub pos: Pos,
     pub scope: Vec<String>,
+    /// Unambiguous encoding (length-prefixed segments) of the enclosing
+    /// scope path, e.g. `5:Widget3:draw`.
+    pub enclosing_key: Option<String>,
+}
+
+/// Encode a scope path without assuming names lack separators.
+pub fn encode_scope(segs: &[String]) -> String {
+    let mut out = String::new();
+    for s in segs {
+        out.push_str(&s.len().to_string());
+        out.push(':');
+        out.push_str(s);
+    }
+    out
+}
+
+/// Decode a path produced by [`encode_scope`].
+pub fn decode_scope(s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_once(':')?;
+        let len: usize = len.parse().ok()?;
+        if tail.len() < len {
+            return None;
+        }
+        out.push(tail[..len].to_string());
+        rest = &tail[len..];
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone)]

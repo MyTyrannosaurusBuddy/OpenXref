@@ -628,6 +628,42 @@ fn cpp_cv_qualified_overloads_stay_distinct() {
 }
 
 #[test]
+fn enclosing_symbol_is_backfilled_from_scope() {
+    let (_root, _idx, s) =
+        indexed(&[("a.c", "int outer(void) { int inner = 1; return inner; }\n")]);
+    let conn = s.store().conn();
+    let (enclosing, outer_id): (Option<i64>, i64) = conn
+        .query_row(
+            "SELECT r.enclosing_symbol_id, s.id FROM refs r
+             JOIN files f ON f.id=r.file_id
+             JOIN symbols s ON s.name='outer'
+             WHERE f.path='a.c' AND r.name='inner' LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(enclosing, Some(outer_id));
+}
+
+#[test]
+fn ambiguous_enclosing_is_not_guessed() {
+    // Two overloads of x: the enclosing scope of helper() cannot pick one.
+    let src = "class A {\n  void x(int a) { helper(); }\n  void x(double b) { helper(); }\n};\n";
+    let (_root, _idx, s) = indexed(&[("A.java", src)]);
+    let n: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='A.java' AND r.name='helper' AND r.enclosing_symbol_id IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(n >= 1, "ambiguous enclosing must stay NULL");
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;

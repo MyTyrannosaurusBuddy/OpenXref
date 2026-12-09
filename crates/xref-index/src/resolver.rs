@@ -34,6 +34,9 @@ const MAX_INCLUDE_DEPTH: usize = 4;
 /// file_id -> name -> [(symbol_id, line)]
 type FileNameIndex = HashMap<i64, HashMap<String, Vec<(i64, u32)>>>;
 
+/// file_id -> (container, name) -> symbol ids
+type ScopeIndex = HashMap<i64, HashMap<(Option<String>, String), Vec<i64>>>;
+
 pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     let refs = store.unresolved_refs()?;
     let includes = store.all_includes()?;
@@ -72,6 +75,48 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     // by include/import edges. Unrelated same-named symbols stay separate.
     let merged = merge_declarations(store, &include_map)?;
     let symbols_by_name = store.symbols_by_name()?;
+
+    // Backfill enclosing_symbol_id from the recorded scope path: exact
+    // innermost container+name match only. Ambiguous scopes stay NULL; it is
+    // never inferred from the nearest line.
+    let mut sym_index: ScopeIndex = HashMap::new();
+    for c in symbols_by_name.values().flatten() {
+        sym_index
+            .entry(c.file_id)
+            .or_default()
+            .entry((c.container.clone(), c.name.clone()))
+            .or_default()
+            .push(c.id);
+    }
+    let mut enclosing_updates: Vec<(i64, i64)> = Vec::new();
+    for r in &refs {
+        let Some(enc) = &r.enclosing_key else {
+            continue;
+        };
+        let Some(segs) = xref_parse::parsed::decode_scope(enc) else {
+            continue;
+        };
+        let Some(name) = segs.last() else {
+            continue;
+        };
+        let container = if segs.len() >= 2 {
+            Some(segs[segs.len() - 2].clone())
+        } else {
+            None
+        };
+        if let Some(ids) = sym_index
+            .get(&r.file_id)
+            .and_then(|m| m.get(&(container, name.clone())))
+        {
+            let uniq: HashSet<i64> = ids.iter().copied().collect();
+            if uniq.len() == 1 {
+                if let Some(id) = uniq.into_iter().next() {
+                    enclosing_updates.push((r.id, id));
+                }
+            }
+        }
+    }
+    store.apply_enclosing(&enclosing_updates)?;
 
     // Per-file name index: file_id -> name -> [(symbol_id, line)].
     let mut by_file: FileNameIndex = HashMap::new();
@@ -456,7 +501,7 @@ mod tests {
         let (_d, mut s, main, _util, _other) = setup();
         s.insert_include(main, "util.h", true, "include", 1, 10)
             .unwrap();
-        s.insert_ref(main, 20, 26, 5, 3, 5, 9, "helper", "call")
+        s.insert_ref(main, 20, 26, 5, 3, 5, 9, "helper", "call", None)
             .unwrap();
         let rep = resolve(&mut s).unwrap();
         assert_eq!(rep.resolved, 1);
@@ -490,7 +535,7 @@ mod tests {
             .unwrap();
         s.insert_symbol_location(local, main, 100, 107, 10, 1, 10, 7, "definition")
             .unwrap();
-        s.insert_ref(main, 200, 206, 20, 3, 20, 9, "helper", "call")
+        s.insert_ref(main, 200, 206, 20, 3, 20, 9, "helper", "call", None)
             .unwrap();
         resolve(&mut s).unwrap();
         let x = s.xref_at(main, 20, 3).unwrap();
@@ -511,7 +556,7 @@ mod tests {
     #[test]
     fn unresolved_when_no_candidate() {
         let (_d, mut s, main, _u, _o) = setup();
-        s.insert_ref(main, 10, 16, 1, 1, 1, 8, "nosuch", "call")
+        s.insert_ref(main, 10, 16, 1, 1, 1, 8, "nosuch", "call", None)
             .unwrap();
         let rep = resolve(&mut s).unwrap();
         assert_eq!(rep.resolved, 0);

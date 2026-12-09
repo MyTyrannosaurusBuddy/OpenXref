@@ -81,6 +81,8 @@ CREATE TABLE IF NOT EXISTS refs (
   end_col    INTEGER NOT NULL,
   name       TEXT NOT NULL,
   kind       TEXT NOT NULL,
+  enclosing_key       TEXT,
+  enclosing_symbol_id INTEGER REFERENCES symbols(id),
   resolution_status TEXT NOT NULL DEFAULT 'unresolved',
     -- resolved | ambiguous | unresolved | unsupported
   candidate_count   INTEGER,
@@ -144,6 +146,7 @@ pub struct RefRow {
     pub kind: String,
     pub line: u32,
     pub col: u32,
+    pub enclosing_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -334,13 +337,27 @@ impl Store {
         end_col: u32,
         name: &str,
         kind: &str,
+        enclosing_key: Option<&str>,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,name,kind,resolution_status)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![file_id, start_byte, end_byte, line, col, end_line, end_col, name, kind, STATUS_UNRESOLVED],
+            "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,name,kind,resolution_status,enclosing_key)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![file_id, start_byte, end_byte, line, col, end_line, end_col, name, kind, STATUS_UNRESOLVED, enclosing_key],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Attach the enclosing symbol to references where the scope is provable.
+    pub fn apply_enclosing(&mut self, updates: &[(i64, i64)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE refs SET enclosing_symbol_id=?2 WHERE id=?1")?;
+            for (ref_id, sym_id) in updates {
+                stmt.execute(params![ref_id, sym_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn insert_include(
@@ -386,7 +403,8 @@ impl Store {
 
     pub fn unresolved_refs(&self) -> Result<Vec<RefRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, file_id, name, kind, line, col FROM refs WHERE resolution_status=?1",
+            "SELECT id, file_id, name, kind, line, col, enclosing_key
+             FROM refs WHERE resolution_status=?1",
         )?;
         let rows = stmt.query_map(params![STATUS_UNRESOLVED], |r| {
             Ok(RefRow {
@@ -396,6 +414,7 @@ impl Store {
                 kind: r.get(3)?,
                 line: r.get(4)?,
                 col: r.get(5)?,
+                enclosing_key: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -545,7 +564,7 @@ impl Store {
     pub fn refs_in_file(&self, file_id: i64) -> Result<Vec<RefAt>> {
         let mut stmt = self.conn.prepare(
             "SELECT r.id, r.name, r.kind, r.line, r.col, r.end_line, r.end_col,
-                    r.resolution_status, t.symbol_id
+                    r.resolution_status, t.symbol_id, r.enclosing_symbol_id
              FROM refs r LEFT JOIN ref_targets t ON t.ref_id=r.id AND t.rank=0
              WHERE r.file_id=?1 ORDER BY r.line, r.col",
         )?;
@@ -560,6 +579,7 @@ impl Store {
                 end_col: r.get(6)?,
                 status: r.get(7)?,
                 target: r.get(8)?,
+                enclosing: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -889,6 +909,7 @@ pub struct RefAt {
     pub end_col: u32,
     pub status: String,
     pub target: Option<i64>,
+    pub enclosing: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1095,7 +1116,7 @@ mod tests {
         s.insert_symbol_location(sym, fid, 20, 25, 3, 5, 3, 6, "definition")
             .unwrap();
         let ref_id = s
-            .insert_ref(fid, 100, 101, 10, 2, 10, 3, "f", "call")
+            .insert_ref(fid, 100, 101, 10, 2, 10, 3, "f", "call", None)
             .unwrap();
         s.apply_resolutions(&[Resolution {
             ref_id,
