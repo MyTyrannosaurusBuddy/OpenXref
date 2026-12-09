@@ -1,9 +1,8 @@
 //! SCIP import: index parsing and position conversion.
 //!
-//! The current parser decodes the whole index message with a hard size cap.
-//! SCIP's official guidance is to consume fields incrementally; a streaming
-//! reader is the next step, so this parser is a **restricted MVP**, not yet an
-//! AOSP-scale importer.
+//! `read_index` streams the protobuf top-level fields (metadata, documents,
+//! external symbols) so documents are processed one at a time. `parse_index`
+//! decodes the whole message and is a **restricted MVP** for small inputs.
 
 use std::io::Read;
 
@@ -38,61 +37,125 @@ pub fn parse_index(bytes: &[u8], max_bytes: usize) -> Result<ScipIndex> {
     })
 }
 
+/// Bounds for streaming a SCIP index.
+#[derive(Debug, Clone)]
+pub struct StreamLimits {
+    /// Max bytes of one Document message.
+    pub max_document_bytes: usize,
+    /// Max bytes of any other length-delimited field (metadata, external).
+    pub max_field_bytes: usize,
+    /// Max number of external symbols.
+    pub max_external_symbols: usize,
+    /// Max cumulative bytes of external symbols.
+    pub max_external_bytes: usize,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            max_document_bytes: DEFAULT_MAX_INDEX_BYTES,
+            max_field_bytes: 64 * 1024 * 1024,
+            max_external_symbols: 1_000_000,
+            max_external_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
 /// Small top-level data collected while streaming.
 #[derive(Debug, Default)]
 pub struct ScipIndexMeta {
     pub metadata: Option<Metadata>,
-    pub external_symbols: Vec<SymbolInformation>,
     pub documents: usize,
+    pub external_symbols: usize,
+    pub external_bytes: usize,
     /// Documents whose position encoding was unspecified (defaulted to UTF-8).
     pub defaulted_encodings: usize,
 }
 
 /// Stream a SCIP index from a reader.
 ///
-/// Documents are decoded one at a time and handed to `on_document`; they are
-/// never all retained. Metadata and external symbols are small and returned.
-/// `max_document_bytes` bounds a single document; the caller still owns the
-/// overall file-size policy.
+/// Documents and external symbols are decoded one at a time and handed to the
+/// callbacks; they are never accumulated here. Metadata is returned (small,
+/// at most one). All field lengths are bounded by `limits`, and a callback
+/// error stops reading immediately.
+///
+/// The caller (importer) is responsible for requiring `metadata.project_root`
+/// and for transactional writes so a callback error publishes nothing.
 pub fn read_index<R: Read>(
     reader: &mut R,
-    max_document_bytes: usize,
+    limits: &StreamLimits,
     mut on_document: impl FnMut(Document) -> Result<()>,
+    mut on_external_symbol: impl FnMut(SymbolInformation) -> Result<()>,
 ) -> Result<ScipIndexMeta> {
     let mut is = CodedInputStream::new(reader);
     is.set_recursion_limit(200);
     let mut meta = ScipIndexMeta::default();
     while let Some(tag) = is.read_raw_tag_or_eof().context("read SCIP field tag")? {
         let field = tag >> 3;
+        let wire = tag & 7;
+        if !(1..=3).contains(&field) {
+            skip_field(&mut is, wire)?;
+            continue;
+        }
+        // Index: metadata=1, documents=2, external_symbols=3, all messages.
+        anyhow::ensure!(
+            wire == 2,
+            "SCIP field {field} must be length-delimited, got wire type {wire}"
+        );
+        let len = is.read_raw_varint64().context("read SCIP field length")?;
+        let len = usize::try_from(len).context("SCIP field length out of range")?;
         match field {
-            // Index: metadata=1, documents=2, external_symbols=3.
-            1..=3 => {
-                let len = is.read_raw_varint64().context("read SCIP field length")?;
-                if field == 2 {
-                    anyhow::ensure!(
-                        len <= max_document_bytes as u64,
-                        "SCIP document is {len} bytes, over the {max_document_bytes} limit"
-                    );
-                }
-                let old = is.push_limit(len)?;
-                match field {
-                    1 => meta.metadata = Some(Metadata::parse_from(&mut is)?),
-                    2 => {
-                        let doc = Document::parse_from(&mut is)?;
-                        if encoding_of(&doc)?.1 {
-                            meta.defaulted_encodings += 1;
-                        }
-                        meta.documents += 1;
-                        // Process and drop: the document is not retained.
-                        on_document(doc)?;
-                    }
-                    _ => meta
-                        .external_symbols
-                        .push(SymbolInformation::parse_from(&mut is)?),
-                }
+            1 => {
+                anyhow::ensure!(meta.metadata.is_none(), "duplicate SCIP metadata");
+                anyhow::ensure!(meta.documents == 0, "SCIP metadata must precede documents");
+                anyhow::ensure!(
+                    len <= limits.max_field_bytes,
+                    "SCIP metadata is {len} bytes, over the field limit"
+                );
+                let old = is.push_limit(len as u64)?;
+                meta.metadata = Some(Metadata::parse_from(&mut is)?);
                 is.pop_limit(old);
             }
-            _ => skip_field(&mut is, tag & 7)?,
+            2 => {
+                anyhow::ensure!(
+                    meta.metadata.is_some(),
+                    "SCIP document appears before metadata"
+                );
+                anyhow::ensure!(
+                    len <= limits.max_document_bytes,
+                    "SCIP document is {len} bytes, over the {} limit",
+                    limits.max_document_bytes
+                );
+                let old = is.push_limit(len as u64)?;
+                let doc = Document::parse_from(&mut is)?;
+                is.pop_limit(old);
+                if encoding_of(&doc)?.1 {
+                    meta.defaulted_encodings += 1;
+                }
+                meta.documents += 1;
+                // Process and drop: the document is not retained.
+                on_document(doc)?;
+            }
+            _ => {
+                anyhow::ensure!(
+                    len <= limits.max_field_bytes,
+                    "SCIP external symbol is {len} bytes, over the field limit"
+                );
+                anyhow::ensure!(
+                    meta.external_symbols < limits.max_external_symbols,
+                    "too many external symbols"
+                );
+                anyhow::ensure!(
+                    meta.external_bytes + len <= limits.max_external_bytes,
+                    "external symbols exceed the byte limit"
+                );
+                let old = is.push_limit(len as u64)?;
+                let sym = SymbolInformation::parse_from(&mut is)?;
+                is.pop_limit(old);
+                meta.external_symbols += 1;
+                meta.external_bytes += len;
+                on_external_symbol(sym)?;
+            }
         }
     }
     Ok(meta)
@@ -401,38 +464,159 @@ mod tests {
         );
     }
 
-    #[test]
-    fn streams_documents_one_at_a_time() {
-        let bytes = fixture_bytes();
+    fn collect_stream(
+        bytes: Vec<u8>,
+        limits: &StreamLimits,
+    ) -> Result<(ScipIndexMeta, Vec<Document>, Vec<SymbolInformation>)> {
         let mut reader = std::io::Cursor::new(bytes);
         let mut docs = Vec::new();
-        let meta = read_index(&mut reader, DEFAULT_MAX_INDEX_BYTES, |d| {
-            docs.push(d.relative_path);
-            Ok(())
-        })
-        .unwrap();
+        let mut ext = Vec::new();
+        let meta = read_index(
+            &mut reader,
+            limits,
+            |d| {
+                docs.push(d);
+                Ok(())
+            },
+            |e| {
+                ext.push(e);
+                Ok(())
+            },
+        )?;
+        Ok((meta, docs, ext))
+    }
+
+    #[test]
+    fn streaming_matches_the_whole_message_parse() {
+        let idx = parse_index(&fixture_bytes(), DEFAULT_MAX_INDEX_BYTES).unwrap();
+        let (meta, docs, ext) = collect_stream(fixture_bytes(), &StreamLimits::default()).unwrap();
         assert_eq!(meta.documents, 2);
-        assert_eq!(docs, vec!["a.c", "b.c"]);
-        assert!(meta.metadata.is_some());
-        assert_eq!(meta.external_symbols.len(), 1);
+        // Full Document equality, occurrences included.
+        assert_eq!(docs, idx.documents);
+        assert_eq!(ext, idx.external_symbols);
+        assert_eq!(meta.metadata.unwrap().project_root, "file:///src");
         assert_eq!(meta.defaulted_encodings, 0);
     }
 
     #[test]
     fn streaming_enforces_the_document_cap() {
-        let bytes = fixture_bytes();
-        let mut reader = std::io::Cursor::new(bytes);
-        assert!(read_index(&mut reader, 4, |_| Ok(())).is_err());
+        let limits = StreamLimits {
+            max_document_bytes: 4,
+            ..Default::default()
+        };
+        assert!(collect_stream(fixture_bytes(), &limits).is_err());
     }
 
     #[test]
     fn streaming_counts_defaulted_encodings() {
         let mut index = Index::default();
+        index.metadata = Some(Metadata::default()).into();
         index.documents.push(Document::default()); // unspecified encoding
         let bytes = index.write_to_bytes().unwrap();
-        let mut reader = std::io::Cursor::new(bytes);
-        let meta = read_index(&mut reader, DEFAULT_MAX_INDEX_BYTES, |_| Ok(())).unwrap();
+        let (meta, docs, _) = collect_stream(bytes, &StreamLimits::default()).unwrap();
         assert_eq!(meta.defaulted_encodings, 1);
+        assert_eq!(docs.len(), 1);
+    }
+
+    #[test]
+    fn callback_error_stops_streaming() {
+        let mut reader = std::io::Cursor::new(fixture_bytes());
+        let mut calls = 0;
+        let res = read_index(
+            &mut reader,
+            &StreamLimits::default(),
+            |_| {
+                calls += 1;
+                anyhow::bail!("stop")
+            },
+            |_| Ok(()),
+        );
+        assert!(res.is_err());
+        assert_eq!(calls, 1, "no document may be processed after an error");
+    }
+
+    #[test]
+    fn protocol_order_and_wire_types_are_enforced() {
+        fn varint(mut v: u64) -> Vec<u8> {
+            let mut out = vec![];
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+        fn field(num: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = varint(((num as u64) << 3) | 2);
+            out.extend(varint(payload.len() as u64));
+            out.extend_from_slice(payload);
+            out
+        }
+        let doc = Document {
+            relative_path: "a.c".into(),
+            ..Default::default()
+        }
+        .write_to_bytes()
+        .unwrap();
+        let meta = Metadata {
+            project_root: "file:///src".into(),
+            ..Default::default()
+        }
+        .write_to_bytes()
+        .unwrap();
+
+        // Document before metadata: rejected before any callback.
+        let mut bytes = field(2, &doc);
+        bytes.extend(field(1, &meta));
+        let mut reader = std::io::Cursor::new(bytes);
+        let mut calls = 0;
+        let res = read_index(
+            &mut reader,
+            &StreamLimits::default(),
+            |_| {
+                calls += 1;
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        assert!(res.is_err());
+        assert_eq!(calls, 0);
+
+        // Duplicate metadata.
+        let mut bytes = field(1, &meta);
+        bytes.extend(field(1, &meta));
+        assert!(collect_stream(bytes, &StreamLimits::default()).is_err());
+
+        // Wrong wire type for field 1 (varint instead of length-delimited).
+        assert!(collect_stream(vec![0x08, 0x01], &StreamLimits::default()).is_err());
+    }
+
+    #[test]
+    fn external_symbols_are_bounded() {
+        let mut index = Index::default();
+        for i in 0..3 {
+            index.external_symbols.push(SymbolInformation {
+                symbol: format!("cxx ext{i}#"),
+                ..Default::default()
+            });
+        }
+        let bytes = index.write_to_bytes().unwrap();
+        let limits = StreamLimits {
+            max_external_symbols: 2,
+            ..Default::default()
+        };
+        assert!(collect_stream(bytes.clone(), &limits).is_err());
+        let limits = StreamLimits {
+            max_external_bytes: 1,
+            ..Default::default()
+        };
+        assert!(collect_stream(bytes, &limits).is_err());
     }
 
     #[test]
