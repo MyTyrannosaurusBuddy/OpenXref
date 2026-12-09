@@ -1,5 +1,4 @@
 import { basicSetup, EditorView } from 'codemirror'
-import './style.css'
 import { Compartment, EditorState } from '@codemirror/state'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { cpp } from '@codemirror/lang-cpp'
@@ -8,65 +7,79 @@ import { python } from '@codemirror/lang-python'
 import { javascript } from '@codemirror/lang-javascript'
 import { rust } from '@codemirror/lang-rust'
 import type { Extension } from '@codemirror/state'
+import './style.css'
 
 // ---------------------------------------------------------------------------
-// API types
+// API types (v1: 0-based line, UTF-16 character, half-open ranges)
 // ---------------------------------------------------------------------------
 
 interface SearchHit {
   path: string
-  line: number
-  col: number
-  text: string
   kind: string
+  text: string
+  start_line: number
+  start_character: number
+  end_line: number
+  end_character: number
 }
 interface SearchResponse {
+  snapshot_id: string
   hits: SearchHit[]
-  total_hits: number
-  files_matched: number
+  next_offset: number | null
+  complete: boolean
+  truncated: boolean
   candidate_files: number
   scanned_files: number
-  truncated: boolean
   full_scan: boolean
-  degraded: boolean
-  generation: string
-}
-interface Sym {
-  id: number
-  name: string
-  kind: string
-  line: number
-  col: number
-  end_line: number
-  end_col: number
-}
-interface Ref extends Sym {
-  status: string
-  target: number | null
 }
 interface FileResponse {
+  snapshot_id: string
   path: string
   lang: string | null
-  content: string
-  symbols: Sym[]
-  refs: Ref[]
-}
-interface XrefSymbol extends Sym {
-  path: string
-}
-interface XrefLocation {
-  path: string
-  line: number
-  col: number
+  encoding: string
+  start_line: number
   end_line: number
-  end_col: number
+  total_lines: number
+  lines: string[]
+}
+interface Target {
+  symbol_id: number
+  rank: number
+  confidence: string
+  name: string
   kind: string
-  confidence: string | null
+  path: string
+  role: string
+  start_line: number
+  start_character: number
+  end_line: number
+  end_character: number
 }
 interface XrefResponse {
-  definition: XrefSymbol | null
-  references: XrefLocation[]
+  snapshot_id: string
+  status: 'resolved' | 'ambiguous' | 'unresolved' | 'unsupported'
+  targets: Target[]
+  refs_for: number | null
+  refs_endpoint: string
   via_reference: boolean
+  candidate_count: number | null
+  candidates_truncated: boolean
+}
+interface RefLocation {
+  path: string
+  kind: string
+  status: string
+  confidence: string | null
+  start_line: number
+  start_character: number
+  end_line: number
+  end_character: number
+}
+interface RefsResponse {
+  snapshot_id: string
+  references: RefLocation[]
+  next_offset: number | null
+  complete: boolean
 }
 interface TreeEntry {
   path: string
@@ -74,6 +87,7 @@ interface TreeEntry {
   lang: string | null
 }
 interface Stats {
+  snapshot_id: string
   generation: string
   files: number
   symbols: number
@@ -105,12 +119,7 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return e
 }
 
-const encoder = new TextEncoder()
-
-/** 1-based byte column for a UTF-16 offset within a line. */
-function byteCol(line: string, utf16Offset: number): number {
-  return encoder.encode(line.slice(0, utf16Offset)).length + 1
-}
+const qs = (v: string) => encodeURIComponent(v)
 
 // ---------------------------------------------------------------------------
 // State
@@ -119,14 +128,13 @@ function byteCol(line: string, utf16Offset: number): number {
 const searchInput = document.getElementById('search') as HTMLInputElement
 const statsEl = document.getElementById('stats') as HTMLDivElement
 const treeEl = document.getElementById('tree') as HTMLElement
-const viewerEl = document.getElementById('viewer') as HTMLElement
 const resultsEl = document.getElementById('results') as HTMLDivElement
 const editorEl = document.getElementById('editor') as HTMLDivElement
 const welcomeEl = document.getElementById('welcome') as HTMLDivElement
 const xrefEl = document.getElementById('xref') as HTMLElement
 
+let snapshotId = ''
 let currentPath: string | null = null
-let currentFile: FileResponse | null = null
 
 const langCompartment = new Compartment()
 
@@ -162,7 +170,8 @@ const view = new EditorView({
           const pos = v.posAtCoords({ x: event.clientX, y: event.clientY })
           if (pos == null || !currentPath) return false
           const line = v.state.doc.lineAt(pos)
-          void showXref(line.number, byteCol(line.text, pos - line.from))
+          // CodeMirror positions are UTF-16 code units: exactly what the API wants.
+          void showXref(line.number - 1, pos - line.from)
           return false
         },
       }),
@@ -195,7 +204,7 @@ async function doSearch() {
   resultsEl.replaceChildren(el('div', 'loading', 'Searching…'))
   try {
     const res = await api<SearchResponse>(
-      `/api/search?q=${encodeURIComponent(q)}&limit=500`,
+      `/api/v1/search?q=${qs(q)}&limit=500${snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''}`,
     )
     renderResults(res)
   } catch (e) {
@@ -207,10 +216,9 @@ function renderResults(res: SearchResponse) {
   resultsEl.replaceChildren()
   const meta = el('div', 'meta')
   meta.textContent =
-    `${res.hits.length} hits in ${res.files_matched} files · ` +
-    `${res.candidate_files} candidates, ${res.scanned_files} scanned` +
+    `${res.hits.length} hits · ${res.candidate_files} candidates, ${res.scanned_files} scanned` +
     `${res.full_scan ? ' (full scan)' : ''}${res.truncated ? ' (truncated)' : ''}` +
-    `${res.degraded ? ' (degraded: unsupported regex)' : ''} · ${res.generation}`
+    `${res.complete ? '' : ' · incomplete'} · ${res.snapshot_id}`
   resultsEl.appendChild(meta)
 
   const groups = new Map<string, SearchHit[]>()
@@ -226,8 +234,8 @@ function renderResults(res: SearchResponse) {
     group.appendChild(title)
     for (const h of hits) {
       const row = el('button', 'hit')
-      row.append(el('span', 'ln', String(h.line)), el('span', 'tx', h.text))
-      row.onclick = () => void openFile(path, h.line)
+      row.append(el('span', 'ln', String(h.start_line + 1)), el('span', 'tx', h.text))
+      row.onclick = () => void openFile(path, h.start_line)
       group.appendChild(row)
     }
     resultsEl.appendChild(group)
@@ -241,17 +249,23 @@ function renderResults(res: SearchResponse) {
 // File viewer
 // ---------------------------------------------------------------------------
 
-async function openFile(path: string, line?: number) {
+async function openFile(path: string, line0?: number) {
   try {
-    const res = await api<FileResponse>(`/api/file?path=${encodeURIComponent(path)}`)
+    const res = await api<FileResponse>(
+      `/api/v1/file?path=${qs(path)}&start_line=0&end_line=100000` +
+        (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
+    )
     currentPath = path
-    currentFile = res
     show('editor')
+    let content = res.lines.join('\n')
+    if (res.end_line < res.total_lines) {
+      content += `\n\n// … file truncated at line ${res.end_line} of ${res.total_lines}\n`
+    }
     view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: res.content },
+      changes: { from: 0, to: view.state.doc.length, insert: content },
       effects: langCompartment.reconfigure(langExt(res.lang)),
     })
-    if (line) scrollToLine(line)
+    if (line0 !== undefined) scrollToLine(line0 + 1)
     clearXref()
   } catch (e) {
     resultsEl.replaceChildren(el('div', 'error', String(e)))
@@ -259,9 +273,9 @@ async function openFile(path: string, line?: number) {
   }
 }
 
-function scrollToLine(line: number) {
-  if (line < 1 || line > view.state.doc.lines) return
-  const l = view.state.doc.line(line)
+function scrollToLine(line1: number) {
+  if (line1 < 1 || line1 > view.state.doc.lines) return
+  const l = view.state.doc.line(line1)
   view.dispatch({
     selection: { anchor: l.from },
     effects: EditorView.scrollIntoView(l.from, { y: 'center' }),
@@ -276,49 +290,89 @@ function clearXref() {
   xrefEl.replaceChildren(el('div', 'xref-empty', 'Cross references appear here.'))
 }
 
-async function showXref(line: number, col: number) {
+async function showXref(line0: number, char0: number) {
   if (!currentPath) return
+  xrefEl.replaceChildren(el('div', 'loading', 'Resolving…'))
   try {
     const res = await api<XrefResponse>(
-      `/api/xref?path=${encodeURIComponent(currentPath)}&line=${line}&col=${col}`,
+      `/api/v1/xref?path=${qs(currentPath)}&line=${line0}&character=${char0}` +
+        (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    renderXref(res, line, col)
+    renderXref(res)
   } catch (e) {
     xrefEl.replaceChildren(el('div', 'error', String(e)))
   }
 }
 
-function renderXref(res: XrefResponse, line: number, col: number) {
+function renderXref(res: XrefResponse) {
   xrefEl.replaceChildren()
-  if (!res.definition) {
+  const head = el('div', 'xref-def')
+  const status = el('div', `xref-status status-${res.status}`)
+  status.textContent =
+    res.status.toUpperCase() +
+    (res.via_reference ? ' · via reference' : '') +
+    (res.candidates_truncated ? ' · candidates truncated' : '')
+  head.appendChild(status)
+
+  if (res.targets.length === 0) {
+    xrefEl.appendChild(head)
     xrefEl.appendChild(
-      el('div', 'xref-empty', `No definition or resolved reference at ${line}:${col}.`),
+      el('div', 'xref-empty', 'No definition or candidate at this position.'),
     )
     return
   }
-  const d = res.definition
-  const head = el('div', 'xref-def')
-  head.append(
-    el('div', 'xref-kind', `${d.kind}${res.via_reference ? ' · via reference' : ''}`),
-    el('div', 'xref-name', d.name),
-  )
-  const loc = el('button', 'xref-loc', `${d.path}:${d.line}:${d.col}`)
-  loc.onclick = () => void openFile(d.path, d.line)
+
+  // Ambiguous: the user picks a target; we never pick the first one silently.
+  if (res.status === 'ambiguous') {
+    head.appendChild(el('div', 'xref-title', `Choose a target (${res.targets.length})`))
+    for (const t of res.targets) {
+      const b = el('button', 'xref-target')
+      b.append(
+        el('span', 'xref-name', `${t.kind} ${t.name}`),
+        el('span', 'xref-target-loc', `${t.path}:${t.start_line + 1}:${t.start_character + 1} · ${t.role}`),
+      )
+      b.onclick = () => void loadRefs(t.symbol_id, `${t.kind} ${t.name}`)
+      head.appendChild(b)
+    }
+    xrefEl.appendChild(head)
+    return
+  }
+
+  const t = res.targets[0]
+  head.append(el('div', 'xref-name', `${t.kind} ${t.name}`))
+  const loc = el('button', 'xref-loc', `${t.path}:${t.start_line + 1}:${t.start_character + 1}`)
+  loc.onclick = () => void openFile(t.path, t.start_line)
   head.appendChild(loc)
   xrefEl.appendChild(head)
+  if (res.refs_for != null) void loadRefs(res.refs_for, '')
+}
 
-  xrefEl.appendChild(el('div', 'xref-title', `References (${res.references.length})`))
-  if (res.references.length === 0) {
-    xrefEl.appendChild(el('div', 'xref-empty', 'No references found.'))
-  }
-  for (const r of res.references) {
-    const b = el('button', 'xref-ref')
-    b.append(
-      el('span', 'xref-ref-loc', `${r.path}:${r.line}:${r.col}`),
-      el('span', 'xref-ref-kind', `${r.kind}${r.confidence ? ` · ${r.confidence}` : ''}`),
+async function loadRefs(symbolId: number, title: string) {
+  const box = el('div', 'xref-refs')
+  box.appendChild(el('div', 'xref-title', title || 'References'))
+  box.appendChild(el('div', 'loading', 'Loading references…'))
+  xrefEl.appendChild(box)
+  try {
+    const res = await api<RefsResponse>(
+      `/api/v1/refs?symbol_id=${symbolId}&limit=200` +
+        (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    b.onclick = () => void openFile(r.path, r.line)
-    xrefEl.appendChild(b)
+    box.replaceChildren(el('div', 'xref-title', `${title || 'References'} (${res.references.length})`))
+    if (res.references.length === 0) {
+      box.appendChild(el('div', 'xref-empty', 'No references found.'))
+    }
+    for (const r of res.references) {
+      const b = el('button', 'xref-ref')
+      b.append(
+        el('span', 'xref-ref-loc', `${r.path}:${r.start_line + 1}:${r.start_character + 1}`),
+        el('span', 'xref-ref-kind', `${r.kind}${r.status ? ` · ${r.status}` : ''}${r.confidence ? ` · ${r.confidence}` : ''}`),
+      )
+      b.onclick = () => void openFile(r.path, r.start_line)
+      box.appendChild(b)
+    }
+    if (!res.complete) box.appendChild(el('div', 'xref-empty', 'More references available.'))
+  } catch (e) {
+    box.replaceChildren(el('div', 'error', String(e)))
   }
 }
 
@@ -328,7 +382,7 @@ function renderXref(res: XrefResponse, line: number, col: number) {
 
 async function loadTree(container: HTMLElement, path: string) {
   const res = await api<{ entries: TreeEntry[] }>(
-    `/api/tree?path=${encodeURIComponent(path)}&depth=1`,
+    `/api/v1/tree?path=${qs(path)}&depth=1`,
   )
   for (const entry of res.entries) {
     const row = el('div', entry.dir ? 'tree-dir' : 'tree-file')
@@ -366,7 +420,8 @@ searchInput.addEventListener('keydown', (e) => {
 void (async () => {
   clearXref()
   try {
-    const stats = await api<Stats>('/api/stats')
+    const stats = await api<Stats>('/api/v1/stats')
+    snapshotId = stats.snapshot_id
     statsEl.textContent =
       `${stats.indexed_files} files · ${stats.symbols} symbols · ${stats.refs} refs · ${stats.generation}`
   } catch {
