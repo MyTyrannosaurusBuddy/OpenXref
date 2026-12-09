@@ -23,6 +23,29 @@ for ($i = 0; $i -lt $Files; $i++) {
   [IO.File]::WriteAllText((Join-Path $Work "src\f$i.c"), "int fn_$i(void) { int v = $i; return v; }`n")
 }
 
+function Show-Sizes {
+  $xrefPath = Join-Path $Work '.xref'
+  $current = (Get-Content (Join-Path $xrefPath 'CURRENT')).Trim()
+  $genDir = Join-Path $xrefPath "generations\$current"
+  $genBytes = (Get-ChildItem $genDir -Recurse -File | Measure-Object Length -Sum).Sum
+  $factsDir = Join-Path $xrefPath 'facts'
+  $factsBytes = if (Test-Path $factsDir) { (Get-ChildItem $factsDir -Recurse -File | Measure-Object Length -Sum).Sum } else { 0 }
+  $docidFile = Join-Path $xrefPath 'docids.sqlite'
+  $docidBytes = if (Test-Path $docidFile) { (Get-Item $docidFile).Length } else { 0 }
+  $total = (Get-ChildItem $xrefPath -Recurse -File | Measure-Object Length -Sum).Sum
+  # Referenced packs: every generation mentioned by the manifest that still has a pack.
+  $manifest = Get-Content (Join-Path $genDir 'manifest.json') -Raw
+  $packGens = [regex]::Matches($manifest, '"generation":\s*"([^"]+)"') |
+    ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+  $packBytes = 0
+  $packCount = 0
+  foreach ($g in $packGens) {
+    $f = Join-Path $xrefPath "generations\$g\content.bin"
+    if (Test-Path $f) { $packBytes += (Get-Item $f).Length; $packCount++ }
+  }
+  Write-Host ("  sizes: current_generation={0:N0}B referenced_packs={1:N0}B ({2} packs) facts={3:N0}B docids={4:N0}B total={5:N0}B" -f $genBytes, $packBytes, $packCount, $factsBytes, $docidBytes, $total)
+}
+
 function Run-Index([string]$label) {
   $env:XREF_TIMING = '1'
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -34,6 +57,7 @@ function Run-Index([string]$label) {
   Write-Host ("wall: {0:N2}s" -f $sw.Elapsed.TotalSeconds)
   $out | Select-String 'timing|facts:|files:|symbols:|refs:|trigram:|elapsed:' |
     ForEach-Object { '  ' + $_.Line.Trim() }
+  Show-Sizes
 }
 
 Write-Host ("corpus: total_files={0} modified=0 deleted=0 added={0} renamed=0" -f $Files)

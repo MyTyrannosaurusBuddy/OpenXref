@@ -135,7 +135,9 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     }
 
     // 1. Discover files.
+    let t_discover = Instant::now();
     let discovered = discover_files(&root, opts.max_file_size)?;
+    mark!("discover", t_discover);
     let discovered_count = discovered.len();
 
     // Everything the next generation inherits: old segments, doc states and
@@ -148,6 +150,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
 
     // 2. Capture each file exactly once into the immutable content pack.
     let content_name = "content.bin";
+    let t_capture = Instant::now();
     let (inputs, written_bytes) = capture_files(
         &root,
         &discovered,
@@ -157,10 +160,10 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         &gen_id,
         parent.as_ref(),
     )?;
+    mark!("capture", t_capture);
     if inputs.is_empty() {
         anyhow::bail!("no indexable files under {}", root.display());
     }
-    mark!("capture", started);
     Ok(CapturedTree {
         root,
         out_dir: opts.out_dir.clone(),
@@ -227,6 +230,36 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             let f = fs::File::open(out_dir.join("generations").join(gen).join(file))?;
             pack_maps.insert(inp.content_pack.clone(), unsafe { Mmap::map(&f)? });
         }
+    }
+
+    // Validate every range before use: a corrupt parent DB must be a build
+    // error, not a panic in pack_range.
+    for inp in &inputs {
+        if inp.content_length == 0 {
+            continue;
+        }
+        let pack = pack_maps.get(&inp.content_pack).ok_or_else(|| {
+            anyhow::anyhow!("missing content pack {} for {}", inp.content_pack, inp.rel)
+        })?;
+        let end = inp
+            .content_offset
+            .checked_add(inp.content_length)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "content range overflow for {} (pack {})",
+                    inp.rel,
+                    inp.content_pack
+                )
+            })?;
+        anyhow::ensure!(
+            end <= pack.len() as u64,
+            "content range out of bounds for {} in pack {}: {}..{} > {}",
+            inp.rel,
+            inp.content_pack,
+            inp.content_offset,
+            end,
+            pack.len()
+        );
     }
 
     // 3. Hash + parse from the pack (single source of bytes). Parse facts are
@@ -718,7 +751,8 @@ fn pack_range<'a>(pack: Option<&'a Mmap>, inp: &FileInput) -> &'a [u8] {
     if inp.content_length == 0 {
         return &[];
     }
-    let pack = pack.expect("content pack must be loaded for a non-empty range");
+    // Ranges are validated in finish_index before any use.
+    let pack = pack.expect("range validated before use");
     let start = inp.content_offset as usize;
     let end = start + inp.content_length as usize;
     &pack[start..end]

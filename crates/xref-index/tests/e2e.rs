@@ -1353,6 +1353,86 @@ fn content_packs_are_reused_across_generations() {
 }
 
 #[test]
+fn reused_ranges_survive_compaction_and_old_snapshots() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    // c.c never changes again.
+    write(root.path(), "c.c", "int c(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen1 = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    // Keep the old snapshot open across all later generations.
+    let old = Searcher::open(root.path(), idx.path()).unwrap();
+
+    let mut saw_compaction = false;
+    for i in 0..12 {
+        write(
+            root.path(),
+            "a.c",
+            &format!("int a(void) {{ return {}; }}\n", 10 + i),
+        );
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        if manifest_stats(idx.path()).0 == 1 {
+            saw_compaction = true;
+        }
+    }
+    assert!(saw_compaction, "the sequence must compact");
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let pack: String = s
+        .store()
+        .conn()
+        .query_row("SELECT content_pack FROM files WHERE path='c.c'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(pack, gen1, "unchanged file must keep its gen1 pack");
+    assert!(String::from_utf8(s.read_file("c.c").unwrap())
+        .unwrap()
+        .contains("int c"));
+
+    // The old snapshot still serves reads and searches.
+    assert_eq!(old.snapshot_id(), gen1);
+    assert!(String::from_utf8(old.read_file("c.c").unwrap())
+        .unwrap()
+        .contains("int c"));
+    assert!(!old.search(&parse_query("int"), 10).unwrap().hits.is_empty());
+}
+
+#[test]
+fn corrupt_parent_content_range_fails_the_build() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let db = idx
+        .path()
+        .join("generations")
+        .join(&gen)
+        .join("index.sqlite");
+    let conn = rusqlite::Connection::open(db).unwrap();
+    // a.c is unchanged next build, so its parent range is reused: make it
+    // point past the end of the pack.
+    conn.execute(
+        "UPDATE files SET content_offset = content_offset + 999999",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let err = build_index(&IndexOptions::new(root.path(), idx.path()))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("out of bounds"), "unexpected error: {err}");
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
