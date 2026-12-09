@@ -110,7 +110,7 @@ fn skip_field(is: &mut CodedInputStream, wire: u32) -> Result<()> {
             is.skip_raw_bytes(u32::try_from(len).context("protobuf field too large")?)?;
         }
         5 => is.skip_raw_bytes(4)?,
-        3 | 4 => bail!("protobuf groups are not supported"),
+        3..=4 => bail!("protobuf groups are not supported"),
         _ => bail!("invalid protobuf wire type {wire}"),
     }
     Ok(())
