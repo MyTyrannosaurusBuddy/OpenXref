@@ -5,8 +5,10 @@
 //! reader is the next step, so this parser is a **restricted MVP**, not yet an
 //! AOSP-scale importer.
 
+use std::io::Read;
+
 use anyhow::{bail, Context, Result};
-use protobuf::Message;
+use protobuf::{CodedInputStream, Message};
 use scip::types::{
     occurrence, Document, Index, Metadata, Occurrence, PositionEncoding, SymbolInformation,
 };
@@ -34,6 +36,84 @@ pub fn parse_index(bytes: &[u8], max_bytes: usize) -> Result<ScipIndex> {
         documents: index.documents,
         external_symbols: index.external_symbols,
     })
+}
+
+/// Small top-level data collected while streaming.
+#[derive(Debug, Default)]
+pub struct ScipIndexMeta {
+    pub metadata: Option<Metadata>,
+    pub external_symbols: Vec<SymbolInformation>,
+    pub documents: usize,
+    /// Documents whose position encoding was unspecified (defaulted to UTF-8).
+    pub defaulted_encodings: usize,
+}
+
+/// Stream a SCIP index from a reader.
+///
+/// Documents are decoded one at a time and handed to `on_document`; they are
+/// never all retained. Metadata and external symbols are small and returned.
+/// `max_document_bytes` bounds a single document; the caller still owns the
+/// overall file-size policy.
+pub fn read_index<R: Read>(
+    reader: &mut R,
+    max_document_bytes: usize,
+    mut on_document: impl FnMut(Document) -> Result<()>,
+) -> Result<ScipIndexMeta> {
+    let mut is = CodedInputStream::new(reader);
+    is.set_recursion_limit(200);
+    let mut meta = ScipIndexMeta::default();
+    while let Some(tag) = is.read_raw_tag_or_eof().context("read SCIP field tag")? {
+        let field = tag >> 3;
+        match field {
+            // Index: metadata=1, documents=2, external_symbols=3.
+            1 | 2 | 3 => {
+                let len = is.read_raw_varint64().context("read SCIP field length")?;
+                if field == 2 {
+                    anyhow::ensure!(
+                        len <= max_document_bytes as u64,
+                        "SCIP document is {len} bytes, over the {max_document_bytes} limit"
+                    );
+                }
+                let old = is.push_limit(len)?;
+                match field {
+                    1 => meta.metadata = Some(Metadata::parse_from(&mut is)?),
+                    2 => {
+                        let doc = Document::parse_from(&mut is)?;
+                        if encoding_of(&doc)?.1 {
+                            meta.defaulted_encodings += 1;
+                        }
+                        meta.documents += 1;
+                        // Process and drop: the document is not retained.
+                        on_document(doc)?;
+                    }
+                    _ => meta
+                        .external_symbols
+                        .push(SymbolInformation::parse_from(&mut is)?),
+                }
+                is.pop_limit(old);
+            }
+            _ => skip_field(&mut is, tag & 7)?,
+        }
+    }
+    Ok(meta)
+}
+
+/// Skip an unknown protobuf field (WireType is not exported by the crate).
+fn skip_field(is: &mut CodedInputStream, wire: u32) -> Result<()> {
+    match wire {
+        0 => {
+            is.read_raw_varint64()?;
+        }
+        1 => is.skip_raw_bytes(8)?,
+        2 => {
+            let len = is.read_raw_varint64()?;
+            is.skip_raw_bytes(u32::try_from(len).context("protobuf field too large")?)?;
+        }
+        5 => is.skip_raw_bytes(4)?,
+        3 | 4 => bail!("protobuf groups are not supported"),
+        _ => bail!("invalid protobuf wire type {wire}"),
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +399,40 @@ mod tests {
                 end_character: 3
             }
         );
+    }
+
+    #[test]
+    fn streams_documents_one_at_a_time() {
+        let bytes = fixture_bytes();
+        let mut reader = std::io::Cursor::new(bytes);
+        let mut docs = Vec::new();
+        let meta = read_index(&mut reader, DEFAULT_MAX_INDEX_BYTES, |d| {
+            docs.push(d.relative_path);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(meta.documents, 2);
+        assert_eq!(docs, vec!["a.c", "b.c"]);
+        assert!(meta.metadata.is_some());
+        assert_eq!(meta.external_symbols.len(), 1);
+        assert_eq!(meta.defaulted_encodings, 0);
+    }
+
+    #[test]
+    fn streaming_enforces_the_document_cap() {
+        let bytes = fixture_bytes();
+        let mut reader = std::io::Cursor::new(bytes);
+        assert!(read_index(&mut reader, 4, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn streaming_counts_defaulted_encodings() {
+        let mut index = Index::default();
+        index.documents.push(Document::default()); // unspecified encoding
+        let bytes = index.write_to_bytes().unwrap();
+        let mut reader = std::io::Cursor::new(bytes);
+        let meta = read_index(&mut reader, DEFAULT_MAX_INDEX_BYTES, |_| Ok(())).unwrap();
+        assert_eq!(meta.defaulted_encodings, 1);
     }
 
     #[test]
