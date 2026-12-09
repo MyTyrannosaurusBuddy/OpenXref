@@ -85,7 +85,7 @@ fn attr(e: &quick_xml::events::BytesStart, key: &str) -> Result<String> {
     for a in e.attributes() {
         let a = a?;
         if a.key.as_ref() == key {
-            let v = a.unescape_value()?;
+            let v = a.normalized_value()?;
             return Ok(v.into_owned());
         }
     }
@@ -115,10 +115,10 @@ fn clean_project_path(p: &str) -> Result<String> {
 pub fn project_for<'a>(projects: &'a HashMap<String, String>, file: &str) -> Option<&'a str> {
     let mut best: Option<(&str, &str)> = None;
     for (p, name) in projects {
-        if file == p || file.starts_with(&format!("{p}/")) {
-            if best.map(|(bp, _)| p.len() > bp.len()).unwrap_or(true) {
-                best = Some((p, name));
-            }
+        if (file == p || file.starts_with(&format!("{p}/")))
+            && best.map(|(bp, _)| p.len() > bp.len()).unwrap_or(true)
+        {
+            best = Some((p, name));
         }
     }
     best.map(|(_, n)| n)
