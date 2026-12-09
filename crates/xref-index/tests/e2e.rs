@@ -6,7 +6,7 @@ use std::path::Path;
 
 use regex::RegexBuilder;
 use xref_index::pipeline::{build_index, IndexOptions};
-use xref_index::search::Searcher;
+use xref_index::search::{Searcher, SearcherPool};
 use xref_search::parse_query;
 use xref_search::query::Pattern;
 
@@ -735,6 +735,47 @@ fn python_parameter_shadowing_resolves_to_the_parameter() {
         x.targets[0].symbol_id, param_id,
         "must resolve to the parameter"
     );
+}
+
+#[test]
+fn pool_does_not_serialize_work() {
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.txt", "hello\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+
+    // Two workers must be able to hold connections at the same time.
+    let state = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let pool = Arc::clone(&pool);
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                let s = pool.acquire();
+                let (m, cv) = &*state;
+                let mut active = m.lock().unwrap();
+                *active += 1;
+                cv.notify_all();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while *active < 2 {
+                    let now = std::time::Instant::now();
+                    assert!(now < deadline, "work was serialized by the pool");
+                    let (guard, _) = cv.wait_timeout(active, deadline - now).unwrap();
+                    active = guard;
+                }
+                drop(active);
+                // Real query while holding the connection.
+                s.store().counts().unwrap();
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
 }
 
 #[test]

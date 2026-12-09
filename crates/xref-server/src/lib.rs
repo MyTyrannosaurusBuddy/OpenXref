@@ -3,11 +3,15 @@
 //! `/api/v1` is the contract: 0-based UTF-16 line/character coordinates,
 //! snapshot-scoped ids, bounded pagination. The legacy `/api` routes remain
 //! only until the CLI/UI migration completes (M3).
+//!
+//! Requests are served from an immutable snapshot shared by a pool of
+//! read-only SQLite connections. Blocking work runs on `spawn_blocking`
+//! tasks bounded by a semaphore, so no global lock serializes queries.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use axum::{
@@ -19,13 +23,14 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
-use xref_index::search::{byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher};
+use xref_index::search::{
+    byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher, SearcherPool,
+};
 use xref_search::parse_query;
-
-type Shared = Arc<Mutex<Searcher>>;
 
 /// Server-side caps.
 const MAX_SEARCH_LIMIT: usize = 200;
@@ -33,6 +38,47 @@ const MAX_OFFSET: usize = 10_000;
 const MAX_FILE_LINES: usize = 5_000;
 const DEFAULT_FILE_LINES: usize = 2_000;
 const MAX_TREE_DEPTH: usize = 3;
+/// Upper bound on concurrently executing blocking workers.
+const MAX_WORKERS: usize = 64;
+
+pub struct AppState {
+    pool: Arc<SearcherPool>,
+    sem: Arc<Semaphore>,
+}
+
+type Shared = Arc<AppState>;
+
+impl AppState {
+    pub fn new(pool: Arc<SearcherPool>, workers: usize) -> Arc<Self> {
+        let workers = workers.clamp(1, MAX_WORKERS).min(pool.workers().max(1));
+        Arc::new(Self {
+            pool,
+            sem: Arc::new(Semaphore::new(workers)),
+        })
+    }
+}
+
+/// Run `f` on a bounded blocking worker with a pooled read-only connection.
+async fn run<T, F>(st: &AppState, f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Searcher) -> Result<T, ApiError> + Send + 'static,
+{
+    let permit = st
+        .sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("server shutting down".into()))?;
+    let pool = Arc::clone(&st.pool);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let searcher = pool.acquire();
+        f(&searcher)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?
+}
 
 pub struct ServerOptions {
     pub root: PathBuf,
@@ -40,11 +86,23 @@ pub struct ServerOptions {
     pub static_dir: Option<PathBuf>,
     pub port: u16,
     pub bind: String,
+    pub workers: usize,
 }
 
 /// Build the axum app. Exposed for tests.
-pub fn router(searcher: Searcher, static_dir: Option<PathBuf>) -> Router {
-    let state: Shared = Arc::new(Mutex::new(searcher));
+pub fn router(pool: Arc<SearcherPool>, static_dir: Option<PathBuf>) -> Router {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    router_with_workers(pool, static_dir, workers)
+}
+
+pub fn router_with_workers(
+    pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+) -> Router {
+    let state = AppState::new(pool, workers);
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
         .route("/api/v1/file", get(v1_file))
@@ -78,8 +136,8 @@ pub fn router(searcher: Searcher, static_dir: Option<PathBuf>) -> Router {
 
 /// Open the index and serve until the process is stopped.
 pub fn serve(opts: &ServerOptions) -> Result<()> {
-    let searcher = Searcher::open(&opts.root, &opts.index_dir)?;
-    let app = router(searcher, opts.static_dir.clone());
+    let pool = SearcherPool::open(&opts.index_dir, opts.workers.max(1))?;
+    let app = router_with_workers(pool, opts.static_dir.clone(), opts.workers.max(1));
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let addr: SocketAddr = format!("{}:{}", opts.bind, opts.port)
@@ -141,8 +199,11 @@ async fn v1_search(
     State(st): State<Shared>,
     Query(p): Query<V1Search>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
-    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    run(&st, move |s| v1_search_in(s, p)).await
+}
+
+fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
     let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
     let query = parse_query(&p.q);
@@ -151,7 +212,7 @@ async fn v1_search(
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut hits = Vec::new();
     for h in out.hits.iter().skip(offset).take(limit) {
-        let text = file_text(&searcher, &mut cache, &h.path)?;
+        let text = file_text(searcher, &mut cache, &h.path)?;
         let (sl, sc) = byte_to_utf16_position(text, h.start_byte as usize);
         let (el, ec) = byte_to_utf16_position(text, h.end_byte as usize);
         hits.push(json!({
@@ -162,7 +223,6 @@ async fn v1_search(
         }));
     }
     // `has_more` is about retained hits; `complete` also covers local caps.
-    // A per-file cap can make the result incomplete with no next page.
     let has_more = out.hits.len() > offset + hits.len();
     let next_offset = if has_more {
         json!(offset + hits.len())
@@ -194,8 +254,11 @@ async fn v1_file(
     State(st): State<Shared>,
     Query(p): Query<V1File>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
-    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    run(&st, move |s| v1_file_in(s, p)).await
+}
+
+fn v1_file_in(searcher: &Searcher, p: V1File) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let meta = searcher
         .store()
         .file_by_path(&p.path)?
@@ -236,8 +299,11 @@ async fn v1_tree(
     State(st): State<Shared>,
     Query(p): Query<V1Tree>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
-    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    run(&st, move |s| v1_tree_in(s, p)).await
+}
+
+fn v1_tree_in(searcher: &Searcher, p: V1Tree) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let depth = p.depth.unwrap_or(1).clamp(1, MAX_TREE_DEPTH);
     let entries: Vec<Value> = searcher
         .tree(p.path.as_deref().unwrap_or(""), depth)
@@ -262,8 +328,11 @@ async fn v1_xref(
     State(st): State<Shared>,
     Query(p): Query<V1Xref>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
-    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    run(&st, move |s| v1_xref_in(s, p)).await
+}
+
+fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let meta = searcher
         .store()
         .file_by_path(&p.path)?
@@ -282,11 +351,9 @@ async fn v1_xref(
 
     let x = searcher.store().xref_at(meta.id, p.line + 1, byte_col)?;
     let mut cache: HashMap<String, String> = HashMap::new();
-    // start_byte/end_byte are the stored truth; line/character are derived
-    // from the target file's snapshot content (UTF-16, 0-based).
     let mut targets: Vec<Value> = Vec::new();
     for t in &x.targets {
-        let text = file_text(&searcher, &mut cache, &t.path)?;
+        let text = file_text(searcher, &mut cache, &t.path)?;
         let (sl, sc) = byte_to_utf16_position(text, t.start_byte as usize);
         let (el, ec) = byte_to_utf16_position(text, t.end_byte as usize);
         targets.push(json!({
@@ -320,8 +387,11 @@ async fn v1_symbols(
     State(st): State<Shared>,
     Query(p): Query<V1Symbols>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
-    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    run(&st, move |s| v1_symbols_in(s, p)).await
+}
+
+fn v1_symbols_in(searcher: &Searcher, p: V1Symbols) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(50).clamp(1, 500);
     let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
     let rows = searcher
@@ -330,7 +400,7 @@ async fn v1_symbols(
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut symbols: Vec<Value> = Vec::new();
     for s in rows.iter().skip(offset).take(limit) {
-        let text = file_text(&searcher, &mut cache, &s.path)?;
+        let text = file_text(searcher, &mut cache, &s.path)?;
         let (sl, sc) = byte_to_utf16_position(text, s.start_byte as usize);
         let (el, ec) = byte_to_utf16_position(text, s.end_byte as usize);
         symbols.push(json!({
@@ -367,8 +437,11 @@ async fn v1_refs(
     State(st): State<Shared>,
     Query(p): Query<V1Refs>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
-    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    run(&st, move |s| v1_refs_in(s, p)).await
+}
+
+fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, 1000);
     let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
     // Bounded in SQL: read limit+1 rows to know whether more remain.
@@ -378,7 +451,7 @@ async fn v1_refs(
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut references: Vec<Value> = Vec::new();
     for r in page.iter().take(limit) {
-        let text = file_text(&searcher, &mut cache, &r.path)?;
+        let text = file_text(searcher, &mut cache, &r.path)?;
         let (sl, sc) = byte_to_utf16_position(text, r.start_byte as usize);
         let (el, ec) = byte_to_utf16_position(text, r.end_byte as usize);
         references.push(json!({
@@ -406,8 +479,11 @@ async fn v1_stats(
     State(st): State<Shared>,
     Query(p): Query<V1Stats>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
-    check_snapshot(&searcher, p.snapshot_id.as_deref())?;
+    run(&st, move |s| v1_stats_in(s, p)).await
+}
+
+fn v1_stats_in(searcher: &Searcher, p: V1Stats) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let (files, symbols, refs) = searcher.store().counts()?;
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
@@ -434,10 +510,13 @@ async fn api_search(
     State(st): State<Shared>,
     Query(p): Query<SearchParams>,
 ) -> Result<Json<Value>, ApiError> {
+    run(&st, move |s| api_search_in(s, p)).await
+}
+
+fn api_search_in(searcher: &Searcher, p: SearchParams) -> Result<Json<Value>, ApiError> {
     let query = parse_query(&p.q);
     let limit = p.limit.unwrap_or(200).clamp(1, 2000);
     let offset = p.offset.unwrap_or(0);
-    let searcher = st.lock().unwrap();
     let out = searcher.search(&query, limit + offset)?;
     let hits: Vec<Value> = out
         .hits
@@ -472,7 +551,10 @@ async fn api_file(
     State(st): State<Shared>,
     Query(p): Query<FileParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
+    run(&st, move |s| api_file_in(s, p)).await
+}
+
+fn api_file_in(searcher: &Searcher, p: FileParams) -> Result<Json<Value>, ApiError> {
     let bytes = searcher.read_file(&p.path)?;
     let content = String::from_utf8_lossy(&bytes).into_owned();
     let store = searcher.store();
@@ -526,18 +608,17 @@ async fn api_tree(
     State(st): State<Shared>,
     Query(p): Query<TreeParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
+    run(&st, move |s| api_tree_in(s, p)).await
+}
+
+fn api_tree_in(searcher: &Searcher, p: TreeParams) -> Result<Json<Value>, ApiError> {
     let entries: Vec<Value> = searcher
         .tree(
             p.path.as_deref().unwrap_or(""),
             p.depth.unwrap_or(1).min(MAX_TREE_DEPTH),
         )
         .into_iter()
-        .map(|e| {
-            json!({
-                "path": e.path, "dir": e.is_dir, "lang": e.lang
-            })
-        })
+        .map(|e| json!({ "path": e.path, "dir": e.is_dir, "lang": e.lang }))
         .collect();
     Ok(Json(json!({ "entries": entries })))
 }
@@ -552,7 +633,10 @@ async fn api_symbol(
     State(st): State<Shared>,
     Query(p): Query<SymbolParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
+    run(&st, move |s| api_symbol_in(s, p)).await
+}
+
+fn api_symbol_in(searcher: &Searcher, p: SymbolParams) -> Result<Json<Value>, ApiError> {
     let rows = searcher
         .store()
         .search_symbols(&p.name, p.limit.unwrap_or(50).clamp(1, 500))?;
@@ -579,7 +663,10 @@ async fn api_xref(
     State(st): State<Shared>,
     Query(p): Query<XrefParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
+    run(&st, move |s| api_xref_in(s, p)).await
+}
+
+fn api_xref_in(searcher: &Searcher, p: XrefParams) -> Result<Json<Value>, ApiError> {
     let store = searcher.store();
     let meta = store
         .file_by_path(&p.path)?
@@ -597,8 +684,8 @@ async fn api_xref(
             })
         })
         .collect();
-    // Legacy response: only a resolved xref has a single reference set to
-    // show. Ambiguous results leave target selection to the client.
+    // Only a resolved xref has a single reference set to show. Ambiguous
+    // results leave target selection to the client.
     let (refs, refs_complete) = if x.status == "resolved" {
         match x.targets.first() {
             Some(t) => {
@@ -642,10 +729,13 @@ async fn api_refs(
     State(st): State<Shared>,
     Query(p): Query<RefsParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
+    run(&st, move |s| api_refs_in(s, p)).await
+}
+
+fn api_refs_in(searcher: &Searcher, p: RefsParams) -> Result<Json<Value>, ApiError> {
     let refs: Vec<Value> = searcher
         .store()
-        .refs_for_symbol(p.symbol_id)?
+        .refs_for_symbol_page(p.symbol_id, 1000, 0)?
         .into_iter()
         .map(|r| {
             json!({
@@ -659,15 +749,17 @@ async fn api_refs(
 }
 
 async fn api_stats(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
-    let searcher = st.lock().unwrap();
-    let (files, symbols, refs) = searcher.store().counts()?;
-    Ok(Json(json!({
-        "generation": searcher.generation(),
-        "files": files,
-        "symbols": symbols,
-        "refs": refs,
-        "indexed_files": searcher.file_count(),
-    })))
+    run(&st, |s| {
+        let (files, symbols, refs) = s.store().counts()?;
+        Ok(Json(json!({
+            "generation": s.generation(),
+            "files": files,
+            "symbols": symbols,
+            "refs": refs,
+            "indexed_files": s.file_count(),
+        })))
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -698,6 +790,12 @@ impl ApiError {
             message,
         }
     }
+    fn internal(message: String) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message,
+        }
+    }
 }
 
 impl From<anyhow::Error> for ApiError {
@@ -711,10 +809,7 @@ impl From<anyhow::Error> for ApiError {
                 return ApiError::not_found(format!("{:#}", e));
             }
         }
-        ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("{:#}", e),
-        }
+        ApiError::internal(format!("{:#}", e))
     }
 }
 

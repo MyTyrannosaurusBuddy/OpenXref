@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use memmap2::Mmap;
@@ -30,15 +31,85 @@ impl std::fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
-pub struct Searcher {
-    store: Store,
+/// Immutable per-snapshot data, shared by all read workers.
+pub struct SnapshotData {
     segments: Vec<Mmap>,
-    /// Content packs, logical id -> mapped bytes (M1: one pack).
     content: HashMap<String, Mmap>,
     files: HashMap<i64, FileMeta>,
-    /// trigram doc id -> files.id
     doc_to_file: HashMap<u32, i64>,
     generation: String,
+    sqlite_path: std::path::PathBuf,
+}
+
+pub struct Searcher {
+    snapshot: Arc<SnapshotData>,
+    store: Store,
+}
+
+/// Pool of read-only SQLite connections over one immutable snapshot.
+/// Taking a connection locks only the idle list, never the work itself.
+pub struct SearcherPool {
+    snapshot: Arc<SnapshotData>,
+    idle: std::sync::Mutex<Vec<Store>>,
+}
+
+impl SearcherPool {
+    pub fn open(index_dir: &Path, workers: usize) -> Result<Arc<Self>> {
+        let snapshot = load_snapshot(index_dir)?;
+        let mut idle = Vec::with_capacity(workers.max(1));
+        for _ in 0..workers.max(1) {
+            idle.push(Store::open(&snapshot.sqlite_path)?);
+        }
+        Ok(Arc::new(Self {
+            snapshot,
+            idle: std::sync::Mutex::new(idle),
+        }))
+    }
+
+    pub fn workers(&self) -> usize {
+        self.idle.lock().unwrap().len()
+    }
+
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot.generation
+    }
+
+    /// Take a connection for the duration of a blocking task.
+    pub fn acquire(self: &Arc<Self>) -> PooledSearcher {
+        let store = self
+            .idle
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("pool must own at least one connection");
+        PooledSearcher {
+            pool: Arc::clone(self),
+            searcher: Some(Searcher {
+                snapshot: Arc::clone(&self.snapshot),
+                store,
+            }),
+        }
+    }
+}
+
+pub struct PooledSearcher {
+    pool: Arc<SearcherPool>,
+    searcher: Option<Searcher>,
+}
+
+impl std::ops::Deref for PooledSearcher {
+    type Target = Searcher;
+    fn deref(&self) -> &Searcher {
+        self.searcher.as_ref().unwrap()
+    }
+}
+
+impl Drop for PooledSearcher {
+    fn drop(&mut self) {
+        if let Some(s) = self.searcher.take() {
+            self.pool.idle.lock().unwrap().push(s.into_store());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -98,99 +169,117 @@ pub struct SearchOutcome {
 }
 
 impl Searcher {
+    /// Single-connection searcher (CLI, tests).
     pub fn open(_root: &Path, index_dir: &Path) -> Result<Self> {
-        let current = fs::read_to_string(index_dir.join("CURRENT"))
-            .context("read CURRENT (is the index built?)")?;
-        let gen_dir = index_dir.join("generations").join(current.trim());
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(gen_dir.join("manifest.json"))?)?;
-        let mut segments = Vec::new();
-        if let Some(arr) = manifest["segments"].as_array() {
-            for s in arr {
-                let name = s["name"].as_str().context("segment name")?;
-                let f = fs::File::open(gen_dir.join(name))?;
-                let mmap = unsafe { Mmap::map(&f)? };
-                // Validate structure once at load, not per query.
-                TrigramIndex::open(&mmap[..]).with_context(|| format!("segment {name}"))?;
-                segments.push(mmap);
-            }
-        }
-        let mut content: HashMap<String, Mmap> = HashMap::new();
-        if let Some(packs) = manifest["content"]["packs"].as_array() {
-            for p in packs {
-                let id = p["id"].as_str().context("content pack id")?;
-                let file = p["file"].as_str().context("content pack file")?;
-                let f = fs::File::open(gen_dir.join(file))?;
-                content.insert(id.to_string(), unsafe { Mmap::map(&f)? });
-            }
-        }
-        let store = Store::open(&gen_dir.join("index.sqlite"))?;
-        let fmt: u32 = store
-            .get_meta("format")?
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        if fmt != crate::pipeline::INDEX_FORMAT {
-            anyhow::bail!(
-                "index format {fmt} is not supported (expected {}); rebuild with `xref index`",
-                crate::pipeline::INDEX_FORMAT
-            );
-        }
-        let metas = store.all_files()?;
-        let doc_to_file: HashMap<u32, i64> = metas.iter().map(|f| (f.doc_id, f.id)).collect();
-        let files: HashMap<i64, FileMeta> = metas.into_iter().map(|f| (f.id, f)).collect();
-        for meta in files.values() {
-            let pack = content.get(&meta.content_pack).with_context(|| {
-                format!(
-                    "missing content pack '{}' for {}",
-                    meta.content_pack, meta.path
-                )
-            })?;
-            let end = meta
-                .content_offset
-                .checked_add(meta.content_length)
-                .with_context(|| {
-                    format!(
-                        "content range overflow for {} (pack '{}')",
-                        meta.path, meta.content_pack
-                    )
-                })?;
-            if end > pack.len() as u64 {
-                anyhow::bail!(
-                    "content range out of bounds for {} in pack '{}': {}..{} > {}",
-                    meta.path,
-                    meta.content_pack,
-                    meta.content_offset,
-                    end,
-                    pack.len()
-                );
-            }
-            if meta.size != meta.content_length {
-                anyhow::bail!(
-                    "content length mismatch for {} in pack '{}': size {} != range {}",
-                    meta.path,
-                    meta.content_pack,
-                    meta.size,
-                    meta.content_length
-                );
-            }
-        }
-        Ok(Self {
-            store,
-            segments,
-            content,
-            files,
-            doc_to_file,
-            generation: current.trim().to_string(),
-        })
+        let snapshot = load_snapshot(index_dir)?;
+        let store = Store::open(&snapshot.sqlite_path)?;
+        Ok(Self { snapshot, store })
     }
 
+    pub fn from_snapshot(snapshot: Arc<SnapshotData>, store: Store) -> Self {
+        Self { snapshot, store }
+    }
+
+    pub fn into_store(self) -> Store {
+        self.store
+    }
+}
+
+/// Load and validate a snapshot (segments, manifest, content ranges, format).
+pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
+    let current = fs::read_to_string(index_dir.join("CURRENT"))
+        .context("read CURRENT (is the index built?)")?;
+    let gen_dir = index_dir.join("generations").join(current.trim());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(gen_dir.join("manifest.json"))?)?;
+    let mut segments = Vec::new();
+    if let Some(arr) = manifest["segments"].as_array() {
+        for s in arr {
+            let name = s["name"].as_str().context("segment name")?;
+            let f = fs::File::open(gen_dir.join(name))?;
+            let mmap = unsafe { Mmap::map(&f)? };
+            // Validate structure once at load, not per query.
+            TrigramIndex::open(&mmap[..]).with_context(|| format!("segment {name}"))?;
+            segments.push(mmap);
+        }
+    }
+    let mut content: HashMap<String, Mmap> = HashMap::new();
+    if let Some(packs) = manifest["content"]["packs"].as_array() {
+        for p in packs {
+            let id = p["id"].as_str().context("content pack id")?;
+            let file = p["file"].as_str().context("content pack file")?;
+            let f = fs::File::open(gen_dir.join(file))?;
+            content.insert(id.to_string(), unsafe { Mmap::map(&f)? });
+        }
+    }
+    let store = Store::open(&gen_dir.join("index.sqlite"))?;
+    let fmt: u32 = store
+        .get_meta("format")?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if fmt != crate::pipeline::INDEX_FORMAT {
+        anyhow::bail!(
+            "index format {fmt} is not supported (expected {}); rebuild with `xref index`",
+            crate::pipeline::INDEX_FORMAT
+        );
+    }
+    let metas = store.all_files()?;
+    let doc_to_file: HashMap<u32, i64> = metas.iter().map(|f| (f.doc_id, f.id)).collect();
+    let files: HashMap<i64, FileMeta> = metas.into_iter().map(|f| (f.id, f)).collect();
+    for meta in files.values() {
+        let pack = content.get(&meta.content_pack).with_context(|| {
+            format!(
+                "missing content pack '{}' for {}",
+                meta.content_pack, meta.path
+            )
+        })?;
+        let end = meta
+            .content_offset
+            .checked_add(meta.content_length)
+            .with_context(|| {
+                format!(
+                    "content range overflow for {} (pack '{}')",
+                    meta.path, meta.content_pack
+                )
+            })?;
+        if end > pack.len() as u64 {
+            anyhow::bail!(
+                "content range out of bounds for {} in pack '{}': {}..{} > {}",
+                meta.path,
+                meta.content_pack,
+                meta.content_offset,
+                end,
+                pack.len()
+            );
+        }
+        if meta.size != meta.content_length {
+            anyhow::bail!(
+                "content length mismatch for {} in pack '{}': size {} != range {}",
+                meta.path,
+                meta.content_pack,
+                meta.size,
+                meta.content_length
+            );
+        }
+    }
+    Ok(Arc::new(SnapshotData {
+        segments,
+        content,
+        files,
+        doc_to_file,
+        generation: current.trim().to_string(),
+        sqlite_path: gen_dir.join("index.sqlite"),
+    }))
+}
+
+impl Searcher {
     pub fn generation(&self) -> &str {
-        &self.generation
+        &self.snapshot.generation
     }
 
     /// Stable identifier of the loaded snapshot.
     pub fn snapshot_id(&self) -> &str {
-        &self.generation
+        &self.snapshot.generation
     }
 
     pub fn store(&self) -> &Store {
@@ -198,7 +287,7 @@ impl Searcher {
     }
 
     pub fn file_count(&self) -> usize {
-        self.files.len()
+        self.snapshot.files.len()
     }
 
     /// Execute a query, returning up to `limit` hits.
@@ -253,7 +342,8 @@ impl Searcher {
             // this is a provable superset, not a heuristic.
             if let Some(set) = candidate.as_mut() {
                 set.extend(
-                    self.files
+                    self.snapshot
+                        .files
                         .values()
                         .filter(|f| !f.is_ascii)
                         .map(|f| f.doc_id),
@@ -264,7 +354,7 @@ impl Searcher {
         let candidate_files = candidate
             .as_ref()
             .map(|s| s.len())
-            .unwrap_or(self.files.len());
+            .unwrap_or(self.snapshot.files.len());
 
         // 3. File-level filters.
         let file_res: Vec<Regex> = q
@@ -277,14 +367,24 @@ impl Searcher {
         let mut ids: Vec<i64> = match candidate {
             Some(set) => set
                 .into_iter()
-                .filter_map(|d| self.doc_to_file.get(&d).copied())
+                .filter_map(|d| self.snapshot.doc_to_file.get(&d).copied())
                 .collect(),
-            None => self.files.keys().copied().collect(),
+            None => self.snapshot.files.keys().copied().collect(),
         };
         // Deterministic order independent of `limit`: file path, then id.
         ids.sort_by(|a, b| {
-            let pa = self.files.get(a).map(|f| f.path.as_str()).unwrap_or("");
-            let pb = self.files.get(b).map(|f| f.path.as_str()).unwrap_or("");
+            let pa = self
+                .snapshot
+                .files
+                .get(a)
+                .map(|f| f.path.as_str())
+                .unwrap_or("");
+            let pb = self
+                .snapshot
+                .files
+                .get(b)
+                .map(|f| f.path.as_str())
+                .unwrap_or("");
             pa.cmp(pb).then(a.cmp(b))
         });
 
@@ -297,7 +397,7 @@ impl Searcher {
         let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
 
         'files: for id in ids {
-            let Some(meta) = self.files.get(&id) else {
+            let Some(meta) = self.snapshot.files.get(&id) else {
                 continue;
             };
             if !file_res.is_empty() && !file_res.iter().all(|re| re.is_match(&meta.path)) {
@@ -410,7 +510,7 @@ impl Searcher {
             Constraint::All => Ok(None),
             _ => {
                 let mut union: HashSet<u32> = HashSet::new();
-                for mmap in &self.segments {
+                for mmap in &self.snapshot.segments {
                     let idx = TrigramIndex::open(&mmap[..])?;
                     union.extend(eval_in_segment(&idx, c));
                 }
@@ -433,7 +533,7 @@ impl Searcher {
     }
 
     fn content_bytes(&self, meta: &FileMeta) -> Option<&[u8]> {
-        let pack = self.content.get(&meta.content_pack)?;
+        let pack = self.snapshot.content.get(&meta.content_pack)?;
         let start = meta.content_offset as usize;
         let end = start.checked_add(meta.content_length as usize)?;
         pack.get(start..end)
@@ -444,7 +544,7 @@ impl Searcher {
         let mut out: Vec<TreeEntry> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let prefix = prefix.trim_matches('/');
-        for meta in self.files.values() {
+        for meta in self.snapshot.files.values() {
             let p = &meta.path;
             if !prefix.is_empty() && !(p == prefix || p.starts_with(&format!("{prefix}/"))) {
                 continue;

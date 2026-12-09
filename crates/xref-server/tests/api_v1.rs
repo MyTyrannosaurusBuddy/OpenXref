@@ -10,7 +10,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use xref_index::pipeline::{build_index, IndexOptions};
-use xref_index::search::Searcher;
+use xref_index::search::SearcherPool;
 
 fn write(root: &Path, rel: &str, content: &str) {
     let p = root.join(rel);
@@ -32,9 +32,9 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
         write(root.path(), rel, content);
     }
     build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
-    let searcher = Searcher::open(root.path(), idx.path()).unwrap();
-    let snapshot = searcher.snapshot_id().to_string();
-    let app = xref_server::router(searcher, None);
+    let pool = SearcherPool::open(idx.path(), 4).unwrap();
+    let snapshot = pool.snapshot_id().to_string();
+    let app = xref_server::router_with_workers(pool, None, 4);
     Fixture {
         _root: root,
         _idx: idx,
