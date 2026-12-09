@@ -14,9 +14,17 @@
 
 纳入范围：索引器收下的全部文件，按扩展名判定语言（`.c`/`.h` → C，
 `.cc`/`.cpp` 等 → C++，`.java` → Java，`.py` → Python）。
-抽样总体 = 该语言全部 refs（含 unsupported），固定种子 42，N = min(20, 总体)。
 
-## 2. 四态分布
+## 2. 抽样协议
+
+- 总体：该语言在索引中的**全部 refs**（含 `unsupported`，不过滤）。
+- 固定种子 42，抽 `N = min(20, 总体)`。
+- **样本内全部 `resolved` 都做人工核对**（打开引用行与目标行）；`ambiguous` /
+  `unresolved` / `unsupported` 只报分布。
+- 目标位置使用与 xref 相同的排序（definition → declaration → id），脚本输出 role。
+- 不计算跨语言总正确率：样本量与覆盖度不同，合并会掩盖差异。
+
+## 3. 四态分布
 
 | 语言 | refs | resolved | ambiguous | unresolved | unsupported |
 |---|---|---|---|---|---|
@@ -25,22 +33,40 @@
 | Java | 284,328 | 96,978 (34.1%) | 80,164 (28.2%) | 95,725 (33.7%) | 11,461 (4.0%) |
 | Python | 11,143 | 5,174 (46.4%) | 2,368 (21.3%) | 864 (7.8%) | 2,737 (24.6%) |
 
-## 3. 人工核对（只核对 resolved，其他状态只报分布）
+## 4. 样本内 resolved 的人工核对
 
-| 语言 | 核对数 | 正确 | 错误 | 可说明原因的错误 |
+| 语言 | 样本 | 样本内 resolved | 正确 | 错误 |
 |---|---|---|---|---|
-| C | 6 | 6 | 0 | — |
-| C++ | 6 | 5 | 1 | `Status` 返回类型被解析到 `Status` 的构造函数而不是类本身：类型名引用目前只按同名候选排序，构造函数与类同 scope。 |
-| Java | 5 | 4 | 1 | 同名局部变量（`i`）在多个方法里各自定义，跨文件同目录分数相同，选了最近的同名定义而非本方法的。enclosing 证据只匹配符号自身的 scope，跨方法时不足。 |
-| Python | 6 | 5 | 1 | `i` 在一处解析到了另一个测试文件的同名循环变量。Python 方法作用域未区分模块/文件，多个同名局部变量并列时按距离选择。 |
+| C | 20 | 13 | 12 | 1 |
+| C++ | 20 | 10 | 9 | 1 |
+| Java | 20 | 4 | 4 | 0 |
+| Python | 20 | 6 | 5 | 1 |
 
-**没有计算总正确率**：各语言样本量与覆盖度不同，合并一个数字会掩盖差异。
-未核对的样本只说明状态分布，不代表正确性。
+具体错误：
 
-## 4. 已知限制
+| 语言 | 引用 | 错误目标 | 原因 |
+|---|---|---|---|
+| C | `deps/jemalloc/src/jemalloc.c:3220` `dopts` | `je_aligned_alloc` 的局部变量（2800） | 引用实际位于 `je_memalign`；函数定义的 enclosing 被识别成宏 `JEMALLOC_ATTR`，作用域证据失效后按距离选了局部 |
+| C++ | `helpers/memenv/memenv.cc:244` `Status` | `Status::Status` 构造函数（status.h:103） | 类型名引用按同名候选排序，构造函数与类同 scope，且距离更近 |
+| Python | `modules/vector-sets/tests/node_update.py:53` `i` | `filter_int.py:150` 的循环变量 | 跨文件同名局部变量；不同文件的局部作用域不在同一证据域内，按距离选择 |
 
-- 本次抽样只覆盖 `resolved` 的人工核对，`ambiguous/unresolved/unsupported` 未逐条判定。
-- Python 的遮蔽语义只覆盖“局部/参数作用域唯一”的情形；闭包、global/nonlocal、
+其余 resolved 样本（如 `ctx`、`container_t`、`value`、`TEST_END`、`kValueSize`、`Log`、
+`GetRestartPoint`、`getJavaClassPath`、`in_both`、`item`、`generate_random_vector`）
+目标正确。
+
+## 5. 开放问题（未修复，持续跟踪）
+
+1. C++ 类型名 → 同 scope 构造函数。
+2. 跨函数/跨文件同名局部变量按距离选择（C、Python 已复现；Java 本次样本未复现，
+   但机制相同，风险未关闭）。
+3. 宏包裹的函数定义使 enclosing 识别失败（C 的 `JEMALLOC_ATTR`）。
+
+这些说明 L1 仍会产生错误的 `resolved`，本报告不代表已修复。
+
+## 6. 已知限制
+
+- 只核对了样本内 resolved；其他状态未逐条判定。
+- Python 遮蔽语义只覆盖“局部/参数作用域唯一”的情形；闭包、global/nonlocal、
   条件/动态 rebinding 未覆盖。
 - 其他语言的匿名块作用域未覆盖。
-- 以上是 3 个工作日内的抽样，不是 AOSP 规模验证；不能从中外推。
+- 这是中型开源仓库的抽样，不是 AOSP 规模验证，不能外推。

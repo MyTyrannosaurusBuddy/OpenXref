@@ -22,7 +22,6 @@ def main() -> None:
     ap.add_argument("--lang", required=True)
     ap.add_argument("--n", type=int, default=20)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--show", type=int, default=5, help="resolved samples with context")
     args = ap.parse_args()
 
     conn = sqlite3.connect(args.db)
@@ -34,13 +33,15 @@ def main() -> None:
                f.path AS path, r.line, r.col,
                t.symbol_id AS target_id, t.rank, t.confidence,
                s2.name AS target_name, f2.path AS target_path,
-               l2.line AS target_line
+               l2.line AS target_line, l2.role AS target_role
         FROM refs r
         JOIN files f ON f.id = r.file_id
         LEFT JOIN ref_targets t ON t.ref_id = r.id AND t.rank = 0
         LEFT JOIN symbols s2 ON s2.id = t.symbol_id
         LEFT JOIN symbol_locations l2 ON l2.id =
-            (SELECT MIN(x.id) FROM symbol_locations x WHERE x.symbol_id = s2.id)
+            (SELECT x.id FROM symbol_locations x WHERE x.symbol_id = s2.id
+             ORDER BY CASE x.role WHEN 'definition' THEN 0 ELSE 1 END, x.id
+             LIMIT 1)
         LEFT JOIN files f2 ON f2.id = l2.file_id
         WHERE f.lang = ?
         ORDER BY r.id
@@ -57,16 +58,18 @@ def main() -> None:
     rnd = random.Random(args.seed)
     sample = rnd.sample(rows, min(args.n, len(rows)))
     shown = 0
+    n_resolved = sum(1 for r in sample if r["status"] == "resolved")
+    print(f"# sample={len(sample)} resolved_in_sample={n_resolved} (all resolved are shown)")
     for i, r in enumerate(sample):
         print(f"[{i:02}] {r['path']}:{r['line']}:{r['col']} {r['name']} ({r['kind']}) status={r['status']}")
         if r["target_id"] is not None:
             print(
                 f"     -> {r['target_name']} @ {r['target_path']}:{r['target_line']}"
-                f" rank={r['rank']} conf={r['confidence']}"
+                f" role={r['target_role']} rank={r['rank']} conf={r['confidence']}"
             )
         if r["enclosing_key"]:
             print(f"     enclosing={r['enclosing_key']}")
-        if r["status"] == "resolved" and shown < args.show:
+        if r["status"] == "resolved":
             shown += 1
             print_file(args.root, r["path"], r["line"], "  ")
             if r["target_path"] and r["target_line"]:

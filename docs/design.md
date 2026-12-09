@@ -300,7 +300,8 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 | static / 匿名 namespace 文件级隔离 | 已实现 |
 | enclosing 作用域回填 | 已实现（container+name 精确匹配，歧义为 NULL） |
 | 动态属性访问 | 已实现为 `unsupported`（不猜） |
-| Python shadowing/rebinding | 部分：局部符号按文件+作用域独立；确定性遮蔽语义待补 |
+| Python shadowing/rebinding | 部分：局部/参数作用域唯一时有效；闭包、global/nonlocal、动态 rebinding 未覆盖 |
+| 已知错误 resolved（open） | C++ 类型名→构造函数；跨函数/跨文件同名局部变量按距离选择；宏包裹定义使 enclosing 失效 |
 | SCIP / Kythe 导入 | 未实现（M5） |
 
 ## 8. 查询语言

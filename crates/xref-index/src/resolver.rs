@@ -672,4 +672,3 @@ mod tests {
         assert_eq!(rep.unresolved, 1);
     }
 }
-
