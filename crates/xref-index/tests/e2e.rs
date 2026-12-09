@@ -921,7 +921,7 @@ fn doc_ids_are_stable_and_never_reused() {
 }
 
 #[test]
-fn rebuild_keeps_search_results_equivalent() {
+fn rebuild_keeps_search_and_xref_results_equivalent() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
     write(root.path(), "a.c", "int needle(void) { return 1; }\n");
@@ -930,25 +930,32 @@ fn rebuild_keeps_search_results_equivalent() {
         "b.c",
         "int caller(void) { return needle(); }\n",
     );
-    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
-    let before = {
-        let s = Searcher::open(root.path(), idx.path()).unwrap();
+
+    type Xref = (String, Vec<(String, String, u32, String)>);
+    let snapshot = |s: &Searcher| -> (Vec<(String, u32, u32)>, Xref) {
         let out = s.search(&parse_query("needle"), 100).unwrap();
-        out.hits
+        let search = out
+            .hits
             .iter()
             .map(|h| (h.path.clone(), h.line, h.col))
-            .collect::<Vec<_>>()
-    };
-    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
-    let after = {
-        let s = Searcher::open(root.path(), idx.path()).unwrap();
-        let out = s.search(&parse_query("needle"), 100).unwrap();
-        out.hits
+            .collect::<Vec<_>>();
+        let (fid, line, col) = ref_pos(s, "b.c", "needle");
+        let x = s.store().xref_at(fid, line, col).unwrap();
+        let targets = x
+            .targets
             .iter()
-            .map(|h| (h.path.clone(), h.line, h.col))
-            .collect::<Vec<_>>()
+            .map(|t| (t.name.clone(), t.path.clone(), t.line, t.role.clone()))
+            .collect::<Vec<_>>();
+        (search, (x.status, targets))
     };
-    assert_eq!(before, after);
+
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let before = snapshot(&Searcher::open(root.path(), idx.path()).unwrap());
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let after = snapshot(&Searcher::open(root.path(), idx.path()).unwrap());
+    assert_eq!(before, after, "search and xref must survive a rebuild");
+    assert_eq!(before.1 .0, "resolved");
+    assert!(!before.1 .1.is_empty());
 }
 
 #[test]
