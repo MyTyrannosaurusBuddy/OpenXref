@@ -64,7 +64,16 @@ pub fn segment_refs(
 ) -> anyhow::Result<Vec<SegmentRef>> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    if let Some(arr) = manifest["segments"].as_array() {
+    // Missing/null is the legacy path (single implicit segment); any other
+    // non-array type is a corrupt manifest.
+    let arr = match manifest.get("segments") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_array()
+                .ok_or_else(|| anyhow::anyhow!("manifest 'segments' must be an array"))?,
+        ),
+    };
+    if let Some(arr) = arr {
         for s in arr {
             let name = s["name"].as_str().unwrap_or_default();
             anyhow::ensure!(is_safe_component(name), "unsafe segment name {name:?}");
@@ -73,8 +82,16 @@ pub fn segment_refs(
                 is_safe_component(generation),
                 "unsafe segment generation {generation:?}"
             );
-            let seq = u32::try_from(s["seq"].as_u64().unwrap_or(0))
-                .map_err(|_| anyhow::anyhow!("segment seq out of range"))?;
+            // Legacy segments have no seq (implicit 0); a present field must
+            // be a non-negative integer.
+            let raw_seq = match s.get("seq") {
+                None => 0,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    anyhow::anyhow!("segment seq must be a non-negative integer, got {v}")
+                })?,
+            };
+            let seq = u32::try_from(raw_seq)
+                .map_err(|_| anyhow::anyhow!("segment seq out of range: {raw_seq}"))?;
             anyhow::ensure!(seen.insert(seq), "duplicate segment seq {seq}");
             out.push(SegmentRef {
                 name: name.to_string(),
@@ -89,7 +106,14 @@ pub fn segment_refs(
 /// Validate and read per-document generation states.
 pub fn doc_states(manifest: &serde_json::Value) -> anyhow::Result<HashMap<u32, DocState>> {
     let mut out = HashMap::new();
-    if let Some(arr) = manifest["doc_states"].as_array() {
+    let arr = match manifest.get("doc_states") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_array()
+                .ok_or_else(|| anyhow::anyhow!("manifest 'doc_states' must be an array"))?,
+        ),
+    };
+    if let Some(arr) = arr {
         for st in arr {
             let ds: DocState = serde_json::from_value(st.clone())?;
             anyhow::ensure!(
@@ -246,6 +270,30 @@ mod tests {
             { "doc_id": 1, "replaced_below_seq": 0, "deleted": false },
             { "doc_id": 1, "replaced_below_seq": 2, "deleted": true } ] });
         assert!(doc_states(&dup_state).is_err());
+    }
+
+    #[test]
+    fn manifest_type_errors_are_rejected() {
+        // A present seq must be a non-negative integer.
+        for bad in [
+            serde_json::json!({"segments":[{"name":"a","seq":"x"}]}),
+            serde_json::json!({"segments":[{"name":"a","seq":-1}]}),
+            serde_json::json!({"segments":[{"name":"a","seq":1.5}]}),
+            serde_json::json!({"segments":[{"name":"a","seq":null}]}),
+        ] {
+            assert!(segment_refs(&bad, "g").is_err(), "seq: {bad}");
+        }
+        // Non-array containers.
+        assert!(segment_refs(&serde_json::json!({"segments":{}}), "g").is_err());
+        assert!(doc_states(&serde_json::json!({"doc_states":"x"})).is_err());
+
+        // Legacy compatibility: missing fields are still accepted.
+        let legacy = serde_json::json!({"segments":[{"name":"a"}]});
+        assert_eq!(segment_refs(&legacy, "g").unwrap()[0].seq, 0);
+        assert!(doc_states(&serde_json::json!({})).unwrap().is_empty());
+        assert!(segment_refs(&serde_json::json!({"segments":null}), "g")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
