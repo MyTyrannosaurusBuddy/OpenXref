@@ -597,25 +597,30 @@ async fn api_xref(
             })
         })
         .collect();
-    // Legacy response: page references through the bounded SQL path.
-    let (refs, refs_complete) = match x.targets.first() {
-        Some(t) => {
-            let page = store.refs_for_symbol_page(t.symbol_id, 101, 0)?;
-            let complete = page.len() <= 100;
-            let vals: Vec<Value> = page
-                .into_iter()
-                .take(100)
-                .map(|r| {
-                    json!({
-                        "path": r.path, "line": r.line, "col": r.col,
-                        "end_line": r.end_line, "end_col": r.end_col,
-                        "kind": r.kind, "confidence": r.confidence
+    // Legacy response: only a resolved xref has a single reference set to
+    // show. Ambiguous results leave target selection to the client.
+    let (refs, refs_complete) = if x.status == "resolved" {
+        match x.targets.first() {
+            Some(t) => {
+                let page = store.refs_for_symbol_page(t.symbol_id, 101, 0)?;
+                let complete = page.len() <= 100;
+                let vals: Vec<Value> = page
+                    .into_iter()
+                    .take(100)
+                    .map(|r| {
+                        json!({
+                            "path": r.path, "line": r.line, "col": r.col,
+                            "end_line": r.end_line, "end_col": r.end_col,
+                            "kind": r.kind, "confidence": r.confidence
+                        })
                     })
-                })
-                .collect();
-            (vals, complete)
+                    .collect();
+                (vals, complete)
+            }
+            None => (Vec::new(), true),
         }
-        None => (Vec::new(), true),
+    } else {
+        (Vec::new(), true)
     };
     Ok(Json(json!({
         "status": x.status,

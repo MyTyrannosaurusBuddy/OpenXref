@@ -131,19 +131,32 @@ fn main() -> Result<()> {
                     t.kind, t.name, t.path, t.line, t.col, t.rank, t.confidence
                 );
             }
-            let page = match x.targets.first() {
-                Some(t) => s.store().refs_for_symbol_page(t.symbol_id, 51, 0)?,
-                None => Vec::new(),
-            };
-            println!("references: {} (first page)", page.len());
-            for r in page.into_iter().take(50) {
+            if x.status == "resolved" {
+                let page = match x.targets.first() {
+                    Some(t) => s.store().refs_for_symbol_page(t.symbol_id, 51, 0)?,
+                    None => Vec::new(),
+                };
+                let more = page.len() > 50;
+                let shown: Vec<_> = page.into_iter().take(50).collect();
                 println!(
-                    "  {}:{}:{} ({}{})",
-                    r.path,
-                    r.line,
-                    r.col,
-                    r.kind,
-                    r.confidence.map(|c| format!(", {c}")).unwrap_or_default()
+                    "references: {}{}",
+                    shown.len(),
+                    if more { " (more available)" } else { "" }
+                );
+                for r in shown {
+                    println!(
+                        "  {}:{}:{} ({}{})",
+                        r.path,
+                        r.line,
+                        r.col,
+                        r.kind,
+                        r.confidence.map(|c| format!(", {c}")).unwrap_or_default()
+                    );
+                }
+            } else {
+                println!(
+                    "references: not shown (status {}); pick a target and query refs",
+                    x.status
                 );
             }
         }
