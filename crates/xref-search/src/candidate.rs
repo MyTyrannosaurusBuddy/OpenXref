@@ -89,6 +89,41 @@ pub fn for_regex(pattern: &str) -> Result<Constraint, String> {
     Ok(from_hir(&hir))
 }
 
+/// Constraint for a regex with case semantics.
+///
+/// For case-insensitive queries the index's ASCII-only folding cannot be
+/// proven to cover Unicode simple case folding (e.g. `(?i)\x{212A}` matches
+/// `k`). The decoded HIR is inspected instead of the pattern source: any
+/// literal or class touching non-ASCII yields `All` (full scan).
+pub fn for_regex_case(pattern: &str, case_sensitive: bool) -> Result<Constraint, String> {
+    let hir = regex_syntax::parse(pattern).map_err(|e| e.to_string())?;
+    if !case_sensitive && !hir_is_ascii(&hir) {
+        return Ok(Constraint::All);
+    }
+    Ok(from_hir(&hir))
+}
+
+/// True only if every literal byte and every class range is ASCII.
+fn hir_is_ascii(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => true,
+        HirKind::Literal(lit) => lit.0.is_ascii(),
+        HirKind::Class(cls) => match cls {
+            regex_syntax::hir::Class::Unicode(u) => u
+                .ranges()
+                .iter()
+                .all(|r| r.start().is_ascii() && r.end().is_ascii()),
+            regex_syntax::hir::Class::Bytes(b) => b
+                .ranges()
+                .iter()
+                .all(|r| r.start().is_ascii() && r.end().is_ascii()),
+        },
+        HirKind::Repetition(rep) => hir_is_ascii(&rep.sub),
+        HirKind::Capture(cap) => hir_is_ascii(&cap.sub),
+        HirKind::Concat(parts) | HirKind::Alternation(parts) => parts.iter().all(hir_is_ascii),
+    }
+}
+
 pub fn from_hir(hir: &Hir) -> Constraint {
     match hir.kind() {
         HirKind::Empty | HirKind::Look(_) => Constraint::All,
@@ -194,5 +229,21 @@ mod tests {
     fn case_flag_folds_into_class_conservatively() {
         // (?i)abc: regex-syntax lowers this into classes, planner says All.
         assert_eq!(for_regex("(?i)abc").unwrap(), Constraint::All);
+    }
+
+    #[test]
+    fn case_insensitive_hir_decoding_is_checked_not_source_ascii() {
+        // Source is pure ASCII but the HIR decodes to the Kelvin sign, which
+        // can match ASCII "kkk": must not be trigram-constrained.
+        assert_eq!(
+            for_regex_case(r"\x{212A}\x{212A}\x{212A}", false).unwrap(),
+            Constraint::All
+        );
+        assert_eq!(for_regex_case("(?i)k", false).unwrap(), Constraint::All);
+        // Plain ASCII in case-insensitive mode stays constrained.
+        assert!(!for_regex_case("abcdef", false).unwrap().is_all());
+        // Case-sensitive matching is byte-exact, so a non-ASCII literal can
+        // use the index.
+        assert!(!for_regex_case(r"\x{212A}abcd", true).unwrap().is_all());
     }
 }

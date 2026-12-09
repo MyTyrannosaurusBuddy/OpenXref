@@ -151,14 +151,10 @@ impl Searcher {
                     }
                 }
                 Pattern::Regex(r) => {
-                    if !q.case_sensitive && !r.is_ascii() {
-                        parts.push(Constraint::All);
-                    } else {
-                        parts.push(
-                            candidate::for_regex(r)
-                                .map_err(|e| anyhow::anyhow!("unsupported regex: {e}"))?,
-                        );
-                    }
+                    parts.push(
+                        candidate::for_regex_case(r, q.case_sensitive)
+                            .map_err(|e| anyhow::anyhow!("unsupported regex: {e}"))?,
+                    );
                 }
             }
         }
@@ -234,6 +230,16 @@ impl Searcher {
             let text = String::from_utf8_lossy(bytes);
             let line_starts = line_starts(bytes);
 
+            // Already at the limit: probe one more candidate to distinguish
+            // "exactly limit" from "more matches were dropped".
+            if hits.len() >= limit {
+                if compiled.iter().all(|re| re.is_match(&text)) {
+                    truncated = true;
+                    break 'files;
+                }
+                continue;
+            }
+
             // Verify the full query first (implicit AND over all patterns).
             if !compiled.iter().all(|re| re.is_match(&text)) {
                 continue;
@@ -243,8 +249,16 @@ impl Searcher {
             // Collect and sort all hits of this file before applying the
             // global limit, so search(N) is always a prefix of search(N+M).
             let mut file_hits: Vec<SearchHit> = Vec::new();
+            let mut file_truncated = false;
             for re in &compiled {
-                for m in re.find_iter(&text).take(PER_FILE_MATCH_CAP) {
+                let mut count = 0usize;
+                for m in re.find_iter(&text) {
+                    // Probe one past the cap: only a real extra match marks
+                    // this file as truncated.
+                    if count >= PER_FILE_MATCH_CAP {
+                        file_truncated = true;
+                        break;
+                    }
                     let start = m.start();
                     let line_idx = match line_starts.binary_search(&start) {
                         Ok(i) => i,
@@ -256,6 +270,7 @@ impl Searcher {
                     let line_text = text[line_start..line_end].trim_end_matches(['\n', '\r']);
                     let col = (start - line_start) as u32 + 1;
                     if !seen.insert((meta.path.clone(), line_no, col)) {
+                        count += 1;
                         continue;
                     }
                     file_hits.push(SearchHit {
@@ -265,15 +280,19 @@ impl Searcher {
                         text: snippet(line_text, start - line_start, 200),
                         kind: "match".to_string(),
                     });
+                    count += 1;
                 }
+            }
+            if file_truncated {
+                truncated = true;
             }
             file_hits.sort_by(|a, b| a.line.cmp(&b.line).then(a.col.cmp(&b.col)));
             for h in file_hits {
-                hits.push(h);
                 if hits.len() >= limit {
                     truncated = true;
                     break 'files;
                 }
+                hits.push(h);
             }
         }
 

@@ -304,6 +304,43 @@ fn unicode_case_folding_is_not_missed() {
 }
 
 #[test]
+fn hir_decoded_non_ascii_is_not_filtered_by_ascii_pattern() {
+    // The pattern source is ASCII, but the HIR decodes to the Kelvin sign,
+    // which matches ASCII "kkk" under case-insensitive matching.
+    let (_root, _idx, s) = indexed(&[("kkk.txt", "kkk\n")]);
+    let paths = hit_paths(&s, r"/(?i)\x{212A}\x{212A}\x{212A}/");
+    assert!(paths.contains("kkk.txt"), "hits: {paths:?}");
+}
+
+#[test]
+fn per_file_cap_boundary_sets_truncated() {
+    let exactly = "needle\n".repeat(500);
+    let over = "needle\n".repeat(501);
+
+    let (_r1, _i1, s1) = indexed(&[("a.txt", exactly.as_str())]);
+    let out = s1.search(&parse_query("needle"), 10_000).unwrap();
+    assert_eq!(out.hits.len(), 500);
+    assert!(!out.truncated, "exactly at cap must not be truncated");
+
+    let (_r2, _i2, s2) = indexed(&[("a.txt", over.as_str())]);
+    let out = s2.search(&parse_query("needle"), 10_000).unwrap();
+    assert_eq!(out.hits.len(), 500);
+    assert!(out.truncated, "one past the cap must be truncated");
+}
+
+#[test]
+fn global_limit_boundary_sets_truncated() {
+    let (_root, _idx, s) = indexed(&[("a.txt", "x1\nx2\n"), ("b.txt", "x3\nx4\n")]);
+    let exact = s.search(&parse_query("x"), 4).unwrap();
+    assert_eq!(exact.hits.len(), 4);
+    assert!(!exact.truncated, "exactly at limit must not be truncated");
+
+    let over = s.search(&parse_query("x"), 3).unwrap();
+    assert_eq!(over.hits.len(), 3);
+    assert!(over.truncated, "one past the limit must be truncated");
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
