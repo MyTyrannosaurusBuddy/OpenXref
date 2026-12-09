@@ -1,5 +1,9 @@
-//! End-to-end index build: discover → parse → store → resolve → trigram →
-//! publish a generation.
+//! End-to-end index build: discover → capture → parse → store → resolve →
+//! trigram → validate → publish a generation.
+//!
+//! Every file is read from the working tree exactly once, into the immutable
+//! content pack. Hashing, parsing and trigram extraction all read that pack,
+//! so a file changing during the build cannot mix versions.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,16 +11,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
+use memmap2::Mmap;
 use rayon::prelude::*;
 use xref_core::language::detect;
 use xref_core::Language;
 use xref_parse::{parse_file, ParsedFile, ParsedSymbol};
-use xref_search::IndexBuilder;
+use xref_search::{IndexBuilder, TrigramIndex};
 
 use crate::resolver::{self, ResolveReport};
 use crate::store::{FileInsert, Store};
 
-pub const INDEX_FORMAT: u32 = 1;
+/// Bump when the on-disk layout changes; old generations must be rebuilt.
+pub const INDEX_FORMAT: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -50,12 +56,20 @@ pub struct IndexReport {
     pub trigram_bytes: u64,
 }
 
-struct FileWork {
-    abs: PathBuf,
+/// A captured file: metadata plus its range in the content pack.
+#[derive(Debug, Clone)]
+struct FileInput {
     rel: String,
     lang: Language,
     size: u64,
     mtime: i64,
+    is_ascii: bool,
+    content_offset: u64,
+    content_length: u64,
+}
+
+/// Per-file analysis derived from the pack bytes.
+struct FileWork {
     hash: String,
     parsed: ParsedFile,
 }
@@ -71,62 +85,72 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
     let discovered = discover_files(&root, opts.max_file_size)?;
     let discovered_count = discovered.len();
 
-    // 2. Read + parse in parallel.
-    let works: Vec<FileWork> = discovered
-        .into_par_iter()
-        .filter_map(|abs| process_file(&root, abs, opts.max_file_size))
-        .collect();
-    let parsed_files = works.iter().filter(|w| w.parsed.lang.map(|l| l.is_parsed()).unwrap_or(false)).count();
-    let include_count: usize = works.iter().map(|w| w.parsed.includes.len()).sum();
-    if works.is_empty() {
-        anyhow::bail!("no indexable files under {}", root.display());
-    }
-
-    // 3. Write a new generation.
     let gen_id = format!("gen-{}", now_ms());
     let gen_dir = opts.out_dir.join("generations").join(&gen_id);
     fs::create_dir_all(&gen_dir).with_context(|| format!("create {}", gen_dir.display()))?;
 
+    // 2. Capture each file exactly once into the immutable content pack.
+    let content_name = "content.bin";
+    let content_path = gen_dir.join(content_name);
+    let inputs = capture_files(&root, &discovered, opts.max_file_size, &content_path)?;
+    if inputs.is_empty() {
+        anyhow::bail!("no indexable files under {}", root.display());
+    }
+    let content_file = fs::File::open(&content_path)?;
+    let content = unsafe { Mmap::map(&content_file)? };
+    let content_bytes = content.len() as u64;
+
+    // 3. Hash + parse from the pack (single source of bytes).
+    let works: Vec<FileWork> = inputs
+        .par_iter()
+        .map(|inp| {
+            let bytes = pack_range(&content, inp);
+            let hash = blake3::hash(bytes).to_hex().to_string();
+            let parsed = if inp.lang.is_parsed() {
+                parse_file(inp.lang, bytes)
+            } else {
+                ParsedFile {
+                    lang: Some(inp.lang),
+                    ..Default::default()
+                }
+            };
+            FileWork { hash, parsed }
+        })
+        .collect();
+    let parsed_files = works
+        .iter()
+        .filter(|w| w.parsed.lang.map(|l| l.is_parsed()).unwrap_or(false))
+        .count();
+    let include_count: usize = works.iter().map(|w| w.parsed.includes.len()).sum();
+
+    // 4. Write metadata and the symbol graph.
     let db_path = gen_dir.join("index.sqlite");
     let mut store = Store::create(&db_path)?;
     store.set_meta("format", &INDEX_FORMAT.to_string())?;
     store.set_meta("root", &root.display().to_string())?;
     store.set_meta("generation", &gen_id)?;
 
-    // Immutable content pack: every indexed byte lives here, so a published
-    // snapshot never depends on the (mutable) working tree.
-    let content_name = "content.bin";
-    let mut content_writer =
-        std::io::BufWriter::new(fs::File::create(gen_dir.join(content_name))?);
-    let mut content_offset: u64 = 0;
-
     store.begin()?;
-    let mut file_ids: Vec<i64> = Vec::with_capacity(works.len());
-    for (i, w) in works.iter().enumerate() {
-        use std::io::Write;
-        let bytes = fs::read(&w.abs).with_context(|| format!("read {}", w.abs.display()))?;
-        content_writer.write_all(&bytes)?;
-        let doc_id = i as u32;
+    for (i, (inp, work)) in inputs.iter().zip(&works).enumerate() {
         let fid = store.insert_file(&FileInsert {
-            doc_id,
-            path: &w.rel,
+            doc_id: i as u32,
+            path: &inp.rel,
             repo: None,
-            lang: w.lang.name(),
-            size: w.size,
-            mtime: w.mtime,
-            hash: &w.hash,
+            lang: inp.lang.name(),
+            size: inp.size,
+            mtime: inp.mtime,
+            hash: &work.hash,
+            is_ascii: inp.is_ascii,
             content_pack: content_name,
-            content_offset,
-            content_length: bytes.len() as u64,
+            content_offset: inp.content_offset,
+            content_length: inp.content_length,
         })?;
-        content_offset += bytes.len() as u64;
-        file_ids.push(fid);
-        for sym in &w.parsed.symbols {
-            let key = make_key(w.lang, &w.rel, sym);
+        for sym in &work.parsed.symbols {
+            let key = make_key(inp.lang, &inp.rel, sym);
             let sid = store.upsert_symbol(
                 "l1",
                 &key,
-                w.lang.name(),
+                inp.lang.name(),
                 &sym.name,
                 sym.kind.as_str(),
                 sym.container.as_deref(),
@@ -145,7 +169,7 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
                 "definition",
             )?;
         }
-        for r in &w.parsed.refs {
+        for r in &work.parsed.refs {
             store.insert_ref(
                 fid,
                 r.pos.start_byte,
@@ -158,7 +182,7 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
                 r.kind.as_str(),
             )?;
         }
-        for inc in &w.parsed.includes {
+        for inc in &work.parsed.includes {
             store.insert_include(
                 fid,
                 &inc.target,
@@ -171,26 +195,15 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
     }
     store.commit()?;
 
-    // Flush and fsync the content pack before the manifest is published.
-    {
-        use std::io::Write;
-        content_writer.flush()?;
-        let f = content_writer
-            .into_inner()
-            .map_err(|e| anyhow::anyhow!("flush content pack: {e}"))?;
-        f.sync_all()?;
-    }
-
-    // 4. Name resolution (L1).
+    // 5. Name resolution (L1).
     let resolve = resolver::resolve(&mut store)?;
 
-    // 5. Trigram segment (re-read contents streaming; keeps peak memory low).
+    // 6. Trigram segment from the pack (same bytes as parse/hash).
     let mut builder = IndexBuilder::new();
-    for (i, w) in works.iter().enumerate() {
-        if let Ok(bytes) = fs::read(&w.abs) {
-            let text = String::from_utf8_lossy(&bytes);
-            builder.add_doc(i as u32, &text);
-        }
+    for (i, inp) in inputs.iter().enumerate() {
+        let bytes = pack_range(&content, inp);
+        let text = std::str::from_utf8(bytes).unwrap_or("");
+        builder.add_doc(i as u32, text);
     }
     let segment = builder.build();
     let seg_name = "seg-0000.xtg";
@@ -199,7 +212,24 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
 
     let (files, symbols, refs) = store.counts()?;
 
-    // 6. Manifest + atomic CURRENT.
+    // 7. Validate and publish: checkpoint/close SQLite, self-check every
+    //    artifact, then atomically swap CURRENT.
+    store
+        .conn()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    drop(store);
+    drop(content);
+
+    anyhow::ensure!(
+        content_bytes
+            == inputs
+                .last()
+                .map(|i| i.content_offset + i.content_length)
+                .unwrap_or(0),
+        "content pack size mismatch"
+    );
+    TrigramIndex::open(&segment).context("trigram segment self-check")?;
+
     let manifest = serde_json::json!({
         "format": INDEX_FORMAT,
         "generation": gen_id,
@@ -211,24 +241,27 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
         "segments": [{ "name": seg_name, "docs": files }],
         "content": {
             "default": content_name,
-            "packs": [{ "id": content_name, "file": content_name, "bytes": content_offset }],
+            "packs": [{ "id": content_name, "file": content_name, "bytes": content_bytes }],
         },
     });
-    fs::write(
-        gen_dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
+    let manifest_path = gen_dir.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+    let readback: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    anyhow::ensure!(
+        readback["generation"].as_str() == Some(gen_id.as_str()),
+        "manifest self-check failed"
+    );
+
     let tmp = opts.out_dir.join("CURRENT.tmp");
     fs::write(&tmp, &gen_id)?;
-    fs::rename(&tmp, opts.out_dir.join("CURRENT"))
-        .context("publish CURRENT (atomic rename)")?;
+    fs::rename(&tmp, opts.out_dir.join("CURRENT")).context("publish CURRENT (atomic rename)")?;
 
     let elapsed_ms = start.elapsed().as_millis();
     Ok(IndexReport {
         generation: gen_id,
-        files: works.len(),
+        files: inputs.len(),
         parsed_files,
-        skipped_files: discovered_count.saturating_sub(works.len()),
+        skipped_files: discovered_count.saturating_sub(inputs.len()),
         symbols,
         refs,
         includes: include_count,
@@ -236,6 +269,70 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
         elapsed_ms,
         trigram_bytes,
     })
+}
+
+/// Read each file once, write it into the content pack and remember its range.
+fn capture_files(
+    root: &Path,
+    discovered: &[PathBuf],
+    max_size: u64,
+    pack_path: &Path,
+) -> Result<Vec<FileInput>> {
+    use std::io::Write;
+    let mut writer = std::io::BufWriter::new(fs::File::create(pack_path)?);
+    let mut inputs = Vec::new();
+    let mut offset: u64 = 0;
+    for abs in discovered {
+        let Ok(meta) = fs::metadata(abs) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > max_size {
+            continue;
+        }
+        let Ok(bytes) = fs::read(abs) else {
+            continue;
+        };
+        // Binary sniff: NUL byte in the first 8 KiB.
+        if bytes.iter().take(8192).any(|b| *b == 0) {
+            continue;
+        }
+        // M1 indexes valid UTF-8 only (frozen review decision).
+        if std::str::from_utf8(&bytes).is_err() {
+            continue;
+        }
+        let Some(rel) = xref_core::path::normalize_path(root, abs) else {
+            continue;
+        };
+        writer.write_all(&bytes)?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        inputs.push(FileInput {
+            lang: detect(Path::new(&rel)),
+            rel,
+            size: meta.len(),
+            mtime,
+            is_ascii: bytes.is_ascii(),
+            content_offset: offset,
+            content_length: bytes.len() as u64,
+        });
+        offset += bytes.len() as u64;
+    }
+    writer.flush()?;
+    let f = writer
+        .into_inner()
+        .map_err(|e| anyhow::anyhow!("flush content pack: {e}"))?;
+    f.sync_all()?;
+    Ok(inputs)
+}
+
+fn pack_range<'a>(pack: &'a [u8], inp: &FileInput) -> &'a [u8] {
+    let start = inp.content_offset as usize;
+    let end = start + inp.content_length as usize;
+    &pack[start..end]
 }
 
 /// Walk the tree honoring .gitignore and skipping heavy/generated directories.
@@ -253,7 +350,14 @@ fn discover_files(root: &Path, max_size: u64) -> Result<Vec<PathBuf>> {
             let name = e.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
-                ".git" | ".repo" | "out" | "node_modules" | "target" | ".gradle" | ".idea" | ".vscode"
+                ".git"
+                    | ".repo"
+                    | "out"
+                    | "node_modules"
+                    | "target"
+                    | ".gradle"
+                    | ".idea"
+                    | ".vscode"
             )
         } else {
             true
@@ -264,56 +368,16 @@ fn discover_files(root: &Path, max_size: u64) -> Result<Vec<PathBuf>> {
         let Ok(entry) = entry else { continue };
         if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             let p = entry.into_path();
-            if fs::metadata(&p).map(|m| m.len() <= max_size).unwrap_or(false) {
+            if fs::metadata(&p)
+                .map(|m| m.len() <= max_size)
+                .unwrap_or(false)
+            {
                 out.push(p);
             }
         }
     }
     out.sort();
     Ok(out)
-}
-
-fn process_file(root: &Path, abs: PathBuf, max_size: u64) -> Option<FileWork> {
-    let meta = fs::metadata(&abs).ok()?;
-    if !meta.is_file() || meta.len() > max_size {
-        return None;
-    }
-    let bytes = fs::read(&abs).ok()?;
-    // Binary sniff: NUL byte in the first 8 KiB.
-    if bytes.iter().take(8192).any(|b| *b == 0) {
-        return None;
-    }
-    // M1 indexes valid UTF-8 only (frozen review decision). Non-UTF-8 files
-    // are counted as skipped and left for a later encoding-aware layer.
-    if std::str::from_utf8(&bytes).is_err() {
-        return None;
-    }
-    let rel = xref_core::path::normalize_path(root, &abs)?;
-    let lang = detect(Path::new(&rel));
-    let hash = blake3::hash(&bytes).to_hex().to_string();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let parsed = if lang.is_parsed() {
-        parse_file(lang, &bytes)
-    } else {
-        ParsedFile {
-            lang: Some(lang),
-            ..Default::default()
-        }
-    };
-    Some(FileWork {
-        abs,
-        rel,
-        lang,
-        size: meta.len(),
-        mtime,
-        hash,
-        parsed,
-    })
 }
 
 /// L1 symbol identity key (scheme `l1`).
@@ -344,4 +408,3 @@ fn now_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
-

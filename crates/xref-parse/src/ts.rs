@@ -239,9 +239,10 @@ fn ref_kind(node: Node) -> RefKind {
         None => return RefKind::Reference,
     };
     match parent.kind() {
-        "call_expression" | "method_invocation" | "function_call" | "object_creation_expression" => {
-            RefKind::Call
-        }
+        "call_expression"
+        | "method_invocation"
+        | "function_call"
+        | "object_creation_expression" => RefKind::Call,
         "superclass" => RefKind::Extends,
         "super_interfaces" | "extends_interfaces" => RefKind::Implements,
         _ => RefKind::Reference,
@@ -356,7 +357,11 @@ fn parse_include_text(lang: Language, raw: &str) -> Vec<(String, bool)> {
             out
         }
         Language::Rust => {
-            let t = raw.trim_start_matches("use").trim().trim_end_matches(';').trim();
+            let t = raw
+                .trim_start_matches("use")
+                .trim()
+                .trim_end_matches(';')
+                .trim();
             if t.is_empty() {
                 Vec::new()
             } else {

@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS files (
   size           INTEGER NOT NULL,
   mtime          INTEGER NOT NULL,
   hash           TEXT NOT NULL,
+  is_ascii       INTEGER NOT NULL,
   content_pack   TEXT NOT NULL,
   content_offset INTEGER NOT NULL,
   content_length INTEGER NOT NULL,
@@ -151,6 +152,7 @@ pub struct FileMeta {
     pub path: String,
     pub lang: String,
     pub size: u64,
+    pub is_ascii: bool,
     pub content_pack: String,
     pub content_offset: u64,
     pub content_length: u64,
@@ -165,6 +167,7 @@ pub struct FileInsert<'a> {
     pub size: u64,
     pub mtime: i64,
     pub hash: &'a str,
+    pub is_ascii: bool,
     pub content_pack: &'a str,
     pub content_offset: u64,
     pub content_length: u64,
@@ -232,13 +235,14 @@ impl Store {
         let path_key = path_lookup_key(f.path);
         let now = now_ms();
         self.conn.execute(
-            "INSERT INTO files(doc_id,path,path_key,repo,lang,size,mtime,hash,
+            "INSERT INTO files(doc_id,path,path_key,repo,lang,size,mtime,hash,is_ascii,
                                content_pack,content_offset,content_length,indexed_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(path_key) DO UPDATE SET
                doc_id=excluded.doc_id, path=excluded.path, repo=excluded.repo,
                lang=excluded.lang, size=excluded.size, mtime=excluded.mtime,
-               hash=excluded.hash, content_pack=excluded.content_pack,
+               hash=excluded.hash, is_ascii=excluded.is_ascii,
+               content_pack=excluded.content_pack,
                content_offset=excluded.content_offset,
                content_length=excluded.content_length, indexed_at=excluded.indexed_at",
             params![
@@ -250,6 +254,7 @@ impl Store {
                 f.size as i64,
                 f.mtime,
                 f.hash,
+                f.is_ascii as i32,
                 f.content_pack,
                 f.content_offset as i64,
                 f.content_length as i64,
@@ -398,15 +403,13 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare("SELECT file_id, target, quoted FROM includes")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, i32>(2)? != 0))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i32>(2)? != 0)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn all_files(&self) -> Result<Vec<FileMeta>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, doc_id, path, lang, size, content_pack, content_offset, content_length
+            "SELECT id, doc_id, path, lang, size, is_ascii, content_pack, content_offset, content_length
              FROM files",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -416,9 +419,10 @@ impl Store {
                 path: r.get(2)?,
                 lang: r.get(3)?,
                 size: r.get::<_, i64>(4)? as u64,
-                content_pack: r.get(5)?,
-                content_offset: r.get::<_, i64>(6)? as u64,
-                content_length: r.get::<_, i64>(7)? as u64,
+                is_ascii: r.get::<_, i32>(5)? != 0,
+                content_pack: r.get(6)?,
+                content_offset: r.get::<_, i64>(7)? as u64,
+                content_length: r.get::<_, i64>(8)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -434,7 +438,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, doc_id, path, lang, size, content_pack, content_offset, content_length
+                "SELECT id, doc_id, path, lang, size, is_ascii, content_pack, content_offset, content_length
                  FROM files WHERE path_key=?1",
                 params![path_lookup_key(path)],
                 |r| {
@@ -444,9 +448,10 @@ impl Store {
                         path: r.get(2)?,
                         lang: r.get(3)?,
                         size: r.get::<_, i64>(4)? as u64,
-                        content_pack: r.get(5)?,
-                        content_offset: r.get::<_, i64>(6)? as u64,
-                        content_length: r.get::<_, i64>(7)? as u64,
+                        is_ascii: r.get::<_, i32>(5)? != 0,
+                        content_pack: r.get(6)?,
+                        content_offset: r.get::<_, i64>(7)? as u64,
+                        content_length: r.get::<_, i64>(8)? as u64,
                     })
                 },
             )
@@ -776,6 +781,7 @@ mod tests {
                 size: 10,
                 mtime: 1,
                 hash: "abc",
+                is_ascii: true,
                 content_pack: "content.bin",
                 content_offset: 0,
                 content_length: 10,
@@ -797,6 +803,7 @@ mod tests {
                 size: 10,
                 mtime: 1,
                 hash: "abc",
+                is_ascii: true,
                 content_pack: "content.bin",
                 content_offset: 0,
                 content_length: 10,
@@ -821,16 +828,35 @@ mod tests {
                 size: 1,
                 mtime: 1,
                 hash: "h",
+                is_ascii: true,
                 content_pack: "content.bin",
                 content_offset: 0,
                 content_length: 1,
             })
             .unwrap();
         let a = s
-            .upsert_symbol("l1", "c::f", "c", "f", "function", None, Some("int f()"), "tree-sitter")
+            .upsert_symbol(
+                "l1",
+                "c::f",
+                "c",
+                "f",
+                "function",
+                None,
+                Some("int f()"),
+                "tree-sitter",
+            )
             .unwrap();
         let b = s
-            .upsert_symbol("l1", "c::f", "c", "f", "function", None, None, "tree-sitter")
+            .upsert_symbol(
+                "l1",
+                "c::f",
+                "c",
+                "f",
+                "function",
+                None,
+                None,
+                "tree-sitter",
+            )
             .unwrap();
         assert_eq!(a, b);
         s.insert_symbol_location(a, fid, 0, 5, 1, 1, 1, 6, "definition")
@@ -851,13 +877,23 @@ mod tests {
                 size: 1,
                 mtime: 1,
                 hash: "h",
+                is_ascii: true,
                 content_pack: "content.bin",
                 content_offset: 0,
                 content_length: 1,
             })
             .unwrap();
         let sym = s
-            .upsert_symbol("l1", "c::f", "c", "f", "function", None, None, "tree-sitter")
+            .upsert_symbol(
+                "l1",
+                "c::f",
+                "c",
+                "f",
+                "function",
+                None,
+                None,
+                "tree-sitter",
+            )
             .unwrap();
         s.insert_symbol_location(sym, fid, 20, 25, 3, 5, 3, 6, "definition")
             .unwrap();

@@ -120,7 +120,9 @@ pub fn detect(path: &Path) -> Language {
             // Headers: default to C; callers may refine using the repo mix.
             Language::C
         }
-        "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "inl" | "inc" => Language::Cpp,
+        "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "inl" | "inc" => {
+            Language::Cpp
+        }
         "java" => Language::Java,
         "kt" | "kts" => Language::Kotlin,
         "py" | "pyi" | "pyw" => Language::Python,
@@ -170,7 +172,13 @@ mod tests {
 
     #[test]
     fn roundtrips_names() {
-        for lang in [Language::C, Language::Cpp, Language::Java, Language::Kotlin, Language::Python] {
+        for lang in [
+            Language::C,
+            Language::Cpp,
+            Language::Java,
+            Language::Kotlin,
+            Language::Python,
+        ] {
             assert_eq!(Language::from_name(lang.name()), Some(lang));
         }
     }

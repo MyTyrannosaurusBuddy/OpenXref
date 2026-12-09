@@ -10,7 +10,11 @@ use xref_index::search::Searcher;
 use xref_search::parse_query;
 
 #[derive(Parser)]
-#[command(name = "xref", version, about = "OpenXref: code search and cross-reference engine")]
+#[command(
+    name = "xref",
+    version,
+    about = "OpenXref: code search and cross-reference engine"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -134,9 +138,7 @@ fn main() -> Result<()> {
                             r.line,
                             r.col,
                             r.kind,
-                            r.confidence
-                                .map(|c| format!(", {c}"))
-                                .unwrap_or_default()
+                            r.confidence.map(|c| format!(", {c}")).unwrap_or_default()
                         );
                     }
                 }

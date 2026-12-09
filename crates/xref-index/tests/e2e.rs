@@ -7,8 +7,8 @@ use std::path::Path;
 use regex::RegexBuilder;
 use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::Searcher;
-use xref_search::query::Pattern;
 use xref_search::parse_query;
+use xref_search::query::Pattern;
 
 fn write(root: &Path, rel: &str, content: &str) {
     let p = root.join(rel);
@@ -148,7 +148,7 @@ fn randomized_differential_against_full_scan_oracle() {
             .wrapping_add(1442695040888963407);
         (state >> 33) as u32
     };
-    let alphabet: Vec<char> = "abABc dfoo/12_".chars().collect();
+    let alphabet: Vec<char> = "abABc dfoo/12_K".chars().collect();
     let mut owned: Vec<(String, String)> = Vec::new();
     for i in 0..24 {
         let len = 5 + (next() % 180) as usize;
@@ -164,8 +164,19 @@ fn randomized_differential_against_full_scan_oracle() {
     let (_root, _idx, s) = indexed(&files);
 
     let queries = [
-        "ab", "AB", "abc", "foo", "abcd|foo", "/a.c/", "ab cd", "foo ab", "o", "/ab+c/",
-        "case:yes AB", "d foo", "/f.o/",
+        "ab",
+        "AB",
+        "abc",
+        "foo",
+        "abcd|foo",
+        "/a.c/",
+        "ab cd",
+        "foo ab",
+        "o",
+        "/ab+c/",
+        "case:yes AB",
+        "d foo",
+        "/f.o/",
     ];
     for q in queries {
         let got: HashSet<(String, u32, u32)> = s
@@ -222,7 +233,9 @@ fn indexes_fixture_and_supports_search_and_xref() {
     assert!(out.hits.iter().all(|h| h.path.ends_with("main.c")));
 
     // Regex with a guaranteed literal.
-    let out = searcher.search(&parse_query(r"/int\s+helper/"), 100).unwrap();
+    let out = searcher
+        .search(&parse_query(r"/int\s+helper/"), 100)
+        .unwrap();
     assert!(out.hits.iter().any(|h| h.path == "src/util.c"));
 
     // No match.
@@ -258,8 +271,18 @@ fn snapshot_content_is_immutable() {
     // Mutate the working tree after the snapshot was published.
     write(root.path(), "a.txt", "changed_marker\n");
     let s = Searcher::open(root.path(), idx.path()).unwrap();
-    assert_eq!(s.search(&parse_query("original_marker"), 10).unwrap().hits.len(), 1);
-    assert!(s.search(&parse_query("changed_marker"), 10).unwrap().hits.is_empty());
+    assert_eq!(
+        s.search(&parse_query("original_marker"), 10)
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+    assert!(s
+        .search(&parse_query("changed_marker"), 10)
+        .unwrap()
+        .hits
+        .is_empty());
     let content = String::from_utf8(s.read_file("a.txt").unwrap()).unwrap();
     assert!(content.contains("original_marker"));
 }
@@ -270,6 +293,75 @@ fn unknown_or_escaping_paths_are_rejected() {
     assert!(s.read_file("nope.txt").is_err());
     assert!(s.read_file("../outside.txt").is_err());
     assert!(s.read_file("/etc/passwd").is_err());
+}
+
+#[test]
+fn unicode_case_folding_is_not_missed() {
+    // Kelvin sign (U+212A) folds to ASCII 'k' under Unicode case folding.
+    let (_root, _idx, s) = indexed(&[("k.txt", "loc\u{212A}\n"), ("plain.txt", "nothing\n")]);
+    let paths = hit_paths(&s, "lock");
+    assert!(paths.contains("k.txt"), "hits: {paths:?}");
+}
+
+#[test]
+fn pagination_prefix_is_stable() {
+    let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
+    let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
+    let one = s.search(&parse_query("foo bar"), 1).unwrap().hits;
+    let two = s.search(&parse_query("foo bar"), 2).unwrap().hits;
+    assert_eq!(one.len(), 1);
+    assert_eq!((one[0].line, one[0].col), (two[0].line, two[0].col));
+    let mut paged = one;
+    paged.extend(two.into_iter().skip(1));
+    assert_eq!(paged.len(), all.len());
+    for (a, b) in paged.iter().zip(&all) {
+        assert_eq!((a.line, a.col), (b.line, b.col));
+    }
+}
+
+#[test]
+fn stored_hash_matches_content_pack() {
+    let (_root, _idx, s) = indexed(&[("a.txt", "hello\n")]);
+    let content = s.read_file("a.txt").unwrap();
+    let hash: String = s
+        .store()
+        .conn()
+        .query_row("SELECT hash FROM files WHERE path='a.txt'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(hash, blake3::hash(&content).to_hex().to_string());
+}
+
+#[test]
+fn corrupt_generation_is_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.txt", "hello\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let gen = idx.path().join("generations").join(current.trim());
+    fs::write(gen.join("seg-0000.xtg"), b"XTG1").unwrap();
+    assert!(Searcher::open(root.path(), idx.path()).is_err());
+}
+
+#[test]
+fn outdated_index_format_is_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.txt", "hello\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let gen = idx.path().join("generations").join(current.trim());
+    let conn = rusqlite::Connection::open(gen.join("index.sqlite")).unwrap();
+    conn.execute("UPDATE meta SET value='1' WHERE key='format'", [])
+        .unwrap();
+    drop(conn);
+    let err = match Searcher::open(root.path(), idx.path()) {
+        Ok(_) => panic!("outdated format must be rejected"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("rebuild"), "unexpected error: {err}");
 }
 
 #[test]

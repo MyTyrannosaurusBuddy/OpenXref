@@ -224,17 +224,17 @@ fn resolve_include_target(
 ) -> Vec<i64> {
     let mut out = Vec::new();
     let target_lc = target.to_lowercase().replace('\\', "/");
-    let from_dir = from_path
-        .rsplit_once('/')
-        .map(|(d, _)| d)
-        .unwrap_or("");
+    let from_dir = from_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
 
     // 1. Relative to the including file (quoted includes, python relative).
     if quoted || target_lc.starts_with('.') {
         let mut rel_dir = from_dir.to_string();
         let mut t = target_lc.as_str();
         while let Some(rest) = t.strip_prefix("../") {
-            rel_dir = rel_dir.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+            rel_dir = rel_dir
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default();
             t = rest;
         }
         let t = t.trim_start_matches("./");
@@ -302,6 +302,7 @@ mod tests {
             size: 1,
             mtime: 1,
             hash: "h",
+            is_ascii: true,
             content_pack: "content.bin",
             content_offset: 0,
             content_length: 1,
@@ -317,13 +318,31 @@ mod tests {
         let other = add_file(&mut s, "other/thing.c", 2);
 
         let helper = s
-            .upsert_symbol("l1", "c::helper", "c", "helper", "function", None, None, "tree-sitter")
+            .upsert_symbol(
+                "l1",
+                "c::helper",
+                "c",
+                "helper",
+                "function",
+                None,
+                None,
+                "tree-sitter",
+            )
             .unwrap();
         s.insert_symbol_location(helper, util_h, 0, 6, 1, 5, 1, 11, "definition")
             .unwrap();
         // A same-named symbol far away: must not win.
         let decoy = s
-            .upsert_symbol("l1", "c::helper::decoy", "c", "helper", "function", None, None, "tree-sitter")
+            .upsert_symbol(
+                "l1",
+                "c::helper::decoy",
+                "c",
+                "helper",
+                "function",
+                None,
+                None,
+                "tree-sitter",
+            )
             .unwrap();
         s.insert_symbol_location(decoy, other, 10, 17, 2, 1, 2, 7, "definition")
             .unwrap();
@@ -335,13 +354,12 @@ mod tests {
         let (_d, mut s, main, _util, _other) = setup();
         s.insert_include(main, "util.h", true, "include", 1, 10)
             .unwrap();
-        s.insert_ref(main, 20, 26, 5, 3, 5, 9, "helper", "call").unwrap();
+        s.insert_ref(main, 20, 26, 5, 3, 5, 9, "helper", "call")
+            .unwrap();
         let rep = resolve(&mut s).unwrap();
         assert_eq!(rep.resolved, 1);
         let sym = s
-            .symbol_by_id(
-                s.unresolved_refs().unwrap().first().map(|_| 0).unwrap_or(0),
-            )
+            .symbol_by_id(s.unresolved_refs().unwrap().first().map(|_| 0).unwrap_or(0))
             .unwrap();
         // unresolved_refs is empty after resolution:
         assert!(s.unresolved_refs().unwrap().is_empty());
@@ -355,11 +373,21 @@ mod tests {
     fn same_file_wins() {
         let (_d, mut s, main, _util, _other) = setup();
         let local = s
-            .upsert_symbol("l1", "c::main::helper", "c", "helper", "function", None, None, "tree-sitter")
+            .upsert_symbol(
+                "l1",
+                "c::main::helper",
+                "c",
+                "helper",
+                "function",
+                None,
+                None,
+                "tree-sitter",
+            )
             .unwrap();
         s.insert_symbol_location(local, main, 100, 107, 10, 1, 10, 7, "definition")
             .unwrap();
-        s.insert_ref(main, 200, 206, 20, 3, 20, 9, "helper", "call").unwrap();
+        s.insert_ref(main, 200, 206, 20, 3, 20, 9, "helper", "call")
+            .unwrap();
         resolve(&mut s).unwrap();
         let x = s.xref_at(main, 20, 3).unwrap();
         let d = x.def.unwrap();
@@ -370,10 +398,10 @@ mod tests {
     #[test]
     fn unresolved_when_no_candidate() {
         let (_d, mut s, main, _u, _o) = setup();
-        s.insert_ref(main, 10, 16, 1, 1, 1, 8, "nosuch", "call").unwrap();
+        s.insert_ref(main, 10, 16, 1, 1, 1, 8, "nosuch", "call")
+            .unwrap();
         let rep = resolve(&mut s).unwrap();
         assert_eq!(rep.resolved, 0);
         assert_eq!(rep.unresolved, 1);
     }
 }
-

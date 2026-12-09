@@ -64,7 +64,10 @@ impl Searcher {
             for s in arr {
                 let name = s["name"].as_str().context("segment name")?;
                 let f = fs::File::open(gen_dir.join(name))?;
-                segments.push(unsafe { Mmap::map(&f)? });
+                let mmap = unsafe { Mmap::map(&f)? };
+                // Validate structure once at load, not per query.
+                TrigramIndex::open(&mmap[..]).with_context(|| format!("segment {name}"))?;
+                segments.push(mmap);
             }
         }
         let mut content: HashMap<String, Mmap> = HashMap::new();
@@ -77,6 +80,16 @@ impl Searcher {
             }
         }
         let store = Store::open(&gen_dir.join("index.sqlite"))?;
+        let fmt: u32 = store
+            .get_meta("format")?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if fmt != crate::pipeline::INDEX_FORMAT {
+            anyhow::bail!(
+                "index format {fmt} is not supported (expected {}); rebuild with `xref index`",
+                crate::pipeline::INDEX_FORMAT
+            );
+        }
         let metas = store.all_files()?;
         let doc_to_file: HashMap<u32, i64> = metas.iter().map(|f| (f.doc_id, f.id)).collect();
         let files: HashMap<i64, FileMeta> = metas.into_iter().map(|f| (f.id, f)).collect();
@@ -150,7 +163,21 @@ impl Searcher {
             }
         }
         let constraint = Constraint::and(parts);
-        let candidate = self.eval_constraint(&constraint)?;
+        let mut candidate = self.eval_constraint(&constraint)?;
+        if !q.case_sensitive {
+            // Unicode simple case folding can match non-ASCII source
+            // characters (e.g. the Kelvin sign against a query "k"). The byte
+            // index folds ASCII only, so always verify non-ASCII files too:
+            // this is a provable superset, not a heuristic.
+            if let Some(set) = candidate.as_mut() {
+                set.extend(
+                    self.files
+                        .values()
+                        .filter(|f| !f.is_ascii)
+                        .map(|f| f.doc_id),
+                );
+            }
+        }
         let full_scan = candidate.is_none();
         let candidate_files = candidate
             .as_ref()
@@ -158,8 +185,11 @@ impl Searcher {
             .unwrap_or(self.files.len());
 
         // 3. File-level filters.
-        let file_res: Vec<Regex> = q.file_filters().map(compile_filter).collect();
-        let neg_res: Vec<Regex> = q.neg_paths().map(compile_filter).collect();
+        let file_res: Vec<Regex> = q
+            .file_filters()
+            .map(compile_filter)
+            .collect::<Result<_>>()?;
+        let neg_res: Vec<Regex> = q.neg_paths().map(compile_filter).collect::<Result<_>>()?;
         let langs: Vec<String> = q.langs().map(|s| s.to_lowercase()).collect();
 
         let mut ids: Vec<i64> = match candidate {
@@ -169,7 +199,12 @@ impl Searcher {
                 .collect(),
             None => self.files.keys().copied().collect(),
         };
-        ids.sort_unstable();
+        // Deterministic order independent of `limit`: file path, then id.
+        ids.sort_by(|a, b| {
+            let pa = self.files.get(a).map(|f| f.path.as_str()).unwrap_or("");
+            let pb = self.files.get(b).map(|f| f.path.as_str()).unwrap_or("");
+            pa.cmp(pb).then(a.cmp(b))
+        });
 
         // 4. Exact evaluation: a file must match the complete query (every
         //    pattern) before any hit is collected.
@@ -205,6 +240,9 @@ impl Searcher {
             }
             files_matched.insert(id);
 
+            // Collect and sort all hits of this file before applying the
+            // global limit, so search(N) is always a prefix of search(N+M).
+            let mut file_hits: Vec<SearchHit> = Vec::new();
             for re in &compiled {
                 for m in re.find_iter(&text).take(PER_FILE_MATCH_CAP) {
                     let start = m.start();
@@ -214,32 +252,38 @@ impl Searcher {
                     };
                     let line_no = line_idx as u32 + 1;
                     let line_start = line_starts[line_idx];
-                    let line_end = line_starts
-                        .get(line_idx + 1)
-                        .copied()
-                        .unwrap_or(text.len());
+                    let line_end = line_starts.get(line_idx + 1).copied().unwrap_or(text.len());
                     let line_text = text[line_start..line_end].trim_end_matches(['\n', '\r']);
                     let col = (start - line_start) as u32 + 1;
                     if !seen.insert((meta.path.clone(), line_no, col)) {
                         continue;
                     }
-                    hits.push(SearchHit {
+                    file_hits.push(SearchHit {
                         path: meta.path.clone(),
                         line: line_no,
                         col,
                         text: snippet(line_text, start - line_start, 200),
                         kind: "match".to_string(),
                     });
-                    if hits.len() >= limit {
-                        truncated = true;
-                        break 'files;
-                    }
+                }
+            }
+            file_hits.sort_by(|a, b| a.line.cmp(&b.line).then(a.col.cmp(&b.col)));
+            for h in file_hits {
+                hits.push(h);
+                if hits.len() >= limit {
+                    truncated = true;
+                    break 'files;
                 }
             }
         }
 
         // Group deterministically: path, then line.
-        hits.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)).then(a.col.cmp(&b.col)));
+        hits.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then(a.line.cmp(&b.line))
+                .then(a.col.cmp(&b.col))
+        });
 
         Ok(SearchOutcome {
             hits,
@@ -319,7 +363,11 @@ impl Searcher {
                     out.push(TreeEntry {
                         path,
                         is_dir,
-                        lang: if is_dir { None } else { Some(meta.lang.clone()) },
+                        lang: if is_dir {
+                            None
+                        } else {
+                            Some(meta.lang.clone())
+                        },
                     });
                 }
             }
@@ -387,7 +435,8 @@ fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
-fn line_starts(bytes: &[u8]) -> Vec<usize> {    let mut v = vec![0usize];
+fn line_starts(bytes: &[u8]) -> Vec<usize> {
+    let mut v = vec![0usize];
     for (i, b) in bytes.iter().enumerate() {
         if *b == b'\n' {
             v.push(i + 1);
@@ -396,11 +445,11 @@ fn line_starts(bytes: &[u8]) -> Vec<usize> {    let mut v = vec![0usize];
     v
 }
 
-fn compile_filter(s: &str) -> Regex {
+fn compile_filter(s: &str) -> Result<Regex> {
     RegexBuilder::new(s)
         .case_insensitive(true)
         .build()
-        .unwrap_or_else(|_| Regex::new(&regex::escape(s)).expect("escaped literal is valid"))
+        .with_context(|| format!("invalid path filter regex: {s}"))
 }
 
 /// Center a one-line snippet around `col` (byte offset in line).
@@ -450,8 +499,8 @@ mod tests {
     }
 
     #[test]
-    fn filter_falls_back_to_literal() {
-        let re = compile_filter("a(b");
-        assert!(re.is_match("xxa(bxx"));
+    fn invalid_path_filter_is_an_error() {
+        assert!(compile_filter("a(b").is_err());
+        assert!(compile_filter(r"\.h$").is_ok());
     }
 }

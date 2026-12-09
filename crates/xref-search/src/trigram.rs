@@ -94,7 +94,11 @@ impl IndexBuilder {
             p.dedup();
         }
         let n = grams.len() as u32;
-        let docs = if grams.is_empty() { 0 } else { self.max_doc + 1 };
+        let docs = if grams.is_empty() {
+            0
+        } else {
+            self.max_doc + 1
+        };
         let total: usize = grams.iter().map(|(_, p)| p.len()).sum();
 
         let mut buf = Vec::with_capacity(HEADER + grams.len() * ENTRY + total * 4);
@@ -303,10 +307,7 @@ pub fn required_literals(pattern: &str) -> RequiredLiterals {
     } else {
         let mut should = Vec::new();
         for b in &branches {
-            if let Some(f) = branch_fragments(b)
-                .into_iter()
-                .max_by_key(|f| f.len())
-            {
+            if let Some(f) = branch_fragments(b).into_iter().max_by_key(|f| f.len()) {
                 if !should.contains(&f) {
                     should.push(f);
                 }
@@ -420,7 +421,21 @@ fn branch_fragments(branch: &str) -> Vec<String> {
 fn is_literal_escape(c: char) -> bool {
     matches!(
         c,
-        '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' | '\\' | '/' | '-'
+        '.' | '*'
+            | '+'
+            | '?'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '|'
+            | '^'
+            | '$'
+            | '\\'
+            | '/'
+            | '-'
     )
 }
 
@@ -514,10 +529,7 @@ mod tests {
 
     #[test]
     fn literal_concat() {
-        assert_eq!(
-            required_literals("foo.*bar").must,
-            vec!["foo", "bar"]
-        );
+        assert_eq!(required_literals("foo.*bar").must, vec!["foo", "bar"]);
     }
 
     #[test]

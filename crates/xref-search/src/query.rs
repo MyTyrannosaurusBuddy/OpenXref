@@ -93,14 +93,28 @@ fn tokenize(input: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut in_quote = false;
     let mut in_regex = false;
+    let mut escaped = false;
     for c in input.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
         match c {
-            '"' => {
+            '\\' => {
+                cur.push(c);
+                escaped = true;
+            }
+            '"' if !in_regex => {
                 in_quote = !in_quote;
                 cur.push(c);
             }
-            '/' if !in_quote && cur.is_empty() => {
-                in_regex = !in_regex;
+            '/' if !in_quote && !in_regex && cur.is_empty() => {
+                in_regex = true;
+                cur.push(c);
+            }
+            '/' if !in_quote && in_regex => {
+                in_regex = false;
                 cur.push(c);
             }
             c if c.is_whitespace() && !in_quote && !in_regex => {
@@ -169,8 +183,9 @@ fn parse_token(tok: &str, q: &mut Query) {
 
     // /regex/
     if tok.len() >= 3 && tok.starts_with('/') && tok.ends_with('/') {
-        q.terms
-            .push(QueryTerm::Pattern(Pattern::Regex(tok[1..tok.len() - 1].to_string())));
+        q.terms.push(QueryTerm::Pattern(Pattern::Regex(
+            tok[1..tok.len() - 1].to_string(),
+        )));
         return;
     }
 
@@ -241,7 +256,10 @@ mod tests {
         assert_eq!(q.langs().collect::<Vec<_>>(), vec!["c++"]);
         assert_eq!(q.symbols().collect::<Vec<_>>(), vec!["main"]);
         assert_eq!(q.neg_paths().collect::<Vec<_>>(), vec!["test/"]);
-        assert_eq!(q.patterns().cloned().collect::<Vec<_>>(), vec![Pattern::Substring("hello".into())]);
+        assert_eq!(
+            q.patterns().cloned().collect::<Vec<_>>(),
+            vec![Pattern::Substring("hello".into())]
+        );
     }
 
     #[test]
@@ -261,5 +279,25 @@ mod tests {
     fn unmatched_quote_degrades_gracefully() {
         let q = parse_query("\"unterminated");
         assert_eq!(q.terms.len(), 1);
+    }
+
+    #[test]
+    fn regex_is_terminated_before_filters() {
+        let toks = tokenize("/foo.*/ lang:c");
+        assert_eq!(toks, vec!["/foo.*/", "lang:c"]);
+        let q = parse_query("/foo.*/ lang:c");
+        assert_eq!(q.langs().collect::<Vec<_>>(), vec!["c"]);
+    }
+
+    #[test]
+    fn escaped_slash_stays_in_regex() {
+        let toks = tokenize(r"/a\/b/ file:x");
+        assert_eq!(toks, vec![r"/a\/b/", "file:x"]);
+    }
+
+    #[test]
+    fn slash_inside_plain_token_is_not_a_regex_delimiter() {
+        let toks = tokenize("file:foo/bar baz");
+        assert_eq!(toks, vec!["file:foo/bar", "baz"]);
     }
 }

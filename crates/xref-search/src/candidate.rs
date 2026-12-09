@@ -137,10 +137,13 @@ mod tests {
     fn plain_literal_becomes_and_of_grams() {
         let c = literal(b"abcd");
         assert!(matches!(c, Constraint::And(_)));
-        assert_eq!(grams(&c), vec![
-            (b'a' as u32) | ((b'b' as u32) << 8) | ((b'c' as u32) << 16),
-            (b'b' as u32) | ((b'c' as u32) << 8) | ((b'd' as u32) << 16),
-        ]);
+        assert_eq!(
+            grams(&c),
+            vec![
+                (b'a' as u32) | ((b'b' as u32) << 8) | ((b'c' as u32) << 16),
+                (b'b' as u32) | ((b'c' as u32) << 8) | ((b'd' as u32) << 16),
+            ]
+        );
     }
 
     #[test]

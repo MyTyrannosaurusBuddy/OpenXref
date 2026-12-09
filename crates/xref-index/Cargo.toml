@@ -21,3 +21,7 @@ regex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[dev-dependencies.rusqlite]
+version = "0.43"
+features = ["bundled"]
