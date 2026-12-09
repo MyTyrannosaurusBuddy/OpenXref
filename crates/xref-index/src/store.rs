@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS symbols (
   container TEXT,
   signature TEXT,
   params    TEXT,
+  scope     TEXT,                 -- 无歧义编码的完整作用域路径
   origin    TEXT NOT NULL,
   UNIQUE(scheme, key)
 );
@@ -136,6 +137,7 @@ pub struct SymbolRow {
     pub line: u32,
     pub col: u32,
     pub container: Option<String>,
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -285,16 +287,18 @@ impl Store {
         container: Option<&str>,
         signature: Option<&str>,
         params: Option<&str>,
+        scope: Option<&str>,
         origin: &str,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO symbols(scheme,key,lang,name,kind,container,signature,params,origin)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+            "INSERT INTO symbols(scheme,key,lang,name,kind,container,signature,params,scope,origin)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(scheme,key) DO UPDATE SET
                container=COALESCE(symbols.container, excluded.container),
                signature=COALESCE(symbols.signature, excluded.signature),
-               params=COALESCE(symbols.params, excluded.params)",
-            params![scheme, key, lang, name, kind, container, signature, params, origin],
+               params=COALESCE(symbols.params, excluded.params),
+               scope=COALESCE(symbols.scope, excluded.scope)",
+            params![scheme, key, lang, name, kind, container, signature, params, scope, origin],
         )?;
         Ok(self.conn.query_row(
             "SELECT id FROM symbols WHERE scheme=?1 AND key=?2",
@@ -380,7 +384,7 @@ impl Store {
     /// All symbol definition locations, indexed by name.
     pub fn symbols_by_name(&self) -> Result<HashMap<String, Vec<SymbolRow>>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, s.container
+            "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, s.container, s.scope
              FROM symbols s JOIN symbol_locations l ON l.symbol_id = s.id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -392,6 +396,7 @@ impl Store {
                 line: r.get(4)?,
                 col: r.get(5)?,
                 container: r.get(6)?,
+                scope: r.get(7)?,
             })
         })?;
         let mut map: HashMap<String, Vec<SymbolRow>> = HashMap::new();
@@ -1060,6 +1065,7 @@ mod tests {
                 None,
                 Some("int f()"),
                 None,
+                None,
                 "tree-sitter",
             )
             .unwrap();
@@ -1070,6 +1076,7 @@ mod tests {
                 "c",
                 "f",
                 "function",
+                None,
                 None,
                 None,
                 None,
@@ -1108,6 +1115,7 @@ mod tests {
                 "c",
                 "f",
                 "function",
+                None,
                 None,
                 None,
                 None,

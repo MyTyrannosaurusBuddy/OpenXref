@@ -76,15 +76,29 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     let merged = merge_declarations(store, &include_map)?;
     let symbols_by_name = store.symbols_by_name()?;
 
-    // Backfill enclosing_symbol_id from the recorded scope path: exact
-    // innermost container+name match only. Ambiguous scopes stay NULL; it is
-    // never inferred from the nearest line.
-    let mut sym_index: ScopeIndex = HashMap::new();
+    // Backfill enclosing_symbol_id from the recorded scope path: the symbol
+    // whose own full path (scope + name) equals the enclosing path. Ambiguous
+    // paths stay NULL; never inferred from the nearest line.
+    let mut sym_by_scope_name: ScopeIndex = HashMap::new();
+    let mut sym_by_path: HashMap<i64, HashMap<String, Vec<i64>>> = HashMap::new();
     for c in symbols_by_name.values().flatten() {
-        sym_index
+        sym_by_scope_name
             .entry(c.file_id)
             .or_default()
-            .entry((c.container.clone(), c.name.clone()))
+            .entry((c.scope.clone(), c.name.clone()))
+            .or_default()
+            .push(c.id);
+        let mut segs = c
+            .scope
+            .as_deref()
+            .and_then(xref_parse::parsed::decode_scope)
+            .unwrap_or_default();
+        segs.push(c.name.clone());
+        let enc = xref_parse::parsed::encode_scope(&segs);
+        sym_by_path
+            .entry(c.file_id)
+            .or_default()
+            .entry(enc)
             .or_default()
             .push(c.id);
     }
@@ -93,21 +107,7 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         let Some(enc) = &r.enclosing_key else {
             continue;
         };
-        let Some(segs) = xref_parse::parsed::decode_scope(enc) else {
-            continue;
-        };
-        let Some(name) = segs.last() else {
-            continue;
-        };
-        let container = if segs.len() >= 2 {
-            Some(segs[segs.len() - 2].clone())
-        } else {
-            None
-        };
-        if let Some(ids) = sym_index
-            .get(&r.file_id)
-            .and_then(|m| m.get(&(container, name.clone())))
-        {
+        if let Some(ids) = sym_by_path.get(&r.file_id).and_then(|m| m.get(enc)) {
             let uniq: HashSet<i64> = ids.iter().copied().collect();
             if uniq.len() == 1 {
                 if let Some(id) = uniq.into_iter().next() {
@@ -160,7 +160,21 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
 
         // Short-circuiting evidence search: strongest evidence first.
         let mut scored: Vec<(i32, u32, i64)> = Vec::new();
-        collect_from_file(&mut scored, &by_file, r.file_id, &r.name, r.line, 101);
+        // 1a. Same file and same full enclosing scope: shadowing wins.
+        if let Some(enc) = &r.enclosing_key {
+            if let Some(ids) = sym_by_scope_name
+                .get(&r.file_id)
+                .and_then(|m| m.get(&(Some(enc.clone()), r.name.clone())))
+            {
+                for id in ids {
+                    scored.push((131, 0, *id));
+                }
+            }
+        }
+        // 1b. Same file.
+        if scored.is_empty() {
+            collect_from_file(&mut scored, &by_file, r.file_id, &r.name, r.line, 101);
+        }
         if scored.is_empty() {
             for fid in reachable.iter() {
                 collect_from_file(&mut scored, &by_file, *fid, &r.name, r.line, 51);
@@ -472,6 +486,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 "tree-sitter",
             )
             .unwrap();
@@ -485,6 +500,7 @@ mod tests {
                 "c",
                 "helper",
                 "function",
+                None,
                 None,
                 None,
                 None,
@@ -539,6 +555,7 @@ mod tests {
                 "c",
                 "helper",
                 "function",
+                None,
                 None,
                 None,
                 None,

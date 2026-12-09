@@ -632,17 +632,17 @@ fn enclosing_symbol_is_backfilled_from_scope() {
     let (_root, _idx, s) =
         indexed(&[("a.c", "int outer(void) { int inner = 1; return inner; }\n")]);
     let conn = s.store().conn();
-    let (enclosing, outer_id): (Option<i64>, i64) = conn
+    let (enclosing, outer_id, enc): (Option<i64>, i64, Option<String>) = conn
         .query_row(
-            "SELECT r.enclosing_symbol_id, s.id FROM refs r
+            "SELECT r.enclosing_symbol_id, s.id, r.enclosing_key FROM refs r
              JOIN files f ON f.id=r.file_id
              JOIN symbols s ON s.name='outer'
              WHERE f.path='a.c' AND r.name='inner' LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(enclosing, Some(outer_id));
+    assert_eq!(enclosing, Some(outer_id), "enclosing_key={enc:?}");
 }
 
 #[test]
@@ -689,6 +689,50 @@ fn dynamic_member_access_is_unsupported() {
         )
         .unwrap();
     assert_eq!(n, 0);
+}
+
+#[test]
+fn python_local_shadowing_resolves_to_the_local() {
+    let src = "value = 1\ndef f():\n    value = 2\n    return value\n";
+    let (_root, _idx, s) = indexed(&[("m.py", src)]);
+    let (fid, line, col) = ref_pos(&s, "m.py", "value");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "targets: {:?}", x.targets);
+    let local_id: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE name='value' AND container='f'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        x.targets[0].symbol_id, local_id,
+        "must resolve to the local definition, not the global"
+    );
+}
+
+#[test]
+fn python_parameter_shadowing_resolves_to_the_parameter() {
+    let src = "value = 1\ndef g(value):\n    return value\n";
+    let (_root, _idx, s) = indexed(&[("m.py", src)]);
+    let (fid, line, col) = ref_pos(&s, "m.py", "value");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "targets: {:?}", x.targets);
+    let param_id: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE name='value' AND container='g'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        x.targets[0].symbol_id, param_id,
+        "must resolve to the parameter"
+    );
 }
 
 #[test]
