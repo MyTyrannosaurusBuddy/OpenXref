@@ -240,6 +240,9 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
     let doc_to_file: HashMap<u32, i64> = metas.iter().map(|f| (f.doc_id, f.id)).collect();
     let files: HashMap<i64, FileMeta> = metas.into_iter().map(|f| (f.id, f)).collect();
     for meta in files.values() {
+        if meta.content_length == 0 {
+            continue; // empty file: no bytes to validate
+        }
         let pack = content.get(&meta.content_pack).with_context(|| {
             format!(
                 "missing content pack '{}' for {}",
@@ -551,6 +554,9 @@ impl Searcher {
     }
 
     fn content_bytes(&self, meta: &FileMeta) -> Option<&[u8]> {
+        if meta.content_length == 0 {
+            return Some(&[]);
+        }
         let pack = self.snapshot.content.get(&meta.content_pack)?;
         let start = meta.content_offset as usize;
         let end = start.checked_add(meta.content_length as usize)?;

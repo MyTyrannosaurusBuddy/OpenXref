@@ -24,6 +24,15 @@ use crate::facts::{FactsCache, FactsStats};
 use crate::resolver::{self, ResolveReport};
 use crate::store::{FileInsert, Store};
 
+/// Optional stage timing: set XREF_TIMING=1 to print per-stage durations.
+macro_rules! mark {
+    ($label:expr, $t:expr) => {
+        if std::env::var_os("XREF_TIMING").is_some() {
+            eprintln!("[timing] {:>8} {:?}", $label, $t.elapsed());
+        }
+    };
+}
+
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
 pub const INDEX_FORMAT: u32 = 7;
 
@@ -71,6 +80,7 @@ struct FileInput {
     mtime: i64,
     is_ascii: bool,
     hash: String,
+    content_pack: String,
     content_offset: u64,
     content_length: u64,
 }
@@ -92,6 +102,7 @@ pub(crate) struct CapturedTree {
     content_name: &'static str,
     inputs: Vec<FileInput>,
     discovered_count: usize,
+    written_bytes: u64,
     parent: Option<ParentState>,
     started: Instant,
 }
@@ -100,8 +111,19 @@ pub(crate) struct CapturedTree {
 struct ParentState {
     segments: Vec<serde_json::Value>,
     doc_states: HashMap<u32, crate::segments::DocState>,
-    /// path -> (content hash, doc id)
-    files: HashMap<String, (String, u32)>,
+    /// path -> previous file facts (hash, id, content location)
+    files: HashMap<String, ParentFile>,
+    /// Raw content pack entries of the previous manifest.
+    content_packs: Vec<serde_json::Value>,
+}
+
+/// A file as recorded by the previous generation.
+struct ParentFile {
+    hash: String,
+    doc_id: u32,
+    pack: String,
+    offset: u64,
+    length: u64,
 }
 
 /// Phase 1: read every file exactly once into the content pack.
@@ -126,16 +148,19 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
 
     // 2. Capture each file exactly once into the immutable content pack.
     let content_name = "content.bin";
-    let inputs = capture_files(
+    let (inputs, written_bytes) = capture_files(
         &root,
         &discovered,
         opts.max_file_size,
         &gen_dir.join(content_name),
         &opts.out_dir,
+        &gen_id,
+        parent.as_ref(),
     )?;
     if inputs.is_empty() {
         anyhow::bail!("no indexable files under {}", root.display());
     }
+    mark!("capture", started);
     Ok(CapturedTree {
         root,
         out_dir: opts.out_dir.clone(),
@@ -144,6 +169,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         content_name,
         inputs,
         discovered_count,
+        written_bytes,
         parent,
         started,
     })
@@ -159,13 +185,49 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         content_name,
         inputs,
         discovered_count,
+        written_bytes,
         parent,
         started,
     } = tree;
     let content_path = gen_dir.join(content_name);
     let content_file = fs::File::open(&content_path)?;
-    let content = unsafe { Mmap::map(&content_file)? };
-    let content_bytes = content.len() as u64;
+    let content_bytes = content_file.metadata()?.len();
+    let t = Instant::now();
+    // Logical pack id -> bytes. The local pack may be empty when every file
+    // is unchanged; parent packs are opened read-only from their generation.
+    let mut pack_maps: HashMap<String, Mmap> = HashMap::new();
+    if content_bytes > 0 {
+        pack_maps.insert(gen_id.clone(), unsafe { Mmap::map(&content_file)? });
+    }
+    if let Some(p) = &parent {
+        for inp in &inputs {
+            if inp.content_length == 0 || pack_maps.contains_key(&inp.content_pack) {
+                continue;
+            }
+            let entry = p
+                .content_packs
+                .iter()
+                .find(|v| v["id"].as_str() == Some(inp.content_pack.as_str()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing parent content pack {} (available: {:?})",
+                        inp.content_pack,
+                        p.content_packs
+                            .iter()
+                            .filter_map(|v| v["id"].as_str())
+                            .collect::<Vec<_>>()
+                    )
+                })?;
+            let gen = entry["generation"].as_str().unwrap_or_default();
+            let file = entry["file"].as_str().unwrap_or_default();
+            anyhow::ensure!(
+                crate::segments::is_safe_component(gen) && crate::segments::is_safe_component(file),
+                "unsafe content pack reference"
+            );
+            let f = fs::File::open(out_dir.join("generations").join(gen).join(file))?;
+            pack_maps.insert(inp.content_pack.clone(), unsafe { Mmap::map(&f)? });
+        }
+    }
 
     // 3. Hash + parse from the pack (single source of bytes). Parse facts are
     //    cached by content hash + language + schema/extractor versions, so
@@ -177,7 +239,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         .par_iter()
         .map(|inp| {
             use std::sync::atomic::Ordering;
-            let bytes = pack_range(&content, inp);
+            let bytes = pack_range(pack_maps.get(&inp.content_pack), inp);
             // The hash was computed from the same captured bytes.
             let hash = inp.hash.clone();
             debug_assert_eq!(hash, blake3::hash(bytes).to_hex().to_string());
@@ -217,6 +279,9 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         .filter(|w| w.parsed.lang.map(|l| l.is_parsed()).unwrap_or(false))
         .count();
     let include_count: usize = works.iter().map(|w| w.parsed.includes.len()).sum();
+    mark!("parse", t);
+
+    let t = Instant::now();
 
     // 4. Write metadata and the symbol graph.
     let db_path = gen_dir.join("index.sqlite");
@@ -236,7 +301,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             mtime: inp.mtime,
             hash: &work.hash,
             is_ascii: inp.is_ascii,
-            content_pack: content_name,
+            content_pack: &inp.content_pack,
             content_offset: inp.content_offset,
             content_length: inp.content_length,
         })?;
@@ -302,12 +367,16 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         }
     }
     store.commit()?;
+    mark!("store", t);
 
     // 5. Name resolution (L1).
+    let t = Instant::now();
     let resolve = resolver::resolve(&mut store)?;
+    mark!("resolve", t);
 
     // 6. Trigram segments: append a delta for changed docs, or compact to one
     //    base holding the full current content.
+    let t = Instant::now();
     let new_seq = parent
         .as_ref()
         .map(|p| {
@@ -330,7 +399,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             .filter(|i| {
                 p.files
                     .get(&i.rel)
-                    .map(|(h, _)| h != &i.hash)
+                    .map(|pf| pf.hash != i.hash)
                     .unwrap_or(true)
             })
             .map(|i| i.doc_id)
@@ -343,7 +412,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             p.files
                 .iter()
                 .filter(|(path, _)| !current_paths.contains(path.as_str()))
-                .map(|(_, (_, doc))| *doc)
+                .map(|(_, pf)| pf.doc_id)
                 .collect()
         }
     };
@@ -383,7 +452,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     let mut docs_in_segment = 0usize;
     for inp in &inputs {
         if compact || changed.contains(&inp.doc_id) {
-            let bytes = pack_range(&content, inp);
+            let bytes = pack_range(pack_maps.get(&inp.content_pack), inp);
             let text = std::str::from_utf8(bytes).unwrap_or("");
             builder.add_doc(inp.doc_id, text);
             docs_in_segment += 1;
@@ -410,6 +479,8 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     }));
 
     let (files, symbols, refs) = store.counts()?;
+    mark!("trigram", t);
+    let t = Instant::now();
 
     // 7. Validate and publish: checkpoint/close SQLite, self-check every
     //    artifact, then atomically swap CURRENT.
@@ -417,17 +488,54 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         .conn()
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     drop(store);
-    drop(content);
+    drop(pack_maps);
 
-    anyhow::ensure!(
-        content_bytes
-            == inputs
-                .last()
-                .map(|i| i.content_offset + i.content_length)
-                .unwrap_or(0),
-        "content pack size mismatch"
-    );
+    anyhow::ensure!(content_bytes == written_bytes, "content pack size mismatch");
     TrigramIndex::open(&segment).context("trigram segment self-check")?;
+
+    // Content packs referenced by this generation: the local pack for
+    // changed/new files plus any parent pack still referenced by unchanged
+    // ones. Packs are immutable, so old entries are copied verbatim.
+    let mut packs: Vec<serde_json::Value> = Vec::new();
+    let mut seen_packs: HashSet<String> = HashSet::new();
+    for inp in &inputs {
+        if inp.content_length == 0 {
+            // Nothing to read: no pack needs to exist for it.
+            continue;
+        }
+        if !seen_packs.insert(inp.content_pack.clone()) {
+            continue;
+        }
+        if inp.content_pack == gen_id {
+            packs.push(serde_json::json!({
+                "id": &inp.content_pack,
+                "file": content_name,
+                "generation": &gen_id,
+                "bytes": content_bytes,
+            }));
+        } else {
+            let entry = parent.as_ref().and_then(|p| {
+                p.content_packs
+                    .iter()
+                    .find(|v| v["id"].as_str() == Some(inp.content_pack.as_str()))
+            });
+            match entry {
+                Some(v) => packs.push(v.clone()),
+                None => anyhow::bail!(
+                    "missing parent content pack {} (available: {:?})",
+                    inp.content_pack,
+                    parent
+                        .as_ref()
+                        .map(|p| p
+                            .content_packs
+                            .iter()
+                            .filter_map(|v| v["id"].as_str())
+                            .collect::<Vec<_>>())
+                        .unwrap_or_default()
+                ),
+            }
+        }
+    }
 
     let manifest = serde_json::json!({
         "format": INDEX_FORMAT,
@@ -441,7 +549,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         "doc_states": doc_states.values().collect::<Vec<_>>(),
         "content": {
             "default": content_name,
-            "packs": [{ "id": content_name, "file": content_name, "generation": &gen_id, "bytes": content_bytes }],
+            "packs": packs,
         },
     });
     let manifest_path = gen_dir.join("manifest.json");
@@ -457,6 +565,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     fs::rename(&tmp, out_dir.join("CURRENT")).context("publish CURRENT (atomic rename)")?;
 
     let elapsed_ms = started.elapsed().as_millis();
+    mark!("publish", t);
     Ok(IndexReport {
         generation: gen_id,
         files: inputs.len(),
@@ -472,18 +581,22 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     })
 }
 
-/// Read each file once, write it into the content pack and remember its range.
+/// Read each file once. Unchanged files reuse the parent generation's content
+/// pack range; changed or new files are appended to this generation's pack.
+/// Returns the inputs plus the number of bytes written to this pack.
 fn capture_files(
     root: &Path,
     discovered: &[PathBuf],
     max_size: u64,
     pack_path: &Path,
     index_root: &Path,
-) -> Result<Vec<FileInput>> {
+    gen_id: &str,
+    parent: Option<&ParentState>,
+) -> Result<(Vec<FileInput>, u64)> {
     use std::io::Write;
     let mut writer = std::io::BufWriter::new(fs::File::create(pack_path)?);
     let mut inputs = Vec::new();
-    let mut offset: u64 = 0;
+    let mut written: u64 = 0;
     // Stable doc ids across generations; the allocator is its own SQLite
     // database, so unpublished allocations are harmless holes.
     let mut docids = DocIdAllocator::open(index_root)?;
@@ -511,7 +624,18 @@ fn capture_files(
         let Some(rel) = xref_core::path::normalize_path(root, abs) else {
             continue;
         };
-        writer.write_all(&bytes)?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        // Reuse the parent range when the content is byte-identical.
+        let (content_pack, content_offset, content_length) =
+            match parent.and_then(|p| p.files.get(&rel)) {
+                Some(pf) if pf.hash == hash => (pf.pack.clone(), pf.offset, pf.length),
+                _ => {
+                    writer.write_all(&bytes)?;
+                    let off = written;
+                    written += bytes.len() as u64;
+                    (gen_id.to_string(), off, bytes.len() as u64)
+                }
+            };
         let mtime = meta
             .modified()
             .ok()
@@ -522,24 +646,24 @@ fn capture_files(
             lang: detect(Path::new(&rel)),
             repo: crate::repo::project_for(&projects, &rel).map(|s| s.to_string()),
             doc_id: docids.allocate(&rel)?,
-            hash: blake3::hash(&bytes).to_hex().to_string(),
+            hash,
             rel,
             // Actual captured length, not meta.len(): the file may change
             // between metadata() and read().
             size: bytes.len() as u64,
             mtime,
             is_ascii: bytes.is_ascii(),
-            content_offset: offset,
-            content_length: bytes.len() as u64,
+            content_pack,
+            content_offset,
+            content_length,
         });
-        offset += bytes.len() as u64;
     }
     writer.flush()?;
     let f = writer
         .into_inner()
         .map_err(|e| anyhow::anyhow!("flush content pack: {e}"))?;
     f.sync_all()?;
-    Ok(inputs)
+    Ok((inputs, written))
 }
 
 /// Read the previous generation's segments, doc states and file hashes.
@@ -552,14 +676,20 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(gen_dir.join("manifest.json"))?)?;
     let store = Store::open(&gen_dir.join("index.sqlite"))?;
-    let mut files: HashMap<String, (String, u32)> = HashMap::new();
-    let mut stmt = store
-        .conn()
-        .prepare("SELECT path, hash, doc_id FROM files")?;
+    let mut files: HashMap<String, ParentFile> = HashMap::new();
+    let mut stmt = store.conn().prepare(
+        "SELECT path, hash, doc_id, content_pack, content_offset, content_length FROM files",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            (r.get::<_, String>(1)?, r.get::<_, u32>(2)?),
+            ParentFile {
+                hash: r.get(1)?,
+                doc_id: r.get(2)?,
+                pack: r.get(3)?,
+                offset: r.get::<_, i64>(4)? as u64,
+                length: r.get::<_, i64>(5)? as u64,
+            },
         ))
     })?;
     for row in rows {
@@ -571,14 +701,24 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
     // must fail the build instead of being copied forward.
     crate::segments::segment_refs(&manifest, &current)?;
     let doc_states = crate::segments::doc_states(&manifest)?;
+    let content_packs = manifest["content"]["packs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     Ok(Some(ParentState {
         segments,
         doc_states,
         files,
+        content_packs,
     }))
 }
 
-fn pack_range<'a>(pack: &'a [u8], inp: &FileInput) -> &'a [u8] {
+fn pack_range<'a>(pack: Option<&'a Mmap>, inp: &FileInput) -> &'a [u8] {
+    // Empty files have no bytes to read and may reference no mapped pack.
+    if inp.content_length == 0 {
+        return &[];
+    }
+    let pack = pack.expect("content pack must be loaded for a non-empty range");
     let start = inp.content_offset as usize;
     let end = start + inp.content_length as usize;
     &pack[start..end]

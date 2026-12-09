@@ -1137,7 +1137,8 @@ fn incremental_matches_full_rebuild() {
     let full = tempfile::tempdir().unwrap();
 
     let check = |label: &str| {
-        build_index(&IndexOptions::new(root.path(), inc.path())).unwrap();
+        build_index(&IndexOptions::new(root.path(), inc.path()))
+            .unwrap_or_else(|e| panic!("incremental build failed at {label}: {e:#}"));
         // A true full rebuild: wipe every generation and the id allocator.
         std::fs::remove_dir_all(full.path()).unwrap();
         std::fs::create_dir_all(full.path()).unwrap();
@@ -1271,6 +1272,84 @@ fn manifest_stats(idx: &Path) -> (usize, usize) {
         seg.matches("\"name\"").count(),
         st.matches("\"doc_id\"").count(),
     )
+}
+
+#[test]
+fn content_packs_are_reused_across_generations() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    write(root.path(), "b.c", "int b(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen1 = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    write(root.path(), "a.c", "int a(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen2 = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(gen1, gen2);
+
+    fn pack_of(s: &Searcher, path: &str) -> String {
+        s.store()
+            .conn()
+            .query_row(
+                "SELECT content_pack FROM files WHERE path=?1",
+                rusqlite::params![path],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+    {
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        assert_eq!(pack_of(&s, "a.c"), gen2, "changed file uses the new pack");
+        assert_eq!(
+            pack_of(&s, "b.c"),
+            gen1,
+            "unchanged file reuses the parent pack"
+        );
+        assert!(String::from_utf8(s.read_file("b.c").unwrap())
+            .unwrap()
+            .contains("int b"));
+    }
+
+    // Renaming rewrites the pack for the new path (no CAS promise).
+    fs::rename(root.path().join("b.c"), root.path().join("d.c")).unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen3 = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    {
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        assert_eq!(pack_of(&s, "d.c"), gen3);
+    }
+
+    // Deleting a file does not reclaim the old pack (M4 keeps generations).
+    fs::remove_file(root.path().join("d.c")).unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(idx
+        .path()
+        .join("generations")
+        .join(&gen1)
+        .join("content.bin")
+        .exists());
+
+    // Even after a compaction, older reused pack ranges stay readable.
+    for i in 0..12 {
+        write(
+            root.path(),
+            "a.c",
+            &format!("int a(void) {{ return {}; }}\n", 10 + i),
+        );
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    }
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert!(s.read_file("a.c").is_ok());
 }
 
 #[test]
