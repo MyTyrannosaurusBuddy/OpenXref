@@ -5,6 +5,7 @@
 //! content pack. Hashing, parsing and trigram extraction all read that pack,
 //! so a file changing during the build cannot mix versions.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -24,7 +25,7 @@ use crate::resolver::{self, ResolveReport};
 use crate::store::{FileInsert, Store};
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 6;
+pub const INDEX_FORMAT: u32 = 7;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -69,6 +70,7 @@ struct FileInput {
     size: u64,
     mtime: i64,
     is_ascii: bool,
+    hash: String,
     content_offset: u64,
     content_length: u64,
 }
@@ -90,7 +92,16 @@ pub(crate) struct CapturedTree {
     content_name: &'static str,
     inputs: Vec<FileInput>,
     discovered_count: usize,
+    parent: Option<ParentState>,
     started: Instant,
+}
+
+/// State inherited from the previous generation.
+struct ParentState {
+    segments: Vec<serde_json::Value>,
+    doc_states: HashMap<u32, crate::segments::DocState>,
+    /// path -> (content hash, doc id)
+    files: HashMap<String, (String, u32)>,
 }
 
 /// Phase 1: read every file exactly once into the content pack.
@@ -104,6 +115,10 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     // 1. Discover files.
     let discovered = discover_files(&root, opts.max_file_size)?;
     let discovered_count = discovered.len();
+
+    // Everything the next generation inherits: old segments, doc states and
+    // the previous path -> hash mapping.
+    let parent = load_parent(&opts.out_dir)?;
 
     let gen_id = format!("gen-{}", now_ms());
     let gen_dir = opts.out_dir.join("generations").join(&gen_id);
@@ -129,6 +144,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         content_name,
         inputs,
         discovered_count,
+        parent,
         started,
     })
 }
@@ -143,6 +159,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         content_name,
         inputs,
         discovered_count,
+        parent,
         started,
     } = tree;
     let content_path = gen_dir.join(content_name);
@@ -161,7 +178,9 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         .map(|inp| {
             use std::sync::atomic::Ordering;
             let bytes = pack_range(&content, inp);
-            let hash = blake3::hash(bytes).to_hex().to_string();
+            // The hash was computed from the same captured bytes.
+            let hash = inp.hash.clone();
+            debug_assert_eq!(hash, blake3::hash(bytes).to_hex().to_string());
             let parsed = if inp.lang.is_parsed() {
                 let key = FactsCache::key(inp.lang, &hash);
                 match cache.get(&key) {
@@ -287,17 +306,106 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     // 5. Name resolution (L1).
     let resolve = resolver::resolve(&mut store)?;
 
-    // 6. Trigram segment from the pack (same bytes as parse/hash).
+    // 6. Trigram segments: append a delta for changed docs, or compact to one
+    //    base holding the full current content.
+    let new_seq = parent
+        .as_ref()
+        .map(|p| {
+            p.segments
+                .iter()
+                .filter_map(|s| s["seq"].as_u64())
+                .max()
+                .unwrap_or(0) as u32
+                + 1
+        })
+        .unwrap_or(0);
+    let compact = match &parent {
+        Some(p) => p.segments.len() + 1 > crate::segments::MAX_SEGMENTS,
+        None => true,
+    };
+    let changed: HashSet<u32> = match &parent {
+        None => inputs.iter().map(|i| i.doc_id).collect(),
+        Some(p) => inputs
+            .iter()
+            .filter(|i| {
+                p.files
+                    .get(&i.rel)
+                    .map(|(h, _)| h != &i.hash)
+                    .unwrap_or(true)
+            })
+            .map(|i| i.doc_id)
+            .collect(),
+    };
+    let deleted: Vec<u32> = match &parent {
+        None => Vec::new(),
+        Some(p) => {
+            let current_paths: HashSet<&str> = inputs.iter().map(|i| i.rel.as_str()).collect();
+            p.files
+                .iter()
+                .filter(|(path, _)| !current_paths.contains(path.as_str()))
+                .map(|(_, (_, doc))| *doc)
+                .collect()
+        }
+    };
+
+    // A changed or deleted doc leaves a state for this generation; unchanged
+    // docs keep none and stay served by older segments.
+    let mut doc_states = parent
+        .as_ref()
+        .map(|p| p.doc_states.clone())
+        .unwrap_or_default();
+    if compact {
+        doc_states.clear();
+    } else {
+        for d in &changed {
+            doc_states.insert(
+                *d,
+                crate::segments::DocState {
+                    doc_id: *d,
+                    replaced_below_seq: new_seq,
+                    deleted: false,
+                },
+            );
+        }
+        for d in &deleted {
+            doc_states.insert(
+                *d,
+                crate::segments::DocState {
+                    doc_id: *d,
+                    replaced_below_seq: new_seq,
+                    deleted: true,
+                },
+            );
+        }
+    }
+
     let mut builder = IndexBuilder::new();
     for inp in &inputs {
-        let bytes = pack_range(&content, inp);
-        let text = std::str::from_utf8(bytes).unwrap_or("");
-        builder.add_doc(inp.doc_id, text);
+        if compact || changed.contains(&inp.doc_id) {
+            let bytes = pack_range(&content, inp);
+            let text = std::str::from_utf8(bytes).unwrap_or("");
+            builder.add_doc(inp.doc_id, text);
+        }
     }
     let segment = builder.build();
-    let seg_name = "seg-0000.xtg";
-    fs::write(gen_dir.join(seg_name), &segment)?;
+    let seg_name = format!("seg-{new_seq}.xtg");
+    fs::write(gen_dir.join(&seg_name), &segment)?;
     let trigram_bytes = segment.len() as u64;
+
+    let mut segment_list: Vec<serde_json::Value> = if compact {
+        Vec::new()
+    } else {
+        parent
+            .as_ref()
+            .map(|p| p.segments.clone())
+            .unwrap_or_default()
+    };
+    segment_list.push(serde_json::json!({
+        "name": seg_name,
+        "seq": new_seq,
+        "generation": &gen_id,
+        "docs": inputs.len(),
+    }));
 
     let (files, symbols, refs) = store.counts()?;
 
@@ -321,16 +429,17 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
 
     let manifest = serde_json::json!({
         "format": INDEX_FORMAT,
-        "generation": gen_id,
+        "generation": &gen_id,
         "created_ms": now_ms(),
         "root": root.display().to_string(),
         "files": files,
         "symbols": symbols,
         "refs": refs,
-        "segments": [{ "name": seg_name, "docs": files }],
+        "segments": segment_list,
+        "doc_states": doc_states.values().collect::<Vec<_>>(),
         "content": {
             "default": content_name,
-            "packs": [{ "id": content_name, "file": content_name, "bytes": content_bytes }],
+            "packs": [{ "id": content_name, "file": content_name, "generation": &gen_id, "bytes": content_bytes }],
         },
     });
     let manifest_path = gen_dir.join("manifest.json");
@@ -411,6 +520,7 @@ fn capture_files(
             lang: detect(Path::new(&rel)),
             repo: crate::repo::project_for(&projects, &rel).map(|s| s.to_string()),
             doc_id: docids.allocate(&rel)?,
+            hash: blake3::hash(&bytes).to_hex().to_string(),
             rel,
             // Actual captured length, not meta.len(): the file may change
             // between metadata() and read().
@@ -428,6 +538,45 @@ fn capture_files(
         .map_err(|e| anyhow::anyhow!("flush content pack: {e}"))?;
     f.sync_all()?;
     Ok(inputs)
+}
+
+/// Read the previous generation's segments, doc states and file hashes.
+fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
+    let current = match fs::read_to_string(out_dir.join("CURRENT")) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => return Ok(None),
+    };
+    let gen_dir = out_dir.join("generations").join(&current);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(gen_dir.join("manifest.json"))?)?;
+    let store = Store::open(&gen_dir.join("index.sqlite"))?;
+    let mut files: HashMap<String, (String, u32)> = HashMap::new();
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT path, hash, doc_id FROM files")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            (r.get::<_, String>(1)?, r.get::<_, u32>(2)?),
+        ))
+    })?;
+    for row in rows {
+        let (path, v) = row?;
+        files.insert(path, v);
+    }
+    let segments = manifest["segments"].as_array().cloned().unwrap_or_default();
+    let mut doc_states: HashMap<u32, crate::segments::DocState> = HashMap::new();
+    if let Some(arr) = manifest["doc_states"].as_array() {
+        for st in arr {
+            let ds: crate::segments::DocState = serde_json::from_value(st.clone())?;
+            doc_states.insert(ds.doc_id, ds);
+        }
+    }
+    Ok(Some(ParentState {
+        segments,
+        doc_states,
+        files,
+    }))
 }
 
 fn pack_range<'a>(pack: &'a [u8], inp: &FileInput) -> &'a [u8] {

@@ -958,6 +958,150 @@ fn rebuild_keeps_search_and_xref_results_equivalent() {
     assert!(!before.1 .1.is_empty());
 }
 
+// ---------------------------------------------------------------------------
+// M4: incremental builds must be equivalent to a full rebuild
+// ---------------------------------------------------------------------------
+
+fn search_dump(s: &Searcher) -> Vec<String> {
+    let mut out = Vec::new();
+    for q in [
+        "int",
+        "needle",
+        "foo",
+        "helper",
+        r"/int\s+\w+\(",
+        "file:a.c int",
+    ] {
+        let res = s.search(&parse_query(q), 1000).unwrap();
+        out.push(format!("Q {q}"));
+        out.extend(
+            res.hits
+                .iter()
+                .map(|h| format!("{}:{}:{}", h.path, h.line, h.col)),
+        );
+    }
+    out
+}
+
+fn xref_dump(s: &Searcher) -> Vec<String> {
+    let conn = s.store().conn();
+    let mut out = Vec::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.path, r.line, r.col, r.name, r.resolution_status
+             FROM refs r JOIN files f ON f.id=r.file_id
+             ORDER BY f.path, r.line, r.col, r.name",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(format!(
+                "R {}:{}:{} {} {}",
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?
+            ))
+        })
+        .unwrap();
+    for row in rows {
+        out.push(row.unwrap());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.path, r.line, r.col, s.name, f2.path, l2.line, l2.role
+             FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id
+             JOIN files f ON f.id=r.file_id
+             JOIN symbols s ON s.id=t.symbol_id
+             JOIN symbol_locations l2 ON l2.id = (
+                 SELECT x.id FROM symbol_locations x WHERE x.symbol_id=s.id
+                 ORDER BY CASE x.role WHEN 'definition' THEN 0 ELSE 1 END, x.id LIMIT 1)
+             JOIN files f2 ON f2.id=l2.file_id
+             ORDER BY f.path, r.line, r.col, s.name, f2.path, l2.line",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(format!(
+                "T {}:{}:{} -> {} @ {}:{} {}",
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?
+            ))
+        })
+        .unwrap();
+    for row in rows {
+        out.push(row.unwrap());
+    }
+    out
+}
+
+#[test]
+fn incremental_matches_full_rebuild() {
+    let root = tempfile::tempdir().unwrap();
+    let inc = tempfile::tempdir().unwrap();
+    let full = tempfile::tempdir().unwrap();
+
+    let check = |label: &str| {
+        build_index(&IndexOptions::new(root.path(), inc.path())).unwrap();
+        // A true full rebuild: wipe every generation and the id allocator.
+        std::fs::remove_dir_all(full.path()).unwrap();
+        std::fs::create_dir_all(full.path()).unwrap();
+        build_index(&IndexOptions::new(root.path(), full.path())).unwrap();
+        let a = Searcher::open(root.path(), inc.path()).unwrap();
+        let b = Searcher::open(root.path(), full.path()).unwrap();
+        assert_eq!(
+            search_dump(&a),
+            search_dump(&b),
+            "search mismatch at {label}"
+        );
+        assert_eq!(xref_dump(&a), xref_dump(&b), "xref mismatch at {label}");
+    };
+
+    write(root.path(), "a.c", "int needle(void) { return 1; }\n");
+    write(
+        root.path(),
+        "b.c",
+        "int caller(void) { return needle(); }\n",
+    );
+    check("initial");
+
+    write(
+        root.path(),
+        "a.c",
+        "int needle(void) { return 2; } int foo;\n",
+    );
+    check("modify");
+
+    std::fs::remove_file(root.path().join("b.c")).unwrap();
+    check("delete");
+
+    write(
+        root.path(),
+        "c.c",
+        "int helper(void) { return needle(); }\n",
+    );
+    check("add");
+
+    std::fs::rename(root.path().join("a.c"), root.path().join("d.c")).unwrap();
+    check("rename");
+
+    std::fs::rename(root.path().join("d.c"), root.path().join("a.c")).unwrap();
+    check("rename back");
+
+    write(root.path(), "a.c", "");
+    check("empty");
+
+    write(root.path(), "a.c", "int needle(void) { return 3; }\n");
+    check("restore");
+}
+
 #[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
@@ -1012,7 +1156,12 @@ fn corrupt_generation_is_rejected() {
     build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
     let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
     let gen = idx.path().join("generations").join(current.trim());
-    fs::write(gen.join("seg-0000.xtg"), b"XTG1").unwrap();
+    // Segment names are generation-dependent; read the real one.
+    let manifest = fs::read_to_string(gen.join("manifest.json")).unwrap();
+    let start = manifest.find("\"name\": \"").unwrap() + "\"name\": \"".len();
+    let end = manifest[start..].find('"').unwrap();
+    let seg = &manifest[start..start + end];
+    fs::write(gen.join(seg), b"XTG1").unwrap();
     assert!(Searcher::open(root.path(), idx.path()).is_err());
 }
 

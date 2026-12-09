@@ -203,10 +203,14 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
             let name = s["name"].as_str().context("segment name")?;
             let seq = s["seq"].as_u64().unwrap_or(0) as u32;
             anyhow::ensure!(seen_seqs.insert(seq), "duplicate segment seq {seq}");
-            let f = fs::File::open(gen_dir.join(name))?;
+            // Segments may belong to an older generation (immutable reuse).
+            let seg_gen = s["generation"].as_str().unwrap_or(current.trim());
+            let seg_dir = index_dir.join("generations").join(seg_gen);
+            let f = fs::File::open(seg_dir.join(name))
+                .with_context(|| format!("segment {seg_gen}/{name}"))?;
             let mmap = unsafe { Mmap::map(&f)? };
             // Validate structure once at load, not per query.
-            TrigramIndex::open(&mmap[..]).with_context(|| format!("segment {name}"))?;
+            TrigramIndex::open(&mmap[..]).with_context(|| format!("segment {seg_gen}/{name}"))?;
             segments.push(LoadedSegment { seq, mmap });
         }
     }
@@ -227,7 +231,10 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
         for p in packs {
             let id = p["id"].as_str().context("content pack id")?;
             let file = p["file"].as_str().context("content pack file")?;
-            let f = fs::File::open(gen_dir.join(file))?;
+            let pack_gen = p["generation"].as_str().unwrap_or(current.trim());
+            let pack_dir = index_dir.join("generations").join(pack_gen);
+            let f = fs::File::open(pack_dir.join(file))
+                .with_context(|| format!("content pack {pack_gen}/{file}"))?;
             content.insert(id.to_string(), unsafe { Mmap::map(&f)? });
         }
     }
