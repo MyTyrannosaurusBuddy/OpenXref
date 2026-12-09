@@ -1042,6 +1042,94 @@ fn xref_dump(s: &Searcher) -> Vec<String> {
     out
 }
 
+fn dump_query(conn: &rusqlite::Connection, sql: &str, cols: usize) -> Vec<String> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            let mut parts = Vec::new();
+            for i in 0..cols {
+                let v: rusqlite::types::Value = r.get(i).unwrap();
+                parts.push(match v {
+                    rusqlite::types::Value::Null => "∅".to_string(),
+                    rusqlite::types::Value::Integer(i) => i.to_string(),
+                    rusqlite::types::Value::Real(f) => f.to_string(),
+                    rusqlite::types::Value::Text(t) => t,
+                    rusqlite::types::Value::Blob(_) => "<blob>".to_string(),
+                });
+            }
+            Ok(parts.join("\u{1f}"))
+        })
+        .unwrap();
+    rows.map(|r| r.unwrap()).collect()
+}
+
+/// Semantic dump of the index DB: ids, generation names and allocator state
+/// are physical and excluded; every user-visible field is compared.
+fn db_dump(s: &Searcher) -> Vec<String> {
+    let conn = s.store().conn();
+    let queries: &[(&str, &str, usize)] = &[
+        (
+            "F",
+            "SELECT path, COALESCE(repo,''), lang, size, hash, is_ascii, content_length
+             FROM files ORDER BY path",
+            7,
+        ),
+        (
+            "S",
+            "SELECT name, kind, COALESCE(container,''), COALESCE(signature,''),
+                    COALESCE(params,''), COALESCE(scope,''), origin
+             FROM symbols ORDER BY 1,2,6,5,7",
+            7,
+        ),
+        (
+            "L",
+            "SELECT f.path, s.name, s.kind, COALESCE(s.scope,''), l.start_byte, l.end_byte, l.role
+             FROM symbol_locations l
+             JOIN symbols s ON s.id=l.symbol_id JOIN files f ON f.id=l.file_id
+             ORDER BY 1,2,3,4,5,7",
+            7,
+        ),
+        (
+            "R",
+            "SELECT f.path, r.start_byte, r.end_byte, r.name, r.kind, r.resolution_status,
+                    COALESCE(r.enclosing_key,''), COALESCE(r.candidate_count,-1),
+                    r.candidates_truncated, COALESCE(ef.path,''), COALESCE(es.name,''),
+                    COALESCE(es.scope,'')
+             FROM refs r JOIN files f ON f.id=r.file_id
+             LEFT JOIN symbols es ON es.id=r.enclosing_symbol_id
+             LEFT JOIN symbol_locations el ON el.id =
+                 (SELECT MIN(x.id) FROM symbol_locations x WHERE x.symbol_id=es.id)
+             LEFT JOIN files ef ON ef.id=el.file_id
+             ORDER BY 1,2,4",
+            12,
+        ),
+        (
+            "T",
+            "SELECT f.path, r.start_byte, r.name, s.name, s.kind, COALESCE(s.scope,''),
+                    t.rank, t.origin, t.confidence
+             FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id
+             JOIN symbols s ON s.id=t.symbol_id
+             ORDER BY 1,2,3,7,4,6",
+            9,
+        ),
+        (
+            "I",
+            "SELECT f.path, i.target, i.quoted, i.kind, i.line, i.col
+             FROM includes i JOIN files f ON f.id=i.file_id
+             ORDER BY 1,5,2",
+            6,
+        ),
+    ];
+    let mut out = Vec::new();
+    for (tag, sql, cols) in queries {
+        for row in dump_query(conn, sql, *cols) {
+            out.push(format!("{tag} {row}"));
+        }
+    }
+    out
+}
+
 #[test]
 fn incremental_matches_full_rebuild() {
     let root = tempfile::tempdir().unwrap();
@@ -1062,6 +1150,7 @@ fn incremental_matches_full_rebuild() {
             "search mismatch at {label}"
         );
         assert_eq!(xref_dump(&a), xref_dump(&b), "xref mismatch at {label}");
+        assert_eq!(db_dump(&a), db_dump(&b), "db mismatch at {label}");
     };
 
     write(root.path(), "a.c", "int needle(void) { return 1; }\n");
@@ -1100,6 +1189,88 @@ fn incremental_matches_full_rebuild() {
 
     write(root.path(), "a.c", "int needle(void) { return 3; }\n");
     check("restore");
+
+    // Same size and mtime, different bytes: the strict mode hashes content.
+    let p = root.path().join("a.c");
+    let meta = fs::metadata(&p).unwrap();
+    let mtime = meta.modified().unwrap();
+    fs::write(&p, "z".repeat(meta.len() as usize)).unwrap();
+    let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+    f.set_modified(mtime).unwrap();
+    drop(f);
+    check("same size+mtime");
+
+    // Binary <-> text <-> binary.
+    write(root.path(), "bin.dat", "abc\0def");
+    check("binary added (skipped)");
+    write(root.path(), "bin.dat", "plain text\n");
+    check("binary to text");
+    write(root.path(), "bin.dat", "abc\0def");
+    check("text to binary");
+
+    // Empty <-> short repeatedly.
+    write(root.path(), "short.c", "");
+    check("short empty");
+    write(root.path(), "short.c", "a\n");
+    check("short one");
+    write(root.path(), "short.c", "");
+    check("short empty again");
+
+    // Drive past the fan-in threshold and observe a real compaction.
+    let mut saw_compaction = false;
+    for i in 0..12 {
+        write(
+            root.path(),
+            "a.c",
+            &format!("int needle(void) {{ return {}; }}\n", 10 + i),
+        );
+        check(&format!("generation {i}"));
+        let (segs, states) = manifest_stats(inc.path());
+        if i > 0 && segs == 1 {
+            saw_compaction = true;
+            assert_eq!(states, 0, "compaction must clear doc states");
+        }
+    }
+    assert!(
+        saw_compaction,
+        "the sequence must trigger a real compaction"
+    );
+
+    // A failed build must not move CURRENT; the old snapshot stays usable.
+    let before = fs::read_to_string(inc.path().join("CURRENT")).unwrap();
+    write(root.path(), ".repo/manifest.xml", "<manifest><project");
+    assert!(build_index(&IndexOptions::new(root.path(), inc.path())).is_err());
+    assert_eq!(
+        fs::read_to_string(inc.path().join("CURRENT")).unwrap(),
+        before,
+        "a failed build must not publish"
+    );
+    let s = Searcher::open(root.path(), inc.path()).unwrap();
+    assert!(!s
+        .search(&parse_query("needle"), 10)
+        .unwrap()
+        .hits
+        .is_empty());
+    fs::remove_dir_all(root.path().join(".repo")).unwrap();
+}
+
+/// (segment count, doc state count) from the current manifest.
+fn manifest_stats(idx: &Path) -> (usize, usize) {
+    let current = fs::read_to_string(idx.join("CURRENT")).unwrap();
+    let manifest = fs::read_to_string(
+        idx.join("generations")
+            .join(current.trim())
+            .join("manifest.json"),
+    )
+    .unwrap();
+    let seg = &manifest[manifest.find("\"segments\":").unwrap()..];
+    let seg = &seg[..seg.find(']').unwrap()];
+    let st = &manifest[manifest.find("\"doc_states\":").unwrap()..];
+    let st = &st[..st.find(']').unwrap()];
+    (
+        seg.matches("\"name\"").count(),
+        st.matches("\"doc_id\"").count(),
+    )
 }
 
 #[test]

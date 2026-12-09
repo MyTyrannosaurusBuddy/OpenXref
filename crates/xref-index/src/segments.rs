@@ -38,6 +38,70 @@ pub struct GenerationIndex {
 /// Number of segments above which the next build should compact.
 pub const MAX_SEGMENTS: usize = 8;
 
+/// A manifest path component (generation id, segment name, pack file) must be
+/// a single safe relative component: no separators, drive letters or `..`.
+pub fn is_safe_component(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains(':')
+        && !s.contains('\0')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentRef {
+    pub name: String,
+    pub seq: u32,
+    pub generation: String,
+}
+
+/// Validate and read segment references from a manifest.
+pub fn segment_refs(
+    manifest: &serde_json::Value,
+    current: &str,
+) -> anyhow::Result<Vec<SegmentRef>> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(arr) = manifest["segments"].as_array() {
+        for s in arr {
+            let name = s["name"].as_str().unwrap_or_default();
+            anyhow::ensure!(is_safe_component(name), "unsafe segment name {name:?}");
+            let generation = s["generation"].as_str().unwrap_or(current);
+            anyhow::ensure!(
+                is_safe_component(generation),
+                "unsafe segment generation {generation:?}"
+            );
+            let seq = u32::try_from(s["seq"].as_u64().unwrap_or(0))
+                .map_err(|_| anyhow::anyhow!("segment seq out of range"))?;
+            anyhow::ensure!(seen.insert(seq), "duplicate segment seq {seq}");
+            out.push(SegmentRef {
+                name: name.to_string(),
+                seq,
+                generation: generation.to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Validate and read per-document generation states.
+pub fn doc_states(manifest: &serde_json::Value) -> anyhow::Result<HashMap<u32, DocState>> {
+    let mut out = HashMap::new();
+    if let Some(arr) = manifest["doc_states"].as_array() {
+        for st in arr {
+            let ds: DocState = serde_json::from_value(st.clone())?;
+            anyhow::ensure!(
+                out.insert(ds.doc_id, ds.clone()).is_none(),
+                "duplicate doc state for {}",
+                ds.doc_id
+            );
+        }
+    }
+    Ok(out)
+}
+
 impl GenerationIndex {
     /// Whether a posting for `doc_id` read from a segment with `segment_seq`
     /// is current.
@@ -143,6 +207,45 @@ mod tests {
             "old postings hidden even when the new content has none"
         );
         assert!(g.posting_is_current(42, 3));
+    }
+
+    #[test]
+    fn path_components_are_validated() {
+        for ok in ["gen-1", "seg-0.xtg", "content.bin", "a_b-c.d"] {
+            assert!(is_safe_component(ok), "{ok}");
+        }
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b", "C:\\x", "a:b", "x\0y"] {
+            assert!(!is_safe_component(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn manifest_segment_and_state_validation() {
+        let m = serde_json::json!({
+            "segments": [
+                { "name": "seg-0.xtg", "seq": 0, "generation": "gen-1" },
+                { "name": "seg-1.xtg", "seq": 1 }
+            ],
+            "doc_states": [{ "doc_id": 3, "replaced_below_seq": 1, "deleted": false }]
+        });
+        let refs = segment_refs(&m, "gen-2").unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[1].generation, "gen-2");
+        assert_eq!(doc_states(&m).unwrap().len(), 1);
+
+        // Duplicate seq.
+        let dup = serde_json::json!({ "segments": [
+            { "name": "a", "seq": 1 }, { "name": "b", "seq": 1 } ] });
+        assert!(segment_refs(&dup, "g").is_err());
+        // Escaping names.
+        let esc = serde_json::json!({ "segments": [
+            { "name": "../a", "seq": 0 } ] });
+        assert!(segment_refs(&esc, "g").is_err());
+        // Duplicate doc states.
+        let dup_state = serde_json::json!({ "doc_states": [
+            { "doc_id": 1, "replaced_below_seq": 0, "deleted": false },
+            { "doc_id": 1, "replaced_below_seq": 2, "deleted": true } ] });
+        assert!(doc_states(&dup_state).is_err());
     }
 
     #[test]

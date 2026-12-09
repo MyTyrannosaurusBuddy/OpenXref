@@ -380,11 +380,13 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     }
 
     let mut builder = IndexBuilder::new();
+    let mut docs_in_segment = 0usize;
     for inp in &inputs {
         if compact || changed.contains(&inp.doc_id) {
             let bytes = pack_range(&content, inp);
             let text = std::str::from_utf8(bytes).unwrap_or("");
             builder.add_doc(inp.doc_id, text);
+            docs_in_segment += 1;
         }
     }
     let segment = builder.build();
@@ -404,7 +406,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         "name": seg_name,
         "seq": new_seq,
         "generation": &gen_id,
-        "docs": inputs.len(),
+        "docs": docs_in_segment,
     }));
 
     let (files, symbols, refs) = store.counts()?;
@@ -565,13 +567,10 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
         files.insert(path, v);
     }
     let segments = manifest["segments"].as_array().cloned().unwrap_or_default();
-    let mut doc_states: HashMap<u32, crate::segments::DocState> = HashMap::new();
-    if let Some(arr) = manifest["doc_states"].as_array() {
-        for st in arr {
-            let ds: crate::segments::DocState = serde_json::from_value(st.clone())?;
-            doc_states.insert(ds.doc_id, ds);
-        }
-    }
+    // Same validation as Searcher: unsafe references or duplicate states
+    // must fail the build instead of being copied forward.
+    crate::segments::segment_refs(&manifest, &current)?;
+    let doc_states = crate::segments::doc_states(&manifest)?;
     Ok(Some(ParentState {
         segments,
         doc_states,

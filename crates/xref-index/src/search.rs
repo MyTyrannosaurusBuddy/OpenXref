@@ -197,41 +197,28 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(gen_dir.join("manifest.json"))?)?;
     let mut segments: Vec<LoadedSegment> = Vec::new();
-    let mut seen_seqs = HashSet::new();
-    if let Some(arr) = manifest["segments"].as_array() {
-        for s in arr {
-            let name = s["name"].as_str().context("segment name")?;
-            let seq = s["seq"].as_u64().unwrap_or(0) as u32;
-            anyhow::ensure!(seen_seqs.insert(seq), "duplicate segment seq {seq}");
-            // Segments may belong to an older generation (immutable reuse).
-            let seg_gen = s["generation"].as_str().unwrap_or(current.trim());
-            let seg_dir = index_dir.join("generations").join(seg_gen);
-            let f = fs::File::open(seg_dir.join(name))
-                .with_context(|| format!("segment {seg_gen}/{name}"))?;
-            let mmap = unsafe { Mmap::map(&f)? };
-            // Validate structure once at load, not per query.
-            TrigramIndex::open(&mmap[..]).with_context(|| format!("segment {seg_gen}/{name}"))?;
-            segments.push(LoadedSegment { seq, mmap });
-        }
+    for seg in crate::segments::segment_refs(&manifest, current.trim())? {
+        let seg_dir = index_dir.join("generations").join(&seg.generation);
+        let f = fs::File::open(seg_dir.join(&seg.name))
+            .with_context(|| format!("segment {}/{}", seg.generation, seg.name))?;
+        let mmap = unsafe { Mmap::map(&f)? };
+        // Validate structure once at load, not per query.
+        TrigramIndex::open(&mmap[..])
+            .with_context(|| format!("segment {}/{}", seg.generation, seg.name))?;
+        segments.push(LoadedSegment { seq: seg.seq, mmap });
     }
-    let mut doc_states: HashMap<u32, crate::segments::DocState> = HashMap::new();
-    if let Some(states) = manifest["doc_states"].as_array() {
-        for st in states {
-            let ds: crate::segments::DocState =
-                serde_json::from_value(st.clone()).context("invalid doc state in manifest")?;
-            anyhow::ensure!(
-                doc_states.insert(ds.doc_id, ds.clone()).is_none(),
-                "duplicate doc state for {}",
-                ds.doc_id
-            );
-        }
-    }
+    let doc_states = crate::segments::doc_states(&manifest)?;
     let mut content: HashMap<String, Mmap> = HashMap::new();
     if let Some(packs) = manifest["content"]["packs"].as_array() {
         for p in packs {
             let id = p["id"].as_str().context("content pack id")?;
             let file = p["file"].as_str().context("content pack file")?;
             let pack_gen = p["generation"].as_str().unwrap_or(current.trim());
+            anyhow::ensure!(
+                crate::segments::is_safe_component(pack_gen)
+                    && crate::segments::is_safe_component(file),
+                "unsafe content pack reference"
+            );
             let pack_dir = index_dir.join("generations").join(pack_gen);
             let f = fs::File::open(pack_dir.join(file))
                 .with_context(|| format!("content pack {pack_gen}/{file}"))?;
