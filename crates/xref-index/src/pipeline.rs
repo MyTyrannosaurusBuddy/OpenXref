@@ -323,7 +323,11 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     store.set_meta("generation", &gen_id)?;
 
     store.begin()?;
+    // Stage timing is opt-in: no clock or env lookup per row by default.
+    let timing = std::env::var_os("XREF_TIMING").is_some();
+    let mut acc = [std::time::Duration::ZERO; 5];
     for (inp, work) in inputs.iter().zip(&works) {
+        let t_file = timing.then(std::time::Instant::now);
         let fid = store.insert_file(&FileInsert {
             doc_id: inp.doc_id,
             path: &inp.rel,
@@ -337,6 +341,10 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             content_offset: inp.content_offset,
             content_length: inp.content_length,
         })?;
+        if let Some(t) = t_file {
+            acc[0] += t.elapsed();
+        }
+        let t_sym = timing.then(std::time::Instant::now);
         for sym in &work.parsed.symbols {
             let key = make_key(inp.lang, &inp.rel, sym);
             let scope_enc = xref_parse::parsed::encode_scope(&sym.scope);
@@ -373,25 +381,58 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 rusqlite::params![sid, sym.is_local as i32],
             )?;
         }
-        for r in &work.parsed.refs {
-            store.insert_ref(
-                fid,
-                r.pos.start_byte,
-                r.pos.end_byte,
-                r.pos.line,
-                r.pos.col,
-                r.pos.end_line,
-                r.pos.end_col,
-                &r.name,
-                r.kind.as_str(),
-                r.enclosing_key.as_deref(),
-                if r.unsupported {
-                    crate::store::STATUS_UNSUPPORTED
-                } else {
-                    crate::store::STATUS_UNRESOLVED
-                },
-            )?;
+        if let Some(t) = t_sym {
+            acc[1] += t.elapsed();
         }
+        let t_ref = timing.then(std::time::Instant::now);
+        for chunk in work.parsed.refs.chunks(200) {
+            // Bounded multi-row insert: 11 params per row, 200 rows per chunk.
+            let mut sql = String::from(
+                "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,enclosing_key) VALUES ",
+            );
+            let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 11);
+            for (i, r) in chunk.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                let b = i * 11;
+                sql.push_str(&format!(
+                    "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                    b + 1, b + 2, b + 3, b + 4, b + 5, b + 6,
+                    b + 7, b + 8, b + 9, b + 10, b + 11
+                ));
+                use rusqlite::types::Value;
+                vals.push(Value::Integer(fid));
+                vals.push(Value::Integer(r.pos.start_byte as i64));
+                vals.push(Value::Integer(r.pos.end_byte as i64));
+                vals.push(Value::Integer(r.pos.line as i64));
+                vals.push(Value::Integer(r.pos.col as i64));
+                vals.push(Value::Integer(r.pos.end_line as i64));
+                vals.push(Value::Integer(r.pos.end_col as i64));
+                vals.push(Value::Text(r.name.clone()));
+                vals.push(Value::Text(r.kind.as_str().to_string()));
+                vals.push(Value::Text(
+                    if r.unsupported {
+                        crate::store::STATUS_UNSUPPORTED
+                    } else {
+                        crate::store::STATUS_UNRESOLVED
+                    }
+                    .to_string(),
+                ));
+                vals.push(match &r.enclosing_key {
+                    Some(k) => Value::Text(k.clone()),
+                    None => Value::Null,
+                });
+            }
+            store
+                .conn()
+                .execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
+        }
+        if let Some(t) = t_ref {
+            acc[2] += t.elapsed();
+        }
+        let t_inc = timing.then(std::time::Instant::now);
         for inc in &work.parsed.includes {
             store.insert_include(
                 fid,
@@ -402,8 +443,26 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 inc.pos.col,
             )?;
         }
+        if let Some(t) = t_inc {
+            acc[3] += t.elapsed();
+        }
     }
+    let t_commit = timing.then(std::time::Instant::now);
     store.commit()?;
+    if let Some(t) = t_commit {
+        acc[4] += t.elapsed();
+    }
+    if timing {
+        eprintln!(
+            "[timing]   store.file {:?} symbols {:?} refs {:?} includes {:?} commit {:?} sum {:?}",
+            acc[0],
+            acc[1],
+            acc[2],
+            acc[3],
+            acc[4],
+            acc.iter().sum::<std::time::Duration>()
+        );
+    }
     mark!("store", t);
 
     // 5. Name resolution (L1).
