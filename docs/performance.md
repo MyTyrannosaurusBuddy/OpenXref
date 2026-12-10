@@ -48,6 +48,17 @@ resolve 内细分(优化后,review 复跑):`merge.count 3334`、
 另:188 条 Rust 测试(含增量 vs 全量对拍的 search/xref/规范化 DB 比较)全部通过,
 `fmt`、`clippy` 干净。
 
+## 批量 refs 优化(第二批)
+
+与上一节是**不同运行**,数字不混用。review 冷跑:
+
+`store.file 0.0437s / symbols 2.138s / refs 2.145s / includes 0.0192s /
+commit 0.642s / sum 4.989s / store 5.014s / elapsed 12.612s / wall 12.901s`
+
+对拍:上一版与本版的 `symbols / symbol_locations / refs / ref_targets / includes`
+双向 `EXCEPT` 全 0;`files` 排除代际与时间戳后 0;`content.bin` 与 `seg-0.xtg`
+哈希一致。WAL/synchronous 未改变。
+
 ## 增量索引
 
 `tools/bench-incremental.ps1`(1000 文件语料,只记录):

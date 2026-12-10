@@ -2188,6 +2188,44 @@ fn destructor_and_operator_names_are_kept() {
 }
 
 #[test]
+fn ref_chunk_boundary_keeps_all_rows() {
+    // 201 references cross the 200-row multi-row insert boundary.
+    let src: String = (0..201).map(|_| "g();\n".to_string()).collect();
+    let files = [
+        ("a.c", src.as_str()),
+        ("def.c", "int g(void) { return 0; }\n"),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let conn = s.store().conn();
+    let rows: Vec<(i64, u32)> = conn
+        .prepare(
+            "SELECT r.id, r.line FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='a.c' ORDER BY r.line",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows.len(), 201, "every row across the chunk boundary");
+    // Source order and no duplicates.
+    let lines: Vec<u32> = rows.iter().map(|(_, l)| *l).collect();
+    assert_eq!(lines, (1..=201).collect::<Vec<u32>>());
+    let ids: Vec<i64> = rows.iter().map(|(i, _)| *i).collect();
+    assert!(
+        ids.windows(2).all(|w| w[0] < w[1]),
+        "rowids follow the source"
+    );
+    // All resolve, none lost or duplicated in xref.
+    let g: i64 = conn
+        .query_row("SELECT id FROM symbols WHERE name='g' LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(s.store().refs_for_symbol(g).unwrap().len(), 201);
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
