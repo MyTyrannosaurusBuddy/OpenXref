@@ -315,7 +315,7 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 | Python shadowing/rebinding | 部分：局部/参数作用域唯一时有效；闭包、global/nonlocal、动态 rebinding 未覆盖 |
 | C++ 类型名→构造函数 | 已在 captured fixture（同文件、include 两条路径）修复；sampling-report 保留原始观察 |
 | 跨函数/跨文件同名局部 | 已用 `is_local` + named-scope 相等约束修复；普通 block 作用域、Python 闭包/global/nonlocal 仍未建模（open） |
-| 宏包裹定义的 enclosing | open |
+| 宏包裹定义的 enclosing | captured ATTR/匿名-name fixtures 已修复；匿名 identity 只隔离作用域、不恢复真实函数名；宏不展开、条件编译不建模；原 Redis 样本未重新运行 |
 | SCIP 导入 | M5 已实现（streaming、staging、文档级覆盖、external placeholder、trusted confidence）；Relationship 导入与真实 SCIP 工具验证仍 open |
 | Kythe | 未来方向 |
 
