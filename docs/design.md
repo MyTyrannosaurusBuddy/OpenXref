@@ -543,3 +543,15 @@ API v1（snapshot、0-based UTF-16 坐标、分页）→ M3（已完成）。
 - 多代 segment 必须同版本；manifest 标新格式但 segment 为 v1 时放弃父代复用，全量重建并保留旧代。
 - 实验数据（本机 Redis）：segment 10.9MB → 3.9MB；冷启动 open+query 代理测量 189ms → 141ms（含进程启动，非精确分解）。
 
+
+## 18. resolver 分桶设计(待实现原型)
+
+目标:把 resolver 工作集从随语料线性增长改为一组可配置的有界桶。
+
+- 按 name 批处理(默认 10k 个 name):符号、引用都从 SQLite 按批查询,批结束释放;`symbols_by_name`、`by_file`、`sym_by_scope_name`、`sym_by_path` 不再全量常驻。
+- `unique_names` 在当前 name 组的 module-level 候选中直接去重 id 计算,不建全表、不做逐 name COUNT。
+- `merge_declarations` 同样按 name 批流式;`include_map` 是文件级,常驻。
+- 顺序契约:每批只写 `resolution_plan(ref_id, symbol_id, rank, status, candidate_count, truncated, origin, confidence)`,最终按 `ref_id, rank` 集合式写入 `ref_targets` 并更新 `refs`;候选 location 顺序固定为 `(rank, scheme, symbol_id)`;无候选/unsupported 不写 plan 行,保持原状态。
+- enclosing 按 file 游标流式;超大 name/file 组需要外溢策略,原型若未实现,必须标注为剩余无界点,不得宣称完成。
+- refs 需要 `(name, id)` 复合索引。实测(kernel 子集库副本):创建 3.62s、125.8MB;删除后遗留 15,355 个 freelist 页(约 120MB),checkpoint 不归还。
+- 验收:feature flag 下与当前实现做完整 DB/search/xref/四态/candidate_count 对拍,同时比较峰值与总耗时;若峰值不降或成本抵消,保留现路径并转向其它瓶颈。
