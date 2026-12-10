@@ -59,6 +59,16 @@ commit 0.642s / sum 4.989s / store 5.014s / elapsed 12.612s / wall 12.901s`
 双向 `EXCEPT` 全 0;`files` 排除代际与时间戳后 0;`content.bin` 与 `seg-0.xtg`
 哈希一致。WAL/synchronous 未改变。
 
+## symbols 冗余 UPDATE 清理(第三批)
+
+- **dev 观察**:symbols 2.14s → 2.01s(upsert 1.61s + location 0.39s;`is_local` 并入 upsert)。
+- **review 独立复跑**:symbols = 2.109s(upsert 1.638s、location 0.471s、is_local = 0)、
+  store = 4.988s、elapsed = 12.665s;上一版为 symbols 2.138s、store 5.014s、elapsed 12.612s。
+- **结论**:差异属噪声级,**整体性能提升未证实**。该提交按“语义等价清理”
+  (消除每符号一次冗余 UPDATE)接受,不作为已证明的优化收益。
+- `RETURNING id` 变体实测更慢,**未采用**。
+- 后续 symbols 若继续,应做**有界批量 + id 映射**的算法级方案,而不是继续微调单条语句。
+
 ## 增量索引
 
 `tools/bench-incremental.ps1`(1000 文件语料,只记录):
