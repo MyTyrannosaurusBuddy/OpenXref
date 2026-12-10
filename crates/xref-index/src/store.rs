@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS refs (
   name       TEXT NOT NULL,
   kind       TEXT NOT NULL,
   enclosing_key       TEXT,
-  enclosing_symbol_id INTEGER REFERENCES symbols(id),
+  enclosing_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
   resolution_status TEXT NOT NULL DEFAULT 'unresolved',
     -- resolved | ambiguous | unresolved | unsupported
   candidate_count   INTEGER,
@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS refs (
 );
 CREATE INDEX IF NOT EXISTS idx_refs_file ON refs(file_id);
 CREATE INDEX IF NOT EXISTS idx_refs_name ON refs(name);
+CREATE INDEX IF NOT EXISTS idx_refs_enclosing ON refs(enclosing_symbol_id);
 
 CREATE TABLE IF NOT EXISTS ref_targets (
   ref_id     INTEGER NOT NULL REFERENCES refs(id) ON DELETE CASCADE,
@@ -505,25 +506,56 @@ impl Store {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS merge_plan(
+               decl INTEGER PRIMARY KEY, def INTEGER NOT NULL);
+             DELETE FROM merge_plan;",
+        )?;
         {
-            let mut loc =
-                tx.prepare("UPDATE symbol_locations SET symbol_id=?2 WHERE symbol_id=?1")?;
-            let mut ins = tx.prepare(
-                "INSERT OR IGNORE INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
-                 SELECT ref_id,?2,rank,origin,confidence FROM ref_targets WHERE symbol_id=?1",
-            )?;
-            let mut delt = tx.prepare("DELETE FROM ref_targets WHERE symbol_id=?1")?;
-            let mut dels = tx.prepare("DELETE FROM symbols WHERE id=?1")?;
+            let mut ins =
+                tx.prepare("INSERT OR REPLACE INTO merge_plan(decl, def) VALUES(?1, ?2)")?;
             for (decl, def) in merges {
-                if decl == def {
-                    continue;
+                if decl != def {
+                    ins.execute(params![decl, def])?;
                 }
-                loc.execute(params![decl, def])?;
-                ins.execute(params![decl, def])?;
-                delt.execute(params![decl])?;
-                dels.execute(params![decl])?;
             }
         }
+        // Set-based instead of four statements per merge.
+        let tt = std::time::Instant::now();
+        tx.execute(
+            "UPDATE symbol_locations SET symbol_id =
+               (SELECT def FROM merge_plan WHERE decl = symbol_id)
+             WHERE symbol_id IN (SELECT decl FROM merge_plan)",
+            [],
+        )?;
+        if std::env::var_os("XREF_TIMING").is_some() {
+            eprintln!("[timing]     merge.loc {:?}", tt.elapsed());
+        }
+        let tt = std::time::Instant::now();
+        tx.execute(
+            "INSERT OR IGNORE INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+             SELECT ref_id,
+                    (SELECT def FROM merge_plan WHERE decl = ref_targets.symbol_id),
+                    rank, origin, confidence
+             FROM ref_targets WHERE symbol_id IN (SELECT decl FROM merge_plan)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM ref_targets WHERE symbol_id IN (SELECT decl FROM merge_plan)",
+            [],
+        )?;
+        if std::env::var_os("XREF_TIMING").is_some() {
+            eprintln!("[timing]     merge.targets {:?}", tt.elapsed());
+        }
+        let tt = std::time::Instant::now();
+        tx.execute(
+            "DELETE FROM symbols WHERE id IN (SELECT decl FROM merge_plan)",
+            [],
+        )?;
+        if std::env::var_os("XREF_TIMING").is_some() {
+            eprintln!("[timing]     merge.symbols {:?}", tt.elapsed());
+        }
+        tx.execute_batch("DELETE FROM merge_plan")?;
         tx.commit()?;
         Ok(())
     }

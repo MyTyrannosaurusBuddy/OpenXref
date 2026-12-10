@@ -37,6 +37,15 @@ type FileNameIndex = HashMap<i64, HashMap<String, Vec<(i64, u32)>>>;
 /// file_id -> (scope, name) -> symbol ids
 type ScopeIndex = HashMap<i64, HashMap<(Option<String>, String), Vec<i64>>>;
 
+/// Optional stage timing: set XREF_TIMING=1 to print per-stage durations.
+macro_rules! mark {
+    ($label:expr, $t:expr) => {
+        if std::env::var_os("XREF_TIMING").is_some() {
+            eprintln!("[timing]   {:>10} {:?}", $label, $t.elapsed());
+        }
+    };
+}
+
 pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     let refs = store.unresolved_refs()?;
     let includes = store.all_includes()?;
@@ -73,7 +82,9 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
 
     // Merge declaration/definition pairs that share a file or are connected
     // by include/import edges. Unrelated same-named symbols stay separate.
+    let t_merge = std::time::Instant::now();
     let merged = merge_declarations(store, &include_map)?;
+    mark!("merge", t_merge);
     let symbols_by_name = store.symbols_by_name()?;
 
     // Backfill enclosing_symbol_id from the recorded scope path: the symbol
@@ -120,7 +131,9 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
             }
         }
     }
+    let t_enc = std::time::Instant::now();
     store.apply_enclosing(&enclosing_updates)?;
+    mark!("enclosing", t_enc);
 
     // Per-file name index: file_id -> name -> [(symbol_id, line)].
     let mut by_file: FileNameIndex = HashMap::new();
@@ -164,6 +177,7 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         ..Default::default()
     };
     let mut reach_cache: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let t_refs = std::time::Instant::now();
 
     for r in &refs {
         let Some(candidates) = symbols_by_name.get(&r.name) else {
@@ -283,7 +297,10 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         }
     }
 
+    mark!("refs", t_refs);
+    let t_apply = std::time::Instant::now();
     store.apply_resolutions(&updates)?;
+    mark!("apply", t_apply);
     Ok(report)
 }
 
@@ -339,6 +356,7 @@ fn merge_declarations(
         has_decl: bool,
         has_def: bool,
     }
+    let t_setup = std::time::Instant::now();
     let mut by_symbol: HashMap<i64, Info> = HashMap::new();
     for r in store.symbol_file_roles()? {
         let e = by_symbol.entry(r.symbol_id).or_default();
@@ -359,6 +377,8 @@ fn merge_declarations(
             .push((id, info));
     }
 
+    mark!("merge.setup", t_setup);
+    let t_plan = std::time::Instant::now();
     // Pure planning first: never pick a target from a stale snapshot while
     // mutating. A declaration merges only into exactly one compatible,
     // connected definition; two independent definitions stay ambiguous.
@@ -434,8 +454,14 @@ fn merge_declarations(
             }
         }
     }
+    mark!("merge.plan", t_plan);
     let n = merges.len();
+    if std::env::var_os("XREF_TIMING").is_some() {
+        eprintln!("[timing]   merge.count {n}");
+    }
+    let t_exec = std::time::Instant::now();
     store.merge_symbols_batch(&merges)?;
+    mark!("merge.exec", t_exec);
     Ok(n)
 }
 
