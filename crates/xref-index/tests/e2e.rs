@@ -2353,7 +2353,11 @@ fn corrupt_posting_aborts_snapshot_open() {
     // Unconsumed trailing byte: total length stays plausible, postings don't
     // consume the whole segment.
     let seg_path = gen_dir.join(&seg);
-    let mut data = fs::read(&seg_path).unwrap();
+    let original = fs::read(&seg_path).unwrap();
+
+    // (a) Unconsumed trailing byte: length stays plausible but postings do
+    // not consume the whole segment.
+    let mut data = original.clone();
     data.push(0);
     fs::write(&seg_path, &data).unwrap();
     let err = match Searcher::open(root.path(), idx.path()) {
@@ -2362,8 +2366,9 @@ fn corrupt_posting_aborts_snapshot_open() {
     };
     assert!(err.contains("corrupt") || err.contains("rebuild"), "{err}");
 
-    // Malformed varint: set the continuation bit on the last payload byte.
-    let mut data = fs::read(&seg_path).unwrap();
+    // (b) Malformed varint inside the payload: from the ORIGINAL bytes, set
+    // the continuation bit on the last payload byte (no appended byte).
+    let mut data = original.clone();
     let last = data.len() - 1;
     data[last] |= 0x80;
     fs::write(&seg_path, &data).unwrap();
@@ -2501,3 +2506,4 @@ fn index_is_deterministic_and_paths_are_relative() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "a/b.c");
 }
+
