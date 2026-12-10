@@ -640,6 +640,65 @@ impl BoundedIndexBuilder {
     }
 }
 
+#[allow(dead_code)] // wired into the merge loops next
+/// Merge one gram's documents across readers in sorted order, calling
+/// `emit` once per distinct doc. Bounded: nothing larger than one doc is held.
+fn stream_gram_union(
+    readers: &mut [RunReader],
+    gram: u32,
+    mut emit: impl FnMut(u32) -> std::io::Result<()>,
+) -> std::io::Result<u32> {
+    let mut last: Option<u32> = None;
+    let mut count = 0u32;
+    loop {
+        let mut min_doc: Option<u32> = None;
+        for rd in readers.iter() {
+            if let Some((g, ds, i)) = &rd.cur {
+                if *g == gram {
+                    min_doc = Some(min_doc.map_or(ds[*i], |m: u32| m.min(ds[*i])));
+                }
+            }
+        }
+        let Some(d) = min_doc else { break };
+        for rd in readers.iter_mut() {
+            loop {
+                let Some((g, ds, i)) = rd.cur.as_ref() else {
+                    break;
+                };
+                if *g != gram || ds[*i] != d {
+                    break;
+                }
+                let done = {
+                    let c = rd.cur.as_mut().unwrap();
+                    c.2 += 1;
+                    c.2 >= c.1.len()
+                };
+                if done {
+                    rd.advance()?;
+                }
+            }
+        }
+        if last != Some(d) {
+            emit(d)?;
+            count += 1;
+            last = Some(d);
+        }
+    }
+    Ok(count)
+}
+
+impl Drop for BoundedIndexBuilder {
+    /// Clean up spilled runs on any early exit (add_doc/spill errors).
+    /// Successful `finish` already removed the directory.
+    fn drop(&mut self) {
+        if let Ok(entries) = std::fs::read_dir(&self.tmp_dir) {
+            for e in entries.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 /// Merge `runs` into one sorted run file (used for layered reduction).
 fn merge_runs_to_run(runs: &[std::path::PathBuf], out: &std::path::Path) -> std::io::Result<()> {
     use std::io::Write;
