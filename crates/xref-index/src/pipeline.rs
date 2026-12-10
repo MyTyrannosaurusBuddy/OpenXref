@@ -845,6 +845,147 @@ pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
     finish_index(capture_tree(opts)?)
 }
 
+// ---------------------------------------------------------------------------
+// SCIP import (M5)
+// ---------------------------------------------------------------------------
+
+pub struct ScipImportOptions {
+    pub index_dir: PathBuf,
+    pub scip_path: PathBuf,
+    pub origin: String,
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScipImportReport {
+    pub generation: String,
+    pub documents: usize,
+    pub covered: usize,
+    pub skipped: usize,
+    pub external_symbols: usize,
+}
+
+/// Import a SCIP index into a staged generation and publish it atomically.
+///
+/// The parent SQLite is copied to a new generation directory; segments and
+/// content packs stay referenced from the parent. Any document/range error
+/// aborts before `CURRENT` changes, so a failed import publishes nothing.
+pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
+    use std::cell::RefCell;
+
+    let current_path = opts.index_dir.join("CURRENT");
+    let current = fs::read_to_string(&current_path)
+        .context("no index to import into; run `xref index` first")?
+        .trim()
+        .to_string();
+    let parent_dir = opts.index_dir.join("generations").join(&current);
+    let parent_manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(parent_dir.join("manifest.json"))?)?;
+
+    let gen_id = format!("gen-{}", now_ms());
+    let gen_dir = opts.index_dir.join("generations").join(&gen_id);
+    fs::create_dir_all(&gen_dir)?;
+    // Copy the parent DB; segments/content remain owned by the parent.
+    fs::copy(
+        parent_dir.join("index.sqlite"),
+        gen_dir.join("index.sqlite"),
+    )?;
+    let store = Store::open_rw(&gen_dir.join("index.sqlite"))?;
+    let store = RefCell::new(store);
+
+    // Read-only view of the parent snapshot for paths and content bytes.
+    let searcher = crate::search::Searcher::open(Path::new(""), &opts.index_dir)?;
+    let files: HashMap<String, crate::store::FileMeta> = searcher
+        .store()
+        .all_files()?
+        .into_iter()
+        .map(|f| (f.path.clone(), f))
+        .collect();
+
+    let mut covered = 0usize;
+    let mut skipped = 0usize;
+    let file = fs::File::open(&opts.scip_path)
+        .with_context(|| format!("open {}", opts.scip_path.display()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let limits = xref_scip::StreamLimits::default();
+    let result = xref_scip::read_index(
+        &mut reader,
+        &limits,
+        |doc| {
+            let path = normalize_scip_path(&doc.relative_path)?;
+            let Some(meta) = files.get(&path) else {
+                if opts.strict {
+                    anyhow::bail!("SCIP document is not in the snapshot: {path}");
+                }
+                skipped += 1;
+                return Ok(());
+            };
+            let content = searcher.read_file(&path)?;
+            let text = String::from_utf8_lossy(&content);
+            let facts = xref_scip::document_facts(&doc, &text)?;
+            let mut s = store.borrow_mut();
+            s.apply_scip_document(meta.id, &opts.origin, &facts)?;
+            covered += 1;
+            Ok(())
+        },
+        |sym| {
+            let mut s = store.borrow_mut();
+            s.upsert_external_symbol(&opts.origin, &sym.symbol)?;
+            Ok(())
+        },
+    );
+    // On error the staged generation is simply never referenced.
+    let meta = result?;
+
+    // Publish: same segments/content/doc states, new generation + import info.
+    let mut manifest = parent_manifest;
+    manifest["generation"] = serde_json::json!(&gen_id);
+    manifest["created_ms"] = serde_json::json!(now_ms());
+    manifest["format"] = serde_json::json!(INDEX_FORMAT);
+    manifest["import"] = serde_json::json!({
+        "origin": opts.origin,
+        "scip": opts.scip_path.display().to_string(),
+        "documents": meta.documents,
+        "covered": covered,
+        "skipped": skipped,
+        "external_symbols": meta.external_symbols,
+        // ToolInfo alone does not prove compiler-grade precision.
+        "trusted_exact": false,
+    });
+
+    {
+        let s = store.into_inner();
+        s.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    }
+    let manifest_path = gen_dir.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+    let readback: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    anyhow::ensure!(
+        readback["generation"].as_str() == Some(gen_id.as_str()),
+        "manifest self-check failed"
+    );
+    let tmp = opts.index_dir.join("CURRENT.tmp");
+    fs::write(&tmp, &gen_id)?;
+    fs::rename(&tmp, &current_path).context("publish CURRENT")?;
+
+    Ok(ScipImportReport {
+        generation: gen_id,
+        documents: meta.documents,
+        covered,
+        skipped,
+        external_symbols: meta.external_symbols,
+    })
+}
+
+/// SCIP document paths are relative to the project root.
+fn normalize_scip_path(p: &str) -> Result<String> {
+    anyhow::ensure!(
+        !p.starts_with('/') && !p.starts_with('\\') && !p.contains(':'),
+        "absolute SCIP document path: {p}"
+    );
+    xref_core::path::clean_rel_path(p).with_context(|| format!("invalid SCIP document path: {p}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

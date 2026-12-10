@@ -51,6 +51,19 @@ enum Cmd {
         #[arg(short, long)]
         root: Option<PathBuf>,
     },
+    /// Import a SCIP index into an existing index (M5).
+    ImportScip {
+        /// SCIP index file produced by an indexer (e.g. scip-java, scip-clang).
+        scip: PathBuf,
+        #[arg(short, long, default_value = ".xref")]
+        index: PathBuf,
+        /// Origin recorded for the imported facts.
+        #[arg(long, default_value = "scip")]
+        origin: String,
+        /// Fail on documents that are not in the snapshot.
+        #[arg(long)]
+        strict: bool,
+    },
     /// Serve the JSON API and the web UI.
     Serve {
         #[arg(short, long, default_value = ".xref")]
@@ -173,6 +186,25 @@ fn main() -> Result<()> {
                     x.status
                 );
             }
+        }
+        Cmd::ImportScip {
+            scip,
+            index,
+            origin,
+            strict,
+        } => {
+            let r = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+                index_dir: index,
+                scip_path: scip,
+                origin,
+                strict,
+            })?;
+            println!("generation: {}", r.generation);
+            println!(
+                "documents:  {} (covered {}, skipped {})",
+                r.documents, r.covered, r.skipped
+            );
+            println!("external:   {}", r.external_symbols);
         }
         Cmd::Serve {
             index,

@@ -204,6 +204,19 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// Open a copied/staged index database for writing.
+    pub fn open_rw(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;
+             PRAGMA temp_store=MEMORY;",
+        )?;
+        Ok(Self { conn })
+    }
+
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
@@ -645,6 +658,23 @@ impl Store {
             params![file_id, origin, state],
         )?;
         Ok(())
+    }
+
+    /// Insert (or keep) an external symbol placeholder: no local location.
+    pub fn upsert_external_symbol(&mut self, origin: &str, raw_symbol: &str) -> Result<i64> {
+        self.upsert_symbol(
+            "scip",
+            raw_symbol,
+            Some(raw_symbol),
+            "",
+            raw_symbol,
+            "external",
+            None,
+            None,
+            None,
+            None,
+            origin,
+        )
     }
 
     /// (origin, state, count) coverage summary.

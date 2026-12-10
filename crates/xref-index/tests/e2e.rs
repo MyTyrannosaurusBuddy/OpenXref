@@ -1442,6 +1442,151 @@ fn corrupt_parent_content_range_fails_the_build() {
 }
 
 #[test]
+fn scip_import_covers_documents_and_preserves_other_l1_refs() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    // a.c defines foo (covered by SCIP); b.c references it through L1.
+    write(root.path(), "a.c", "int foo(void) { return 0; }\n");
+    write(root.path(), "b.c", "int caller(void) { return foo(); }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let before = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+
+    // SCIP covering only a.c: foo definition at 0:4..0:7, local reference.
+    let doc = Document {
+        relative_path: "a.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![
+            Occurrence {
+                range: vec![0, 4, 0, 7],
+                symbol: "cxx . a.c/ foo#".into(),
+                symbol_roles: 1,
+                ..Default::default()
+            },
+            Occurrence {
+                range: vec![0, 9, 0, 13],
+                symbol: "local 1".into(),
+                symbol_roles: 8,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: "file:///".into(),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+
+    let report = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: false,
+    })
+    .unwrap();
+    assert_eq!(report.covered, 1);
+    assert_ne!(before.trim(), report.generation);
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(
+        s.store().coverage_summary().unwrap(),
+        vec![("scip:test".to_string(), "covered".to_string(), 1)]
+    );
+    // b.c's L1 reference still has a target: L1 locations were kept.
+    let targets_from_b: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id
+             WHERE f.path='b.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        targets_from_b > 0,
+        "uncovered file refs must keep their targets"
+    );
+    // a.c's refs are now L2.
+    let l2: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='a.c' AND r.name='local 1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(l2, 1);
+}
+
+#[test]
+fn failed_scip_import_does_not_publish() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int foo(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let before = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+
+    // A range past the end of the file must fail the whole import.
+    let doc = Document {
+        relative_path: "a.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![99, 0, 99, 3],
+            symbol: "cxx . a.c/ foo#".into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: "file:///".into(),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("bad.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+
+    let err = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: false,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(!err.is_empty());
+    // Nothing was published and the old snapshot still serves.
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        before
+    );
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert!(!s.search(&parse_query("foo"), 10).unwrap().hits.is_empty());
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
