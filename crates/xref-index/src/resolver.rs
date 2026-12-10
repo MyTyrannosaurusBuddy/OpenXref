@@ -121,7 +121,7 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     store.create_resolution_plan()?;
     // Composite index for (name, id) cursor reads.
     store.create_refs_name_index()?;
-    const NAME_BUCKET: usize = 10_000;
+    const NAME_BUCKET: usize = 50_000;
     let names: Vec<String> = {
         let mut stmt = store.conn().prepare(
             "SELECT DISTINCT name FROM refs WHERE resolution_status='unresolved' ORDER BY name",
