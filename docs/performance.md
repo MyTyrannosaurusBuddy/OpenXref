@@ -166,3 +166,4 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 - 未完成:超大 name/file 组外溢;merge 仍全量;与 main 的完整 A/B DB 对拍。
 - 判断:峰值收益真实但耗时代价明显;不为分桶而分桶,是否合入由评审决定。
 - 与 main 的完整语义 A/B 对拍(files/symbols/locations/refs/targets/includes 逐行、排除自增 id 与代际):SAME,差异 0。
+- merge 分桶后的最终复测（50k 桶）：elapsed 241.5s，peak 1,595.2MB（与 merge 分桶前的 50k 结果在噪声内）。
