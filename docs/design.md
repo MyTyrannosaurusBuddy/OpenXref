@@ -530,7 +530,5 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 
 ### 16.7 v2 改造归属
 
-content/doc_id/pack → M1（已完成）；symbol/ref/enclosing/候选 → M2（已完成，
-`INDEX_FORMAT=6`）；API v1（snapshot、0-based UTF-16 坐标、分页）→ M3（未完成）。
-
-
+content/doc_id/pack → M1（已完成）；symbol/ref/enclosing/候选 → M2（已完成）；
+API v1（snapshot、0-based UTF-16 坐标、分页）→ M3（已完成）。
