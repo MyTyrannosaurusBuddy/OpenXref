@@ -342,6 +342,7 @@ impl IndexBuilder {
                     // Collect this gram's docs from every run, dedup.
                     let mut docs: Vec<u32> = Vec::new();
                     for rd in &mut readers {
+                        #[allow(clippy::while_let_loop)] // the rd.cur borrow ends before mutation
                         loop {
                             let Some((g, ds, i)) = rd.cur.as_ref() else {
                                 break;

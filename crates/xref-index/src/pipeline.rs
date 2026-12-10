@@ -16,7 +16,7 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use xref_core::Language;
 use xref_parse::{parse_file, ParsedFile, ParsedSymbol};
-use xref_search::{IndexBuilder, TrigramIndex};
+use xref_search::TrigramIndex;
 
 use crate::docids::DocIdAllocator;
 use crate::facts::{FactsCache, FactsStats};
