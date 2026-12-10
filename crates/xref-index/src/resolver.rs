@@ -28,6 +28,14 @@ pub struct ResolveReport {
     pub merged: usize,
 }
 
+/// Everything the resolver needs per symbol id, stored once.
+struct SymbolMeta {
+    kind: String,
+    container: Option<String>,
+    is_local: bool,
+    scope: Option<String>,
+}
+
 /// Maximum include-graph depth for reachability.
 const MAX_INCLUDE_DEPTH: usize = 4;
 
@@ -130,17 +138,15 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     }
     // Per-file name index: file_id -> name -> [(symbol_id, line)].
     let mut by_file: FileNameIndex = HashMap::new();
-    let mut kind_of: HashMap<i64, String> = HashMap::new();
-    let mut container_of: HashMap<i64, Option<String>> = HashMap::new();
-    let mut local_of: HashMap<i64, bool> = HashMap::new();
-    let mut scope_of: HashMap<i64, Option<String>> = HashMap::new();
+    // One entry per symbol id instead of four cloned maps.
+    let mut meta_of: HashMap<i64, SymbolMeta> = HashMap::new();
     for c in symbols_by_name.values().flatten() {
-        kind_of.entry(c.id).or_insert_with(|| c.kind.clone());
-        container_of
-            .entry(c.id)
-            .or_insert_with(|| c.container.clone());
-        local_of.entry(c.id).or_insert(c.is_local);
-        scope_of.entry(c.id).or_insert_with(|| c.scope.clone());
+        meta_of.entry(c.id).or_insert_with(|| SymbolMeta {
+            kind: c.kind.clone(),
+            container: c.container.clone(),
+            is_local: c.is_local,
+            scope: c.scope.clone(),
+        });
         by_file
             .entry(c.file_id)
             .or_default()
@@ -164,6 +170,20 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
         .collect();
 
     let mut updates: Vec<Resolution> = Vec::new();
+    if std::env::var_os("XREF_TIMING").is_some() {
+        eprintln!(
+            "[timing]   structures: symbols_by_name={} by_file={} kind_of={} container_of={} local_of={} scope_of={} sym_by_scope_name={} sym_by_path={} unique_names={}",
+            symbols_by_name.len(),
+            by_file.len(),
+            meta_of.len(),
+            0,
+            0,
+            0,
+            sym_by_scope_name.len(),
+            sym_by_path.len(),
+            unique_names.len()
+        );
+    }
     let mut resolutions_total = 0usize;
     let mut apply_mid = std::time::Duration::ZERO;
     let mut report = ResolveReport {
@@ -248,7 +268,12 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
                     }
                     // Same-directory evidence is for module-level symbols only:
                     // another file's function local is not a candidate.
-                    scored.retain(|c| container_of.get(&c.2).map(|c| c.is_none()).unwrap_or(true));
+                    scored.retain(|c| {
+                        meta_of
+                            .get(&c.2)
+                            .map(|m| m.container.is_none())
+                            .unwrap_or(true)
+                    });
                 }
             }
             if scored.is_empty() && unique_names.contains(r.name.as_str()) {
@@ -277,10 +302,10 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             // outer function's local visible inside a nested one, which is wrong
             // for C/C++ and not modeled for Python closures / Java captures yet.
             scored.retain(|c| {
-                if !local_of.get(&c.2).copied().unwrap_or(false) {
+                if !meta_of.get(&c.2).map(|m| m.is_local).unwrap_or(false) {
                     return true;
                 }
-                scope_of.get(&c.2).cloned().flatten().as_deref() == r.enclosing_key.as_deref()
+                meta_of.get(&c.2).and_then(|m| m.scope.as_deref()) == r.enclosing_key.as_deref()
             });
             if scored.is_empty() {
                 report.unresolved += 1;
@@ -290,7 +315,10 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             // candidates (never to invent a unique global candidate: that path
             // stays `ambiguous` through `no_evidence`).
             for c in &mut scored {
-                c.0 += kind_bonus(&r.kind, kind_of.get(&c.2).map(|s| s.as_str()).unwrap_or(""));
+                c.0 += kind_bonus(
+                    &r.kind,
+                    meta_of.get(&c.2).map(|m| m.kind.as_str()).unwrap_or(""),
+                );
             }
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
             // Best entry per symbol (a symbol may have several locations).
