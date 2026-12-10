@@ -147,3 +147,12 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 - 删除后 `freelist_count=15,355` 页(约 120MB 未归还);`wal_checkpoint(TRUNCATE)` 后文件仍为 1,718,509,568B
 
 结论:临时索引不是零成本(创建耗时 + 120MB 残留);是否持久化要同时看查询收益与 store 回退。
+
+## resolver 分桶查询成本 spike(kernel 子集,开发测量)
+
+- 未解析引用的 distinct name:117,536
+- 10k name 批:refs 70,873 行,查询 0.26s;symbols 32 行,0.01s
+- 20k name 批:refs 183,492 行,查询 0.83s;symbols 319 行,0.02s
+- (name,id) 索引:创建 3.62s、125.8MB
+
+结论:按名查询的成本远低于当前 resolve(该子集约 87s),分桶在查询侧可行;最终是否值得仍以完整对拍、峰值与总耗时为准。
