@@ -2024,6 +2024,56 @@ fn global_uniqueness_ignores_function_locals() {
 }
 
 #[test]
+fn macro_decorated_definition_is_not_guessed() {
+    // The macro is parsed as the function name and the real name as a call.
+    // We must not invent a function symbol or an enclosing scope for it.
+    let src = "#define A(x) x\nvoid * A(1)\nf(void) {\n    int v = 1;\n    return v;\n}\nint g(void) {\n    int v = 2;\n    return v;\n}\n";
+    let (_root, _idx, s) = indexed(&[("a.c", src)]);
+    let fake: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE name='A' AND kind='function'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fake, 0, "the macro must not become a function");
+
+    let (fid, line, col): (i64, u32, u32) = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT r.file_id, r.line, r.col FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='a.c' AND r.name='v' ORDER BY r.line LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert!(
+        x.targets.iter().all(|t| !t.raw_symbol.contains("|g|")),
+        "must not link f's v to g's v: {:?}",
+        x.targets
+    );
+
+    // Positive control: g's own v still resolves to g's local.
+    let (fid, line, col): (i64, u32, u32) = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT r.file_id, r.line, r.col FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='a.c' AND r.name='v' ORDER BY r.line DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{:?}", x.targets);
+    assert!(x.targets[0].raw_symbol.contains("|g|"), "{:?}", x.targets);
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;

@@ -61,6 +61,17 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         };
         let (name, name_node) = match name_cap {
             Some(n) => n,
+            None if is_def
+                && matches!(lang, Language::C | Language::Cpp)
+                && node.kind() == "function_definition" =>
+            {
+                // Macro-decorated definitions are not guessed: the strict
+                // chain must prove the name.
+                match function_name_strict(node, source) {
+                    Some(n) => n,
+                    None => continue,
+                }
+            }
             None if is_def => match ident_node(node, source) {
                 Some(n) => n,
                 None => continue,
@@ -96,7 +107,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 params: params_of(node, source),
                 internal_linkage: matches!(lang, Language::C | Language::Cpp)
                     && cpp_internal_linkage(node, source),
-                is_local: nearest_scope_is_function(node, lang),
+                is_local: nearest_scope_is_function(node, source, lang),
                 declaration,
             });
         } else {
@@ -219,16 +230,60 @@ fn ident_node<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, Node<'a>)> {
 }
 
 /// Enclosing named scopes, outermost first.
-fn scope_path(node: Node, source: &[u8], lang: Language) -> Vec<String> {
+/// Strict function name from a declarator chain. Returns `None` when the
+/// chain contains something we cannot interpret, e.g. a macro parsed as the
+/// function name with the real name as a call argument.
+fn function_name_strict<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, Node<'a>)> {
+    let mut cur = node.child_by_field_name("declarator");
+    while let Some(n) = cur {
+        match n.kind() {
+            "identifier"
+            | "field_identifier"
+            | "type_identifier"
+            | "namespace_identifier"
+            | "property_identifier" => {
+                let text = n.utf8_text(source).ok()?.to_string();
+                return Some((text, n));
+            }
+            "pointer_declarator"
+            | "function_declarator"
+            | "parenthesized_declarator"
+            | "array_declarator"
+            | "reference_declarator" => {
+                if n.kind() == "function_declarator" {
+                    let mut cursor = n.walk();
+                    if n.children(&mut cursor)
+                        .any(|c| matches!(c.kind(), "call_expression" | "ERROR"))
+                    {
+                        return None;
+                    }
+                }
+                cur = n.child_by_field_name("declarator");
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Named scopes enclosing `node`, outermost first, with whether each is a
+/// function. This single helper feeds scope paths, enclosing keys and
+/// `is_local`, so they cannot disagree.
+fn scope_chain(node: Node, source: &[u8], lang: Language) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     let mut cur = node.parent();
     while let Some(n) = cur {
-        if is_scope_kind(lang, n.kind()) {
+        if n.kind() == "function_definition" && matches!(lang, Language::C | Language::Cpp) {
+            // Never guess a function name from a macro-decorated definition.
+            if let Some((name, _)) = function_name_strict(n, source) {
+                out.push((name, true));
+            }
+        } else if is_scope_kind(lang, n.kind()) {
             if let Some((name, _)) = ident_node(n, source) {
                 // ident_node may pick a return type for odd nodes; only keep
                 // plausible identifiers.
                 if !name.contains(' ') && !name.contains('\n') {
-                    out.push(name);
+                    out.push((name, is_function_scope(n.kind())));
                 }
             }
         }
@@ -236,6 +291,13 @@ fn scope_path(node: Node, source: &[u8], lang: Language) -> Vec<String> {
     }
     out.reverse();
     out
+}
+
+fn scope_path(node: Node, source: &[u8], lang: Language) -> Vec<String> {
+    scope_chain(node, source, lang)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// Enclosing scope path of a reference, encoded unambiguously.
@@ -356,15 +418,11 @@ fn params_of(node: Node, source: &[u8]) -> Option<String> {
 }
 
 /// Whether the nearest enclosing named scope is a function/method.
-fn nearest_scope_is_function(node: Node, lang: Language) -> bool {
-    let mut cur = node.parent();
-    while let Some(n) = cur {
-        if is_scope_kind(lang, n.kind()) {
-            return is_function_scope(n.kind());
-        }
-        cur = n.parent();
-    }
-    false
+fn nearest_scope_is_function(node: Node, source: &[u8], lang: Language) -> bool {
+    scope_chain(node, source, lang)
+        .first()
+        .map(|(_, is_fn)| *is_fn)
+        .unwrap_or(false)
 }
 
 fn is_function_scope(kind: &str) -> bool {
@@ -584,6 +642,7 @@ fn walk(node: Node, f: &mut impl FnMut(Node)) {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
