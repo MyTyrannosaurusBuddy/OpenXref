@@ -14,28 +14,27 @@
 ## 全量索引(基线 vs 优化后)
 
 基线三次:`193.15s / 192.26s / 190.99s`
-优化后:`13.99s`(wall 14.41s)
+优化后:`13.991s`(elapsed;wall 14.409s)。下表“优化后”一列来自 review 的独立复跑,不与开发机单次混用。
 
 | 阶段 | 基线(代表值) | 优化后 |
 |---|---|---|
-| discover | 0.19s | 0.17s |
-| capture | 1.23s | 0.88s |
-| parse | 1.16s | 1.08s |
-| store | 5.69s | 5.82s |
-| **resolve** | **184.7s** | **5.57s** |
-| trigram | 0.31s | 0.31s |
-| publish | 0.02s | 0.02s |
+| discover | 0.19s | 0.159s |
+| capture | 1.23s | 0.812s |
+| parse | 1.16s | 1.104s |
+| store | 5.69s | 5.994s |
+| **resolve** | **184.7s** | **5.569s** |
+| trigram | 0.31s | 0.335s |
+| publish | 0.02s | 0.018s |
 
-resolve 内细分(优化后):`merge.setup 0.16s`、`merge.plan 0.05s`、
-`merge.count 3334`、`merge.loc 0.03s`、`merge.targets <1ms`、
-`merge.symbols 0.03s`、`merge.exec 0.12s`、`merge 0.35s`。
+resolve 内细分(优化后,review 复跑):`merge.count 3334`、
+`merge.loc 0.019s`、`merge.exec 0.138s`、`merge 0.349s`。
 
 ### 根因与修复
 
 `DELETE FROM symbols` 单项在基线占 179.4s(只有 3334 个 symbol)。
 `refs.enclosing_symbol_id` 有外键但**没有索引**,且为 `NO ACTION`,
 每删除一个 symbol 都要全表扫描 53.9 万条 refs。
-修复:该列加索引,外键改为 `ON DELETE SET NULL`(`INDEX_BATCH` 见 design.md,
+修复:该列加索引,外键改为 `ON DELETE SET NULL`(`INDEX_FORMAT` 见 design.md,
 `INDEX_FORMAT=11`)。
 
 ## 对拍方法
@@ -46,7 +45,7 @@ resolve 内细分(优化后):`merge.setup 0.16s`、`merge.plan 0.05s`、
 - `files`:排除 generation 与时间戳字段后差异 0;
 - `content.bin` 与 `seg-0.xtg`:SHA-256 完全一致。
 
-另:187 条 Rust 测试(含增量 vs 全量对拍的 search/xref/规范化 DB 比较)全部通过,
+另:188 条 Rust 测试(含增量 vs 全量对拍的 search/xref/规范化 DB 比较)全部通过,
 `fmt`、`clippy` 干净。
 
 ## 增量索引
@@ -61,3 +60,4 @@ resolve 内细分(优化后):`merge.setup 0.16s`、`merge.plan 0.05s`、
 索引体积(同上):首建 `gen 1.10MB / packs 43,780B(1) / facts 857KB /
 docids 78KB / total 2.04MB`;修改 100 个后 `gen 919KB / packs 48,360B(2) /
 facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
+
