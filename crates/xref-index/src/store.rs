@@ -462,6 +462,81 @@ impl Store {
         Ok(map)
     }
 
+    /// Temporary composite index for the name-batched resolver.
+    pub fn create_refs_name_index(&mut self) -> Result<()> {
+        self.conn
+            .execute_batch("CREATE INDEX IF NOT EXISTS idx_refs_name_id ON refs(name,id);")?;
+        Ok(())
+    }
+
+    pub fn drop_refs_name_index(&mut self) -> Result<()> {
+        self.conn
+            .execute_batch("DROP INDEX IF EXISTS idx_refs_name_id;")?;
+        Ok(())
+    }
+
+    /// Symbols (with one location each) whose name is in `names`.
+    pub fn symbols_by_names(&self, names: &[String]) -> Result<Vec<SymbolRow>> {
+        let mut out = Vec::new();
+        for chunk in names.chunks(500) {
+            let ph = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, s.container, s.scope, s.is_local
+                 FROM symbols s JOIN symbol_locations l ON l.symbol_id = s.id
+                 WHERE s.name IN ({ph})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok(SymbolRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    file_id: r.get(3)?,
+                    line: r.get(4)?,
+                    col: r.get(5)?,
+                    container: r.get(6)?,
+                    scope: r.get(7)?,
+                    is_local: r.get::<_, i64>(8)? != 0,
+                })
+            })?;
+            out.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        Ok(out)
+    }
+
+    /// Unresolved references whose name is in `names`; needs the name index.
+    pub fn unresolved_refs_by_names(&self, names: &[String]) -> Result<Vec<RefRow>> {
+        let mut out = Vec::new();
+        for chunk in names.chunks(500) {
+            let ph = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, file_id, name, kind, line, col, enclosing_key
+                 FROM refs WHERE resolution_status='{STATUS_UNRESOLVED}' AND name IN ({ph})
+                 ORDER BY name, id"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok(RefRow {
+                    id: r.get(0)?,
+                    file_id: r.get(1)?,
+                    name: r.get(2)?,
+                    kind: r.get(3)?,
+                    line: r.get(4)?,
+                    col: r.get(5)?,
+                    enclosing_key: r.get(6)?,
+                })
+            })?;
+            out.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        Ok(out)
+    }
+
     /// One page of unresolved references ordered by id (bounded reads).
     pub fn unresolved_refs_after(&self, after_id: i64, limit: usize) -> Result<Vec<RefRow>> {
         let mut stmt = self.conn.prepare(
