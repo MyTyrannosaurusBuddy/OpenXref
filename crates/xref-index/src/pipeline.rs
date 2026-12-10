@@ -23,11 +23,15 @@ use crate::facts::{FactsCache, FactsStats};
 use crate::resolver::{self, ResolveReport};
 use crate::store::{FileInsert, Store};
 
-/// Optional stage timing: set XREF_TIMING=1 to print per-stage durations.
+/// Optional stage timing: set XREF_TIMING=1 to print per-stage durations and
+/// the process working set (real RSS, not a sample of a separate process).
 macro_rules! mark {
     ($label:expr, $t:expr) => {
         if std::env::var_os("XREF_TIMING").is_some() {
-            eprintln!("[timing] {:>8} {:?}", $label, $t.elapsed());
+            let mem = memory_stats::memory_stats()
+                .map(|m| format!(" rss={}MB", m.physical_mem / (1024 * 1024)))
+                .unwrap_or_default();
+            eprintln!("[timing] {:>10} {:?}{}", $label, $t.elapsed(), mem);
         }
     };
 }

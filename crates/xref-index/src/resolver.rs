@@ -86,6 +86,13 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     let merged = merge_declarations(store, &include_map)?;
     mark!("merge", t_merge);
     let symbols_by_name = store.symbols_by_name()?;
+    if std::env::var_os("XREF_TIMING").is_some() {
+        eprintln!(
+            "[timing]   symbols_by_name={} refs={}",
+            symbols_by_name.len(),
+            refs.len()
+        );
+    }
 
     // Backfill enclosing_symbol_id from the recorded scope path: the symbol
     // whose own full path (scope + name) equals the enclosing path. Ambiguous
@@ -132,6 +139,9 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         }
     }
     let t_enc = std::time::Instant::now();
+    if std::env::var_os("XREF_TIMING").is_some() {
+        eprintln!("[timing]   enclosing_updates={}", enclosing_updates.len());
+    }
     store.apply_enclosing(&enclosing_updates)?;
     mark!("enclosing", t_enc);
 
@@ -297,6 +307,9 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         }
     }
 
+    if std::env::var_os("XREF_TIMING").is_some() {
+        eprintln!("[timing]   resolutions={}", updates.len());
+    }
     mark!("refs", t_refs);
     let t_apply = std::time::Instant::now();
     store.apply_resolutions(&updates)?;
