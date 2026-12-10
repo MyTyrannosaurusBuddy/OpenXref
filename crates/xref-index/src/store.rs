@@ -1720,6 +1720,89 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_symbol_nulls_enclosing_and_keeps_the_reference() {
+        let (_d, mut s) = tmp_store();
+        let fid = s
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "a.c",
+                repo: None,
+                lang: "c",
+                size: 1,
+                mtime: 1,
+                hash: "h",
+                is_ascii: true,
+                content_pack: "gen-1",
+                content_offset: 0,
+                content_length: 1,
+            })
+            .unwrap();
+        let sym = s
+            .upsert_symbol(
+                "l1",
+                "c|a.c||function|f",
+                None,
+                "c",
+                "f",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                "tree-sitter",
+            )
+            .unwrap();
+        let ref_id = s
+            .insert_ref(
+                fid,
+                0,
+                1,
+                1,
+                1,
+                1,
+                2,
+                "v",
+                "reference",
+                None,
+                STATUS_UNRESOLVED,
+            )
+            .unwrap();
+        s.conn()
+            .execute(
+                "UPDATE refs SET enclosing_symbol_id=?2 WHERE id=?1",
+                params![ref_id, sym],
+            )
+            .unwrap();
+
+        // Deleting the referenced symbol must SET NULL, not fail or delete.
+        s.conn()
+            .execute("DELETE FROM symbols WHERE id=?1", params![sym])
+            .unwrap();
+        let (enclosing, refs): (Option<i64>, i64) = s
+            .conn()
+            .query_row(
+                "SELECT enclosing_symbol_id, (SELECT COUNT(*) FROM refs WHERE id=?1)
+                 FROM refs WHERE id=?1",
+                params![ref_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(refs, 1, "the reference row must survive");
+        assert_eq!(enclosing, None, "enclosing must be cleared");
+        // The index that makes the FK cheap exists.
+        let idx: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='index' AND name='idx_refs_enclosing'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
     fn xref_follows_reference_to_definition() {
         let (_d, mut s) = tmp_store();
         let fid = s
