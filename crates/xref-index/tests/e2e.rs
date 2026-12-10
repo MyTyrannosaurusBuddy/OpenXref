@@ -1599,8 +1599,14 @@ fn scip_import_maps_documents_through_project_root() {
     write(root.path(), "sub/a.c", "int sub(void) { return 0; }\n");
     build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
 
-    let sub = root.path().join("sub").canonicalize().unwrap();
-    let project_root = format!("file://{}", sub.display());
+    let sub = root.path().join("sub");
+    // Standard URI form: file:///C:/... on Windows, file:///tmp/... elsewhere.
+    let sub_uri = sub.display().to_string().replace('\\', "/");
+    let project_root = if cfg!(windows) {
+        format!("file:///{sub_uri}")
+    } else {
+        format!("file://{sub_uri}")
+    };
     let doc = Document {
         relative_path: "a.c".into(),
         position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
@@ -1630,7 +1636,7 @@ fn scip_import_maps_documents_through_project_root() {
         origin: "scip:test".into(),
         strict: true,
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("import failed: {e:#}"));
 
     let s = Searcher::open(root.path(), idx.path()).unwrap();
     let covered: String = s

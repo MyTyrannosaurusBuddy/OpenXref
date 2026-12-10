@@ -1020,12 +1020,11 @@ fn project_prefix(project_root: &str, source_root: &Path) -> Result<String> {
         !project_root.is_empty(),
         "SCIP metadata has no project_root"
     );
-    let raw = project_root.strip_prefix("file://").unwrap_or(project_root);
-    let decoded = percent_decode(raw)?;
+    let p = scip_uri_to_path(project_root)?;
     let root = source_root
         .canonicalize()
         .with_context(|| format!("resolve source root {}", source_root.display()))?;
-    let pr = PathBuf::from(&decoded)
+    let pr = p
         .canonicalize()
         .with_context(|| format!("resolve SCIP project_root {project_root:?}"))?;
     let rel = pr.strip_prefix(&root).map_err(|_| {
@@ -1040,6 +1039,54 @@ fn project_prefix(project_root: &str, source_root: &Path) -> Result<String> {
         .replace('\\', "/")
         .trim_matches('/')
         .to_string())
+}
+
+/// Convert a SCIP `project_root` URI to a local path.
+///
+/// Handles `file:` URIs with an empty or `localhost` authority, Windows drive
+/// forms (`file:///C:/x`), UNC authorities, percent-encoding, and plain paths
+/// written by older indexers. Non-file schemes are rejected.
+fn scip_uri_to_path(uri: &str) -> Result<PathBuf> {
+    let Some(rest) = uri.strip_prefix("file:") else {
+        anyhow::ensure!(!uri.contains("://"), "unsupported project_root URI: {uri}");
+        return Ok(PathBuf::from(uri));
+    };
+    anyhow::ensure!(
+        !rest.contains('?') && !rest.contains('#'),
+        "project_root URI has a query or fragment: {uri}"
+    );
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    // Split authority from path; a two-character drive prefix is a path, not
+    // an authority (non-standard `file://C:/x`).
+    let (authority, path) = if rest.len() >= 2
+        && rest.as_bytes()[1] == b':'
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+    {
+        ("", rest)
+    } else {
+        match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        }
+    };
+    let decoded = percent_decode(path)?;
+    let mut p = match authority {
+        "" | "localhost" => PathBuf::from(&decoded),
+        other if cfg!(windows) => {
+            // UNC share: \\server\share\...
+            PathBuf::from(format!(r"\\{other}{}", decoded.replace('/', "\\")))
+        }
+        other => PathBuf::from(format!("//{other}{decoded}")),
+    };
+    // file:///C:/x decodes to /C:/x on Windows: drop the leading slash.
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy().into_owned();
+        if s.len() >= 3 && s.starts_with('/') && s.as_bytes()[2] == b':' {
+            p = PathBuf::from(&s[1..]);
+        }
+    }
+    Ok(p)
 }
 
 fn percent_decode(s: &str) -> Result<String> {
@@ -1070,6 +1117,35 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn scip_uris_map_to_local_paths() {
+        let norm = |p: PathBuf| p.to_string_lossy().replace('\\', "/");
+        // Standard forms: Windows drive and Unix absolute paths.
+        assert!(norm(scip_uri_to_path("file:///tmp/abc").unwrap()).ends_with("tmp/abc"));
+        assert!(norm(scip_uri_to_path("file://localhost/tmp/abc").unwrap()).ends_with("tmp/abc"));
+        if cfg!(windows) {
+            assert!(norm(scip_uri_to_path("file:///C:/x/y").unwrap()).ends_with("C:/x/y"));
+            assert!(norm(scip_uri_to_path("file://localhost/C:/x").unwrap()).ends_with("C:/x"));
+            // Non-standard form written by some indexers.
+            assert!(norm(scip_uri_to_path("file://C:/x").unwrap()).ends_with("C:/x"));
+            // UNC authority.
+            assert!(norm(scip_uri_to_path("file://server/share/x").unwrap())
+                .starts_with("//server/share"));
+        }
+        // Percent-encoded spaces and UTF-8.
+        let p = scip_uri_to_path("file:///a/sp%20ace/%E4%B8%AD").unwrap();
+        assert!(p.to_string_lossy().contains("sp ace"));
+        assert!(p.to_string_lossy().contains('中'));
+        // Plain paths stay supported; non-file schemes and queries are not.
+        assert_eq!(
+            scip_uri_to_path("rel/dir").unwrap(),
+            PathBuf::from("rel/dir")
+        );
+        assert!(scip_uri_to_path("https://example.com/x").is_err());
+        assert!(scip_uri_to_path("file:///x?y").is_err());
+        assert!(scip_uri_to_path("file:///bad%zz").is_err());
     }
 
     #[test]
