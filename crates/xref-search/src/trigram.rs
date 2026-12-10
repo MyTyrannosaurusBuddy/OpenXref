@@ -53,10 +53,11 @@ pub fn trigram_bytes(s: &str) -> Vec<u32> {
 }
 
 /// Builder for an immutable trigram index.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct IndexBuilder {
     postings: HashMap<u32, Vec<u32>>,
     max_doc: u32,
+    seen_any: bool,
 }
 
 impl IndexBuilder {
@@ -75,6 +76,7 @@ impl IndexBuilder {
             }
         }
         self.max_doc = self.max_doc.max(doc_id);
+        self.seen_any = true;
     }
 
     pub fn doc_count(&self) -> u32 {
@@ -88,6 +90,10 @@ impl IndexBuilder {
     /// Serialize the index: header, table (one row per gram), then all
     /// posting lists encoded as delta+varint.
     pub fn build(self) -> Vec<u8> {
+        self.build_in_memory()
+    }
+
+    fn build_in_memory(self) -> Vec<u8> {
         let mut grams: Vec<(u32, Vec<u32>)> = self.postings.into_iter().collect();
         grams.sort_by_key(|(g, _)| *g);
         for (_, p) in &mut grams {
@@ -95,11 +101,7 @@ impl IndexBuilder {
             p.dedup();
         }
         let n = grams.len() as u32;
-        let docs = if grams.is_empty() {
-            0
-        } else {
-            self.max_doc + 1
-        };
+        let docs = if self.seen_any { self.max_doc + 1 } else { 0 };
 
         let encoded: Vec<Vec<u8>> = grams
             .iter()
@@ -147,6 +149,310 @@ impl IndexBuilder {
     }
 }
 
+/// Bounds for the disk-backed trigram build.
+#[derive(Debug, Clone)]
+pub struct BuildConfig {
+    /// Approximate in-memory bytes before spilling a run.
+    pub run_budget_bytes: usize,
+    /// Maximum runs merged at once.
+    pub merge_fanin: usize,
+    /// Max documents per spilled record; a huge gram is split across runs.
+    pub max_record_docs: usize,
+}
+
+impl Default for BuildConfig {
+    fn default() -> Self {
+        Self {
+            run_budget_bytes: 256 * 1024 * 1024,
+            merge_fanin: 16,
+            max_record_docs: 65_536,
+        }
+    }
+}
+
+impl BuildConfig {
+    /// Clamp to legal minimums so the build always makes progress.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            run_budget_bytes: self.run_budget_bytes.max(64 * 1024),
+            merge_fanin: self.merge_fanin.max(2),
+            max_record_docs: self.max_record_docs.max(1),
+        }
+    }
+}
+
+/// A spilled, sorted run: records `gram u32, count u32, doc u32 * count`.
+struct RunReader {
+    r: std::io::BufReader<std::fs::File>,
+    cur: Option<(u32, Vec<u32>, usize)>,
+}
+
+impl RunReader {
+    fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self {
+            r: std::io::BufReader::new(std::fs::File::open(path)?),
+            cur: None,
+        })
+    }
+
+    fn advance(&mut self) -> std::io::Result<()> {
+        use std::io::Read;
+        let mut head = [0u8; 8];
+        match self.r.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.cur = None;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+        let gram = u32::from_le_bytes(head[0..4].try_into().unwrap());
+        let count = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+        let mut docs = vec![0u32; count];
+        let mut buf = vec![0u8; count * 4];
+        self.r.read_exact(&mut buf)?;
+        for (i, d) in docs.iter_mut().enumerate() {
+            *d = u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        self.cur = Some((gram, docs, 0));
+        Ok(())
+    }
+
+    /// Next (gram, doc), consuming the current record's docs in order.
+    fn next(&mut self) -> std::io::Result<Option<(u32, u32)>> {
+        loop {
+            match &mut self.cur {
+                None => return Ok(None),
+                Some((gram, docs, i)) => {
+                    if *i < docs.len() {
+                        let d = docs[*i];
+                        *i += 1;
+                        return Ok(Some((*gram, d)));
+                    }
+                    self.advance()?;
+                }
+            }
+        }
+    }
+}
+
+impl IndexBuilder {
+    /// Build the segment with a bounded working set, spilling sorted runs to
+    /// `tmp_dir` and merging them. Postings are written as strict v2
+    /// delta+varints; the gram table stays in memory (grams * 16B).
+    ///
+    /// Returns the final segment bytes. Temporary runs and the postings file
+    /// are removed on success and on failure.
+    pub fn build_bounded(
+        self,
+        tmp_dir: &std::path::Path,
+        cfg: &BuildConfig,
+    ) -> std::io::Result<Vec<u8>> {
+        use std::io::Write;
+        let cfg = cfg.sanitized();
+        std::fs::create_dir_all(tmp_dir)?;
+        let cleanup = |paths: &[std::path::PathBuf]| {
+            for p in paths {
+                let _ = std::fs::remove_file(p);
+            }
+        };
+        let result = (|| -> std::io::Result<Vec<u8>> {
+            let mut grams: Vec<(u32, Vec<u32>)> = self.postings.into_iter().collect();
+            grams.sort_by_key(|(g, _)| *g);
+            let docs = if self.seen_any { self.max_doc + 1 } else { 0 };
+
+            // Write one sorted run.
+            let write_run = |path: &std::path::Path,
+                             items: &[(u32, Vec<u32>)]|
+             -> std::io::Result<()> {
+                let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+                for (g, ds) in items {
+                    let mut ds = ds.clone();
+                    ds.sort_unstable();
+                    ds.dedup();
+                    for part in ds.chunks(cfg.max_record_docs) {
+                        w.write_all(&g.to_le_bytes())?;
+                        w.write_all(&(part.len() as u32).to_le_bytes())?;
+                        for d in part {
+                            w.write_all(&d.to_le_bytes())?;
+                        }
+                    }
+                }
+                w.flush()
+            };
+
+            // Split the sorted stream into budget-bounded runs.
+            let mut run_paths: Vec<std::path::PathBuf> = Vec::new();
+            let mut cur: Vec<(u32, Vec<u32>)> = Vec::new();
+            let mut cur_bytes = 0usize;
+            for (g, ds) in grams {
+                // Approximate cost: docs plus per-record overhead.
+                let records = ds.len().div_ceil(cfg.max_record_docs).max(1);
+                cur_bytes += ds.len() * 4 + records * 8 + 8;
+                cur.push((g, ds));
+                if cur_bytes >= cfg.run_budget_bytes {
+                    let p = tmp_dir.join(format!("run-{}.bin", run_paths.len()));
+                    write_run(&p, &cur)?;
+                    run_paths.push(p);
+                    cur.clear();
+                    cur_bytes = 0;
+                }
+            }
+            if !cur.is_empty() || run_paths.is_empty() {
+                let p = tmp_dir.join(format!("run-{}.bin", run_paths.len()));
+                write_run(&p, &cur)?;
+                run_paths.push(p);
+            }
+
+            // Reduce runs to at most fan-in by merging layers.
+            let mut layer = 1usize;
+            while run_paths.len() > cfg.merge_fanin {
+                let mut next = Vec::new();
+                for (i, group) in run_paths.chunks(cfg.merge_fanin).enumerate() {
+                    let out = tmp_dir.join(format!("merge-{layer}-{i}.bin"));
+                    merge_runs_to_run(group, &out)?;
+                    next.push(out);
+                }
+                run_paths = next;
+                layer += 1;
+            }
+
+            // Final merge: postings to a temp file, table in memory.
+            let postings_path = tmp_dir.join("postings.tmp");
+            let mut table: Vec<(u32, u32, u64)> = Vec::new();
+            {
+                let mut readers: Vec<RunReader> =
+                    run_paths.iter().map(|p| RunReader::open(p)).collect::<std::io::Result<_>>()?;
+                for rd in &mut readers {
+                    rd.advance()?;
+                }
+                let mut out = std::io::BufWriter::new(std::fs::File::create(&postings_path)?);
+                let mut offset: u64 = 0;
+                loop {
+                    // Smallest gram across runs.
+                    let mut min_gram: Option<u32> = None;
+                    for rd in &readers {
+                        if let Some((g, _, _)) = &rd.cur {
+                            min_gram = Some(min_gram.map_or(*g, |m| m.min(*g)));
+                        }
+                    }
+                    let Some(gram) = min_gram else { break };
+                    // Collect this gram's docs from every run, dedup.
+                    let mut docs: Vec<u32> = Vec::new();
+                    for rd in &mut readers {
+                        loop {
+                            let Some((g, ds, i)) = rd.cur.as_ref() else { break };
+                            if *g != gram {
+                                break;
+                            }
+                            docs.push(ds[*i]);
+                            let done = {
+                                let c = rd.cur.as_mut().unwrap();
+                                c.2 += 1;
+                                c.2 >= c.1.len()
+                            };
+                            if done {
+                                rd.advance()?;
+                            }
+                        }
+                    }
+                    docs.sort_unstable();
+                    docs.dedup();
+                    table.push((gram, docs.len() as u32, offset));
+                    let mut prev = 0u32;
+                    for (i, d) in docs.iter().enumerate() {
+                        let delta = if i == 0 { *d } else { *d - prev };
+                        prev = *d;
+                        let mut v = delta;
+                        loop {
+                            let mut b = (v & 0x7f) as u8;
+                            v >>= 7;
+                            if v != 0 {
+                                b |= 0x80;
+                            }
+                            out.write_all(&[b])?;
+                            offset += 1;
+                            if v == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                out.flush()?;
+            }
+
+            // Assemble header + table + payload.
+            let mut buf = Vec::new();
+            buf.extend_from_slice(MAGIC);
+            buf.extend_from_slice(&VERSION.to_le_bytes());
+            buf.extend_from_slice(&(table.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&docs.to_le_bytes());
+            for (g, count, off) in &table {
+                buf.extend_from_slice(&g.to_le_bytes());
+                buf.extend_from_slice(&count.to_le_bytes());
+                buf.extend_from_slice(&off.to_le_bytes());
+            }
+            let mut payload = std::io::BufReader::new(std::fs::File::open(&postings_path)?);
+            std::io::copy(&mut payload, &mut buf)?;
+            cleanup(&run_paths);
+            let _ = std::fs::remove_file(&postings_path);
+            Ok(buf)
+        })();
+        if result.is_err() {
+            if let Ok(entries) = std::fs::read_dir(tmp_dir) {
+                for e in entries.flatten() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        result
+    }
+}
+
+/// Merge `runs` into one sorted run file (used for layered reduction).
+fn merge_runs_to_run(runs: &[std::path::PathBuf], out: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut readers: Vec<RunReader> = runs
+        .iter()
+        .map(|p| RunReader::open(p))
+        .collect::<std::io::Result<_>>()?;
+    for rd in &mut readers {
+        rd.advance()?;
+    }
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    loop {
+        let mut min_gram: Option<u32> = None;
+        for rd in &readers {
+            if let Some((g, _, _)) = &rd.cur {
+                min_gram = Some(min_gram.map_or(*g, |m| m.min(*g)));
+            }
+        }
+        let Some(gram) = min_gram else { break };
+        let mut docs: Vec<u32> = Vec::new();
+        for rd in &mut readers {
+            while rd
+                .cur
+                .as_ref()
+                .map(|(g, ds, i)| *g == gram && *i < ds.len())
+                .unwrap_or(false)
+            {
+                docs.push(rd.cur.as_ref().unwrap().1[rd.cur.as_ref().unwrap().2]);
+                rd.cur.as_mut().unwrap().2 += 1;
+                if rd.cur.as_ref().unwrap().2 >= rd.cur.as_ref().unwrap().1.len() {
+                    rd.advance()?;
+                }
+            }
+        }
+        docs.sort_unstable();
+        docs.dedup();
+        w.write_all(&gram.to_le_bytes())?;
+        w.write_all(&(docs.len() as u32).to_le_bytes())?;
+        for d in &docs {
+            w.write_all(&d.to_le_bytes())?;
+        }
+    }
+    w.flush()
+}
 /// Read-only view over a serialized trigram index.
 pub struct TrigramIndex<'a> {
     data: &'a [u8],
@@ -681,6 +987,62 @@ mod tests {
         assert!(idx.postings(trigram_bytes("hel")[0]).is_err());
     }
     #[test]
+    fn bounded_build_matches_in_memory_builder() {
+        let mut b = IndexBuilder::new();
+        // Non-monotonic doc order, duplicates and a near-MAX id.
+        let docs = [7u32, 3, 7, 9, 0, u32::MAX - 1, 5, 5];
+        for (i, d) in docs.iter().enumerate() {
+            b.add_doc(*d, "hello world common");
+            if i % 3 == 0 {
+                b.add_doc(*d, "hello");
+            }
+        }
+        let expected = b.clone().build();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = BuildConfig {
+            run_budget_bytes: 64 * 1024,
+            merge_fanin: 2,
+            max_record_docs: 2,
+        };
+        let got = b.build_bounded(tmp.path(), &cfg).unwrap();
+        assert_eq!(got, expected, "byte-identical, hence same SHA-256");
+        // Temporary files are removed on success.
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn bounded_build_handles_empty_and_single_docs() {
+        // No docs at all.
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = IndexBuilder::new().build_bounded(tmp.path(), &BuildConfig::default()).unwrap();
+        assert_eq!(empty, IndexBuilder::new().build());
+
+        // A doc with no trigrams still sets doc_count.
+        let mut b = IndexBuilder::new();
+        b.add_doc(42, "ab"); // shorter than a trigram
+        let data = b.build_bounded(tmp.path(), &BuildConfig::default()).unwrap();
+        let idx = TrigramIndex::open(&data).unwrap();
+        assert_eq!(idx.doc_count(), 43, "max_doc + 1 even without postings");
+
+        // Single-element posting.
+        let mut b = IndexBuilder::new();
+        b.add_doc(9, "hello");
+        let data = b.build_bounded(tmp.path(), &BuildConfig::default()).unwrap();
+        let idx = TrigramIndex::open(&data).unwrap();
+        assert_eq!(idx.postings(trigram_bytes("hello")[0]).unwrap(), vec![9]);
+    }
+
+    #[test]
+    fn bounded_build_rejects_unwritable_tmp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let mut b = IndexBuilder::new();
+        b.add_doc(1, "hello");
+        assert!(b.build_bounded(&file, &BuildConfig::default()).is_err());
+    }
+
+    #[test]
     fn rejects_garbage() {
         assert!(matches!(
             TrigramIndex::open(b"nope"),
@@ -735,3 +1097,7 @@ mod tests {
         assert!(required_literals("[0-9]+").is_empty());
     }
 }
+
+
+
+

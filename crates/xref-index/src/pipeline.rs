@@ -700,7 +700,16 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             docs_in_segment += 1;
         }
     }
-    let segment = builder.build();
+    // Bounded, disk-backed build: runs spill under the staging dir and are
+    // merged; nothing is published on failure.
+    let run_tmp = gen_dir.join("trigram-tmp");
+    let segment = builder
+        .build_bounded(
+            &run_tmp,
+            &xref_search::trigram::BuildConfig::default(),
+        )
+        .context("bounded trigram build")?;
+    let _ = fs::remove_dir_all(&run_tmp);
     let seg_name = format!("seg-{new_seq}.xtg");
     fs::write(gen_dir.join(&seg_name), &segment)?;
     let trigram_bytes = segment.len() as u64;
@@ -1463,3 +1472,4 @@ mod tests {
         assert_eq!(size as u64, content.len() as u64);
     }
 }
+
