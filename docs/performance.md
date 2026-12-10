@@ -165,3 +165,4 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 - 语义:分支内全量测试(增量/全量对拍、xref dump)通过。
 - 未完成:超大 name/file 组外溢;merge 仍全量;与 main 的完整 A/B DB 对拍。
 - 判断:峰值收益真实但耗时代价明显;不为分桶而分桶,是否合入由评审决定。
+- 与 main 的完整语义 A/B 对拍(files/symbols/locations/refs/targets/includes 逐行、排除自增 id 与代际):SAME,差异 0。
