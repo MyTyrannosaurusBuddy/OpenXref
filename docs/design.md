@@ -376,8 +376,8 @@ GET /api/v1/stats?snapshot_id=
 ```
 
 schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/enclosing → M2
-（已完成）；API v1 → M3（未完成）。
-【原型现状】的旧实现使用 `/api/...` 与 1-based 字节列，且存在 §16 所列已知 P0。
+（已完成）；API v1 → M3（已完成）。
+当前已知限制见 §7.5 能力矩阵与 §14 风险。
 
 ## 10. 前端（Web UI）
 
@@ -444,7 +444,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 - SQLite 符号/引用存储（v2 模型已落地：content pack、字节区间、enclosing、候选目标；见 §16.7）。
 - 启发式名称解析（同文件 → include 可达 → 同目录 → 全局唯一；无证据时 ambiguous）。
 - axum 服务与 Web UI 端到端（搜索 → 打开文件 → 点击标识符 → 定义/引用面板）。
-- 84 个 Rust 测试通过（截至 M2 收尾），clippy 零警告（工程健康，不构成搜索或解析正确性的证明）。
+- 171 个 Rust 测试通过（截至 M5，以 `cargo test` 实际输出为准），clippy 零警告（工程健康，不构成搜索或解析正确性的证明）。
 
 初步基准（开发机，**非 AOSP 验证**）：
 

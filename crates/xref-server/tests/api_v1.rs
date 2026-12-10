@@ -420,9 +420,24 @@ async fn external_target_is_visible_over_http() {
         "external target has no location"
     );
 
-    // The API reports the published generation, not the parent.
+    // The API reports the same published generation and counts.
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(current.trim())
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let (_, stats) = get(&app, "/api/v1/stats").await;
     assert_eq!(stats["generation"], report.generation);
+    assert_eq!(stats["generation"], manifest["generation"]);
+    assert_eq!(stats["files"], manifest["files"]);
+    assert_eq!(stats["symbols"], manifest["symbols"]);
+    assert_eq!(stats["refs"], manifest["refs"]);
 }
 
 #[tokio::test]

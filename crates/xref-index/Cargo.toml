@@ -24,6 +24,7 @@ xref-scip = { version = "0.1.0", path = "../xref-scip" }
 [dev-dependencies]
 protobuf = "3.7.2"
 scip = "0.10.0"
+serde_json.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies.rusqlite]

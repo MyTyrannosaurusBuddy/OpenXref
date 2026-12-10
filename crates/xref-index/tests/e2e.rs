@@ -1500,8 +1500,8 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
 
     // Manifest, DB meta and the API all agree on the published generation.
     let gen_dir = idx.path().join("generations").join(&report.generation);
-    let manifest_text = fs::read_to_string(gen_dir.join("manifest.json")).unwrap();
-    assert!(manifest_text.contains(&format!("\"generation\": \"{}\"", report.generation)));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(gen_dir.join("manifest.json")).unwrap()).unwrap();
     let db = rusqlite::Connection::open(gen_dir.join("index.sqlite")).unwrap();
     let meta_gen: String = db
         .query_row("SELECT value FROM meta WHERE key='generation'", [], |r| {
@@ -1509,10 +1509,18 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
         })
         .unwrap();
     assert_eq!(meta_gen, report.generation);
-    let db_symbols: i64 = db
-        .query_row("SELECT COUNT(*) FROM symbols", [], |r| r.get(0))
+    let (db_files, db_symbols, db_refs): (i64, i64, i64) = db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM files), (SELECT COUNT(*) FROM symbols),
+                    (SELECT COUNT(*) FROM refs)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .unwrap();
-    assert!(manifest_text.contains(&format!("\"symbols\": {db_symbols}")));
+    assert_eq!(manifest["generation"], report.generation);
+    assert_eq!(manifest["files"], db_files);
+    assert_eq!(manifest["symbols"], db_symbols);
+    assert_eq!(manifest["refs"], db_refs);
 
     let s = Searcher::open(root.path(), idx.path()).unwrap();
     // b.c's L1 reference still has a target: L1 locations were kept.

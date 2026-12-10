@@ -19,5 +19,6 @@ tower-http = { version = "0.7.1", features = ["fs", "cors", "compression-gzip"] 
 http-body-util = "0.1.5"
 protobuf = "3.7.2"
 scip = "0.10.0"
+serde_json.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
