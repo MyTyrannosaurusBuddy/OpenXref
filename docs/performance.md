@@ -111,6 +111,12 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 - 查询 P50：`zmalloc` 4.1ms → 4.9ms，`int` 1.9ms → 2.7ms，正则 25.2ms → 26.3ms；
 - 冷启动 open+query（CLI，含进程启动，端到端代理）189ms → 141ms。
 
-**口径**：以上为开发机单次测量，非 review 复跑，不作验收依据；review 复跑数字待其独立测量后补充。
+**Review 复跑**（独立验证，验收依据）：
+- 压缩索引 `trigram=3.9MB`，build `elapsed=10.284s`（wall 10.552s）；
+- 查询交替 7 次中位数：`zmalloc` 5.593 → 6.524ms（+0.931ms），`int` 2.684 → 2.708ms（基本持平），正则 21.280 → 21.172ms（基本持平）；
+- 冷启动分解未独立测，开发代理值不作为 review 结论。
+
+**口径**：开发机数字为单次测量，仅作记录；以上 review 数字为验收依据。
 
 **对拍**：分页全量逐字段比较（hits、next_offset、complete、truncated、candidate_files、scanned_files、full_scan、degraded，页数一致，后续请求显式携带 snapshot_id，查询 URL 编码）。Redis `zmalloc` 9 页/806 hits、`replicaof` 4 页/302、`diskless` 4 页/324，两套索引完全一致。
+
