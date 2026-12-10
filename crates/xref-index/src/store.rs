@@ -93,7 +93,6 @@ CREATE TABLE IF NOT EXISTS refs (
   candidates_truncated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_refs_file ON refs(file_id);
-CREATE INDEX IF NOT EXISTS idx_refs_name ON refs(name);
 CREATE INDEX IF NOT EXISTS idx_refs_enclosing ON refs(enclosing_symbol_id);
 
 CREATE TABLE IF NOT EXISTS ref_targets (
