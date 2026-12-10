@@ -122,6 +122,8 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     // Composite index for (name, id) cursor reads.
     store.create_refs_name_index()?;
     const NAME_BUCKET: usize = 50_000;
+    const SOFT_GROUP: usize = 200_000;
+    const HARD_GROUP: usize = 1_000_000;
     let names: Vec<String> = {
         let mut stmt = store.conn().prepare(
             "SELECT DISTINCT name FROM refs WHERE resolution_status='unresolved' ORDER BY name",
@@ -129,7 +131,36 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for name_chunk in names.chunks(NAME_BUCKET) {
+    // Oversized name groups are isolated into their own bucket (one SQL pass,
+    // not one query per name); a hard limit refuses instead of loading them.
+    let oversize: Vec<(String, i64)> = {
+        let mut stmt = store.conn().prepare(
+            "SELECT s.name, COUNT(*) FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
+             GROUP BY s.name HAVING COUNT(*) > ?1",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![SOFT_GROUP as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if let Some((name, count)) = oversize.iter().find(|(_, c)| *c as usize > HARD_GROUP) {
+        anyhow::bail!(
+            "unsupported: name {name:?} has {count} symbols, over the {HARD_GROUP} limit"
+        );
+    }
+    let oversize_names: HashSet<&str> = oversize.iter().map(|(n, _)| n.as_str()).collect();
+    let mut chunks: Vec<Vec<String>> = names
+        .iter()
+        .filter(|n| !oversize_names.contains(n.as_str()))
+        .cloned()
+        .collect::<Vec<_>>()
+        .chunks(NAME_BUCKET)
+        .map(|c| c.to_vec())
+        .collect();
+    for (name, _) in &oversize {
+        chunks.push(vec![name.clone()]);
+    }
+    for name_chunk in &chunks {
         // Only this name group is resident; every index below is rebuilt.
         let sym_rows = store.symbols_by_names(name_chunk)?;
         let mut per_name: HashMap<&str, usize> = HashMap::new();
