@@ -387,6 +387,11 @@ pub struct ScipOccurrenceFacts {
     pub raw_symbol: String,
     pub start_byte: u32,
     pub end_byte: u32,
+    /// 1-based line and byte column (display cache, same as L1 locations).
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
     pub role: OccurrenceRole,
 }
 
@@ -405,6 +410,15 @@ pub struct ScipDocumentFacts {
 /// occurrence range must convert successfully; any error fails the document.
 pub fn document_facts(doc: &Document, content: &str) -> Result<ScipDocumentFacts> {
     let (enc, defaulted) = encoding_of(doc)?;
+    let starts = line_starts(content);
+    let pos_of = |byte: u32| -> (u32, u32) {
+        let b = byte as usize;
+        let li = match starts.binary_search(&b) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        (li as u32 + 1, (b - starts[li]) as u32 + 1)
+    };
     let mut occurrences = Vec::new();
     let mut symbols: std::collections::BTreeMap<String, ScipSymbolFacts> =
         std::collections::BTreeMap::new();
@@ -418,11 +432,17 @@ pub fn document_facts(doc: &Document, content: &str) -> Result<ScipDocumentFacts
         symbols
             .entry(key.clone())
             .or_insert_with(|| symbol_facts(&occ.symbol, &doc.relative_path));
+        let (line, col) = pos_of(start);
+        let (end_line, end_col) = pos_of(end);
         occurrences.push(ScipOccurrenceFacts {
             symbol_key: key,
             raw_symbol: occ.symbol.clone(),
             start_byte: start,
             end_byte: end,
+            line,
+            col,
+            end_line,
+            end_col,
             role: occurrence_role(occ),
         });
     }

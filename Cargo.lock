@@ -1459,6 +1459,7 @@ dependencies = [
  "walkdir",
  "xref-core",
  "xref-parse",
+ "xref-scip",
  "xref-search",
 ]
 

@@ -19,6 +19,7 @@ ignore = "0.4.35"
 memmap2.workspace = true
 regex.workspace = true
 quick-xml = "0.42.0"
+xref-scip = { version = "0.1.0", path = "../xref-scip" }
 
 [dev-dependencies]
 tempfile.workspace = true

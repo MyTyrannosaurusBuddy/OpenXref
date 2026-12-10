@@ -34,7 +34,7 @@ macro_rules! mark {
 }
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 7;
+pub const INDEX_FORMAT: u32 = 8;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -344,6 +344,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             let sid = store.upsert_symbol(
                 "l1",
                 &key,
+                None,
                 inp.lang.name(),
                 &sym.name,
                 sym.kind.as_str(),

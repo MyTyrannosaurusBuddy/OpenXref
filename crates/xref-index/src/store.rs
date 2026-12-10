@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS symbols (
   id        INTEGER PRIMARY KEY,
   scheme    TEXT NOT NULL,
   key       TEXT NOT NULL,
+  raw_symbol TEXT,               -- original SCIP symbol when key is internal
   lang      TEXT NOT NULL,
   name      TEXT NOT NULL,
   kind      TEXT NOT NULL,
@@ -101,6 +102,13 @@ CREATE TABLE IF NOT EXISTS ref_targets (
   PRIMARY KEY (ref_id, symbol_id)
 );
 CREATE INDEX IF NOT EXISTS idx_reftargets_symbol ON ref_targets(symbol_id);
+
+CREATE TABLE IF NOT EXISTS document_coverage (
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  origin  TEXT NOT NULL,
+  state   TEXT NOT NULL,
+  PRIMARY KEY (file_id, origin)
+);
 
 CREATE TABLE IF NOT EXISTS includes (
   file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -272,6 +280,7 @@ impl Store {
         &mut self,
         scheme: &str,
         key: &str,
+        raw_symbol: Option<&str>,
         lang: &str,
         name: &str,
         kind: &str,
@@ -282,14 +291,15 @@ impl Store {
         origin: &str,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO symbols(scheme,key,lang,name,kind,container,signature,params,scope,origin)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,signature,params,scope,origin)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(scheme,key) DO UPDATE SET
+               raw_symbol=COALESCE(symbols.raw_symbol, excluded.raw_symbol),
                container=COALESCE(symbols.container, excluded.container),
                signature=COALESCE(symbols.signature, excluded.signature),
                params=COALESCE(symbols.params, excluded.params),
                scope=COALESCE(symbols.scope, excluded.scope)",
-            params![scheme, key, lang, name, kind, container, signature, params, scope, origin],
+            params![scheme, key, raw_symbol, lang, name, kind, container, signature, params, scope, origin],
         )?;
         Ok(self.conn.query_row(
             "SELECT id FROM symbols WHERE scheme=?1 AND key=?2",
@@ -501,6 +511,143 @@ impl Store {
         Ok(())
     }
 
+    /// Replace one document's reference occurrences with L2 SCIP facts.
+    ///
+    /// L1 symbol locations are intentionally kept: references in uncovered
+    /// files still need their definitions. Only this file's refs are replaced.
+    pub fn apply_scip_document(
+        &mut self,
+        file_id: i64,
+        origin: &str,
+        facts: &xref_scip::ScipDocumentFacts,
+    ) -> Result<()> {
+        use std::collections::{HashMap, HashSet};
+        let tx = self.conn.transaction()?;
+        let lang: String = tx.query_row(
+            "SELECT lang FROM files WHERE id=?1",
+            params![file_id],
+            |r| r.get(0),
+        )?;
+        // Replace this document's reference occurrences (L1 or earlier L2).
+        tx.execute("DELETE FROM refs WHERE file_id=?1", params![file_id])?;
+
+        let mut ids: HashMap<String, i64> = HashMap::new();
+        {
+            let mut ins = tx.prepare(
+                "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,origin)
+                 VALUES('scip',?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(scheme,key) DO UPDATE SET
+                   raw_symbol=COALESCE(symbols.raw_symbol, excluded.raw_symbol)",
+            )?;
+            let mut sel = tx.prepare("SELECT id FROM symbols WHERE scheme='scip' AND key=?1")?;
+            for s in &facts.symbols {
+                ins.execute(params![
+                    s.key,
+                    s.raw_symbol,
+                    lang,
+                    s.name,
+                    s.kind,
+                    s.container,
+                    origin
+                ])?;
+                let id: i64 = sel.query_row(params![s.key], |r| r.get(0))?;
+                ids.insert(s.key.clone(), id);
+            }
+        }
+
+        // Definition / declaration occurrences become symbol locations.
+        let mut locs: HashSet<(i64, u32, u32)> = HashSet::new();
+        for o in &facts.occurrences {
+            if o.role == xref_scip::OccurrenceRole::Reference {
+                continue;
+            }
+            let sid = ids[&o.symbol_key];
+            if locs.insert((sid, o.start_byte, o.end_byte)) {
+                let role = if o.role == xref_scip::OccurrenceRole::Definition {
+                    "definition"
+                } else {
+                    "declaration"
+                };
+                tx.execute(
+                    "INSERT INTO symbol_locations
+                     (symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![
+                        sid,
+                        file_id,
+                        o.start_byte,
+                        o.end_byte,
+                        o.line,
+                        o.col,
+                        o.end_line,
+                        o.end_col,
+                        role
+                    ],
+                )?;
+            }
+        }
+
+        // Reference occurrences become refs + ref targets.
+        let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
+        for o in &facts.occurrences {
+            if o.role != xref_scip::OccurrenceRole::Reference {
+                continue;
+            }
+            if !seen.insert((o.symbol_key.clone(), o.start_byte, o.end_byte)) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'reference','resolved')",
+                params![
+                    file_id,
+                    o.start_byte,
+                    o.end_byte,
+                    o.line,
+                    o.col,
+                    o.end_line,
+                    o.end_col,
+                    o.raw_symbol
+                ],
+            )?;
+            let ref_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT OR IGNORE INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 VALUES(?1,?2,0,?3,'heuristic')",
+                params![ref_id, ids[&o.symbol_key], origin],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO document_coverage(file_id,origin,state) VALUES(?1,?2,'covered')
+             ON CONFLICT(file_id,origin) DO UPDATE SET state='covered'",
+            params![file_id, origin],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record coverage without importing (skipped/failed documents).
+    pub fn set_coverage(&mut self, file_id: i64, origin: &str, state: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO document_coverage(file_id,origin,state) VALUES(?1,?2,?3)
+             ON CONFLICT(file_id,origin) DO UPDATE SET state=excluded.state",
+            params![file_id, origin, state],
+        )?;
+        Ok(())
+    }
+
+    /// (origin, state, count) coverage summary.
+    pub fn coverage_summary(&self) -> Result<Vec<(String, String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT origin, state, COUNT(*) FROM document_coverage
+             GROUP BY origin, state ORDER BY origin, state",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn file_paths(&self) -> Result<HashMap<i64, String>> {
         let mut stmt = self.conn.prepare("SELECT id, path FROM files")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -670,7 +817,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT s.id, s.name, s.kind, s.scheme, s.key,
+                "SELECT s.id, s.name, s.kind, s.scheme, COALESCE(s.raw_symbol, s.key),
                         f.path, l.line, l.col, l.end_line, l.end_col,
                         l.start_byte, l.end_byte, l.role
                  FROM symbols s
@@ -735,7 +882,7 @@ impl Store {
         // LEFT JOIN: a placeholder symbol has no location and must still be
         // returned as a target.
         let mut stmt = self.conn.prepare(
-            "SELECT t.symbol_id, t.rank, t.confidence, s.name, s.kind, s.scheme, s.key,
+            "SELECT t.symbol_id, t.rank, t.confidence, s.name, s.kind, s.scheme, COALESCE(s.raw_symbol, s.key),
                     f.path, l.line, l.col, l.end_line, l.end_col,
                     l.start_byte, l.end_byte, l.role
              FROM ref_targets t
@@ -1150,6 +1297,7 @@ mod tests {
             .upsert_symbol(
                 "l1",
                 "c::f",
+                None,
                 "c",
                 "f",
                 "function",
@@ -1164,6 +1312,7 @@ mod tests {
             .upsert_symbol(
                 "l1",
                 "c::f",
+                None,
                 "c",
                 "f",
                 "function",
@@ -1202,7 +1351,17 @@ mod tests {
         // An external symbol has no local location.
         let ext = s
             .upsert_symbol(
-                "scip", "cxx ext#", "c", "ext", "class", None, None, None, None, "scip",
+                "scip",
+                "cxx ext#",
+                Some("cxx ext#"),
+                "c",
+                "ext",
+                "class",
+                None,
+                None,
+                None,
+                None,
+                "scip",
             )
             .unwrap();
         let ref_id = s
@@ -1323,6 +1482,127 @@ mod tests {
     }
 
     #[test]
+    fn scip_document_replaces_refs_but_keeps_l1_locations() {
+        let (_d, mut s) = tmp_store();
+        let fid = s
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "a.c",
+                repo: None,
+                lang: "c",
+                size: 1,
+                mtime: 1,
+                hash: "h",
+                is_ascii: true,
+                content_pack: "gen-1",
+                content_offset: 0,
+                content_length: 1,
+            })
+            .unwrap();
+        // L1 definition in this file, and a L1 reference to it.
+        let l1 = s
+            .upsert_symbol(
+                "l1",
+                "c|a.c||function|foo",
+                None,
+                "c",
+                "foo",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                "tree-sitter",
+            )
+            .unwrap();
+        s.insert_symbol_location(l1, fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.insert_ref(
+            fid,
+            100,
+            103,
+            5,
+            1,
+            5,
+            4,
+            "foo",
+            "call",
+            None,
+            STATUS_UNRESOLVED,
+        )
+        .unwrap();
+
+        let occ = |role, start, end| xref_scip::ScipOccurrenceFacts {
+            symbol_key: "scip|a.c|local 7".into(),
+            raw_symbol: "local 7".into(),
+            start_byte: start,
+            end_byte: end,
+            line: 1,
+            col: 1,
+            end_line: 1,
+            end_col: 4,
+            role,
+        };
+        let facts = xref_scip::ScipDocumentFacts {
+            path: "a.c".into(),
+            encoding: xref_scip::Encoding::Utf8,
+            encoding_defaulted: false,
+            occurrences: vec![
+                occ(xref_scip::OccurrenceRole::Definition, 0, 3),
+                occ(xref_scip::OccurrenceRole::Reference, 100, 103),
+                // Same span and symbol twice: stored once.
+                occ(xref_scip::OccurrenceRole::Reference, 100, 103),
+            ],
+            symbols: vec![xref_scip::ScipSymbolFacts {
+                key: "scip|a.c|local 7".into(),
+                raw_symbol: "local 7".into(),
+                name: "local 7".into(),
+                kind: "local".into(),
+                container: None,
+                document: Some("a.c".into()),
+            }],
+        };
+        s.apply_scip_document(fid, "scip:test", &facts).unwrap();
+
+        // L1 location survives (other files may still reference it).
+        let kept: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM symbol_locations WHERE symbol_id=?1",
+                params![l1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
+        // This file's refs are now the L2 ones, deduplicated.
+        let (n, status): (i64, String) = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*), MAX(resolution_status) FROM refs WHERE file_id=?1",
+                params![fid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(status, "resolved");
+        // Raw symbol is preserved next to the internal key.
+        let (key, raw): (String, String) = s
+            .conn()
+            .query_row(
+                "SELECT key, raw_symbol FROM symbols WHERE scheme='scip'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(key, "scip|a.c|local 7");
+        assert_eq!(raw, "local 7");
+        assert_eq!(
+            s.coverage_summary().unwrap(),
+            vec![("scip:test".to_string(), "covered".to_string(), 1)]
+        );
+    }
+
+    #[test]
     fn xref_follows_reference_to_definition() {
         let (_d, mut s) = tmp_store();
         let fid = s
@@ -1344,6 +1624,7 @@ mod tests {
             .upsert_symbol(
                 "l1",
                 "c::f",
+                None,
                 "c",
                 "f",
                 "function",

@@ -536,6 +536,7 @@ mod tests {
             .upsert_symbol(
                 "l1",
                 "c::helper",
+                None,
                 "c",
                 "helper",
                 "function",
@@ -553,6 +554,7 @@ mod tests {
             .upsert_symbol(
                 "l1",
                 "c::helper::decoy",
+                None,
                 "c",
                 "helper",
                 "function",
@@ -607,6 +609,7 @@ mod tests {
             .upsert_symbol(
                 "l1",
                 "c::main::helper",
+                None,
                 "c",
                 "helper",
                 "function",
