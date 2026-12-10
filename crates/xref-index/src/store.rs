@@ -445,6 +445,26 @@ impl Store {
         Ok(map)
     }
 
+    /// One page of unresolved references ordered by id (bounded reads).
+    pub fn unresolved_refs_after(&self, after_id: i64, limit: usize) -> Result<Vec<RefRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_id, name, kind, line, col, enclosing_key
+             FROM refs WHERE resolution_status=?1 AND id>?2 ORDER BY id LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![STATUS_UNRESOLVED, after_id, limit as i64], |r| {
+            Ok(RefRow {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                name: r.get(2)?,
+                kind: r.get(3)?,
+                line: r.get(4)?,
+                col: r.get(5)?,
+                enclosing_key: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn unresolved_refs(&self) -> Result<Vec<RefRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, file_id, name, kind, line, col, enclosing_key

@@ -32,6 +32,9 @@ enum Cmd {
         /// Files parsed/stored per chunk (bounds the working set).
         #[arg(long, default_value_t = 256)]
         parse_chunk: usize,
+        /// References resolved per batch (bounds resolver memory).
+        #[arg(long, default_value_t = 100_000)]
+        ref_batch: usize,
     },
     /// Run a text query against an index.
     Search {
@@ -98,9 +101,11 @@ fn main() -> Result<()> {
             root,
             out,
             parse_chunk,
+            ref_batch,
         } => {
             let mut opts = IndexOptions::new(&root, &out);
             opts.parse_chunk = parse_chunk;
+            opts.ref_batch = ref_batch;
             let r = build_index(&opts)?;
             println!("generation: {}", r.generation);
             println!(

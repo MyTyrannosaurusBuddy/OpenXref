@@ -57,6 +57,8 @@ pub struct IndexOptions {
     pub max_file_size: u64,
     /// Files parsed and stored per chunk (bounds the working set).
     pub parse_chunk: usize,
+    /// References resolved per batch (bounds resolver memory).
+    pub ref_batch: usize,
 }
 
 impl IndexOptions {
@@ -66,6 +68,7 @@ impl IndexOptions {
             out_dir: out_dir.into(),
             max_file_size: 8 * 1024 * 1024,
             parse_chunk: 256,
+            ref_batch: 100_000,
         }
     }
 }
@@ -120,6 +123,7 @@ pub(crate) struct CapturedTree {
     discovered_count: usize,
     written_bytes: u64,
     parse_chunk: usize,
+    ref_batch: usize,
     parent: Option<ParentState>,
     started: Instant,
 }
@@ -191,6 +195,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         discovered_count,
         written_bytes,
         parse_chunk: opts.parse_chunk,
+        ref_batch: opts.ref_batch,
         parent,
         started,
     })
@@ -208,6 +213,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         discovered_count,
         written_bytes,
         parse_chunk,
+        ref_batch,
         parent,
         started,
     } = tree;
@@ -613,7 +619,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
 
     // 5. Name resolution (L1).
     let t = Instant::now();
-    let resolve = resolver::resolve(&mut store)?;
+    let resolve = resolver::resolve_with_batch(&mut store, ref_batch)?;
     mark!("resolve", t);
 
     // 6. Trigram segments: append a delta for changed docs, or compact to one

@@ -47,7 +47,15 @@ macro_rules! mark {
 }
 
 pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
-    let refs = store.unresolved_refs()?;
+    resolve_with_batch(store, 100_000)
+}
+
+/// Resolve with a bounded reference batch size: refs are read page by page
+/// (id cursor), so the whole refs table is never resident. Note that
+/// symbols_by_name/by_file and the merge indexes are still fully resident;
+/// this does not make the resolver globally bounded.
+pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<ResolveReport> {
+    let ref_batch = ref_batch.max(1);
     let includes = store.all_includes()?;
     let paths = store.file_paths()?;
 
@@ -87,11 +95,7 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     mark!("merge", t_merge);
     let symbols_by_name = store.symbols_by_name()?;
     if std::env::var_os("XREF_TIMING").is_some() {
-        eprintln!(
-            "[timing]   symbols_by_name={} refs={}",
-            symbols_by_name.len(),
-            refs.len()
-        );
+        eprintln!("[timing]   symbols_by_name={}", symbols_by_name.len());
     }
 
     // Backfill enclosing_symbol_id from the recorded scope path: the symbol
@@ -124,27 +128,6 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
             .or_default()
             .push(c.id);
     }
-    let mut enclosing_updates: Vec<(i64, i64)> = Vec::new();
-    for r in &refs {
-        let Some(enc) = &r.enclosing_key else {
-            continue;
-        };
-        if let Some(ids) = sym_by_path.get(&r.file_id).and_then(|m| m.get(enc)) {
-            let uniq: HashSet<i64> = ids.iter().copied().collect();
-            if uniq.len() == 1 {
-                if let Some(id) = uniq.into_iter().next() {
-                    enclosing_updates.push((r.id, id));
-                }
-            }
-        }
-    }
-    let t_enc = std::time::Instant::now();
-    if std::env::var_os("XREF_TIMING").is_some() {
-        eprintln!("[timing]   enclosing_updates={}", enclosing_updates.len());
-    }
-    store.apply_enclosing(&enclosing_updates)?;
-    mark!("enclosing", t_enc);
-
     // Per-file name index: file_id -> name -> [(symbol_id, line)].
     let mut by_file: FileNameIndex = HashMap::new();
     let mut kind_of: HashMap<i64, String> = HashMap::new();
@@ -184,136 +167,169 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     let mut resolutions_total = 0usize;
     let mut apply_mid = std::time::Duration::ZERO;
     let mut report = ResolveReport {
-        refs: refs.len(),
+        refs: 0,
         merged,
         ..Default::default()
     };
     let mut reach_cache: HashMap<i64, HashSet<i64>> = HashMap::new();
     let t_refs = std::time::Instant::now();
 
-    for r in &refs {
-        let Some(candidates) = symbols_by_name.get(&r.name) else {
-            report.unresolved += 1;
-            continue;
-        };
-        if candidates.is_empty() {
-            report.unresolved += 1;
-            continue;
+    let mut after_id = 0i64;
+    loop {
+        let batch = store.unresolved_refs_after(after_id, ref_batch)?;
+        if batch.is_empty() {
+            break;
         }
-        let reachable = reach_cache
-            .entry(r.file_id)
-            .or_insert_with(|| reachable_files(r.file_id, &include_map));
+        after_id = batch.last().unwrap().id;
+        report.refs += batch.len();
 
-        // Short-circuiting evidence search: strongest evidence first.
-        let mut scored: Vec<(i32, u32, i64)> = Vec::new();
-        // 1a. Same file and same full enclosing scope: shadowing wins.
-        if let Some(enc) = &r.enclosing_key {
-            if let Some(ids) = sym_by_scope_name
-                .get(&r.file_id)
-                .and_then(|m| m.get(&(Some(enc.clone()), r.name.clone())))
-            {
-                for id in ids {
-                    scored.push((131, 0, *id));
+        // Enclosing backfill for this batch; the batch is released at the end
+        // of the iteration.
+        let t_enc = std::time::Instant::now();
+        let mut enclosing_updates: Vec<(i64, i64)> = Vec::new();
+        for r in &batch {
+            let Some(enc) = &r.enclosing_key else {
+                continue;
+            };
+            if let Some(ids) = sym_by_path.get(&r.file_id).and_then(|m| m.get(enc)) {
+                let uniq: HashSet<i64> = ids.iter().copied().collect();
+                if uniq.len() == 1 {
+                    if let Some(id) = uniq.into_iter().next() {
+                        enclosing_updates.push((r.id, id));
+                    }
                 }
             }
         }
-        // 1b. Same file.
-        if scored.is_empty() {
-            collect_from_file(&mut scored, &by_file, r.file_id, &r.name, r.line, 101);
+        if std::env::var_os("XREF_TIMING").is_some() {
+            eprintln!("[timing]   enclosing_updates={}", enclosing_updates.len());
         }
-        if scored.is_empty() {
-            for fid in reachable.iter() {
-                collect_from_file(&mut scored, &by_file, *fid, &r.name, r.line, 51);
+        store.apply_enclosing(&enclosing_updates)?;
+        mark!("enclosing", t_enc);
+
+        for r in &batch {
+            let Some(candidates) = symbols_by_name.get(&r.name) else {
+                report.unresolved += 1;
+                continue;
+            };
+            if candidates.is_empty() {
+                report.unresolved += 1;
+                continue;
             }
-        }
-        if scored.is_empty() {
-            if let Some(ids) = dir_of.get(&r.file_id).and_then(|d| by_dir.get(d)) {
-                for fid in ids {
-                    collect_from_file(&mut scored, &by_file, *fid, &r.name, r.line, 21);
+            let reachable = reach_cache
+                .entry(r.file_id)
+                .or_insert_with(|| reachable_files(r.file_id, &include_map));
+
+            // Short-circuiting evidence search: strongest evidence first.
+            let mut scored: Vec<(i32, u32, i64)> = Vec::new();
+            // 1a. Same file and same full enclosing scope: shadowing wins.
+            if let Some(enc) = &r.enclosing_key {
+                if let Some(ids) = sym_by_scope_name
+                    .get(&r.file_id)
+                    .and_then(|m| m.get(&(Some(enc.clone()), r.name.clone())))
+                {
+                    for id in ids {
+                        scored.push((131, 0, *id));
+                    }
                 }
-                // Same-directory evidence is for module-level symbols only:
-                // another file's function local is not a candidate.
-                scored.retain(|c| container_of.get(&c.2).map(|c| c.is_none()).unwrap_or(true));
             }
-        }
-        if scored.is_empty() && unique_names.contains(r.name.as_str()) {
-            // Global evidence is module-level only: another function's local
-            // is not a global candidate.
-            for c in candidates.iter().filter(|c| c.container.is_none()) {
-                scored.push((11, c.line.abs_diff(r.line), c.id));
+            // 1b. Same file.
+            if scored.is_empty() {
+                collect_from_file(&mut scored, &by_file, r.file_id, &r.name, r.line, 101);
             }
-        }
-        // No local evidence and not globally unique: keep the global
-        // (module-level) candidates as an explicit ambiguous set instead of
-        // guessing.
-        let mut no_evidence = false;
-        if scored.is_empty() {
-            for c in candidates.iter().filter(|c| c.container.is_none()) {
-                scored.push((1, c.line.abs_diff(r.line), c.id));
+            if scored.is_empty() {
+                for fid in reachable.iter() {
+                    collect_from_file(&mut scored, &by_file, *fid, &r.name, r.line, 51);
+                }
             }
-            no_evidence = true;
-        }
-        if scored.is_empty() {
-            report.unresolved += 1;
-            continue;
-        }
-        // Uniform lexical-visibility rule: a local symbol only participates in
-        // the exact named scope that contains it. Prefix matching would make an
-        // outer function's local visible inside a nested one, which is wrong
-        // for C/C++ and not modeled for Python closures / Java captures yet.
-        scored.retain(|c| {
-            if !local_of.get(&c.2).copied().unwrap_or(false) {
-                return true;
+            if scored.is_empty() {
+                if let Some(ids) = dir_of.get(&r.file_id).and_then(|d| by_dir.get(d)) {
+                    for fid in ids {
+                        collect_from_file(&mut scored, &by_file, *fid, &r.name, r.line, 21);
+                    }
+                    // Same-directory evidence is for module-level symbols only:
+                    // another file's function local is not a candidate.
+                    scored.retain(|c| container_of.get(&c.2).map(|c| c.is_none()).unwrap_or(true));
+                }
             }
-            scope_of.get(&c.2).cloned().flatten().as_deref() == r.enclosing_key.as_deref()
-        });
-        if scored.is_empty() {
-            report.unresolved += 1;
-            continue;
-        }
-        // Kind evidence applies after every evidence branch collected its
-        // candidates (never to invent a unique global candidate: that path
-        // stays `ambiguous` through `no_evidence`).
-        for c in &mut scored {
-            c.0 += kind_bonus(&r.kind, kind_of.get(&c.2).map(|s| s.as_str()).unwrap_or(""));
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        // Best entry per symbol (a symbol may have several locations).
-        let mut top: Vec<(i32, u32, i64)> = Vec::with_capacity(scored.len().min(16));
-        for c in scored {
-            if !top.iter().any(|o| o.2 == c.2) {
-                top.push(c);
+            if scored.is_empty() && unique_names.contains(r.name.as_str()) {
+                // Global evidence is module-level only: another function's local
+                // is not a global candidate.
+                for c in candidates.iter().filter(|c| c.container.is_none()) {
+                    scored.push((11, c.line.abs_diff(r.line), c.id));
+                }
             }
-        }
-        let best_score = top[0].0;
-        let tied = top.iter().filter(|c| c.0 == best_score).count();
-        let status = if no_evidence || tied > 1 {
-            report.ambiguous += 1;
-            STATUS_AMBIGUOUS
-        } else {
-            report.resolved += 1;
-            STATUS_RESOLVED
-        };
-        // Keep the top candidates (deterministic order), rank 0 is primary.
-        let candidate_count = top.len() as u32;
-        let truncated = top.len() > 3;
-        for (rank, c) in top.iter().take(3).enumerate() {
-            updates.push(Resolution {
-                ref_id: r.id,
-                symbol_id: c.2,
-                rank: rank as i32,
-                status,
-                candidate_count: Some(candidate_count),
-                truncated,
+            // No local evidence and not globally unique: keep the global
+            // (module-level) candidates as an explicit ambiguous set instead of
+            // guessing.
+            let mut no_evidence = false;
+            if scored.is_empty() {
+                for c in candidates.iter().filter(|c| c.container.is_none()) {
+                    scored.push((1, c.line.abs_diff(r.line), c.id));
+                }
+                no_evidence = true;
+            }
+            if scored.is_empty() {
+                report.unresolved += 1;
+                continue;
+            }
+            // Uniform lexical-visibility rule: a local symbol only participates in
+            // the exact named scope that contains it. Prefix matching would make an
+            // outer function's local visible inside a nested one, which is wrong
+            // for C/C++ and not modeled for Python closures / Java captures yet.
+            scored.retain(|c| {
+                if !local_of.get(&c.2).copied().unwrap_or(false) {
+                    return true;
+                }
+                scope_of.get(&c.2).cloned().flatten().as_deref() == r.enclosing_key.as_deref()
             });
-        }
-        // Bound the resident resolution set: flush in batches.
-        if updates.len() >= 100_000 {
-            let ta = std::time::Instant::now();
-            store.apply_resolutions(&updates)?;
-            apply_mid += ta.elapsed();
-            resolutions_total += updates.len();
-            updates.clear();
+            if scored.is_empty() {
+                report.unresolved += 1;
+                continue;
+            }
+            // Kind evidence applies after every evidence branch collected its
+            // candidates (never to invent a unique global candidate: that path
+            // stays `ambiguous` through `no_evidence`).
+            for c in &mut scored {
+                c.0 += kind_bonus(&r.kind, kind_of.get(&c.2).map(|s| s.as_str()).unwrap_or(""));
+            }
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            // Best entry per symbol (a symbol may have several locations).
+            let mut top: Vec<(i32, u32, i64)> = Vec::with_capacity(scored.len().min(16));
+            for c in scored {
+                if !top.iter().any(|o| o.2 == c.2) {
+                    top.push(c);
+                }
+            }
+            let best_score = top[0].0;
+            let tied = top.iter().filter(|c| c.0 == best_score).count();
+            let status = if no_evidence || tied > 1 {
+                report.ambiguous += 1;
+                STATUS_AMBIGUOUS
+            } else {
+                report.resolved += 1;
+                STATUS_RESOLVED
+            };
+            // Keep the top candidates (deterministic order), rank 0 is primary.
+            let candidate_count = top.len() as u32;
+            let truncated = top.len() > 3;
+            for (rank, c) in top.iter().take(3).enumerate() {
+                updates.push(Resolution {
+                    ref_id: r.id,
+                    symbol_id: c.2,
+                    rank: rank as i32,
+                    status,
+                    candidate_count: Some(candidate_count),
+                    truncated,
+                });
+            }
+            // Bound the resident resolution set: flush in batches.
+            if updates.len() >= ref_batch {
+                let ta = std::time::Instant::now();
+                store.apply_resolutions(&updates)?;
+                apply_mid += ta.elapsed();
+                resolutions_total += updates.len();
+                updates.clear();
+            }
         }
     }
 

@@ -2490,6 +2490,37 @@ fn resolution_flush_boundary_keeps_every_target() {
 }
 
 #[test]
+fn ref_batch_size_does_not_change_results() {
+    // Cursor pagination must preserve order and counters for any batch size,
+    // including tiny ones that hit the boundary many times.
+    let src: String = (0..60)
+        .map(|i| format!("int f{i}(void);\nint u{i}(void) {{ return f{i}(); }}\n"))
+        .collect();
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", &src);
+    let mut dumps = Vec::new();
+    let mut counts = Vec::new();
+    for batch in [1usize, 7, 100_000] {
+        let idx = tempfile::tempdir().unwrap();
+        let opts = IndexOptions {
+            ref_batch: batch,
+            ..IndexOptions::new(root.path(), idx.path())
+        };
+        let report = build_index(&opts).unwrap();
+        counts.push((
+            report.resolve.resolved,
+            report.resolve.ambiguous,
+            report.resolve.unresolved,
+        ));
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        dumps.push((search_dump(&s), xref_dump(&s), db_dump(&s)));
+    }
+    assert_eq!(dumps[0], dumps[1], "batch 1 vs 7");
+    assert_eq!(dumps[1], dumps[2], "batch 7 vs all");
+    assert_eq!(counts[0], counts[2], "resolved/ambiguous/unresolved counts");
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
