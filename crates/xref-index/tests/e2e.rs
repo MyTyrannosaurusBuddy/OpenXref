@@ -1563,7 +1563,7 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
         index_dir: idx.path().to_path_buf(),
         scip_path: root.path().join("index.scip"),
-        origin: "scip:test".into(),
+        origin: "scip:test2".into(),
         strict: false,
         trusted: true,
     })
@@ -1577,6 +1577,32 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
         })
         .unwrap();
     assert_eq!(ref_conf, "exact");
+    // And the reference target is exact too.
+    assert_eq!(ref_conf, "exact");
+    // A second origin replaces the file's L2 data instead of duplicating it;
+    // both coverage rows stay as history and the latest origin is active.
+    assert_eq!(
+        s.store().coverage_summary().unwrap(),
+        vec![
+            ("scip:test".to_string(), "covered".to_string(), 1),
+            ("scip:test2".to_string(), "covered".to_string(), 1),
+        ]
+    );
+    let l2_locs: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbol_locations WHERE file_id=?1
+             AND symbol_id IN (SELECT id FROM symbols WHERE scheme='scip')",
+            rusqlite::params![a_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(l2_locs, 1, "a second origin must replace, not duplicate");
+    assert_eq!(
+        s.import_metadata().unwrap()["origin"].as_str(),
+        Some("scip:test2")
+    );
     // Direct definition jump target is exact too (not hardcoded heuristic).
     let x = s.store().xref_at(a_id, 1, 5).unwrap();
     assert_eq!(x.targets[0].confidence, "exact");
@@ -1751,6 +1777,48 @@ fn scip_import_rejects_missing_or_outside_project_root() {
     assert!(
         err.contains("outside the source root"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn duplicate_scip_documents_are_rejected() {
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int f(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let before = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+
+    let doc = Document {
+        relative_path: "a.c".into(),
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc.clone(), doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("dup.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    assert!(
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path,
+            origin: "scip:test".into(),
+            strict: false,
+            trusted: false,
+        })
+        .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        before
     );
 }
 

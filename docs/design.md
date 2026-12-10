@@ -398,6 +398,14 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 - **格式**：`INDEX_FORMAT=7`；不兼容的旧索引在打开时明确拒绝并提示重建。
 - **性能记录**：`tools/bench-incremental.ps1` 分项记录 discover/capture/parse/store/
   resolve/trigram/publish 以及各代索引体积，只记录不下结论。
+
+- **SCIP 导入（M5）**：streaming 解析；`project_root` 必须位于源码 root 内；staging
+  generation + 事务，失败不发布；document 级覆盖（只替换该文件 refs，保留 L1
+  locations）；外部符号以无 location 的 placeholder 表示；`--trusted-indexer` 才标
+  `exact`，默认 `heuristic`。一次导入内重复 document 报错；多 origin 时最新导入生效，
+  coverage 按 origin 保留历史，`active_origin` 指向最新。
+- **真实 SCIP 索引验证**：本机没有 scip-java/scip-clang，**未验证**；当前仅用手工
+  fixture 与单元/端到端测试。
 - **分片**：按顶层目录/仓库分片与 fan-out 属 M6；M1 单 shard。
 - **多版本**：每个快照独立索引目录；M4 起 unchanged 文件引用旧 content pack；
   旧代回收与保留策略属 M6。
@@ -414,7 +422,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 | **M2** | 语法级符号/引用/能力矩阵：C/C++、Java、Python 最小 fixture | §7.4 矩阵；四态语义；多声明位置、嵌套 enclosing、新增定义使旧唯一解析失效；真实仓库抽样按语言报样本量与结果，不给无依据的总正确率 |
 | **M3** | axum API v1 + vanilla TS/CM6 | 搜索、浏览、定义/候选/引用跳转；不引入 React；不做编辑、权限、多版本 |
 | **M4** | repo manifest + correctness-first 增量 | 已实现：repo manifest；facts 缓存；稳定 doc_id；delta segment + tombstone；真实 compaction；跨代 content pack 复用；重启可见。严格模式默认内容 hash（`--fast` 为**未来选项**，尚未实现）。对拍测试覆盖修改/删除/新增/重命名/空文件/同尺寸同 mtime/二进制↔文本，并与全量重建逐项一致。性能记录见 `tools/bench-incremental.ps1`（只记录，不设门槛） |
-| **M5** | SCIP importer | 仅 SCIP；Kythe 仅保留未来方向；`local` 按 document 限定；精度由 indexer 元数据决定 |
+| **M5** | SCIP importer + 文档级覆盖 | 已实现：streaming 解析、range/encoding 转换、`project_root` 映射、staging 导入（失败不发布）、document coverage、external placeholder、显式 `--trusted-indexer` 置信度、L2 优先展示、重复 document 拒绝与多 origin 策略。**真实 SCIP 工具未验证**（本机无 scip-java/scip-clang，fixture 为手工构造）；Kythe 仅未来方向 |
 | **M6** | 分布式分片、多版本、权限 | 后续 |
 
 ## 13. 原型现状与基准

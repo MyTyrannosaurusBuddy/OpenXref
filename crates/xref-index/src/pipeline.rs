@@ -917,6 +917,9 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
             .context("parent manifest has no source root")?,
     );
     let root_prefix: RefCell<Option<String>> = RefCell::new(None);
+    // One SCIP document per path: duplicates are an indexer error, not a
+    // silent last-wins.
+    let mut seen_docs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let result = xref_scip::read_index(
         &mut reader,
         &limits,
@@ -936,6 +939,10 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
                 format!("{prefix}/{}", doc.relative_path)
             };
             let path = normalize_scip_path(&joined)?;
+            anyhow::ensure!(
+                seen_docs.insert(path.clone()),
+                "duplicate SCIP document for {path}"
+            );
             let Some(meta) = files.get(&path) else {
                 if opts.strict {
                     anyhow::bail!("SCIP document is not in the snapshot: {path}");

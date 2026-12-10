@@ -547,6 +547,9 @@ fn v1_stats_in(searcher: &Searcher, p: V1Stats) -> Result<Json<Value>, ApiError>
             "by_origin": by_origin,
             "uncovered_snapshot_files": uncovered,
             "skipped_scip_documents": skipped_scip_documents,
+            // The latest import wins for a covered file; older origin rows
+            // are historical, not active.
+            "active_origin": searcher.import_metadata().and_then(|v| v["origin"].as_str()),
         },
     })))
 }
