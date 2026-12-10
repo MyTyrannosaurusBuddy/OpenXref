@@ -1498,14 +1498,6 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     assert_eq!(report.covered, 1);
     assert_ne!(before.trim(), report.generation);
 
-    let report = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
-        index_dir: idx.path().to_path_buf(),
-        scip_path: root.path().join("index.scip"),
-        origin: "scip:test".into(),
-        strict: false,
-        trusted: true,
-    })
-    .unwrap();
     // Manifest, DB meta and the API all agree on the published generation.
     let gen_dir = idx.path().join("generations").join(&report.generation);
     let manifest_text = fs::read_to_string(gen_dir.join("manifest.json")).unwrap();
