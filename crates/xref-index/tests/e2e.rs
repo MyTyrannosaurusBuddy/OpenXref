@@ -1477,7 +1477,7 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     };
     let index = Index {
         metadata: Some(Metadata {
-            project_root: "file:///".into(),
+            project_root: format!("file://{}", root.path().display()),
             ..Default::default()
         })
         .into(),
@@ -1558,7 +1558,7 @@ fn failed_scip_import_does_not_publish() {
     };
     let index = Index {
         metadata: Some(Metadata {
-            project_root: "file:///".into(),
+            project_root: format!("file://{}", root.path().display()),
             ..Default::default()
         })
         .into(),
@@ -1584,6 +1584,115 @@ fn failed_scip_import_does_not_publish() {
     );
     let s = Searcher::open(root.path(), idx.path()).unwrap();
     assert!(!s.search(&parse_query("foo"), 10).unwrap().hits.is_empty());
+}
+
+#[test]
+fn scip_import_maps_documents_through_project_root() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    // Same file name in two directories.
+    write(root.path(), "a.c", "int top(void) { return 0; }\n");
+    write(root.path(), "sub/a.c", "int sub(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let sub = root.path().join("sub").canonicalize().unwrap();
+    let project_root = format!("file://{}", sub.display());
+    let doc = Document {
+        relative_path: "a.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, 4, 0, 7],
+            symbol: "cxx . a.c/ sub#".into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root,
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("sub.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: true,
+    })
+    .unwrap();
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let covered: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT f.path FROM document_coverage dc JOIN files f ON f.id=dc.file_id",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        covered, "sub/a.c",
+        "project_root must select the subdirectory file"
+    );
+}
+
+#[test]
+fn scip_import_rejects_missing_or_outside_project_root() {
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int f(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let import = |index: Index, name: &str| {
+        let scip_path = root.path().join(name);
+        fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path,
+            origin: "scip:test".into(),
+            strict: false,
+        })
+    };
+
+    // Missing project_root.
+    let index = Index {
+        metadata: Some(Metadata::default()).into(),
+        documents: vec![Document::default()],
+        ..Default::default()
+    };
+    assert!(import(index, "missing.scip").is_err());
+
+    // project_root outside the source tree.
+    let other = tempfile::tempdir().unwrap();
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", other.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![Document::default()],
+        ..Default::default()
+    };
+    let err = import(index, "outside.scip").unwrap_err().to_string();
+    assert!(
+        err.contains("outside the source root"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]

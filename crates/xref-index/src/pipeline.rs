@@ -908,11 +908,31 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         .with_context(|| format!("open {}", opts.scip_path.display()))?;
     let mut reader = std::io::BufReader::new(file);
     let limits = xref_scip::StreamLimits::default();
+    let source_root = PathBuf::from(
+        parent_manifest["root"]
+            .as_str()
+            .context("parent manifest has no source root")?,
+    );
+    let root_prefix: RefCell<Option<String>> = RefCell::new(None);
     let result = xref_scip::read_index(
         &mut reader,
         &limits,
+        |md| {
+            // Runs before any document callback.
+            *root_prefix.borrow_mut() = Some(project_prefix(&md.project_root, &source_root)?);
+            Ok(())
+        },
         |doc| {
-            let path = normalize_scip_path(&doc.relative_path)?;
+            let prefix = root_prefix.borrow();
+            let prefix = prefix
+                .as_ref()
+                .context("SCIP metadata missing before documents")?;
+            let joined = if prefix.is_empty() {
+                doc.relative_path.clone()
+            } else {
+                format!("{prefix}/{}", doc.relative_path)
+            };
+            let path = normalize_scip_path(&joined)?;
             let Some(meta) = files.get(&path) else {
                 if opts.strict {
                     anyhow::bail!("SCIP document is not in the snapshot: {path}");
@@ -966,6 +986,13 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     );
     let tmp = opts.index_dir.join("CURRENT.tmp");
     fs::write(&tmp, &gen_id)?;
+    // Concurrency assumption: one import per index at a time. If another
+    // build published a newer generation meanwhile, refuse to overwrite it.
+    let now_current = fs::read_to_string(&current_path)?.trim().to_string();
+    anyhow::ensure!(
+        now_current == current,
+        "index changed during import (CURRENT is {now_current}, expected {current}); retry"
+    );
     fs::rename(&tmp, &current_path).context("publish CURRENT")?;
 
     Ok(ScipImportReport {
@@ -984,6 +1011,53 @@ fn normalize_scip_path(p: &str) -> Result<String> {
         "absolute SCIP document path: {p}"
     );
     xref_core::path::clean_rel_path(p).with_context(|| format!("invalid SCIP document path: {p}"))
+}
+
+/// Map `metadata.project_root` (a URI or path) onto a prefix relative to the
+/// indexed source root. The project root must be inside the source root.
+fn project_prefix(project_root: &str, source_root: &Path) -> Result<String> {
+    anyhow::ensure!(
+        !project_root.is_empty(),
+        "SCIP metadata has no project_root"
+    );
+    let raw = project_root.strip_prefix("file://").unwrap_or(project_root);
+    let decoded = percent_decode(raw)?;
+    let root = source_root
+        .canonicalize()
+        .with_context(|| format!("resolve source root {}", source_root.display()))?;
+    let pr = PathBuf::from(&decoded)
+        .canonicalize()
+        .with_context(|| format!("resolve SCIP project_root {project_root:?}"))?;
+    let rel = pr.strip_prefix(&root).map_err(|_| {
+        anyhow::anyhow!(
+            "SCIP project_root {} is outside the source root {}",
+            pr.display(),
+            root.display()
+        )
+    })?;
+    Ok(rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string())
+}
+
+fn percent_decode(s: &str) -> Result<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            anyhow::ensure!(i + 2 < b.len(), "bad percent escape in {s:?}");
+            let hex = std::str::from_utf8(&b[i + 1..i + 3])?;
+            out.push(u8::from_str_radix(hex, 16)?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Ok(String::from_utf8(out)?)
 }
 
 #[cfg(test)]

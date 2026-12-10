@@ -84,6 +84,7 @@ pub struct ScipIndexMeta {
 pub fn read_index<R: Read>(
     reader: &mut R,
     limits: &StreamLimits,
+    mut on_metadata: impl FnMut(&Metadata) -> Result<()>,
     mut on_document: impl FnMut(Document) -> Result<()>,
     mut on_external_symbol: impl FnMut(SymbolInformation) -> Result<()>,
 ) -> Result<ScipIndexMeta> {
@@ -113,8 +114,11 @@ pub fn read_index<R: Read>(
                     "SCIP metadata is {len} bytes, over the field limit"
                 );
                 let old = is.push_limit(len as u64)?;
-                meta.metadata = Some(Metadata::parse_from(&mut is)?);
+                let md = Metadata::parse_from(&mut is)?;
                 is.pop_limit(old);
+                // The root mapping must exist before any document callback.
+                on_metadata(&md)?;
+                meta.metadata = Some(md);
             }
             2 => {
                 anyhow::ensure!(
@@ -720,6 +724,7 @@ mod tests {
         let meta = read_index(
             &mut reader,
             limits,
+            |_| Ok(()),
             |d| {
                 docs.push(d);
                 Ok(())
@@ -773,6 +778,7 @@ mod tests {
         let res = read_index(
             &mut reader,
             &StreamLimits::default(),
+            |_| Ok(()),
             |_| {
                 calls += 1;
                 anyhow::bail!("stop")
@@ -827,6 +833,7 @@ mod tests {
         let res = read_index(
             &mut reader,
             &StreamLimits::default(),
+            |_| Ok(()),
             |_| {
                 calls += 1;
                 Ok(())
