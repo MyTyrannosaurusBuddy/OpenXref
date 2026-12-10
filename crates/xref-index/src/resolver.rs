@@ -131,8 +131,14 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     };
     for name_chunk in names.chunks(NAME_BUCKET) {
         // Only this name group is resident; every index below is rebuilt.
+        let sym_rows = store.symbols_by_names(name_chunk)?;
+        let mut per_name: HashMap<&str, usize> = HashMap::new();
+        for c in &sym_rows {
+            *per_name.entry(c.name.as_str()).or_default() += 1;
+        }
+        let max_sym_group = per_name.values().copied().max().unwrap_or(0);
         let mut symbols_by_name: HashMap<String, Vec<crate::store::SymbolRow>> = HashMap::new();
-        for c in store.symbols_by_names(name_chunk)? {
+        for c in sym_rows {
             symbols_by_name.entry(c.name.clone()).or_default().push(c);
         }
         let mut sym_by_scope_name: ScopeIndex = HashMap::new();
@@ -174,6 +180,14 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
 
         let batch = store.unresolved_refs_by_names(name_chunk)?;
         report.refs += batch.len();
+        if std::env::var_os("XREF_TIMING").is_some() {
+            eprintln!(
+                "[timing]   bucket names={} refs={} max_symbol_group={}",
+                name_chunk.len(),
+                batch.len(),
+                max_sym_group
+            );
+        }
 
         // Enclosing backfill for this batch; the batch is released at the end
         // of the iteration.
