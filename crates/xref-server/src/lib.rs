@@ -389,6 +389,7 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
         targets.push(json!({
             "symbol_id": t.symbol_id, "rank": t.rank, "confidence": t.confidence,
             "name": t.name, "kind": t.kind, "role": t.role,
+            "scheme": t.scheme, "raw_symbol": t.raw_symbol,
             "location": location,
         }));
     }

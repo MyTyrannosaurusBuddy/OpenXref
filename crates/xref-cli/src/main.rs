@@ -140,8 +140,8 @@ fn main() -> Result<()> {
                         t.kind, t.name, l.path, l.line, l.col, t.rank, t.confidence
                     ),
                     None => println!(
-                        "target: {} {} (external, no location) (rank {}, {})",
-                        t.kind, t.name, t.rank, t.confidence
+                        "target: {} {} [{}:{}] (external, no location) (rank {}, {})",
+                        t.kind, t.name, t.scheme, t.raw_symbol, t.rank, t.confidence
                     ),
                 }
             }

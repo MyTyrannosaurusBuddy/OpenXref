@@ -640,8 +640,11 @@ impl Store {
                 || m.candidate_count
                     .map(|c| c as usize > targets.len())
                     .unwrap_or(false);
-            // A truncated candidate set can never be claimed as resolved.
-            let status = if truncated {
+            // Guard: a resolved status without any target is corrupt data,
+            // not a resolved answer. Truncated candidate sets are ambiguous.
+            let status = if targets.is_empty() {
+                STATUS_UNSUPPORTED.to_string()
+            } else if truncated {
                 STATUS_AMBIGUOUS.to_string()
             } else {
                 m.status
@@ -667,7 +670,8 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT s.id, s.name, s.kind, f.path, l.line, l.col, l.end_line, l.end_col,
+                "SELECT s.id, s.name, s.kind, s.scheme, s.key,
+                        f.path, l.line, l.col, l.end_line, l.end_col,
                         l.start_byte, l.end_byte, l.role
                  FROM symbols s
                  JOIN symbol_locations l ON l.symbol_id = s.id
@@ -685,16 +689,18 @@ impl Store {
                         confidence: "heuristic".to_string(),
                         name: r.get(1)?,
                         kind: r.get(2)?,
+                        scheme: r.get(3)?,
+                        raw_symbol: r.get(4)?,
                         location: Some(XrefLocSpan {
-                            path: r.get(3)?,
-                            line: r.get(4)?,
-                            col: r.get(5)?,
-                            end_line: r.get(6)?,
-                            end_col: r.get(7)?,
-                            start_byte: r.get(8)?,
-                            end_byte: r.get(9)?,
+                            path: r.get(5)?,
+                            line: r.get(6)?,
+                            col: r.get(7)?,
+                            end_line: r.get(8)?,
+                            end_col: r.get(9)?,
+                            start_byte: r.get(10)?,
+                            end_byte: r.get(11)?,
                         }),
-                        role: r.get(10)?,
+                        role: r.get(12)?,
                     })
                 },
             )
@@ -729,7 +735,7 @@ impl Store {
         // LEFT JOIN: a placeholder symbol has no location and must still be
         // returned as a target.
         let mut stmt = self.conn.prepare(
-            "SELECT t.symbol_id, t.rank, t.confidence, s.name, s.kind,
+            "SELECT t.symbol_id, t.rank, t.confidence, s.name, s.kind, s.scheme, s.key,
                     f.path, l.line, l.col, l.end_line, l.end_col,
                     l.start_byte, l.end_byte, l.role
              FROM ref_targets t
@@ -745,13 +751,13 @@ impl Store {
              LIMIT 100",
         )?;
         let rows = stmt.query_map(params![ref_id], |r| {
-            let path: Option<String> = r.get(5)?;
-            let line: Option<u32> = r.get(6)?;
-            let col: Option<u32> = r.get(7)?;
-            let end_line: Option<u32> = r.get(8)?;
-            let end_col: Option<u32> = r.get(9)?;
-            let start_byte: Option<u32> = r.get(10)?;
-            let end_byte: Option<u32> = r.get(11)?;
+            let path: Option<String> = r.get(7)?;
+            let line: Option<u32> = r.get(8)?;
+            let col: Option<u32> = r.get(9)?;
+            let end_line: Option<u32> = r.get(10)?;
+            let end_col: Option<u32> = r.get(11)?;
+            let start_byte: Option<u32> = r.get(12)?;
+            let end_byte: Option<u32> = r.get(13)?;
             // All-or-nothing: a partial row is treated as no location.
             let location = match (path, line, col, end_line, end_col, start_byte, end_byte) {
                 (
@@ -779,8 +785,10 @@ impl Store {
                 confidence: r.get(2)?,
                 name: r.get(3)?,
                 kind: r.get(4)?,
+                scheme: r.get(5)?,
+                raw_symbol: r.get(6)?,
                 location,
-                role: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                role: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1026,6 +1034,10 @@ pub struct XrefTarget {
     pub confidence: String,
     pub name: String,
     pub kind: String,
+    /// Symbol identity: `l1`/`scip`/... and the raw key (SCIP symbol or
+    /// internal L1 key).
+    pub scheme: String,
+    pub raw_symbol: String,
     /// One optional location: either every field is present or none is.
     /// External / placeholder symbols have no location.
     pub location: Option<XrefLocSpan>,
@@ -1220,10 +1232,57 @@ mod tests {
         let x = s.xref_at(fid, 1, 1).unwrap();
         assert_eq!(x.targets.len(), 1);
         assert_eq!(x.targets[0].name, "ext");
+        assert_eq!(x.targets[0].scheme, "scip");
+        assert_eq!(x.targets[0].raw_symbol, "cxx ext#");
         assert!(
             x.targets[0].location.is_none(),
             "external target must keep location=None"
         );
+    }
+
+    #[test]
+    fn resolved_without_targets_is_not_reported_as_resolved() {
+        let (_d, mut s) = tmp_store();
+        let fid = s
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "a.c",
+                repo: None,
+                lang: "c",
+                size: 1,
+                mtime: 1,
+                hash: "h",
+                is_ascii: true,
+                content_pack: "gen-1",
+                content_offset: 0,
+                content_length: 1,
+            })
+            .unwrap();
+        let ref_id = s
+            .insert_ref(
+                fid,
+                0,
+                1,
+                1,
+                1,
+                1,
+                2,
+                "orphan",
+                "reference",
+                None,
+                STATUS_UNRESOLVED,
+            )
+            .unwrap();
+        // Corrupt state: resolved but no ref_targets rows.
+        s.conn()
+            .execute(
+                "UPDATE refs SET resolution_status='resolved' WHERE id=?1",
+                params![ref_id],
+            )
+            .unwrap();
+        let x = s.xref_at(fid, 1, 1).unwrap();
+        assert_ne!(x.status, STATUS_RESOLVED);
+        assert!(x.targets.is_empty());
     }
 
     #[test]

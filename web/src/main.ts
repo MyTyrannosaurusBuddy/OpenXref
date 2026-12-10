@@ -57,6 +57,8 @@ interface Target {
   name: string
   kind: string
   role: string
+  scheme: string
+  raw_symbol: string
   location: TargetLocation | null
 }
 interface XrefResponse {
@@ -367,7 +369,7 @@ function renderXref(res: XrefResponse) {
       const b = el('button', 'xref-target')
       const loc = t.location
         ? `${t.location.path}:${t.location.start_line + 1}:${t.location.start_character + 1} · ${t.role}`
-        : 'external · no location'
+        : `external · ${t.scheme}:${t.raw_symbol}`
       b.append(
         el('span', 'xref-name', `${t.kind} ${t.name}`),
         el('span', 'xref-target-loc', loc),
@@ -386,7 +388,7 @@ function renderXref(res: XrefResponse) {
     loc.onclick = () => void openFile(t.location!.path, t.location!.start_line)
     head.appendChild(loc)
   } else {
-    head.appendChild(el('div', 'xref-target-loc', 'external · no location'))
+    head.appendChild(el('div', 'xref-target-loc', `external · ${t.scheme}:${t.raw_symbol}`))
   }
   xrefEl.appendChild(head)
   if (res.refs_for != null) void loadRefs(res.refs_for, '')
