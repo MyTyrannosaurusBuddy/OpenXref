@@ -326,7 +326,6 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     // Stage timing is opt-in: no clock or env lookup per row by default.
     let timing = std::env::var_os("XREF_TIMING").is_some();
     let mut acc = [std::time::Duration::ZERO; 5];
-    let mut sym_parts = [std::time::Duration::ZERO; 3];
     for (inp, work) in inputs.iter().zip(&works) {
         let t_file = timing.then(std::time::Instant::now);
         let fid = store.insert_file(&FileInsert {
@@ -346,47 +345,133 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             acc[0] += t.elapsed();
         }
         let t_sym = timing.then(std::time::Instant::now);
-        for sym in &work.parsed.symbols {
-            let key = make_key(inp.lang, &inp.rel, sym);
-            let scope_enc = xref_parse::parsed::encode_scope(&sym.scope);
-            let t = timing.then(std::time::Instant::now);
-            let sid = store.upsert_symbol(
-                "l1",
-                &key,
-                None,
-                inp.lang.name(),
-                &sym.name,
-                sym.kind.as_str(),
-                sym.container.as_deref(),
-                sym.signature.as_deref(),
-                sym.params.as_deref(),
-                Some(&scope_enc),
-                sym.is_local,
-                "tree-sitter",
-            )?;
-            if let Some(t) = t {
-                sym_parts[0] += t.elapsed();
+        if !work.parsed.symbols.is_empty() {
+            // Bounded multi-row symbol upsert (12 params per row).
+            for chunk in work.parsed.symbols.chunks(100) {
+                let mut sql = String::from(
+                    "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
+                                         signature,params,scope,is_local,origin) VALUES ",
+                );
+                let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 12);
+                for (i, sym) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        sql.push(',');
+                    }
+                    let b = i * 12;
+                    sql.push_str(&format!(
+                        "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                        b + 1,
+                        b + 2,
+                        b + 3,
+                        b + 4,
+                        b + 5,
+                        b + 6,
+                        b + 7,
+                        b + 8,
+                        b + 9,
+                        b + 10,
+                        b + 11,
+                        b + 12
+                    ));
+                    use rusqlite::types::Value;
+                    vals.push(Value::Text("l1".into()));
+                    vals.push(Value::Text(make_key(inp.lang, &inp.rel, sym)));
+                    vals.push(Value::Null);
+                    vals.push(Value::Text(inp.lang.name().into()));
+                    vals.push(Value::Text(sym.name.clone()));
+                    vals.push(Value::Text(sym.kind.as_str().into()));
+                    vals.push(opt_text(sym.container.clone()));
+                    vals.push(opt_text(sym.signature.clone()));
+                    vals.push(opt_text(sym.params.clone()));
+                    vals.push(Value::Text(xref_parse::parsed::encode_scope(&sym.scope)));
+                    vals.push(Value::Integer(sym.is_local as i64));
+                    vals.push(Value::Text("tree-sitter".into()));
+                }
+                sql.push_str(
+                    " ON CONFLICT(scheme,key) DO UPDATE SET
+                        container=COALESCE(symbols.container, excluded.container),
+                        signature=COALESCE(symbols.signature, excluded.signature),
+                        params=COALESCE(symbols.params, excluded.params),
+                        scope=COALESCE(symbols.scope, excluded.scope),
+                        is_local=excluded.is_local",
+                );
+                store
+                    .conn()
+                    .execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
             }
-            let t = timing.then(std::time::Instant::now);
-            store.insert_symbol_location(
-                sid,
-                fid,
-                sym.pos.start_byte,
-                sym.pos.end_byte,
-                sym.pos.line,
-                sym.pos.col,
-                sym.pos.end_line,
-                sym.pos.end_col,
-                if sym.declaration {
-                    "declaration"
-                } else {
-                    "definition"
-                },
-            )?;
-            if let Some(t) = t {
-                sym_parts[1] += t.elapsed();
+
+            // One id lookup per key chunk instead of per symbol.
+            let mut ids: HashMap<String, i64> = HashMap::new();
+            let keys: Vec<String> = work
+                .parsed
+                .symbols
+                .iter()
+                .map(|s| make_key(inp.lang, &inp.rel, s))
+                .collect();
+            for chunk in keys.chunks(500) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT id, key FROM symbols WHERE scheme='l1' AND key IN ({placeholders})"
+                );
+                let mut stmt = store.conn().prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, key) = row?;
+                    ids.insert(key, id);
+                }
             }
-            // is_local is written by the upsert itself.
+
+            // Bounded multi-row locations (9 params per row).
+            for chunk in work.parsed.symbols.chunks(200) {
+                let mut sql = String::from(
+                    "INSERT INTO symbol_locations
+                     (symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role) VALUES ",
+                );
+                let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 9);
+                for (i, sym) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        sql.push(',');
+                    }
+                    let b = i * 9;
+                    sql.push_str(&format!(
+                        "(?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                        b + 1,
+                        b + 2,
+                        b + 3,
+                        b + 4,
+                        b + 5,
+                        b + 6,
+                        b + 7,
+                        b + 8,
+                        b + 9
+                    ));
+                    use rusqlite::types::Value;
+                    vals.push(Value::Integer(ids[&make_key(inp.lang, &inp.rel, sym)]));
+                    vals.push(Value::Integer(fid));
+                    vals.push(Value::Integer(sym.pos.start_byte as i64));
+                    vals.push(Value::Integer(sym.pos.end_byte as i64));
+                    vals.push(Value::Integer(sym.pos.line as i64));
+                    vals.push(Value::Integer(sym.pos.col as i64));
+                    vals.push(Value::Integer(sym.pos.end_line as i64));
+                    vals.push(Value::Integer(sym.pos.end_col as i64));
+                    vals.push(Value::Text(
+                        if sym.declaration {
+                            "declaration"
+                        } else {
+                            "definition"
+                        }
+                        .into(),
+                    ));
+                }
+                store
+                    .conn()
+                    .execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
+            }
         }
         if let Some(t) = t_sym {
             acc[1] += t.elapsed();
@@ -478,10 +563,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             acc[4],
             acc.iter().sum::<std::time::Duration>()
         );
-        eprintln!(
-            "[timing]   symbols.upsert {:?} location {:?} is_local {:?}",
-            sym_parts[0], sym_parts[1], sym_parts[2]
-        );
+        // (symbol breakdown removed: is_local is folded into the upsert)
     }
     mark!("store", t);
 
@@ -827,6 +909,13 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
         files,
         content_packs,
     }))
+}
+
+fn opt_text(v: Option<String>) -> rusqlite::types::Value {
+    match v {
+        Some(s) => rusqlite::types::Value::Text(s),
+        None => rusqlite::types::Value::Null,
+    }
 }
 
 fn pack_range<'a>(pack: Option<&'a Mmap>, inp: &FileInput) -> &'a [u8] {
