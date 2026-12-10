@@ -110,29 +110,11 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     // whose own full path (scope + name) equals the enclosing path. Ambiguous
     // paths stay NULL; never inferred from the nearest line.
     let mut sym_by_scope_name: ScopeIndex = HashMap::new();
-    let mut sym_by_path: HashMap<i64, HashMap<String, Vec<i64>>> = HashMap::new();
     for c in symbols_by_name.values().flatten() {
-        let scope_segs = match c.scope.as_deref() {
-            Some(s) => match xref_parse::parsed::decode_scope(s) {
-                Some(v) => v,
-                // Corrupt scope: give this symbol no enclosing evidence.
-                None => continue,
-            },
-            None => Vec::new(),
-        };
         sym_by_scope_name
             .entry(c.file_id)
             .or_default()
             .entry((c.scope.clone(), c.name.clone()))
-            .or_default()
-            .push(c.id);
-        let mut segs = scope_segs;
-        segs.push(c.name.clone());
-        let enc = xref_parse::parsed::encode_scope(&segs);
-        sym_by_path
-            .entry(c.file_id)
-            .or_default()
-            .entry(enc)
             .or_default()
             .push(c.id);
     }
@@ -172,7 +154,7 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     let mut updates: Vec<Resolution> = Vec::new();
     if std::env::var_os("XREF_TIMING").is_some() {
         eprintln!(
-            "[timing]   structures: symbols_by_name={} by_file={} kind_of={} container_of={} local_of={} scope_of={} sym_by_scope_name={} sym_by_path={} unique_names={}",
+            "[timing]   structures: symbols_by_name={} by_file={} kind_of={} container_of={} local_of={} scope_of={} sym_by_scope_name={} unique_names={}",
             symbols_by_name.len(),
             by_file.len(),
             meta_of.len(),
@@ -180,7 +162,6 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             0,
             0,
             sym_by_scope_name.len(),
-            sym_by_path.len(),
             unique_names.len()
         );
     }
@@ -210,11 +191,33 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
         // of the iteration.
         let t_enc = std::time::Instant::now();
         let mut enclosing_updates: Vec<(i64, i64)> = Vec::new();
+        // Per-file scope index, built only for files in this batch.
+        let mut file_scope_cache: HashMap<i64, HashMap<String, Vec<i64>>> = HashMap::new();
         for r in &batch {
             let Some(enc) = &r.enclosing_key else {
                 continue;
             };
-            if let Some(ids) = sym_by_path.get(&r.file_id).and_then(|m| m.get(enc)) {
+            let by_path = match file_scope_cache.entry(r.file_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let mut m: HashMap<String, Vec<i64>> = HashMap::new();
+                    for c in store.symbols_for_file(r.file_id)? {
+                        let mut segs = match c.scope.as_deref() {
+                            Some(s) => match xref_parse::parsed::decode_scope(s) {
+                                Some(v) => v,
+                                None => continue,
+                            },
+                            None => Vec::new(),
+                        };
+                        segs.push(c.name.clone());
+                        m.entry(xref_parse::parsed::encode_scope(&segs))
+                            .or_default()
+                            .push(c.id);
+                    }
+                    e.insert(m)
+                }
+            };
+            if let Some(ids) = by_path.get(enc) {
                 let uniq: HashSet<i64> = ids.iter().copied().collect();
                 if uniq.len() == 1 {
                     if let Some(id) = uniq.into_iter().next() {
@@ -840,3 +843,4 @@ mod tests {
         assert_eq!(rep.unresolved, 1);
     }
 }
+
