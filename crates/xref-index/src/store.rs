@@ -640,9 +640,9 @@ impl Store {
                 || m.candidate_count
                     .map(|c| c as usize > targets.len())
                     .unwrap_or(false);
-            // Guard: a resolved status without any target is corrupt data,
-            // not a resolved answer. Truncated candidate sets are ambiguous.
-            let status = if targets.is_empty() {
+            // Guard: resolved without any target is corrupt data. A plain
+            // unresolved reference with no candidates keeps its status.
+            let status = if m.status == STATUS_RESOLVED && targets.is_empty() {
                 STATUS_UNSUPPORTED.to_string()
             } else if truncated {
                 STATUS_AMBIGUOUS.to_string()
@@ -1238,6 +1238,43 @@ mod tests {
             x.targets[0].location.is_none(),
             "external target must keep location=None"
         );
+    }
+
+    #[test]
+    fn unresolved_without_targets_keeps_its_status() {
+        let (_d, mut s) = tmp_store();
+        let fid = s
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "a.c",
+                repo: None,
+                lang: "c",
+                size: 1,
+                mtime: 1,
+                hash: "h",
+                is_ascii: true,
+                content_pack: "gen-1",
+                content_offset: 0,
+                content_length: 1,
+            })
+            .unwrap();
+        s.insert_ref(
+            fid,
+            0,
+            1,
+            1,
+            1,
+            1,
+            2,
+            "missing",
+            "reference",
+            None,
+            STATUS_UNRESOLVED,
+        )
+        .unwrap();
+        let x = s.xref_at(fid, 1, 1).unwrap();
+        assert_eq!(x.status, STATUS_UNRESOLVED);
+        assert!(x.targets.is_empty());
     }
 
     #[test]
