@@ -461,6 +461,20 @@ fn merge_declarations(
     store: &mut Store,
     include_map: &HashMap<i64, HashSet<i64>>,
 ) -> Result<usize> {
+    let names = store.distinct_symbol_names()?;
+    let mut merged = 0usize;
+    for chunk in names.chunks(10_000) {
+        let roles = store.symbol_file_roles_for_names(chunk)?;
+        merged += merge_declarations_batch(store, include_map, roles)?;
+    }
+    Ok(merged)
+}
+
+fn merge_declarations_batch(
+    store: &mut Store,
+    include_map: &HashMap<i64, HashSet<i64>>,
+    roles: Vec<crate::store::SymbolFileRole>,
+) -> Result<usize> {
     #[derive(Default)]
     struct Info {
         name: String,
@@ -472,7 +486,7 @@ fn merge_declarations(
     }
     let t_setup = std::time::Instant::now();
     let mut by_symbol: HashMap<i64, Info> = HashMap::new();
-    for r in store.symbol_file_roles()? {
+    for r in roles {
         let e = by_symbol.entry(r.symbol_id).or_default();
         e.name = r.name;
         e.kind = r.kind;

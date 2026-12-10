@@ -640,6 +640,48 @@ impl Store {
 
     /// One row per (symbol, file) with whether that file holds a declaration
     /// and/or a definition of the symbol.
+    /// Distinct symbol names, ordered (one string per name).
+    pub fn distinct_symbol_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT name FROM symbols ORDER BY name")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// `symbol_file_roles()` restricted to `names`.
+    pub fn symbol_file_roles_for_names(&self, names: &[String]) -> Result<Vec<SymbolFileRole>> {
+        let mut out = Vec::new();
+        for chunk in names.chunks(500) {
+            let ph = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT s.id, s.name, s.kind, s.params, l.file_id,
+                        MAX(CASE WHEN l.role='declaration' THEN 1 ELSE 0 END),
+                        MAX(CASE WHEN l.role='definition' THEN 1 ELSE 0 END)
+                 FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
+                 WHERE s.name IN ({ph})
+                 GROUP BY s.id, l.file_id"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok(SymbolFileRole {
+                    symbol_id: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    params: r.get(3)?,
+                    file_id: r.get(4)?,
+                    has_decl: r.get::<_, i64>(5)? != 0,
+                    has_def: r.get::<_, i64>(6)? != 0,
+                })
+            })?;
+            out.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        Ok(out)
+    }
+
     pub fn symbol_file_roles(&self) -> Result<Vec<SymbolFileRole>> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.name, s.kind, s.params, l.file_id,
