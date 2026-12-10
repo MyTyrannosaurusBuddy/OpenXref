@@ -29,6 +29,9 @@ enum Cmd {
         /// Index output directory.
         #[arg(short, long, default_value = ".xref")]
         out: PathBuf,
+        /// Files parsed/stored per chunk (bounds the working set).
+        #[arg(long, default_value_t = 256)]
+        parse_chunk: usize,
     },
     /// Run a text query against an index.
     Search {
@@ -91,8 +94,13 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Index { root, out } => {
-            let opts = IndexOptions::new(&root, &out);
+        Cmd::Index {
+            root,
+            out,
+            parse_chunk,
+        } => {
+            let mut opts = IndexOptions::new(&root, &out);
+            opts.parse_chunk = parse_chunk;
             let r = build_index(&opts)?;
             println!("generation: {}", r.generation);
             println!(

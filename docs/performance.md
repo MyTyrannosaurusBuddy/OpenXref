@@ -120,3 +120,21 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 
 **对拍**：分页全量逐字段比较（hits、next_offset、complete、truncated、candidate_files、scanned_files、full_scan、degraded，页数一致，后续请求显式携带 snapshot_id，查询 URL 编码）。Redis `zmalloc` 9 页/806 hits、`replicaof` 4 页/302、`diskless` 4 页/324，两套索引完全一致。
 
+
+## 流式 parse/store(有界工作集)
+
+同口径外部 `PeakWorkingSet64`(kernel 子集 drivers/net):
+- f5399da(旧):**5,086.3 MB**,elapsed 145.807s
+- 66e81a0(流式):**3,260.8 MB**,elapsed 142.362s
+- **真实峰值降低 35.9%**(不是 10×);吞吐基本持平。
+- 阶段末 Current RSS(另一口径,非峰值):约 2.16GB → 227MB,不能当作峰值。
+- kernel 子集 files/symbols/refs 计数一致;`content.bin` 与 `seg-0.xtg` SHA-256 一致;Redis 前后 DB/content/trigram 对拍无差异。
+
+块大小扫描(同一子集,外部峰值):
+| parse_chunk | elapsed | peak |
+|---|---|---|
+| 64 | 149.9s | 3,261.0 MB |
+| 128 | 145.2s | 3,256.1 MB |
+| 256 | 144.1s | 3,260.1 MB |
+
+峰值几乎不随块大小变化,说明剩余峰值不来自保留的解析块(更可能来自单文件瞬时分配、分配器未归还或 mmap)。最大单文件 items = 33,493。默认 256;64/128/256 为子集结果,吞吐差异含噪声。items 预算为下一批设计。
