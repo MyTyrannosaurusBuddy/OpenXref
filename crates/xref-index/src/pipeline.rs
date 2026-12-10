@@ -990,6 +990,13 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
 
     {
         let s = store.into_inner();
+        // The staged DB was copied from the parent: point it at the new
+        // generation and report the real counts in the manifest.
+        s.set_meta("generation", &gen_id)?;
+        let (files, symbols, refs) = s.counts()?;
+        manifest["files"] = serde_json::json!(files);
+        manifest["symbols"] = serde_json::json!(symbols);
+        manifest["refs"] = serde_json::json!(refs);
         s.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     }
     let manifest_path = gen_dir.join("manifest.json");

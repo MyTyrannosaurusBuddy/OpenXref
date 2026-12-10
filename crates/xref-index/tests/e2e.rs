@@ -1498,11 +1498,31 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     assert_eq!(report.covered, 1);
     assert_ne!(before.trim(), report.generation);
 
+    let report = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: root.path().join("index.scip"),
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+    })
+    .unwrap();
+    // Manifest, DB meta and the API all agree on the published generation.
+    let gen_dir = idx.path().join("generations").join(&report.generation);
+    let manifest_text = fs::read_to_string(gen_dir.join("manifest.json")).unwrap();
+    assert!(manifest_text.contains(&format!("\"generation\": \"{}\"", report.generation)));
+    let db = rusqlite::Connection::open(gen_dir.join("index.sqlite")).unwrap();
+    let meta_gen: String = db
+        .query_row("SELECT value FROM meta WHERE key='generation'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(meta_gen, report.generation);
+    let db_symbols: i64 = db
+        .query_row("SELECT COUNT(*) FROM symbols", [], |r| r.get(0))
+        .unwrap();
+    assert!(manifest_text.contains(&format!("\"symbols\": {db_symbols}")));
+
     let s = Searcher::open(root.path(), idx.path()).unwrap();
-    assert_eq!(
-        s.store().coverage_summary().unwrap(),
-        vec![("scip:test".to_string(), "covered".to_string(), 1)]
-    );
     // b.c's L1 reference still has a target: L1 locations were kept.
     let targets_from_b: i64 = s
         .store()

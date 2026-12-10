@@ -396,7 +396,7 @@ async fn external_target_is_visible_over_http() {
     };
     let scip_path = root.path().join("ext.scip");
     fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
-    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+    let report = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
         index_dir: idx.path().to_path_buf(),
         scip_path,
         origin: "scip:test".into(),

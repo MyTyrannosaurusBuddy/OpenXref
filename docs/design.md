@@ -137,13 +137,16 @@ CREATE TABLE files (
 CREATE TABLE symbols (
   id        INTEGER PRIMARY KEY,
   scheme    TEXT NOT NULL,             -- l1 | scip
-  key       TEXT NOT NULL,             -- L1 语言相关启发式; L2 为 SCIP 原 symbol
+  key       TEXT NOT NULL,             -- L1 启发式; L2 为 SCIP symbol 或 document 限定 local key
   lang      TEXT NOT NULL,
   name      TEXT NOT NULL,
   kind      TEXT NOT NULL,
   container TEXT,
   signature TEXT,
   params    TEXT,                     -- 归一化参数列表(+cv/ref 限定)
+  scope     TEXT,                     -- 无歧义编码的完整作用域路径
+  raw_symbol TEXT,                    -- 原始 SCIP symbol(内部 key 之外)
+  confidence TEXT NOT NULL DEFAULT 'heuristic',  -- exact | heuristic
   origin    TEXT NOT NULL,             -- tree-sitter | scip-java | ...
   UNIQUE(scheme, key)
 );
@@ -189,6 +192,13 @@ CREATE TABLE ref_targets (
   PRIMARY KEY (ref_id, symbol_id)
 );
 CREATE INDEX idx_reftargets_symbol ON ref_targets(symbol_id);
+
+CREATE TABLE document_coverage (
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  origin  TEXT NOT NULL,
+  state   TEXT NOT NULL,              -- covered | skipped | failed
+  PRIMARY KEY (file_id, origin)
+);
 
 CREATE TABLE includes (
   file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -395,7 +405,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 - **跨代 content pack 复用**：unchanged 文件引用父代不可变 pack；manifest 的
   `content.packs` 聚合所有仍被引用的 pack。旧代在 M4 不回收（GC 属 M6）。
 - **服务语义**：发布后**重启可见**（`CURRENT` 指针），不做热切换；后续若需要热切换另行设计。
-- **格式**：`INDEX_FORMAT=7`；不兼容的旧索引在打开时明确拒绝并提示重建。
+- **格式**：`INDEX_FORMAT=9`（M4 历史版本为 7；不兼容的旧索引在打开时明确拒绝并提示重建）。
 - **性能记录**：`tools/bench-incremental.ps1` 分项记录 discover/capture/parse/store/
   resolve/trigram/publish 以及各代索引体积，只记录不下结论。
 
@@ -422,7 +432,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 | **M2** | 语法级符号/引用/能力矩阵：C/C++、Java、Python 最小 fixture | §7.4 矩阵；四态语义；多声明位置、嵌套 enclosing、新增定义使旧唯一解析失效；真实仓库抽样按语言报样本量与结果，不给无依据的总正确率 |
 | **M3** | axum API v1 + vanilla TS/CM6 | 搜索、浏览、定义/候选/引用跳转；不引入 React；不做编辑、权限、多版本 |
 | **M4** | repo manifest + correctness-first 增量 | 已实现：repo manifest；facts 缓存；稳定 doc_id；delta segment + tombstone；真实 compaction；跨代 content pack 复用；重启可见。严格模式默认内容 hash（`--fast` 为**未来选项**，尚未实现）。对拍测试覆盖修改/删除/新增/重命名/空文件/同尺寸同 mtime/二进制↔文本，并与全量重建逐项一致。性能记录见 `tools/bench-incremental.ps1`（只记录，不设门槛） |
-| **M5** | SCIP importer + 文档级覆盖 | 已实现：streaming 解析、range/encoding 转换、`project_root` 映射、staging 导入（失败不发布）、document coverage、external placeholder、显式 `--trusted-indexer` 置信度、L2 优先展示、重复 document 拒绝与多 origin 策略。**真实 SCIP 工具未验证**（本机无 scip-java/scip-clang，fixture 为手工构造）；Kythe 仅未来方向 |
+| **M5** | SCIP importer + 文档级覆盖 | 已实现：streaming 解析、range/encoding 转换、`project_root` 映射、staging 导入（失败不发布）、document coverage、external placeholder、显式 `--trusted-indexer` 置信度、L2 优先展示、重复 document 拒绝与多 origin 策略。**真实 SCIP 工具未验证**（本机无 scip-java/scip-clang，fixture 为手工构造），且假设源快照与 SCIP 生成时的代码版本匹配；Relationship 未导入（unsupported/未来项）；Kythe 仅未来方向 |
 | **M6** | 分布式分片、多版本、权限 | 后续 |
 
 ## 13. 原型现状与基准
@@ -465,7 +475,6 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 
 1. trigram posting 是否压缩（delta+varint）——由基准决定，不预先承诺。
 2. content pack 的压缩与跨代 GC 形式——M6。
-3. SCIP importer 的 document 键细节——M5。
 4. 分布式分片与多版本的存储形态——M6。
 5. `--fast`（size+mtime）变更检测——未来选项，未实现。
 
@@ -518,3 +527,4 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 
 content/doc_id/pack → M1（已完成）；symbol/ref/enclosing/候选 → M2（已完成，
 `INDEX_FORMAT=6`）；API v1（snapshot、0-based UTF-16 坐标、分页）→ M3（未完成）。
+
