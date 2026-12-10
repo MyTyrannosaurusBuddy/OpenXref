@@ -69,6 +69,26 @@ commit 0.642s / sum 4.989s / store 5.014s / elapsed 12.612s / wall 12.901s`
 - `RETURNING id` 变体实测更慢,**未采用**。
 - 后续 symbols 若继续,应做**有界批量 + id 映射**的算法级方案,而不是继续微调单条语句。
 
+## symbols 批量 + 删除 refs(name) 索引(第四批)
+
+数字只来自 review 冷跑,不混用开发机单次值。
+
+- **a55b5d6(批量 symbols/locations + id 映射)与 2b0398e(删除未使用的
+  `refs(name)` 索引)** 由 review 在同一次冷跑中确认:
+  `elapsed 10.460s`(`wall 10.769s`)、`store 2.897s`、`symbols 1.079s`、
+  `refs 1.177s`、`commit 0.552s`。
+- dev 观察(仅记录,不作验收):symbols 2.14s → 1.18s;去掉未使用索引后 store → 2.83s。
+- 对拍:与上一版 `symbols/locations/refs/targets/includes` 双向 `EXCEPT` 全 0,
+  `files` 排除代际/时间后 0,`content`/`trigram` 哈希一致。
+- 依据:生产代码中没有任何 `refs.name` 查询。
+
+## 8 KiB SQLite 页(第五批)
+
+review 冷跑(**0ced096**):`elapsed 10.050s`(`wall 10.373s`)、`store 2.516s`
+(`symbols 1.004`、`refs 1.067`、`commit 0.366`);SQLite 体积
+`127,320,064B`,上一版 `128,143,360B`,减少 `823,296B`。
+所有语义表与 `content`/`trigram` 对拍无差异。
+
 ## 增量索引
 
 `tools/bench-incremental.ps1`(1000 文件语料,只记录):

@@ -181,7 +181,6 @@ CREATE TABLE refs (
   candidates_truncated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_refs_file ON refs(file_id);
-CREATE INDEX idx_refs_name ON refs(name);
 CREATE INDEX idx_refs_enclosing ON refs(enclosing_symbol_id);
 
 -- 引用候选目标: 0 个未解析, 1 个确定, N 个歧义候选
@@ -411,7 +410,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 - **跨代 content pack 复用**：unchanged 文件引用父代不可变 pack；manifest 的
   `content.packs` 聚合所有仍被引用的 pack。旧代在 M4 不回收（GC 属 M6）。
 - **服务语义**：发布后**重启可见**（`CURRENT` 指针），不做热切换；后续若需要热切换另行设计。
-- **格式**：`INDEX_FORMAT=11`（M4 历史版本为 7；不兼容的旧索引在打开时明确拒绝并提示重建）。
+- **格式**：`INDEX_FORMAT=13`（M4 历史版本为 7；不兼容的旧索引在打开时明确拒绝并提示重建）。SQLite 使用 8 KiB 页（`page_size=8192`）。
 - **性能记录**：`tools/bench-incremental.ps1` 分项记录 discover/capture/parse/store/
   resolve/trigram/publish 以及各代索引体积，只记录不下结论。
 
@@ -533,4 +532,5 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 
 content/doc_id/pack → M1（已完成）；symbol/ref/enclosing/候选 → M2（已完成）；
 API v1（snapshot、0-based UTF-16 坐标、分页）→ M3（已完成）。
+
 

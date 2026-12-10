@@ -1828,6 +1828,27 @@ mod tests {
     }
 
     #[test]
+    fn schema_pragmas_and_indexes() {
+        let (_d, s) = tmp_store();
+        let page: i64 = s
+            .conn()
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(page, 8192);
+        // No query uses refs.name; the index must stay removed.
+        let n: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='index' AND name='idx_refs_name'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
     fn xref_follows_reference_to_definition() {
         let (_d, mut s) = tmp_store();
         let fid = s

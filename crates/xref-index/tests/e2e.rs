@@ -2226,6 +2226,66 @@ fn ref_chunk_boundary_keeps_all_rows() {
 }
 
 #[test]
+fn symbol_batch_boundaries_keep_ids_aligned() {
+    // 501 distinct declarations plus a duplicate f0: this crosses the
+    // 100-row upsert, 500-key id lookup and 200-row location boundaries.
+    let mut src = String::new();
+    for i in 0..501 {
+        src.push_str(&format!("int f{i}(void);\n"));
+    }
+    src.push_str("int f0(void);\n");
+    let (_root, _idx, s) = indexed(&[("a.c", src.as_str())]);
+    let conn = s.store().conn();
+
+    let unique: i64 = conn
+        .query_row("SELECT COUNT(*) FROM symbols", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(unique, 501, "one symbol per distinct name");
+    let locs: i64 = conn
+        .query_row("SELECT COUNT(*) FROM symbol_locations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(locs, 502, "the duplicate declaration is a second location");
+
+    // Every location maps back to the symbol named on its line.
+    let src_lines: Vec<&str> = src.lines().collect();
+    let mut stmt = conn
+        .prepare(
+            "SELECT l.line, s.name FROM symbol_locations l
+             JOIN symbols s ON s.id=l.symbol_id ORDER BY l.line",
+        )
+        .unwrap();
+    let rows: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows.len(), 502);
+    for (line, name) in &rows {
+        let text = src_lines[*line as usize - 1];
+        assert!(
+            text.contains(&format!("int {name}(")),
+            "line {line}: {name:?} does not match {text:?}"
+        );
+    }
+
+    // Both f0 declarations share one symbol id.
+    let f0_ids: Vec<i64> = rows
+        .iter()
+        .filter(|(_, n)| n == "f0")
+        .map(|(line, _)| {
+            conn.query_row(
+                "SELECT symbol_id FROM symbol_locations WHERE line=?1",
+                rusqlite::params![line],
+                |r| r.get(0),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(f0_ids.len(), 2);
+    assert_eq!(f0_ids[0], f0_ids[1]);
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
