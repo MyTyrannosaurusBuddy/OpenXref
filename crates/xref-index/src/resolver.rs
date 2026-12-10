@@ -194,6 +194,9 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     let mut reach_cache: HashMap<i64, HashSet<i64>> = HashMap::new();
     let t_refs = std::time::Instant::now();
 
+    // Resolutions go to a plan table first; the final write is set-based and
+    // ordered, so processing order cannot change ref_targets rowids.
+    store.create_resolution_plan()?;
     let mut after_id = 0i64;
     loop {
         let batch = store.unresolved_refs_after(after_id, ref_batch)?;
@@ -353,7 +356,7 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             // Bound the resident resolution set: flush in batches.
             if updates.len() >= ref_batch {
                 let ta = std::time::Instant::now();
-                store.apply_resolutions(&updates)?;
+                store.insert_resolution_plan(&updates)?;
                 apply_mid += ta.elapsed();
                 resolutions_total += updates.len();
                 updates.clear();
@@ -364,7 +367,8 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     let refs_wall = t_refs.elapsed();
     mark!("refs", t_refs);
     let t_apply = std::time::Instant::now();
-    store.apply_resolutions(&updates)?;
+    store.insert_resolution_plan(&updates)?;
+    store.finalize_resolution_plan()?;
     resolutions_total += updates.len();
     if std::env::var_os("XREF_TIMING").is_some() {
         let apply_all = apply_mid + t_apply.elapsed();

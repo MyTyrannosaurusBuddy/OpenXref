@@ -890,6 +890,78 @@ impl Store {
         Ok(())
     }
 
+    /// Create the temporary resolution plan table (dropped when finalized).
+    /// It lives in the main database file, so the plan does not grow the
+    /// process heap batch after batch.
+    pub fn create_resolution_plan(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS resolution_plan(
+               ref_id INTEGER NOT NULL,
+               symbol_id INTEGER NOT NULL,
+               rank INTEGER NOT NULL,
+               status TEXT NOT NULL,
+               candidate_count INTEGER,
+               truncated INTEGER NOT NULL,
+               origin TEXT NOT NULL,
+               confidence TEXT NOT NULL,
+               PRIMARY KEY(ref_id, rank)
+             );",
+        )?;
+        Ok(())
+    }
+
+    /// Append resolutions to the plan; order-independent.
+    pub fn insert_resolution_plan(&mut self, updates: &[Resolution]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut ins = tx.prepare(
+                "INSERT OR IGNORE INTO resolution_plan(
+                   ref_id,symbol_id,rank,status,candidate_count,truncated,origin,confidence)
+                 VALUES(?1,?2,?3,?4,?5,?6,'l1','heuristic')",
+            )?;
+            for u in updates {
+                ins.execute(params![
+                    u.ref_id,
+                    u.symbol_id,
+                    u.rank,
+                    u.status,
+                    u.candidate_count,
+                    u.truncated as i32
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Write the plan into ref_targets/refs deterministically, then drop it.
+    /// References with no plan row (no candidates / unsupported) keep their
+    /// existing state.
+    pub fn finalize_resolution_plan(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        // rowid order of ref_targets is fixed by this ORDER BY.
+        tx.execute(
+            "INSERT OR IGNORE INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+             SELECT ref_id,symbol_id,rank,origin,confidence
+             FROM resolution_plan ORDER BY ref_id, rank",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE refs SET
+               resolution_status =
+                 (SELECT status FROM resolution_plan p WHERE p.ref_id=refs.id AND p.rank=0),
+               candidate_count =
+                 (SELECT candidate_count FROM resolution_plan p WHERE p.ref_id=refs.id AND p.rank=0),
+               candidates_truncated =
+                 (SELECT truncated FROM resolution_plan p WHERE p.ref_id=refs.id AND p.rank=0)
+             WHERE id IN (SELECT ref_id FROM resolution_plan WHERE rank=0)",
+            [],
+        )?;
+        tx.execute("DROP TABLE resolution_plan", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn counts(&self) -> Result<(u64, u64, u64)> {
         let files: i64 = self
             .conn
