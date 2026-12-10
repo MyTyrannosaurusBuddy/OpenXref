@@ -1916,6 +1916,27 @@ fn kind_bonus_does_not_override_evidence_layers() {
 }
 
 #[test]
+fn same_directory_does_not_link_locals_across_files() {
+    // `i` is not local to f, but it is a *local* of g in another file. The
+    // same-directory evidence must not link two unrelated function locals.
+    let files = [
+        ("a.py", "def f():\n    return i\n"),
+        ("b.py", "def g():\n    i = 1\n    return i\n"),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let (fid, line, col) = ref_pos(&s, "a.py", "i");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_ne!(x.status, "resolved", "targets: {:?}", x.targets);
+    assert!(
+        x.targets
+            .iter()
+            .all(|t| t.location.as_ref().map(|l| l.path.as_str()) != Some("b.py")),
+        "must not link to another function's local: {:?}",
+        x.targets
+    );
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;

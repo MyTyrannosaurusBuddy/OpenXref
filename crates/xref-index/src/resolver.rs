@@ -125,8 +125,12 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     // Per-file name index: file_id -> name -> [(symbol_id, line)].
     let mut by_file: FileNameIndex = HashMap::new();
     let mut kind_of: HashMap<i64, String> = HashMap::new();
+    let mut container_of: HashMap<i64, Option<String>> = HashMap::new();
     for c in symbols_by_name.values().flatten() {
         kind_of.entry(c.id).or_insert_with(|| c.kind.clone());
+        container_of
+            .entry(c.id)
+            .or_insert_with(|| c.container.clone());
         by_file
             .entry(c.file_id)
             .or_default()
@@ -191,18 +195,24 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
                 for fid in ids {
                     collect_from_file(&mut scored, &by_file, *fid, &r.name, r.line, 21);
                 }
+                // Same-directory evidence is for module-level symbols only:
+                // another file's function local is not a candidate.
+                scored.retain(|c| container_of.get(&c.2).map(|c| c.is_none()).unwrap_or(true));
             }
         }
         if scored.is_empty() && unique_names.contains(r.name.as_str()) {
-            for c in candidates {
+            // Global evidence is module-level only: another function's local
+            // is not a global candidate.
+            for c in candidates.iter().filter(|c| c.container.is_none()) {
                 scored.push((11, c.line.abs_diff(r.line), c.id));
             }
         }
         // No local evidence and not globally unique: keep the global
-        // candidates as an explicit ambiguous set instead of guessing.
+        // (module-level) candidates as an explicit ambiguous set instead of
+        // guessing.
         let mut no_evidence = false;
         if scored.is_empty() {
-            for c in candidates {
+            for c in candidates.iter().filter(|c| c.container.is_none()) {
                 scored.push((1, c.line.abs_diff(r.line), c.id));
             }
             no_evidence = true;
