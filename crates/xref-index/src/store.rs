@@ -828,16 +828,13 @@ impl Store {
         // 2. Cursor inside a reference: follow its ranked targets.
         if let Some(m) = self.ref_at(file_id, line, col)? {
             let targets = self.targets_for_ref(m.id)?;
-            let truncated = m.candidates_truncated
-                || m.candidate_count
-                    .map(|c| c as usize > targets.len())
-                    .unwrap_or(false);
+            // Display truncation (the stored list is capped) does not change
+            // the resolution verdict: `ambiguous` comes from tied evidence.
+            let truncated = m.candidates_truncated;
             // Guard: resolved without any target is corrupt data. A plain
             // unresolved reference with no candidates keeps its status.
             let status = if m.status == STATUS_RESOLVED && targets.is_empty() {
                 STATUS_UNSUPPORTED.to_string()
-            } else if truncated {
-                STATUS_AMBIGUOUS.to_string()
             } else {
                 m.status
             };

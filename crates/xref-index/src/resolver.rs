@@ -124,7 +124,9 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
 
     // Per-file name index: file_id -> name -> [(symbol_id, line)].
     let mut by_file: FileNameIndex = HashMap::new();
+    let mut kind_of: HashMap<i64, String> = HashMap::new();
     for c in symbols_by_name.values().flatten() {
+        kind_of.entry(c.id).or_insert_with(|| c.kind.clone());
         by_file
             .entry(c.file_id)
             .or_default()
@@ -178,6 +180,12 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         // 1b. Same file.
         if scored.is_empty() {
             collect_from_file(&mut scored, &by_file, r.file_id, &r.name, r.line, 101);
+        }
+        // Prefer the symbol kind the reference syntax implies: a type name
+        // should not resolve to a constructor, a call should not resolve to
+        // a variable.
+        for c in &mut scored {
+            c.0 += kind_bonus(&r.kind, kind_of.get(&c.2).map(|s| s.as_str()).unwrap_or(""));
         }
         if scored.is_empty() {
             for fid in reachable.iter() {
@@ -260,6 +268,23 @@ fn collect_from_file(
                 scored.push((base, l.abs_diff(line), *id));
             }
         }
+    }
+}
+
+/// Evidence bonus for the symbol kind a reference syntax implies.
+fn kind_bonus(ref_kind: &str, sym_kind: &str) -> i32 {
+    match ref_kind {
+        "type" => match sym_kind {
+            "class" | "struct" | "interface" | "enum" | "trait" | "type_alias" => 30,
+            "constructor" => -30,
+            "variable" | "field" => -10,
+            _ => 0,
+        },
+        "call" => match sym_kind {
+            "function" | "method" | "constructor" => 10,
+            _ => 0,
+        },
+        _ => 0,
     }
 }
 

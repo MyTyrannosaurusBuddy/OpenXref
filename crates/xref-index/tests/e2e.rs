@@ -1843,6 +1843,31 @@ fn duplicate_scip_documents_are_rejected() {
 }
 
 #[test]
+fn cpp_type_reference_prefers_the_type_over_constructor() {
+    // Real failure from the LevelDB sample: a `Status` return type resolved
+    // to the constructor instead of the class.
+    let src = "class Status {\npublic:\n  Status();\n  Status(const Status&);\n};\nStatus make(void) { return Status(); }\n";
+    let (_root, _idx, s) = indexed(&[("s.cpp", src)]);
+    let (fid, line, col): (i64, u32, u32) = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT r.file_id, r.line, r.col FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='s.cpp' AND r.name='Status' AND r.line=6 ORDER BY r.col LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "targets: {:?}", x.targets);
+    assert_eq!(
+        x.targets[0].kind, "class",
+        "a type reference must prefer the type, not a constructor: {:?}",
+        x.targets
+    );
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;

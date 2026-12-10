@@ -88,6 +88,7 @@ pub enum RefKind {
     Import,
     Instantiation,
     Write,
+    Type,
 }
 
 impl RefKind {
@@ -101,6 +102,7 @@ impl RefKind {
             RefKind::Import => "import",
             RefKind::Instantiation => "instantiation",
             RefKind::Write => "write",
+            RefKind::Type => "type",
         }
     }
 }

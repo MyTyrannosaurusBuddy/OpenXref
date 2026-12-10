@@ -102,9 +102,14 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         } else {
             // Reference scopes are not used for candidate ranking; only the
             // unambiguous enclosing scope path is recorded.
+            let rk = if kind == "type" {
+                RefKind::Type
+            } else {
+                ref_kind(node)
+            };
             out.refs.push(ParsedRef {
                 name,
-                kind: ref_kind(node),
+                kind: rk,
                 pos,
                 scope: Vec::new(),
                 enclosing_key: enclosing_key(node, source, lang, &mut scope_cache),
@@ -116,6 +121,27 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
     // A token that is both a definition and a reference is a definition.
     out.refs
         .retain(|r| !def_positions.contains(&(r.pos.line, r.pos.col)));
+
+    // A token can be matched by several queries (e.g. identifier and
+    // type_identifier). Keep one reference per position and prefer the more
+    // specific kind over a plain reference.
+    let mut seen_ref: HashMap<(u32, u32, String), usize> = HashMap::new();
+    let mut deduped: Vec<ParsedRef> = Vec::new();
+    for r in out.refs.drain(..) {
+        let key = (r.pos.line, r.pos.col, r.name.clone());
+        match seen_ref.get(&key) {
+            Some(&i) => {
+                if deduped[i].kind == RefKind::Reference && r.kind != RefKind::Reference {
+                    deduped[i].kind = r.kind;
+                }
+            }
+            None => {
+                seen_ref.insert(key, deduped.len());
+                deduped.push(r);
+            }
+        }
+    }
+    out.refs = deduped;
 
     out.includes = extract_includes(lang, root, source);
     out
