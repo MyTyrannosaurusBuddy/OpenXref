@@ -33,7 +33,7 @@ macro_rules! mark {
 }
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 9;
+pub const INDEX_FORMAT: u32 = 10;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -367,6 +367,10 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 } else {
                     "definition"
                 },
+            )?;
+            store.conn().execute(
+                "UPDATE symbols SET is_local=?2 WHERE id=?1",
+                rusqlite::params![sid, sym.is_local as i32],
             )?;
         }
         for r in &work.parsed.refs {

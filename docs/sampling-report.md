@@ -63,7 +63,16 @@
 
 这些说明 L1 仍会产生错误的 `resolved`，本报告不代表已修复。
 
-## 6. 已知限制
+## 7. 后续回归验证（不改原始观察）
+
+原始抽样结论保存不变；以下是之后针对具体错误补的 captured fixture 回归，**不代表对原 LevelDB/Redis/commons-lang 仓库重新抽样**：
+
+- C++ 类型名→构造函数：同文件与 include 两条路径的 fixture 均断言解析到类型。
+- `.h` 的 C/C++ 判定：内容嗅探有 UTF-8 边界测试，但仍为启发式。
+- 跨函数/跨文件同名局部：`is_local` + named-scope 相等约束；同文件、reachable import 两个负例，同函数局部/参数/module 级正例。
+- 仍 open：宏包裹定义使 enclosing 失效；普通 block 作用域；Python 闭包/global/nonlocal。
+
+## 8. 已知限制
 
 - 只核对了样本内 resolved；其他状态未逐条判定。
 - Python 遮蔽语义只覆盖“局部/参数作用域唯一”的情形；闭包、global/nonlocal、

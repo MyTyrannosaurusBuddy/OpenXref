@@ -126,11 +126,15 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     let mut by_file: FileNameIndex = HashMap::new();
     let mut kind_of: HashMap<i64, String> = HashMap::new();
     let mut container_of: HashMap<i64, Option<String>> = HashMap::new();
+    let mut local_of: HashMap<i64, bool> = HashMap::new();
+    let mut scope_of: HashMap<i64, Option<String>> = HashMap::new();
     for c in symbols_by_name.values().flatten() {
         kind_of.entry(c.id).or_insert_with(|| c.kind.clone());
         container_of
             .entry(c.id)
             .or_insert_with(|| c.container.clone());
+        local_of.entry(c.id).or_insert(c.is_local);
+        scope_of.entry(c.id).or_insert_with(|| c.scope.clone());
         by_file
             .entry(c.file_id)
             .or_default()
@@ -217,6 +221,20 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
             }
             no_evidence = true;
         }
+        if scored.is_empty() {
+            report.unresolved += 1;
+            continue;
+        }
+        // Uniform lexical-visibility rule: a local symbol only participates in
+        // the exact named scope that contains it. Prefix matching would make an
+        // outer function's local visible inside a nested one, which is wrong
+        // for C/C++ and not modeled for Python closures / Java captures yet.
+        scored.retain(|c| {
+            if !local_of.get(&c.2).copied().unwrap_or(false) {
+                return true;
+            }
+            scope_of.get(&c.2).cloned().flatten().as_deref() == r.enclosing_key.as_deref()
+        });
         if scored.is_empty() {
             report.unresolved += 1;
             continue;

@@ -312,8 +312,11 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 | 动态属性访问 | 已实现为 `unsupported`（不猜） |
 | `.h` 的 C/C++ 判定 | 启发式内容嗅探（class/namespace/template 等标记）；注释、字符串或 C 标识符可能误判，不宣称通用 C/C++ 识别 |
 | Python shadowing/rebinding | 部分：局部/参数作用域唯一时有效；闭包、global/nonlocal、动态 rebinding 未覆盖 |
-| 已知错误 resolved（open） | C++ 类型名→构造函数；跨函数/跨文件同名局部变量按距离选择；宏包裹定义使 enclosing 失效 |
-| SCIP / Kythe 导入 | 未实现（M5） |
+| C++ 类型名→构造函数 | 已在 captured fixture（同文件、include 两条路径）修复；sampling-report 保留原始观察 |
+| 跨函数/跨文件同名局部 | 已用 `is_local` + named-scope 相等约束修复；普通 block 作用域、Python 闭包/global/nonlocal 仍未建模（open） |
+| 宏包裹定义的 enclosing | open |
+| SCIP 导入 | M5 已实现（streaming、staging、文档级覆盖、external placeholder、trusted confidence）；Relationship 导入与真实 SCIP 工具验证仍 open |
+| Kythe | 未来方向 |
 
 ## 8. 查询语言
 

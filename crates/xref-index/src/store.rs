@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS symbols (
   scope     TEXT,                 -- 无歧义编码的完整作用域路径
   origin    TEXT NOT NULL,
   confidence TEXT NOT NULL DEFAULT 'heuristic',
+  is_local  INTEGER NOT NULL DEFAULT 0,
   UNIQUE(scheme, key)
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
@@ -138,6 +139,7 @@ pub struct SymbolRow {
     pub col: u32,
     pub container: Option<String>,
     pub scope: Option<String>,
+    pub is_local: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -399,7 +401,7 @@ impl Store {
     /// All symbol definition locations, indexed by name.
     pub fn symbols_by_name(&self) -> Result<HashMap<String, Vec<SymbolRow>>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, s.container, s.scope
+            "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, s.container, s.scope, s.is_local
              FROM symbols s JOIN symbol_locations l ON l.symbol_id = s.id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -412,6 +414,7 @@ impl Store {
                 col: r.get(5)?,
                 container: r.get(6)?,
                 scope: r.get(7)?,
+                is_local: r.get::<_, i64>(8)? != 0,
             })
         })?;
         let mut map: HashMap<String, Vec<SymbolRow>> = HashMap::new();

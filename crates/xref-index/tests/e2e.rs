@@ -1937,6 +1937,75 @@ fn same_directory_does_not_link_locals_across_files() {
 }
 
 #[test]
+fn locals_do_not_leak_within_a_file() {
+    let files = [(
+        "a.py",
+        "def f():\n    return i\n\ndef g():\n    i = 1\n    return i\n",
+    )];
+    let (_root, _idx, s) = indexed(&files);
+    let (fid, line, col) = ref_pos(&s, "a.py", "i");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert!(
+        x.targets.iter().all(|t| !t.raw_symbol.contains("|g|")),
+        "must not link to another function's local: {:?}",
+        x.targets
+    );
+}
+
+#[test]
+fn locals_do_not_leak_through_reachable_imports() {
+    let files = [
+        ("a.py", "from b import helper\ndef f():\n    return i\n"),
+        ("b.py", "def g():\n    i = 1\n    return i\n"),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let (fid, line, col) = ref_pos(&s, "a.py", "i");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert!(
+        x.targets.iter().all(|t| !t.raw_symbol.contains("b.py|g|")),
+        "must not link through an import to another function's local: {:?}",
+        x.targets
+    );
+}
+
+#[test]
+fn visible_locals_and_module_symbols_still_resolve() {
+    let files = [("a.py", "G = 1\ndef f(x):\n    y = x\n    return y + G\n")];
+    let (_root, _idx, s) = indexed(&files);
+    let check = |name: &str, want: &str| {
+        let (fid, line, col) = ref_pos(&s, "a.py", name);
+        let x = s.store().xref_at(fid, line, col).unwrap();
+        assert_eq!(x.status, "resolved", "{name}: {:?}", x.targets);
+        assert!(
+            x.targets[0].raw_symbol.contains(want),
+            "{name}: {:?}",
+            x.targets
+        );
+    };
+    check("y", "|f|"); // same-function local
+    check("x", "|f|"); // parameter
+    check("G", "a.py||"); // module level (empty scope)
+}
+
+#[test]
+fn nested_function_locals_are_not_visible_by_prefix() {
+    // scope_path has no block scopes; a prefix rule would leak f's local into
+    // the nested g. Only an exact named scope may match.
+    let files = [(
+        "a.py",
+        "def f():\n    i = 1\n    def g():\n        return i\n    return g()\n",
+    )];
+    let (_root, _idx, s) = indexed(&files);
+    let (fid, line, col) = ref_pos(&s, "a.py", "i");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert!(
+        x.targets.iter().all(|t| !t.raw_symbol.contains("|f|")),
+        "outer local must not leak into a nested function: {:?}",
+        x.targets
+    );
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
