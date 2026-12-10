@@ -189,7 +189,8 @@ impl Store {
     pub fn create(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA page_size=8192;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              PRAGMA temp_store=MEMORY;",
@@ -211,7 +212,8 @@ impl Store {
     pub fn open_rw(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA page_size=8192;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              PRAGMA busy_timeout=5000;
