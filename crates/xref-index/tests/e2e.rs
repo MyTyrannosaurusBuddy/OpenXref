@@ -1868,6 +1868,54 @@ fn cpp_type_reference_prefers_the_type_over_constructor() {
 }
 
 #[test]
+fn cpp_type_reference_prefers_type_across_include() {
+    // Same failure shape as the sampled repo, but the candidates come from
+    // the include (reachable) layer instead of the same file.
+    let files = [
+        ("status.h", "class Status { public: Status(); };\n"),
+        ("a.cpp", "#include \"status.h\"\nStatus make(void);\n"),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let (fid, line, col): (i64, u32, u32) = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT r.file_id, r.line, r.col FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='a.cpp' AND r.name='Status' AND r.line=2 ORDER BY r.col LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "targets: {:?}", x.targets);
+    assert_eq!(x.targets[0].kind, "class", "targets: {:?}", x.targets);
+}
+
+#[test]
+fn kind_bonus_does_not_override_evidence_layers() {
+    // A call to helper defined in an included header must resolve through the
+    // include layer; the kind bonus only orders within that layer.
+    let files = [
+        ("h.h", "int helper(void);\n"),
+        (
+            "a.c",
+            "#include \"h.h\"\nint use(void) { return helper(); }\n",
+        ),
+        ("unrelated/x.c", "int helper(void) { return 0; }\n"),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let (fid, line, col) = ref_pos(&s, "a.c", "helper");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "targets: {:?}", x.targets);
+    assert_eq!(
+        x.targets[0].location.as_ref().map(|l| l.path.as_str()),
+        Some("h.h"),
+        "targets: {:?}",
+        x.targets
+    );
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;

@@ -181,12 +181,6 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         if scored.is_empty() {
             collect_from_file(&mut scored, &by_file, r.file_id, &r.name, r.line, 101);
         }
-        // Prefer the symbol kind the reference syntax implies: a type name
-        // should not resolve to a constructor, a call should not resolve to
-        // a variable.
-        for c in &mut scored {
-            c.0 += kind_bonus(&r.kind, kind_of.get(&c.2).map(|s| s.as_str()).unwrap_or(""));
-        }
         if scored.is_empty() {
             for fid in reachable.iter() {
                 collect_from_file(&mut scored, &by_file, *fid, &r.name, r.line, 51);
@@ -216,6 +210,12 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         if scored.is_empty() {
             report.unresolved += 1;
             continue;
+        }
+        // Kind evidence applies after every evidence branch collected its
+        // candidates (never to invent a unique global candidate: that path
+        // stays `ambiguous` through `no_evidence`).
+        for c in &mut scored {
+            c.0 += kind_bonus(&r.kind, kind_of.get(&c.2).map(|s| s.as_str()).unwrap_or(""));
         }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         // Best entry per symbol (a symbol may have several locations).
