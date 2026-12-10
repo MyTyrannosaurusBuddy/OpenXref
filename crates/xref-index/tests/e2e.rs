@@ -2506,4 +2506,3 @@ fn index_is_deterministic_and_paths_are_relative() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "a/b.c");
 }
-
