@@ -419,6 +419,10 @@ async fn external_target_is_visible_over_http() {
         Value::Null,
         "external target has no location"
     );
+
+    // The API reports the published generation, not the parent.
+    let (_, stats) = get(&app, "/api/v1/stats").await;
+    assert_eq!(stats["generation"], report.generation);
 }
 
 #[tokio::test]
