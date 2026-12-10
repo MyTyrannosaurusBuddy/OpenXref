@@ -31,7 +31,17 @@ macro_rules! mark {
             let mem = memory_stats::memory_stats()
                 .map(|m| format!(" rss={}MB", m.physical_mem / (1024 * 1024)))
                 .unwrap_or_default();
-            eprintln!("[timing] {:>10} {:?}{}", $label, $t.elapsed(), mem);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            eprintln!(
+                "[timing] {:>10} {:?}{} at={}",
+                $label,
+                $t.elapsed(),
+                mem,
+                now_ms
+            );
         }
     };
 }
