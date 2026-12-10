@@ -14,7 +14,6 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use memmap2::Mmap;
 use rayon::prelude::*;
-use xref_core::language::detect;
 use xref_core::Language;
 use xref_parse::{parse_file, ParsedFile, ParsedSymbol};
 use xref_search::{IndexBuilder, TrigramIndex};
