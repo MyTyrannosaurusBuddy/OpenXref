@@ -340,34 +340,14 @@ impl IndexBuilder {
                     }
                     let Some(gram) = min_gram else { break };
                     // Collect this gram's docs from every run, dedup.
-                    let mut docs: Vec<u32> = Vec::new();
-                    for rd in &mut readers {
-                        #[allow(clippy::while_let_loop)] // the rd.cur borrow ends before mutation
-                        loop {
-                            let Some((g, ds, i)) = rd.cur.as_ref() else {
-                                break;
-                            };
-                            if *g != gram {
-                                break;
-                            }
-                            docs.push(ds[*i]);
-                            let done = {
-                                let c = rd.cur.as_mut().unwrap();
-                                c.2 += 1;
-                                c.2 >= c.1.len()
-                            };
-                            if done {
-                                rd.advance()?;
-                            }
-                        }
-                    }
-                    docs.sort_unstable();
-                    docs.dedup();
-                    table.push((gram, docs.len() as u32, offset));
+                    // Stream the union: a single gram group is never held.
+                    let start_offset = offset;
                     let mut prev = 0u32;
-                    for (i, d) in docs.iter().enumerate() {
-                        let delta = if i == 0 { *d } else { *d - prev };
-                        prev = *d;
+                    let mut first = true;
+                    let count = stream_gram_union(&mut readers, gram, |d| {
+                        let delta = if first { d } else { d - prev };
+                        first = false;
+                        prev = d;
                         let mut v = delta;
                         loop {
                             let mut b = (v & 0x7f) as u8;
@@ -381,7 +361,9 @@ impl IndexBuilder {
                                 break;
                             }
                         }
-                    }
+                        Ok(())
+                    })?;
+                    table.push((gram, count, start_offset));
                 }
                 out.flush()?;
             }
