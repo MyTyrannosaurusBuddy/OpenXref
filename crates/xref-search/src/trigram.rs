@@ -219,6 +219,7 @@ impl RunReader {
     }
 
     /// Next (gram, doc), consuming the current record's docs in order.
+    #[allow(dead_code)] // kept for merge debugging
     fn next(&mut self) -> std::io::Result<Option<(u32, u32)>> {
         loop {
             match &mut self.cur {
@@ -511,41 +512,130 @@ impl BoundedIndexBuilder {
     }
 
     /// Merge all runs and assemble the final segment.
+    ///
+    /// The final merge streams straight into `postings.tmp` (strict v2
+    /// delta+varint) while recording the gram table; only the table
+    /// (`grams * 16B`) and the final segment stay in memory.
     pub fn finish(mut self) -> std::io::Result<Vec<u8>> {
-        self.spill()?;
-        // Reduce to a single run with bounded fan-in.
-        let mut runs = std::mem::take(&mut self.runs);
-        let mut layer = 100usize;
-        while runs.len() > 1 {
-            let mut next = Vec::new();
-            for (i, group) in runs.chunks(self.cfg.merge_fanin).enumerate() {
-                let out = self.tmp_dir.join(format!("red-{layer}-{i}.bin"));
-                merge_runs_to_run(group, &out)?;
-                for p in group {
-                    let _ = std::fs::remove_file(p);
+        use std::io::Write;
+        let r = (|| -> std::io::Result<Vec<u8>> {
+            self.spill()?;
+            // Layered reduction down to at most fan-in runs (never to 1 and
+            // then reloaded).
+            let mut runs = std::mem::take(&mut self.runs);
+            let mut layer = 100usize;
+            while runs.len() > self.cfg.merge_fanin {
+                let mut next = Vec::new();
+                for (i, group) in runs.chunks(self.cfg.merge_fanin).enumerate() {
+                    let out = self.tmp_dir.join(format!("red-{layer}-{i}.bin"));
+                    merge_runs_to_run(group, &out)?;
+                    for p in group {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    next.push(out);
                 }
-                next.push(out);
+                runs = next;
+                layer += 1;
             }
-            runs = next;
-            layer += 1;
-        }
-        // Load the single bounded run back and assemble.
-        let mut b = IndexBuilder {
-            postings: HashMap::new(),
-            max_doc: self.max_doc,
-            seen_any: self.seen_any,
-        };
-        if let Some(path) = runs.first() {
-            let mut rd = RunReader::open(path)?;
-            rd.advance()?;
-            while let Some((g, d)) = rd.next()? {
-                b.postings.entry(g).or_default().push(d);
+
+            // Stream the final merge into postings.tmp + table.
+            let postings_path = self.tmp_dir.join("postings.tmp");
+            let mut table: Vec<(u32, u32, u64)> = Vec::new();
+            {
+                let mut readers: Vec<RunReader> = runs
+                    .iter()
+                    .map(|p| RunReader::open(p))
+                    .collect::<std::io::Result<_>>()?;
+                for rd in &mut readers {
+                    rd.advance()?;
+                }
+                let mut out = std::io::BufWriter::new(std::fs::File::create(&postings_path)?);
+                let mut offset: u64 = 0;
+                loop {
+                    let mut min_gram: Option<u32> = None;
+                    for rd in &readers {
+                        if let Some((g, _, _)) = &rd.cur {
+                            min_gram = Some(min_gram.map_or(*g, |m| m.min(*g)));
+                        }
+                    }
+                    let Some(gram) = min_gram else { break };
+                    let mut docs: Vec<u32> = Vec::new();
+                    for rd in &mut readers {
+                        #[allow(clippy::while_let_loop)] // borrow of rd.cur ends before mutation
+                        loop {
+                            let Some((g, ds, i)) = rd.cur.as_ref() else {
+                                break;
+                            };
+                            if *g != gram {
+                                break;
+                            }
+                            docs.push(ds[*i]);
+                            let done = {
+                                let c = rd.cur.as_mut().unwrap();
+                                c.2 += 1;
+                                c.2 >= c.1.len()
+                            };
+                            if done {
+                                rd.advance()?;
+                            }
+                        }
+                    }
+                    // Runs are individually sorted; combine then order.
+                    docs.sort_unstable();
+                    docs.dedup();
+                    table.push((gram, docs.len() as u32, offset));
+                    let mut prev = 0u32;
+                    for (i, d) in docs.iter().enumerate() {
+                        let delta = if i == 0 { *d } else { *d - prev };
+                        prev = *d;
+                        let mut v = delta;
+                        loop {
+                            let mut b = (v & 0x7f) as u8;
+                            v >>= 7;
+                            if v != 0 {
+                                b |= 0x80;
+                            }
+                            out.write_all(&[b])?;
+                            offset += 1;
+                            if v == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                out.flush()?;
             }
-            let _ = std::fs::remove_file(path);
+
+            // Assemble header + table + payload.
+            let mut buf = Vec::new();
+            buf.extend_from_slice(MAGIC);
+            buf.extend_from_slice(&VERSION.to_le_bytes());
+            buf.extend_from_slice(&(table.len() as u32).to_le_bytes());
+            let docs_header = if self.seen_any { self.max_doc + 1 } else { 0 };
+            buf.extend_from_slice(&docs_header.to_le_bytes());
+            for (g, count, off) in &table {
+                buf.extend_from_slice(&g.to_le_bytes());
+                buf.extend_from_slice(&count.to_le_bytes());
+                buf.extend_from_slice(&off.to_le_bytes());
+            }
+            let mut payload = std::io::BufReader::new(std::fs::File::open(&postings_path)?);
+            std::io::copy(&mut payload, &mut buf)?;
+            for p in &runs {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = std::fs::remove_file(&postings_path);
+            Ok(buf)
+        })();
+        if r.is_err() {
+            if let Ok(entries) = std::fs::read_dir(&self.tmp_dir) {
+                for e in entries.flatten() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(&self.tmp_dir);
         }
-        let out = b.build_in_memory();
-        let _ = std::fs::remove_dir_all(&self.tmp_dir);
-        Ok(out)
+        r
     }
 }
 
@@ -1199,7 +1289,8 @@ mod tests {
         let mut b = BoundedIndexBuilder::new(tmp.path().join("t"), cfg).unwrap();
         // Enough distinct content to cross the budget several times.
         for d in 0..4000u32 {
-            b.add_doc(d, &format!("function_number_{d} common_token"));
+            b.add_doc(d, &format!("function_number_{d} common_token"))
+                .unwrap();
             // Post-spill residency is bounded by the budget plus one file.
             assert!(
                 b.resident_bytes() < 64 * 1024 + 64 * 1024,
