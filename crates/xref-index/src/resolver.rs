@@ -629,6 +629,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 "tree-sitter",
             )
             .unwrap();
@@ -647,6 +648,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 "tree-sitter",
             )
             .unwrap();
@@ -702,6 +704,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 "tree-sitter",
             )
             .unwrap();

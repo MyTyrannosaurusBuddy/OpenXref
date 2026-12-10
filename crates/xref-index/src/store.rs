@@ -305,18 +305,36 @@ impl Store {
         signature: Option<&str>,
         params: Option<&str>,
         scope: Option<&str>,
+        is_local: bool,
         origin: &str,
     ) -> Result<i64> {
+        // is_local rides along with the upsert; the id lookup stays a plain
+        // SELECT (RETURNING measured slower here).
         self.conn.execute(
-            "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,signature,params,scope,origin)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
+                                 signature,params,scope,is_local,origin)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
              ON CONFLICT(scheme,key) DO UPDATE SET
                raw_symbol=COALESCE(symbols.raw_symbol, excluded.raw_symbol),
                container=COALESCE(symbols.container, excluded.container),
                signature=COALESCE(symbols.signature, excluded.signature),
                params=COALESCE(symbols.params, excluded.params),
-               scope=COALESCE(symbols.scope, excluded.scope)",
-            params![scheme, key, raw_symbol, lang, name, kind, container, signature, params, scope, origin],
+               scope=COALESCE(symbols.scope, excluded.scope),
+               is_local=excluded.is_local",
+            params![
+                scheme,
+                key,
+                raw_symbol,
+                lang,
+                name,
+                kind,
+                container,
+                signature,
+                params,
+                scope,
+                is_local as i32,
+                origin
+            ],
         )?;
         Ok(self.conn.query_row(
             "SELECT id FROM symbols WHERE scheme=?1 AND key=?2",
@@ -714,6 +732,7 @@ impl Store {
             None,
             None,
             None,
+            false,
             origin,
         )
     }
@@ -1382,6 +1401,7 @@ mod tests {
                 Some("int f()"),
                 None,
                 None,
+                false,
                 "tree-sitter",
             )
             .unwrap();
@@ -1397,6 +1417,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 "tree-sitter",
             )
             .unwrap();
@@ -1438,6 +1459,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 "scip",
             )
             .unwrap();
@@ -1589,6 +1611,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 "tree-sitter",
             )
             .unwrap();
@@ -1749,6 +1772,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 "tree-sitter",
             )
             .unwrap();
@@ -1832,6 +1856,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 "tree-sitter",
             )
             .unwrap();

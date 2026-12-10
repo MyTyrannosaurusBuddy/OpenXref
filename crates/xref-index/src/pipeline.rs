@@ -326,6 +326,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     // Stage timing is opt-in: no clock or env lookup per row by default.
     let timing = std::env::var_os("XREF_TIMING").is_some();
     let mut acc = [std::time::Duration::ZERO; 5];
+    let mut sym_parts = [std::time::Duration::ZERO; 3];
     for (inp, work) in inputs.iter().zip(&works) {
         let t_file = timing.then(std::time::Instant::now);
         let fid = store.insert_file(&FileInsert {
@@ -348,6 +349,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         for sym in &work.parsed.symbols {
             let key = make_key(inp.lang, &inp.rel, sym);
             let scope_enc = xref_parse::parsed::encode_scope(&sym.scope);
+            let t = timing.then(std::time::Instant::now);
             let sid = store.upsert_symbol(
                 "l1",
                 &key,
@@ -359,8 +361,13 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 sym.signature.as_deref(),
                 sym.params.as_deref(),
                 Some(&scope_enc),
+                sym.is_local,
                 "tree-sitter",
             )?;
+            if let Some(t) = t {
+                sym_parts[0] += t.elapsed();
+            }
+            let t = timing.then(std::time::Instant::now);
             store.insert_symbol_location(
                 sid,
                 fid,
@@ -376,10 +383,10 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                     "definition"
                 },
             )?;
-            store.conn().execute(
-                "UPDATE symbols SET is_local=?2 WHERE id=?1",
-                rusqlite::params![sid, sym.is_local as i32],
-            )?;
+            if let Some(t) = t {
+                sym_parts[1] += t.elapsed();
+            }
+            // is_local is written by the upsert itself.
         }
         if let Some(t) = t_sym {
             acc[1] += t.elapsed();
@@ -470,6 +477,10 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             acc[3],
             acc[4],
             acc.iter().sum::<std::time::Duration>()
+        );
+        eprintln!(
+            "[timing]   symbols.upsert {:?} location {:?} is_local {:?}",
+            sym_parts[0], sym_parts[1], sym_parts[2]
         );
     }
     mark!("store", t);
