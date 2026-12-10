@@ -1492,6 +1492,7 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
         scip_path,
         origin: "scip:test".into(),
         strict: false,
+        trusted: false,
     })
     .unwrap();
     assert_eq!(report.covered, 1);
@@ -1530,6 +1531,58 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
         )
         .unwrap();
     assert_eq!(l2, 1);
+
+    // Default trust: L2 targets are heuristic, and a definition jump prefers
+    // the L2 symbol even though L1 locations were kept.
+    let conf: String = s
+        .store()
+        .conn()
+        .query_row("SELECT t.confidence FROM ref_targets t              JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id              JOIN symbols sy ON sy.id=t.symbol_id              WHERE f.path='a.c' AND sy.scheme='scip' LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(conf, "heuristic");
+    let a_id: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+        .unwrap();
+    let x = s.store().xref_at(a_id, 1, 5).unwrap();
+    assert_eq!(
+        x.targets[0].scheme, "scip",
+        "L2 must win over L1 at the same site"
+    );
+    drop(s);
+
+    // Explicit trust: re-importing the same document marks both definition
+    // and reference targets exact (idempotent re-import).
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: root.path().join("index.scip"),
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+    })
+    .unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let ref_conf: String = s
+        .store()
+        .conn()
+        .query_row("SELECT t.confidence FROM ref_targets t              JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id              JOIN symbols sy ON sy.id=t.symbol_id              WHERE f.path='a.c' AND sy.scheme='scip' LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(ref_conf, "exact");
+    let def_conf: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT confidence FROM symbols WHERE scheme='scip' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(def_conf, "exact", "definition confidence must persist too");
 }
 
 #[test]
@@ -1573,6 +1626,7 @@ fn failed_scip_import_does_not_publish() {
         scip_path,
         origin: "scip:test".into(),
         strict: false,
+        trusted: false,
     })
     .unwrap_err()
     .to_string();
@@ -1635,6 +1689,7 @@ fn scip_import_maps_documents_through_project_root() {
         scip_path,
         origin: "scip:test".into(),
         strict: true,
+        trusted: false,
     })
     .unwrap_or_else(|e| panic!("import failed: {e:#}"));
 
@@ -1672,6 +1727,7 @@ fn scip_import_rejects_missing_or_outside_project_root() {
             scip_path,
             origin: "scip:test".into(),
             strict: false,
+            trusted: false,
         })
     };
 

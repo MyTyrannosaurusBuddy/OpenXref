@@ -63,6 +63,10 @@ enum Cmd {
         /// Fail on documents that are not in the snapshot.
         #[arg(long)]
         strict: bool,
+        /// Explicitly trust this indexer: its facts are marked `exact`
+        /// (default is `heuristic`).
+        #[arg(long)]
+        trusted_indexer: bool,
     },
     /// Serve the JSON API and the web UI.
     Serve {
@@ -192,12 +196,14 @@ fn main() -> Result<()> {
             index,
             origin,
             strict,
+            trusted_indexer,
         } => {
             let r = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
                 index_dir: index,
                 scip_path: scip,
                 origin,
                 strict,
+                trusted: trusted_indexer,
             })?;
             println!("generation: {}", r.generation);
             println!(

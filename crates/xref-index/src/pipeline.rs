@@ -34,7 +34,7 @@ macro_rules! mark {
 }
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 8;
+pub const INDEX_FORMAT: u32 = 9;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -854,6 +854,9 @@ pub struct ScipImportOptions {
     pub scip_path: PathBuf,
     pub origin: String,
     pub strict: bool,
+    /// The importer was explicitly configured to trust this indexer, so its
+    /// facts may be marked `exact`; otherwise they are `heuristic`.
+    pub trusted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -944,7 +947,12 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
             let text = String::from_utf8_lossy(&content);
             let facts = xref_scip::document_facts(&doc, &text)?;
             let mut s = store.borrow_mut();
-            s.apply_scip_document(meta.id, &opts.origin, &facts)?;
+            s.apply_scip_document(
+                meta.id,
+                &opts.origin,
+                if opts.trusted { "exact" } else { "heuristic" },
+                &facts,
+            )?;
             covered += 1;
             Ok(())
         },
@@ -970,7 +978,7 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         "skipped": skipped,
         "external_symbols": meta.external_symbols,
         // ToolInfo alone does not prove compiler-grade precision.
-        "trusted_exact": false,
+        "trusted_exact": opts.trusted,
     });
 
     {

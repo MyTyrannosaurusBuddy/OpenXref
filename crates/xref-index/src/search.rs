@@ -46,6 +46,7 @@ pub struct SnapshotData {
     doc_to_file: HashMap<u32, i64>,
     generation: String,
     sqlite_path: std::path::PathBuf,
+    import: Option<serde_json::Value>,
 }
 
 pub struct Searcher {
@@ -286,6 +287,7 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
         doc_to_file,
         generation: current.trim().to_string(),
         sqlite_path: gen_dir.join("index.sqlite"),
+        import: manifest.get("import").cloned().filter(|v| !v.is_null()),
     }))
 }
 
@@ -301,6 +303,11 @@ impl Searcher {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Manifest import metadata (origin, documents, skipped, trusted_exact).
+    pub fn import_metadata(&self) -> Option<&serde_json::Value> {
+        self.snapshot.import.as_ref()
     }
 
     pub fn file_count(&self) -> usize {

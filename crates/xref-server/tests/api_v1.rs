@@ -62,6 +62,10 @@ async fn stats_reports_the_snapshot() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["snapshot_id"], f.snapshot);
     assert_eq!(v["files"], 1);
+    // No SCIP import yet: every snapshot file is uncovered, none skipped.
+    assert_eq!(v["coverage"]["uncovered_snapshot_files"], 1);
+    assert_eq!(v["coverage"]["skipped_scip_documents"], 0);
+    assert!(v["coverage"]["by_origin"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -99,6 +99,11 @@ interface Stats {
   symbols: number
   refs: number
   indexed_files: number
+  coverage?: {
+    by_origin: { origin: string; state: string; count: number }[]
+    uncovered_snapshot_files: number
+    skipped_scip_documents: number
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -469,8 +474,17 @@ void (async () => {
   try {
     const stats = await api<Stats>('/api/v1/stats')
     snapshotId = stats.snapshot_id
-    statsEl.textContent =
-      `${stats.indexed_files} files · ${stats.symbols} symbols · ${stats.refs} refs · ${stats.generation}`
+    let text = `${stats.indexed_files} files · ${stats.symbols} symbols · ${stats.refs} refs · ${stats.generation}`
+    if (stats.coverage) {
+      const covered = stats.coverage.by_origin
+        .filter((c) => c.state === 'covered')
+        .reduce((n, c) => n + c.count, 0)
+      text += ` · L2 ${covered} covered, ${stats.coverage.uncovered_snapshot_files} uncovered`
+      if (stats.coverage.skipped_scip_documents > 0) {
+        text += `, ${stats.coverage.skipped_scip_documents} SCIP skipped`
+      }
+    }
+    statsEl.textContent = text
   } catch {
     statsEl.textContent = 'no index'
   }

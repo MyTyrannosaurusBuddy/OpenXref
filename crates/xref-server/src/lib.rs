@@ -515,6 +515,25 @@ async fn v1_stats(
 fn v1_stats_in(searcher: &Searcher, p: V1Stats) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let (files, symbols, refs) = searcher.store().counts()?;
+    let coverage = searcher.store().coverage_summary()?;
+    let uncovered: i64 = searcher
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM files f WHERE NOT EXISTS
+             (SELECT 1 FROM document_coverage dc WHERE dc.file_id=f.id)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(anyhow::Error::from)?;
+    let skipped_scip_documents = searcher
+        .import_metadata()
+        .and_then(|v| v["skipped"].as_u64())
+        .unwrap_or(0);
+    let by_origin: Vec<Value> = coverage
+        .iter()
+        .map(|(o, s, c)| json!({ "origin": o, "state": s, "count": c }))
+        .collect();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "generation": searcher.generation(),
@@ -522,6 +541,13 @@ fn v1_stats_in(searcher: &Searcher, p: V1Stats) -> Result<Json<Value>, ApiError>
         "symbols": symbols,
         "refs": refs,
         "indexed_files": searcher.file_count(),
+        // Separate meanings: files no SCIP document covered vs SCIP
+        // documents that were skipped because they are not in the snapshot.
+        "coverage": {
+            "by_origin": by_origin,
+            "uncovered_snapshot_files": uncovered,
+            "skipped_scip_documents": skipped_scip_documents,
+        },
     })))
 }
 

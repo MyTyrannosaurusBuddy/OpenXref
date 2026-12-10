@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS symbols (
   params    TEXT,
   scope     TEXT,                 -- 无歧义编码的完整作用域路径
   origin    TEXT NOT NULL,
+  confidence TEXT NOT NULL DEFAULT 'heuristic',
   UNIQUE(scheme, key)
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
@@ -532,6 +533,7 @@ impl Store {
         &mut self,
         file_id: i64,
         origin: &str,
+        confidence: &str,
         facts: &xref_scip::ScipDocumentFacts,
     ) -> Result<()> {
         use std::collections::{HashMap, HashSet};
@@ -571,6 +573,10 @@ impl Store {
                     origin
                 ])?;
                 let id: i64 = sel.query_row(params![s.key], |r| r.get(0))?;
+                tx.execute(
+                    "UPDATE symbols SET confidence=?2 WHERE id=?1",
+                    params![id, confidence],
+                )?;
                 ids.insert(s.key.clone(), id);
             }
         }
@@ -636,8 +642,8 @@ impl Store {
             let ref_id = tx.last_insert_rowid();
             tx.execute(
                 "INSERT OR IGNORE INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
-                 VALUES(?1,?2,0,?3,'heuristic')",
-                params![ref_id, ids[&o.symbol_key], origin],
+                 VALUES(?1,?2,0,?3,?4)",
+                params![ref_id, ids[&o.symbol_key], origin, confidence],
             )?;
         }
 
@@ -858,14 +864,14 @@ impl Store {
             .query_row(
                 "SELECT s.id, s.name, s.kind, s.scheme, COALESCE(s.raw_symbol, s.key),
                         f.path, l.line, l.col, l.end_line, l.end_col,
-                        l.start_byte, l.end_byte, l.role
+                        l.start_byte, l.end_byte, l.role, s.confidence
                  FROM symbols s
                  JOIN symbol_locations l ON l.symbol_id = s.id
                  JOIN files f ON f.id = l.file_id
                  WHERE l.file_id=?1
                    AND (l.line < ?2 OR (l.line = ?2 AND l.col <= ?3))
                    AND (l.end_line > ?2 OR (l.end_line = ?2 AND l.end_col >= ?3))
-                 ORDER BY (l.end_byte - l.start_byte) ASC
+                 ORDER BY CASE WHEN s.scheme='scip' THEN 0 ELSE 1 END, (l.end_byte - l.start_byte) ASC, l.id ASC
                  LIMIT 1",
                 params![file_id, line, col],
                 |r| {
@@ -933,7 +939,7 @@ impl Store {
              )
              LEFT JOIN files f ON f.id = l.file_id
              WHERE t.ref_id=?1
-             ORDER BY t.rank, t.symbol_id
+             ORDER BY t.rank, CASE WHEN s.scheme='scip' THEN 0 ELSE 1 END, t.symbol_id
              LIMIT 100",
         )?;
         let rows = stmt.query_map(params![ref_id], |r| {
@@ -1603,7 +1609,8 @@ mod tests {
                 document: Some("a.c".into()),
             }],
         };
-        s.apply_scip_document(fid, "scip:test", &facts).unwrap();
+        s.apply_scip_document(fid, "scip:test", "heuristic", &facts)
+            .unwrap();
 
         // L1 location survives (other files may still reference it).
         let kept: i64 = s
@@ -1654,7 +1661,8 @@ mod tests {
             .unwrap();
         // Same span with two roles yields two locations.
         assert_eq!(l2_before, 2);
-        s.apply_scip_document(fid, "scip:test", &facts).unwrap();
+        s.apply_scip_document(fid, "scip:test", "heuristic", &facts)
+            .unwrap();
         let l2_after: i64 = s
             .conn()
             .query_row(
