@@ -363,6 +363,65 @@ async fn cors_preflight_is_allowlisted() {
 }
 
 #[tokio::test]
+async fn external_target_is_visible_over_http() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int x = ext();\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    // SCIP document for a.c referencing a symbol defined elsewhere.
+    let doc = Document {
+        relative_path: "a.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, 8, 0, 11],
+            symbol: "cxx std ext#".into(),
+            symbol_roles: 8,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("ext.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: true,
+        trusted: false,
+    })
+    .unwrap();
+
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+    // Call site of ext() at 0-based line 0, character 8.
+    let (s, v) = get(&app, "/api/v1/xref?path=a.c&line=0&character=8").await;
+    assert_eq!(s, StatusCode::OK, "body: {v}");
+    assert_eq!(v["status"], "resolved");
+    let t = &v["targets"][0];
+    assert_eq!(t["scheme"], "scip");
+    assert_eq!(t["raw_symbol"], "cxx std ext#");
+    assert_eq!(
+        t["location"],
+        Value::Null,
+        "external target has no location"
+    );
+}
+
+#[tokio::test]
 async fn symbols_and_refs_paginate() {
     let f = fixture(&[(
         "a.c",

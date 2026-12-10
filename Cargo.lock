@@ -1510,6 +1510,8 @@ dependencies = [
  "anyhow",
  "axum",
  "http-body-util",
+ "protobuf",
+ "scip",
  "serde",
  "serde_json",
  "tempfile",

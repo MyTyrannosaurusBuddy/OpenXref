@@ -450,6 +450,17 @@ pub fn document_facts(doc: &Document, content: &str) -> Result<ScipDocumentFacts
             role: occurrence_role(occ),
         });
     }
+    // Symbols listed by the document without an occurrence (metadata such as
+    // imported symbols) are kept as placeholders, never dropped.
+    for info in &doc.symbols {
+        if info.symbol.is_empty() {
+            continue;
+        }
+        let key = symbol_key(&info.symbol, &doc.relative_path);
+        symbols
+            .entry(key)
+            .or_insert_with(|| symbol_facts(&info.symbol, &doc.relative_path));
+    }
     Ok(ScipDocumentFacts {
         path: doc.relative_path.clone(),
         encoding: enc,
@@ -694,6 +705,23 @@ mod tests {
             ..Default::default()
         };
         assert!(document_facts(&doc, "int x;\n").is_err());
+    }
+
+    #[test]
+    fn document_symbols_without_occurrences_are_kept() {
+        let doc = Document {
+            relative_path: "a.c".into(),
+            symbols: vec![SymbolInformation {
+                symbol: "cxx . a.c/ listed#".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let facts = document_facts(&doc, "int x;\n").unwrap();
+        assert_eq!(facts.symbols.len(), 1);
+        assert_eq!(facts.symbols[0].key, "cxx . a.c/ listed#");
+        assert_eq!(facts.symbols[0].raw_symbol, "cxx . a.c/ listed#");
+        assert!(facts.occurrences.is_empty());
     }
 
     #[test]
