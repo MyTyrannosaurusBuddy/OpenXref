@@ -45,6 +45,8 @@ pub struct IndexOptions {
     pub out_dir: PathBuf,
     /// Files larger than this are skipped (bytes).
     pub max_file_size: u64,
+    /// Files parsed and stored per chunk (bounds the working set).
+    pub parse_chunk: usize,
 }
 
 impl IndexOptions {
@@ -53,6 +55,7 @@ impl IndexOptions {
             root: root.into(),
             out_dir: out_dir.into(),
             max_file_size: 8 * 1024 * 1024,
+            parse_chunk: 256,
         }
     }
 }
@@ -106,6 +109,7 @@ pub(crate) struct CapturedTree {
     inputs: Vec<FileInput>,
     discovered_count: usize,
     written_bytes: u64,
+    parse_chunk: usize,
     parent: Option<ParentState>,
     started: Instant,
 }
@@ -176,6 +180,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         inputs,
         discovered_count,
         written_bytes,
+        parse_chunk: opts.parse_chunk,
         parent,
         started,
     })
@@ -192,6 +197,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         inputs,
         discovered_count,
         written_bytes,
+        parse_chunk,
         parent,
         started,
     } = tree;
@@ -275,11 +281,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     // 4. Parse and store in bounded chunks: at most PARSE_CHUNK parsed files
     //    exist at once, and writes happen in input order (a chunk is a natural
     //    reorder barrier). A failed chunk aborts the build before publishing.
-    let chunk_size: usize = std::env::var("XREF_PARSE_CHUNK")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(256)
-        .max(1);
+    let chunk_size = parse_chunk.max(1);
     let db_path = gen_dir.join("index.sqlite");
     let mut store = Store::create(&db_path)?;
     store.set_meta("format", &INDEX_FORMAT.to_string())?;
@@ -293,8 +295,10 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     let mut include_count = 0usize;
     let mut max_single_file = 0usize;
     let mut chunks = 0usize;
+    let mut parse_total = std::time::Duration::ZERO;
     for chunk in inputs.chunks(chunk_size) {
         chunks += 1;
+        let t_parse_chunk = timing.then(std::time::Instant::now);
         let works: Vec<FileWork> = chunk
             .par_iter()
             .map(|inp| {
@@ -330,6 +334,9 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 FileWork { hash, parsed }
             })
             .collect();
+        if let Some(t) = t_parse_chunk {
+            parse_total += t.elapsed();
+        }
         // The works are dropped at the end of this iteration: the peak is
         // chunk_size parsed files plus the largest single file.
         for (inp, work) in chunk.iter().zip(&works) {
@@ -589,7 +596,10 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         );
         // (symbol breakdown removed: is_local is folded into the upsert)
     }
-    mark!("store", t);
+    mark!("stream", t);
+    if timing {
+        eprintln!("[timing]   parse_total {parse_total:?} (write_total above)");
+    }
 
     // 5. Name resolution (L1).
     let t = Instant::now();

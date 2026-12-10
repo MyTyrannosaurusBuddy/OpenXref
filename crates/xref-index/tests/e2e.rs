@@ -2414,6 +2414,36 @@ fn manifest_new_but_segment_v1_forces_rebuild() {
 }
 
 #[test]
+fn chunk_size_does_not_change_results() {
+    // Different bounded working sets must produce identical indexes.
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int needle(void) { return 1; }\n");
+    write(
+        root.path(),
+        "b.c",
+        "int caller(void) { return needle(); }\n",
+    );
+    write(
+        root.path(),
+        "c.java",
+        "class C { int f(int x) { return x; } int g() { return f(1); } }\n",
+    );
+    let mut dumps = Vec::new();
+    for chunk in [1usize, 64, 256] {
+        let idx = tempfile::tempdir().unwrap();
+        let opts = IndexOptions {
+            parse_chunk: chunk,
+            ..IndexOptions::new(root.path(), idx.path())
+        };
+        build_index(&opts).unwrap();
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        dumps.push((search_dump(&s), xref_dump(&s), db_dump(&s)));
+    }
+    assert_eq!(dumps[0], dumps[1], "chunk 1 vs 64");
+    assert_eq!(dumps[1], dumps[2], "chunk 64 vs 256");
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
