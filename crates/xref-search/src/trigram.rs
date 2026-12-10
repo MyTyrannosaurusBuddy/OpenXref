@@ -640,7 +640,6 @@ impl BoundedIndexBuilder {
     }
 }
 
-#[allow(dead_code)] // wired into the merge loops next
 /// Merge one gram's documents across readers in sorted order, calling
 /// `emit` once per distinct doc. Bounded: nothing larger than one doc is held.
 fn stream_gram_union(
@@ -718,28 +717,17 @@ fn merge_runs_to_run(runs: &[std::path::PathBuf], out: &std::path::Path) -> std:
             }
         }
         let Some(gram) = min_gram else { break };
-        let mut docs: Vec<u32> = Vec::new();
-        for rd in &mut readers {
-            while rd
-                .cur
-                .as_ref()
-                .map(|(g, ds, i)| *g == gram && *i < ds.len())
-                .unwrap_or(false)
-            {
-                docs.push(rd.cur.as_ref().unwrap().1[rd.cur.as_ref().unwrap().2]);
-                rd.cur.as_mut().unwrap().2 += 1;
-                if rd.cur.as_ref().unwrap().2 >= rd.cur.as_ref().unwrap().1.len() {
-                    rd.advance()?;
-                }
-            }
-        }
-        docs.sort_unstable();
-        docs.dedup();
         w.write_all(&gram.to_le_bytes())?;
-        w.write_all(&(docs.len() as u32).to_le_bytes())?;
-        for d in &docs {
-            w.write_all(&d.to_le_bytes())?;
-        }
+        // The count precedes the docs in the run format: reserve it, stream
+        // the union doc by doc, then patch it in place.
+        use std::io::Seek;
+        let count_pos = w.stream_position()?;
+        w.write_all(&0u32.to_le_bytes())?;
+        let count = stream_gram_union(&mut readers, gram, |d| w.write_all(&d.to_le_bytes()))?;
+        let end = w.stream_position()?;
+        w.seek(std::io::SeekFrom::Start(count_pos))?;
+        w.write_all(&count.to_le_bytes())?;
+        w.seek(std::io::SeekFrom::Start(end))?;
     }
     w.flush()
 }
