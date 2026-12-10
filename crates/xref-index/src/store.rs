@@ -530,6 +530,13 @@ impl Store {
         )?;
         // Replace this document's reference occurrences (L1 or earlier L2).
         tx.execute("DELETE FROM refs WHERE file_id=?1", params![file_id])?;
+        // Remove this file's previous L2 locations so re-importing the same
+        // document is idempotent. L1 locations are kept.
+        tx.execute(
+            "DELETE FROM symbol_locations WHERE file_id=?1 AND symbol_id IN
+             (SELECT id FROM symbols WHERE scheme='scip')",
+            params![file_id],
+        )?;
 
         let mut ids: HashMap<String, i64> = HashMap::new();
         {
@@ -556,18 +563,20 @@ impl Store {
         }
 
         // Definition / declaration occurrences become symbol locations.
-        let mut locs: HashSet<(i64, u32, u32)> = HashSet::new();
+        // The dedup key includes the role: a declaration and a definition on
+        // the same span are both meaningful.
+        let mut locs: HashSet<(i64, u32, u32, &str)> = HashSet::new();
         for o in &facts.occurrences {
             if o.role == xref_scip::OccurrenceRole::Reference {
                 continue;
             }
             let sid = ids[&o.symbol_key];
-            if locs.insert((sid, o.start_byte, o.end_byte)) {
-                let role = if o.role == xref_scip::OccurrenceRole::Definition {
-                    "definition"
-                } else {
-                    "declaration"
-                };
+            let role = if o.role == xref_scip::OccurrenceRole::Definition {
+                "definition"
+            } else {
+                "declaration"
+            };
+            if locs.insert((sid, o.start_byte, o.end_byte, role)) {
                 tx.execute(
                     "INSERT INTO symbol_locations
                      (symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role)
@@ -598,8 +607,8 @@ impl Store {
             }
             tx.execute(
                 "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
-                                  name,kind,resolution_status)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'reference','resolved')",
+                                  name,kind,resolution_status,candidate_count,candidates_truncated)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'reference','resolved',1,0)",
                 params![
                     file_id,
                     o.start_byte,
@@ -1549,6 +1558,8 @@ mod tests {
             encoding_defaulted: false,
             occurrences: vec![
                 occ(xref_scip::OccurrenceRole::Definition, 0, 3),
+                // Same span, different role: both are kept.
+                occ(xref_scip::OccurrenceRole::Declaration, 0, 3),
                 occ(xref_scip::OccurrenceRole::Reference, 100, 103),
                 // Same span and symbol twice: stored once.
                 occ(xref_scip::OccurrenceRole::Reference, 100, 103),
@@ -1600,6 +1611,42 @@ mod tests {
             s.coverage_summary().unwrap(),
             vec![("scip:test".to_string(), "covered".to_string(), 1)]
         );
+
+        // Re-importing the same document is idempotent: no growth.
+        let l2_before: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM symbol_locations WHERE file_id=?1 AND symbol_id IN
+                 (SELECT id FROM symbols WHERE scheme='scip')",
+                params![fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // Same span with two roles yields two locations.
+        assert_eq!(l2_before, 2);
+        s.apply_scip_document(fid, "scip:test", &facts).unwrap();
+        let l2_after: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM symbol_locations WHERE file_id=?1 AND symbol_id IN
+                 (SELECT id FROM symbols WHERE scheme='scip')",
+                params![fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            l2_after, l2_before,
+            "re-import must not duplicate locations"
+        );
+        let refs: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM refs WHERE file_id=?1",
+                params![fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(refs, 1, "re-import must not duplicate refs");
     }
 
     #[test]
