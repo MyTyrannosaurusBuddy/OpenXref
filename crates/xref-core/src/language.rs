@@ -140,6 +140,37 @@ pub fn detect(path: &Path) -> Language {
     }
 }
 
+/// Detect a language, using file content for ambiguous header extensions.
+///
+/// `.h` defaults to C, but C++ headers use the same extension; a header with
+/// C++ constructs must be parsed as C++ or its classes/namespaces vanish.
+pub fn detect_with_content(path: &Path, bytes: &[u8]) -> Language {
+    let lang = detect(path);
+    let is_dot_h = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("h"))
+        .unwrap_or(false);
+    if lang == Language::C && is_dot_h {
+        let text = String::from_utf8_lossy(bytes);
+        let sample = &text[..text.len().min(64 * 1024)];
+        const CPP_MARKERS: &[&str] = &[
+            "class ",
+            "namespace ",
+            "template<",
+            "template <",
+            "public:",
+            "private:",
+            "protected:",
+            "::",
+        ];
+        if CPP_MARKERS.iter().any(|m| sample.contains(m)) {
+            return Language::Cpp;
+        }
+    }
+    lang
+}
+
 /// Languages whose source text is always UTF-8-ish and worth parsing.
 pub fn is_source(lang: Language) -> bool {
     !matches!(lang, Language::Other | Language::Markdown)
@@ -168,6 +199,26 @@ mod tests {
         for (p, want) in cases {
             assert_eq!(detect(&PathBuf::from(p)), want, "path {p}");
         }
+    }
+
+    #[test]
+    fn header_content_disambiguates_cpp() {
+        use std::path::PathBuf;
+        let h = PathBuf::from("inc/status.h");
+        assert_eq!(detect_with_content(&h, b"int f(void);\n"), Language::C);
+        assert_eq!(
+            detect_with_content(&h, b"class Status { public: Status(); };\n"),
+            Language::Cpp
+        );
+        assert_eq!(
+            detect_with_content(&h, b"namespace n { int x; }\n"),
+            Language::Cpp
+        );
+        // Non-header paths are unaffected.
+        assert_eq!(
+            detect_with_content(&PathBuf::from("a.c"), b"class X {};\n"),
+            Language::C
+        );
     }
 
     #[test]

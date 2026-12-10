@@ -677,7 +677,7 @@ fn capture_files(
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         inputs.push(FileInput {
-            lang: detect(Path::new(&rel)),
+            lang: xref_core::language::detect_with_content(Path::new(&rel), &bytes),
             repo: crate::repo::project_for(&projects, &rel).map(|s| s.to_string()),
             doc_id: docids.allocate(&rel)?,
             hash,
