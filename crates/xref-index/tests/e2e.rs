@@ -2336,6 +2336,79 @@ fn old_format_parent_is_rebuilt_not_extended() {
 }
 
 #[test]
+fn corrupt_posting_aborts_snapshot_open() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let gen_dir = idx.path().join("generations").join(current.trim());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(gen_dir.join("manifest.json")).unwrap()).unwrap();
+    let seg = manifest["segments"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Unconsumed trailing byte: total length stays plausible, postings don't
+    // consume the whole segment.
+    let seg_path = gen_dir.join(&seg);
+    let mut data = fs::read(&seg_path).unwrap();
+    data.push(0);
+    fs::write(&seg_path, &data).unwrap();
+    let err = match Searcher::open(root.path(), idx.path()) {
+        Ok(_) => panic!("corrupt segment must abort the snapshot"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(err.contains("corrupt") || err.contains("rebuild"), "{err}");
+
+    // Malformed varint: set the continuation bit on the last payload byte.
+    let mut data = fs::read(&seg_path).unwrap();
+    let last = data.len() - 1;
+    data[last] |= 0x80;
+    fs::write(&seg_path, &data).unwrap();
+    assert!(Searcher::open(root.path(), idx.path()).is_err());
+}
+
+#[test]
+fn manifest_new_but_segment_v1_forces_rebuild() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let gen_dir = idx.path().join("generations").join(current.trim());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(gen_dir.join("manifest.json")).unwrap()).unwrap();
+    let seg = manifest["segments"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Manifest claims the current format, but the segment header says v1.
+    let seg_path = gen_dir.join(&seg);
+    let mut data = fs::read(&seg_path).unwrap();
+    data[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&seg_path, &data).unwrap();
+
+    write(root.path(), "b.c", "int b(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let new_current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    assert_ne!(new_current.trim(), current.trim());
+    let new_manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(new_current.trim())
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(new_manifest["segments"].as_array().unwrap().len(), 1);
+    assert!(new_manifest["doc_states"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;

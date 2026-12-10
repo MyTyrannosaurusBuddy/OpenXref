@@ -203,9 +203,17 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
         let f = fs::File::open(seg_dir.join(&seg.name))
             .with_context(|| format!("segment {}/{}", seg.generation, seg.name))?;
         let mmap = unsafe { Mmap::map(&f)? };
-        // Validate structure once at load, not per query.
+        // Fully decode and verify every posting once at load. Any malformed
+        // payload aborts the snapshot: queries must never see bad data.
         TrigramIndex::open(&mmap[..])
-            .with_context(|| format!("segment {}/{}", seg.generation, seg.name))?;
+            .with_context(|| format!("segment {}/{}", seg.generation, seg.name))?
+            .validate()
+            .with_context(|| {
+                format!(
+                    "segment {}/{} is corrupt; rebuild the index",
+                    seg.generation, seg.name
+                )
+            })?;
         segments.push(LoadedSegment { seq: seg.seq, mmap });
     }
     let doc_states = crate::segments::doc_states(&manifest)?;
