@@ -245,6 +245,17 @@ fn function_name_strict<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, No
                 let text = n.utf8_text(source).ok()?.to_string();
                 return Some((text, n));
             }
+            // Out-of-class definitions: `void S::f() {}`.
+            "qualified_identifier" => {
+                let name_node = n.child_by_field_name("name")?;
+                let text = name_node.utf8_text(source).ok()?.to_string();
+                return Some((text, name_node));
+            }
+            // Destructors and operators keep their declared spelling.
+            "destructor_name" | "operator_name" | "operator_cast" => {
+                let text = n.utf8_text(source).ok()?.to_string();
+                return Some((text, n));
+            }
             "pointer_declarator"
             | "function_declarator"
             | "parenthesized_declarator"
@@ -266,6 +277,31 @@ fn function_name_strict<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, No
     None
 }
 
+/// Name and function-ness of one scope node, using the conservative rules.
+/// The single source of truth for scope paths, enclosing keys and is_local.
+fn scope_of_node(node: Node, source: &[u8], lang: Language) -> Option<(String, bool)> {
+    if node.kind() == "function_definition" && matches!(lang, Language::C | Language::Cpp) {
+        // Never guess a function name from a macro-decorated definition. If
+        // the strict chain cannot prove it, use an anonymous identity derived
+        // from the same AST node.
+        let name = match function_name_strict(node, source) {
+            Some((name, _)) => name,
+            None => format!("<anon@{}>", node.start_byte()),
+        };
+        return Some((name, true));
+    }
+    if is_scope_kind(lang, node.kind()) {
+        let (name, _) = ident_node(node, source)?;
+        // ident_node may pick a return type for odd nodes; only keep
+        // plausible identifiers.
+        if name.contains(' ') || name.contains('\n') {
+            return None;
+        }
+        return Some((name, is_function_scope(node.kind())));
+    }
+    None
+}
+
 /// Named scopes enclosing `node`, outermost first, with whether each is a
 /// function. This single helper feeds scope paths, enclosing keys and
 /// `is_local`, so they cannot disagree.
@@ -273,19 +309,8 @@ fn scope_chain(node: Node, source: &[u8], lang: Language) -> Vec<(String, bool)>
     let mut out = Vec::new();
     let mut cur = node.parent();
     while let Some(n) = cur {
-        if n.kind() == "function_definition" && matches!(lang, Language::C | Language::Cpp) {
-            // Never guess a function name from a macro-decorated definition.
-            if let Some((name, _)) = function_name_strict(n, source) {
-                out.push((name, true));
-            }
-        } else if is_scope_kind(lang, n.kind()) {
-            if let Some((name, _)) = ident_node(n, source) {
-                // ident_node may pick a return type for odd nodes; only keep
-                // plausible identifiers.
-                if !name.contains(' ') && !name.contains('\n') {
-                    out.push((name, is_function_scope(n.kind())));
-                }
-            }
+        if let Some(x) = scope_of_node(n, source, lang) {
+            out.push(x);
         }
         cur = n.parent();
     }
@@ -319,11 +344,9 @@ fn enclosing_key(
         if let Some(v) = cache.get(&k) {
             break v.clone();
         }
-        if is_scope_kind(lang, n.kind()) {
+        if let Some((name, _)) = scope_of_node(n, source, lang) {
             let mut segs = scope_path(n, source, lang);
-            if let Some((name, _)) = ident_node(n, source) {
-                segs.push(name);
-            }
+            segs.push(name);
             let encoded = if segs.is_empty() {
                 None
             } else {

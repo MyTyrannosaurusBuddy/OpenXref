@@ -2074,6 +2074,120 @@ fn macro_decorated_definition_is_not_guessed() {
 }
 
 #[test]
+fn macro_decorated_definition_keeps_a_scoped_local() {
+    // The original ATTR shape parses with a provable name.
+    let src = "#define ATTR(x) __attribute__((x))\nATTR(malloc) int f(void) {\n    int v = 1;\n    return v;\n}\nint g(void) {\n    int v = 2;\n    return v;\n}\n";
+    let (_root, _idx, s) = indexed(&[("a.c", src)]);
+    let conn = s.store().conn();
+    let (scope, is_local): (String, i64) = conn
+        .query_row(
+            "SELECT scope, is_local FROM symbols WHERE name='v' ORDER BY id LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(is_local, 1);
+    let enc: String = conn
+        .query_row(
+            "SELECT enclosing_key FROM refs WHERE name='v' ORDER BY line LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        enc, scope,
+        "reference enclosing must equal the symbol scope"
+    );
+    let (fid, line, col): (i64, u32, u32) = conn
+        .query_row(
+            "SELECT file_id, line, col FROM refs WHERE name='v' ORDER BY line LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{:?}", x.targets);
+    assert!(x.targets[0].raw_symbol.contains("|f|"), "{:?}", x.targets);
+}
+
+#[test]
+fn unprovable_function_name_uses_an_anonymous_scope() {
+    let src = "#define A(x) x\nvoid * A(1)\nf(void) {\n    int v = 1;\n    return v;\n}\nint g(void) {\n    int v = 2;\n    return v;\n}\n";
+    let (_root, _idx, s) = indexed(&[("a.c", src)]);
+    let conn = s.store().conn();
+    let (scope, is_local): (String, i64) = conn
+        .query_row(
+            "SELECT scope, is_local FROM symbols WHERE name='v' ORDER BY id LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(is_local, 1, "the AST node is still a function scope");
+    assert!(scope.contains("anon@"), "anonymous identity: {scope}");
+    let enc: String = conn
+        .query_row(
+            "SELECT enclosing_key FROM refs WHERE name='v' ORDER BY line LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(enc, scope);
+    let (fid, line, col): (i64, u32, u32) = conn
+        .query_row(
+            "SELECT file_id, line, col FROM refs WHERE name='v' ORDER BY line LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{:?}", x.targets);
+    assert!(x.targets[0].raw_symbol.contains("anon@"), "{:?}", x.targets);
+}
+
+#[test]
+fn qualified_out_of_class_definitions_still_extract() {
+    let src = "struct S { void f(); };\nint S::f() { int v = 1; return v; }\n";
+    let (_root, _idx, s) = indexed(&[("s.cpp", src)]);
+    let conn = s.store().conn();
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM symbols WHERE name='f'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(n >= 1, "out-of-class definition must still be extracted");
+    let (fid, line, col): (i64, u32, u32) = conn
+        .query_row(
+            "SELECT file_id, line, col FROM refs WHERE name='v' ORDER BY line LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{:?}", x.targets);
+}
+
+#[test]
+fn destructor_and_operator_names_are_kept() {
+    let src = "struct S { ~S(); int operator+(int); };\nS::~S() { int d = 1; }\nint S::operator+(int v) { return v; }\n";
+    let (_root, _idx, s) = indexed(&[("s.cpp", src)]);
+    let conn = s.store().conn();
+    let dtors: i64 = conn
+        .query_row("SELECT COUNT(*) FROM symbols WHERE name='~S'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let ops: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE name LIKE 'operator%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(dtors >= 1, "destructor symbol missing");
+    assert!(ops >= 1, "operator symbol missing");
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
