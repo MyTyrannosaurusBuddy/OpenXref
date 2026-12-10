@@ -878,7 +878,7 @@ impl Store {
                     Ok(XrefTarget {
                         symbol_id: r.get(0)?,
                         rank: 0,
-                        confidence: "heuristic".to_string(),
+                        confidence: r.get(13)?,
                         name: r.get(1)?,
                         kind: r.get(2)?,
                         scheme: r.get(3)?,

@@ -1552,6 +1552,10 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
         x.targets[0].scheme, "scip",
         "L2 must win over L1 at the same site"
     );
+    assert_eq!(
+        x.targets[0].confidence, "heuristic",
+        "default trust is heuristic for direct definition jumps too"
+    );
     drop(s);
 
     // Explicit trust: re-importing the same document marks both definition
@@ -1573,16 +1577,9 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
         })
         .unwrap();
     assert_eq!(ref_conf, "exact");
-    let def_conf: String = s
-        .store()
-        .conn()
-        .query_row(
-            "SELECT confidence FROM symbols WHERE scheme='scip' LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(def_conf, "exact", "definition confidence must persist too");
+    // Direct definition jump target is exact too (not hardcoded heuristic).
+    let x = s.store().xref_at(a_id, 1, 5).unwrap();
+    assert_eq!(x.targets[0].confidence, "exact");
 }
 
 #[test]
