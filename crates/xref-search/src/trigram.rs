@@ -642,6 +642,7 @@ fn stream_gram_union(
         }
         let Some(d) = min_doc else { break };
         for rd in readers.iter_mut() {
+            #[allow(clippy::while_let_loop)] // the rd.cur borrow ends before mutation
             loop {
                 let Some((g, ds, i)) = rd.cur.as_ref() else {
                     break;
