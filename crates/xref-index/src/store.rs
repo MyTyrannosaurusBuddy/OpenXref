@@ -391,13 +391,30 @@ impl Store {
 
     /// Attach the enclosing symbol to references where the scope is provable.
     pub fn apply_enclosing(&mut self, updates: &[(i64, i64)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
         let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS enclosing_plan(
+               r INTEGER PRIMARY KEY, s INTEGER NOT NULL);
+             DELETE FROM enclosing_plan;",
+        )?;
         {
-            let mut stmt = tx.prepare("UPDATE refs SET enclosing_symbol_id=?2 WHERE id=?1")?;
-            for (ref_id, sym_id) in updates {
-                stmt.execute(params![ref_id, sym_id])?;
+            let mut ins =
+                tx.prepare("INSERT OR REPLACE INTO enclosing_plan(r, s) VALUES(?1, ?2)")?;
+            for (r, s) in updates {
+                ins.execute(params![r, s])?;
             }
         }
+        // One set-based UPDATE instead of one statement per row.
+        tx.execute(
+            "UPDATE refs SET enclosing_symbol_id =
+               (SELECT s FROM enclosing_plan WHERE r = refs.id)
+             WHERE id IN (SELECT r FROM enclosing_plan)",
+            [],
+        )?;
+        tx.execute_batch("DELETE FROM enclosing_plan")?;
         tx.commit()?;
         Ok(())
     }
