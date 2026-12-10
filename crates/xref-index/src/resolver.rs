@@ -305,10 +305,15 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
                 truncated,
             });
         }
+        // Bound the resident resolution set: flush in batches.
+        if updates.len() >= 100_000 {
+            store.apply_resolutions(&updates)?;
+            updates.clear();
+        }
     }
 
     if std::env::var_os("XREF_TIMING").is_some() {
-        eprintln!("[timing]   resolutions={}", updates.len());
+        eprintln!("[timing]   resolutions pending={}", updates.len());
     }
     mark!("refs", t_refs);
     let t_apply = std::time::Instant::now();
