@@ -873,6 +873,25 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
     let gen_dir = out_dir.join("generations").join(&current);
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(gen_dir.join("manifest.json"))?)?;
+    // Different on-disk format: do not reuse the parent at all. Build a fresh
+    // generation and keep the old one untouched (no in-place migration).
+    if manifest["format"].as_u64() != Some(INDEX_FORMAT as u64) {
+        return Ok(None);
+    }
+    // Any referenced segment from an older trigram version also forces a
+    // fresh full build instead of appending v2 next to v1.
+    for s in manifest["segments"].as_array().into_iter().flatten() {
+        let gen = s["generation"].as_str().unwrap_or(&current);
+        let name = s["name"].as_str().unwrap_or_default();
+        let mut head = [0u8; 8];
+        use std::io::Read as _;
+        let ok = fs::File::open(out_dir.join("generations").join(gen).join(name))
+            .and_then(|mut f| f.read_exact(&mut head))
+            .is_ok();
+        if !ok || u32::from_le_bytes(head[4..8].try_into().unwrap()) != 2 {
+            return Ok(None);
+        }
+    }
     let store = Store::open(&gen_dir.join("index.sqlite"))?;
     let mut files: HashMap<String, ParentFile> = HashMap::new();
     let mut stmt = store.conn().prepare(

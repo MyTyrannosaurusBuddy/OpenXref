@@ -16,7 +16,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 const MAGIC: &[u8; 4] = b"XTG1";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: usize = 16;
 const ENTRY: usize = 16;
 
@@ -85,7 +85,8 @@ impl IndexBuilder {
         }
     }
 
-    /// Serialize the index.
+    /// Serialize the index: header, table (one row per gram), then all
+    /// posting lists encoded as delta+varint.
     pub fn build(self) -> Vec<u8> {
         let mut grams: Vec<(u32, Vec<u32>)> = self.postings.into_iter().collect();
         grams.sort_by_key(|(g, _)| *g);
@@ -99,25 +100,48 @@ impl IndexBuilder {
         } else {
             self.max_doc + 1
         };
-        let total: usize = grams.iter().map(|(_, p)| p.len()).sum();
 
-        let mut buf = Vec::with_capacity(HEADER + grams.len() * ENTRY + total * 4);
+        let encoded: Vec<Vec<u8>> = grams
+            .iter()
+            .map(|(_, p)| {
+                let mut e = Vec::with_capacity(p.len());
+                let mut prev = 0u32;
+                for (i, d) in p.iter().enumerate() {
+                    let delta = if i == 0 { *d } else { *d - prev };
+                    prev = *d;
+                    let mut v = delta;
+                    loop {
+                        let mut b = (v & 0x7f) as u8;
+                        v >>= 7;
+                        if v != 0 {
+                            b |= 0x80;
+                        }
+                        e.push(b);
+                        if v == 0 {
+                            break;
+                        }
+                    }
+                }
+                e
+            })
+            .collect();
+
+        let total: usize = encoded.iter().map(|e| e.len()).sum();
+        let mut buf = Vec::with_capacity(HEADER + grams.len() * ENTRY + total);
         buf.extend_from_slice(MAGIC);
         buf.extend_from_slice(&VERSION.to_le_bytes());
         buf.extend_from_slice(&n.to_le_bytes());
         buf.extend_from_slice(&docs.to_le_bytes());
 
         let mut offset: u64 = 0;
-        for (g, p) in &grams {
+        for ((g, p), e) in grams.iter().zip(&encoded) {
             buf.extend_from_slice(&g.to_le_bytes());
             buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
             buf.extend_from_slice(&offset.to_le_bytes());
-            offset += (p.len() * 4) as u64;
+            offset += e.len() as u64;
         }
-        for (_, p) in &grams {
-            for d in p {
-                buf.extend_from_slice(&d.to_le_bytes());
-            }
+        for e in &encoded {
+            buf.extend_from_slice(e);
         }
         buf
     }
@@ -150,16 +174,15 @@ impl<'a> TrigramIndex<'a> {
         if table_end > data.len() {
             return Err(TrigramError::Truncated);
         }
-        // Validate every entry's posting range.
+        // Cheap structural validation: each entry's start is in bounds. The
+        // varint payload is bounds-checked while decoding (no O(n) work at
+        // open, which happens per query).
         for i in 0..ngrams {
             let (_, count, offset) = Self::entry_at(data, i);
             let start = table_end
                 .checked_add(offset as usize)
                 .ok_or(TrigramError::Truncated)?;
-            let end = start
-                .checked_add(count as usize * 4)
-                .ok_or(TrigramError::Truncated)?;
-            if end > data.len() {
+            if start > data.len() || (count > 0 && start == data.len()) {
                 return Err(TrigramError::Truncated);
             }
         }
@@ -201,36 +224,96 @@ impl<'a> TrigramIndex<'a> {
         None
     }
 
-    fn postings_raw(&self, offset: u64, count: u32) -> Vec<u32> {
-        let start = HEADER + self.ngrams as usize * ENTRY + offset as usize;
-        let mut out = Vec::with_capacity(count as usize);
-        for i in 0..count as usize {
-            let p = start + i * 4;
-            out.push(u32::from_le_bytes(self.data[p..p + 4].try_into().unwrap()));
+    /// Fully decode and verify every posting list. Call once when a snapshot
+    /// is loaded: queries then reuse the same (immutable) data.
+    pub fn validate(&self) -> Result<(), TrigramError> {
+        let mut expected: u64 = 0;
+        for i in 0..self.ngrams {
+            let (_, count, offset) = self.entry(i);
+            if offset != expected {
+                return Err(TrigramError::Corrupt("posting offset gap"));
+            }
+            let (_, consumed) = self.decode(offset, count)?;
+            expected += consumed as u64;
         }
-        out
+        let end = HEADER + self.ngrams as usize * ENTRY + expected as usize;
+        if end != self.data.len() {
+            return Err(TrigramError::Corrupt("unconsumed posting bytes"));
+        }
+        Ok(())
+    }
+
+    fn postings_raw(&self, offset: u64, count: u32) -> Result<Vec<u32>, TrigramError> {
+        Ok(self.decode(offset, count)?.0)
+    }
+
+    /// Strictly decode a posting list, returning it and the bytes consumed.
+    /// Any malformation is an error: a partial prefix would silently miss
+    /// search results.
+    fn decode(&self, offset: u64, count: u32) -> Result<(Vec<u32>, usize), TrigramError> {
+        let start = HEADER + self.ngrams as usize * ENTRY + offset as usize;
+        if start > self.data.len() {
+            return Err(TrigramError::Truncated);
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        let mut p = start;
+        let mut prev: u32 = 0;
+        for i in 0..count as usize {
+            // delta+varint: first value absolute, then positive deltas.
+            let mut v: u64 = 0;
+            let mut shift = 0u32;
+            loop {
+                let b = *self.data.get(p).ok_or(TrigramError::Truncated)?;
+                p += 1;
+                let part = ((b & 0x7f) as u64) << shift;
+                if part > u32::MAX as u64 {
+                    return Err(TrigramError::Corrupt("varint overflow"));
+                }
+                v |= part;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+                if shift >= 35 {
+                    return Err(TrigramError::Corrupt("varint too long"));
+                }
+            }
+            let v = v as u32;
+            let doc = if i == 0 {
+                v
+            } else {
+                if v == 0 {
+                    return Err(TrigramError::Corrupt("non-monotonic posting"));
+                }
+                prev.checked_add(v)
+                    .ok_or(TrigramError::Corrupt("posting overflow"))?
+            };
+            out.push(doc);
+            prev = doc;
+        }
+        Ok((out, p - start))
     }
 
     /// Posting list for one gram (empty if absent).
-    pub fn postings(&self, gram: u32) -> Vec<u32> {
+    pub fn postings(&self, gram: u32) -> Result<Vec<u32>, TrigramError> {
         match self.find(gram) {
             Some((count, offset)) => self.postings_raw(offset, count),
-            None => Vec::new(),
+            None => Ok(Vec::new()),
         }
     }
 
     /// Intersect posting lists. An empty `grams` slice yields an empty result:
     /// callers should treat "no grams" as "scan everything" themselves.
-    pub fn and_candidates(&self, grams: &[u32]) -> Vec<u32> {
+    pub fn and_candidates(&self, grams: &[u32]) -> Result<Vec<u32>, TrigramError> {
         if grams.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut lists: Vec<Vec<u32>> = Vec::with_capacity(grams.len());
         for &g in grams {
             match self.find(g) {
-                Some((count, offset)) => lists.push(self.postings_raw(offset, count)),
+                Some((count, offset)) => lists.push(self.postings_raw(offset, count)?),
                 // A mandatory gram that never occurs => no document can match.
-                None => return Vec::new(),
+                None => return Ok(Vec::new()),
             }
         }
         lists.sort_by_key(|l| l.len());
@@ -241,20 +324,20 @@ impl<'a> TrigramIndex<'a> {
                 break;
             }
         }
-        result
+        Ok(result)
     }
 
     /// Union of posting lists (missing grams contribute nothing).
-    pub fn or_candidates(&self, grams: &[u32]) -> Vec<u32> {
+    pub fn or_candidates(&self, grams: &[u32]) -> Result<Vec<u32>, TrigramError> {
         let mut set = BTreeSet::new();
         for &g in grams {
             if let Some((count, offset)) = self.find(g) {
-                for d in self.postings_raw(offset, count) {
+                for d in self.postings_raw(offset, count)? {
                     set.insert(d);
                 }
             }
         }
-        set.into_iter().collect()
+        Ok(set.into_iter().collect())
     }
 }
 
@@ -480,6 +563,19 @@ fn skip_group(chars: &mut std::iter::Peekable<std::str::Chars>) {
 }
 
 #[cfg(test)]
+impl TrigramIndex<'_> {
+    // Test conveniences over the fallible API.
+    fn postings_t(&self, g: u32) -> Vec<u32> {
+        self.postings(g).unwrap()
+    }
+    fn and_t(&self, g: &[u32]) -> Vec<u32> {
+        self.and_candidates(g).unwrap()
+    }
+    fn or_t(&self, g: &[u32]) -> Vec<u32> {
+        self.or_candidates(g).unwrap()
+    }
+}
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -492,11 +588,11 @@ mod tests {
         let data = b.build();
 
         let idx = TrigramIndex::open(&data).unwrap();
-        assert_eq!(idx.and_candidates(&trigram_bytes("hello")), vec![0, 1]);
-        assert_eq!(idx.and_candidates(&trigram_bytes("hello world")), vec![0]);
-        assert_eq!(idx.or_candidates(&trigram_bytes("hello")), vec![0, 1]);
-        assert!(idx.and_candidates(&trigram_bytes("absent")).is_empty());
-        assert_eq!(idx.postings(trigram_bytes("hello")[0]), vec![0, 1]);
+        assert_eq!(idx.and_t(&trigram_bytes("hello")), vec![0, 1]);
+        assert_eq!(idx.and_t(&trigram_bytes("hello world")), vec![0]);
+        assert_eq!(idx.or_t(&trigram_bytes("hello")), vec![0, 1]);
+        assert!(idx.and_t(&trigram_bytes("absent")).is_empty());
+        assert_eq!(idx.postings_t(trigram_bytes("hello")[0]), vec![0, 1]);
     }
 
     #[test]
@@ -505,7 +601,7 @@ mod tests {
         b.add_doc(7, "Hello World");
         let data = b.build();
         let idx = TrigramIndex::open(&data).unwrap();
-        assert_eq!(idx.and_candidates(&trigram_bytes("hello")), vec![7]);
+        assert_eq!(idx.and_t(&trigram_bytes("hello")), vec![7]);
     }
 
     #[test]
@@ -517,12 +613,73 @@ mod tests {
         let data = b.build();
         let idx = TrigramIndex::open(&data).unwrap();
         assert_eq!(idx.doc_count(), u32::MAX);
-        assert_eq!(
-            idx.and_candidates(&trigram_bytes("hello")),
-            vec![u32::MAX - 1]
-        );
+        assert_eq!(idx.and_t(&trigram_bytes("hello")), vec![u32::MAX - 1]);
     }
 
+    #[test]
+    fn long_posting_list_roundtrips() {
+        let mut b = IndexBuilder::new();
+        for d in 0..10_000u32 {
+            b.add_doc(d * 3, "common");
+        }
+        let data = b.build();
+        let idx = TrigramIndex::open(&data).unwrap();
+        let got = idx.and_t(&trigram_bytes("common"));
+        assert_eq!(got.len(), 10_000);
+        assert_eq!(got[0], 0);
+        assert_eq!(got[9_999], 9_999 * 3);
+    }
+
+    #[test]
+    fn truncated_varint_payload_does_not_panic() {
+        let mut b = IndexBuilder::new();
+        b.add_doc(1, "hello world");
+        b.add_doc(5, "hello");
+        let data = b.build();
+        // Cut inside the posting payload: either open rejects it or decoding
+        // stops safely, but it must never panic.
+        let cut = &data[..data.len() - 1];
+        if let Ok(idx) = TrigramIndex::open(cut) {
+            let _ = idx.and_t(&trigram_bytes("hello"));
+        }
+    }
+
+    /// Raw index with one gram and an arbitrary posting payload.
+    fn craft(gram: &str, count: u32, payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&VERSION.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        let g = trigram_bytes(gram)[0];
+        buf.extend_from_slice(&g.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    #[test]
+    fn decoder_edge_cases() {
+        // Single element.
+        let data = craft("hel", 1, &[7]);
+        let idx = TrigramIndex::open(&data).unwrap();
+        assert_eq!(idx.postings(trigram_bytes("hel")[0]).unwrap(), vec![7]);
+        // Absent gram -> empty.
+        assert!(idx.postings(trigram_bytes("xyz")[0]).unwrap().is_empty());
+        // Delta overflow: MAX then +1 is a load error, never a prefix.
+        let data = craft("hel", 2, &[0xff, 0xff, 0xff, 0xff, 0x0f, 1]);
+        let idx = TrigramIndex::open(&data).unwrap();
+        assert!(idx.postings(trigram_bytes("hel")[0]).is_err());
+        // Non-monotonic (zero delta) is an error.
+        let data = craft("hel", 2, &[5, 0]);
+        let idx = TrigramIndex::open(&data).unwrap();
+        assert!(idx.postings(trigram_bytes("hel")[0]).is_err());
+        // Overlong varint is an error.
+        let data = craft("hel", 2, &[1, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        let idx = TrigramIndex::open(&data).unwrap();
+        assert!(idx.postings(trigram_bytes("hel")[0]).is_err());
+    }
     #[test]
     fn rejects_garbage() {
         assert!(matches!(

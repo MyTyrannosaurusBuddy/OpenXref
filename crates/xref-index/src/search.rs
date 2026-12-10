@@ -536,7 +536,7 @@ impl Searcher {
                 let mut union: HashSet<u32> = HashSet::new();
                 for seg in &self.snapshot.segments {
                     let idx = TrigramIndex::open(&seg.mmap[..])?;
-                    let mut hits = eval_in_segment(&idx, c);
+                    let mut hits = eval_in_segment(&idx, c)?;
                     // Hide postings superseded by a newer generation, then
                     // still verify against content.bin before reporting.
                     hits.retain(|d| doc_is_current(&self.snapshot.doc_states, *d, seg.seq));
@@ -623,19 +623,19 @@ pub struct TreeEntry {
 }
 
 /// Evaluate a constraint inside one segment's posting lists.
-fn eval_in_segment(idx: &TrigramIndex, c: &Constraint) -> Vec<u32> {
-    match c {
+fn eval_in_segment(idx: &TrigramIndex, c: &Constraint) -> anyhow::Result<Vec<u32>> {
+    Ok(match c {
         // As a child of And/Or a full range is a safe superset.
         Constraint::All => (0..idx.doc_count()).collect(),
         Constraint::None => Vec::new(),
-        Constraint::Gram(g) => idx.postings(*g),
+        Constraint::Gram(g) => idx.postings(*g)?,
         Constraint::And(parts) => {
             let mut acc: Option<Vec<u32>> = None;
             for p in parts {
                 if matches!(p, Constraint::All) {
                     continue;
                 }
-                let s = eval_in_segment(idx, p);
+                let s = eval_in_segment(idx, p)?;
                 acc = Some(match acc {
                     None => s,
                     Some(prev) => intersect_sorted(&prev, &s),
@@ -649,11 +649,11 @@ fn eval_in_segment(idx: &TrigramIndex, c: &Constraint) -> Vec<u32> {
         Constraint::Or(parts) => {
             let mut set = std::collections::BTreeSet::new();
             for p in parts {
-                set.extend(eval_in_segment(idx, p));
+                set.extend(eval_in_segment(idx, p)?);
             }
             set.into_iter().collect()
         }
-    }
+    })
 }
 
 /// Whether a posting from `segment_seq` is current for `doc_id`.

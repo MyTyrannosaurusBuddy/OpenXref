@@ -2286,6 +2286,56 @@ fn symbol_batch_boundaries_keep_ids_aligned() {
 }
 
 #[test]
+fn old_format_parent_is_rebuilt_not_extended() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    // Simulate an old-format parent: an older format value in DB and manifest.
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let gen_dir = idx.path().join("generations").join(current.trim());
+    let conn = rusqlite::Connection::open(gen_dir.join("index.sqlite")).unwrap();
+    conn.execute("UPDATE meta SET value='12' WHERE key='format'", [])
+        .unwrap();
+    drop(conn);
+    let manifest_path = gen_dir.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["format"] = serde_json::json!(12);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // A source change: the parent must be discarded and a pure v2 snapshot
+    // published (not an append onto v1 segments).
+    write(root.path(), "b.c", "int b(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let new_current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let new_manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(new_current.trim())
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let segs = new_manifest["segments"].as_array().unwrap();
+    assert_eq!(segs.len(), 1, "a fresh full build has one base segment");
+    assert!(new_manifest["doc_states"].as_array().unwrap().is_empty());
+    // The old generation is kept untouched.
+    assert!(idx.path().join("generations").join(current.trim()).exists());
+    // And the new snapshot serves both files.
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert!(s.read_file("a.c").is_ok());
+    assert!(s.read_file("b.c").is_ok());
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
