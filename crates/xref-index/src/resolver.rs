@@ -142,13 +142,19 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
             .or_default()
             .push((c.id, c.line));
     }
+    // Global uniqueness considers module-level symbols only: a function local
+    // with the same name must not make a module symbol look ambiguous.
     let unique_names: HashSet<&str> = symbols_by_name
         .iter()
-        .filter(|(_, v)| {
+        .filter_map(|(name, v)| {
+            let module: Vec<_> = v.iter().filter(|s| s.container.is_none()).collect();
             let mut ids: HashSet<i64> = HashSet::new();
-            v.iter().all(|s| ids.insert(s.id)) && ids.len() == 1
+            if !module.is_empty() && module.iter().all(|s| ids.insert(s.id)) && ids.len() == 1 {
+                Some(name.as_str())
+            } else {
+                None
+            }
         })
-        .map(|(k, _)| k.as_str())
         .collect();
 
     let mut updates: Vec<Resolution> = Vec::new();

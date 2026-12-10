@@ -59,7 +59,7 @@
 |---|---|---|---|---|
 | L0 文本 | 所有通过过滤的文本文件 | 被索引文件 | 子串/正则 | 低 |
 | L1 语法 | tree-sitter | 常见语言 | 启发式名称解析，四态显式 | 中 |
-| L2 语义 | SCIP 导入（Kythe 为未来方向） | 按项目导入 | 由 indexer 元数据决定 | 高 |
+| L2 语义 | SCIP 导入（Kythe 为未来方向） | 按项目导入 | 由显式 trusted 配置决定（默认 heuristic） | 高 |
 
 UI 显示每个引用的状态与置信度枚举（heuristic / exact），并允许查看候选定义。
 **L1 的“必须准确”只适用于 §7.4 写死的最小 fixture 前提，不是对整个语言特性的保证。**
@@ -147,6 +147,7 @@ CREATE TABLE symbols (
   scope     TEXT,                     -- 无歧义编码的完整作用域路径
   raw_symbol TEXT,                    -- 原始 SCIP symbol(内部 key 之外)
   confidence TEXT NOT NULL DEFAULT 'heuristic',  -- exact | heuristic
+  is_local   INTEGER NOT NULL DEFAULT 0,             -- 最近作用域是否函数
   origin    TEXT NOT NULL,             -- tree-sitter | scip-java | ...
   UNIQUE(scheme, key)
 );
@@ -280,7 +281,7 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 
 ### 7.3 置信度
 
-`confidence` 是枚举：`heuristic`（L1）/ `exact`（L2，由 indexer 元数据决定）。
+`confidence` 是枚举：`heuristic`（L1）/ `exact`（L2，仅当显式 trusted-indexer 配置启用；默认 heuristic）。
 `rank` 只用于确定性展示，不把最优候选当事实。
 
 ### 7.4 M2 最小 fixture 矩阵
@@ -409,7 +410,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 - **跨代 content pack 复用**：unchanged 文件引用父代不可变 pack；manifest 的
   `content.packs` 聚合所有仍被引用的 pack。旧代在 M4 不回收（GC 属 M6）。
 - **服务语义**：发布后**重启可见**（`CURRENT` 指针），不做热切换；后续若需要热切换另行设计。
-- **格式**：`INDEX_FORMAT=9`（M4 历史版本为 7；不兼容的旧索引在打开时明确拒绝并提示重建）。
+- **格式**：`INDEX_FORMAT=10`（M4 历史版本为 7；不兼容的旧索引在打开时明确拒绝并提示重建）。
 - **性能记录**：`tools/bench-incremental.ps1` 分项记录 discover/capture/parse/store/
   resolve/trigram/publish 以及各代索引体积，只记录不下结论。
 
@@ -531,4 +532,5 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 
 content/doc_id/pack → M1（已完成）；symbol/ref/enclosing/候选 → M2（已完成，
 `INDEX_FORMAT=6`）；API v1（snapshot、0-based UTF-16 坐标、分页）→ M3（未完成）。
+
 

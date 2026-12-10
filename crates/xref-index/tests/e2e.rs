@@ -2006,6 +2006,24 @@ fn nested_function_locals_are_not_visible_by_prefix() {
 }
 
 #[test]
+fn global_uniqueness_ignores_function_locals() {
+    // A module-level G plus a function-local G must still count as globally
+    // unique, so the cross-directory reference resolves to the module one.
+    let files = [
+        ("a/x.py", "def f():\n    return G\n"),
+        ("b/y.py", "G = 1\ndef h():\n    G = 2\n    return G\n"),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let (fid, line, col) = ref_pos(&s, "a/x.py", "G");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "targets: {:?}", x.targets);
+    assert_eq!(
+        x.targets[0].location.as_ref().map(|l| l.path.as_str()),
+        Some("b/y.py")
+    );
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
