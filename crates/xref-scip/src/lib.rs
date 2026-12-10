@@ -362,6 +362,156 @@ pub fn occurrence_role(occ: &Occurrence) -> OccurrenceRole {
     }
 }
 
+// ---------------------------------------------------------------------------
+// L2 facts extracted from one document
+// ---------------------------------------------------------------------------
+
+/// A symbol referenced or defined by a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScipSymbolFacts {
+    /// Internal unique key: the raw global symbol, or a document-qualified
+    /// key for `local N` (which is only unique within its document).
+    pub key: String,
+    /// The original SCIP symbol string, always preserved.
+    pub raw_symbol: String,
+    pub name: String,
+    pub kind: String,
+    pub container: Option<String>,
+    /// Document path for local symbols.
+    pub document: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScipOccurrenceFacts {
+    pub symbol_key: String,
+    pub raw_symbol: String,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub role: OccurrenceRole,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScipDocumentFacts {
+    pub path: String,
+    pub encoding: Encoding,
+    pub encoding_defaulted: bool,
+    pub occurrences: Vec<ScipOccurrenceFacts>,
+    pub symbols: Vec<ScipSymbolFacts>,
+}
+
+/// Convert one SCIP document into byte-ranged L2 facts.
+///
+/// `content` is the file text of that document (from the snapshot). Every
+/// occurrence range must convert successfully; any error fails the document.
+pub fn document_facts(doc: &Document, content: &str) -> Result<ScipDocumentFacts> {
+    let (enc, defaulted) = encoding_of(doc)?;
+    let mut occurrences = Vec::new();
+    let mut symbols: std::collections::BTreeMap<String, ScipSymbolFacts> =
+        std::collections::BTreeMap::new();
+    for occ in &doc.occurrences {
+        if occ.symbol.is_empty() {
+            continue;
+        }
+        let range = occurrence_range(occ)?;
+        let (start, end) = range_to_bytes(content, enc, range)?;
+        let key = symbol_key(&occ.symbol, &doc.relative_path);
+        symbols
+            .entry(key.clone())
+            .or_insert_with(|| symbol_facts(&occ.symbol, &doc.relative_path));
+        occurrences.push(ScipOccurrenceFacts {
+            symbol_key: key,
+            raw_symbol: occ.symbol.clone(),
+            start_byte: start,
+            end_byte: end,
+            role: occurrence_role(occ),
+        });
+    }
+    Ok(ScipDocumentFacts {
+        path: doc.relative_path.clone(),
+        encoding: enc,
+        encoding_defaulted: defaulted,
+        occurrences,
+        symbols: symbols.into_values().collect(),
+    })
+}
+
+/// Internal key for a raw SCIP symbol in a document.
+pub fn symbol_key(raw: &str, document: &str) -> String {
+    if scip::symbol::is_local_symbol(raw) {
+        format!("scip|{document}|{raw}")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn symbol_facts(raw: &str, document: &str) -> ScipSymbolFacts {
+    let key = symbol_key(raw, document);
+    if scip::symbol::is_local_symbol(raw) {
+        ScipSymbolFacts {
+            key,
+            raw_symbol: raw.to_string(),
+            name: raw.to_string(),
+            kind: "local".to_string(),
+            container: None,
+            document: Some(document.to_string()),
+        }
+    } else {
+        let (name, kind, container) = describe_symbol(raw);
+        ScipSymbolFacts {
+            key,
+            raw_symbol: raw.to_string(),
+            name,
+            kind,
+            container,
+            document: None,
+        }
+    }
+}
+
+fn describe_symbol(raw: &str) -> (String, String, Option<String>) {
+    match scip::symbol::parse_symbol(raw) {
+        Ok(sym) => {
+            let last = sym.descriptors.last();
+            let name = last
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| raw.to_string());
+            let kind = last
+                .map(|d| suffix_kind(d.suffix.enum_value().ok()))
+                .unwrap_or("symbol")
+                .to_string();
+            let container = if sym.descriptors.len() > 1 {
+                Some(
+                    sym.descriptors[..sym.descriptors.len() - 1]
+                        .iter()
+                        .map(|d| d.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::"),
+                )
+            } else {
+                None
+            };
+            (name, kind, container)
+        }
+        Err(_) => (raw.to_string(), "symbol".to_string(), None),
+    }
+}
+
+fn suffix_kind(s: Option<scip::types::descriptor::Suffix>) -> &'static str {
+    use scip::types::descriptor::Suffix;
+    match s {
+        Some(Suffix::Method) => "method",
+        Some(Suffix::Type) => "class",
+        Some(Suffix::Term) => "variable",
+        Some(Suffix::Macro) => "macro",
+        Some(Suffix::Namespace) => "namespace",
+        Some(Suffix::TypeParameter) => "type_parameter",
+        Some(Suffix::Parameter) => "parameter",
+        Some(Suffix::Meta) => "meta",
+        Some(Suffix::Local) => "local",
+        _ => "symbol",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +594,82 @@ mod tests {
             ..Default::default()
         };
         index.write_to_bytes().unwrap()
+    }
+
+    #[test]
+    fn document_facts_qualify_locals_and_keep_raw_symbols() {
+        let content = "int x;\n";
+        let doc = |path: &str| Document {
+            relative_path: path.into(),
+            position_encoding: EnumOrUnknown::new(
+                PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+            ),
+            occurrences: vec![
+                // Same range, two occurrences: both are kept.
+                Occurrence {
+                    range: vec![0, 0, 0, 5],
+                    symbol: "local 7".into(),
+                    symbol_roles: 8,
+                    ..Default::default()
+                },
+                Occurrence {
+                    range: vec![0, 0, 0, 5],
+                    symbol: "local 7".into(),
+                    symbol_roles: 8,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let a = document_facts(&doc("a.c"), content).unwrap();
+        assert_eq!(a.occurrences.len(), 2, "same-range occurrences are kept");
+        assert_eq!(a.symbols.len(), 1);
+        assert_eq!(a.symbols[0].key, "scip|a.c|local 7");
+        assert_eq!(a.symbols[0].raw_symbol, "local 7");
+        assert_eq!(a.symbols[0].document.as_deref(), Some("a.c"));
+
+        // The same local string in another document is a different symbol.
+        let b = document_facts(&doc("b.c"), content).unwrap();
+        assert_ne!(a.symbols[0].key, b.symbols[0].key);
+
+        // Second document with UTF-8 encoding is not defaulted.
+        assert!(!a.encoding_defaulted);
+        assert_eq!(a.encoding, Encoding::Utf8);
+    }
+
+    #[test]
+    fn document_facts_map_global_symbols() {
+        let raw = "cxx . a.c/ x#";
+        let doc = Document {
+            relative_path: "a.c".into(),
+            occurrences: vec![Occurrence {
+                range: vec![0, 0, 0, 5],
+                symbol: raw.into(),
+                symbol_roles: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let facts = document_facts(&doc, "int x;\n").unwrap();
+        assert_eq!(facts.symbols[0].key, raw);
+        assert_eq!(facts.symbols[0].raw_symbol, raw);
+        // Display name falls back to the raw symbol when it cannot be parsed.
+        assert!(!facts.symbols[0].name.is_empty());
+        assert_eq!(facts.occurrences[0].role, OccurrenceRole::Definition);
+    }
+
+    #[test]
+    fn document_facts_fail_on_bad_ranges() {
+        let doc = Document {
+            relative_path: "a.c".into(),
+            occurrences: vec![Occurrence {
+                range: vec![99, 0, 99, 1],
+                symbol: "cxx . a.c/ x#".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(document_facts(&doc, "int x;\n").is_err());
     }
 
     #[test]
