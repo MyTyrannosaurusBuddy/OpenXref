@@ -181,6 +181,8 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         .collect();
 
     let mut updates: Vec<Resolution> = Vec::new();
+    let mut resolutions_total = 0usize;
+    let mut apply_mid = std::time::Duration::ZERO;
     let mut report = ResolveReport {
         refs: refs.len(),
         merged,
@@ -307,17 +309,26 @@ pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
         }
         // Bound the resident resolution set: flush in batches.
         if updates.len() >= 100_000 {
+            let ta = std::time::Instant::now();
             store.apply_resolutions(&updates)?;
+            apply_mid += ta.elapsed();
+            resolutions_total += updates.len();
             updates.clear();
         }
     }
 
-    if std::env::var_os("XREF_TIMING").is_some() {
-        eprintln!("[timing]   resolutions pending={}", updates.len());
-    }
+    let refs_wall = t_refs.elapsed();
     mark!("refs", t_refs);
     let t_apply = std::time::Instant::now();
     store.apply_resolutions(&updates)?;
+    resolutions_total += updates.len();
+    if std::env::var_os("XREF_TIMING").is_some() {
+        let apply_all = apply_mid + t_apply.elapsed();
+        eprintln!(
+            "[timing]   resolutions_total={resolutions_total} refs_compute≈{:?} apply_all={apply_all:?}",
+            refs_wall.saturating_sub(apply_mid)
+        );
+    }
     mark!("apply", t_apply);
     Ok(report)
 }

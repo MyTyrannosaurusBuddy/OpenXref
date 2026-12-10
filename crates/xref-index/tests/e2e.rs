@@ -2444,6 +2444,52 @@ fn chunk_size_does_not_change_results() {
 }
 
 #[test]
+fn resolution_flush_boundary_keeps_every_target() {
+    // More references than one 100k flush batch.
+    let src: String = (0..100_001).map(|_| "g();\n".to_string()).collect();
+    let files = [
+        ("a.c", src.as_str()),
+        ("def.c", "int g(void) { return 0; }\n"),
+    ];
+    let (_root, _idx, s) = indexed(&files);
+    let conn = s.store().conn();
+    let refs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM refs r JOIN files f ON f.id=r.file_id WHERE f.path='a.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(refs, 100_001);
+    let targets: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ref_targets t JOIN refs r ON r.id=t.ref_id
+             JOIN files f ON f.id=r.file_id WHERE f.path='a.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        targets, 100_001,
+        "no target may be lost at the flush boundary"
+    );
+    let bad: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ref_targets t JOIN refs r ON r.id=t.ref_id
+             JOIN files f ON f.id=r.file_id
+             WHERE f.path='a.c' AND (t.rank<>0 OR r.resolution_status<>'resolved'
+                                     OR r.candidate_count<>1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        bad, 0,
+        "rank0/status/candidate_count must survive the flush"
+    );
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
