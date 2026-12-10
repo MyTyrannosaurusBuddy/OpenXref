@@ -152,8 +152,11 @@ pub fn detect_with_content(path: &Path, bytes: &[u8]) -> Language {
         .map(|e| e.eq_ignore_ascii_case("h"))
         .unwrap_or(false);
     if lang == Language::C && is_dot_h {
-        let text = String::from_utf8_lossy(bytes);
-        let sample = &text[..text.len().min(64 * 1024)];
+        // Truncate raw bytes first: slicing a str at an offset inside a
+        // multi-byte character would panic.
+        let raw = &bytes[..bytes.len().min(64 * 1024)];
+        let text = String::from_utf8_lossy(raw);
+        let sample: &str = text.as_ref();
         const CPP_MARKERS: &[&str] = &[
             "class ",
             "namespace ",
@@ -219,6 +222,19 @@ mod tests {
             detect_with_content(&PathBuf::from("a.c"), b"class X {};\n"),
             Language::C
         );
+    }
+
+    #[test]
+    fn header_sniff_does_not_panic_mid_character() {
+        // A multi-byte character straddles the 64 KiB sniff window.
+        let mut bytes = vec![b'a'; 64 * 1024 - 1];
+        bytes.extend_from_slice("中".as_bytes());
+        bytes.extend_from_slice(b"\nclass X {};\n");
+        let h = PathBuf::from("x.h");
+        let got = detect_with_content(&h, &bytes);
+        assert_eq!(got, detect_with_content(&h, &bytes), "deterministic");
+        // The C++ marker is past the window, so it stays C.
+        assert_eq!(got, Language::C);
     }
 
     #[test]
