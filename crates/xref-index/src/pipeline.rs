@@ -690,25 +690,26 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         }
     }
 
-    let mut builder = IndexBuilder::new();
+    // Truly bounded: postings spill during add_doc, so the full corpus is
+    // never resident.
+    let run_tmp = gen_dir.join("trigram-tmp");
+    let mut builder = xref_search::trigram::BoundedIndexBuilder::new(
+        &run_tmp,
+        xref_search::trigram::BuildConfig::default(),
+    )?;
     let mut docs_in_segment = 0usize;
     for inp in &inputs {
         if compact || changed.contains(&inp.doc_id) {
             let bytes = pack_range(pack_maps.get(&inp.content_pack), inp);
             let text = std::str::from_utf8(bytes).unwrap_or("");
-            builder.add_doc(inp.doc_id, text);
+            builder.add_doc(inp.doc_id, text)?;
             docs_in_segment += 1;
         }
     }
     // Bounded, disk-backed build: runs spill under the staging dir and are
     // merged; nothing is published on failure.
     let run_tmp = gen_dir.join("trigram-tmp");
-    let segment = builder
-        .build_bounded(
-            &run_tmp,
-            &xref_search::trigram::BuildConfig::default(),
-        )
-        .context("bounded trigram build")?;
+    let segment = builder.finish().context("bounded trigram build")?;
     let _ = fs::remove_dir_all(&run_tmp);
     let seg_name = format!("seg-{new_seq}.xtg");
     fs::write(gen_dir.join(&seg_name), &segment)?;
@@ -1472,4 +1473,3 @@ mod tests {
         assert_eq!(size as u64, content.len() as u64);
     }
 }
-

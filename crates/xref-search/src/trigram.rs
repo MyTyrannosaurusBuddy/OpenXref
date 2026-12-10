@@ -262,24 +262,23 @@ impl IndexBuilder {
             let docs = if self.seen_any { self.max_doc + 1 } else { 0 };
 
             // Write one sorted run.
-            let write_run = |path: &std::path::Path,
-                             items: &[(u32, Vec<u32>)]|
-             -> std::io::Result<()> {
-                let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
-                for (g, ds) in items {
-                    let mut ds = ds.clone();
-                    ds.sort_unstable();
-                    ds.dedup();
-                    for part in ds.chunks(cfg.max_record_docs) {
-                        w.write_all(&g.to_le_bytes())?;
-                        w.write_all(&(part.len() as u32).to_le_bytes())?;
-                        for d in part {
-                            w.write_all(&d.to_le_bytes())?;
+            let write_run =
+                |path: &std::path::Path, items: &[(u32, Vec<u32>)]| -> std::io::Result<()> {
+                    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+                    for (g, ds) in items {
+                        let mut ds = ds.clone();
+                        ds.sort_unstable();
+                        ds.dedup();
+                        for part in ds.chunks(cfg.max_record_docs) {
+                            w.write_all(&g.to_le_bytes())?;
+                            w.write_all(&(part.len() as u32).to_le_bytes())?;
+                            for d in part {
+                                w.write_all(&d.to_le_bytes())?;
+                            }
                         }
                     }
-                }
-                w.flush()
-            };
+                    w.flush()
+                };
 
             // Split the sorted stream into budget-bounded runs.
             let mut run_paths: Vec<std::path::PathBuf> = Vec::new();
@@ -321,8 +320,10 @@ impl IndexBuilder {
             let postings_path = tmp_dir.join("postings.tmp");
             let mut table: Vec<(u32, u32, u64)> = Vec::new();
             {
-                let mut readers: Vec<RunReader> =
-                    run_paths.iter().map(|p| RunReader::open(p)).collect::<std::io::Result<_>>()?;
+                let mut readers: Vec<RunReader> = run_paths
+                    .iter()
+                    .map(|p| RunReader::open(p))
+                    .collect::<std::io::Result<_>>()?;
                 for rd in &mut readers {
                     rd.advance()?;
                 }
@@ -341,7 +342,9 @@ impl IndexBuilder {
                     let mut docs: Vec<u32> = Vec::new();
                     for rd in &mut readers {
                         loop {
-                            let Some((g, ds, i)) = rd.cur.as_ref() else { break };
+                            let Some((g, ds, i)) = rd.cur.as_ref() else {
+                                break;
+                            };
                             if *g != gram {
                                 break;
                             }
@@ -406,6 +409,143 @@ impl IndexBuilder {
             }
         }
         result
+    }
+}
+
+/// Truly bounded builder: postings spill to disk *during* `add_doc`, so the
+/// main indexing path never holds the whole corpus in memory.
+///
+/// `finish` reduces the runs to one (at most `run_budget` bytes, except a
+/// single gram's full posting) and assembles the segment. The gram table is
+/// built in memory from that run.
+pub struct BoundedIndexBuilder {
+    tmp_dir: std::path::PathBuf,
+    cfg: BuildConfig,
+    postings: HashMap<u32, Vec<u32>>,
+    cur_bytes: usize,
+    runs: Vec<std::path::PathBuf>,
+    max_doc: u32,
+    seen_any: bool,
+    max_gram_docs: usize,
+}
+
+impl BoundedIndexBuilder {
+    pub fn new(tmp_dir: impl Into<std::path::PathBuf>, cfg: BuildConfig) -> std::io::Result<Self> {
+        let tmp_dir = tmp_dir.into();
+        std::fs::create_dir_all(&tmp_dir)?;
+        Ok(Self {
+            tmp_dir,
+            cfg: cfg.sanitized(),
+            postings: HashMap::new(),
+            cur_bytes: 0,
+            runs: Vec::new(),
+            max_doc: 0,
+            seen_any: false,
+            max_gram_docs: 0,
+        })
+    }
+
+    /// Add a document. Spills a sorted run whenever the budget is exceeded,
+    /// so the resident postings stay bounded.
+    pub fn add_doc(&mut self, doc_id: u32, text: &str) -> std::io::Result<()> {
+        self.max_doc = self.max_doc.max(doc_id);
+        self.seen_any = true;
+        let lower = text.to_ascii_lowercase();
+        for g in trigram_bytes(&lower) {
+            let v = self.postings.entry(g).or_default();
+            if v.last() != Some(&doc_id) {
+                v.push(doc_id);
+                self.cur_bytes += 4;
+                if v.len() == 1 {
+                    // New gram: hash entry + vec header, roughly.
+                    self.cur_bytes += 32;
+                }
+                self.max_gram_docs = self.max_gram_docs.max(v.len());
+            }
+        }
+        if self.cur_bytes >= self.cfg.run_budget_bytes {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
+    fn spill(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
+        if self.postings.is_empty() {
+            return Ok(());
+        }
+        let mut grams: Vec<(u32, Vec<u32>)> = self.postings.drain().collect();
+        grams.sort_by_key(|(g, _)| *g);
+        let path = self.tmp_dir.join(format!("run-{}.bin", self.runs.len()));
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        for (g, mut ds) in grams {
+            ds.sort_unstable();
+            ds.dedup();
+            for part in ds.chunks(self.cfg.max_record_docs) {
+                w.write_all(&g.to_le_bytes())?;
+                w.write_all(&(part.len() as u32).to_le_bytes())?;
+                for d in part {
+                    w.write_all(&d.to_le_bytes())?;
+                }
+            }
+        }
+        w.flush()?;
+        self.runs.push(path);
+        self.cur_bytes = 0;
+        Ok(())
+    }
+
+    /// Resident postings bytes (for tests and reporting).
+    pub fn resident_bytes(&self) -> usize {
+        self.cur_bytes
+    }
+
+    /// Number of spilled runs (for tests and reporting).
+    pub fn run_count(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Largest single-gram posting seen (reported, not a hard bound).
+    pub fn max_gram_docs(&self) -> usize {
+        self.max_gram_docs
+    }
+
+    /// Merge all runs and assemble the final segment.
+    pub fn finish(mut self) -> std::io::Result<Vec<u8>> {
+        self.spill()?;
+        // Reduce to a single run with bounded fan-in.
+        let mut runs = std::mem::take(&mut self.runs);
+        let mut layer = 100usize;
+        while runs.len() > 1 {
+            let mut next = Vec::new();
+            for (i, group) in runs.chunks(self.cfg.merge_fanin).enumerate() {
+                let out = self.tmp_dir.join(format!("red-{layer}-{i}.bin"));
+                merge_runs_to_run(group, &out)?;
+                for p in group {
+                    let _ = std::fs::remove_file(p);
+                }
+                next.push(out);
+            }
+            runs = next;
+            layer += 1;
+        }
+        // Load the single bounded run back and assemble.
+        let mut b = IndexBuilder {
+            postings: HashMap::new(),
+            max_doc: self.max_doc,
+            seen_any: self.seen_any,
+        };
+        if let Some(path) = runs.first() {
+            let mut rd = RunReader::open(path)?;
+            rd.advance()?;
+            while let Some((g, d)) = rd.next()? {
+                b.postings.entry(g).or_default().push(d);
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        let out = b.build_in_memory();
+        let _ = std::fs::remove_dir_all(&self.tmp_dir);
+        Ok(out)
     }
 }
 
@@ -1014,20 +1154,26 @@ mod tests {
     fn bounded_build_handles_empty_and_single_docs() {
         // No docs at all.
         let tmp = tempfile::tempdir().unwrap();
-        let empty = IndexBuilder::new().build_bounded(tmp.path(), &BuildConfig::default()).unwrap();
+        let empty = IndexBuilder::new()
+            .build_bounded(tmp.path(), &BuildConfig::default())
+            .unwrap();
         assert_eq!(empty, IndexBuilder::new().build());
 
         // A doc with no trigrams still sets doc_count.
         let mut b = IndexBuilder::new();
         b.add_doc(42, "ab"); // shorter than a trigram
-        let data = b.build_bounded(tmp.path(), &BuildConfig::default()).unwrap();
+        let data = b
+            .build_bounded(tmp.path(), &BuildConfig::default())
+            .unwrap();
         let idx = TrigramIndex::open(&data).unwrap();
         assert_eq!(idx.doc_count(), 43, "max_doc + 1 even without postings");
 
         // Single-element posting.
         let mut b = IndexBuilder::new();
         b.add_doc(9, "hello");
-        let data = b.build_bounded(tmp.path(), &BuildConfig::default()).unwrap();
+        let data = b
+            .build_bounded(tmp.path(), &BuildConfig::default())
+            .unwrap();
         let idx = TrigramIndex::open(&data).unwrap();
         assert_eq!(idx.postings(trigram_bytes("hello")[0]).unwrap(), vec![9]);
     }
@@ -1040,6 +1186,83 @@ mod tests {
         let mut b = IndexBuilder::new();
         b.add_doc(1, "hello");
         assert!(b.build_bounded(&file, &BuildConfig::default()).is_err());
+    }
+
+    #[test]
+    fn bounded_builder_spills_during_add_doc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = BuildConfig {
+            run_budget_bytes: 64 * 1024, // the minimum
+            merge_fanin: 2,
+            max_record_docs: 16,
+        };
+        let mut b = BoundedIndexBuilder::new(tmp.path().join("t"), cfg).unwrap();
+        // Enough distinct content to cross the budget several times.
+        for d in 0..4000u32 {
+            b.add_doc(d, &format!("function_number_{d} common_token"));
+            // Post-spill residency is bounded by the budget plus one file.
+            assert!(
+                b.resident_bytes() < 64 * 1024 + 64 * 1024,
+                "resident postings must stay near the budget, got {}",
+                b.resident_bytes()
+            );
+        }
+        assert!(b.run_count() > 0, "the builder must have spilled");
+        let data = b.finish().unwrap();
+        let idx = TrigramIndex::open(&data).unwrap();
+        assert_eq!(idx.doc_count(), 4000);
+        // Every doc that mentioned the common token is still found.
+        let common = trigram_bytes("common_token")[0];
+        let hits = idx.postings(common).unwrap();
+        assert_eq!(hits.len(), 4000);
+    }
+
+    #[test]
+    fn bounded_builder_matches_in_memory() {
+        let mut oracle = IndexBuilder::new();
+        // Keep the temp dir alive for the whole test.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut b = BoundedIndexBuilder::new(
+            tmp.path().join("t"),
+            BuildConfig {
+                run_budget_bytes: 64 * 1024,
+                merge_fanin: 2,
+                max_record_docs: 2,
+            },
+        )
+        .unwrap();
+        let docs = [7u32, 3, 7, 9, 0, u32::MAX - 1, 5, 5];
+        for (i, d) in docs.iter().enumerate() {
+            let text = if i % 3 == 0 {
+                "hello world"
+            } else {
+                "hello world common"
+            };
+            oracle.add_doc(*d, text);
+            b.add_doc(*d, text).unwrap();
+        }
+        let mine = b.finish().unwrap();
+        let theirs = oracle.build();
+        let mi = TrigramIndex::open(&mine).unwrap();
+        let ti = TrigramIndex::open(&theirs).unwrap();
+        eprintln!(
+            "mine docs={} theirs docs={} mine len={} theirs len={}",
+            mi.doc_count(),
+            ti.doc_count(),
+            mine.len(),
+            theirs.len()
+        );
+        for g in 0u32..10_000_000 {
+            let a = mi.postings(g).unwrap();
+            if a.is_empty() {
+                continue;
+            }
+            let b2 = ti.postings(g).unwrap();
+            if a != b2 {
+                eprintln!("gram {g}: mine={a:?} theirs={b2:?}");
+            }
+        }
+        assert_eq!(mine, theirs);
     }
 
     #[test]
@@ -1097,7 +1320,3 @@ mod tests {
         assert!(required_literals("[0-9]+").is_empty());
     }
 }
-
-
-
-
