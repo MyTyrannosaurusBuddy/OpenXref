@@ -271,99 +271,240 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     let cache = FactsCache::new(&out_dir);
     let fact_hits = std::sync::atomic::AtomicUsize::new(0);
     let fact_misses = std::sync::atomic::AtomicUsize::new(0);
-    let works: Vec<FileWork> = inputs
-        .par_iter()
-        .map(|inp| {
-            use std::sync::atomic::Ordering;
-            let bytes = pack_range(pack_maps.get(&inp.content_pack), inp);
-            // The hash was computed from the same captured bytes.
-            let hash = inp.hash.clone();
-            debug_assert_eq!(hash, blake3::hash(bytes).to_hex().to_string());
-            let parsed = if inp.lang.is_parsed() {
-                let key = FactsCache::key(inp.lang, &hash);
-                match cache.get(&key) {
-                    Some(facts) => {
-                        fact_hits.fetch_add(1, Ordering::Relaxed);
-                        facts
-                    }
-                    None => {
-                        fact_misses.fetch_add(1, Ordering::Relaxed);
-                        let facts = parse_file(inp.lang, bytes);
-                        // A failed cache write must not fail the build; the
-                        // next run simply re-parses.
-                        if let Err(e) = cache.put(&key, &facts) {
-                            eprintln!("xref: facts cache write failed: {e}");
-                        }
-                        facts
-                    }
-                }
-            } else {
-                ParsedFile {
-                    lang: Some(inp.lang),
-                    ..Default::default()
-                }
-            };
-            FileWork { hash, parsed }
-        })
-        .collect();
-    let facts = FactsStats {
-        hits: fact_hits.load(std::sync::atomic::Ordering::Relaxed),
-        misses: fact_misses.load(std::sync::atomic::Ordering::Relaxed),
-    };
-    let parsed_files = works
-        .iter()
-        .filter(|w| w.parsed.lang.map(|l| l.is_parsed()).unwrap_or(false))
-        .count();
-    let include_count: usize = works.iter().map(|w| w.parsed.includes.len()).sum();
-    mark!("parse", t);
 
-    let t = Instant::now();
-
-    // 4. Write metadata and the symbol graph.
+    // 4. Parse and store in bounded chunks: at most PARSE_CHUNK parsed files
+    //    exist at once, and writes happen in input order (a chunk is a natural
+    //    reorder barrier). A failed chunk aborts the build before publishing.
+    let chunk_size: usize = std::env::var("XREF_PARSE_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256)
+        .max(1);
     let db_path = gen_dir.join("index.sqlite");
     let mut store = Store::create(&db_path)?;
     store.set_meta("format", &INDEX_FORMAT.to_string())?;
     store.set_meta("root", &root.display().to_string())?;
     store.set_meta("generation", &gen_id)?;
-
     store.begin()?;
     // Stage timing is opt-in: no clock or env lookup per row by default.
     let timing = std::env::var_os("XREF_TIMING").is_some();
     let mut acc = [std::time::Duration::ZERO; 5];
-    for (inp, work) in inputs.iter().zip(&works) {
-        let t_file = timing.then(std::time::Instant::now);
-        let fid = store.insert_file(&FileInsert {
-            doc_id: inp.doc_id,
-            path: &inp.rel,
-            repo: inp.repo.as_deref(),
-            lang: inp.lang.name(),
-            size: inp.size,
-            mtime: inp.mtime,
-            hash: &work.hash,
-            is_ascii: inp.is_ascii,
-            content_pack: &inp.content_pack,
-            content_offset: inp.content_offset,
-            content_length: inp.content_length,
-        })?;
-        if let Some(t) = t_file {
-            acc[0] += t.elapsed();
-        }
-        let t_sym = timing.then(std::time::Instant::now);
-        if !work.parsed.symbols.is_empty() {
-            // Bounded multi-row symbol upsert (12 params per row).
-            for chunk in work.parsed.symbols.chunks(100) {
-                let mut sql = String::from(
-                    "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
+    let mut parsed_files = 0usize;
+    let mut include_count = 0usize;
+    let mut max_single_file = 0usize;
+    let mut chunks = 0usize;
+    for chunk in inputs.chunks(chunk_size) {
+        chunks += 1;
+        let works: Vec<FileWork> = chunk
+            .par_iter()
+            .map(|inp| {
+                use std::sync::atomic::Ordering;
+                let bytes = pack_range(pack_maps.get(&inp.content_pack), inp);
+                // The hash was computed from the same captured bytes.
+                let hash = inp.hash.clone();
+                debug_assert_eq!(hash, blake3::hash(bytes).to_hex().to_string());
+                let parsed = if inp.lang.is_parsed() {
+                    let key = FactsCache::key(inp.lang, &hash);
+                    match cache.get(&key) {
+                        Some(facts) => {
+                            fact_hits.fetch_add(1, Ordering::Relaxed);
+                            facts
+                        }
+                        None => {
+                            fact_misses.fetch_add(1, Ordering::Relaxed);
+                            let facts = parse_file(inp.lang, bytes);
+                            // A failed cache write must not fail the build; the
+                            // next run simply re-parses.
+                            if let Err(e) = cache.put(&key, &facts) {
+                                eprintln!("xref: facts cache write failed: {e}");
+                            }
+                            facts
+                        }
+                    }
+                } else {
+                    ParsedFile {
+                        lang: Some(inp.lang),
+                        ..Default::default()
+                    }
+                };
+                FileWork { hash, parsed }
+            })
+            .collect();
+        // The works are dropped at the end of this iteration: the peak is
+        // chunk_size parsed files plus the largest single file.
+        for (inp, work) in chunk.iter().zip(&works) {
+            if work.parsed.lang.map(|l| l.is_parsed()).unwrap_or(false) {
+                parsed_files += 1;
+            }
+            include_count += work.parsed.includes.len();
+            max_single_file = max_single_file.max(
+                work.parsed.symbols.len() + work.parsed.refs.len() + work.parsed.includes.len(),
+            );
+            let t_file = timing.then(std::time::Instant::now);
+            let fid = store.insert_file(&FileInsert {
+                doc_id: inp.doc_id,
+                path: &inp.rel,
+                repo: inp.repo.as_deref(),
+                lang: inp.lang.name(),
+                size: inp.size,
+                mtime: inp.mtime,
+                hash: &work.hash,
+                is_ascii: inp.is_ascii,
+                content_pack: &inp.content_pack,
+                content_offset: inp.content_offset,
+                content_length: inp.content_length,
+            })?;
+            if let Some(t) = t_file {
+                acc[0] += t.elapsed();
+            }
+            let t_sym = timing.then(std::time::Instant::now);
+            if !work.parsed.symbols.is_empty() {
+                // Bounded multi-row symbol upsert (12 params per row).
+                for chunk in work.parsed.symbols.chunks(100) {
+                    let mut sql = String::from(
+                        "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
                                          signature,params,scope,is_local,origin) VALUES ",
+                    );
+                    let mut vals: Vec<rusqlite::types::Value> =
+                        Vec::with_capacity(chunk.len() * 12);
+                    for (i, sym) in chunk.iter().enumerate() {
+                        if i > 0 {
+                            sql.push(',');
+                        }
+                        let b = i * 12;
+                        sql.push_str(&format!(
+                            "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                            b + 1,
+                            b + 2,
+                            b + 3,
+                            b + 4,
+                            b + 5,
+                            b + 6,
+                            b + 7,
+                            b + 8,
+                            b + 9,
+                            b + 10,
+                            b + 11,
+                            b + 12
+                        ));
+                        use rusqlite::types::Value;
+                        vals.push(Value::Text("l1".into()));
+                        vals.push(Value::Text(make_key(inp.lang, &inp.rel, sym)));
+                        vals.push(Value::Null);
+                        vals.push(Value::Text(inp.lang.name().into()));
+                        vals.push(Value::Text(sym.name.clone()));
+                        vals.push(Value::Text(sym.kind.as_str().into()));
+                        vals.push(opt_text(sym.container.clone()));
+                        vals.push(opt_text(sym.signature.clone()));
+                        vals.push(opt_text(sym.params.clone()));
+                        vals.push(Value::Text(xref_parse::parsed::encode_scope(&sym.scope)));
+                        vals.push(Value::Integer(sym.is_local as i64));
+                        vals.push(Value::Text("tree-sitter".into()));
+                    }
+                    sql.push_str(
+                        " ON CONFLICT(scheme,key) DO UPDATE SET
+                        container=COALESCE(symbols.container, excluded.container),
+                        signature=COALESCE(symbols.signature, excluded.signature),
+                        params=COALESCE(symbols.params, excluded.params),
+                        scope=COALESCE(symbols.scope, excluded.scope),
+                        is_local=excluded.is_local",
+                    );
+                    store
+                        .conn()
+                        .execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
+                }
+
+                // One id lookup per key chunk instead of per symbol.
+                let mut ids: HashMap<String, i64> = HashMap::new();
+                let keys: Vec<String> = work
+                    .parsed
+                    .symbols
+                    .iter()
+                    .map(|s| make_key(inp.lang, &inp.rel, s))
+                    .collect();
+                for chunk in keys.chunks(500) {
+                    let placeholders = (1..=chunk.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let sql = format!(
+                        "SELECT id, key FROM symbols WHERE scheme='l1' AND key IN ({placeholders})"
+                    );
+                    let mut stmt = store.conn().prepare(&sql)?;
+                    let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (id, key) = row?;
+                        ids.insert(key, id);
+                    }
+                }
+
+                // Bounded multi-row locations (9 params per row).
+                for chunk in work.parsed.symbols.chunks(200) {
+                    let mut sql = String::from(
+                    "INSERT INTO symbol_locations
+                     (symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role) VALUES ",
                 );
-                let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 12);
-                for (i, sym) in chunk.iter().enumerate() {
+                    let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 9);
+                    for (i, sym) in chunk.iter().enumerate() {
+                        if i > 0 {
+                            sql.push(',');
+                        }
+                        let b = i * 9;
+                        sql.push_str(&format!(
+                            "(?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                            b + 1,
+                            b + 2,
+                            b + 3,
+                            b + 4,
+                            b + 5,
+                            b + 6,
+                            b + 7,
+                            b + 8,
+                            b + 9
+                        ));
+                        use rusqlite::types::Value;
+                        vals.push(Value::Integer(ids[&make_key(inp.lang, &inp.rel, sym)]));
+                        vals.push(Value::Integer(fid));
+                        vals.push(Value::Integer(sym.pos.start_byte as i64));
+                        vals.push(Value::Integer(sym.pos.end_byte as i64));
+                        vals.push(Value::Integer(sym.pos.line as i64));
+                        vals.push(Value::Integer(sym.pos.col as i64));
+                        vals.push(Value::Integer(sym.pos.end_line as i64));
+                        vals.push(Value::Integer(sym.pos.end_col as i64));
+                        vals.push(Value::Text(
+                            if sym.declaration {
+                                "declaration"
+                            } else {
+                                "definition"
+                            }
+                            .into(),
+                        ));
+                    }
+                    store
+                        .conn()
+                        .execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
+                }
+            }
+            if let Some(t) = t_sym {
+                acc[1] += t.elapsed();
+            }
+            let t_ref = timing.then(std::time::Instant::now);
+            for chunk in work.parsed.refs.chunks(200) {
+                // Bounded multi-row insert: 11 params per row, 200 rows per chunk.
+                let mut sql = String::from(
+                    "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,enclosing_key) VALUES ",
+                );
+                let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 11);
+                for (i, r) in chunk.iter().enumerate() {
                     if i > 0 {
                         sql.push(',');
                     }
-                    let b = i * 12;
+                    let b = i * 11;
                     sql.push_str(&format!(
-                        "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                        "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
                         b + 1,
                         b + 2,
                         b + 3,
@@ -374,183 +515,62 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                         b + 8,
                         b + 9,
                         b + 10,
-                        b + 11,
-                        b + 12
+                        b + 11
                     ));
                     use rusqlite::types::Value;
-                    vals.push(Value::Text("l1".into()));
-                    vals.push(Value::Text(make_key(inp.lang, &inp.rel, sym)));
-                    vals.push(Value::Null);
-                    vals.push(Value::Text(inp.lang.name().into()));
-                    vals.push(Value::Text(sym.name.clone()));
-                    vals.push(Value::Text(sym.kind.as_str().into()));
-                    vals.push(opt_text(sym.container.clone()));
-                    vals.push(opt_text(sym.signature.clone()));
-                    vals.push(opt_text(sym.params.clone()));
-                    vals.push(Value::Text(xref_parse::parsed::encode_scope(&sym.scope)));
-                    vals.push(Value::Integer(sym.is_local as i64));
-                    vals.push(Value::Text("tree-sitter".into()));
-                }
-                sql.push_str(
-                    " ON CONFLICT(scheme,key) DO UPDATE SET
-                        container=COALESCE(symbols.container, excluded.container),
-                        signature=COALESCE(symbols.signature, excluded.signature),
-                        params=COALESCE(symbols.params, excluded.params),
-                        scope=COALESCE(symbols.scope, excluded.scope),
-                        is_local=excluded.is_local",
-                );
-                store
-                    .conn()
-                    .execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
-            }
-
-            // One id lookup per key chunk instead of per symbol.
-            let mut ids: HashMap<String, i64> = HashMap::new();
-            let keys: Vec<String> = work
-                .parsed
-                .symbols
-                .iter()
-                .map(|s| make_key(inp.lang, &inp.rel, s))
-                .collect();
-            for chunk in keys.chunks(500) {
-                let placeholders = (1..=chunk.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let sql = format!(
-                    "SELECT id, key FROM symbols WHERE scheme='l1' AND key IN ({placeholders})"
-                );
-                let mut stmt = store.conn().prepare(&sql)?;
-                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                })?;
-                for row in rows {
-                    let (id, key) = row?;
-                    ids.insert(key, id);
-                }
-            }
-
-            // Bounded multi-row locations (9 params per row).
-            for chunk in work.parsed.symbols.chunks(200) {
-                let mut sql = String::from(
-                    "INSERT INTO symbol_locations
-                     (symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role) VALUES ",
-                );
-                let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 9);
-                for (i, sym) in chunk.iter().enumerate() {
-                    if i > 0 {
-                        sql.push(',');
-                    }
-                    let b = i * 9;
-                    sql.push_str(&format!(
-                        "(?{},?{},?{},?{},?{},?{},?{},?{},?{})",
-                        b + 1,
-                        b + 2,
-                        b + 3,
-                        b + 4,
-                        b + 5,
-                        b + 6,
-                        b + 7,
-                        b + 8,
-                        b + 9
-                    ));
-                    use rusqlite::types::Value;
-                    vals.push(Value::Integer(ids[&make_key(inp.lang, &inp.rel, sym)]));
                     vals.push(Value::Integer(fid));
-                    vals.push(Value::Integer(sym.pos.start_byte as i64));
-                    vals.push(Value::Integer(sym.pos.end_byte as i64));
-                    vals.push(Value::Integer(sym.pos.line as i64));
-                    vals.push(Value::Integer(sym.pos.col as i64));
-                    vals.push(Value::Integer(sym.pos.end_line as i64));
-                    vals.push(Value::Integer(sym.pos.end_col as i64));
+                    vals.push(Value::Integer(r.pos.start_byte as i64));
+                    vals.push(Value::Integer(r.pos.end_byte as i64));
+                    vals.push(Value::Integer(r.pos.line as i64));
+                    vals.push(Value::Integer(r.pos.col as i64));
+                    vals.push(Value::Integer(r.pos.end_line as i64));
+                    vals.push(Value::Integer(r.pos.end_col as i64));
+                    vals.push(Value::Text(r.name.clone()));
+                    vals.push(Value::Text(r.kind.as_str().to_string()));
                     vals.push(Value::Text(
-                        if sym.declaration {
-                            "declaration"
+                        if r.unsupported {
+                            crate::store::STATUS_UNSUPPORTED
                         } else {
-                            "definition"
+                            crate::store::STATUS_UNRESOLVED
                         }
-                        .into(),
+                        .to_string(),
                     ));
+                    vals.push(match &r.enclosing_key {
+                        Some(k) => Value::Text(k.clone()),
+                        None => Value::Null,
+                    });
                 }
                 store
                     .conn()
                     .execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
             }
-        }
-        if let Some(t) = t_sym {
-            acc[1] += t.elapsed();
-        }
-        let t_ref = timing.then(std::time::Instant::now);
-        for chunk in work.parsed.refs.chunks(200) {
-            // Bounded multi-row insert: 11 params per row, 200 rows per chunk.
-            let mut sql = String::from(
-                "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
-                                  name,kind,resolution_status,enclosing_key) VALUES ",
-            );
-            let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 11);
-            for (i, r) in chunk.iter().enumerate() {
-                if i > 0 {
-                    sql.push(',');
-                }
-                let b = i * 11;
-                sql.push_str(&format!(
-                    "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
-                    b + 1,
-                    b + 2,
-                    b + 3,
-                    b + 4,
-                    b + 5,
-                    b + 6,
-                    b + 7,
-                    b + 8,
-                    b + 9,
-                    b + 10,
-                    b + 11
-                ));
-                use rusqlite::types::Value;
-                vals.push(Value::Integer(fid));
-                vals.push(Value::Integer(r.pos.start_byte as i64));
-                vals.push(Value::Integer(r.pos.end_byte as i64));
-                vals.push(Value::Integer(r.pos.line as i64));
-                vals.push(Value::Integer(r.pos.col as i64));
-                vals.push(Value::Integer(r.pos.end_line as i64));
-                vals.push(Value::Integer(r.pos.end_col as i64));
-                vals.push(Value::Text(r.name.clone()));
-                vals.push(Value::Text(r.kind.as_str().to_string()));
-                vals.push(Value::Text(
-                    if r.unsupported {
-                        crate::store::STATUS_UNSUPPORTED
-                    } else {
-                        crate::store::STATUS_UNRESOLVED
-                    }
-                    .to_string(),
-                ));
-                vals.push(match &r.enclosing_key {
-                    Some(k) => Value::Text(k.clone()),
-                    None => Value::Null,
-                });
+            if let Some(t) = t_ref {
+                acc[2] += t.elapsed();
             }
-            store
-                .conn()
-                .execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
+            let t_inc = timing.then(std::time::Instant::now);
+            for inc in &work.parsed.includes {
+                store.insert_include(
+                    fid,
+                    &inc.target,
+                    inc.quoted,
+                    inc.kind.as_str(),
+                    inc.pos.line,
+                    inc.pos.col,
+                )?;
+            }
+            if let Some(t) = t_inc {
+                acc[3] += t.elapsed();
+            }
         }
-        if let Some(t) = t_ref {
-            acc[2] += t.elapsed();
-        }
-        let t_inc = timing.then(std::time::Instant::now);
-        for inc in &work.parsed.includes {
-            store.insert_include(
-                fid,
-                &inc.target,
-                inc.quoted,
-                inc.kind.as_str(),
-                inc.pos.line,
-                inc.pos.col,
-            )?;
-        }
-        if let Some(t) = t_inc {
-            acc[3] += t.elapsed();
-        }
+    }
+    let facts = FactsStats {
+        hits: fact_hits.load(std::sync::atomic::Ordering::Relaxed),
+        misses: fact_misses.load(std::sync::atomic::Ordering::Relaxed),
+    };
+    if timing {
+        eprintln!(
+            "[timing]   streamed chunks={chunks} chunk_size={chunk_size} max_single_file_items={max_single_file}"
+        );
     }
     let t_commit = timing.then(std::time::Instant::now);
     store.commit()?;
