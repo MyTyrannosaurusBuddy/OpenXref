@@ -534,3 +534,11 @@ content/doc_id/pack → M1（已完成）；symbol/ref/enclosing/候选 → M2�
 API v1（snapshot、0-based UTF-16 坐标、分页）→ M3（已完成）。
 
 
+
+## 17. trigram posting v2 实验（分支 compression-exp，未合入）
+
+- posting 编码：升序去重 doc_id，首值绝对值 + 后续 delta 的 LEB128 varint；表项不变。
+- `TrigramIndex` `VERSION=2`；`INDEX_FORMAT=14`；旧 v1 代打开时明确拒绝并提示重建，无透明迁移。
+- **严格失败**：截断、超长 varint、delta 溢出、零 delta、count 不符、未消费字节 → 结构化错误；快照加载时 `validate()` 完整校验一次，绝不返回前缀或静默漏结果。
+- 多代 segment 必须同版本；manifest 标新格式但 segment 为 v1 时放弃父代复用，全量重建并保留旧代。
+- 实验数据（本机 Redis）：segment 10.9MB → 3.9MB；冷启动 open+query 代理测量 189ms → 141ms（含进程启动，非精确分解）。
