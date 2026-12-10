@@ -101,70 +101,11 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     let t_merge = std::time::Instant::now();
     let merged = merge_declarations(store, &include_map)?;
     mark!("merge", t_merge);
-    let symbols_by_name = store.symbols_by_name()?;
-    if std::env::var_os("XREF_TIMING").is_some() {
-        eprintln!("[timing]   symbols_by_name={}", symbols_by_name.len());
-    }
+    // Symbol indexes are rebuilt per name bucket below.
 
-    // Backfill enclosing_symbol_id from the recorded scope path: the symbol
-    // whose own full path (scope + name) equals the enclosing path. Ambiguous
-    // paths stay NULL; never inferred from the nearest line.
-    let mut sym_by_scope_name: ScopeIndex = HashMap::new();
-    for c in symbols_by_name.values().flatten() {
-        sym_by_scope_name
-            .entry(c.file_id)
-            .or_default()
-            .entry((c.scope.clone(), c.name.clone()))
-            .or_default()
-            .push(c.id);
-    }
-    // Per-file name index: file_id -> name -> [(symbol_id, line)].
-    let mut by_file: FileNameIndex = HashMap::new();
-    // One entry per symbol id instead of four cloned maps.
-    let mut meta_of: HashMap<i64, SymbolMeta> = HashMap::new();
-    for c in symbols_by_name.values().flatten() {
-        meta_of.entry(c.id).or_insert_with(|| SymbolMeta {
-            kind: c.kind.clone(),
-            container: c.container.clone(),
-            is_local: c.is_local,
-            scope: c.scope.clone(),
-        });
-        by_file
-            .entry(c.file_id)
-            .or_default()
-            .entry(c.name.clone())
-            .or_default()
-            .push((c.id, c.line));
-    }
-    // Global uniqueness considers module-level symbols only: a function local
-    // with the same name must not make a module symbol look ambiguous.
-    let unique_names: HashSet<&str> = symbols_by_name
-        .iter()
-        .filter_map(|(name, v)| {
-            let module: Vec<_> = v.iter().filter(|s| s.container.is_none()).collect();
-            let mut ids: HashSet<i64> = HashSet::new();
-            if !module.is_empty() && module.iter().all(|s| ids.insert(s.id)) && ids.len() == 1 {
-                Some(name.as_str())
-            } else {
-                None
-            }
-        })
-        .collect();
+    // (scope/name/kind indexes are built inside each name bucket)
 
     let mut updates: Vec<Resolution> = Vec::new();
-    if std::env::var_os("XREF_TIMING").is_some() {
-        eprintln!(
-            "[timing]   structures: symbols_by_name={} by_file={} kind_of={} container_of={} local_of={} scope_of={} sym_by_scope_name={} unique_names={}",
-            symbols_by_name.len(),
-            by_file.len(),
-            meta_of.len(),
-            0,
-            0,
-            0,
-            sym_by_scope_name.len(),
-            unique_names.len()
-        );
-    }
     let mut resolutions_total = 0usize;
     let mut apply_mid = std::time::Duration::ZERO;
     let mut report = ResolveReport {
@@ -178,13 +119,60 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     // Resolutions go to a plan table first; the final write is set-based and
     // ordered, so processing order cannot change ref_targets rowids.
     store.create_resolution_plan()?;
-    let mut after_id = 0i64;
-    loop {
-        let batch = store.unresolved_refs_after(after_id, ref_batch)?;
-        if batch.is_empty() {
-            break;
+    // Composite index for (name, id) cursor reads.
+    store.create_refs_name_index()?;
+    const NAME_BUCKET: usize = 10_000;
+    let names: Vec<String> = {
+        let mut stmt = store.conn().prepare(
+            "SELECT DISTINCT name FROM refs WHERE resolution_status='unresolved' ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for name_chunk in names.chunks(NAME_BUCKET) {
+        // Only this name group is resident; every index below is rebuilt.
+        let mut symbols_by_name: HashMap<String, Vec<crate::store::SymbolRow>> = HashMap::new();
+        for c in store.symbols_by_names(name_chunk)? {
+            symbols_by_name.entry(c.name.clone()).or_default().push(c);
         }
-        after_id = batch.last().unwrap().id;
+        let mut sym_by_scope_name: ScopeIndex = HashMap::new();
+        let mut by_file: FileNameIndex = HashMap::new();
+        let mut meta_of: HashMap<i64, SymbolMeta> = HashMap::new();
+        for c in symbols_by_name.values().flatten() {
+            sym_by_scope_name
+                .entry(c.file_id)
+                .or_default()
+                .entry((c.scope.clone(), c.name.clone()))
+                .or_default()
+                .push(c.id);
+            meta_of.entry(c.id).or_insert_with(|| SymbolMeta {
+                kind: c.kind.clone(),
+                container: c.container.clone(),
+                is_local: c.is_local,
+                scope: c.scope.clone(),
+            });
+            by_file
+                .entry(c.file_id)
+                .or_default()
+                .entry(c.name.clone())
+                .or_default()
+                .push((c.id, c.line));
+        }
+        // Uniqueness inside this name group only, over module-level symbols.
+        let unique_names: HashSet<&str> = symbols_by_name
+            .iter()
+            .filter_map(|(name, v)| {
+                let module: Vec<_> = v.iter().filter(|s| s.container.is_none()).collect();
+                let mut ids: HashSet<i64> = HashSet::new();
+                if !module.is_empty() && module.iter().all(|s| ids.insert(s.id)) && ids.len() == 1 {
+                    Some(name.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let batch = store.unresolved_refs_by_names(name_chunk)?;
         report.refs += batch.len();
 
         // Enclosing backfill for this batch; the batch is released at the end
@@ -372,6 +360,7 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     let t_apply = std::time::Instant::now();
     store.insert_resolution_plan(&updates)?;
     store.finalize_resolution_plan()?;
+    store.drop_refs_name_index()?;
     resolutions_total += updates.len();
     if std::env::var_os("XREF_TIMING").is_some() {
         let apply_all = apply_mid + t_apply.elapsed();
@@ -843,4 +832,3 @@ mod tests {
         assert_eq!(rep.unresolved, 1);
     }
 }
-
