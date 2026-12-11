@@ -1189,6 +1189,7 @@ fn inherit_l2(
     // document, but never another document's origins.
     let mut inherited: HashMap<(i64, String), i64> = HashMap::new();
     let mut candidates = 0usize;
+    let mut candidate_files: HashSet<i64> = HashSet::new();
     for inp in inputs {
         let Some((old_id, old_hash)) = parent_files.get(&inp.rel) else {
             continue;
@@ -1203,6 +1204,7 @@ fn inherit_l2(
             .collect();
         for origin in origins {
             candidates += 1;
+            candidate_files.insert(*old_id);
             if old_hash == &inp.hash {
                 inherited.insert((*old_id, origin.clone()), *new_id);
             }
@@ -1212,7 +1214,11 @@ fn inherit_l2(
     let current_paths: HashSet<&str> = inputs.iter().map(|i| i.rel.as_str()).collect();
     for (path, (old_id, _)) in &parent_files {
         if !current_paths.contains(path.as_str()) {
-            candidates += covered_old.iter().filter(|(f, _)| f == old_id).count();
+            let n = covered_old.iter().filter(|(f, _)| f == old_id).count();
+            if n > 0 {
+                candidate_files.insert(*old_id);
+                candidates += n;
+            }
         }
     }
     if candidates == 0 {
@@ -1299,7 +1305,10 @@ fn inherit_l2(
             break;
         }
     }
-    let invalidated = candidates.saturating_sub(inherited.len());
+    // Documents are counted once; contexts separately.
+    let inherited_files: HashSet<i64> = inherited.keys().map(|(f, _)| *f).collect();
+    let invalidated_documents = candidate_files.len().saturating_sub(inherited_files.len());
+    let invalidated_contexts = candidates.saturating_sub(inherited.len());
 
     // Symbols to carry: every SCIP symbol with an inherited location, plus
     // external placeholders referenced by kept refs.
@@ -1370,7 +1379,9 @@ fn inherit_l2(
                    container=COALESCE(symbols.container, excluded.container),
                    signature=COALESCE(symbols.signature, excluded.signature),
                    params=COALESCE(symbols.params, excluded.params),
-                   scope=COALESCE(symbols.scope, excluded.scope)",
+                   scope=COALESCE(symbols.scope, excluded.scope),
+                   confidence=CASE WHEN symbols.confidence='exact' OR excluded.confidence='exact'
+                                   THEN 'exact' ELSE 'heuristic' END",
                 rusqlite::params![key, raw, lang, name, kind, container, signature, params, scope, origin, confidence],
             )?;
             let new_id: i64 = tx.query_row(
@@ -1667,7 +1678,8 @@ fn inherit_l2(
             "inherited_from": parent.generation,
             "inherited_documents": inherited_documents,
             "inherited_contexts": inherited.len(),
-            "invalidated_documents": invalidated,
+            "invalidated_documents": invalidated_documents,
+            "invalidated_contexts": invalidated_contexts,
             "sources": sources,
         }),
     }))

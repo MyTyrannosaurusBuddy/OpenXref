@@ -1197,9 +1197,11 @@ impl Store {
             ))
         })?;
 
-        // symbol id -> (target, span length). Same identity and same span
-        // merges origins/confidence; a shorter overlapping span replaces it.
-        let mut best: HashMap<i64, (XrefTarget, u32)> = HashMap::new();
+        // symbol id -> (representative target, span, all origins, any exact).
+        // Aggregate across every overlapping row first; the shortest span
+        // supplies the displayed location, but all origins and exact evidence
+        // survive regardless of row order.
+        let mut best: HashMap<i64, (XrefTarget, u32, HashSet<String>, bool)> = HashMap::new();
         for row in rows {
             let (
                 symbol_id,
@@ -1219,7 +1221,8 @@ impl Store {
                 origin,
             ) = row?;
             let span = end_byte.saturating_sub(start_byte);
-            let mut target = XrefTarget {
+            let exact = confidence == "exact";
+            let target = XrefTarget {
                 symbol_id,
                 rank: 0,
                 confidence,
@@ -1238,28 +1241,35 @@ impl Store {
                 }),
                 role,
                 via: None,
-                origins: vec![origin],
+                origins: Vec::new(),
             };
             match best.get_mut(&symbol_id) {
-                Some((existing, best_span)) if *best_span == span => {
-                    existing.origins.append(&mut target.origins);
-                    existing.origins.sort();
-                    existing.origins.dedup();
-                    if target.confidence == "exact" {
-                        existing.confidence = "exact".to_string();
+                Some((existing, best_span, origins, any_exact)) => {
+                    origins.insert(origin);
+                    *any_exact |= exact;
+                    if span < *best_span {
+                        *existing = target;
+                        *best_span = span;
                     }
                 }
-                Some((existing, best_span)) if span < *best_span => {
-                    *existing = target;
-                    *best_span = span;
-                }
-                Some(_) => {}
                 None => {
-                    best.insert(symbol_id, (target, span));
+                    let mut origins = HashSet::new();
+                    origins.insert(origin);
+                    best.insert(symbol_id, (target, span, origins, exact));
                 }
             }
         }
-        let mut targets: Vec<(XrefTarget, u32)> = best.into_values().collect();
+        let mut targets: Vec<(XrefTarget, u32)> = best
+            .into_values()
+            .map(|(mut t, span, origins, exact)| {
+                t.origins = origins.into_iter().collect();
+                t.origins.sort();
+                if exact {
+                    t.confidence = "exact".to_string();
+                }
+                (t, span)
+            })
+            .collect();
         // Deterministic display order: proven confidence, SCIP identity,
         // shortest span, symbol id.
         targets.sort_by(|a, b| {

@@ -3078,6 +3078,15 @@ fn multiple_origins_keep_per_origin_confidence() {
         .refs_for_symbol_page_with_origin(scip_id, 10, 0, Some("scip-b"))
         .unwrap();
     assert_eq!(refs_b[0].confidence.as_deref(), Some("exact"));
+    drop(s);
+
+    // Both origins invalidated on the same document: documents count once,
+    // contexts count both.
+    write(root.path(), "a.c", "int foo(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let manifest = current_manifest(idx.path());
+    assert_eq!(manifest["import"]["invalidated_documents"], 1);
+    assert_eq!(manifest["import"]["invalidated_contexts"], 2);
 }
 
 #[test]
@@ -3279,6 +3288,17 @@ fn inherited_l2_invalidates_per_origin() {
     assert!(origins.contains(&"scip-a"));
     assert!(origins.contains(&"scip-b"));
     assert_eq!(md["inherited_contexts"], 2);
+    // Inherited symbol confidence still merges exact over heuristic.
+    let conf: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT confidence FROM symbols WHERE scheme='scip' AND key='cxx . a.c/ foo#'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(conf, "exact");
 }
 
 #[test]
@@ -3420,6 +3440,92 @@ fn explicit_origin_does_not_fall_back_to_l1_definition() {
     let x = s.store().xref_at(a_id, 1, 5).unwrap();
     assert_eq!(x.status, "unresolved");
     assert!(x.targets.is_empty());
+}
+
+#[test]
+fn shorter_span_merges_origins_and_keeps_exact() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let import = |origin: &str, range: Vec<i32>, trusted: bool, scip: &Path| {
+        let index = Index {
+            metadata: Some(Metadata {
+                project_root: format!("file://{}", root.path().display()),
+                ..Default::default()
+            })
+            .into(),
+            documents: vec![Document {
+                relative_path: "a.c".into(),
+                position_encoding: EnumOrUnknown::new(
+                    PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+                ),
+                occurrences: vec![Occurrence {
+                    range,
+                    symbol: "cxx . a.c/ foo#".into(),
+                    symbol_roles: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fs::write(scip, index.write_to_bytes().unwrap()).unwrap();
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip.to_path_buf(),
+            origin: origin.into(),
+            strict: false,
+            trusted,
+            source_manifest: None,
+        })
+        .unwrap();
+    };
+
+    // Origin A: exact on the wider span [0,7].
+    let wide = root.path().join("wide.scip");
+    write_source_manifest(
+        &root.path().join("wide.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    import("scip-wide", vec![0, 0, 0, 7], true, &wide);
+    // Origin B: heuristic on the shorter span [4,7].
+    let narrow = root.path().join("narrow.scip");
+    import("scip-narrow", vec![0, 4, 0, 7], false, &narrow);
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let a_id: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+        .unwrap();
+    let x = s.store().xref_at(a_id, 1, 5).unwrap();
+    assert_eq!(x.targets.len(), 1, "same identity across spans");
+    let t = &x.targets[0];
+    assert_eq!(
+        t.location.as_ref().map(|l| l.start_byte),
+        Some(4),
+        "the shorter span is the representative location"
+    );
+    assert_eq!(
+        t.confidence, "exact",
+        "exact from the wider span must survive the shorter-span replacement"
+    );
+    assert!(t.origins.iter().any(|o| o == "scip-wide"));
+    assert!(t.origins.iter().any(|o| o == "scip-narrow"));
+
+    // The explicit narrow origin keeps only its heuristic confidence.
+    let x = s
+        .store()
+        .xref_at_with_origin(a_id, 1, 5, Some("scip-narrow"))
+        .unwrap();
+    assert_eq!(x.targets[0].confidence, "heuristic");
 }
 
 #[test]
