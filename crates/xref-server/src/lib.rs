@@ -118,6 +118,7 @@ pub fn router_with_workers(
         .route("/api/v1/search", get(v1_search))
         .route("/api/v1/file", get(v1_file))
         .route("/api/v1/tree", get(v1_tree))
+        .route("/api/v1/include", get(v1_include))
         .route("/api/v1/xref/spans", get(v1_xref_spans))
         .route("/api/v1/xref", get(v1_xref))
         .route("/api/v1/symbols", get(v1_symbols))
@@ -430,6 +431,26 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         p.origin.as_deref(),
         MAX_SPANS,
     )?;
+    let includes: Vec<Value> = searcher
+        .store()
+        .includes_in_file(meta.id, start as u32, want_end as u32)?
+        .into_iter()
+        .filter_map(|inc| {
+            let line_text = lines.get(inc.line.saturating_sub(1) as usize)?;
+            let byte = line_text.find(&inc.target)?;
+            let prefix = &line_text[..byte];
+            let sc = prefix.encode_utf16().count() as u32;
+            let ec = sc + inc.target.encode_utf16().count() as u32;
+            Some(json!({
+                "start_line": inc.line.saturating_sub(1),
+                "start_character": sc,
+                "end_line": inc.line.saturating_sub(1),
+                "end_character": ec,
+                "target": inc.target,
+                "quoted": inc.quoted,
+            }))
+        })
+        .collect();
     let index = Utf16LineIndex::new(&content);
     let spans: Vec<Value> = page
         .spans
@@ -462,6 +483,54 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         "complete": !page.truncated,
         "truncated": page.truncated,
         "spans": spans,
+        "includes": includes,
+    })))
+}
+
+#[derive(Deserialize)]
+struct V1Include {
+    path: String,
+    /// 0-based source line, matching the rest of API v1.
+    line: Option<u32>,
+    target: String,
+    quoted: Option<bool>,
+    snapshot_id: Option<String>,
+}
+
+async fn v1_include(
+    State(st): State<Shared>,
+    Query(p): Query<V1Include>,
+) -> Result<Json<Value>, ApiError> {
+    run(&st, move |s| v1_include_in(s, p)).await
+}
+
+fn v1_include_in(searcher: &Searcher, p: V1Include) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    let meta = searcher
+        .store()
+        .file_by_path(&p.path)?
+        .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
+    let paths = xref_index::resolver::resolve_include_paths(
+        searcher.store(),
+        meta.id,
+        &p.target,
+        p.quoted.unwrap_or(false),
+    )?;
+    let targets: Vec<Value> = paths
+        .iter()
+        .map(|path| json!({ "path": path, "line": 1, "character": 1 }))
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "path": p.path,
+        "line": p.line,
+        "target": p.target,
+        "status": match targets.len() {
+            0 => "unresolved",
+            1 => "resolved",
+            _ => "ambiguous",
+        },
+        "targets": targets,
     })))
 }
 

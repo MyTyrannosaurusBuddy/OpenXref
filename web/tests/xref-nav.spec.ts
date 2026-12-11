@@ -13,6 +13,9 @@ const DEFS = `void panic(const char *msg) { }
 const TWO = `void slow(void) { }
 void fast(void) { }
 `
+const INCLUDE = `#include "defs.h"
+int use(void) { return 0; }
+`
 const LONG = Array.from({ length: 600 }, (_, i) =>
   i === 500 ? 'void deep(void) { }' : `int line_${i};`,
 ).join('\n')
@@ -158,7 +161,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       const hits =
         query === 'deep'
           ? [hit('src/long.c', 500, 5, 'void deep(void) { }')]
-          : [hit('src/systemcalls.c', 3, 4, '    panic("x");')]
+          : query === 'include'
+            ? [hit('src/include.c', 0, 10, '#include "defs.h"')]
+            : [hit('src/systemcalls.c', 3, 4, '    panic("x");')]
       await route.fulfill({
         json: {
           snapshot_id: SNAPSHOT,
@@ -182,9 +187,11 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             ? TWO
             : path === 'src/long.c'
               ? LONG
-              : path === 'README.md'
-                ? '# fixture\n'
-                : SYSTEMCALLS
+              : path === 'src/include.c'
+                ? INCLUDE
+                : path === 'README.md'
+                  ? '# fixture\n'
+                  : SYSTEMCALLS
       const lines = content.split('\n')
       await route.fulfill({
         json: {
@@ -209,6 +216,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               { path: 'src/defs.c', dir: false, lang: 'c' },
               { path: 'src/two.c', dir: false, lang: 'c' },
               { path: 'src/long.c', dir: false, lang: 'c' },
+              { path: 'src/include.c', dir: false, lang: 'c' },
             ]
           : path === ''
             ? [
@@ -217,6 +225,16 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               ]
             : []
       await route.fulfill({ json: { snapshot_id: SNAPSHOT, entries } })
+      return
+    }
+    if (p === '/api/v1/include') {
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          status: 'resolved',
+          targets: [{ path: 'src/defs.c', line: 1, character: 1 }],
+        },
+      })
       return
     }
     if (p === '/api/v1/xref/spans') {
@@ -536,6 +554,40 @@ test('search, file and line survive URL refresh and history', async ({ page }) =
 
   await page.goForward()
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+})
+
+test('include paths are clickable navigation targets', async ({ page }) => {
+  const includeSpans = {
+    ...defaultSpans,
+    path: 'src/include.c',
+    spans: [],
+    includes: [
+      {
+        start_line: 0,
+        start_character: 10,
+        end_line: 0,
+        end_character: 16,
+        target: 'defs.h',
+        quoted: true,
+      },
+    ],
+  }
+  await installMocks(page, {
+    spans: (url) =>
+      url.searchParams.get('path') === 'src/include.c'
+        ? includeSpans
+        : { ...defaultSpans, path: 'src/systemcalls.c', spans: [] },
+  })
+  await openApp(page)
+  await page.locator('#search').fill('include')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('include.c')
+  const includeLink = page.locator('.xref-include')
+  await expect(includeLink).toHaveText('defs.h')
+  await includeLink.click()
+  await expect(page.locator('#filebar')).toContainText('defs.c')
 })
 
 test('declaration location and primary identity choose the real definition', async ({ page }) => {

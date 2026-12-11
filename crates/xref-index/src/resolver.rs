@@ -619,6 +619,37 @@ fn reachable_files(start: i64, include_map: &HashMap<i64, HashSet<i64>>) -> Hash
 }
 
 /// Map an include/import target to candidate file ids.
+/// Resolve one include/import target against the current snapshot. Used by
+/// the read-only include-link endpoint; the index itself stores only the raw
+/// edge, not a per-query materialized target.
+pub fn resolve_include_paths(
+    store: &Store,
+    file_id: i64,
+    target: &str,
+    quoted: bool,
+) -> Result<Vec<String>> {
+    let paths = store.file_paths()?;
+    let Some(from_path) = paths.get(&file_id) else {
+        return Ok(Vec::new());
+    };
+    let mut path_to_id: HashMap<String, i64> = HashMap::new();
+    let mut basename_to_ids: HashMap<String, Vec<i64>> = HashMap::new();
+    for (id, path) in &paths {
+        let key = path.to_lowercase();
+        path_to_id.insert(key.clone(), *id);
+        let base = key.rsplit('/').next().unwrap_or(&key).to_string();
+        basename_to_ids.entry(base).or_default().push(*id);
+    }
+    let ids = resolve_include_target(target, quoted, from_path, &path_to_id, &basename_to_ids);
+    let mut out: Vec<String> = ids
+        .into_iter()
+        .filter_map(|id| paths.get(&id).cloned())
+        .collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 fn resolve_include_target(
     target: &str,
     quoted: bool,

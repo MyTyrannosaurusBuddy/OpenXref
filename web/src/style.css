@@ -286,6 +286,20 @@ aside {
   background: var(--panel-2);
 }
 
+.xref-include {
+  cursor: pointer;
+  text-decoration: none;
+  border-radius: 2px;
+}
+
+.xref-include:hover {
+  background: #ddf4ff;
+  box-shadow: 0 0 0 1px #b6d7ff;
+  text-decoration: underline;
+  text-decoration-color: var(--accent);
+  text-underline-offset: 2px;
+}
+
 .cm-lineNumbers .cm-gutterElement {
   cursor: pointer;
 }

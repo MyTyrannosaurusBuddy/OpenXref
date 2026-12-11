@@ -1253,6 +1253,35 @@ impl Store {
         }
     }
 
+    /// Include/import edges in a bounded line window.
+    pub fn includes_in_file(
+        &self,
+        file_id: i64,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<Vec<IncludeAt>> {
+        if end_line <= start_line {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT target, quoted, line, col FROM includes
+             WHERE file_id=?1 AND line>=?2 AND line<=?3
+             ORDER BY line, col",
+        )?;
+        let rows = stmt.query_map(
+            params![file_id, start_line.saturating_add(1), end_line],
+            |r| {
+                Ok(IncludeAt {
+                    target: r.get(0)?,
+                    quoted: r.get::<_, i32>(1)? != 0,
+                    line: r.get(2)?,
+                    col: r.get(3)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// References in one file with their resolution status.
     pub fn refs_in_file(&self, file_id: i64) -> Result<Vec<RefAt>> {
         let mut stmt = self.conn.prepare(
@@ -2134,6 +2163,15 @@ pub struct RefAt {
 }
 
 /// One clickable symbol or reference span for the code viewer.
+#[derive(Debug, Clone)]
+pub struct IncludeAt {
+    pub target: String,
+    pub quoted: bool,
+    /// 1-based source line (same convention as the DB).
+    pub line: u32,
+    pub col: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SpanAt {
     pub symbol_id: Option<i64>,

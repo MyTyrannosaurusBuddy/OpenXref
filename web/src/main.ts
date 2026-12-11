@@ -110,6 +110,14 @@ interface XrefSpan {
   scheme: string | null
   confidence: string | null
 }
+interface IncludeSpan {
+  start_line: number
+  start_character: number
+  end_line: number
+  end_character: number
+  target: string
+  quoted: boolean
+}
 interface XrefSpansResponse {
   snapshot_id: string
   path: string
@@ -118,6 +126,17 @@ interface XrefSpansResponse {
   complete: boolean
   truncated: boolean
   spans: XrefSpan[]
+  includes?: IncludeSpan[]
+}
+interface IncludeTarget {
+  path: string
+  line: number
+  character: number
+}
+interface IncludeResponse {
+  snapshot_id: string
+  status: 'resolved' | 'ambiguous' | 'unresolved'
+  targets: IncludeTarget[]
 }
 interface TreeEntry {
   path: string
@@ -309,6 +328,21 @@ const view = new EditorView({
       xrefSpansField,
       EditorView.domEventHandlers({
         click: (event, v) => {
+          const includeEl =
+            event.target instanceof Element
+              ? event.target.closest('.xref-include')
+              : null
+          if (includeEl && currentPath) {
+            const target = includeEl.getAttribute('data-include-target')
+            const includeLine = Number(includeEl.getAttribute('data-include-line'))
+            const quoted = includeEl.getAttribute('data-include-quoted') === '1'
+            if (target && Number.isFinite(includeLine)) {
+              event.preventDefault()
+              event.stopPropagation()
+              void openInclude(target, includeLine, quoted)
+              return true
+            }
+          }
           // Once spans are complete, only decorated symbols are links.
           // Partial/failed spans keep the old fallback.
           const targetEl =
@@ -446,35 +480,46 @@ function clearSpanDecorations() {
 
 function applySpanDecorations(
   spans: XrefSpan[],
+  includes: IncludeSpan[],
   fileStartLine: number,
   epoch: number,
   truncated: boolean,
 ) {
   if (epoch !== requestEpoch) return
   const doc = view.state.doc
-  const builder = new RangeSetBuilder<Decoration>()
-  const ordered = [...spans].sort(
-    (a, b) =>
-      a.start_line - b.start_line ||
-      a.start_character - b.start_character ||
-      a.end_line - b.end_line ||
-      a.end_character - b.end_character,
-  )
-  for (const span of ordered) {
-    const relStart = span.start_line - fileStartLine
-    const relEnd = span.end_line - fileStartLine
-    if (relEnd < 0 || relStart >= doc.lines) continue
+  const marks: Array<{
+    from: number
+    to: number
+    cls: string
+    attrs: Record<string, string>
+  }> = []
+
+  const addRange = (
+    startLineAbs: number,
+    startChar: number,
+    endLineAbs: number,
+    endChar: number,
+    cls: string,
+    attrs: Record<string, string>,
+  ) => {
+    const relStart = startLineAbs - fileStartLine
+    const relEnd = endLineAbs - fileStartLine
+    if (relEnd < 0 || relStart >= doc.lines) return
     const startLine = doc.line(Math.max(0, relStart) + 1)
     const endLine = doc.line(Math.min(doc.lines - 1, relEnd) + 1)
     const from =
       relStart < 0
         ? startLine.from
-        : Math.min(startLine.from + span.start_character, startLine.to)
+        : Math.min(startLine.from + startChar, startLine.to)
     const to =
       relEnd >= doc.lines
         ? endLine.to
-        : Math.min(endLine.from + span.end_character, endLine.to)
-    if (to <= from) continue
+        : Math.min(endLine.from + endChar, endLine.to)
+    if (to <= from) return
+    marks.push({ from, to, cls, attrs })
+  }
+
+  for (const span of spans) {
     const title = [
       `${span.kind} ${span.name}`,
       span.status,
@@ -488,17 +533,39 @@ function applySpanDecorations(
     const clickable = span.status === 'resolved' || span.status === 'ambiguous'
     if (!clickable) attrs.title += ' · not clickable'
     if (span.symbol_id != null) attrs['data-symbol-id'] = String(span.symbol_id)
-    // Bind the clickable range itself; the mouse-to-offset conversion can
-    // land on the right edge of the last character (a half-open boundary).
-    attrs['data-xref-from'] = String(from)
-    attrs['data-xref-to'] = String(to)
+    addRange(
+      span.start_line,
+      span.start_character,
+      span.end_line,
+      span.end_character,
+      clickable ? `xref-symbol xref-${span.status}` : `xref-${span.status}`,
+      attrs,
+    )
+  }
+
+  for (const inc of includes) {
+    addRange(
+      inc.start_line,
+      inc.start_character,
+      inc.end_line,
+      inc.end_character,
+      'xref-include',
+      {
+        title: `include ${inc.target}`,
+        'data-include-target': inc.target,
+        'data-include-line': String(inc.start_line),
+        'data-include-quoted': inc.quoted ? '1' : '0',
+      },
+    )
+  }
+
+  marks.sort((a, b) => a.from - b.from || a.to - b.to)
+  const builder = new RangeSetBuilder<Decoration>()
+  for (const mark of marks) {
     builder.add(
-      from,
-      to,
-      Decoration.mark({
-        class: clickable ? `xref-symbol xref-${span.status}` : `xref-${span.status}`,
-        attributes: attrs,
-      }),
+      mark.from,
+      mark.to,
+      Decoration.mark({ class: mark.cls, attributes: mark.attrs }),
     )
   }
   view.dispatch({ effects: setXrefSpans.of(builder.finish()) })
@@ -517,7 +584,7 @@ async function loadSpans(
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
     if (epoch !== requestEpoch || currentPath !== path) return
-    applySpanDecorations(res.spans, start, epoch, res.truncated)
+    applySpanDecorations(res.spans, res.includes ?? [], start, epoch, res.truncated)
     if (res.truncated) {
       filebarEl.textContent += ' · symbols truncated'
     }
@@ -526,6 +593,49 @@ async function loadSpans(
     if (epoch === requestEpoch) {
       spanState = 'unavailable'
       view.dispatch({ effects: setXrefSpans.of(Decoration.none) })
+    }
+  }
+}
+
+async function openInclude(target: string, line0: number, quoted: boolean) {
+  if (!currentPath) return
+  const epoch = requestEpoch
+  xrefEl.replaceChildren(el('div', 'loading', 'Resolving include…'))
+  xrefEl.scrollTop = 0
+  try {
+    const res = await api<IncludeResponse>(
+      `/api/v1/include?path=${qs(currentPath)}&line=${line0}&target=${qs(target)}&quoted=${quoted ? 'true' : 'false'}` +
+        (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
+    )
+    if (epoch !== requestEpoch) return
+    if (res.targets.length === 1) {
+      await openFile(res.targets[0].path)
+      return
+    }
+    xrefEl.replaceChildren()
+    const head = el('div', 'xref-def')
+    const status = el('div', `xref-status status-${res.status}`)
+    status.textContent = `INCLUDE · ${res.status.toUpperCase()}`
+    head.appendChild(status)
+    head.appendChild(el('div', 'xref-name', target))
+    if (res.targets.length === 0) {
+      head.appendChild(el('div', 'xref-empty', 'Include target not found in this snapshot.'))
+    } else {
+      head.appendChild(el('div', 'xref-title', `Choose a target (${res.targets.length})`))
+      for (const t of res.targets) {
+        const button = el('button', 'xref-target')
+        button.append(
+          el('span', 'xref-name', t.path),
+          el('span', 'xref-target-loc', 'include target'),
+        )
+        button.onclick = () => void openFile(t.path)
+        head.appendChild(button)
+      }
+    }
+    xrefEl.appendChild(head)
+  } catch (e) {
+    if (epoch === requestEpoch) {
+      xrefEl.replaceChildren(el('div', 'error', String(e)))
     }
   }
 }

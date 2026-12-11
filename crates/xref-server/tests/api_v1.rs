@@ -159,6 +159,33 @@ async fn symbols_rejects_origin_instead_of_ignoring_it() {
 }
 
 #[tokio::test]
+async fn include_paths_are_exposed_and_resolved() {
+    let f = fixture(&[
+        ("a.c", "#include \"b.h\"\nint use(void) { return 0; }\n"),
+        ("b.h", "#pragma once\n"),
+    ]);
+    let (s, v) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=1",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let include = &v["includes"][0];
+    assert_eq!(include["target"], "b.h");
+    assert_eq!(include["start_line"], 0);
+    assert_eq!(include["start_character"], 10);
+
+    let (s, resolved) = get(
+        &f.app,
+        "/api/v1/include?path=a.c&line=0&target=b.h&quoted=true",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(resolved["status"], "resolved");
+    assert_eq!(resolved["targets"][0]["path"], "b.h");
+}
+
+#[tokio::test]
 async fn xref_spans_are_windowed_and_typed() {
     let f = fixture(&[(
         "a.c",
