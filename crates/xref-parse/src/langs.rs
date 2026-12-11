@@ -163,6 +163,9 @@ const PYTHON_QUERY: &str = r#"
 (class_definition name: (identifier) @name) @definition.class
 (assignment left: (identifier) @name) @definition.variable
 (parameters (identifier) @name) @definition.variable
+(parameters (default_parameter name: (identifier) @name)) @definition.variable
+(parameters (typed_parameter (identifier) @name)) @definition.variable
+(parameters (typed_default_parameter name: (identifier) @name)) @definition.variable
 
 ; ---- references ----
 (identifier) @reference.identifier

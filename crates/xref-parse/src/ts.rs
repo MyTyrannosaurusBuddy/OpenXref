@@ -84,6 +84,15 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         if name.is_empty() || name.len() > 256 {
             continue;
         }
+        if !is_def
+            && matches!(lang, Language::C | Language::Cpp)
+            && is_c_non_symbol_ref(&name, &kind)
+        {
+            // Compiler builtins, predefined macros, attributes and primitive
+            // type spellings are not linkable source symbols. Emitting them
+            // as refs only creates noise in the unresolved state.
+            continue;
+        }
         let pos = pos_of(name_node);
         if !seen.insert((pos.line, pos.col, name.clone(), kind.clone())) {
             continue;
@@ -612,6 +621,35 @@ fn symbol_kind(kind: &str) -> SymbolKind {
     }
 }
 
+fn is_c_non_symbol_ref(name: &str, kind: &str) -> bool {
+    const PRIMITIVES: &[&str] = &[
+        "char", "int", "long", "short", "float", "double", "void", "signed", "unsigned", "bool",
+        "_Bool", "_Complex",
+    ];
+    if kind == "type" && PRIMITIVES.contains(&name) {
+        return true;
+    }
+    if name.starts_with("__builtin") || name.starts_with("__attribute") {
+        return true;
+    }
+    if name.starts_with("__") && name.ends_with("__") {
+        return true;
+    }
+    matches!(
+        name,
+        "__cplusplus"
+            | "__STDC_VERSION__"
+            | "__extension__"
+            | "__asm__"
+            | "__volatile__"
+            | "__inline__"
+            | "__restrict__"
+            | "always_inline"
+            | "noinline"
+            | "aligned"
+    )
+}
+
 /// Classify a reference by its immediate syntactic context.
 fn ref_kind(node: Node) -> RefKind {
     let parent = match node.parent() {
@@ -870,6 +908,40 @@ int main(void) {
         assert_eq!(includes[0].0, "a");
         assert_eq!(includes[1].0, "b");
         assert_ne!(includes[0].2, includes[1].2);
+    }
+
+    #[test]
+    fn c_builtins_and_attributes_are_not_symbol_refs() {
+        let src = br#"
+__attribute__((always_inline))
+static int f(void) {
+    char c = 0;
+    return __builtin_expect((int)c, 0) + __func__[0];
+}
+"#;
+        let pf = parse_file(Language::C, src);
+        let names: Vec<_> = pf.refs.iter().map(|r| r.name.as_str()).collect();
+        for unwanted in [
+            "__builtin_expect",
+            "__func__",
+            "__attribute__",
+            "always_inline",
+            "char",
+        ] {
+            assert!(
+                !names.contains(&unwanted),
+                "unexpected builtin ref {unwanted}: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_default_parameters_are_symbols() {
+        let src = b"def f(cmd_args=None):\n    return cmd_args\n";
+        let pf = parse_file(Language::Python, src);
+        let names: Vec<_> = pf.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"cmd_args"), "symbols: {names:?}");
+        assert!(names.contains(&"f"), "symbols: {names:?}");
     }
 
     #[test]
