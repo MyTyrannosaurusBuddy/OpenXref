@@ -1841,6 +1841,102 @@ fn scip_local_keys_do_not_collide_across_project_roots() {
 }
 
 #[test]
+fn scip_local_zero_is_isolated_in_xref_and_refs_per_origin() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let content = "int main(void) { int x = 1; int y = 2; return x + y; }\n";
+    write(root.path(), "a.c", content);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let x_def = content.find("int x").unwrap() + 4;
+    let y_def = content.find("int y").unwrap() + 4;
+    let x_ref = content.rfind('x').unwrap();
+    let y_ref = content.rfind('y').unwrap();
+    let occurrence = |start: usize, definition: bool| Occurrence {
+        range: vec![0, start as i32, 0, (start + 1) as i32],
+        symbol: "local 0".into(),
+        symbol_roles: if definition { 1 } else { 0 },
+        ..Default::default()
+    };
+    let import = |origin: &str, def: usize, reference: usize| {
+        let doc = Document {
+            relative_path: "a.c".into(),
+            position_encoding: EnumOrUnknown::new(
+                PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+            ),
+            occurrences: vec![occurrence(def, true), occurrence(reference, false)],
+            ..Default::default()
+        };
+        let index = Index {
+            metadata: Some(Metadata {
+                project_root: format!("file://{}", root.path().display()),
+                ..Default::default()
+            })
+            .into(),
+            documents: vec![doc],
+            ..Default::default()
+        };
+        let scip_path = root.path().join(format!("{origin}.scip"));
+        fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path,
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+    import("ctx-a", x_def, x_ref);
+    import("ctx-b", y_def, y_ref);
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let file_id = s.store().file_by_path("a.c").unwrap().unwrap().id;
+    let x = s.store().xref_at(file_id, 1, x_def as u32 + 1).unwrap();
+    let y = s.store().xref_at(file_id, 1, y_def as u32 + 1).unwrap();
+    assert_eq!(x.status, "resolved");
+    assert_eq!(y.status, "resolved");
+    assert_ne!(x.primary_symbol_id, y.primary_symbol_id);
+    assert_eq!(
+        x.targets[0].location.as_ref().unwrap().start_byte as usize,
+        x_def
+    );
+    assert_eq!(
+        y.targets[0].location.as_ref().unwrap().start_byte as usize,
+        y_def
+    );
+
+    let x_refs = s
+        .store()
+        .refs_for_symbol_page(x.primary_symbol_id.unwrap(), 100, 0)
+        .unwrap();
+    let y_refs = s
+        .store()
+        .refs_for_symbol_page(y.primary_symbol_id.unwrap(), 100, 0)
+        .unwrap();
+    assert!(x_refs.iter().any(|r| r.start_byte as usize == x_ref));
+    assert!(y_refs.iter().any(|r| r.start_byte as usize == y_ref));
+    assert!(!x_refs.iter().any(|r| r.start_byte as usize == y_ref));
+    assert!(!y_refs.iter().any(|r| r.start_byte as usize == x_ref));
+
+    let local_keys: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE scheme='scip' AND key LIKE '%|local 0'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(local_keys, 2, "each analysis context keeps its own local 0");
+}
+
+#[test]
 fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     use protobuf::EnumOrUnknown;
     use protobuf::Message;
