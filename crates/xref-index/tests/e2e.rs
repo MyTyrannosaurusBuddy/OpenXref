@@ -2005,15 +2005,23 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     let ref_conf: String = s
         .store()
         .conn()
-        .query_row("SELECT t.confidence FROM ref_targets t              JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id              JOIN symbols sy ON sy.id=t.symbol_id              WHERE f.path='a.c' AND sy.scheme='scip' LIMIT 1", [], |r| {
+        .query_row("SELECT t.confidence FROM ref_targets t              JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id              JOIN symbols sy ON sy.id=t.symbol_id              WHERE f.path='a.c' AND sy.scheme='scip' AND t.origin='scip:test2' LIMIT 1", [], |r| {
             r.get(0)
         })
         .unwrap();
     assert_eq!(ref_conf, "exact");
+    // The earlier origin is kept with its own confidence (multi-context).
+    let old_conf: String = s
+        .store()
+        .conn()
+        .query_row("SELECT t.confidence FROM ref_targets t              JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id              JOIN symbols sy ON sy.id=t.symbol_id              WHERE f.path='a.c' AND sy.scheme='scip' AND t.origin='scip:test' LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(old_conf, "heuristic");
     // And the reference target is exact too.
     assert_eq!(ref_conf, "exact");
-    // A second origin replaces the file's L2 data instead of duplicating it;
-    // both coverage rows stay as history and the latest origin is active.
+    // Both origins coexist; each keeps one coverage row and one location.
     assert_eq!(
         s.store().coverage_summary().unwrap(),
         vec![
@@ -2031,11 +2039,16 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(l2_locs, 1, "a second origin must replace, not duplicate");
-    assert_eq!(
-        s.import_metadata().unwrap()["origin"].as_str(),
-        Some("scip:test2")
-    );
+    assert_eq!(l2_locs, 2, "each origin keeps its own location");
+    let md = s.import_metadata().unwrap();
+    let origins: Vec<&str> = md["origins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(origins.contains(&"scip:test"));
+    assert!(origins.contains(&"scip:test2"));
     // Direct definition jump target is exact too (not hardcoded heuristic).
     let x = s.store().xref_at(a_id, 1, 5).unwrap();
     assert_eq!(x.targets[0].confidence, "exact");
@@ -2989,6 +3002,283 @@ fn alias_rejects_incompatible_kinds() {
         x.targets[0].scheme, "l1",
         "function vs variable must not be treated as the same identity"
     );
+}
+
+#[test]
+fn multiple_origins_keep_per_origin_confidence() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, one_doc_scip(root.path(), "a.c")).unwrap();
+
+    let import = |origin: &str, trusted: bool| {
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: origin.into(),
+            strict: false,
+            trusted,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+    import("scip-a", false);
+    write_source_manifest(
+        &root.path().join("index.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    import("scip-b", true);
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let a_id: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+        .unwrap();
+
+    // Explicit origin: never borrow another origin's exact confidence.
+    let x = s
+        .store()
+        .xref_at_with_origin(a_id, 1, 5, Some("scip-a"))
+        .unwrap();
+    assert_eq!(x.targets[0].confidence, "heuristic");
+    assert!(x.targets[0].origins.iter().any(|o| o == "scip-a"));
+    let x = s
+        .store()
+        .xref_at_with_origin(a_id, 1, 5, Some("scip-b"))
+        .unwrap();
+    assert_eq!(x.targets[0].confidence, "exact");
+
+    // Default merge: highest proven confidence among the supporting origins.
+    let x = s.store().xref_at(a_id, 1, 5).unwrap();
+    assert_eq!(x.targets[0].confidence, "exact");
+    assert!(x.targets[0].origins.iter().any(|o| o == "scip-a"));
+    assert!(x.targets[0].origins.iter().any(|o| o == "scip-b"));
+
+    // Ref lists follow the same per-origin confidence rule.
+    let scip_id: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='scip' AND key='cxx . a.c/ foo#'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let refs_a = s
+        .store()
+        .refs_for_symbol_page_with_origin(scip_id, 10, 0, Some("scip-a"))
+        .unwrap();
+    assert_eq!(refs_a[0].confidence.as_deref(), Some("heuristic"));
+    let refs_b = s
+        .store()
+        .refs_for_symbol_page_with_origin(scip_id, 10, 0, Some("scip-b"))
+        .unwrap();
+    assert_eq!(refs_b[0].confidence.as_deref(), Some("exact"));
+}
+
+#[test]
+fn default_merge_resolves_when_one_origin_resolves() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int foo(void) { return foo(); }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![Document {
+            relative_path: "a.c".into(),
+            position_encoding: EnumOrUnknown::new(
+                PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+            ),
+            occurrences: vec![
+                Occurrence {
+                    range: vec![0, 4, 0, 7],
+                    symbol: "cxx . a.c/ foo#".into(),
+                    symbol_roles: 1,
+                    ..Default::default()
+                },
+                Occurrence {
+                    range: vec![0, 23, 0, 26],
+                    symbol: "cxx . a.c/ foo#".into(),
+                    symbol_roles: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    let import = |origin: &str| {
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+    import("scip-a");
+    import("scip-b");
+
+    // Make the second origin unresolved at the same occurrence.
+    {
+        let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+        let db = idx
+            .path()
+            .join("generations")
+            .join(current.trim())
+            .join("index.sqlite");
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(
+            "UPDATE refs SET resolution_status='unresolved', candidate_count=NULL
+             WHERE origin='scip-b'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM ref_targets WHERE ref_id IN
+             (SELECT id FROM refs WHERE origin='scip-b')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let a_id: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+        .unwrap();
+    let x = s.store().xref_at(a_id, 1, 24).unwrap();
+    assert_eq!(
+        x.status, "resolved",
+        "one resolved origin must not be downgraded by another unresolved one"
+    );
+    assert_eq!(x.targets.len(), 1);
+    assert!(x.targets[0].origins.iter().any(|o| o == "scip-a"));
+    let explicit = s
+        .store()
+        .xref_at_with_origin(a_id, 1, 24, Some("scip-b"))
+        .unwrap();
+    assert_eq!(explicit.status, "unresolved");
+    assert!(explicit.targets.is_empty());
+}
+
+#[test]
+fn inherited_l2_invalidates_per_origin() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", "int bar(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let doc = |path: &str, symbol: &str| Document {
+        relative_path: path.into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, 4, 0, 7],
+            symbol: symbol.into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let two = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc("a.c", "cxx . a.c/ foo#"), doc("b.c", "cxx . b.c/ bar#")],
+        ..Default::default()
+    };
+    let scip_all = root.path().join("all.scip");
+    fs::write(&scip_all, two.write_to_bytes().unwrap()).unwrap();
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: scip_all,
+        origin: "scip-a".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    let one = root.path().join("one.scip");
+    fs::write(&one, one_doc_scip(root.path(), "a.c")).unwrap();
+    write_source_manifest(
+        &root.path().join("one.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: one,
+        origin: "scip-b".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    // b.c changes: only scip-a's coverage of b.c may be invalidated. a.c's
+    // two origins are untouched and keep their own confidence.
+    write(root.path(), "b.c", "int bar(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(
+        s.store().coverage_summary().unwrap(),
+        vec![
+            ("scip-a".to_string(), "covered".to_string(), 1),
+            ("scip-b".to_string(), "covered".to_string(), 1),
+        ],
+        "only a.c keeps its two origins; b.c falls back to L1"
+    );
+    let a_id: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+        .unwrap();
+    let xa = s
+        .store()
+        .xref_at_with_origin(a_id, 1, 5, Some("scip-a"))
+        .unwrap();
+    assert_eq!(xa.targets[0].confidence, "heuristic");
+    let xb = s
+        .store()
+        .xref_at_with_origin(a_id, 1, 5, Some("scip-b"))
+        .unwrap();
+    assert_eq!(xb.targets[0].confidence, "exact");
+    let md = s.import_metadata().unwrap();
+    let origins: Vec<&str> = md["origins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(origins.contains(&"scip-a"));
+    assert!(origins.contains(&"scip-b"));
+    assert_eq!(md["inherited_contexts"], 2);
 }
 
 #[test]

@@ -98,7 +98,9 @@ CREATE TABLE IF NOT EXISTS symbol_locations (
   col        INTEGER NOT NULL,
   end_line   INTEGER NOT NULL,
   end_col    INTEGER NOT NULL,
-  role       TEXT NOT NULL
+  role       TEXT NOT NULL,
+  origin     TEXT NOT NULL DEFAULT 'l1',
+  confidence TEXT NOT NULL DEFAULT 'heuristic'
 );
 CREATE INDEX IF NOT EXISTS idx_symloc_symbol ON symbol_locations(symbol_id);
 CREATE INDEX IF NOT EXISTS idx_symloc_file ON symbol_locations(file_id);
@@ -119,9 +121,11 @@ CREATE TABLE IF NOT EXISTS refs (
   resolution_status TEXT NOT NULL DEFAULT 'unresolved',
     -- resolved | ambiguous | unresolved | unsupported
   candidate_count   INTEGER,
-  candidates_truncated INTEGER NOT NULL DEFAULT 0
+  candidates_truncated INTEGER NOT NULL DEFAULT 0,
+  origin     TEXT NOT NULL DEFAULT 'l1'
 );
 CREATE INDEX IF NOT EXISTS idx_refs_file ON refs(file_id);
+CREATE INDEX IF NOT EXISTS idx_refs_origin ON refs(origin);
 CREATE INDEX IF NOT EXISTS idx_refs_enclosing ON refs(enclosing_symbol_id);
 
 CREATE TABLE IF NOT EXISTS ref_targets (
@@ -698,26 +702,59 @@ impl Store {
             params![file_id],
             |r| r.get(0),
         )?;
-        // Replace this document's reference occurrences (L1 or earlier L2).
-        tx.execute("DELETE FROM refs WHERE file_id=?1", params![file_id])?;
-        // Remove this file's previous L2 locations so re-importing the same
-        // document is idempotent. L1 locations are kept.
+        // Replace this origin's reference occurrences and the document's L1
+        // refs (the document is now served by L2). Other origins are kept.
         tx.execute(
-            "DELETE FROM symbol_locations WHERE file_id=?1 AND symbol_id IN
+            "DELETE FROM refs WHERE file_id=?1 AND (origin=?2 OR origin='l1')",
+            params![file_id, origin],
+        )?;
+        // Remove only this origin's previous L2 locations so re-importing is
+        // idempotent; L1 and other origins' locations stay.
+        tx.execute(
+            "DELETE FROM symbol_locations WHERE file_id=?1 AND origin=?2 AND symbol_id IN
              (SELECT id FROM symbols WHERE scheme='scip')",
-            params![file_id],
+            params![file_id, origin],
         )?;
 
         let mut ids: HashMap<String, i64> = HashMap::new();
         {
             let mut ins = tx.prepare(
-                "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,origin)
-                 VALUES('scip',?1,?2,?3,?4,?5,?6,?7)
+                "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,origin,confidence)
+                 VALUES('scip',?1,?2,?3,?4,?5,?6,?7,?8)
                  ON CONFLICT(scheme,key) DO UPDATE SET
-                   raw_symbol=COALESCE(symbols.raw_symbol, excluded.raw_symbol)",
+                   confidence=CASE WHEN symbols.confidence='exact' OR excluded.confidence='exact'
+                                   THEN 'exact' ELSE 'heuristic' END",
             )?;
             let mut sel = tx.prepare("SELECT id FROM symbols WHERE scheme='scip' AND key=?1")?;
+            let mut meta = tx.prepare(
+                "SELECT raw_symbol, name, kind, container
+                 FROM symbols WHERE scheme='scip' AND key=?1",
+            )?;
             for s in &facts.symbols {
+                // Shared symbol metadata must not silently last-wins across
+                // origins: refuse a conflicting descriptor instead.
+                if let Some((raw, name, kind, container)) = meta
+                    .query_row(params![s.key], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    })
+                    .optional()?
+                {
+                    let conflict = raw.as_deref() != Some(s.raw_symbol.as_str())
+                        || name != s.name
+                        || kind != s.kind
+                        || container != s.container;
+                    anyhow::ensure!(
+                        !conflict,
+                        "SCIP symbol metadata conflict for {} (origin {origin}); \
+                         shared symbols cannot silently overwrite another origin",
+                        s.key
+                    );
+                }
                 ins.execute(params![
                     s.key,
                     s.raw_symbol,
@@ -725,13 +762,10 @@ impl Store {
                     s.name,
                     s.kind,
                     s.container,
-                    origin
+                    origin,
+                    confidence
                 ])?;
                 let id: i64 = sel.query_row(params![s.key], |r| r.get(0))?;
-                tx.execute(
-                    "UPDATE symbols SET confidence=?2 WHERE id=?1",
-                    params![id, confidence],
-                )?;
                 ids.insert(s.key.clone(), id);
             }
         }
@@ -753,8 +787,9 @@ impl Store {
             if locs.insert((sid, o.start_byte, o.end_byte, role)) {
                 tx.execute(
                     "INSERT INTO symbol_locations
-                     (symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                     (symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role,
+                      origin,confidence)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                     params![
                         sid,
                         file_id,
@@ -764,7 +799,9 @@ impl Store {
                         o.col,
                         o.end_line,
                         o.end_col,
-                        role
+                        role,
+                        origin,
+                        confidence
                     ],
                 )?;
             }
@@ -781,8 +818,8 @@ impl Store {
             }
             tx.execute(
                 "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
-                                  name,kind,resolution_status,candidate_count,candidates_truncated)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'reference','resolved',1,0)",
+                                  name,kind,resolution_status,candidate_count,candidates_truncated,origin)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'reference','resolved',1,0,?9)",
                 params![
                     file_id,
                     o.start_byte,
@@ -791,7 +828,8 @@ impl Store {
                     o.col,
                     o.end_line,
                     o.end_col,
-                    o.raw_symbol
+                    o.raw_symbol,
+                    origin
                 ],
             )?;
             let ref_id = tx.last_insert_rowid();
@@ -972,8 +1010,20 @@ impl Store {
     /// candidate targets. References are not embedded: clients page them
     /// through `refs_for_symbol_page` using the target's symbol id.
     pub fn xref_at(&self, file_id: i64, line: u32, col: u32) -> Result<XrefResult> {
+        self.xref_at_with_origin(file_id, line, col, None)
+    }
+
+    /// Same as [`xref_at`] restricted to one import origin. `None` merges
+    /// every valid origin (never "latest wins").
+    pub fn xref_at_with_origin(
+        &self,
+        file_id: i64,
+        line: u32,
+        col: u32,
+        origin: Option<&str>,
+    ) -> Result<XrefResult> {
         // 1. Cursor inside a symbol definition/declaration.
-        if let Some(t) = self.target_at_symbol(file_id, line, col)? {
+        if let Some(t) = self.target_at_symbol(file_id, line, col, origin)? {
             return Ok(XrefResult {
                 status: STATUS_RESOLVED.to_string(),
                 targets: vec![t],
@@ -982,53 +1032,130 @@ impl Store {
                 candidates_truncated: false,
             });
         }
-        // 2. Cursor inside a reference: follow its ranked targets.
-        if let Some(m) = self.ref_at(file_id, line, col)? {
-            let targets = self.targets_for_ref(m.id)?;
-            // Display truncation (the stored list is capped) does not change
-            // the resolution verdict: `ambiguous` comes from tied evidence.
-            let truncated = m.candidates_truncated;
-            // Guard: resolved without any target is corrupt data. A plain
-            // unresolved reference with no candidates keeps its status.
-            let status = if m.status == STATUS_RESOLVED && targets.is_empty() {
-                STATUS_UNSUPPORTED.to_string()
-            } else {
-                m.status
-            };
+        // 2. Cursor inside one or more reference occurrences (one per origin).
+        let refs = self.refs_at(file_id, line, col, origin)?;
+        if refs.is_empty() {
             return Ok(XrefResult {
-                status,
-                targets,
-                via_ref: true,
-                candidate_count: m.candidate_count,
-                candidates_truncated: truncated,
+                status: STATUS_UNRESOLVED.to_string(),
+                targets: Vec::new(),
+                via_ref: false,
+                candidate_count: None,
+                candidates_truncated: false,
             });
         }
+        let mut merged: Vec<XrefTarget> = Vec::new();
+        let mut by_id: HashMap<i64, usize> = HashMap::new();
+        // Rank-0 target of each origin that claims `resolved`: merging must
+        // not turn multiple candidates of one resolved ref into ambiguity, and
+        // origins pointing at different primary targets must conflict.
+        let mut resolved_primaries: HashSet<i64> = HashSet::new();
+        let mut any_ambiguous = false;
+        let mut any_unsupported = false;
+        let mut truncated = false;
+        for m in &refs {
+            if m.status == STATUS_AMBIGUOUS {
+                any_ambiguous = true;
+            } else if m.status == STATUS_UNSUPPORTED {
+                any_unsupported = true;
+            }
+            truncated |= m.candidates_truncated;
+            let targets = self.targets_for_ref(m.id)?;
+            if m.status == STATUS_RESOLVED {
+                if let Some(first) = targets.first() {
+                    resolved_primaries.insert(first.symbol_id);
+                }
+            }
+            for mut t in targets {
+                if !t.origins.iter().any(|o| o == &m.origin) {
+                    t.origins.push(m.origin.clone());
+                }
+                if let Some(&i) = by_id.get(&t.symbol_id) {
+                    let e = &mut merged[i];
+                    e.origins.append(&mut t.origins);
+                    e.origins.sort();
+                    e.origins.dedup();
+                    if t.confidence == "exact" {
+                        e.confidence = "exact".to_string();
+                    }
+                    if t.via.is_some() {
+                        e.via = t.via;
+                    }
+                } else {
+                    by_id.insert(t.symbol_id, merged.len());
+                    merged.push(t);
+                }
+            }
+        }
+        for t in &mut merged {
+            t.origins.sort();
+            t.origins.dedup();
+        }
+        // Review contract: one primary target across resolved origins is
+        // resolved; different primaries conflict. Without resolved evidence,
+        // an existing ambiguity stays ambiguous; otherwise unsupported /
+        // unresolved follow the evidence.
+        let status = if resolved_primaries.len() == 1 {
+            STATUS_RESOLVED
+        } else if resolved_primaries.len() > 1 || any_ambiguous || !merged.is_empty() {
+            STATUS_AMBIGUOUS
+        } else if any_unsupported {
+            STATUS_UNSUPPORTED
+        } else {
+            STATUS_UNRESOLVED
+        };
+        let candidate_count = if refs.len() == 1 {
+            refs[0].candidate_count
+        } else if merged.is_empty() {
+            None
+        } else {
+            Some(merged.len() as u32)
+        };
         Ok(XrefResult {
-            status: STATUS_UNRESOLVED.to_string(),
-            targets: Vec::new(),
-            via_ref: false,
-            candidate_count: None,
-            candidates_truncated: false,
+            status: status.to_string(),
+            candidate_count,
+            targets: merged,
+            via_ref: true,
+            candidates_truncated: truncated,
         })
     }
 
-    fn target_at_symbol(&self, file_id: i64, line: u32, col: u32) -> Result<Option<XrefTarget>> {
+    fn target_at_symbol(
+        &self,
+        file_id: i64,
+        line: u32,
+        col: u32,
+        origin: Option<&str>,
+    ) -> Result<Option<XrefTarget>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT s.id, s.name, s.kind, s.scheme, COALESCE(s.raw_symbol, s.key),
                         f.path, l.line, l.col, l.end_line, l.end_col,
-                        l.start_byte, l.end_byte, l.role, s.confidence
+                        l.start_byte, l.end_byte, l.role, l.confidence,
+                        (SELECT GROUP_CONCAT(DISTINCT l2.origin)
+                         FROM symbol_locations l2
+                         WHERE l2.symbol_id=s.id AND l2.file_id=l.file_id
+                           AND l2.start_byte=l.start_byte AND l2.end_byte=l.end_byte)
                  FROM symbols s
                  JOIN symbol_locations l ON l.symbol_id = s.id
                  JOIN files f ON f.id = l.file_id
                  WHERE l.file_id=?1
                    AND (l.line < ?2 OR (l.line = ?2 AND l.col <= ?3))
                    AND (l.end_line > ?2 OR (l.end_line = ?2 AND l.end_col >= ?3))
-                 ORDER BY CASE WHEN s.scheme='scip' THEN 0 ELSE 1 END, (l.end_byte - l.start_byte) ASC, l.id ASC
+                   AND (?4 IS NULL
+                        OR l.origin=?4
+                        OR (l.origin='l1' AND NOT EXISTS (
+                              SELECT 1 FROM symbol_locations l3
+                              WHERE l3.file_id=l.file_id AND l3.start_byte=l.start_byte
+                                AND l3.end_byte=l.end_byte AND l3.origin=?4)))
+                 ORDER BY CASE WHEN ?4 IS NOT NULL AND l.origin=?4 THEN 0 ELSE 1 END,
+                          CASE l.confidence WHEN 'exact' THEN 0 ELSE 1 END,
+                          CASE WHEN s.scheme='scip' THEN 0 ELSE 1 END,
+                          (l.end_byte - l.start_byte) ASC, l.id ASC
                  LIMIT 1",
-                params![file_id, line, col],
+                params![file_id, line, col, origin],
                 |r| {
+                    let origins: String = r.get::<_, Option<String>>(14)?.unwrap_or_default();
                     Ok(XrefTarget {
                         symbol_id: r.get(0)?,
                         rank: 0,
@@ -1048,34 +1175,49 @@ impl Store {
                         }),
                         role: r.get(12)?,
                         via: None,
+                        origins: origins
+                            .split(',')
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect(),
                     })
                 },
             )
             .optional()?)
     }
 
-    fn ref_at(&self, file_id: i64, line: u32, col: u32) -> Result<Option<RefMeta>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT id, resolution_status, candidate_count, candidates_truncated
-                 FROM refs
-                 WHERE file_id=?1
-                   AND (line < ?2 OR (line = ?2 AND col <= ?3))
-                   AND (end_line > ?2 OR (end_line = ?2 AND end_col >= ?3))
-                 ORDER BY (end_byte - start_byte) ASC
-                 LIMIT 1",
-                params![file_id, line, col],
-                |r| {
-                    Ok(RefMeta {
-                        id: r.get(0)?,
-                        status: r.get(1)?,
-                        candidate_count: r.get::<_, Option<i64>>(2)?.map(|c| c as u32),
-                        candidates_truncated: r.get::<_, i64>(3)? != 0,
-                    })
-                },
-            )
-            .optional()?)
+    /// References whose span covers the cursor. With an explicit origin the
+    /// L1 refs of documents not covered by that origin are used as fallback.
+    fn refs_at(
+        &self,
+        file_id: i64,
+        line: u32,
+        col: u32,
+        origin: Option<&str>,
+    ) -> Result<Vec<RefMeta>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, resolution_status, candidate_count, candidates_truncated, origin
+             FROM refs
+             WHERE file_id=?1
+               AND (line < ?2 OR (line = ?2 AND col <= ?3))
+               AND (end_line > ?2 OR (end_line = ?2 AND end_col >= ?3))
+               AND ((?4 IS NULL AND (origin!='l1' OR NOT EXISTS (
+                       SELECT 1 FROM document_coverage dc WHERE dc.file_id=refs.file_id)))
+                    OR (?4 IS NOT NULL AND (origin=?4 OR (origin='l1' AND NOT EXISTS (
+                       SELECT 1 FROM document_coverage dc
+                       WHERE dc.file_id=refs.file_id AND dc.origin=?4)))))
+             ORDER BY (end_byte - start_byte) ASC, origin, id",
+        )?;
+        let rows = stmt.query_map(params![file_id, line, col, origin], |r| {
+            Ok(RefMeta {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                candidate_count: r.get::<_, Option<i64>>(2)?.map(|c| c as u32),
+                candidates_truncated: r.get::<_, i64>(3)? != 0,
+                origin: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Symbols whose locations exactly overlap `symbol_id`'s locations, in
@@ -1194,6 +1336,7 @@ impl Store {
                         location,
                         role: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
                         via: via.map(str::to_string),
+                        origins: Vec::new(),
                     })
                 },
             )
@@ -1259,6 +1402,7 @@ impl Store {
                 location,
                 role: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
                 via: None,
+                origins: Vec::new(),
             })
         })?;
         let targets: Vec<XrefTarget> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1359,29 +1503,56 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<XrefLocation>> {
+        self.refs_for_symbol_page_with_origin(symbol_id, limit, offset, None)
+    }
+
+    /// Merged reference list for one identity, optionally restricted to one
+    /// origin. Occurrences from several origins are grouped by
+    /// `(file, start, end, name)`; ordering and paging are applied after the
+    /// merge, so pages are stable and never duplicate an occurrence.
+    pub fn refs_for_symbol_page_with_origin(
+        &self,
+        symbol_id: i64,
+        limit: usize,
+        offset: usize,
+        origin: Option<&str>,
+    ) -> Result<Vec<XrefLocation>> {
         // Merge the requested identity with its proven alias: references
-        // resolved against either layer stay visible. Each ref appears once
-        // (EXISTS), in the same total order as before, so pages are stable.
+        // resolved against either layer stay visible.
         let other = self.alias_of(symbol_id)?.unwrap_or(symbol_id);
         let mut stmt = self.conn.prepare(
-            "SELECT ?1, r.line, r.col, r.end_line, r.end_col,
-                    r.start_byte, r.end_byte, f.path,
-                    r.kind, r.resolution_status,
-                    (SELECT t.confidence FROM ref_targets t
-                     WHERE t.ref_id=r.id AND t.symbol_id IN (?1, ?2)
-                     ORDER BY t.rank LIMIT 1)
+            "SELECT ?1, MIN(r.line), MIN(r.col), MIN(r.end_line), MIN(r.end_col),
+                    MIN(r.start_byte), MIN(r.end_byte), f.path, MIN(r.kind),
+                    MAX(CASE r.resolution_status
+                        WHEN 'resolved' THEN 4 WHEN 'ambiguous' THEN 3
+                        WHEN 'unsupported' THEN 2 ELSE 1 END),
+                    MAX(CASE t.confidence WHEN 'exact' THEN 1 ELSE 0 END)
              FROM refs r
              JOIN files f ON f.id=r.file_id
-             WHERE EXISTS (SELECT 1 FROM ref_targets t
-                           WHERE t.ref_id=r.id AND t.symbol_id IN (?1, ?2))
-             ORDER BY f.path, r.line, r.col, r.id
-             LIMIT ?3 OFFSET ?4",
+             JOIN ref_targets t ON t.ref_id=r.id
+             WHERE t.symbol_id IN (?1, ?2)
+               AND ((?3 IS NULL AND (r.origin!='l1' OR NOT EXISTS (
+                       SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)))
+                    OR (?3 IS NOT NULL AND (r.origin=?3 OR (r.origin='l1' AND NOT EXISTS (
+                       SELECT 1 FROM document_coverage dc
+                       WHERE dc.file_id=r.file_id AND dc.origin=?3)))))
+             GROUP BY r.file_id, r.start_byte, r.end_byte, r.name
+             ORDER BY f.path, MIN(r.line), MIN(r.col), MIN(r.id)
+             LIMIT ?4 OFFSET ?5",
         )?;
         let rows = stmt.query_map(
-            params![symbol_id, other, limit as i64, offset as i64],
+            params![symbol_id, other, origin, limit as i64, offset as i64],
             |r| {
+                let status_rank: i64 = r.get(9)?;
+                let status = match status_rank {
+                    4 => "resolved",
+                    3 => "ambiguous",
+                    2 => "unsupported",
+                    _ => "unresolved",
+                };
+                let exact: i64 = r.get(10)?;
                 Ok(XrefLocation {
-                    symbol_id: r.get(0)?,
+                    symbol_id: Some(r.get(0)?),
                     line: r.get(1)?,
                     col: r.get(2)?,
                     end_line: r.get(3)?,
@@ -1390,8 +1561,12 @@ impl Store {
                     end_byte: r.get(6)?,
                     path: r.get(7)?,
                     kind: r.get(8)?,
-                    status: r.get(9)?,
-                    confidence: r.get(10)?,
+                    status: Some(status.to_string()),
+                    confidence: Some(if exact != 0 {
+                        "exact".to_string()
+                    } else {
+                        "heuristic".to_string()
+                    }),
                 })
             },
         )?;
@@ -1531,6 +1706,7 @@ struct RefMeta {
     status: String,
     candidate_count: Option<u32>,
     candidates_truncated: bool,
+    origin: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1551,6 +1727,9 @@ pub struct XrefTarget {
     /// Set when an L1 target was promoted to its proven SCIP alias:
     /// `"l1+scip"`. Identity is only merged on exact location overlap.
     pub via: Option<String>,
+    /// Contexts that support this target (ref origins and/or definition
+    /// location origins). Empty for an unproven/placeholder target.
+    pub origins: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

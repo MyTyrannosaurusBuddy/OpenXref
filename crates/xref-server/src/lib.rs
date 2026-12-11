@@ -359,6 +359,8 @@ struct V1Xref {
     line: u32,
     character: u32,
     snapshot_id: Option<String>,
+    /// Optional import context; omitted means merge all valid origins.
+    origin: Option<String>,
 }
 
 async fn v1_xref(
@@ -386,7 +388,10 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
     let line_text = lines[p.line as usize].trim_end_matches('\r');
     let byte_col = utf16_to_byte_col(line_text, p.character);
 
-    let x = searcher.store().xref_at(meta.id, p.line + 1, byte_col)?;
+    let x =
+        searcher
+            .store()
+            .xref_at_with_origin(meta.id, p.line + 1, byte_col, p.origin.as_deref())?;
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut targets: Vec<Value> = Vec::new();
     for t in &x.targets {
@@ -410,6 +415,7 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
             "scheme": t.scheme, "raw_symbol": t.raw_symbol,
             "location": location,
             "via": t.via,
+            "origins": t.origins,
         }));
     }
     Ok(Json(json!({
@@ -476,6 +482,8 @@ struct V1Refs {
     snapshot_id: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    /// Optional import context; omitted means merge all valid origins.
+    origin: Option<String>,
 }
 
 async fn v1_refs(
@@ -490,9 +498,12 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
     let limit = p.limit.unwrap_or(100).clamp(1, 1000);
     let offset = paged_offset(p.offset)?;
     // Bounded in SQL: read limit+1 rows to know whether more remain.
-    let page = searcher
-        .store()
-        .refs_for_symbol_page(p.symbol_id, limit + 1, offset)?;
+    let page = searcher.store().refs_for_symbol_page_with_origin(
+        p.symbol_id,
+        limit + 1,
+        offset,
+        p.origin.as_deref(),
+    )?;
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut references: Vec<Value> = Vec::new();
     for r in page.iter().take(limit) {

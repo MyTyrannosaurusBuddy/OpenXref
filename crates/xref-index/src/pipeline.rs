@@ -47,7 +47,7 @@ macro_rules! mark {
 }
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 15;
+pub const INDEX_FORMAT: u32 = 16;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -1174,103 +1174,116 @@ fn inherit_l2(
         }
     }
 
-    // Documents covered by some import in the parent.
-    let mut covered_old: HashSet<i64> = HashSet::new();
+    // Documents covered by some import in the parent, per origin.
+    let mut covered_old: HashSet<(i64, String)> = HashSet::new();
     {
-        let mut stmt = parent_db.prepare("SELECT DISTINCT file_id FROM document_coverage")?;
-        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        let mut stmt = parent_db.prepare("SELECT file_id, origin FROM document_coverage")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
             covered_old.insert(row?);
         }
     }
 
-    // Candidate documents: previously SCIP-covered and still present. Only
-    // same-path, same-hash candidates can be inherited; the rest count as
-    // invalidated.
-    let mut inherited: HashMap<i64, i64> = HashMap::new();
+    // Candidates are (file, origin) pairs: only same-path, same-hash ones
+    // can be inherited. A changed document invalidates every origin of that
+    // document, but never another document's origins.
+    let mut inherited: HashMap<(i64, String), i64> = HashMap::new();
     let mut candidates = 0usize;
     for inp in inputs {
         let Some((old_id, old_hash)) = parent_files.get(&inp.rel) else {
             continue;
         };
-        if !covered_old.contains(old_id) {
-            continue;
-        }
         let Some(new_id) = new_files.get(&inp.rel) else {
             continue;
         };
-        candidates += 1;
-        if old_hash == &inp.hash {
-            inherited.insert(*old_id, *new_id);
+        let origins: Vec<&String> = covered_old
+            .iter()
+            .filter(|(f, _)| f == old_id)
+            .map(|(_, o)| o)
+            .collect();
+        for origin in origins {
+            candidates += 1;
+            if old_hash == &inp.hash {
+                inherited.insert((*old_id, origin.clone()), *new_id);
+            }
         }
     }
-    // Covered documents that disappeared (deleted or renamed) are invalid too.
+    // Covered (file, origin) pairs that disappeared (deleted or renamed).
     let current_paths: HashSet<&str> = inputs.iter().map(|i| i.rel.as_str()).collect();
     for (path, (old_id, _)) in &parent_files {
-        if covered_old.contains(old_id) && !current_paths.contains(path.as_str()) {
-            candidates += 1;
+        if !current_paths.contains(path.as_str()) {
+            candidates += covered_old.iter().filter(|(f, _)| f == old_id).count();
         }
     }
     if candidates == 0 {
         return Ok(None);
     }
 
-    // Parent SCIP locations per symbol, and the symbols each candidate
-    // document resolves to.
-    let mut sym_locs: HashMap<i64, Vec<i64>> = HashMap::new();
+    // Parent SCIP locations per (symbol, origin), and the symbols each
+    // (file, origin) reference resolves to.
+    let mut sym_locs: HashMap<(i64, String), Vec<i64>> = HashMap::new();
     {
         let mut stmt = parent_db.prepare(
-            "SELECT l.symbol_id, l.file_id FROM symbol_locations l
+            "SELECT l.symbol_id, l.origin, l.file_id FROM symbol_locations l
              JOIN symbols s ON s.id=l.symbol_id WHERE s.scheme='scip'",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
         for row in rows {
-            let (sym, file) = row?;
-            sym_locs.entry(sym).or_default().push(file);
+            let (sym, origin, file) = row?;
+            sym_locs.entry((sym, origin)).or_default().push(file);
         }
     }
-    let mut doc_targets: HashMap<i64, HashSet<i64>> = HashMap::new();
-    let mut force_invalid: HashSet<i64> = HashSet::new();
+    let mut doc_targets: HashMap<(i64, String), HashSet<i64>> = HashMap::new();
+    let mut force_invalid: HashSet<(i64, String)> = HashSet::new();
     {
         let mut stmt = parent_db.prepare(
-            "SELECT r.file_id, t.symbol_id, s.scheme FROM refs r
+            "SELECT r.file_id, r.origin, t.symbol_id, s.scheme FROM refs r
              JOIN ref_targets t ON t.ref_id=r.id
              JOIN symbols s ON s.id=t.symbol_id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         for row in rows {
-            let (file, sym, scheme) = row?;
-            if !inherited.contains_key(&file) {
+            let (file, origin, sym, scheme) = row?;
+            let key = (file, origin);
+            if !inherited.contains_key(&key) {
                 continue;
             }
             if scheme != "scip" {
-                // A candidate resolving to an L1 symbol cannot be proven
-                // consistent with the SCIP view: keep it on L1.
-                force_invalid.insert(file);
+                force_invalid.insert(key);
             } else {
-                doc_targets.entry(file).or_default().insert(sym);
+                doc_targets.entry(key).or_default().insert(sym);
             }
         }
     }
 
-    // Fixed point: a document whose target symbol has any location outside
-    // the inherited set (or that was force-invalidated) drops out; dropping
-    // a document can in turn invalidate documents that referenced it.
+    // Fixed point per (file, origin): only locations from the same origin
+    // participate, so a broken origin never invalidates another one.
     loop {
         let mut removed = false;
-        let current: Vec<i64> = inherited.keys().copied().collect();
-        for old in current {
-            let mut bad = force_invalid.contains(&old);
+        let current: Vec<(i64, String)> = inherited.keys().cloned().collect();
+        for key in current {
+            let (_, origin) = key.clone();
+            let mut bad = force_invalid.contains(&key);
             if !bad {
-                for sym in doc_targets.get(&old).into_iter().flatten() {
-                    if let Some(locs) = sym_locs.get(sym) {
-                        if locs.iter().any(|f| !inherited.contains_key(f)) {
+                for sym in doc_targets.get(&key).into_iter().flatten() {
+                    if let Some(locs) = sym_locs.get(&(*sym, origin.clone())) {
+                        if locs
+                            .iter()
+                            .any(|f| !inherited.contains_key(&(*f, origin.clone())))
+                        {
                             bad = true;
                             break;
                         }
@@ -1278,7 +1291,7 @@ fn inherit_l2(
                 }
             }
             if bad {
-                inherited.remove(&old);
+                inherited.remove(&key);
                 removed = true;
             }
         }
@@ -1288,16 +1301,19 @@ fn inherit_l2(
     }
     let invalidated = candidates.saturating_sub(inherited.len());
 
-    // Symbols to carry: every SCIP symbol with a location in an inherited
-    // document, plus external placeholders referenced by kept refs.
+    // Symbols to carry: every SCIP symbol with an inherited location, plus
+    // external placeholders referenced by kept refs.
     let mut needed: HashSet<i64> = HashSet::new();
-    for (sym, locs) in &sym_locs {
-        if locs.iter().any(|f| inherited.contains_key(f)) {
+    for ((sym, origin), locs) in &sym_locs {
+        if locs
+            .iter()
+            .any(|f| inherited.contains_key(&(*f, origin.clone())))
+        {
             needed.insert(*sym);
         }
     }
-    for old in inherited.keys() {
-        for sym in doc_targets.get(old).into_iter().flatten() {
+    for key in inherited.keys() {
+        for sym in doc_targets.get(key).into_iter().flatten() {
             needed.insert(*sym);
         }
     }
@@ -1366,10 +1382,11 @@ fn inherit_l2(
         }
     }
 
-    // 2. Replace this document's refs with the carried SCIP refs.
-    for new_file in inherited.values() {
+    // 2. Replace the inherited documents' L1 refs with the carried SCIP refs.
+    let new_file_ids: HashSet<i64> = inherited.values().copied().collect();
+    for new_file in &new_file_ids {
         tx.execute(
-            "DELETE FROM refs WHERE file_id=?1",
+            "DELETE FROM refs WHERE file_id=?1 AND origin='l1'",
             rusqlite::params![new_file],
         )?;
     }
@@ -1378,7 +1395,7 @@ fn inherit_l2(
         let mut stmt = parent_db.prepare(
             "SELECT id, file_id, start_byte, end_byte, line, col, end_line, end_col,
                     name, kind, enclosing_key, enclosing_symbol_id, resolution_status,
-                    candidate_count, candidates_truncated
+                    candidate_count, candidates_truncated, origin
              FROM refs",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1398,6 +1415,7 @@ fn inherit_l2(
                 r.get::<_, String>(12)?,
                 r.get::<_, Option<i64>>(13)?,
                 r.get::<_, i64>(14)?,
+                r.get::<_, String>(15)?,
             ))
         })?;
         for row in rows {
@@ -1417,16 +1435,17 @@ fn inherit_l2(
                 status,
                 candidate_count,
                 truncated,
+                origin,
             ) = row?;
-            let Some(new_file) = inherited.get(&old_file) else {
+            let Some(new_file) = inherited.get(&(old_file, origin.clone())) else {
                 continue;
             };
             let enclosing = enclosing_symbol.and_then(|s| sym_map.get(&s).copied());
             tx.execute(
                 "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
                                   name,kind,enclosing_key,enclosing_symbol_id,
-                                  resolution_status,candidate_count,candidates_truncated)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                                  resolution_status,candidate_count,candidates_truncated,origin)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 rusqlite::params![
                     new_file,
                     start_byte,
@@ -1441,7 +1460,8 @@ fn inherit_l2(
                     enclosing,
                     status,
                     candidate_count,
-                    truncated
+                    truncated,
+                    origin
                 ],
             )?;
             ref_map.insert(old_ref, tx.last_insert_rowid());
@@ -1451,22 +1471,23 @@ fn inherit_l2(
     // 3. Targets and locations.
     {
         let mut stmt = parent_db.prepare(
-            "SELECT r.file_id, t.ref_id, t.symbol_id, t.rank, t.origin, t.confidence
+            "SELECT r.file_id, r.origin, t.ref_id, t.symbol_id, t.rank, t.origin, t.confidence
              FROM ref_targets t JOIN refs r ON r.id=t.ref_id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
+                r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
+                r.get::<_, i64>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })?;
         for row in rows {
-            let (old_file, old_ref, old_sym, rank, origin, confidence) = row?;
-            if !inherited.contains_key(&old_file) {
+            let (old_file, ref_origin, old_ref, old_sym, rank, origin, confidence) = row?;
+            if !inherited.contains_key(&(old_file, ref_origin)) {
                 continue;
             }
             let (Some(new_ref), Some(new_sym)) = (ref_map.get(&old_ref), sym_map.get(&old_sym))
@@ -1485,7 +1506,7 @@ fn inherit_l2(
     {
         let mut stmt = parent_db.prepare(
             "SELECT l.symbol_id, l.file_id, l.start_byte, l.end_byte, l.line, l.col,
-                    l.end_line, l.end_col, l.role
+                    l.end_line, l.end_col, l.role, l.origin, l.confidence
              FROM symbol_locations l JOIN symbols s ON s.id=l.symbol_id
              WHERE s.scheme='scip'",
         )?;
@@ -1500,12 +1521,25 @@ fn inherit_l2(
                 r.get::<_, i64>(6)?,
                 r.get::<_, i64>(7)?,
                 r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
             ))
         })?;
         for row in rows {
-            let (old_sym, old_file, start_byte, end_byte, line, col, end_line, end_col, role) =
-                row?;
-            let Some(new_file) = inherited.get(&old_file) else {
+            let (
+                old_sym,
+                old_file,
+                start_byte,
+                end_byte,
+                line,
+                col,
+                end_line,
+                end_col,
+                role,
+                origin,
+                confidence,
+            ) = row?;
+            let Some(new_file) = inherited.get(&(old_file, origin.clone())) else {
                 continue;
             };
             let Some(new_sym) = sym_map.get(&old_sym) else {
@@ -1513,16 +1547,17 @@ fn inherit_l2(
             };
             tx.execute(
                 "INSERT INTO symbol_locations(symbol_id,file_id,start_byte,end_byte,line,col,
-                                              end_line,end_col,role)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                                              end_line,end_col,role,origin,confidence)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 rusqlite::params![
-                    new_sym, new_file, start_byte, end_byte, line, col, end_line, end_col, role
+                    new_sym, new_file, start_byte, end_byte, line, col, end_line, end_col, role,
+                    origin, confidence
                 ],
             )?;
         }
     }
 
-    // 4. Coverage history.
+    // 4. Coverage history, per (file, origin).
     {
         let mut stmt = parent_db.prepare("SELECT file_id, origin, state FROM document_coverage")?;
         let rows = stmt.query_map([], |r| {
@@ -1534,7 +1569,7 @@ fn inherit_l2(
         })?;
         for row in rows {
             let (old_file, origin, state) = row?;
-            let Some(new_file) = inherited.get(&old_file) else {
+            let Some(new_file) = inherited.get(&(old_file, origin.clone())) else {
                 continue;
             };
             tx.execute(
@@ -1547,34 +1582,16 @@ fn inherit_l2(
 
     // Audit block: never invent origins/sources the parent cannot prove.
     let import = parent.import.clone().unwrap_or_default();
-    let origin = import
-        .get("origin")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let mut origins: Vec<String> = import
-        .get("origins")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    if origins.is_empty() {
-        let mut stmt = parent_db.prepare("SELECT DISTINCT origin FROM document_coverage")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            origins.push(row?);
-        }
-    }
+    let mut origins: Vec<String> = inherited.keys().map(|(_, o)| o.clone()).collect();
     origins.sort();
     origins.dedup();
+    let origin = origins
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "unknown".to_string());
 
-    // The import block of the first generation carries manifest_source /
-    // manifest_revision at the top level (no `sources` array yet). Preserve
-    // that known evidence as one source record instead of dropping it; an
-    // existing `sources` array is kept as-is. Unknown values stay null.
+    // The first import block carries manifest_source/revision at the top
+    // level; preserve it as one source record (existing `sources` wins).
     let mut sources: Vec<serde_json::Value> = import
         .get("sources")
         .and_then(|v| v.as_array())
@@ -1599,12 +1616,57 @@ fn inherit_l2(
         }
     }
 
+    // Per-origin audit contexts: keep a parent context when present, else
+    // synthesize only from fields that exist (never invent sources).
+    let parent_contexts: Vec<serde_json::Value> = import
+        .get("contexts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let contexts: Vec<serde_json::Value> = origins
+        .iter()
+        .map(|o| {
+            if let Some(ctx) = parent_contexts
+                .iter()
+                .find(|c| c.get("origin").and_then(|v| v.as_str()) == Some(o.as_str()))
+            {
+                return ctx.clone();
+            }
+            let ctx_sources: Vec<serde_json::Value> = sources
+                .iter()
+                .filter(|s| s.get("origin").and_then(|v| v.as_str()) == Some(o.as_str()))
+                .cloned()
+                .collect();
+            serde_json::json!({
+                "origin": o,
+                "sources": ctx_sources,
+                "manifest_source": if o == &origin {
+                    import.get("manifest_source").cloned().unwrap_or(serde_json::Value::Null)
+                } else {
+                    serde_json::Value::Null
+                },
+                "manifest_revision": if o == &origin {
+                    import.get("manifest_revision").cloned().unwrap_or(serde_json::Value::Null)
+                } else {
+                    serde_json::Value::Null
+                },
+            })
+        })
+        .collect();
+    let inherited_documents = inherited
+        .keys()
+        .map(|(f, _)| *f)
+        .collect::<HashSet<_>>()
+        .len();
+
     Ok(Some(InheritedL2 {
         import: serde_json::json!({
             "origin": origin,
             "origins": origins,
+            "contexts": contexts,
             "inherited_from": parent.generation,
-            "inherited_documents": inherited.len(),
+            "inherited_documents": inherited_documents,
+            "inherited_contexts": inherited.len(),
             "invalidated_documents": invalidated,
             "sources": sources,
         }),
@@ -2079,8 +2141,65 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     manifest["generation"] = serde_json::json!(&gen_id);
     manifest["created_ms"] = serde_json::json!(now_ms());
     manifest["format"] = serde_json::json!(INDEX_FORMAT);
+
+    // Multiple origins coexist: keep the parent's contexts and add/replace
+    // only this import's context.
+    let previous = manifest.get("import").cloned().unwrap_or_default();
+    let mut origins: Vec<String> = previous
+        .get("origins")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            previous
+                .get("origin")
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default()
+        });
+    if !origins.iter().any(|o| o == &opts.origin) {
+        origins.push(opts.origin.clone());
+    }
+    origins.sort();
+    origins.dedup();
+    let ctx_sources: Vec<serde_json::Value> = if let Some(m) = &source_manifest {
+        vec![serde_json::json!({
+            "origin": opts.origin,
+            "manifest_source": manifest_source,
+            "manifest_revision": m.revision,
+        })]
+    } else {
+        Vec::new()
+    };
+    let mut sources: Vec<serde_json::Value> = previous
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for s in &ctx_sources {
+        if !sources.contains(s) {
+            sources.push(s.clone());
+        }
+    }
+    let mut contexts: Vec<serde_json::Value> = previous
+        .get("contexts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    contexts.retain(|c| c.get("origin").and_then(|v| v.as_str()) != Some(opts.origin.as_str()));
+    contexts.push(serde_json::json!({
+        "origin": opts.origin,
+        "manifest_source": manifest_source,
+        "manifest_revision": revision,
+        "sources": ctx_sources,
+    }));
     manifest["import"] = serde_json::json!({
         "origin": opts.origin,
+        "origins": origins,
+        "contexts": contexts,
         "scip": opts.scip_path.display().to_string(),
         "documents": meta.documents,
         "covered": covered,
@@ -2096,6 +2215,7 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         "unverified": unverified,
         // Only documents that were both trusted and fingerprint-matched.
         "exact_documents": if opts.trusted { matched } else { 0 },
+        "sources": sources,
     });
 
     {
