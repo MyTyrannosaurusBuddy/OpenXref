@@ -48,6 +48,9 @@ hand-written note:
 # Rust binary: package version, full source commit, dirty/unknown, format
 bin/xref build-info
 
+# Reproducible release build on the build machine (captures git identity once)
+deploy/build-release.sh
+
 # HTTP backend identity and compatibility
 curl -fsS http://127.0.0.1:7891/api/v1/stats | python3 -m json.tool | grep -A5 '"build"'
 
@@ -55,6 +58,12 @@ curl -fsS http://127.0.0.1:7891/api/v1/stats | python3 -m json.tool | grep -A5 '
 deploy/cloud/write-manifest.sh
 cat deploy/artifact-manifest.json
 ```
+
+`write-manifest.sh` fails if binary commit != running backend commit, index
+format is incompatible, `CURRENT` != live `snapshot_id`, or the index builder
+is not the deployed binary. It records `binary_commit`, `web_commit`,
+`index_builder_commit`, `live_backend`, `war_sha256` (when a WAR path exists)
+and `disk_live_consistent`.
 
 `build-info` prints `commit: unknown` when the source bundle had no git
 metadata and no `OPENXREF_BUILD_COMMIT`/`OPENXREF_BUILD_DIRTY` was supplied;
