@@ -464,6 +464,17 @@ test('xref panel stays floating while code is scrolled deep', async ({ page }) =
   await page.locator('.hit').first().click()
   await expect(page.locator('#filebar')).toContainText('long.c')
   await expect(page.locator('.xref-symbol').filter({ hasText: 'deep' })).toBeVisible()
+  const scroller = page.locator('.cm-scroller')
+  const dimensions = await scroller.evaluate((element) => ({
+    clientHeight: element.clientHeight,
+    scrollHeight: element.scrollHeight,
+  }))
+  expect(dimensions.scrollHeight).toBeGreaterThan(dimensions.clientHeight)
+  await scroller.hover()
+  await page.mouse.wheel(0, 600)
+  await expect
+    .poll(() => scroller.evaluate((element) => element.scrollTop))
+    .toBeGreaterThan(0)
   const box = await page.locator('#xref').boundingBox()
   expect(box).not.toBeNull()
   expect(box!.y).toBeCloseTo(48, 0)
