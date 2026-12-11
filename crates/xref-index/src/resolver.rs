@@ -752,10 +752,11 @@ fn resolve_include_target(
         for ext in [".java", ".kt"] {
             let base = format!("{leaf}{ext}");
             let suffix = format!("{as_path}{ext}");
+            let bounded_suffix = format!("/{suffix}");
             for id in index.basename(&base) {
                 if index
                     .path(*id)
-                    .map(|path| path.ends_with(&suffix))
+                    .map(|path| path == suffix || path.ends_with(&bounded_suffix))
                     .unwrap_or(false)
                 {
                     out.push(*id);
@@ -1175,11 +1176,16 @@ mod tests {
         }
         add_file(&mut s, "com/example/Foo.java", 2_001);
         add_file(&mut s, "com/example/Bar.kt", 2_002);
+        add_file(&mut s, "notcom/example/Foo.java", 2_003);
+        add_file(&mut s, "notorg/example/Foo.java", 2_004);
 
         let res = resolve_include_paths(&s, main, "com.example.Foo", false).unwrap();
         assert_eq!(res.paths, vec!["com/example/Foo.java"]);
         let res = resolve_include_paths(&s, main, "com.example.Bar", false).unwrap();
         assert_eq!(res.paths, vec!["com/example/Bar.kt"]);
+        // Only the wrong-package file exists: package boundary must not match.
+        let res = resolve_include_paths(&s, main, "org.example.Foo", false).unwrap();
+        assert!(res.paths.is_empty(), "unexpected: {:?}", res.paths);
 
         let start = std::time::Instant::now();
         for _ in 0..100 {
