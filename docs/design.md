@@ -434,6 +434,16 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
   generation + 事务，失败不发布；document 级覆盖（只替换该文件 refs，保留 L1
   locations）；外部符号以无 location 的 placeholder 表示。一次导入内重复 document
   报错；多 origin 时最新导入生效，coverage 按 origin 保留历史，`active_origin` 指向最新。
+- **受限的 L1/L2 融合**：只有 L1 与 SCIP 符号的 location **精确重叠**
+  （`file_id + start_byte + end_byte`）且双向唯一、kind 组兼容时，才视为同一逻辑身份。
+  descriptor/name 不参与身份判定；无法证明时两层继续独立展示。不建 alias 表，查询时
+  动态判断，L2 消失后映射自然消失，普通 build 继承后仍有效。
+  - 未覆盖文件的 L1 ref 可展示为 L2 身份（`via="l1+scip"`），但 `status` 保持 L1 四态，
+    `confidence` **保持 heuristic**：L2 只证明定义身份，不证明 L1 的名称解析关系。
+  - refs 列表查询合并请求身份与其 alias：每个 ref 只出现一次，沿用 `(path,line,col,id)`
+    排序与 limit/offset 分页；每行 confidence 取该 ref 自身 target 的值。
+  - 歧义候选全部保留，`candidate_count`/`truncated` 不变；一对多、多对一、kind 不兼容
+    均不融合。冲突用进程级原子计数聚合，不逐请求打日志。
 - **SCIP 源码一致性契约**：SCIP 标准没有统一 revision，`--trusted-indexer` 只表示信任
   索引器，不证明源码版本。导入可选 source manifest（默认 `<scip>.source.json`，或用
   `--source-manifest` 指定）：`{format:1, algorithm:"blake3", revision?, documents:{path:hex}}`，

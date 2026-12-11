@@ -60,6 +60,8 @@ interface Target {
   scheme: string
   raw_symbol: string
   location: TargetLocation | null
+  /** Set when an L1 target was promoted to its proven SCIP alias. */
+  via?: string | null
 }
 interface XrefResponse {
   snapshot_id: string

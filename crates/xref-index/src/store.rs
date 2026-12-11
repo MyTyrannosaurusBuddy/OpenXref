@@ -9,13 +9,41 @@
 //! - `ref_targets` holds 0..N candidate targets per reference with rank and
 //!   confidence (`heuristic` / `exact`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use xref_core::path::path_lookup_key;
+
+/// Identity conflicts (ambiguous or kind-incompatible overlaps). Aggregated
+/// process-wide; never logged per request.
+static ALIAS_CONFLICTS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of L1/L2 identity overlaps rejected so far (diagnostics only).
+pub fn alias_conflict_count() -> u64 {
+    ALIAS_CONFLICTS.load(Ordering::Relaxed)
+}
+
+/// Kind groups that may describe the same entity. Unknown SCIP kinds
+/// (`symbol`, `local`, empty) cannot prove incompatibility; exact location
+/// overlap remains the identity evidence.
+fn kinds_compatible(a: &str, b: &str) -> bool {
+    fn group(k: &str) -> Option<u8> {
+        Some(match k {
+            "function" | "method" | "constructor" => 1,
+            "variable" | "field" | "parameter" => 2,
+            "class" | "struct" | "interface" | "enum" | "trait" | "type_alias" => 3,
+            _ => return None,
+        })
+    }
+    match (group(a), group(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -1019,6 +1047,7 @@ impl Store {
                             end_byte: r.get(11)?,
                         }),
                         role: r.get(12)?,
+                        via: None,
                     })
                 },
             )
@@ -1043,6 +1072,128 @@ impl Store {
                         status: r.get(1)?,
                         candidate_count: r.get::<_, Option<i64>>(2)?.map(|c| c as u32),
                         candidates_truncated: r.get::<_, i64>(3)? != 0,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Symbols whose locations exactly overlap `symbol_id`'s locations, in
+    /// the given peer scheme. Uses idx_symloc_symbol + idx_symloc_file; never
+    /// scans the whole table.
+    fn overlapping(&self, symbol_id: i64, peer_scheme: &str) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT s.id, s.kind
+             FROM symbol_locations mine
+             JOIN symbol_locations peer
+               ON peer.file_id=mine.file_id
+              AND peer.start_byte=mine.start_byte
+              AND peer.end_byte=mine.end_byte
+             JOIN symbols s ON s.id=peer.symbol_id AND s.scheme=?2
+             WHERE mine.symbol_id=?1",
+        )?;
+        let rows = stmt.query_map(params![symbol_id, peer_scheme], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Unique alias in the other layer, proven by exact bidirectional
+    /// location overlap with compatible kinds. Conflicts are aggregated, not
+    /// logged per request.
+    fn alias_of(&self, symbol_id: i64) -> Result<Option<i64>> {
+        let Some((scheme, kind)) = self
+            .conn
+            .query_row(
+                "SELECT scheme, kind FROM symbols WHERE id=?1",
+                params![symbol_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let peer_scheme = match scheme.as_str() {
+            "l1" => "scip",
+            "scip" => "l1",
+            _ => return Ok(None),
+        };
+        let forward = self.overlapping(symbol_id, peer_scheme)?;
+        if forward.len() != 1 {
+            if forward.len() > 1 {
+                ALIAS_CONFLICTS.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(None);
+        }
+        let (peer_id, peer_kind) = &forward[0];
+        if !kinds_compatible(&kind, peer_kind) {
+            ALIAS_CONFLICTS.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let back = self.overlapping(*peer_id, &scheme)?;
+        if back.len() != 1 || back[0].0 != symbol_id {
+            ALIAS_CONFLICTS.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        Ok(Some(*peer_id))
+    }
+
+    /// One target row with its representative location (definition first).
+    fn target_for_symbol(&self, symbol_id: i64, via: Option<&str>) -> Result<Option<XrefTarget>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT s.id, s.name, s.kind, s.scheme, COALESCE(s.raw_symbol, s.key), s.confidence,
+                        f.path, l.line, l.col, l.end_line, l.end_col, l.start_byte, l.end_byte, l.role
+                 FROM symbols s
+                 LEFT JOIN symbol_locations l ON l.id = (
+                     SELECT l2.id FROM symbol_locations l2 WHERE l2.symbol_id=s.id
+                     ORDER BY CASE l2.role WHEN 'definition' THEN 0 ELSE 1 END, l2.id
+                     LIMIT 1
+                 )
+                 LEFT JOIN files f ON f.id=l.file_id
+                 WHERE s.id=?1",
+                params![symbol_id],
+                |r| {
+                    let path: Option<String> = r.get(6)?;
+                    let line: Option<u32> = r.get(7)?;
+                    let col: Option<u32> = r.get(8)?;
+                    let end_line: Option<u32> = r.get(9)?;
+                    let end_col: Option<u32> = r.get(10)?;
+                    let start_byte: Option<u32> = r.get(11)?;
+                    let end_byte: Option<u32> = r.get(12)?;
+                    let location = match (path, line, col, end_line, end_col, start_byte, end_byte)
+                    {
+                        (
+                            Some(path),
+                            Some(line),
+                            Some(col),
+                            Some(end_line),
+                            Some(end_col),
+                            Some(start_byte),
+                            Some(end_byte),
+                        ) => Some(XrefLocSpan {
+                            path,
+                            line,
+                            col,
+                            end_line,
+                            end_col,
+                            start_byte,
+                            end_byte,
+                        }),
+                        _ => None,
+                    };
+                    Ok(XrefTarget {
+                        symbol_id: r.get(0)?,
+                        rank: 0,
+                        confidence: r.get(5)?,
+                        name: r.get(1)?,
+                        kind: r.get(2)?,
+                        scheme: r.get(3)?,
+                        raw_symbol: r.get(4)?,
+                        location,
+                        role: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                        via: via.map(str::to_string),
                     })
                 },
             )
@@ -1107,9 +1258,32 @@ impl Store {
                 raw_symbol: r.get(6)?,
                 location,
                 role: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                via: None,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let targets: Vec<XrefTarget> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out: Vec<XrefTarget> = Vec::with_capacity(targets.len());
+        let mut seen: HashSet<i64> = HashSet::new();
+        for t in targets {
+            if t.scheme == "l1" {
+                if let Some(alias_id) = self.alias_of(t.symbol_id)? {
+                    if let Some(mut a) = self.target_for_symbol(alias_id, Some("l1+scip"))? {
+                        a.rank = t.rank;
+                        // L2 proves the definition identity, not the L1
+                        // resolution relation: keep the L1 confidence.
+                        a.confidence = t.confidence.clone();
+                        if seen.insert(a.symbol_id) {
+                            out.push(a);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if seen.insert(t.symbol_id) {
+                out.push(t);
+            }
+        }
+        Ok(out)
     }
 
     /// A symbol with its representative location (definition first).
@@ -1185,32 +1359,42 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<XrefLocation>> {
+        // Merge the requested identity with its proven alias: references
+        // resolved against either layer stay visible. Each ref appears once
+        // (EXISTS), in the same total order as before, so pages are stable.
+        let other = self.alias_of(symbol_id)?.unwrap_or(symbol_id);
         let mut stmt = self.conn.prepare(
-            "SELECT t.symbol_id, r.line, r.col, r.end_line, r.end_col,
+            "SELECT ?1, r.line, r.col, r.end_line, r.end_col,
                     r.start_byte, r.end_byte, f.path,
-                    r.kind, r.resolution_status, t.confidence
-             FROM ref_targets t
-             JOIN refs r ON r.id=t.ref_id
+                    r.kind, r.resolution_status,
+                    (SELECT t.confidence FROM ref_targets t
+                     WHERE t.ref_id=r.id AND t.symbol_id IN (?1, ?2)
+                     ORDER BY t.rank LIMIT 1)
+             FROM refs r
              JOIN files f ON f.id=r.file_id
-             WHERE t.symbol_id=?1
+             WHERE EXISTS (SELECT 1 FROM ref_targets t
+                           WHERE t.ref_id=r.id AND t.symbol_id IN (?1, ?2))
              ORDER BY f.path, r.line, r.col, r.id
-             LIMIT ?2 OFFSET ?3",
+             LIMIT ?3 OFFSET ?4",
         )?;
-        let rows = stmt.query_map(params![symbol_id, limit as i64, offset as i64], |r| {
-            Ok(XrefLocation {
-                symbol_id: r.get(0)?,
-                line: r.get(1)?,
-                col: r.get(2)?,
-                end_line: r.get(3)?,
-                end_col: r.get(4)?,
-                start_byte: r.get(5)?,
-                end_byte: r.get(6)?,
-                path: r.get(7)?,
-                kind: r.get(8)?,
-                status: r.get(9)?,
-                confidence: r.get(10)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![symbol_id, other, limit as i64, offset as i64],
+            |r| {
+                Ok(XrefLocation {
+                    symbol_id: r.get(0)?,
+                    line: r.get(1)?,
+                    col: r.get(2)?,
+                    end_line: r.get(3)?,
+                    end_col: r.get(4)?,
+                    start_byte: r.get(5)?,
+                    end_byte: r.get(6)?,
+                    path: r.get(7)?,
+                    kind: r.get(8)?,
+                    status: r.get(9)?,
+                    confidence: r.get(10)?,
+                })
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -1364,6 +1548,9 @@ pub struct XrefTarget {
     /// External / placeholder symbols have no location.
     pub location: Option<XrefLocSpan>,
     pub role: String,
+    /// Set when an L1 target was promoted to its proven SCIP alias:
+    /// `"l1+scip"`. Identity is only merged on exact location overlap.
+    pub via: Option<String>,
 }
 
 #[derive(Debug, Clone)]

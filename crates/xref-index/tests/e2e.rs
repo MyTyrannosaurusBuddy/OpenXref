@@ -2728,6 +2728,270 @@ fn build_does_not_inherit_l2_from_an_incompatible_parent() {
 }
 
 #[test]
+fn l1_refs_join_l2_identity_without_upgrading_confidence() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", "int use(void) { return foo(); }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, one_doc_scip(root.path(), "a.c")).unwrap();
+    write_source_manifest(
+        &root.path().join("index.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (b_id, line, col) = ref_pos(&s, "b.c", "foo");
+    let x = s.store().xref_at(b_id, line, col).unwrap();
+    assert_eq!(x.status, "resolved");
+    assert_eq!(x.targets.len(), 1);
+    let t = &x.targets[0];
+    assert_eq!(
+        t.scheme, "scip",
+        "the logical target is shown as its L2 identity"
+    );
+    assert_eq!(t.via.as_deref(), Some("l1+scip"));
+    // L2 proves the definition identity, not the L1 resolution relation.
+    assert_eq!(
+        t.confidence, "heuristic",
+        "an L1 ref must never be upgraded to exact by an alias"
+    );
+
+    // A reference list for either identity contains both layers' refs.
+    let scip_id: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='scip' AND key='cxx . a.c/ foo#'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let l1_id: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='l1' AND name='foo'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let refs_from_scip = s.store().refs_for_symbol_page(scip_id, 10, 0).unwrap();
+    let refs_from_l1 = s.store().refs_for_symbol_page(l1_id, 10, 0).unwrap();
+    assert_eq!(
+        refs_from_scip.len(),
+        2,
+        "one L2 ref in a.c, one L1 ref in b.c"
+    );
+    assert_eq!(refs_from_scip.len(), refs_from_l1.len());
+    for r in &refs_from_scip {
+        match r.path.as_str() {
+            "a.c" => assert_eq!(r.confidence.as_deref(), Some("exact")),
+            "b.c" => assert_eq!(r.confidence.as_deref(), Some("heuristic")),
+            other => panic!("unexpected ref path {other}"),
+        }
+    }
+    // Stable paging over the merged list: no duplicates, same set.
+    let p0 = s.store().refs_for_symbol_page(scip_id, 1, 0).unwrap();
+    let p1 = s.store().refs_for_symbol_page(scip_id, 1, 1).unwrap();
+    assert_eq!(p0.len(), 1);
+    assert_eq!(p1.len(), 1);
+    assert_ne!(
+        (p0[0].path.clone(), p0[0].line, p0[0].col),
+        (p1[0].path.clone(), p1[0].line, p1[0].col)
+    );
+}
+
+#[test]
+fn alias_requires_exact_location_overlap() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", "int use(void) { return foo(); }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    // The SCIP definition does not overlap the L1 definition token.
+    let doc = Document {
+        relative_path: "a.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, 9, 0, 12],
+            symbol: "cxx . a.c/ foo#".into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    write_source_manifest(
+        &root.path().join("index.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (b_id, line, col) = ref_pos(&s, "b.c", "foo");
+    let x = s.store().xref_at(b_id, line, col).unwrap();
+    assert_eq!(x.targets.len(), 1);
+    assert_eq!(
+        x.targets[0].scheme, "l1",
+        "no overlap means no identity merge"
+    );
+    assert_eq!(x.targets[0].via, None);
+
+    let scip_id: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='scip' AND key='cxx . a.c/ foo#'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(s
+        .store()
+        .refs_for_symbol_page(scip_id, 10, 0)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn alias_keeps_ambiguous_candidates() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "c.h", "int foo(void);\n");
+    write(root.path(), "b.c", "int use(void) { return foo(); }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    // Two independent module-level foo symbols: b.c's ref is ambiguous.
+    let s0 = Searcher::open(root.path(), idx.path()).unwrap();
+    let (b_id, line, col) = ref_pos(&s0, "b.c", "foo");
+    assert_eq!(
+        s0.store().xref_at(b_id, line, col).unwrap().status,
+        "ambiguous"
+    );
+    drop(s0);
+
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, one_doc_scip(root.path(), "a.c")).unwrap();
+    write_source_manifest(
+        &root.path().join("index.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let x = s.store().xref_at(b_id, line, col).unwrap();
+    assert_eq!(
+        x.status, "ambiguous",
+        "an alias must not collapse ambiguity"
+    );
+    assert_eq!(x.candidate_count, Some(2));
+    assert_eq!(x.targets.len(), 2, "both candidates are kept");
+    let scip = x.targets.iter().filter(|t| t.scheme == "scip").count();
+    let l1 = x.targets.iter().filter(|t| t.scheme == "l1").count();
+    assert_eq!((scip, l1), (1, 1));
+    // The promoted candidate still keeps the L1 confidence.
+    for t in &x.targets {
+        if t.scheme == "scip" {
+            assert_eq!(t.confidence, "heuristic");
+            assert_eq!(t.via.as_deref(), Some("l1+scip"));
+        }
+    }
+}
+
+#[test]
+fn alias_rejects_incompatible_kinds() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", "int use(void) { return foo(); }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, one_doc_scip(root.path(), "a.c")).unwrap();
+    write_source_manifest(
+        &root.path().join("index.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    // Force an incompatible kind: exact overlap alone must not merge.
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let db = idx
+        .path()
+        .join("generations")
+        .join(current.trim())
+        .join("index.sqlite");
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute("UPDATE symbols SET kind='variable' WHERE scheme='scip'", [])
+        .unwrap();
+    drop(conn);
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (b_id, line, col) = ref_pos(&s, "b.c", "foo");
+    let x = s.store().xref_at(b_id, line, col).unwrap();
+    assert_eq!(x.targets.len(), 1);
+    assert_eq!(
+        x.targets[0].scheme, "l1",
+        "function vs variable must not be treated as the same identity"
+    );
+}
+
+#[test]
 fn failed_scip_import_does_not_publish() {
     use protobuf::EnumOrUnknown;
     use protobuf::Message;

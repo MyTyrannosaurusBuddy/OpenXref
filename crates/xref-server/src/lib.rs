@@ -409,6 +409,7 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
             "name": t.name, "kind": t.kind, "role": t.role,
             "scheme": t.scheme, "raw_symbol": t.raw_symbol,
             "location": location,
+            "via": t.via,
         }));
     }
     Ok(Json(json!({
