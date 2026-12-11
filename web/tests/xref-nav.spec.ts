@@ -16,6 +16,7 @@ void fast(void) { }
 const INCLUDE = `#include "defs.h"
 int use(void) { return 0; }
 `
+const MIXED_EOL = 'a\r\nb\rc\n😀x\r\nend'
 const LONG = Array.from({ length: 600 }, (_, i) =>
   i === 500 ? 'void deep(void) { }' : `int line_${i};`,
 ).join('\n')
@@ -202,7 +203,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
                 ? HUGE
                 : path === 'src/include.c'
                   ? INCLUDE
-                  : path === 'README.md'
+                  : path === 'src/eol.c'
+                    ? MIXED_EOL
+                    : path === 'README.md'
                     ? '# fixture\n'
                     : SYSTEMCALLS
       const allLines = content.split('\n')
@@ -1115,6 +1118,52 @@ test('same-window reference clicks reuse the committed document', async ({ page 
   expect(new URL(page.url()).searchParams.get('line')).toBe('1')
 })
 
+test('all non-bootstrap snapshot requests are pinned', async ({ page }) => {
+  await installMocks(page)
+  const missing: string[] = []
+  page.on('request', (request) => {
+    const url = request.url()
+    if (
+      url.includes('/api/v1/') &&
+      !url.includes('/api/v1/stats') &&
+      !url.includes('snapshot_id=')
+    ) {
+      missing.push(url)
+    }
+  })
+  await openApp(page)
+  await page.locator('.tree-dir', { hasText: 'src' }).click()
+  await expect(page.locator('.tree-file').first()).toBeVisible()
+  expect(missing).toEqual([])
+})
+
+test('tree 409 asks for an explicit reload', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('path') === 'src') {
+      await route.fulfill({ status: 409, json: { error: 'snapshot mismatch' } })
+      return
+    }
+    await route.fallback()
+  })
+  await openApp(page)
+  await page.locator('.tree-dir', { hasText: 'src' }).click()
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+  await expect(page.locator('#stats button')).toHaveText('Reload')
+})
+
+test('refs 409 asks for an explicit reload', async ({ page }) => {
+  await installMocks(page)
+  await openPanicFile(page)
+  await page.route('**/api/v1/refs**', (route) =>
+    route.fulfill({ status: 409, json: { error: 'snapshot mismatch' } }),
+  )
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+  await expect(page.locator('#stats button')).toHaveText('Reload')
+})
+
 test('a user search wins during a slow history restore', async ({ page }) => {
   await installMocks(page)
   await page.goto('./?path=src/long.c&line=500')
@@ -1141,6 +1190,29 @@ test('a user search wins during a slow history restore', async ({ page }) => {
   await page.waitForTimeout(600)
   await expect(page.locator('.hit')).toContainText('void deep')
   expect(new URL(page.url()).searchParams.get('q')).toBe('deep')
+})
+
+test('mixed EOL input keeps API line count and decoration positions', async ({ page }) => {
+  const eolSpans = {
+    ...defaultSpans,
+    path: 'src/eol.c',
+    start_line: 0,
+    end_line: 4,
+    spans: [span('b', 1, 0, 'resolved', 40, 'definition')],
+  }
+  await installMocks(page, {
+    spans: (url) =>
+      url.searchParams.get('path') === 'src/eol.c'
+        ? eolSpans
+        : { ...defaultSpans, path: 'src/systemcalls.c', spans: [] },
+  })
+  await page.goto('./?path=src/eol.c')
+  await expect(page.locator('#filebar')).toContainText('lines 1–4 of 4')
+  await expect(page.locator('.cm-line')).toHaveCount(4)
+  const request = page.waitForRequest((r) => r.url().includes('/api/v1/xref?'))
+  await page.locator('.xref-symbol').first().click()
+  const url = new URL((await request).url())
+  expect(url.searchParams.get('line')).toBe('1')
 })
 
 test('symbol clicks at the last glyph stay inside the half-open span', async ({ page }) => {

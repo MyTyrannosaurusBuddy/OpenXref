@@ -79,6 +79,7 @@ interface XrefResponse {
   refs_endpoint: string
   via_reference: boolean
   candidate_count: number | null
+  candidate_count_raw?: number | null
   candidates_truncated: boolean
 }
 interface RefLocation {
@@ -108,6 +109,7 @@ interface XrefSpan {
   status: 'resolved' | 'ambiguous' | 'unresolved' | 'unsupported'
   symbol_id: number | null
   candidate_count: number | null
+  candidate_count_raw?: number | null
   origins: string[]
   scheme: string | null
   confidence: string | null
@@ -201,7 +203,18 @@ interface ApiOptions {
 }
 
 async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
-  const r = await fetch(`${API_BASE}${url}`)
+  const pinned = options.requireSnapshot !== false
+  // Capture the identity BEFORE the request; never compare a late response to
+  // a newer global snapshot that was selected after this request started.
+  const expected = pinned ? snapshotId : null
+  if (pinned && !expected) {
+    throw new SnapshotError('snapshot not initialized')
+  }
+  let requestUrl = url
+  if (pinned && !/[?&]snapshot_id=/.test(url)) {
+    requestUrl += `${url.includes('?') ? '&' : '?'}snapshot_id=${encodeURIComponent(expected!)}`
+  }
+  const r = await fetch(`${API_BASE}${requestUrl}`)
   if (!r.ok) {
     const body = await r.json().catch(() => ({ error: r.statusText }))
     if (r.status === 409) {
@@ -215,11 +228,8 @@ async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
     start_line?: unknown
     end_line?: unknown
   }
-  if (options.requireSnapshot !== false) {
-    if (!snapshotId) throw new SnapshotError('snapshot not initialized')
-    if (body.snapshot_id !== snapshotId) {
-      throw new SnapshotError('index snapshot changed; reload required')
-    }
+  if (pinned && body.snapshot_id !== expected) {
+    throw new SnapshotError('index snapshot changed; reload required')
   }
   if (options.path !== undefined && body.path !== options.path) {
     throw new SnapshotError('response file path does not match the request')
@@ -389,6 +399,8 @@ const view = new EditorView({
   state: EditorState.create({
     doc: '',
     extensions: [
+      // API lines are LF-delimited; a bare CR must not become an extra line.
+      EditorState.lineSeparator.of('\n'),
       lineNumbers({ formatNumber: (n) => String(n + gutterOffset) }),
       highlightActiveLineGutter(),
       highlightActiveLine(),
@@ -845,7 +857,13 @@ async function openFile(
     filebarEl.textContent =
       `${path} · lines ${res.start_line + 1}–${res.end_line} of ${res.total_lines}`
     view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: res.lines.join('\n') },
+      changes: {
+        from: 0,
+        to: view.state.doc.length,
+        insert: res.lines
+          .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+          .join('\n'),
+      },
       effects: langCompartment.reconfigure(langExt(res.lang)),
     })
     const urlChar = opts.recordChar ?? targetChar
@@ -1215,6 +1233,10 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     if (!res.complete) box.appendChild(el('div', 'xref-empty', 'More references available.'))
   } catch (e) {
     if (detail === detailEpoch) {
+      if (isSnapshotError(e)) {
+        showSnapshotError(e)
+        return
+      }
       box.replaceChildren(el('div', 'error', String(e)))
     }
   }
@@ -1225,9 +1247,19 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
 // ---------------------------------------------------------------------------
 
 async function loadTree(container: HTMLElement, path: string) {
-  const res = await api<{ entries: TreeEntry[] }>(
-    `/api/v1/tree?path=${qs(path)}&depth=1`,
-  )
+  let res: { entries: TreeEntry[] }
+  try {
+    res = await api<{ entries: TreeEntry[] }>(
+      `/api/v1/tree?path=${qs(path)}&depth=1`,
+    )
+  } catch (e) {
+    if (isSnapshotError(e)) {
+      showSnapshotError(e)
+      return
+    }
+    container.appendChild(el('div', 'error', String(e)))
+    return
+  }
   for (const entry of res.entries) {
     const row = el('div', entry.dir ? 'tree-dir' : 'tree-file')
     row.textContent = entry.path.split('/').pop() ?? entry.path
