@@ -147,6 +147,25 @@ struct ParentFile {
     length: u64,
 }
 
+/// Read one discovered file. A file that vanished between discovery and the
+/// read is a deletion (skip it); any other I/O failure aborts the build
+/// instead of silently dropping the file from the snapshot.
+fn read_discovered(abs: &Path, max_size: u64) -> Result<Option<(fs::Metadata, Vec<u8>)>> {
+    let meta = match fs::metadata(abs) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", abs.display())),
+    };
+    if !meta.is_file() || meta.len() > max_size {
+        return Ok(None);
+    }
+    match fs::read(abs) {
+        Ok(bytes) => Ok(Some((meta, bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", abs.display())),
+    }
+}
+
 /// Phase 1: read every file exactly once into the content pack.
 pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     let started = Instant::now();
@@ -887,13 +906,9 @@ fn capture_files(
     // manifest yields an empty map; a present but broken one fails the build.
     let projects = crate::repo::load_projects(root)?;
     for abs in discovered {
-        let Ok(meta) = fs::metadata(abs) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > max_size {
-            continue;
-        }
-        let Ok(bytes) = fs::read(abs) else {
+        // A vanished file is a deletion; any other I/O failure aborts the
+        // build instead of silently dropping the file.
+        let Some((meta, bytes)) = read_discovered(abs, max_size)? else {
             continue;
         };
         // Binary sniff: NUL byte in the first 8 KiB.
@@ -1414,6 +1429,72 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, content).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn io_failure_aborts_without_touching_current() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "src/a.c",
+            "int stable_fn(void) { return 0; }\n",
+        );
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+
+        // A transient I/O failure (exclusive lock) must abort the build, not
+        // be treated as a deletion.
+        let locked = root.path().join("src/a.c");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        let err = build_index(&IndexOptions::new(root.path(), idx.path()));
+        assert!(err.is_err(), "an unreadable file must abort the build");
+
+        // Nothing was published: CURRENT is untouched and the old snapshot
+        // is still complete and searchable.
+        assert_eq!(
+            fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+            current
+        );
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        assert_eq!(
+            s.search(&parse_query("stable_fn"), 10).unwrap().hits.len(),
+            1
+        );
+
+        // Once the lock is gone the same build succeeds.
+        drop(lock);
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    }
+
+    #[test]
+    fn read_discovered_distinguishes_deletion_from_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        // Vanished between discovery and read: a deletion, not an error.
+        assert!(read_discovered(&dir.path().join("gone.c"), u64::MAX)
+            .unwrap()
+            .is_none());
+        // A directory is skipped, never read as a file.
+        assert!(read_discovered(dir.path(), u64::MAX).unwrap().is_none());
+        // A real I/O error must surface instead of silently dropping the file.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let p = dir.path().join("locked.c");
+            fs::write(&p, "int x;").unwrap();
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&p)
+                .unwrap();
+            assert!(read_discovered(&p, u64::MAX).is_err());
+        }
     }
 
     #[test]
