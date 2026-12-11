@@ -670,6 +670,37 @@ test('include candidate truncation is shown, not treated as resolved', async ({ 
   expect(includeRequests).toBe(1)
 })
 
+test('search loads additional pages instead of stopping at the first cap', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const offset = Number(url.searchParams.get('offset') ?? '0')
+    const hits =
+      offset === 0
+        ? [hit('README.md', 0, 2, 'first page hit')]
+        : [hit('src/systemcalls.c', 3, 4, 'second page hit')]
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits,
+        next_offset: offset === 0 ? 1 : null,
+        complete: offset !== 0,
+        truncated: false,
+        candidate_files: 2,
+        scanned_files: 2,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('paged')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(1)
+  await page.locator('.search-more').click()
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+})
+
 test('deep link to a middle line still starts the file at line 1', async ({ page }) => {
   await installMocks(page)
   await page.goto('./?path=src/long.c&line=334')

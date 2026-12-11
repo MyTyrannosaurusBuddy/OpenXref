@@ -526,6 +526,9 @@ async function runSearch(q: string, record = true) {
   // A search is a new view intent: any in-flight file or xref response from
   // the previous view must not commit UI or rewrite the URL.
   ++detailEpoch
+  searchQuery = query
+  searchOffset = 0
+  searchShown = 0
   searchInput.value = query
   if (record) recordState({ q: query }, 'push')
   currentPath = null
@@ -535,10 +538,10 @@ async function runSearch(q: string, record = true) {
   resultsEl.replaceChildren(el('div', 'loading', 'Searching…'))
   try {
     const res = await api<SearchResponse>(
-      `/api/v1/search?q=${qs(query)}&limit=500${snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''}`,
+      `/api/v1/search?q=${qs(query)}&limit=100&offset=0${snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''}`,
     )
     if (epoch !== viewEpoch) return
-    renderResults(res)
+    renderResults(res, false)
   } catch (e) {
     if (epoch !== viewEpoch) return
     if (isSnapshotError(e)) {
@@ -549,19 +552,52 @@ async function runSearch(q: string, record = true) {
   }
 }
 
+let searchQuery = ''
+let searchOffset = 0
+let searchShown = 0
+let searchLoading = false
+
+async function loadMoreSearch() {
+  if (!searchQuery || searchLoading || !snapshotId) return
+  const epoch = viewEpoch
+  searchLoading = true
+  try {
+    const res = await api<SearchResponse>(
+      `/api/v1/search?q=${qs(searchQuery)}&limit=100&offset=${searchOffset}${snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''}`,
+    )
+    if (epoch !== viewEpoch) return
+    renderResults(res, true)
+  } catch (e) {
+    if (epoch !== viewEpoch) return
+    if (isSnapshotError(e)) {
+      showSnapshotError(e)
+      return
+    }
+    resultsEl.appendChild(el('div', 'error', String(e)))
+  } finally {
+    searchLoading = false
+  }
+}
+
 function doSearch() {
   const q = searchInput.value.trim()
   if (q) void runSearch(q, true)
 }
 
-function renderResults(res: SearchResponse) {
-  resultsEl.replaceChildren()
-  const meta = el('div', 'meta')
+function renderResults(res: SearchResponse, append: boolean) {
+  if (!append) resultsEl.replaceChildren()
+  const oldMore = resultsEl.querySelector('.search-more')
+  if (oldMore) oldMore.remove()
+  searchShown += res.hits.length
+  let meta = resultsEl.querySelector('.meta') as HTMLElement | null
+  if (!meta || !append) {
+    meta = el('div', 'meta')
+    resultsEl.insertBefore(meta, resultsEl.firstChild)
+  }
   meta.textContent =
-    `${res.hits.length} hits · ${res.candidate_files} candidates, ${res.scanned_files} scanned` +
+    `${searchShown} shown · ${res.candidate_files} candidates, ${res.scanned_files} scanned` +
     `${res.full_scan ? ' (full scan)' : ''}${res.truncated ? ' (truncated)' : ''}` +
-    `${res.complete ? '' : ' · incomplete'} · ${res.snapshot_id}`
-  resultsEl.appendChild(meta)
+    `${res.complete ? '' : ' · more available'} · ${res.snapshot_id}`
 
   const groups = new Map<string, SearchHit[]>()
   for (const h of res.hits) {
@@ -582,8 +618,14 @@ function renderResults(res: SearchResponse) {
     }
     resultsEl.appendChild(group)
   }
-  if (res.hits.length === 0) {
+  if (res.hits.length === 0 && searchShown === 0) {
     resultsEl.appendChild(el('div', 'loading', 'No matches.'))
+  }
+  searchOffset = res.next_offset ?? searchOffset + res.hits.length
+  if (!res.complete && res.next_offset != null) {
+    const more = el('button', 'file-link search-more', 'Load more')
+    more.onclick = () => void loadMoreSearch()
+    resultsEl.appendChild(more)
   }
 }
 
