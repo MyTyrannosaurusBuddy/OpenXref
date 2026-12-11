@@ -429,10 +429,14 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
   - 指纹不匹配 → 不导入该文档（保留 L1）；`strict` 下整个导入失败且不发布。
   - 文档未被 manifest 覆盖 → 不授予 `exact`；`strict` 失败，非 strict 以 `heuristic` 导入。
   - 显式指定的 manifest 缺失/不可读/格式错 → 失败；默认路径不存在才走无证据路径。
-  - 无 manifest → 一律 `heuristic`。**breaking correction**：`--trusted-indexer` 单独不再
-    产生 `exact`（旧行为有意修正）。
+  - 无 manifest → 每个导入文档计入 `unverified`；`strict` 整体失败且不发布；非 strict 以
+    `heuristic` 导入。**breaking correction**：`--trusted-indexer` 单独不再产生 `exact`
+    （旧行为有意修正）。
   报告区分 `matched/mismatched/unverified`，并记录 manifest 来源与 revision 审计值；
-  revision 不参与置信度判定。manifest 校验路径规范化、64 位 hex、重复键与 16 MiB 上限。
+  generation manifest 的 `import` 写入 `trusted_indexer`、`manifest_source`、
+  `manifest_revision`、`matched/mismatched/unverified` 与 `exact_documents`（仅
+  trusted 且匹配的文档）。revision 不参与置信度判定。manifest 校验路径规范化、64 位 hex、
+  重复键与 16 MiB 上限。
 - **真实 SCIP 索引验证**：本机没有 scip-java/scip-clang，**未验证**；当前仅用手工
   fixture 与单元/端到端测试。
 - **分片**：按顶层目录/仓库分片与 fan-out 属 M6；M1 单 shard。

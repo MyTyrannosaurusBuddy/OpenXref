@@ -434,7 +434,7 @@ async fn external_target_is_visible_over_http() {
         index_dir: idx.path().to_path_buf(),
         scip_path,
         origin: "scip:test".into(),
-        strict: true,
+        strict: false,
         trusted: false,
         source_manifest: None,
     })

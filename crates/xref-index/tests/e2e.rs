@@ -1523,7 +1523,7 @@ fn scip_local_keys_do_not_collide_across_project_roots() {
             index_dir: idx.path().to_path_buf(),
             scip_path,
             origin: format!("scip:{project}"),
-            strict: true,
+            strict: false,
             trusted: false,
             source_manifest: None,
         })
@@ -1886,6 +1886,21 @@ fn scip_source_manifest_controls_confidence() {
     assert_eq!(r.manifest_source, "default");
     assert_eq!(r.revision.as_deref(), Some("rev-1"));
     assert_eq!(ref_confidence(), "exact");
+
+    // The published generation records the source audit values, and does not
+    // confuse the trust switch with an exact result.
+    let gen_dir = idx.path().join("generations").join(&r.generation);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(gen_dir.join("manifest.json")).unwrap()).unwrap();
+    let import = &manifest["import"];
+    assert_eq!(import["trusted_indexer"], true);
+    assert_eq!(import["manifest_source"], "default");
+    assert_eq!(import["manifest_revision"], "rev-1");
+    assert_eq!(import["matched"], 1);
+    assert_eq!(import["mismatched"], 0);
+    assert_eq!(import["unverified"], 0);
+    assert_eq!(import["exact_documents"], 1);
+    assert!(import.get("trusted_exact").is_none());
 }
 
 #[test]
@@ -1909,6 +1924,10 @@ fn scip_source_manifest_strict_and_missing_are_rejected() {
         })
     };
     let before = current();
+
+    // Strict without any manifest: unverified documents fail the import.
+    assert!(import(true, None).is_err());
+    assert_eq!(current(), before);
 
     // Strict + mismatching fingerprint: the whole import fails, nothing is
     // published.
@@ -1956,7 +1975,11 @@ fn scip_trusted_without_manifest_stays_heuristic() {
     })
     .unwrap();
     assert_eq!(r.manifest_source, "none");
-    assert_eq!((r.covered, r.matched, r.unverified), (1, 0, 0));
+    assert_eq!(
+        (r.covered, r.matched, r.unverified),
+        (1, 0, 1),
+        "no manifest means every imported document is unverified"
+    );
 
     let s = Searcher::open(root.path(), idx.path()).unwrap();
     let conf: String = s
@@ -2077,7 +2100,7 @@ fn scip_import_maps_documents_through_project_root() {
         index_dir: idx.path().to_path_buf(),
         scip_path,
         origin: "scip:test".into(),
-        strict: true,
+        strict: false,
         trusted: false,
         source_manifest: None,
     })

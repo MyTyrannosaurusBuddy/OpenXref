@@ -1360,7 +1360,16 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
             // Confidence is evidence-driven: `trusted` alone never grants
             // `exact`, and a mismatching fingerprint is not imported at all.
             let confidence = match &source_manifest {
-                None => "heuristic",
+                None => {
+                    // No evidence at all: every document is unverified, and a
+                    // strict import refuses to publish anything.
+                    unverified += 1;
+                    anyhow::ensure!(
+                        !opts.strict,
+                        "source manifest missing: strict import requires source fingerprints for {path}"
+                    );
+                    "heuristic"
+                }
                 Some(m) => match m.document_hash(&path) {
                     Some(expected) if expected.eq_ignore_ascii_case(&meta.hash) => {
                         matched += 1;
@@ -1417,8 +1426,16 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         "covered": covered,
         "skipped": skipped,
         "external_symbols": meta.external_symbols,
-        // ToolInfo alone does not prove compiler-grade precision.
-        "trusted_exact": opts.trusted,
+        // Trust in the indexer is not the same as proven precision: keep it
+        // separate from the source-evidence counters.
+        "trusted_indexer": opts.trusted,
+        "manifest_source": manifest_source,
+        "manifest_revision": revision,
+        "matched": matched,
+        "mismatched": mismatched,
+        "unverified": unverified,
+        // Only documents that were both trusted and fingerprint-matched.
+        "exact_documents": if opts.trusted { matched } else { 0 },
     });
 
     {
