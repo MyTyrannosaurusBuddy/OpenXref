@@ -1138,12 +1138,9 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE refs SET
-               resolution_status =
-                 (SELECT status FROM resolution_plan p WHERE p.ref_id=refs.id AND p.rank=0),
-               candidate_count =
-                 (SELECT candidate_count FROM resolution_plan p WHERE p.ref_id=refs.id AND p.rank=0),
-               candidates_truncated =
-                 (SELECT truncated FROM resolution_plan p WHERE p.ref_id=refs.id AND p.rank=0)
+               (resolution_status, candidate_count, candidates_truncated) =
+                 (SELECT status, candidate_count, truncated
+                  FROM resolution_plan p WHERE p.ref_id=refs.id AND p.rank=0)
              WHERE id IN (SELECT ref_id FROM resolution_plan WHERE rank=0)",
             [],
         )?;

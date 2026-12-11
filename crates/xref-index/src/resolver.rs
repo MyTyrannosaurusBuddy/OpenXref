@@ -408,7 +408,13 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     mark!("refs", t_refs);
     let t_apply = std::time::Instant::now();
     store.insert_resolution_plan(&updates)?;
-    if std::env::var_os("XREF_TIMING").is_some() { eprintln!("[timing]   bucket.index_total={:?} refs_total={:?}", d_index, t_refs.elapsed()); }
+    if std::env::var_os("XREF_TIMING").is_some() {
+        eprintln!(
+            "[timing]   bucket.index_total={:?} refs_total={:?}",
+            d_index,
+            t_refs.elapsed()
+        );
+    }
     store.finalize_resolution_plan()?;
     store.drop_refs_name_index()?;
     resolutions_total += updates.len();
@@ -896,5 +902,3 @@ mod tests {
         assert_eq!(rep.unresolved, 1);
     }
 }
-
-
