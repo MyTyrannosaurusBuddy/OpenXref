@@ -1536,6 +1536,30 @@ fn noop_requires_identical_inputs() {
 }
 
 #[test]
+fn index_manifest_records_builder_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a;\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let manifest = current_manifest(idx.path());
+    assert_eq!(
+        manifest["builder"]["index_format"].as_u64(),
+        Some(xref_index::pipeline::INDEX_FORMAT as u64)
+    );
+    assert!(manifest["builder"]["commit"].as_str().is_some());
+    assert!(manifest["builder"]["dirty"].as_str().is_some());
+}
+
+#[test]
+fn build_info_is_explicit_about_unknown_metadata() {
+    let info = xref_index::build_info();
+    assert!(!info.version.is_empty());
+    assert!(!info.commit.is_empty());
+    assert!(matches!(info.dirty, "true" | "false" | "unknown"));
+    assert_eq!(info.index_format, xref_index::pipeline::INDEX_FORMAT);
+}
+
+#[test]
 fn noop_requires_current_semantic_versions() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

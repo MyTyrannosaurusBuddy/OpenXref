@@ -21,7 +21,10 @@
 ## 2. `GET /api/v1/stats`
 
 返回 `snapshot_id`、`generation`、`files`、`indexed_files`、`symbols`、
-`refs`、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过的 SCIP 文档）。
+`refs`、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过的 SCIP 文档）以及
+`build`（`version`、完整 `commit`、`dirty`/`unknown`、`index_format`）。
+`build.commit` 来自构建时 git 或显式 `OPENXREF_BUILD_COMMIT`；无法取得时显式
+为 `unknown`，不会伪造 SHA。
 
 ## 3. `GET /api/v1/search`
 

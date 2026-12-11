@@ -49,6 +49,16 @@ macro_rules! mark {
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
 pub const INDEX_FORMAT: u32 = 18;
 
+fn build_info_json() -> serde_json::Value {
+    let b = crate::build_info();
+    serde_json::json!({
+        "version": b.version,
+        "commit": b.commit,
+        "dirty": b.dirty,
+        "index_format": b.index_format,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
     pub root: PathBuf,
@@ -921,6 +931,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
 
     let mut manifest = serde_json::json!({
         "format": INDEX_FORMAT,
+        "builder": build_info_json(),
         "generation": &gen_id,
         "created_ms": now_ms(),
         "extractor_version": crate::facts::EXTRACTOR_VERSION,
@@ -2263,6 +2274,7 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     manifest["generation"] = serde_json::json!(&gen_id);
     manifest["created_ms"] = serde_json::json!(now_ms());
     manifest["format"] = serde_json::json!(INDEX_FORMAT);
+    manifest["builder"] = build_info_json();
 
     // Multiple origins coexist: keep the parent's contexts and add/replace
     // only this import's context.

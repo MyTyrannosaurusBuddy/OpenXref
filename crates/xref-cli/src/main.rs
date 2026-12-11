@@ -45,6 +45,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Print build provenance (source commit, dirty state, index format).
+    BuildInfo,
     /// Build a full index snapshot for a source tree.
     Index {
         /// Source tree to index.
@@ -125,6 +127,13 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::BuildInfo => {
+            let b = xref_index::build_info();
+            println!("version: {}", b.version);
+            println!("commit: {}", b.commit);
+            println!("dirty: {}", b.dirty);
+            println!("index_format: {}", b.index_format);
+        }
         Cmd::Index {
             root,
             out,

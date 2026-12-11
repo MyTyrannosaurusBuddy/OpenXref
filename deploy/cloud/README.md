@@ -1,6 +1,6 @@
 # OpenXref on the compute cloud
 
-Paths used on `10.227.192.155`:
+Paths used on the compute host:
 
 ```
 ~/openxref/
@@ -37,7 +37,37 @@ binary until the new index has published `CURRENT`.
 
 File parsing is parallel through Rayon. The SQLite writer and the reference
 resolver are serial. `RAYON_NUM_THREADS` is the only thread knob; the index
-script defaults to 128 on this 256-core host.
+script defaults to 4 on the shared XNU host (override only with measurements).
+
+## Build provenance and verification
+
+Every artifact should be attributable to a source commit without trusting a
+hand-written note:
+
+```bash
+# Rust binary: package version, full source commit, dirty/unknown, format
+bin/xref build-info
+
+# HTTP backend identity and compatibility
+curl -fsS http://127.0.0.1:7891/api/v1/stats | python3 -m json.tool | grep -A5 '"build"'
+
+# Binary and web content hashes + index generation/format
+deploy/cloud/write-manifest.sh
+cat deploy/artifact-manifest.json
+```
+
+`build-info` prints `commit: unknown` when the source bundle had no git
+metadata and no `OPENXREF_BUILD_COMMIT`/`OPENXREF_BUILD_DIRTY` was supplied;
+it never fabricates a SHA. The web bundle exposes
+`<html data-openxref-build="...">`, a `meta[name=openxref-build]` tag, and the
+`build <id>` suffix in the stats line. Index `manifest.json` records a
+`builder` object (version/commit/dirty/index_format), separate from the
+source tree revision.
+
+The artifact manifest may legitimately contain different source commits for
+the Rust binary and the web bundle; verify that the index format is
+compatible and smoke-test each component rather than treating a mixed
+version as a single-commit release.
 
 ## Read-only source
 

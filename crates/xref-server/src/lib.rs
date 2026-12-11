@@ -849,9 +849,16 @@ fn v1_stats_in(searcher: &Searcher, p: V1Stats) -> Result<Json<Value>, ApiError>
         .iter()
         .map(|(o, s, c)| json!({ "origin": o, "state": s, "count": c }))
         .collect();
+    let build = xref_index::build_info();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "generation": searcher.generation(),
+        "build": {
+            "version": build.version,
+            "commit": build.commit,
+            "dirty": build.dirty,
+            "index_format": build.index_format,
+        },
         "files": files,
         "symbols": symbols,
         "refs": refs,

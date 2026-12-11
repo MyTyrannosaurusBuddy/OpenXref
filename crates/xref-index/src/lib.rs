@@ -14,3 +14,22 @@ pub use search::{
     byte_to_utf16_position, utf16_to_byte_col, QueryError, SearchHit, SearchOutcome, Searcher,
 };
 pub use store::Store;
+
+/// Build provenance baked in by `build.rs`. `unknown` is explicit when git
+/// metadata was unavailable; it is never a fabricated SHA.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildInfo {
+    pub version: &'static str,
+    pub commit: &'static str,
+    pub dirty: &'static str,
+    pub index_format: u32,
+}
+
+pub fn build_info() -> BuildInfo {
+    BuildInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        commit: env!("OPENXREF_GIT_COMMIT"),
+        dirty: env!("OPENXREF_GIT_DIRTY"),
+        index_format: pipeline::INDEX_FORMAT,
+    }
+}
