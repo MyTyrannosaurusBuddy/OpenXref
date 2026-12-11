@@ -112,23 +112,29 @@ fn main() -> Result<()> {
             opts.parse_chunk = parse_chunk;
             opts.ref_batch = ref_batch;
             let r = build_index(&opts)?;
-            println!("generation: {}", r.generation);
-            println!(
-                "files:      {} ({} parsed, {} skipped)",
-                r.files, r.parsed_files, r.skipped_files
-            );
-            println!("symbols:    {}", r.symbols);
-            println!(
-                "refs:       {} ({} resolved, {} ambiguous, {} unresolved)",
-                r.refs, r.resolve.resolved, r.resolve.ambiguous, r.resolve.unresolved
-            );
-            println!("includes:   {}", r.includes);
-            println!(
-                "facts:      {} hits, {} misses",
-                r.facts.hits, r.facts.misses
-            );
-            println!("trigram:    {:.1} MB", r.trigram_bytes as f64 / 1e6);
-            println!("elapsed:    {} ms", r.elapsed_ms);
+            if r.noop {
+                println!("generation: {} (noop, not published)", r.generation);
+                println!("noop:       true (inputs and semantic versions unchanged)");
+                println!("elapsed:    {} ms", r.elapsed_ms);
+            } else {
+                println!("generation: {}", r.generation);
+                println!(
+                    "files:      {} ({} parsed, {} skipped)",
+                    r.files, r.parsed_files, r.skipped_files
+                );
+                println!("symbols:    {}", r.symbols);
+                println!(
+                    "refs:       {} ({} resolved, {} ambiguous, {} unresolved)",
+                    r.refs, r.resolve.resolved, r.resolve.ambiguous, r.resolve.unresolved
+                );
+                println!("includes:   {}", r.includes);
+                println!(
+                    "facts:      {} hits, {} misses",
+                    r.facts.hits, r.facts.misses
+                );
+                println!("trigram:    {:.1} MB", r.trigram_bytes as f64 / 1e6);
+                println!("elapsed:    {} ms", r.elapsed_ms);
+            }
         }
         Cmd::Search {
             query,

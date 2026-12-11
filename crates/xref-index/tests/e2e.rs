@@ -936,12 +936,16 @@ fn facts_cache_reuses_unchanged_files() {
     assert_eq!(first.facts.hits, 0);
     assert_eq!(first.facts.misses, 2);
 
+    // Change only b.py: a.c is served from the facts cache. (A fully
+    // unchanged build now takes the no-op path and parses nothing.)
+    write(root.path(), "b.py", "def b():\n    return 2\n");
     let second = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
-    assert_eq!(second.facts.hits, 2);
-    assert_eq!(second.facts.misses, 0);
-    assert_eq!(second.symbols, first.symbols);
+    assert!(!second.noop);
+    assert_eq!(second.facts.hits, 1);
+    assert_eq!(second.facts.misses, 1);
+    assert!(second.symbols > 0);
 
-    // One changed file: only that file is re-parsed.
+    // Change a.c too: still one hit, one miss.
     write(root.path(), "a.c", "int a(void) { return 1; }\n");
     let third = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
     assert_eq!(third.facts.hits, 1);
@@ -953,6 +957,7 @@ fn corrupt_facts_fall_back_to_parsing() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
     write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    write(root.path(), "b.c", "int b(void) { return 0; }\n");
     build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
     for entry in walkdir::WalkDir::new(idx.path().join("facts"))
         .into_iter()
@@ -961,9 +966,13 @@ fn corrupt_facts_fall_back_to_parsing() {
     {
         std::fs::write(entry.path(), b"garbage").unwrap();
     }
+    // A changed file forces a real build; a.c's corrupt cache entry must be
+    // a miss, not silently reused.
+    write(root.path(), "b.c", "int b(void) { return 1; }\n");
     let again = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!again.noop);
     assert_eq!(again.facts.hits, 0);
-    assert_eq!(again.facts.misses, 1);
+    assert_eq!(again.facts.misses, 2);
     assert!(again.symbols > 0);
 }
 
@@ -1415,6 +1424,188 @@ fn unchanged_rebuild_writes_no_empty_delta() {
     // The snapshot still serves the content.
     let s = Searcher::open(root.path(), idx.path()).unwrap();
     assert_eq!(s.search(&parse_query("needle"), 10).unwrap().hits.len(), 1);
+}
+
+#[test]
+fn repeated_unchanged_builds_publish_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int f(void) { return 0; }\n");
+    write(root.path(), "b.py", "x = 1\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let generation = current.trim().to_string();
+    let generations = idx.path().join("generations");
+    let count = fs::read_dir(&generations).unwrap().count();
+    let manifest_path = generations.join(&generation).join("manifest.json");
+    let manifest_before = fs::read(&manifest_path).unwrap();
+
+    for _ in 0..100 {
+        let r = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        assert!(r.noop, "an unchanged build must take the no-op path");
+        assert_eq!(r.generation, generation);
+        assert_eq!(r.parsed_files, 0);
+        assert_eq!(r.symbols, 0);
+        assert_eq!(r.refs, 0);
+    }
+
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        current,
+        "CURRENT must not change"
+    );
+    assert_eq!(
+        fs::read_dir(&generations).unwrap().count(),
+        count,
+        "no generation directory may be added"
+    );
+    assert_eq!(
+        fs::read(&manifest_path).unwrap(),
+        manifest_before,
+        "the manifest must not be rewritten"
+    );
+    // The untouched index still serves its content.
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(s.search(&parse_query("f"), 10).unwrap().hits.len(), 1);
+}
+
+#[test]
+fn noop_requires_identical_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int f(void) { return 0; }\n");
+    write(root.path(), "b.c", "int g(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(
+        build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+
+    // Content change.
+    write(root.path(), "a.c", "int f(void) { return 1; }\n");
+    assert!(
+        !build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+    assert!(
+        build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+
+    // New file.
+    write(root.path(), "c.c", "int h(void) { return 0; }\n");
+    assert!(
+        !build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+    assert!(
+        build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+
+    // Deleted file.
+    fs::remove_file(root.path().join("c.c")).unwrap();
+    assert!(
+        !build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+    assert!(
+        build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+
+    // Rename (same bytes, different path).
+    fs::rename(root.path().join("a.c"), root.path().join("d.c")).unwrap();
+    assert!(
+        !build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+    assert!(
+        build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+}
+
+#[test]
+fn noop_requires_current_semantic_versions() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int f(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let manifest_path = idx
+        .path()
+        .join("generations")
+        .join(current.trim())
+        .join("manifest.json");
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    v["extractor_version"] = serde_json::json!(1);
+    fs::write(&manifest_path, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    // Old extraction semantics: a full rebuild, then no-op again.
+    assert!(
+        !build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+    assert!(
+        build_index(&IndexOptions::new(root.path(), idx.path()))
+            .unwrap()
+            .noop
+    );
+    assert_eq!(
+        current_manifest(idx.path())["extractor_version"],
+        serde_json::json!(xref_index::facts::EXTRACTOR_VERSION)
+    );
+}
+
+#[test]
+fn missing_parent_content_pack_forces_a_full_rebuild() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int f(void) { return 0; }\n");
+    write(root.path(), "b.c", "int g(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let generation = current.trim().to_string();
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(&generation)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let default = manifest["content"]["default"].as_str().unwrap().to_string();
+    fs::remove_file(
+        idx.path()
+            .join("generations")
+            .join(&generation)
+            .join(default),
+    )
+    .unwrap();
+
+    // Capture must drop the parent before reusing its ranges, rebuild from
+    // scratch, and leave a usable index (not a failed build).
+    let r = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!r.noop);
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(s.search(&parse_query("f"), 10).unwrap().hits.len(), 1);
+    assert_eq!(s.search(&parse_query("g"), 10).unwrap().hits.len(), 1);
 }
 
 #[test]

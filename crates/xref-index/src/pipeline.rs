@@ -75,6 +75,9 @@ impl IndexOptions {
 
 #[derive(Debug, Clone)]
 pub struct IndexReport {
+    /// True when inputs and semantic versions matched the parent exactly:
+    /// no generation was created or published.
+    pub noop: bool,
     pub generation: String,
     pub files: usize,
     pub parsed_files: usize,
@@ -136,6 +139,9 @@ struct ParentState {
     sqlite_path: PathBuf,
     /// Previous manifest `import` block, when the parent had SCIP facts.
     import: Option<serde_json::Value>,
+    /// Semantic versions recorded by the parent build.
+    extractor_version: Option<u64>,
+    facts_schema_version: Option<u64>,
     segments: Vec<serde_json::Value>,
     doc_states: HashMap<u32, crate::segments::DocState>,
     /// path -> previous file facts (hash, id, content location)
@@ -148,6 +154,8 @@ struct ParentState {
 struct ParentFile {
     hash: String,
     doc_id: u32,
+    lang: String,
+    repo: Option<String>,
     pack: String,
     offset: u64,
     length: u64,
@@ -215,9 +223,19 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         }
     }
 
-    let gen_id = format!("gen-{}", now_ms());
-    let gen_dir = opts.out_dir.join("generations").join(&gen_id);
-    fs::create_dir_all(&gen_dir).with_context(|| format!("create {}", gen_dir.display()))?;
+    // A content pack referenced by the parent must exist before any range is
+    // reused; otherwise capture would point at missing bytes and finish would
+    // fail. Drop the parent and rebuild everything instead.
+    if let Some(p) = &parent {
+        if !parent_content_packs_exist(&opts.out_dir, p) {
+            if std::env::var_os("XREF_TIMING").is_some() {
+                eprintln!("[timing]   parent discarded: referenced content pack is missing");
+            }
+            parent = None;
+        }
+    }
+
+    let (gen_id, gen_dir) = create_generation_dir(&opts.out_dir)?;
 
     // 2. Capture each file exactly once into the immutable content pack.
     let content_name = "content.bin";
@@ -267,6 +285,29 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         parent,
         started,
     } = tree;
+    // True no-op: identical inputs and semantic versions. Nothing is parsed,
+    // stored or published; the staging directory just created by capture is
+    // removed before any file in it is opened. L2 facts stay valid because
+    // CURRENT does not move.
+    if let Some(p) = &parent {
+        if is_noop(&out_dir, p, &inputs) {
+            let _ = fs::remove_dir_all(&gen_dir);
+            return Ok(IndexReport {
+                noop: true,
+                generation: p.generation.clone(),
+                files: inputs.len(),
+                parsed_files: 0,
+                skipped_files: discovered_count.saturating_sub(inputs.len()),
+                symbols: 0,
+                refs: 0,
+                includes: 0,
+                resolve: resolver::ResolveReport::default(),
+                facts: FactsStats::default(),
+                elapsed_ms: started.elapsed().as_millis(),
+                trigram_bytes: 0,
+            });
+        }
+    }
     let content_path = gen_dir.join(content_name);
     let content_file = fs::File::open(&content_path)?;
     let content_bytes = content_file.metadata()?.len();
@@ -882,6 +923,8 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         "format": INDEX_FORMAT,
         "generation": &gen_id,
         "created_ms": now_ms(),
+        "extractor_version": crate::facts::EXTRACTOR_VERSION,
+        "facts_schema_version": crate::facts::FACTS_SCHEMA_VERSION,
         "root": root.display().to_string(),
         "files": files,
         "symbols": symbols,
@@ -911,6 +954,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     let elapsed_ms = started.elapsed().as_millis();
     mark!("publish", t);
     Ok(IndexReport {
+        noop: false,
         generation: gen_id,
         files: inputs.len(),
         parsed_files,
@@ -1037,7 +1081,7 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
     let store = Store::open(&gen_dir.join("index.sqlite"))?;
     let mut files: HashMap<String, ParentFile> = HashMap::new();
     let mut stmt = store.conn().prepare(
-        "SELECT path, hash, doc_id, content_pack, content_offset, content_length FROM files",
+        "SELECT path, hash, doc_id, content_pack, content_offset, content_length, lang, repo FROM files",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -1048,6 +1092,8 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
                 pack: r.get(3)?,
                 offset: r.get::<_, i64>(4)? as u64,
                 length: r.get::<_, i64>(5)? as u64,
+                lang: r.get(6)?,
+                repo: r.get(7)?,
             },
         ))
     })?;
@@ -1068,6 +1114,10 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
         generation: current.clone(),
         sqlite_path: gen_dir.join("index.sqlite"),
         import: manifest.get("import").cloned(),
+        extractor_version: manifest.get("extractor_version").and_then(|v| v.as_u64()),
+        facts_schema_version: manifest
+            .get("facts_schema_version")
+            .and_then(|v| v.as_u64()),
         segments,
         doc_states,
         files,
@@ -1559,6 +1609,96 @@ fn inherit_l2(
             "sources": sources,
         }),
     }))
+}
+
+/// Create a brand-new generation directory. The name is unique: on a
+/// millisecond collision a suffix is appended. Because `create_dir` succeeds
+/// only when this process created the directory, the caller may safely remove
+/// it later (staging ownership).
+fn create_generation_dir(out_dir: &Path) -> Result<(String, PathBuf)> {
+    let generations = out_dir.join("generations");
+    fs::create_dir_all(&generations)
+        .with_context(|| format!("create {}", generations.display()))?;
+    for attempt in 0..1000u32 {
+        let stamp = now_ms();
+        let id = if attempt == 0 {
+            format!("gen-{stamp}")
+        } else {
+            format!("gen-{stamp}-{attempt}")
+        };
+        let dir = generations.join(&id);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((id, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", dir.display())),
+        }
+    }
+    anyhow::bail!("could not allocate a unique generation directory")
+}
+
+/// Every content pack referenced by the parent still exists on disk.
+fn parent_content_packs_exist(out_dir: &Path, parent: &ParentState) -> bool {
+    parent.content_packs.iter().all(|p| {
+        let gen = p["generation"].as_str().unwrap_or_default();
+        let file = p["file"].as_str().unwrap_or_default();
+        crate::segments::is_safe_component(gen)
+            && crate::segments::is_safe_component(file)
+            && out_dir.join("generations").join(gen).join(file).is_file()
+    })
+}
+
+/// Every parent file range fits inside its content pack, so a no-op does not
+/// bless a truncated or corrupted pack.
+fn parent_ranges_valid(out_dir: &Path, parent: &ParentState) -> bool {
+    let mut pack_paths: HashMap<&str, PathBuf> = HashMap::new();
+    for p in &parent.content_packs {
+        let (Some(id), Some(gen), Some(file)) = (
+            p["id"].as_str(),
+            p["generation"].as_str(),
+            p["file"].as_str(),
+        ) else {
+            return false;
+        };
+        if !crate::segments::is_safe_component(gen) || !crate::segments::is_safe_component(file) {
+            return false;
+        }
+        pack_paths.insert(id, out_dir.join("generations").join(gen).join(file));
+    }
+    for pf in parent.files.values() {
+        if pf.length == 0 {
+            continue;
+        }
+        let Some(path) = pack_paths.get(pf.pack.as_str()) else {
+            return false;
+        };
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if pf.offset.saturating_add(pf.length) > meta.len() {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when the captured inputs are exactly the parent's files (path, hash,
+/// language and repo), the semantic versions agree, and the parent's content
+/// ranges are structurally sound. DocID consistency is validated earlier in
+/// capture.
+fn is_noop(out_dir: &Path, parent: &ParentState, inputs: &[FileInput]) -> bool {
+    if parent.extractor_version != Some(crate::facts::EXTRACTOR_VERSION as u64)
+        || parent.facts_schema_version != Some(crate::facts::FACTS_SCHEMA_VERSION as u64)
+        || parent.files.len() != inputs.len()
+        || !parent_ranges_valid(out_dir, parent)
+    {
+        return false;
+    }
+    inputs.iter().all(|i| {
+        parent
+            .files
+            .get(&i.rel)
+            .is_some_and(|pf| pf.hash == i.hash && pf.lang == i.lang.name() && pf.repo == i.repo)
+    })
 }
 
 fn opt_text(v: Option<String>) -> rusqlite::types::Value {
@@ -2266,6 +2406,17 @@ mod tests {
                 .open(&p)
                 .unwrap();
             assert!(read_discovered(&p, u64::MAX).is_err());
+        }
+    }
+
+    #[test]
+    fn generation_dirs_are_unique_and_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let (id, path) = create_generation_dir(dir.path()).unwrap();
+            assert!(ids.insert(id.clone()), "duplicate generation id {id}");
+            assert!(path.is_dir(), "generation dir must be created new");
         }
     }
 

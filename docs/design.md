@@ -419,6 +419,12 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 - 撤回“1000 文件 <2s”的指标：在明确是否包含发现、全局重解析和发布之前不再承诺。
 - **跨代 content pack 复用**：unchanged 文件引用父代不可变 pack；manifest 的
   `content.packs` 聚合所有仍被引用的 pack。旧代在 M4 不回收（GC 属 M6）。
+- **真正 no-op 快速路径**：capture 完成后，若输入与父代逐文件一致（path/hash/lang/repo、
+  无增删改/rename）、父代 content pack 存在且所有 range 合法、且 manifest 记录的
+  `extractor_version`/`facts_schema_version` 与当前一致，则直接返回父代 generation：
+  不 parse/store/resolve，不写 segment/manifest，不动 CURRENT。staging generation 目录
+  由 `create_dir` 保证本次新建，no-op 时安全删除；manifest 不重写。报告显式
+  `noop=true`，统计不伪造。旧代缺版本字段时先正常重建一次，之后可 no-op。
 - **服务语义**：发布后**重启可见**（`CURRENT` 指针），不做热切换；后续若需要热切换另行设计。
 - **格式**：`INDEX_FORMAT=15`（M4 历史版本为 7；不兼容的旧索引在打开时明确拒绝并提示重建）。SQLite 使用 8 KiB 页（`page_size=8192`）。
 - **性能记录**：`tools/bench-incremental.ps1` 分项记录 discover/capture/parse/store/
