@@ -1420,7 +1420,9 @@ impl Store {
                 any_unsupported = true;
             }
             truncated |= m.candidates_truncated;
-            let targets = self.targets_for_ref(m.id, origin)?;
+            // The location must come from the origin that supplied this
+            // occurrence, not from the request's global origin selector.
+            let targets = self.targets_for_ref(m.id, Some(m.origin.as_str()))?;
             if m.status == STATUS_RESOLVED {
                 if let Some(first) = targets.first() {
                     resolved_primaries.insert(first.symbol_id);
@@ -2748,30 +2750,45 @@ mod tests {
                 params![sym, b_fid],
             )
             .unwrap();
-        let ref_id = s
-            .insert_ref(
-                use_fid,
-                0,
-                3,
-                1,
-                1,
-                1,
-                4,
-                "foo",
-                "function",
-                None,
-                STATUS_RESOLVED,
-            )
+        for origin in ["ctx-a", "ctx-b"] {
+            let ref_id = s
+                .insert_ref(
+                    use_fid,
+                    0,
+                    3,
+                    1,
+                    1,
+                    1,
+                    4,
+                    "foo",
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            s.apply_resolutions(&[Resolution {
+                ref_id,
+                symbol_id: sym,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            }])
             .unwrap();
-        s.apply_resolutions(&[Resolution {
-            ref_id,
-            symbol_id: sym,
-            rank: 0,
-            status: STATUS_RESOLVED,
-            candidate_count: Some(1),
-            truncated: false,
-        }])
-        .unwrap();
+            s.conn()
+                .execute(
+                    "UPDATE refs SET origin=?1 WHERE id=?2",
+                    params![origin, ref_id],
+                )
+                .unwrap();
+            s.conn()
+                .execute(
+                    "INSERT INTO document_coverage(file_id,origin,state)
+                     VALUES(?1,?2,'covered')",
+                    params![use_fid, origin],
+                )
+                .unwrap();
+        }
 
         let a = s.xref_at_with_origin(use_fid, 1, 1, Some("ctx-a")).unwrap();
         assert_eq!(a.targets[0].location.as_ref().unwrap().path, "a.c");

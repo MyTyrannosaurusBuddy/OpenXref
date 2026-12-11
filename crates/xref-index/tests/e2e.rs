@@ -2432,16 +2432,16 @@ fn scip_reimport_replaces_the_origin_document_set() {
         )
         .unwrap();
     assert_eq!(a_covered, 1);
-    let b_conf: String = s
+    let b_symbols: i64 = s
         .store()
         .conn()
         .query_row(
-            "SELECT confidence FROM symbols WHERE scheme='scip' AND key='cxx . b.c/ bar#'",
+            "SELECT COUNT(*) FROM symbols WHERE scheme='scip' AND key='cxx . b.c/ bar#'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(b_conf, "heuristic", "removed exact evidence must downgrade");
+    assert_eq!(b_symbols, 0, "stale descriptor must be reclaimed");
 }
 
 #[test]

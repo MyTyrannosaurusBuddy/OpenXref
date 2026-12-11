@@ -47,7 +47,7 @@ macro_rules! mark {
 }
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 16;
+pub const INDEX_FORMAT: u32 = 17;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -2027,7 +2027,10 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
 
     // `l1` is the internal tree-sitter origin. An import must identify a
     // real analysis context, and an empty origin cannot be audited.
-    let origin = opts.origin.trim();
+    let origin = opts.origin.as_str();
+    if origin.trim() != origin {
+        anyhow::bail!("SCIP origin must not have leading or trailing whitespace");
+    }
     if origin.is_empty() || origin == "l1" {
         anyhow::bail!("SCIP origin must be non-empty and must not be reserved name `l1`");
     }
@@ -2216,11 +2219,20 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     // On error the staged generation is simply never referenced.
     let meta = result?;
 
-    // Replace may have removed the last exact evidence for a shared symbol.
-    // Derived confidence is recomputed from the surviving locations/targets;
-    // it must never remain exact just because a deleted origin once was exact.
+    // Replace may have removed the last evidence for a symbol. Explicit
+    // external placeholders are roots and stay; real SCIP descriptors with no
+    // location and no ref target are stale and must not accumulate forever.
     {
         let s = store.borrow_mut();
+        s.conn().execute(
+            "DELETE FROM symbols
+             WHERE scheme='scip' AND kind!='external'
+               AND NOT EXISTS (SELECT 1 FROM symbol_locations l
+                                WHERE l.symbol_id=symbols.id)
+               AND NOT EXISTS (SELECT 1 FROM ref_targets t
+                                WHERE t.symbol_id=symbols.id)",
+            [],
+        )?;
         s.conn().execute(
             "UPDATE symbols SET confidence = CASE
                WHEN EXISTS (SELECT 1 FROM symbol_locations l
@@ -2663,6 +2675,13 @@ mod tests {
         };
         let err = import_scip(&opts).unwrap_err().to_string();
         assert!(err.contains("reserved name"), "unexpected error: {err}");
+
+        let opts = ScipImportOptions {
+            origin: " ctx-a ".into(),
+            ..opts
+        };
+        let err = import_scip(&opts).unwrap_err().to_string();
+        assert!(err.contains("whitespace"), "unexpected error: {err}");
     }
 
     #[test]
