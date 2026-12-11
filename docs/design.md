@@ -449,7 +449,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
   由 `create_dir` 保证本次新建，no-op 时安全删除；manifest 不重写。报告显式
   `noop=true`，统计不伪造。旧代缺版本字段时先正常重建一次，之后可 no-op。
 - **服务语义**：发布后**重启可见**（`CURRENT` 指针），不做热切换；后续若需要热切换另行设计。
-- **格式**：`INDEX_FORMAT=16`（M4 历史版本为 7；不兼容的旧索引在打开时明确拒绝并提示重建）。SQLite 使用 8 KiB 页（`page_size=8192`）。
+- **格式**：`INDEX_FORMAT=18`（M4 历史版本为 7；不兼容的旧索引在打开时明确拒绝并提示重建）。SQLite 使用 8 KiB 页（`page_size=8192`）。
 - **性能记录**：`tools/bench-incremental.ps1` 分项记录 discover/capture/parse/store/
   resolve/trigram/publish 以及各代索引体积，只记录不下结论。
 
@@ -487,7 +487,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
     locations；一个 origin 失效不会误撤另一个。
   - generation manifest 的 `import` 记录 `origins` 与逐 origin 的 `contexts`
     （sources/revision）；无法证明来源时保持 unknown，不伪造。
-  - `INDEX_FORMAT=16`（新增 origin/confidence 列），旧索引拒绝重建。
+  - `INDEX_FORMAT=18`（新增 origin/confidence 列），旧索引拒绝重建。
 - **SCIP 源码一致性契约**：SCIP 标准没有统一 revision，`--trusted-indexer` 只表示信任
   索引器，不证明源码版本。导入可选 source manifest（默认 `<scip>.source.json`，或用
   `--source-manifest` 指定）：`{format:1, algorithm:"blake3", revision?, documents:{path:hex}}`，
@@ -638,7 +638,7 @@ API v1（snapshot、0-based UTF-16 坐标、分页）→ M3（已完成）。
 ## 17. trigram posting v2（delta+varint）
 
 - posting 编码：升序去重 doc_id，首值绝对值 + 后续 delta 的 LEB128 varint；表项不变。
-- `TrigramIndex` `VERSION=2`；`INDEX_FORMAT=16`；旧 v1 代打开时明确拒绝并提示重建，无透明迁移。
+- `TrigramIndex` `VERSION=2`；`INDEX_FORMAT=18`；旧 v1 代打开时明确拒绝并提示重建，无透明迁移。
 - **严格失败**：截断、超长 varint、delta 溢出、零 delta、count 不符、未消费字节 → 结构化错误；快照加载时 `validate()` 完整校验一次，绝不返回前缀或静默漏结果。
 - 多代 segment 必须同版本；manifest 标新格式但 segment 为 v1 时放弃父代复用，全量重建并保留旧代。
 - 实验数据（本机 Redis）：segment 10.9MB → 3.9MB；冷启动 open+query 代理测量 189ms → 141ms（含进程启动，非精确分解）。
