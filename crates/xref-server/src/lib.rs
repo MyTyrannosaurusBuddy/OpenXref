@@ -206,6 +206,28 @@ fn file_text<'a>(
 // /api/v1 handlers
 // ---------------------------------------------------------------------------
 
+/// Validated offset for paged endpoints. Clamping silently would repeat a
+/// page: a clamped request returns the same rows and the same next token.
+fn paged_offset(offset: Option<usize>) -> Result<usize, ApiError> {
+    let offset = offset.unwrap_or(0);
+    if offset > MAX_OFFSET {
+        return Err(ApiError::bad_request(format!(
+            "offset {offset} exceeds the server limit of {MAX_OFFSET}"
+        )));
+    }
+    Ok(offset)
+}
+
+/// Next page token, never past the server offset limit: a token beyond it
+/// would be rejected and could never make progress.
+fn next_page(offset: usize, returned: usize, has_more: bool) -> Value {
+    if has_more && offset + returned <= MAX_OFFSET {
+        json!(offset + returned)
+    } else {
+        Value::Null
+    }
+}
+
 #[derive(Deserialize)]
 struct V1Search {
     q: String,
@@ -224,7 +246,7 @@ async fn v1_search(
 fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
-    let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
+    let offset = paged_offset(p.offset)?;
     let query = parse_query(&p.q);
     let out = searcher.search(&query, limit + offset + 1)?;
 
@@ -243,11 +265,7 @@ fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiErro
     }
     // `has_more` is about retained hits; `complete` also covers local caps.
     let has_more = out.hits.len() > offset + hits.len();
-    let next_offset = if has_more {
-        json!(offset + hits.len())
-    } else {
-        Value::Null
-    };
+    let next_offset = next_page(offset, hits.len(), has_more);
     let complete = !out.truncated && !has_more;
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
@@ -423,7 +441,7 @@ async fn v1_symbols(
 fn v1_symbols_in(searcher: &Searcher, p: V1Symbols) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(50).clamp(1, 500);
-    let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
+    let offset = paged_offset(p.offset)?;
     let rows = searcher
         .store()
         .search_symbols(&p.name, limit + offset + 1)?;
@@ -441,11 +459,7 @@ fn v1_symbols_in(searcher: &Searcher, p: V1Symbols) -> Result<Json<Value>, ApiEr
             "end_line": el, "end_character": ec,
         }));
     }
-    let next_offset = if rows.len() > offset + symbols.len() {
-        json!(offset + symbols.len())
-    } else {
-        Value::Null
-    };
+    let next_offset = next_page(offset, symbols.len(), rows.len() > offset + symbols.len());
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         // Each entry is one symbol with its representative location
@@ -473,7 +487,7 @@ async fn v1_refs(
 fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, 1000);
-    let offset = p.offset.unwrap_or(0).min(MAX_OFFSET);
+    let offset = paged_offset(p.offset)?;
     // Bounded in SQL: read limit+1 rows to know whether more remain.
     let page = searcher
         .store()
@@ -495,7 +509,7 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "references": references,
-        "next_offset": if complete { Value::Null } else { json!(offset + references.len()) },
+        "next_offset": next_page(offset, references.len(), !complete),
         "complete": complete,
     })))
 }
@@ -633,5 +647,26 @@ mod tests {
         assert_eq!(effective_workers(10_000, 8), 8);
         assert_eq!(effective_workers(10_000, 10_000), MAX_WORKERS);
         assert_eq!(effective_workers(4, 0), 1);
+    }
+
+    #[test]
+    fn paged_offset_rejects_values_past_the_limit() {
+        assert_eq!(paged_offset(None).ok(), Some(0));
+        assert_eq!(paged_offset(Some(0)).ok(), Some(0));
+        assert_eq!(paged_offset(Some(MAX_OFFSET)).ok(), Some(MAX_OFFSET));
+        // Clamping would silently repeat the last page: reject instead.
+        assert!(paged_offset(Some(MAX_OFFSET + 1)).is_err());
+    }
+
+    #[test]
+    fn next_page_never_exceeds_the_offset_limit() {
+        // Normal pages.
+        assert_eq!(next_page(0, 100, true), json!(100));
+        // The last page that still starts within the limit.
+        assert_eq!(next_page(MAX_OFFSET - 100, 100, true), json!(MAX_OFFSET));
+        // More data exists, but the next token would be clamped back to the
+        // same page: never hand it out.
+        assert_eq!(next_page(MAX_OFFSET - 50, 100, true), Value::Null);
+        assert_eq!(next_page(0, 10, false), Value::Null);
     }
 }
