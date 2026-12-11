@@ -3,6 +3,14 @@
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="https://jakarta.ee/xml/ns/jakartaee https://jakarta.ee/xml/ns/jakartaee/web-app_6_0.xsd"
          version="6.0">
+  <!--
+    This reverse proxy does NOT implement authentication or authorization.
+    A public open-source demo may intentionally expose the indexed corpus.
+    A private-source deployment MUST put an authenticated gateway / Tomcat
+    Realm / network boundary in front of this context and must not rely on
+    the Rust backend being bound to loopback as access control. See
+    deploy/tomcat-proxy/README.md for the deployment security contract.
+  -->
   <display-name>OpenXref reverse proxy</display-name>
   <servlet>
     <servlet-name>openxref-proxy</servlet-name>

@@ -30,6 +30,14 @@ public final class ProxyServlet extends HttpServlet {
     @Override
     protected void service(HttpServletRequest req, HttpServletResponse resp)
             throws IOException {
+        // This proxy exposes read-only source/index APIs. Do not turn it into
+        // a generic write proxy.
+        String method = req.getMethod();
+        if (!method.equals("GET") && !method.equals("HEAD") && !method.equals("OPTIONS")) {
+            resp.setStatus(HttpServletResponse.SC_METHOD_NOT_ALLOWED);
+            resp.setHeader("Allow", "GET, HEAD, OPTIONS");
+            return;
+        }
         final String context = req.getContextPath();
         String uri = req.getRequestURI();
         if (uri.equals(context)) {
@@ -70,17 +78,6 @@ public final class ProxyServlet extends HttpServlet {
             }
             conn.setRequestProperty("X-Forwarded-Prefix", context);
 
-            String method = req.getMethod();
-            boolean bodyMethod = !method.equals("GET") && !method.equals("HEAD")
-                    && !method.equals("OPTIONS");
-            if (bodyMethod) {
-                conn.setDoOutput(true);
-                try (InputStream in = req.getInputStream();
-                        OutputStream out = conn.getOutputStream()) {
-                    copy(in, out);
-                }
-            }
-
             int status = conn.getResponseCode();
             resp.setStatus(status);
             resp.setBufferSize(BUFFER_SIZE);
@@ -88,7 +85,8 @@ public final class ProxyServlet extends HttpServlet {
             for (Map.Entry<String, List<String>> entry : conn.getHeaderFields().entrySet()) {
                 String name = entry.getKey();
                 if (name == null || isHopByHop(name)
-                        || name.equalsIgnoreCase("content-length")) {
+                        || name.equalsIgnoreCase("content-length")
+                        || (status >= 500 && name.equalsIgnoreCase("content-type"))) {
                     continue;
                 }
                 for (String value : entry.getValue()) {
@@ -96,25 +94,32 @@ public final class ProxyServlet extends HttpServlet {
                 }
             }
             long length = conn.getContentLengthLong();
-            if (length >= 0) {
+            if (length >= 0 && status < 500) {
                 resp.setContentLengthLong(length);
             }
 
             if (!method.equals("HEAD")) {
-                InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                if (in != null) {
-                    try (InputStream body = in; OutputStream out = resp.getOutputStream()) {
-                        copy(body, out);
+                if (status >= 500) {
+                    // Do not leak backend exception text or internal details.
+                    resp.setContentType("text/plain; charset=utf-8");
+                    resp.getWriter().println("OpenXref backend error");
+                } else {
+                    InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                    if (in != null) {
+                        try (InputStream body = in; OutputStream out = resp.getOutputStream()) {
+                            copy(body, out);
+                        }
                     }
                 }
             }
             resp.flushBuffer();
         } catch (IOException e) {
+            log("OpenXref backend proxy failure", e);
             if (!resp.isCommitted()) {
                 resp.reset();
                 resp.setStatus(HttpServletResponse.SC_BAD_GATEWAY);
                 resp.setContentType("text/plain; charset=utf-8");
-                resp.getWriter().println("OpenXref backend unavailable: " + e.getMessage());
+                resp.getWriter().println("OpenXref backend unavailable");
             }
         } finally {
             conn.disconnect();
