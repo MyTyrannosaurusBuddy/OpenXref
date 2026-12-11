@@ -19,6 +19,19 @@ fn refs_symbol_id(x: &xref_index::store::XrefResult) -> Option<i64> {
     }
 }
 
+/// Refs use the same current-semantics contract as targets: raw import-time
+/// `exact` is never printed without its scope.
+fn ref_confidence_suffix(confidence: Option<&str>) -> String {
+    match confidence {
+        Some(c) => format!(
+            ", {}, scope {}",
+            xref_server::current_confidence(c),
+            xref_server::confidence_scope(c)
+        ),
+        None => String::new(),
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "xref",
@@ -228,7 +241,7 @@ fn main() -> Result<()> {
                         r.line,
                         r.col,
                         r.kind,
-                        r.confidence.map(|c| format!(", {c}")).unwrap_or_default()
+                        ref_confidence_suffix(r.confidence.as_deref())
                     );
                 }
             } else {
@@ -301,7 +314,7 @@ fn resolve_root(root: Option<PathBuf>, index: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::refs_symbol_id;
+    use super::{ref_confidence_suffix, refs_symbol_id};
     use xref_index::store::{XrefResult, XrefTarget};
 
     fn target(id: i64) -> XrefTarget {
@@ -341,5 +354,18 @@ mod tests {
             candidates_truncated: false,
         };
         assert_eq!(refs_symbol_id(&ambiguous), None);
+    }
+
+    #[test]
+    fn ref_confidence_is_import_scoped() {
+        assert_eq!(
+            ref_confidence_suffix(Some("exact")),
+            ", heuristic, scope import"
+        );
+        assert_eq!(
+            ref_confidence_suffix(Some("heuristic")),
+            ", heuristic, scope current"
+        );
+        assert_eq!(ref_confidence_suffix(None), "");
     }
 }
