@@ -111,6 +111,40 @@ async fn search_exact_limit_is_complete() {
 }
 
 #[tokio::test]
+async fn offset_past_the_limit_is_rejected() {
+    let f = fixture(&[("a.txt", "hello\n")]);
+    // 10_000 is the server limit: 10_001 is a clear 400, never a repeated page.
+    let (s, v) = get(&f.app, "/api/v1/search?q=hello&offset=10001").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("offset"));
+    let (s, _) = get(&f.app, "/api/v1/symbols?name=x&offset=10001").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = get(&f.app, "/api/v1/refs?symbol_id=1&offset=10001").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn last_page_at_the_offset_limit_has_no_next() {
+    // 21 files x 500 matches (the per-file cap) = 10_500 hits, so the page
+    // starting at the limit still has more data behind it.
+    let one: String = (0..500).map(|_| "needle\n").collect();
+    let files: Vec<(String, String)> = (0..21)
+        .map(|i| (format!("f{i:02}.txt"), one.clone()))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let f = fixture(&refs);
+    let (s, v) = get(&f.app, "/api/v1/search?q=needle&offset=10000").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["hits"].as_array().unwrap().len(), 100);
+    // A token past the limit would be rejected: hand out none instead.
+    assert_eq!(v["next_offset"], Value::Null);
+    assert_eq!(v["complete"], false);
+}
+
+#[tokio::test]
 async fn wrong_snapshot_is_a_conflict() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, _) = get(&f.app, "/api/v1/stats?snapshot_id=gen-nope").await;
