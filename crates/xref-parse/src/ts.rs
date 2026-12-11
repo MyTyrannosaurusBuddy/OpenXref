@@ -648,7 +648,19 @@ fn extract_includes(lang: Language, root: Node, source: &[u8]) -> Vec<Include> {
             return;
         };
         let pos = pos_of(n);
-        for (target, quoted) in parse_include_text(lang, raw) {
+        for (target, quoted, offset) in parse_include_text(lang, raw) {
+            let before = raw.get(..offset).unwrap_or(raw);
+            let line_off = before.matches('\n').count() as u32;
+            let col_off = before
+                .rsplit_once('\n')
+                .map(|(_, tail)| tail.len())
+                .unwrap_or(before.len()) as u32;
+            let target_line = pos.line + line_off;
+            let target_col = if line_off == 0 {
+                pos.col + col_off
+            } else {
+                col_off + 1
+            };
             out.push(Include {
                 kind: if matches!(lang, Language::C | Language::Cpp) {
                     RefKind::Include
@@ -658,24 +670,36 @@ fn extract_includes(lang: Language, root: Node, source: &[u8]) -> Vec<Include> {
                 target,
                 quoted,
                 pos,
+                target_line,
+                target_col,
             });
         }
     });
     out
 }
 
-/// Extract the imported/ included target(s) from a declaration's source text.
-fn parse_include_text(lang: Language, raw: &str) -> Vec<(String, bool)> {
-    let raw = raw.trim();
+/// Extract the imported/included target(s) and the byte offset of each target
+/// inside the declaration text. The offset lets spans decorate the real target
+/// instead of `find`-ing a repeated token.
+fn parse_include_text(lang: Language, input: &str) -> Vec<(String, bool, usize)> {
+    let raw = input.trim();
+    let offset = |part: &str| -> usize { part.as_ptr() as usize - input.as_ptr() as usize };
     match lang {
         Language::C | Language::Cpp => {
-            // #include "foo/bar.h" | #include <foo/bar.h>
+            // #include "foo/bar.h" | #include <foo/bar.h>; comments may sit
+            // between the directive and the target.
             if let Some(rest) = raw.strip_prefix("#include").map(str::trim) {
-                if let Some(inner) = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-                    return vec![(inner.to_string(), true)];
+                if let Some(q) = rest.find('"') {
+                    if let Some(end) = rest[q + 1..].find('"') {
+                        let inner = &rest[q + 1..q + 1 + end];
+                        return vec![(inner.to_string(), true, offset(inner))];
+                    }
                 }
-                if let Some(inner) = rest.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
-                    return vec![(inner.to_string(), false)];
+                if let Some(lt) = rest.find('<') {
+                    if let Some(end) = rest[lt + 1..].find('>') {
+                        let inner = &rest[lt + 1..lt + 1 + end];
+                        return vec![(inner.to_string(), false, offset(inner))];
+                    }
                 }
             }
             Vec::new()
@@ -690,7 +714,7 @@ fn parse_include_text(lang: Language, raw: &str) -> Vec<(String, bool)> {
             if t.is_empty() {
                 Vec::new()
             } else {
-                vec![(t.to_string(), false)]
+                vec![(t.to_string(), false, offset(t))]
             }
         }
         Language::Python => {
@@ -700,7 +724,11 @@ fn parse_include_text(lang: Language, raw: &str) -> Vec<(String, bool)> {
                 if module.is_empty() {
                     Vec::new()
                 } else {
-                    vec![(module.trim_end_matches(',').to_string(), true)]
+                    vec![(
+                        module.trim_end_matches(',').to_string(),
+                        true,
+                        offset(module),
+                    )]
                 }
             } else if let Some(rest) = raw.strip_prefix("import ") {
                 rest.split(',')
@@ -710,7 +738,7 @@ fn parse_include_text(lang: Language, raw: &str) -> Vec<(String, bool)> {
                         if p.is_empty() {
                             None
                         } else {
-                            Some((p.to_string(), false))
+                            Some((p.to_string(), false, offset(p)))
                         }
                     })
                     .collect()
@@ -727,7 +755,8 @@ fn parse_include_text(lang: Language, raw: &str) -> Vec<(String, bool)> {
                 if bytes[i] == b'"' || bytes[i] == b'\'' {
                     let quote = bytes[i];
                     if let Some(end) = raw[i + 1..].find(quote as char) {
-                        out.push((raw[i + 1..i + 1 + end].to_string(), true));
+                        let target = raw[i + 1..i + 1 + end].to_string();
+                        out.push((target, true, offset(&raw[i + 1..i + 1 + end])));
                         i += end + 2;
                         continue;
                     }
@@ -745,7 +774,7 @@ fn parse_include_text(lang: Language, raw: &str) -> Vec<(String, bool)> {
             if t.is_empty() {
                 Vec::new()
             } else {
-                vec![(t.to_string(), false)]
+                vec![(t.to_string(), false, offset(t))]
             }
         }
         _ => Vec::new(),

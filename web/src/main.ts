@@ -140,6 +140,7 @@ interface IncludeTarget {
 interface IncludeResponse {
   snapshot_id: string
   status: 'resolved' | 'ambiguous' | 'unresolved'
+  truncated?: boolean
   targets: IncludeTarget[]
 }
 interface TreeEntry {
@@ -655,6 +656,11 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
       head.appendChild(el('div', 'xref-empty', 'Include target not found in this snapshot.'))
     } else {
       head.appendChild(el('div', 'xref-title', `Choose a target (${res.targets.length})`))
+      if (res.truncated) {
+        head.appendChild(
+          el('div', 'xref-empty', 'More candidates were truncated; refine the include path.'),
+        )
+      }
       for (const t of res.targets) {
         const button = el('button', 'xref-target')
         button.append(

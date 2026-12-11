@@ -216,8 +216,60 @@ pub struct FileInsert<'a> {
     pub content_length: u64,
 }
 
+/// Immutable snapshot path lookup used by include resolution. Built once per
+/// `Store`, not once per click. Keys preserve exact case.
+pub struct IncludePathIndex {
+    paths: HashMap<i64, String>,
+    exact: HashMap<String, i64>,
+    basename: HashMap<String, Vec<i64>>,
+}
+
+impl IncludePathIndex {
+    fn build(conn: &Connection) -> Result<Self> {
+        let mut stmt = conn.prepare("SELECT id, path FROM files")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut paths = HashMap::new();
+        let mut exact = HashMap::new();
+        let mut basename: HashMap<String, Vec<i64>> = HashMap::new();
+        for row in rows {
+            let (id, path) = row?;
+            exact.insert(path.clone(), id);
+            let base = path.rsplit('/').next().unwrap_or(&path).to_string();
+            basename.entry(base).or_default().push(id);
+            paths.insert(id, path);
+        }
+        for ids in basename.values_mut() {
+            ids.sort_unstable();
+        }
+        Ok(Self {
+            paths,
+            exact,
+            basename,
+        })
+    }
+
+    pub fn path(&self, id: i64) -> Option<&str> {
+        self.paths.get(&id).map(String::as_str)
+    }
+
+    pub fn exact(&self, path: &str) -> Option<i64> {
+        self.exact.get(path).copied()
+    }
+
+    pub fn basename(&self, base: &str) -> &[i64] {
+        self.basename.get(base).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = (&i64, &String)> {
+        self.paths.iter()
+    }
+}
+
 pub struct Store {
     conn: Connection,
+    /// Lazily built once per snapshot; include clicks must not rebuild the
+    /// whole path table on every request.
+    include_index: std::sync::OnceLock<IncludePathIndex>,
 }
 
 impl Store {
@@ -231,7 +283,10 @@ impl Store {
              PRAGMA temp_store=MEMORY;",
         )?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            include_index: std::sync::OnceLock::new(),
+        })
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -240,7 +295,10 @@ impl Store {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("open {}", path.display()))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            include_index: std::sync::OnceLock::new(),
+        })
     }
 
     /// Open a copied/staged index database for writing.
@@ -254,7 +312,10 @@ impl Store {
              PRAGMA busy_timeout=5000;
              PRAGMA temp_store=MEMORY;",
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            include_index: std::sync::OnceLock::new(),
+        })
     }
 
     pub fn conn(&self) -> &Connection {
@@ -911,6 +972,19 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
     }
 
+    /// Build-once path index for include navigation. Paths keep their exact
+    /// snapshot spelling: on Linux `Foo.h` and `foo.h` are different files.
+    pub fn include_index(&self) -> Result<&IncludePathIndex> {
+        if self.include_index.get().is_none() {
+            let index = IncludePathIndex::build(&self.conn)?;
+            let _ = self.include_index.set(index);
+        }
+        Ok(self
+            .include_index
+            .get()
+            .expect("include index was just set"))
+    }
+
     pub fn file_by_path(&self, path: &str) -> Result<Option<FileMeta>> {
         Ok(self
             .conn
@@ -1391,6 +1465,19 @@ impl Store {
                 OriginFilter::L1
             })
         }
+    }
+
+    /// One indexed include occurrence at a 1-based target line.
+    pub fn include_at(&self, file_id: i64, line: u32) -> Result<Option<(String, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT target, quoted FROM includes
+                 WHERE file_id=?1 AND line=?2 ORDER BY col LIMIT 1",
+                params![file_id, line],
+                |r| Ok((r.get(0)?, r.get::<_, i32>(1)? != 0)),
+            )
+            .optional()?)
     }
 
     /// Include/import edges in a bounded line window.
@@ -3239,6 +3326,18 @@ mod tests {
         assert!(page.spans[0].confidence.is_none());
         assert!(page.spans[0].scheme.is_none());
         assert_eq!(s.xref_at(fid, 1, 1).unwrap().status, STATUS_AMBIGUOUS);
+    }
+
+    #[test]
+    fn include_index_is_reused_across_queries() {
+        let (_d, mut s) = tmp_store();
+        add_file(&mut s, "a.c");
+        add_file_with_doc(&mut s, "dir/b.h", 1);
+        let first = s.include_index().unwrap() as *const IncludePathIndex;
+        let second = s.include_index().unwrap() as *const IncludePathIndex;
+        assert_eq!(first, second, "the snapshot path index must be built once");
+        assert_eq!(s.include_index().unwrap().exact("dir/b.h"), Some(2));
+        assert_eq!(s.include_index().unwrap().exact("DIR/b.h"), None);
     }
 
     #[test]

@@ -181,6 +181,79 @@ async fn qualified_include_does_not_fall_back_to_basename() {
 }
 
 #[tokio::test]
+async fn include_decorations_use_the_recorded_target_offset() {
+    let f = fixture(&[
+        (
+            "a.c",
+            "#include /* b.h */ \"b.h\"\nint use(void) { return 0; }\n",
+        ),
+        ("b.h", "#pragma once\n"),
+    ]);
+    let (s, v) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=1",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let include = &v["includes"][0];
+    assert_eq!(include["target"], "b.h");
+    // The target starts after the comment, not at its first textual match.
+    assert_eq!(include["start_character"], 20);
+    assert_eq!(include["end_character"], 23);
+
+    // An arbitrary line that only echoes the target is rejected.
+    let (s, rejected) = get(
+        &f.app,
+        "/api/v1/include?path=a.c&line=99&target=b.h&quoted=true",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rejected["status"], "unresolved");
+    assert_eq!(
+        rejected["reason"],
+        "no indexed include occurrence at this line"
+    );
+}
+
+#[tokio::test]
+async fn include_resolution_preserves_case_and_caps_candidates() {
+    let owned: Vec<(String, String)> = (0..70)
+        .map(|i| (format!("d{i}/x.h"), "#pragma once\n".to_string()))
+        .collect();
+    let mut files: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect();
+    files.push(("case.c", "#include \"Foo.h\"\n"));
+    files.push(("many.c", "#include <x.h>\n"));
+    files.push(("Foo.h", "#pragma once\n"));
+    files.push(("foo.h", "#pragma once\n"));
+    let f = fixture(&files);
+
+    // Exact case: Linux Foo.h and foo.h stay distinct.
+    let (s, v) = get(
+        &f.app,
+        "/api/v1/include?path=case.c&line=0&target=Foo.h&quoted=true",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["status"], "resolved");
+    assert_eq!(v["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(v["targets"][0]["path"], "Foo.h");
+
+    // Unqualified basename: bounded and explicitly truncated.
+    let (s, v) = get(
+        &f.app,
+        "/api/v1/include?path=many.c&line=0&target=x.h&quoted=false",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["status"], "ambiguous");
+    assert_eq!(v["targets"].as_array().unwrap().len(), 64);
+}
+
+#[tokio::test]
 async fn include_paths_are_exposed_and_resolved() {
     let f = fixture(&[
         ("a.c", "#include \"b.h\"\nint use(void) { return 0; }\n"),

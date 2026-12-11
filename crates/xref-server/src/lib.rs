@@ -463,9 +463,15 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         .into_iter()
         .filter_map(|inc| {
             let line_text = lines.get(inc.line.saturating_sub(1) as usize)?;
-            let byte = line_text.find(&inc.target)?;
-            let prefix = &line_text[..byte];
-            let sc = prefix.encode_utf16().count() as u32;
+            // `col` is the parser-recorded 1-based target byte column. Old
+            // snapshots used the directive column, so fall back to a bounded
+            // search when the stored column does not point at the target.
+            let recorded = inc.col.saturating_sub(1) as usize;
+            let byte = match line_text.get(recorded..) {
+                Some(rest) if rest.starts_with(&inc.target) => recorded,
+                _ => line_text.find(&inc.target)?,
+            };
+            let sc = line_text[..byte].encode_utf16().count() as u32;
             let ec = sc + inc.target.encode_utf16().count() as u32;
             Some(json!({
                 "start_line": inc.line.saturating_sub(1),
@@ -538,13 +544,31 @@ fn v1_include_in(searcher: &Searcher, p: V1Include) -> Result<Json<Value>, ApiEr
         .store()
         .file_by_path(&p.path)?
         .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
-    let paths = xref_index::resolver::resolve_include_paths(
-        searcher.store(),
-        meta.id,
-        &p.target,
-        p.quoted.unwrap_or(false),
-    )?;
-    let targets: Vec<Value> = paths
+    let quoted = p.quoted.unwrap_or(false);
+    if let Some(line0) = p.line {
+        // The request must point at a real indexed include occurrence, not an
+        // arbitrary line that merely echoes the target text.
+        let found = searcher
+            .store()
+            .include_at(meta.id, line0.saturating_add(1))?;
+        let matches = matches!(&found, Some((target, q)) if target == &p.target && *q == quoted);
+        if !matches {
+            return Ok(Json(json!({
+                "snapshot_id": searcher.snapshot_id(),
+                "path": p.path,
+                "line": p.line,
+                "target": p.target,
+                "truncated": false,
+                "status": "unresolved",
+                "reason": "no indexed include occurrence at this line",
+                "targets": [],
+            })));
+        }
+    }
+    let resolution =
+        xref_index::resolver::resolve_include_paths(searcher.store(), meta.id, &p.target, quoted)?;
+    let targets: Vec<Value> = resolution
+        .paths
         .iter()
         .map(|path| json!({ "path": path, "line": 1, "character": 1 }))
         .collect();
@@ -553,10 +577,13 @@ fn v1_include_in(searcher: &Searcher, p: V1Include) -> Result<Json<Value>, ApiEr
         "path": p.path,
         "line": p.line,
         "target": p.target,
-        "status": match targets.len() {
-            0 => "unresolved",
-            1 => "resolved",
-            _ => "ambiguous",
+        "truncated": resolution.truncated,
+        "status": if targets.is_empty() {
+            "unresolved"
+        } else if targets.len() == 1 && !resolution.truncated {
+            "resolved"
+        } else {
+            "ambiguous"
         },
         "targets": targets,
     })))

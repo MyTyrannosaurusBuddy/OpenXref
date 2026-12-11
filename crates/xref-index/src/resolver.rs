@@ -16,7 +16,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::Result;
 
-use crate::store::{RefRow, Resolution, Store, STATUS_AMBIGUOUS, STATUS_RESOLVED};
+use crate::store::{
+    IncludePathIndex, RefRow, Resolution, Store, STATUS_AMBIGUOUS, STATUS_RESOLVED,
+};
 
 #[derive(Debug, Default, Clone)]
 pub struct ResolveReport {
@@ -92,8 +94,13 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             Some(p) => p,
             None => continue,
         };
-        let targets =
-            resolve_include_target(target, *quoted, from_path, &path_to_id, &basename_to_ids);
+        let targets = resolve_include_target_legacy(
+            target,
+            *quoted,
+            from_path,
+            &path_to_id,
+            &basename_to_ids,
+        );
         include_map.entry(*file_id).or_default().extend(targets);
     }
 
@@ -618,39 +625,53 @@ fn reachable_files(start: i64, include_map: &HashMap<i64, HashSet<i64>>) -> Hash
     seen
 }
 
+/// Upper bound on include candidates returned to one click. Truncation is
+/// explicit in [`IncludeResolution`]; it is never presented as resolved.
+pub const MAX_INCLUDE_CANDIDATES: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct IncludeResolution {
+    pub paths: Vec<String>,
+    pub truncated: bool,
+}
+
 /// Map an include/import target to candidate file ids.
 /// Resolve one include/import target against the current snapshot. Used by
 /// the read-only include-link endpoint; the index itself stores only the raw
-/// edge, not a per-query materialized target.
+/// edge, not a per-query materialized target. The path index is cached on the
+/// Store, so repeated clicks do not rebuild the whole table.
 pub fn resolve_include_paths(
     store: &Store,
     file_id: i64,
     target: &str,
     quoted: bool,
-) -> Result<Vec<String>> {
-    let paths = store.file_paths()?;
-    let Some(from_path) = paths.get(&file_id) else {
-        return Ok(Vec::new());
+) -> Result<IncludeResolution> {
+    let index = store.include_index()?;
+    let Some(from_path) = index.path(file_id) else {
+        return Ok(IncludeResolution {
+            paths: Vec::new(),
+            truncated: false,
+        });
     };
-    let mut path_to_id: HashMap<String, i64> = HashMap::new();
-    let mut basename_to_ids: HashMap<String, Vec<i64>> = HashMap::new();
-    for (id, path) in &paths {
-        let key = path.to_lowercase();
-        path_to_id.insert(key.clone(), *id);
-        let base = key.rsplit('/').next().unwrap_or(&key).to_string();
-        basename_to_ids.entry(base).or_default().push(*id);
-    }
-    let ids = resolve_include_target(target, quoted, from_path, &path_to_id, &basename_to_ids);
+    let ids = resolve_include_target(target, quoted, from_path, index);
     let mut out: Vec<String> = ids
         .into_iter()
-        .filter_map(|id| paths.get(&id).cloned())
+        .filter_map(|id| index.path(id).map(str::to_string))
         .collect();
     out.sort();
     out.dedup();
-    Ok(out)
+    let truncated = out.len() > MAX_INCLUDE_CANDIDATES;
+    out.truncate(MAX_INCLUDE_CANDIDATES);
+    Ok(IncludeResolution {
+        paths: out,
+        truncated,
+    })
 }
 
-fn resolve_include_target(
+/// Build-time include edges keep the historical case-insensitive matching so
+/// existing L1 reachability does not change in this patch. The read-only
+/// include endpoint uses the exact-case index path below.
+fn resolve_include_target_legacy(
     target: &str,
     quoted: bool,
     from_path: &str,
@@ -661,7 +682,6 @@ fn resolve_include_target(
     let target_lc = target.to_lowercase().replace('\\', "/");
     let from_dir = from_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
 
-    // 1. Relative to the including file (quoted includes, python relative).
     if quoted || target_lc.starts_with('.') {
         let mut rel_dir = from_dir.to_string();
         let mut t = target_lc.as_str();
@@ -681,7 +701,6 @@ fn resolve_include_target(
         if let Some(id) = path_to_id.get(&joined) {
             out.push(*id);
         }
-        // Java-style dotted import: com.example.Foo -> com/example/Foo.java
         let dotted = joined.replace('.', "/");
         for suffix in [".java", ".kt", ".py"] {
             if let Some(id) = path_to_id.get(&(dotted.clone() + suffix)) {
@@ -690,17 +709,101 @@ fn resolve_include_target(
         }
     }
 
-    // 2. Exact path match anywhere (e.g. #include "system/core/libcutils/x.h").
     if let Some(id) = path_to_id.get(&target_lc) {
         out.push(*id);
     }
-    // A directory-qualified include must match the complete suffix. Do not
-    // degrade <mach/port.h> to every basename port.h (which would include
-    // unrelated ipc/port.h files).
     let has_directory = target_lc.contains('/');
     if has_directory {
         let suffix = format!("/{target_lc}");
         for (path, id) in path_to_id {
+            if path.ends_with(&suffix) {
+                out.push(*id);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        if !out.is_empty() {
+            return out;
+        }
+        return out;
+    }
+    if target_lc.ends_with('/') {
+        for (p, id) in path_to_id {
+            if p.starts_with(&target_lc) {
+                out.push(*id);
+            }
+        }
+    }
+
+    let base = target_lc.rsplit('/').next().unwrap_or(&target_lc);
+    if let Some(ids) = basename_to_ids.get(base) {
+        out.extend(ids);
+    }
+    if target_lc.contains('.') && !target_lc.contains('/') {
+        let as_path = target_lc.replace('.', "/");
+        for (p, id) in path_to_id {
+            if p.ends_with(&format!("{as_path}.java")) || p.ends_with(&format!("{as_path}.kt")) {
+                out.push(*id);
+            }
+        }
+    }
+
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn resolve_include_target(
+    target: &str,
+    quoted: bool,
+    from_path: &str,
+    index: &IncludePathIndex,
+) -> Vec<i64> {
+    let mut out = Vec::new();
+    // Preserve case: on Linux Foo.h and foo.h are different snapshot files.
+    let target = target.replace('\\', "/");
+    let from_dir = from_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+
+    // 1. Relative to the including file (quoted includes, python relative).
+    if quoted || target.starts_with('.') {
+        let mut rel_dir = from_dir.to_string();
+        let mut t = target.as_str();
+        while let Some(rest) = t.strip_prefix("../") {
+            rel_dir = rel_dir
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default();
+            t = rest;
+        }
+        let t = t.trim_start_matches("./");
+        let joined = if rel_dir.is_empty() {
+            t.to_string()
+        } else {
+            format!("{rel_dir}/{t}")
+        };
+        if let Some(id) = index.exact(&joined) {
+            out.push(id);
+        }
+        // Java-style dotted import: com.example.Foo -> com/example/Foo.java
+        let dotted = joined.replace('.', "/");
+        for suffix in [".java", ".kt", ".py"] {
+            if let Some(id) = index.exact(&(dotted.clone() + suffix)) {
+                out.push(id);
+            }
+        }
+    }
+
+    // 2. Exact path match anywhere (e.g. #include "system/core/libcutils/x.h").
+    if let Some(id) = index.exact(&target) {
+        out.push(id);
+    }
+    // A directory-qualified include must match the complete suffix. Do not
+    // degrade <mach/port.h> to every basename port.h (which would include
+    // unrelated ipc/port.h files).
+    let has_directory = target.contains('/');
+    if has_directory {
+        let suffix = format!("/{target}");
+        for (id, path) in index.all() {
             if path.ends_with(&suffix) {
                 out.push(*id);
             }
@@ -715,24 +818,24 @@ fn resolve_include_target(
         return out;
     }
     // Path prefix match for directory-ish targets.
-    if target_lc.ends_with('/') {
-        for (p, id) in path_to_id {
-            if p.starts_with(&target_lc) {
+    if target.ends_with('/') {
+        for (id, path) in index.all() {
+            if path.starts_with(&target) {
                 out.push(*id);
             }
         }
     }
 
     // 3. Basename match only for unqualified headers/modules.
-    let base = target_lc.rsplit('/').next().unwrap_or(&target_lc);
-    if let Some(ids) = basename_to_ids.get(base) {
-        out.extend(ids);
-    }
+    let base = target.rsplit('/').next().unwrap_or(&target);
+    out.extend_from_slice(index.basename(base));
     // Java dotted imports: match by trailing path components.
-    if target_lc.contains('.') && !target_lc.contains('/') {
-        let as_path = target_lc.replace('.', "/");
-        for (p, id) in path_to_id {
-            if p.ends_with(&format!("{as_path}.java")) || p.ends_with(&format!("{as_path}.kt")) {
+    if target.contains('.') && !target.contains('/') {
+        let as_path = target.replace('.', "/");
+        for (id, path) in index.all() {
+            if path.ends_with(&format!("{as_path}.java"))
+                || path.ends_with(&format!("{as_path}.kt"))
+            {
                 out.push(*id);
             }
         }

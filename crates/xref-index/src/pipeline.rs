@@ -47,7 +47,7 @@ macro_rules! mark {
 }
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 17;
+pub const INDEX_FORMAT: u32 = 18;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -671,8 +671,8 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                     &inc.target,
                     inc.quoted,
                     inc.kind.as_str(),
-                    inc.pos.line,
-                    inc.pos.col,
+                    inc.target_line,
+                    inc.target_col,
                 )?;
             }
             if let Some(t) = t_inc {

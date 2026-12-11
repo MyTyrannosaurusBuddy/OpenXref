@@ -84,7 +84,11 @@ pub struct Include {
     pub target: String,
     /// True for `#include "x"`, false for `#include <x>`.
     pub quoted: bool,
+    /// Location of the include/import declaration.
     pub pos: Pos,
+    /// 1-based location of the target text itself, used for exact decorations.
+    pub target_line: u32,
+    pub target_col: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
