@@ -2538,6 +2538,148 @@ fn scip_reimport_replaces_the_origin_document_set() {
         )
         .unwrap();
     assert_eq!(b_symbols, 0, "stale descriptor must be reclaimed");
+    let b_refs: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE r.origin='scip:replace' AND f.path='b.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(b_refs, 0, "stale refs must be reclaimed with the document");
+}
+
+#[test]
+fn scip_reimport_replaces_stale_descriptors_before_conflict_check() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    let b = "int bar(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", b);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let scip_a = root.path().join("a.scip");
+    fs::write(&scip_a, one_doc_scip(root.path(), "a.c")).unwrap();
+    let manifest_a = root.path().join("a.scip.source.json");
+    write_source_manifest(
+        &manifest_a,
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    let scip_b = root.path().join("b.scip");
+    fs::write(
+        &scip_b,
+        scip_for_docs(root.path(), &[("b.c", "cxx . b.c/ bar#")]),
+    )
+    .unwrap();
+    let manifest_b = root.path().join("b.scip.source.json");
+    write_manifest_documents(
+        &manifest_b,
+        &[("b.c", blake3::hash(b.as_bytes()).to_hex().as_str())],
+    );
+
+    let import = |scip_path: &Path, origin: &str, trusted: bool| {
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.to_path_buf(),
+            origin: origin.into(),
+            strict: false,
+            trusted,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+    import(&scip_a, "ctx-a", true);
+    import(&scip_b, "ctx-b", true);
+
+    // Simulate a descriptor left by an older indexer for the same origin.
+    // Pre-stream cleanup must reclaim it before the metadata conflict check,
+    // otherwise a legitimate re-import fails against its own stale row.
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let db = idx
+        .path()
+        .join("generations")
+        .join(current.trim())
+        .join("index.sqlite");
+    {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(
+            "UPDATE symbols SET name='stale', kind='stale'
+             WHERE scheme='scip' AND key='cxx . a.c/ foo#'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let report = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: scip_a.clone(),
+        origin: "ctx-a".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+    assert_eq!(report.covered, 1);
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (name, kind, count): (String, String, i64) = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT name, kind, COUNT(*) FROM symbols
+             WHERE scheme='scip' AND key='cxx . a.c/ foo#'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (name.as_str(), kind.as_str(), count),
+        ("cxx . a.c/ foo#", "symbol", 1)
+    );
+
+    // The unrelated origin keeps its own coverage and locations.
+    let b_locs: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbol_locations l JOIN files f ON f.id=l.file_id
+             WHERE l.origin='ctx-b' AND f.path='b.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(b_locs, 1);
+    let b_covered: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM document_coverage dc JOIN files f ON f.id=dc.file_id
+             WHERE dc.origin='ctx-b' AND f.path='b.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(b_covered, 1);
+
+    // Re-importing the same origin without a manifest must not inherit the
+    // previous exact evidence.
+    fs::remove_file(&manifest_a).unwrap();
+    import(&scip_a, "ctx-a", true);
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let a_conf: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT confidence FROM symbol_locations
+             WHERE origin='ctx-a' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(a_conf, "heuristic", "old exact evidence must not survive");
 }
 
 #[test]

@@ -2022,6 +2022,23 @@ fn qualify_scip_local_facts(facts: &mut xref_scip::ScipDocumentFacts, origin: &s
     }
 }
 
+/// Drop SCIP descriptors that no longer have current evidence. Replace
+/// deletes one origin's locations/refs first: a descriptor that was only
+/// supported by that origin must disappear before the new stream is checked,
+/// otherwise its stale metadata can reject a legitimate re-import.
+fn cleanup_orphan_scip_symbols(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM symbols
+         WHERE scheme='scip'
+           AND NOT EXISTS (SELECT 1 FROM symbol_locations l
+                            WHERE l.symbol_id=symbols.id)
+           AND NOT EXISTS (SELECT 1 FROM ref_targets t
+                            WHERE t.symbol_id=symbols.id)",
+        [],
+    )?;
+    Ok(())
+}
+
 pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     use std::cell::RefCell;
 
@@ -2109,6 +2126,10 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
              (SELECT id FROM symbols WHERE scheme='scip')",
             rusqlite::params![opts.origin],
         )?;
+        // The old descriptor set is gone with this origin's facts. Remove
+        // descriptors that no other origin/l1 evidence still supports before
+        // the new stream performs its metadata conflict check.
+        cleanup_orphan_scip_symbols(s.conn())?;
     }
 
     let mut covered = 0usize;
@@ -2219,20 +2240,12 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     // On error the staged generation is simply never referenced.
     let meta = result?;
 
-    // Replace may have removed the last evidence for a symbol. Explicit
-    // external placeholders are roots and stay; real SCIP descriptors with no
-    // location and no ref target are stale and must not accumulate forever.
+    // Replace may have removed the last evidence for a symbol. External
+    // placeholders are current-reference roots, not audit history: if no
+    // ref_target points at one after this import, it is stale too.
     {
         let s = store.borrow_mut();
-        s.conn().execute(
-            "DELETE FROM symbols
-             WHERE scheme='scip' AND kind!='external'
-               AND NOT EXISTS (SELECT 1 FROM symbol_locations l
-                                WHERE l.symbol_id=symbols.id)
-               AND NOT EXISTS (SELECT 1 FROM ref_targets t
-                                WHERE t.symbol_id=symbols.id)",
-            [],
-        )?;
+        cleanup_orphan_scip_symbols(s.conn())?;
         s.conn().execute(
             "UPDATE symbols SET confidence = CASE
                WHEN EXISTS (SELECT 1 FROM symbol_locations l
@@ -2692,7 +2705,11 @@ mod tests {
         let files = 2_000i64;
         let origins = ["ctx-a", "ctx-b", "ctx-c", "ctx-d"];
         let covered: Vec<(i64, String)> = (0..files)
-            .flat_map(|file| origins.iter().map(move |origin| (file, (*origin).to_string())))
+            .flat_map(|file| {
+                origins
+                    .iter()
+                    .map(move |origin| (file, (*origin).to_string()))
+            })
             .collect();
 
         // The old shape: every input rescans the whole coverage set.
