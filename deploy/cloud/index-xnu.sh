@@ -6,7 +6,7 @@ set -euo pipefail
 BASE="${OPENXREF_HOME:-$HOME/openxref}"
 SRC="$BASE/src/xnu"
 OUT="$BASE/index/xnu"
-THREADS="${RAYON_NUM_THREADS:-128}"
+THREADS="${RAYON_NUM_THREADS:-4}"
 
 if [ ! -L "$SRC" ]; then
   echo "refusing to index: $SRC is not a symlink" >&2
