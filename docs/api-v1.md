@@ -1,0 +1,177 @@
+# OpenXref API v1 契约
+
+本文是当前公开 API 的权威说明。`docs/ui-symbol-links-plan.md` 是历史设计计划，
+两者冲突时以本文和实际 handler 为准。
+
+## 1. 基本约定
+
+- 快照不可变：`snapshot_id` 即索引 generation（例如
+  `gen-1796982958961`）。请求可带 `snapshot_id`；不匹配返回 `409`。
+- 行/字符：**0-based UTF-16 line/character**，范围是半开区间
+  `[start, end)`。API 的 `line`、`character` 与 URL 的 1-based `line/char`
+  不同，前端负责转换。
+- 当前索引格式：`INDEX_FORMAT=18`。旧格式在打开时明确拒绝并提示重建。
+- `origin` 是 SCIP 导入上下文。缺省时按 coverage 合并所有有效 origin；
+  未覆盖文件回退 L1。`origins` 字段列出该目标的有效证据来源。
+- `confidence` 是当前语义，不是原始导入值。导入时的 `exact` 统一输出为
+  `heuristic`，并附 `confidence_scope: "import"`；普通证据为
+  `confidence_scope: "current"`。`exact` 只表示导入审计，不等于当前构建输入
+  已验证。
+
+## 2. `GET /api/v1/stats`
+
+返回 `snapshot_id`、`generation`、`files`、`indexed_files`、`symbols`、
+`refs`、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过的 SCIP 文档）。
+
+## 3. `GET /api/v1/search`
+
+请求：`q`、`limit`（服务端上限 200）、`offset`、`snapshot_id`。
+
+返回：`hits[]`（`path`、`kind`、`text`、`start_line`、`start_character`、
+`end_line`、`end_character`、`start_byte`、`end_byte`）、`candidate_files`、
+`scanned_files`、`full_scan`、`truncated`、`complete`、`next_offset`。
+`complete=false` 表示本地候选/结果上限被触发，不能当成“没有更多命中”。
+
+## 4. `GET /api/v1/file`
+
+请求：`path`、`start_line`、`end_line`、`snapshot_id`。单次最多返回
+5000 行（`MAX_FILE_LINES`）。
+
+返回：`lines[]`、`start_line`、`end_line`、`total_lines`、`lang`、
+`encoding`（`utf-8-lossy` 或 `ascii`）、`snapshot_id`。
+
+## 5. `GET /api/v1/xref/spans`
+
+请求：`path`、`start_line`、`end_line`、`origin?`、`snapshot_id?`、`cap?`。
+
+- `cap` 只能降低服务端硬上限 `MAX_SPANS=20000`，不能提高。
+- `spans` 是轻量摘要：每个 span 只带状态/identity 摘要，**不带完整 targets、
+  definitions 或 refs**。点击后必须查 `/api/v1/xref` 或 `/api/v1/refs`。
+- `includes` 是同一窗口内的 include/import 边。
+
+返回：
+
+```json
+{
+  "snapshot_id": "gen-...",
+  "path": "src/a.c",
+  "start_line": 0,
+  "end_line": 200,
+  "complete": true,
+  "truncated": false,
+  "spans": [
+    {
+      "start_line": 12,
+      "start_character": 4,
+      "end_line": 12,
+      "end_character": 9,
+      "name": "panic",
+      "kind": "function",
+      "role": "reference",
+      "status": "resolved",
+      "symbol_id": 123,
+      "candidate_count": 1,
+      "origins": ["l1"],
+      "scheme": "l1",
+      "confidence": "heuristic",
+      "confidence_scope": "current",
+      "incomplete": false
+    }
+  ],
+  "includes": [
+    {
+      "start_line": 3,
+      "start_character": 10,
+      "end_line": 3,
+      "end_character": 21,
+      "target": "sys/param.h",
+      "quoted": false
+    }
+  ]
+}
+```
+
+状态：
+
+| status | 含义 | 可点击 |
+|---|---|---|
+| `resolved` | 恰好一个 identity | 是 |
+| `ambiguous` | 多个候选 | 是，先选候选 |
+| `unresolved` | 尝试过但无候选 | 否 |
+| `unsupported` | 语言/构造未实现或证据不足 | 否 |
+
+截断语义：
+
+- `truncated=true` 表示页面之外还有 span，或 raw-row cap 可能切掉了证据。
+- `incomplete=true` 只表示**当前 span 自身**的 raw-row 证据可能被切掉；它
+  不是真实歧义，也不应被 UI 当成 resolved 的唯一目标。
+- span 的 `confidence`/`scheme` 只在唯一 primary 时给出；ambiguous span 为
+  `null`，不会把某个候选的 `exact` 附给另一个 identity。
+- 同范围 definition 优先于 reference；部分重叠的同层 span 会保守标记为
+  ambiguous，避免各自宣称唯一。
+
+## 6. `GET /api/v1/xref`
+
+请求：`path`、`line`、`character`（均 0-based）、`origin?`、
+`snapshot_id?`。
+
+返回：`status`、`primary_symbol_id`、`refs_for`、`candidate_count`、
+`candidates_truncated`、`via_reference`、`targets[]`。
+
+`targets[]` 字段：
+
+- `symbol_id`、`rank`、`name`、`kind`、`role`、`scheme`、`raw_symbol`、
+  `origins`、`via`（L1→SCIP alias 时为 `l1+scip`）。
+- `confidence` + `confidence_scope`：当前语义，规则同上。
+- `location`：点击/引用位置的代表 location，可能是声明位置；external 为
+  `null`。
+- `definition`：仅当该 target 在有效 origins 下**恰好一个** definition 时
+  返回；多个 definition 时为 `null`。
+- `definitions[]`：所有有效 definition，每个带 `path`、字节范围、0-based
+  UTF-16 范围、`origins`、`confidence`、`confidence_scope`。origin 过滤
+  先于位置去重，同一位置的多个有效 origin 聚合。
+
+UI 契约：
+
+- `status=resolved` 且存在 definition：可自动跳到 definition 并加载 refs。
+- 多个 definition：显示 `choose a definition`，不静默选第一条。
+- 只有声明位置、没有 definition：显示声明位置作为手动导航备选，不显示
+  `external`。
+- 真正 external（无 location/definition）：显示 external，不自动跳转；仍可
+  查看 refs。
+- 点击位置是声明时，导航使用 `definition`，不是点击的 occurrence。
+
+## 7. `GET /api/v1/refs`
+
+请求：`symbol_id`、`limit`（默认 200）、`offset`、`origin?`、
+`snapshot_id?`。
+
+返回：`references[]`（`path`、`kind`、`status`、`confidence`、
+`confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、`complete`。
+`complete=false` 时继续带 `offset` 翻页；不要假定第一页就是全部。
+
+## 8. `GET /api/v1/include`
+
+请求：`path`、`line?`、`target`、`quoted?`、`snapshot_id?`。
+
+- `line` 是 0-based target 行。提供时必须匹配该行上真实索引的
+  `target + quoted` occurrence；不匹配返回 `status=unresolved` 和
+  `reason="no indexed include occurrence at this line"`。
+- 省略 `line` 时是启发式 target lookup，不做 occurrence 校验。
+- 同一行可有多个 import（例如 Python `import a, b`），按 target 精确匹配，
+  不取该行第一条。
+
+返回：`status`（`resolved`/`ambiguous`/`unresolved`）、`truncated`、
+`targets[]`（`path`、`line=0`、`character=0`）。候选上限 64；`truncated=true`
+时 UI 必须显示截断提示，不能把单个候选当成 resolved。路径解析保留大小写：
+Linux 上 `Foo.h` 与 `foo.h` 是不同文件；目录限定只匹配完整 `/{target}`
+后缀；缺失目标不回退到 basename 猜测。
+
+## 9. 未验证/限制
+
+- 当前云端 XNU 快照只有 L1（`origins=["l1"]`）；SCIP 多 origin 行为由
+  hermetic Rust/HTTP fixture 覆盖，尚未在云端真实 SCIP 语料验证。
+- `spans` 的 `incomplete` 在真实 XNU 窗口通过 `cap=1000` 验证；默认
+  `MAX_SPANS=20000` 不会在单个 5000 行 XNU 窗口自然触发。
+- `exact` 仍是导入审计值；没有完整的当前宏/生成输入/编译参数验证。
+- 分页/候选截断和 `incomplete` 是三种不同语义，不能互相替代。

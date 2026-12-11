@@ -1,10 +1,11 @@
-# OpenXref 可点击符号与定义/引用导航（P0 已实现）
+# OpenXref 可点击符号与定义/引用导航（历史设计计划）
 
-> 状态（2026-12-11）：P0 已按 review 冻结契约实现并部署到计算云。
-> `/api/v1/xref/spans` 返回窗口内 spans；前端 CodeMirror decoration 渲染
-> resolved/ambiguous 符号，点击走现有 `/api/v1/xref` 并跳定义/加载 refs。
-> P1 的 UTF-16/CRLF/emoji/多行 span 回归、origin 可见性、epoch 竞态和
-> 空白零请求已覆盖；call hierarchy/继承/override 仍留给 L2/SCIP。
+> **历史文档**：当前公开 API 契约、字段和截断语义以
+> [`docs/api-v1.md`](api-v1.md) 为准。本文保留设计过程和已实现决策，不再作为
+> 客户端验收依据。
+>
+> 状态（2026-12-11）：P0 已实现并部署到计算云。P1 的 UTF-16/CRLF/emoji/
+> 多行 span、origin 可见性、epoch 竞态和空白零请求已覆盖。
 
 ## 1. 问题
 
@@ -200,7 +201,10 @@ OpenGrok 主要是 ctags/Lucene 级链接：能看到定义和引用，但没有
 - `npm run build:openxref`、TypeScript 通过。
 - 真实 Chrome 通过上述交互；记录 spans 请求耗时和数量。
 
-## 6. 需要评审决定的问题
+## 6. 已决定事项（历史）
+
+> 本节是计划阶段的未决问题，现已按实际实现决定；当前契约见
+> [`docs/api-v1.md`](api-v1.md)，不要再用本节作为验收标准。
 
 1. 接口命名与响应：`/api/v1/xref/spans` 是否合适？span 是否应直接带 target
    location，还是点击再查 `/api/v1/xref`？
