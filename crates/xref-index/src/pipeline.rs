@@ -1079,13 +1079,30 @@ fn discover_files(root: &Path, max_size: u64) -> Result<Vec<PathBuf>> {
     });
     let mut out = Vec::new();
     for entry in wb.build() {
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(e) => e,
+            // A directory that vanished mid-walk is a real change, not an
+            // error; anything else (permissions, sharing) must abort rather
+            // than silently shrink the snapshot.
+            Err(e)
+                if e.io_error()
+                    .map(|io| io.kind() == std::io::ErrorKind::NotFound)
+                    .unwrap_or(false) =>
+            {
+                continue
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!("walk {}", root.display())));
+            }
+        };
         if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             let p = entry.into_path();
-            if fs::metadata(&p)
-                .map(|m| m.len() <= max_size)
-                .unwrap_or(false)
-            {
+            let meta = match fs::metadata(&p) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
+            };
+            if meta.len() <= max_size {
                 out.push(p);
             }
         }
@@ -1509,6 +1526,55 @@ mod tests {
             fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
             current
         );
+        drop(lock);
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discovery_io_error_aborts_instead_of_skipping() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Opening a directory handle needs FILE_FLAG_BACKUP_SEMANTICS.
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "src/a.c",
+            "int stable_fn(void) { return 0; }\n",
+        );
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+
+        let sub = root.path().join("locked_dir");
+        write(
+            root.path(),
+            "locked_dir/b.c",
+            "int other_fn(void) { return 0; }\n",
+        );
+        // An exclusive directory handle makes the walk fail to read it.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(BACKUP_SEMANTICS)
+            .open(&sub)
+            .unwrap();
+
+        assert!(
+            build_index(&IndexOptions::new(root.path(), idx.path())).is_err(),
+            "a directory that cannot be walked must abort the build"
+        );
+        // Nothing was published and the old snapshot is still complete.
+        assert_eq!(
+            fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+            current
+        );
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        assert_eq!(
+            s.search(&parse_query("stable_fn"), 10).unwrap().hits.len(),
+            1
+        );
+
         drop(lock);
         build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
     }
