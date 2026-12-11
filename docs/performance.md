@@ -168,3 +168,4 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 - 与 main 的完整语义 A/B 对拍(files/symbols/locations/refs/targets/includes 逐行、排除自增 id 与代际):SAME,差异 0。
 - merge 分桶后的最终复测（50k 桶）：elapsed 241.5s，peak 1,595.2MB（与 merge 分桶前的 50k 结果在噪声内）。
 - 分桶内部耗时分解（50k 桶，kernel 子集，开发测量）：merge 13.8s；bucket.index_total（符号查询+批内索引重建）9.9s；refs 段 132.3s；最终 apply 36.6s；resolve 194.3s。主要成本不在索引重建，而在 refs 处理与最终集合式写入。
+- 最终优化（7e43ae9 refs 顺序扫描、3b10119 行值 UPDATE）之后重新对拍：6 张语义表逐行 SAME，差异 0。
