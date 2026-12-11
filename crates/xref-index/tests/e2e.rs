@@ -1289,12 +1289,34 @@ fn unchanged_rebuild_writes_no_empty_delta() {
     let idx = tempfile::tempdir().unwrap();
     write(root.path(), "a.c", "int needle(void) { return 1; }\n");
     build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
-    let (segs, states) = manifest_stats(idx.path());
-    assert_eq!(segs, 1, "first build is a single base");
+    assert_eq!(
+        manifest_stats(idx.path()).0,
+        1,
+        "first build is a single base"
+    );
 
-    // Nothing changed: a rebuild must not append an empty delta segment.
-    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
-    assert_eq!(manifest_stats(idx.path()), (segs, states));
+    // Grow to the 8-segment limit: 7 changed rebuilds on top of the base.
+    for i in 0..7 {
+        write(
+            root.path(),
+            "a.c",
+            &format!("int needle(void) {{ return {}; }}\n", i + 2),
+        );
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    }
+    let at_limit = manifest_stats(idx.path());
+    assert_eq!(at_limit.0, 8, "at the segment limit");
+
+    // Ten unchanged rebuilds: the limit must not trigger a compaction (which
+    // would reindex everything and reset the segment and doc-state lists).
+    for _ in 0..10 {
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        assert_eq!(
+            manifest_stats(idx.path()),
+            at_limit,
+            "no new segment and no compaction when nothing changed"
+        );
+    }
 
     // The snapshot still serves the content.
     let s = Searcher::open(root.path(), idx.path()).unwrap();

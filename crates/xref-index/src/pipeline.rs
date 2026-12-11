@@ -680,10 +680,6 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 + 1
         })
         .unwrap_or(0);
-    let compact = match &parent {
-        Some(p) => p.segments.len() + 1 > crate::segments::MAX_SEGMENTS,
-        None => true,
-    };
     let changed: HashSet<u32> = match &parent {
         None => inputs.iter().map(|i| i.doc_id).collect(),
         Some(p) => inputs
@@ -708,6 +704,14 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 .collect()
         }
     };
+    // Nothing changed at all: never append a segment nor compact, however
+    // many segments the parent already has.
+    let no_changes = parent.is_some() && changed.is_empty() && deleted.is_empty();
+    let compact = !no_changes
+        && match &parent {
+            Some(p) => p.segments.len() + 1 > crate::segments::MAX_SEGMENTS,
+            None => true,
+        };
 
     // A changed or deleted doc leaves a state for this generation; unchanged
     // docs keep none and stay served by older segments.
@@ -741,10 +745,8 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     }
 
     // Truly bounded: postings spill during add_doc, so the full corpus is
-    // never resident. An incremental generation with nothing changed or
-    // deleted has nothing to append: an empty delta would waste a segment
-    // slot and force compaction earlier.
-    let no_changes = !compact && changed.is_empty() && deleted.is_empty();
+    // never resident. A generation with nothing changed or deleted has
+    // nothing to append: an empty delta would waste a segment slot.
     let mut docs_in_segment = 0usize;
     let mut trigram_bytes = 0u64;
     let mut new_segment: Option<Vec<u8>> = None;
