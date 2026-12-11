@@ -254,9 +254,11 @@ type SpanState = 'unavailable' | 'partial' | 'complete'
 /** Complete blocks undecorated clicks; partial keeps the fallback. */
 let spanState: SpanState = 'unavailable'
 
-/** Lines loaded before/after a target line. */
+/** Fallback window for files larger than the server's bounded file page. */
 const WINDOW_BEFORE = 200
 const WINDOW_SIZE = 1000
+/** Server MAX_FILE_LINES. Small/medium files load fully from line 0. */
+const FULL_FILE_WINDOW = 5000
 
 // The gutter renders absolute source line numbers for the loaded window.
 let gutterOffset = 0
@@ -669,12 +671,23 @@ async function openFile(
   clearXref()
   clearSpanDecorations()
   try {
-    const start = targetLine0 !== undefined ? Math.max(0, targetLine0 - WINDOW_BEFORE) : 0
-    const end = start + WINDOW_SIZE
-    const res = await api<FileResponse>(
-      `/api/v1/file?path=${qs(path)}&start_line=${start}&end_line=${end}` +
-        (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
-    )
+    const fetchFile = (start: number, end: number) =>
+      api<FileResponse>(
+        `/api/v1/file?path=${qs(path)}&start_line=${start}&end_line=${end}` +
+          (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
+      )
+
+    // Load the whole bounded file page first. The old line-200 window made
+    // every deep link hide all preceding lines with no way to reach them.
+    let res = await fetchFile(0, FULL_FILE_WINDOW)
+    if (
+      targetLine0 !== undefined &&
+      targetLine0 >= res.end_line &&
+      res.end_line < res.total_lines
+    ) {
+      const start = Math.max(0, targetLine0 - WINDOW_BEFORE)
+      res = await fetchFile(start, start + WINDOW_SIZE)
+    }
     if (epoch !== requestEpoch) return { status: 'superseded' }
     currentPath = path
     currentStartLine = res.start_line

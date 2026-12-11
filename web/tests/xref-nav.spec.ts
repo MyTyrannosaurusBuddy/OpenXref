@@ -192,17 +192,20 @@ async function installMocks(page: Page, options: MockOptions = {}) {
                 : path === 'README.md'
                   ? '# fixture\n'
                   : SYSTEMCALLS
-      const lines = content.split('\n')
+      const allLines = content.split('\n')
+      const startLine = Number(url.searchParams.get('start_line') ?? '0')
+      const requestedEnd = Number(url.searchParams.get('end_line') ?? String(allLines.length))
+      const endLine = Math.min(requestedEnd, allLines.length)
       await route.fulfill({
         json: {
           snapshot_id: SNAPSHOT,
           path,
           lang: path.endsWith('.c') ? 'c' : null,
           encoding: 'utf-8-lossy',
-          start_line: 0,
-          end_line: lines.length,
-          total_lines: lines.length,
-          lines,
+          start_line: startLine,
+          end_line: endLine,
+          total_lines: allLines.length,
+          lines: allLines.slice(startLine, endLine),
         },
       })
       return
@@ -588,6 +591,12 @@ test('include paths are clickable navigation targets', async ({ page }) => {
   await expect(includeLink).toHaveText('defs.h')
   await includeLink.click()
   await expect(page.locator('#filebar')).toContainText('defs.c')
+})
+
+test('deep link to a middle line still starts the file at line 1', async ({ page }) => {
+  await installMocks(page)
+  await page.goto('./?path=src/long.c&line=334')
+  await expect(page.locator('#filebar')).toContainText('lines 1–600 of 600')
 })
 
 test('declaration location and primary identity choose the real definition', async ({ page }) => {
