@@ -192,6 +192,11 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 | 输出体积 | 1.3GB |
 | generation | `gen-1796970896924` |
 
+阶段耗时（同一次运行）：capture 0.8s；parse 121.5s；store 24.6s
+（symbols 10.9s、refs 10.5s、commit 2.9s）；merge 2.0s；resolve 47.5s
+（refs 35.3s、apply 10.5s）；trigram 1.6s；publish 0.13s。
+`stream 147.1s` 是 parse 与 store 的合计。
+
 说明：
 
 - 这是单机、单语料的一次测量，不外推 AOSP；xnu 只有 5,683 个索引文件。
