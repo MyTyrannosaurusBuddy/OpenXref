@@ -31,6 +31,25 @@ use xref_index::search::{
 };
 use xref_search::parse_query;
 
+/// Import-time `exact` is audit evidence, not proof that the current snapshot
+/// has the same macros/generated inputs/compiler flags. The API exposes it as
+/// heuristic plus `confidence_scope=import`.
+fn current_confidence(confidence: &str) -> &str {
+    if confidence == "exact" {
+        "heuristic"
+    } else {
+        confidence
+    }
+}
+
+fn confidence_scope(confidence: &str) -> &str {
+    if confidence == "exact" {
+        "import"
+    } else {
+        "current"
+    }
+}
+
 /// Server-side caps.
 const MAX_SEARCH_LIMIT: usize = 200;
 const MAX_OFFSET: usize = 10_000;
@@ -471,7 +490,8 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
                 "candidate_count": s.candidate_count,
                 "origins": s.origins,
                 "scheme": s.scheme,
-                "confidence": s.confidence,
+                "confidence": s.confidence.as_deref().map(current_confidence),
+                "confidence_scope": s.confidence.as_deref().map(confidence_scope),
             })
         })
         .collect();
@@ -613,7 +633,9 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
             None
         };
         targets.push(json!({
-            "symbol_id": t.symbol_id, "rank": t.rank, "confidence": t.confidence,
+            "symbol_id": t.symbol_id, "rank": t.rank,
+            "confidence": current_confidence(&t.confidence),
+            "confidence_scope": confidence_scope(&t.confidence),
             "name": t.name, "kind": t.kind, "role": t.role,
             "scheme": t.scheme, "raw_symbol": t.raw_symbol,
             "location": location,
@@ -728,7 +750,8 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
         let (el, ec) = byte_to_utf16_position(text, r.end_byte as usize);
         references.push(json!({
             "path": r.path, "kind": r.kind, "status": r.status,
-            "confidence": r.confidence,
+            "confidence": r.confidence.as_deref().map(current_confidence),
+            "confidence_scope": r.confidence.as_deref().map(confidence_scope),
             "start_byte": r.start_byte, "end_byte": r.end_byte,
             "start_line": sl, "start_character": sc, "end_line": el, "end_character": ec,
         }));
@@ -879,6 +902,14 @@ mod tests {
         // Non-boundary offsets round down.
         assert_eq!(index.position(3), (0, 1));
         assert_eq!(index.position(999), (2, 0));
+    }
+
+    #[test]
+    fn import_time_exact_is_not_exposed_as_current_exact() {
+        assert_eq!(current_confidence("exact"), "heuristic");
+        assert_eq!(confidence_scope("exact"), "import");
+        assert_eq!(current_confidence("heuristic"), "heuristic");
+        assert_eq!(confidence_scope("heuristic"), "current");
     }
 
     #[test]

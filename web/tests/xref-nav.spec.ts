@@ -620,7 +620,13 @@ test('external symbols stay external and do not navigate', async ({ page }) => {
   xref.targets[0].location = null as never
   await installMocks(page, { xref })
   await openPanicFile(page)
+  let fileRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file?')) fileRequests++
+  })
   await clickSymbol(page, 'panic')
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
   await expect(page.locator('#xref')).toContainText('external')
+  await expect(page.locator('.xref-ref').first()).toBeVisible()
+  expect(fileRequests).toBe(0)
 })
