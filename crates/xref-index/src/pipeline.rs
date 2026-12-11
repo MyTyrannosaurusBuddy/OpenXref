@@ -163,7 +163,32 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
 
     // Everything the next generation inherits: old segments, doc states and
     // the previous path -> hash mapping.
-    let parent = load_parent(&opts.out_dir)?;
+    let mut parent = load_parent(&opts.out_dir)?;
+    // Validate the parent's doc ids against the allocator BEFORE any content
+    // range is reused: if docids.sqlite is missing or disagrees, old postings
+    // would point at different files. Discard the parent entirely then.
+    if let Some(p) = &parent {
+        let mut alloc = DocIdAllocator::open(&opts.out_dir)?;
+        let present: HashSet<String> = discovered
+            .iter()
+            .filter_map(|abs| xref_core::path::normalize_path(&root, abs))
+            .collect();
+        let mut consistent = true;
+        for (path, pf) in &p.files {
+            if present.contains(path) && alloc.get(path)? != Some(pf.doc_id) {
+                consistent = false;
+                break;
+            }
+        }
+        if !consistent {
+            if std::env::var_os("XREF_TIMING").is_some() {
+                eprintln!(
+                    "[timing]   parent discarded: doc id mapping does not match the allocator"
+                );
+            }
+            parent = None;
+        }
+    }
 
     let gen_id = format!("gen-{}", now_ms());
     let gen_dir = opts.out_dir.join("generations").join(&gen_id);

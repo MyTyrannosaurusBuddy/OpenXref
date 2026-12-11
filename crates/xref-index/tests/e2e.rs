@@ -2521,6 +2521,54 @@ fn ref_batch_size_does_not_change_results() {
 }
 
 #[test]
+fn doc_ids_must_match_the_allocator_before_reusing_parent() {
+    // Removing a file and losing docids.sqlite must not renumber the rest:
+    // old postings would then point at different files and silently miss hits.
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int alpha_fn(void) { return 0; }\n");
+    write(root.path(), "b.c", "int binder_fn(void) { return 1; }\n");
+    write(root.path(), "c.c", "int gamma_fn(void) { return 2; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    std::fs::remove_file(root.path().join("a.c")).unwrap();
+    std::fs::rename(
+        idx.path().join("docids.sqlite"),
+        idx.path().join("docids.hidden"),
+    )
+    .unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let hits = s.search(&parse_query("binder_fn"), 10).unwrap().hits;
+    assert_eq!(hits.len(), 1, "binder_fn must still be found in b.c");
+    assert_eq!(hits[0].path, "b.c");
+    assert_eq!(
+        s.search(&parse_query("gamma_fn"), 10).unwrap().hits[0].path,
+        "c.c"
+    );
+
+    // A real full rebuild, not a lucky search: one base, no doc states.
+    let current = std::fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            idx.path()
+                .join("generations")
+                .join(current.trim())
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest["segments"].as_array().unwrap().len(),
+        1,
+        "single base"
+    );
+    assert!(manifest["doc_states"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn pagination_prefix_is_stable() {
     let (_root, _idx, s) = indexed(&[("page.txt", "bar\nfoo\n")]);
     let all = s.search(&parse_query("foo bar"), 100).unwrap().hits;
