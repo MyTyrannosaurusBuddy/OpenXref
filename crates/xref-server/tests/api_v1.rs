@@ -159,6 +159,28 @@ async fn symbols_rejects_origin_instead_of_ignoring_it() {
 }
 
 #[tokio::test]
+async fn qualified_include_does_not_fall_back_to_basename() {
+    let f = fixture(&[
+        (
+            "a.c",
+            "#include <mach/port.h>\nint use(void) { return 0; }\n",
+        ),
+        ("osfmk/mach/port.h", "#pragma once\n"),
+        ("osfmk/ipc/port.h", "#pragma once\n"),
+    ]);
+    let (s, resolved) = get(
+        &f.app,
+        "/api/v1/include?path=a.c&line=0&target=mach/port.h&quoted=false",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(resolved["status"], "resolved");
+    let targets = resolved["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["path"], "osfmk/mach/port.h");
+}
+
+#[tokio::test]
 async fn include_paths_are_exposed_and_resolved() {
     let f = fixture(&[
         ("a.c", "#include \"b.h\"\nint use(void) { return 0; }\n"),

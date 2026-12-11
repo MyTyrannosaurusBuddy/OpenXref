@@ -694,7 +694,27 @@ fn resolve_include_target(
     if let Some(id) = path_to_id.get(&target_lc) {
         out.push(*id);
     }
-    // Path suffix match for directory-ish targets.
+    // A directory-qualified include must match the complete suffix. Do not
+    // degrade <mach/port.h> to every basename port.h (which would include
+    // unrelated ipc/port.h files).
+    let has_directory = target_lc.contains('/');
+    if has_directory {
+        let suffix = format!("/{target_lc}");
+        for (path, id) in path_to_id {
+            if path.ends_with(&suffix) {
+                out.push(*id);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        if !out.is_empty() {
+            return out;
+        }
+        // No path-qualified match: keep the result unresolved rather than
+        // inventing a basename candidate from another directory.
+        return out;
+    }
+    // Path prefix match for directory-ish targets.
     if target_lc.ends_with('/') {
         for (p, id) in path_to_id {
             if p.starts_with(&target_lc) {
@@ -703,7 +723,7 @@ fn resolve_include_target(
         }
     }
 
-    // 3. Basename match (headers, modules).
+    // 3. Basename match only for unqualified headers/modules.
     let base = target_lc.rsplit('/').next().unwrap_or(&target_lc);
     if let Some(ids) = basename_to_ids.get(base) {
         out.extend(ids);
