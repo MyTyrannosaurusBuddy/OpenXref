@@ -1174,13 +1174,15 @@ fn inherit_l2(
         }
     }
 
-    // Documents covered by some import in the parent, per origin.
-    let mut covered_old: HashSet<(i64, String)> = HashSet::new();
+    // Documents covered by some import in the parent, indexed once by file
+    // so inheritance is O(inputs + covered origins), not O(inputs × coverage).
+    let mut covered_by_file: HashMap<i64, Vec<String>> = HashMap::new();
     {
         let mut stmt = parent_db.prepare("SELECT file_id, origin FROM document_coverage")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
-            covered_old.insert(row?);
+            let (file_id, origin) = row?;
+            covered_by_file.entry(file_id).or_default().push(origin);
         }
     }
 
@@ -1197,16 +1199,13 @@ fn inherit_l2(
         let Some(new_id) = new_files.get(&inp.rel) else {
             continue;
         };
-        let origins: Vec<&String> = covered_old
-            .iter()
-            .filter(|(f, _)| f == old_id)
-            .map(|(_, o)| o)
-            .collect();
-        for origin in origins {
-            candidates += 1;
-            candidate_files.insert(*old_id);
-            if old_hash == &inp.hash {
-                inherited.insert((*old_id, origin.clone()), *new_id);
+        if let Some(origins) = covered_by_file.get(old_id) {
+            for origin in origins {
+                candidates += 1;
+                candidate_files.insert(*old_id);
+                if old_hash == &inp.hash {
+                    inherited.insert((*old_id, origin.clone()), *new_id);
+                }
             }
         }
     }
@@ -1214,7 +1213,7 @@ fn inherit_l2(
     let current_paths: HashSet<&str> = inputs.iter().map(|i| i.rel.as_str()).collect();
     for (path, (old_id, _)) in &parent_files {
         if !current_paths.contains(path.as_str()) {
-            let n = covered_old.iter().filter(|(f, _)| f == old_id).count();
+            let n = covered_by_file.get(old_id).map_or(0, Vec::len);
             if n > 0 {
                 candidate_files.insert(*old_id);
                 candidates += n;
@@ -1393,14 +1392,8 @@ fn inherit_l2(
         }
     }
 
-    // 2. Replace the inherited documents' L1 refs with the carried SCIP refs.
-    let new_file_ids: HashSet<i64> = inherited.values().copied().collect();
-    for new_file in &new_file_ids {
-        tx.execute(
-            "DELETE FROM refs WHERE file_id=?1 AND origin='l1'",
-            rusqlite::params![new_file],
-        )?;
-    }
+    // 2. Carry inherited SCIP refs without deleting L1 facts. Coverage-aware
+    // queries choose L2 for covered views and leave L1 as fallback evidence.
     let mut ref_map: HashMap<i64, i64> = HashMap::new();
     {
         let mut stmt = parent_db.prepare(
@@ -1983,8 +1976,43 @@ pub struct ScipImportReport {
 /// The parent SQLite is copied to a new generation directory; segments and
 /// content packs stay referenced from the parent. Any document/range error
 /// aborts before `CURRENT` changes, so a failed import publishes nothing.
+/// SCIP `local N` is only unique inside an analysis context. Include the
+/// origin and the mapped workspace document in the persistent key so two
+/// conditional-compilation contexts cannot collapse local 0 into one symbol.
+fn qualify_scip_local_facts(facts: &mut xref_scip::ScipDocumentFacts, origin: &str) {
+    let scoped = |document: &str, raw: &str| {
+        format!(
+            "scip|o{}:{}|d{}:{}|{}",
+            origin.len(),
+            origin,
+            document.len(),
+            document,
+            raw
+        )
+    };
+    for sym in &mut facts.symbols {
+        if sym.kind == "local" {
+            if let Some(document) = &sym.document {
+                sym.key = scoped(document, &sym.raw_symbol);
+            }
+        }
+    }
+    for occ in &mut facts.occurrences {
+        if occ.raw_symbol.starts_with("local ") {
+            occ.symbol_key = scoped(&facts.path, &occ.raw_symbol);
+        }
+    }
+}
+
 pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     use std::cell::RefCell;
+
+    // `l1` is the internal tree-sitter origin. An import must identify a
+    // real analysis context, and an empty origin cannot be audited.
+    let origin = opts.origin.trim();
+    if origin.is_empty() || origin == "l1" {
+        anyhow::bail!("SCIP origin must be non-empty and must not be reserved name `l1`");
+    }
 
     // Same writer lock as a build: the import reads CURRENT, copies the
     // parent generation and republishes, so it must not race a build.
@@ -2023,9 +2051,7 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     let parent_manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(parent_dir.join("manifest.json"))?)?;
 
-    let gen_id = format!("gen-{}", now_ms());
-    let gen_dir = opts.index_dir.join("generations").join(&gen_id);
-    fs::create_dir_all(&gen_dir)?;
+    let (gen_id, gen_dir) = create_generation_dir(&opts.index_dir)?;
     // Copy the parent DB; segments/content remain owned by the parent.
     fs::copy(
         parent_dir.join("index.sqlite"),
@@ -2042,6 +2068,27 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         .into_iter()
         .map(|f| (f.path.clone(), f))
         .collect();
+
+    // Replace semantics for one origin: the SCIP document set is the source
+    // of truth for this analysis context. Documents absent from the new
+    // index must not keep stale coverage or facts. Other origins and L1 are
+    // untouched.
+    {
+        let s = store.borrow_mut();
+        s.conn().execute(
+            "DELETE FROM document_coverage WHERE origin=?1",
+            rusqlite::params![opts.origin],
+        )?;
+        s.conn().execute(
+            "DELETE FROM refs WHERE origin=?1",
+            rusqlite::params![opts.origin],
+        )?;
+        s.conn().execute(
+            "DELETE FROM symbol_locations WHERE origin=?1 AND symbol_id IN
+             (SELECT id FROM symbols WHERE scheme='scip')",
+            rusqlite::params![opts.origin],
+        )?;
+    }
 
     let mut covered = 0usize;
     let mut skipped = 0usize;
@@ -2133,7 +2180,8 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
             };
             let content = searcher.read_file(&path)?;
             let text = String::from_utf8_lossy(&content);
-            let facts = xref_scip::document_facts(&doc, &text, &path)?;
+            let mut facts = xref_scip::document_facts(&doc, &text, &path)?;
+            qualify_scip_local_facts(&mut facts, origin);
             let mut s = store.borrow_mut();
             s.apply_scip_document(meta.id, &opts.origin, confidence, &facts)?;
             covered += 1;
@@ -2147,6 +2195,23 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     );
     // On error the staged generation is simply never referenced.
     let meta = result?;
+
+    // Replace may have removed the last exact evidence for a shared symbol.
+    // Derived confidence is recomputed from the surviving locations/targets;
+    // it must never remain exact just because a deleted origin once was exact.
+    {
+        let s = store.borrow_mut();
+        s.conn().execute(
+            "UPDATE symbols SET confidence = CASE
+               WHEN EXISTS (SELECT 1 FROM symbol_locations l
+                            WHERE l.symbol_id=symbols.id AND l.confidence='exact')
+                 OR EXISTS (SELECT 1 FROM ref_targets t
+                            WHERE t.symbol_id=symbols.id AND t.confidence='exact')
+               THEN 'exact' ELSE 'heuristic' END
+             WHERE scheme='scip'",
+            [],
+        )?;
+    }
 
     // Publish: same segments/content/doc states, new generation + import info.
     let mut manifest = parent_manifest;
@@ -2550,6 +2615,63 @@ mod tests {
             assert!(ids.insert(id.clone()), "duplicate generation id {id}");
             assert!(path.is_dir(), "generation dir must be created new");
         }
+    }
+
+    #[test]
+    fn scip_import_rejects_reserved_origin_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = ScipImportOptions {
+            index_dir: dir.path().to_path_buf(),
+            scip_path: dir.path().join("missing.scip"),
+            origin: "l1".into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        };
+        let err = import_scip(&opts).unwrap_err().to_string();
+        assert!(err.contains("reserved name"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn scip_local_keys_include_the_analysis_origin() {
+        let make = || xref_scip::ScipDocumentFacts {
+            path: "a.c".into(),
+            encoding: xref_scip::Encoding::Utf8,
+            encoding_defaulted: false,
+            occurrences: vec![xref_scip::ScipOccurrenceFacts {
+                symbol_key: "scip|a.c|local 0".into(),
+                raw_symbol: "local 0".into(),
+                start_byte: 0,
+                end_byte: 1,
+                line: 1,
+                col: 1,
+                end_line: 1,
+                end_col: 2,
+                role: xref_scip::OccurrenceRole::Reference,
+            }],
+            symbols: vec![xref_scip::ScipSymbolFacts {
+                key: "scip|a.c|local 0".into(),
+                raw_symbol: "local 0".into(),
+                name: "local 0".into(),
+                kind: "local".into(),
+                container: None,
+                document: Some("a.c".into()),
+            }],
+        };
+        let mut a = make();
+        let mut b = make();
+        qualify_scip_local_facts(&mut a, "ctx-a");
+        qualify_scip_local_facts(&mut b, "ctx-b");
+        assert_ne!(a.symbols[0].key, b.symbols[0].key);
+        assert_eq!(a.occurrences[0].symbol_key, a.symbols[0].key);
+        assert_eq!(b.occurrences[0].symbol_key, b.symbols[0].key);
+        // Global symbols are not qualified.
+        let mut global = make();
+        global.symbols[0].kind = "function".into();
+        global.symbols[0].key = "cxx global#".into();
+        global.occurrences[0].raw_symbol = "cxx global#".into();
+        qualify_scip_local_facts(&mut global, "ctx-a");
+        assert_eq!(global.symbols[0].key, "cxx global#");
     }
 
     #[test]

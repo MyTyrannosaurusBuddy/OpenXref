@@ -1823,7 +1823,9 @@ fn scip_local_keys_do_not_collide_across_project_roots() {
     let gen_dir = idx.path().join("generations").join(&second.generation);
     let db = rusqlite::Connection::open(gen_dir.join("index.sqlite")).unwrap();
     let keys: Vec<String> = db
-        .prepare("SELECT key FROM symbols WHERE scheme='scip' AND key LIKE 'scip|%|local 1' ORDER BY key")
+        .prepare(
+            "SELECT key FROM symbols WHERE scheme='scip' AND key LIKE '%|local 1' ORDER BY key",
+        )
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -1831,7 +1833,10 @@ fn scip_local_keys_do_not_collide_across_project_roots() {
         .unwrap();
     assert_eq!(
         keys,
-        vec!["scip|proj1/src/a.c|local 1", "scip|proj2/src/a.c|local 1"]
+        vec![
+            "scip|o10:scip:proj1|d13:proj1/src/a.c|local 1",
+            "scip|o10:scip:proj2|d13:proj2/src/a.c|local 1",
+        ]
     );
 }
 
@@ -2476,7 +2481,7 @@ fn build_invalidates_l2_when_a_target_definition_changes() {
             .query_row(
                 "SELECT t.confidence FROM ref_targets t
                  JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id
-                 WHERE f.path='a.c' LIMIT 1",
+                 WHERE f.path='a.c' AND r.origin='scip:test' LIMIT 1",
                 [],
                 |r| r.get(0),
             )

@@ -1,6 +1,6 @@
-import { EditorView, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor, keymap, Decoration, type DecorationSet } from '@codemirror/view'
+import { EditorView, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, keymap, Decoration, type DecorationSet } from '@codemirror/view'
 import { Compartment, EditorState, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state'
-import { history, defaultKeymap, historyKeymap } from '@codemirror/commands'
+import { defaultKeymap } from '@codemirror/commands'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { cpp } from '@codemirror/lang-cpp'
 import { java } from '@codemirror/lang-java'
@@ -60,6 +60,8 @@ interface Target {
   scheme: string
   raw_symbol: string
   location: TargetLocation | null
+  /** Real definition, separate from a clicked declaration location. */
+  definition: TargetLocation | null
   /** Set when an L1 target was promoted to its proven SCIP alias. */
   via?: string | null
   /** Contexts supporting this target (ref origins / definition origins). */
@@ -68,6 +70,8 @@ interface Target {
 interface XrefResponse {
   snapshot_id: string
   status: 'resolved' | 'ambiguous' | 'unresolved' | 'unsupported'
+  /** Explicit semantic primary; never infer it from targets[0]. */
+  primary_symbol_id: number | null
   targets: Target[]
   refs_for: number | null
   refs_endpoint: string
@@ -187,8 +191,9 @@ let currentTotalLines = 0
 let requestEpoch = 0
 /** Bumped for every symbol click/navigation; stale xref/refs responses are dropped. */
 let detailEpoch = 0
-/** Whether the current file has a spans response (click fallback only if not). */
-let spansLoaded = false
+type SpanState = 'unavailable' | 'partial' | 'complete'
+/** Complete blocks undecorated clicks; partial keeps the fallback. */
+let spanState: SpanState = 'unavailable'
 
 /** Lines loaded before/after a target line. */
 const WINDOW_BEFORE = 200
@@ -239,26 +244,42 @@ const view = new EditorView({
       highlightActiveLineGutter(),
       highlightActiveLine(),
       drawSelection(),
-      dropCursor(),
-      history(),
-      keymap.of([...defaultKeymap, ...historyKeymap]),
+      // The editor is a snapshot viewer, not an editor: displayed positions
+      // must never drift from the indexed source coordinates.
+      EditorState.readOnly.of(true),
+      EditorView.editable.of(false),
+      keymap.of(defaultKeymap),
       oneDark,
       langCompartment.of([]),
       xrefSpansField,
       EditorView.domEventHandlers({
         click: (event, v) => {
-          // Once spans are available, only decorated symbols are links.
-          // Before that (or if the spans request failed), keep the old
-          // position fallback so a server hiccup never disables xref.
-          const decorated =
-            event.target instanceof Element &&
-            event.target.closest('.xref-symbol') != null
-          if (spansLoaded && !decorated) return false
+          // Once spans are complete, only decorated symbols are links.
+          // Partial/failed spans keep the old fallback.
+          const targetEl =
+            event.target instanceof Element
+              ? event.target.closest('.xref-symbol')
+              : null
+          if (spanState === 'complete' && !targetEl) return false
           const pos = v.posAtCoords({ x: event.clientX, y: event.clientY })
           if (pos == null || !currentPath) return false
-          const line = v.state.doc.lineAt(pos)
+          let clickPos = pos
+          if (targetEl) {
+            const from = Number(targetEl.getAttribute('data-xref-from'))
+            const to = Number(targetEl.getAttribute('data-xref-to'))
+            if (Number.isFinite(from) && Number.isFinite(to) && to > from) {
+              if (clickPos >= to) clickPos = to - 1
+              else if (clickPos < from) clickPos = from
+            }
+          }
+          const line = v.state.doc.lineAt(clickPos)
           // Absolute 0-based line and UTF-16 character.
-          void showXref(currentStartLine + line.number - 1, pos - line.from, requestEpoch, true)
+          void showXref(
+            currentStartLine + line.number - 1,
+            clickPos - line.from,
+            requestEpoch,
+            true,
+          )
           return false
         },
       }),
@@ -338,7 +359,7 @@ function renderResults(res: SearchResponse) {
 // ---------------------------------------------------------------------------
 
 function clearSpanDecorations() {
-  spansLoaded = false
+  spanState = 'unavailable'
   view.dispatch({ effects: setXrefSpans.of(Decoration.none) })
 }
 
@@ -346,6 +367,7 @@ function applySpanDecorations(
   spans: XrefSpan[],
   fileStartLine: number,
   epoch: number,
+  truncated: boolean,
 ) {
   if (epoch !== requestEpoch) return
   const doc = view.state.doc
@@ -378,6 +400,10 @@ function applySpanDecorations(
     const clickable = span.status === 'resolved' || span.status === 'ambiguous'
     if (!clickable) attrs.title += ' · not clickable'
     if (span.symbol_id != null) attrs['data-symbol-id'] = String(span.symbol_id)
+    // Bind the clickable range itself; the mouse-to-offset conversion can
+    // land on the right edge of the last character (a half-open boundary).
+    attrs['data-xref-from'] = String(from)
+    attrs['data-xref-to'] = String(to)
     builder.add(
       from,
       to,
@@ -388,7 +414,7 @@ function applySpanDecorations(
     )
   }
   view.dispatch({ effects: setXrefSpans.of(builder.finish()) })
-  spansLoaded = true
+  spanState = truncated ? 'partial' : 'complete'
 }
 
 async function loadSpans(
@@ -403,18 +429,23 @@ async function loadSpans(
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
     if (epoch !== requestEpoch || currentPath !== path) return
-    applySpanDecorations(res.spans, start, epoch)
+    applySpanDecorations(res.spans, start, epoch, res.truncated)
     if (res.truncated) {
       filebarEl.textContent += ' · symbols truncated'
     }
   } catch {
     // Decorations are an enhancement: keep the old click fallback usable.
     if (epoch === requestEpoch) {
-      spansLoaded = false
+      spanState = 'unavailable'
       view.dispatch({ effects: setXrefSpans.of(Decoration.none) })
     }
   }
 }
+
+type OpenFileResult =
+  | { status: 'committed'; fileEpoch: number; detailEpoch: number }
+  | { status: 'superseded' }
+  | { status: 'failed' }
 
 /**
  * Open a file. With a target line, load a bounded window around it and
@@ -424,9 +455,12 @@ async function openFile(
   path: string,
   targetLine0?: number,
   targetChar?: number,
-) {
+): Promise<OpenFileResult> {
   const epoch = ++requestEpoch
-  ++detailEpoch
+  const detail = ++detailEpoch
+  // Old content may still be on screen until the new file arrives; it must
+  // not accept clicks that would use the new request's coordinates.
+  currentPath = null
   clearXref()
   clearSpanDecorations()
   try {
@@ -436,7 +470,7 @@ async function openFile(
       `/api/v1/file?path=${qs(path)}&start_line=${start}&end_line=${end}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== requestEpoch) return
+    if (epoch !== requestEpoch) return { status: 'superseded' }
     currentPath = path
     currentStartLine = res.start_line
     currentTotalLines = res.total_lines
@@ -455,10 +489,12 @@ async function openFile(
       }
     }
     void loadSpans(path, res.start_line, res.end_line, epoch)
+    return { status: 'committed', fileEpoch: epoch, detailEpoch: detail }
   } catch (e) {
-    if (epoch !== requestEpoch) return
+    if (epoch !== requestEpoch) return { status: 'superseded' }
     resultsEl.replaceChildren(el('div', 'error', String(e)))
     show('results')
+    return { status: 'failed' }
   }
 }
 
@@ -500,8 +536,15 @@ async function showXref(
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
     if (epoch !== requestEpoch || detail !== detailEpoch) return
-    const target = res.targets[0]
-    if (autoNavigate && res.status === 'resolved' && target?.location) {
+    const target = res.targets.find(
+      (candidate) => candidate.symbol_id === res.primary_symbol_id,
+    )
+    if (
+      autoNavigate &&
+      res.status === 'resolved' &&
+      res.primary_symbol_id != null &&
+      target
+    ) {
       await navigateToTarget(target, `${target.kind} ${target.name}`, detail)
       return
     }
@@ -522,11 +565,12 @@ function renderDefinitionHead(target: Target, title: string, detail: number) {
     (target.confidence === 'exact' ? ' · exact' : ' · heuristic')
   head.appendChild(status)
   head.appendChild(el('div', 'xref-name', title || `${target.kind} ${target.name}`))
-  if (target.location) {
+  const location = target.definition ?? target.location
+  if (location) {
     const loc = el(
       'button',
       'xref-loc',
-      `${target.location.path}:${target.location.start_line + 1}:${target.location.start_character + 1}`,
+      `${location.path}:${location.start_line + 1}:${location.start_character + 1}`,
     )
     loc.onclick = () => void navigateToTarget(target, title, detail)
     head.appendChild(loc)
@@ -536,7 +580,7 @@ function renderDefinitionHead(target: Target, title: string, detail: number) {
 
 async function navigateToTarget(target: Target, title: string, detail: number) {
   if (detail !== detailEpoch || !target.location) return
-  const loc = target.location
+  const loc = target.definition ?? target.location
   const rel1 = loc.start_line - currentStartLine + 1
   if (
     currentPath === loc.path &&
@@ -549,11 +593,17 @@ async function navigateToTarget(target: Target, title: string, detail: number) {
     void loadRefs(target.symbol_id, title, detail)
     return
   }
-  await openFile(loc.path, loc.start_line)
-  if (currentPath !== loc.path) return
-  const navDetail = detailEpoch
-  renderDefinitionHead(target, title, navDetail)
-  void loadRefs(target.symbol_id, title, navDetail)
+  const opened = await openFile(loc.path, loc.start_line)
+  if (opened.status !== 'committed') return
+  if (
+    currentPath !== loc.path ||
+    opened.fileEpoch !== requestEpoch ||
+    opened.detailEpoch !== detailEpoch
+  ) {
+    return
+  }
+  renderDefinitionHead(target, title, opened.detailEpoch)
+  void loadRefs(target.symbol_id, title, opened.detailEpoch)
 }
 
 function renderXref(res: XrefResponse, detail: number) {
@@ -597,10 +647,13 @@ function renderXref(res: XrefResponse, detail: number) {
     return
   }
 
-  const t = res.targets[0]
+  const t =
+    res.targets.find((candidate) => candidate.symbol_id === res.primary_symbol_id) ??
+    res.targets[0]
   head.append(el('div', 'xref-name', `${t.kind} ${t.name}`))
-  if (t.location) {
-    const loc = el('button', 'xref-loc', `${t.location.path}:${t.location.start_line + 1}:${t.location.start_character + 1}`)
+  const targetLocation = t.definition ?? t.location
+  if (targetLocation) {
+    const loc = el('button', 'xref-loc', `${targetLocation.path}:${targetLocation.start_line + 1}:${targetLocation.start_character + 1}`)
     loc.onclick = () => void navigateToTarget(t, `${t.kind} ${t.name}`, detail)
     head.appendChild(loc)
   } else {

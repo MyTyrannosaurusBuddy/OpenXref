@@ -521,11 +521,34 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
             }
             None => None,
         };
+        // A target's representative location may be the declaration the user
+        // clicked. Keep that location for display, but separately expose the
+        // real definition so navigation does not bounce back to the header.
+        let definition = if t.location.is_some() {
+            searcher
+                .store()
+                .definition_for_symbol(t.symbol_id, p.origin.as_deref())?
+                .map(|d| -> Result<Value, ApiError> {
+                    let text = file_text(searcher, &mut cache, &d.path)?;
+                    let (sl, sc) = byte_to_utf16_position(text, d.start_byte as usize);
+                    let (el, ec) = byte_to_utf16_position(text, d.end_byte as usize);
+                    Ok(json!({
+                        "path": d.path,
+                        "start_byte": d.start_byte, "end_byte": d.end_byte,
+                        "start_line": sl, "start_character": sc,
+                        "end_line": el, "end_character": ec,
+                    }))
+                })
+                .transpose()?
+        } else {
+            None
+        };
         targets.push(json!({
             "symbol_id": t.symbol_id, "rank": t.rank, "confidence": t.confidence,
             "name": t.name, "kind": t.kind, "role": t.role,
             "scheme": t.scheme, "raw_symbol": t.raw_symbol,
             "location": location,
+            "definition": definition,
             "via": t.via,
             "origins": t.origins,
         }));
@@ -533,8 +556,11 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "status": x.status,
+        "primary_symbol_id": x.primary_symbol_id,
         "targets": targets,
-        "refs_for": if x.status == "resolved" { x.targets.first().map(|t| t.symbol_id) } else { None },
+        // Navigation and references must use the explicit primary, never
+        // targets[0]: target order is display order, not semantic order.
+        "refs_for": x.primary_symbol_id,
         "refs_endpoint": "/api/v1/refs",
         "via_reference": x.via_ref,
         "candidate_count": x.candidate_count,

@@ -284,6 +284,7 @@ async fn xref_ambiguous_has_no_embedded_refs() {
     // References are never embedded: the client pages /api/v1/refs instead.
     assert!(v.get("references").is_none());
     assert_eq!(v["refs_for"], Value::Null);
+    assert_eq!(v["primary_symbol_id"], Value::Null);
     assert_eq!(v["refs_endpoint"], "/api/v1/refs");
 }
 
@@ -324,6 +325,23 @@ async fn xref_symbols_and_refs_report_utf16_positions() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["status"], "resolved");
     assert_eq!(v["targets"][0]["location"]["start_character"], def_char);
+    assert_eq!(v["primary_symbol_id"], sym);
+    assert_eq!(v["refs_for"], sym);
+    assert_eq!(v["targets"][0]["definition"]["start_character"], def_char);
+}
+
+#[tokio::test]
+async fn click_declaration_exposes_the_real_definition() {
+    let f = fixture(&[
+        ("a.h", "void foo(void);\n"),
+        ("a.c", "#include \"a.h\"\nvoid foo(void) { }\n"),
+    ]);
+    let (s, v) = get(&f.app, "/api/v1/xref?path=a.h&line=0&character=5").await;
+    assert_eq!(s, StatusCode::OK, "body: {v}");
+    assert_eq!(v["status"], "resolved");
+    assert_eq!(v["primary_symbol_id"], v["refs_for"]);
+    assert_eq!(v["targets"][0]["definition"]["path"], "a.c");
+    assert_eq!(v["targets"][0]["definition"]["start_line"], 1);
 }
 
 #[tokio::test]

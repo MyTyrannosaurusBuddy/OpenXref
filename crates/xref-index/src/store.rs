@@ -702,10 +702,11 @@ impl Store {
             params![file_id],
             |r| r.get(0),
         )?;
-        // Replace this origin's reference occurrences and the document's L1
-        // refs (the document is now served by L2). Other origins are kept.
+        // Replace only this origin's reference occurrences. L1 facts are
+        // independent evidence and must stay for uncovered-origin fallback;
+        // visibility is selected by coverage at query time.
         tx.execute(
-            "DELETE FROM refs WHERE file_id=?1 AND (origin=?2 OR origin='l1')",
+            "DELETE FROM refs WHERE file_id=?1 AND origin=?2",
             params![file_id, origin],
         )?;
         // Remove only this origin's previous L2 locations so re-importing is
@@ -722,6 +723,16 @@ impl Store {
                 "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,origin,confidence)
                  VALUES('scip',?1,?2,?3,?4,?5,?6,?7,?8)
                  ON CONFLICT(scheme,key) DO UPDATE SET
+                   raw_symbol=CASE WHEN symbols.kind='external' AND excluded.kind!='external'
+                                   THEN excluded.raw_symbol ELSE symbols.raw_symbol END,
+                   lang=CASE WHEN symbols.kind='external' AND excluded.kind!='external'
+                             THEN excluded.lang ELSE symbols.lang END,
+                   name=CASE WHEN symbols.kind='external' AND excluded.kind!='external'
+                             THEN excluded.name ELSE symbols.name END,
+                   kind=CASE WHEN symbols.kind='external' AND excluded.kind!='external'
+                             THEN excluded.kind ELSE symbols.kind END,
+                   container=CASE WHEN symbols.kind='external' AND excluded.kind!='external'
+                                  THEN excluded.container ELSE symbols.container END,
                    confidence=CASE WHEN symbols.confidence='exact' OR excluded.confidence='exact'
                                    THEN 'exact' ELSE 'heuristic' END",
             )?;
@@ -744,10 +755,17 @@ impl Store {
                     })
                     .optional()?
                 {
-                    let conflict = raw.as_deref() != Some(s.raw_symbol.as_str())
-                        || name != s.name
-                        || kind != s.kind
-                        || container != s.container;
+                    // A metadata-only placeholder may materialize into a real
+                    // descriptor. A real descriptor always wins over a later
+                    // placeholder; two real descriptors still conflict.
+                    let existing_placeholder = kind == "external";
+                    let incoming_placeholder = s.kind == "external";
+                    let conflict = !existing_placeholder
+                        && !incoming_placeholder
+                        && (raw.as_deref() != Some(s.raw_symbol.as_str())
+                            || name != s.name
+                            || kind != s.kind
+                            || container != s.container);
                     anyhow::ensure!(
                         !conflict,
                         "SCIP symbol metadata conflict for {} (origin {origin}); \
@@ -1086,17 +1104,16 @@ impl Store {
                         name,
                         kind,
                         origins: HashSet::new(),
-                        any_resolved: false,
                         any_ambiguous: false,
                         any_unsupported: false,
                         target_ids: HashSet::new(),
+                        resolved_primaries: HashSet::new(),
                         candidate_count: None,
                         scheme: None,
                         confidence: None,
                     });
                 e.origins.insert(origin);
                 match status.as_str() {
-                    STATUS_RESOLVED => e.any_resolved = true,
                     STATUS_AMBIGUOUS => e.any_ambiguous = true,
                     STATUS_UNSUPPORTED => e.any_unsupported = true,
                     _ => {}
@@ -1107,6 +1124,9 @@ impl Store {
                 }
                 if let Some(id) = target_id {
                     e.target_ids.insert(id);
+                    if status == STATUS_RESOLVED {
+                        e.resolved_primaries.insert(id);
+                    }
                 }
                 if e.scheme.is_none() {
                     e.scheme = target_scheme;
@@ -1160,20 +1180,12 @@ impl Store {
             } else if let Some(r) = refs.get(&key) {
                 let mut origins: Vec<String> = r.origins.iter().cloned().collect();
                 origins.sort();
-                let status = if r.target_ids.len() > 1 || r.any_ambiguous {
-                    STATUS_AMBIGUOUS
-                } else if r.any_resolved {
-                    STATUS_RESOLVED
-                } else if r.any_unsupported {
-                    STATUS_UNSUPPORTED
-                } else {
-                    STATUS_UNRESOLVED
-                };
-                let symbol_id = if status == STATUS_RESOLVED && r.target_ids.len() == 1 {
-                    Some(*r.target_ids.iter().next().unwrap())
-                } else {
-                    None
-                };
+                let (status, symbol_id) = evidence_status(
+                    &r.resolved_primaries,
+                    r.any_ambiguous,
+                    r.any_unsupported,
+                    !r.target_ids.is_empty(),
+                );
                 let mut candidate_count = r.candidate_count;
                 if r.target_ids.len() > 1 {
                     let n = r.target_ids.len() as u32;
@@ -1195,8 +1207,21 @@ impl Store {
             }
         }
 
+        let evidence_incomplete = defs_raw > cap || refs_raw > cap;
+        if evidence_incomplete {
+            // The raw row cap may have cut some origins of a span before the
+            // semantic merge. Never keep a resolved/primary claim that could
+            // be missing evidence; the point query still has the complete DB.
+            for span in &mut spans {
+                if span.status == STATUS_RESOLVED {
+                    span.status = STATUS_AMBIGUOUS.to_string();
+                    span.symbol_id = None;
+                }
+            }
+        }
+
         Ok(SpanPage {
-            truncated: defs_raw > cap || refs_raw > cap || spans.len() < total_keys,
+            truncated: evidence_incomplete || spans.len() < total_keys,
             spans,
         })
     }
@@ -1295,6 +1320,39 @@ impl Store {
         Ok((files as u64, symbols as u64, refs as u64))
     }
 
+    /// The real definition location for one logical symbol identity, if any.
+    /// Declarations are intentionally not used as a fallback here: callers
+    /// that want a fallback still have the occurrence location.
+    pub fn definition_for_symbol(
+        &self,
+        symbol_id: i64,
+        origin: Option<&str>,
+    ) -> Result<Option<XrefLocSpan>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT f.path, l.line, l.col, l.end_line, l.end_col,
+                        l.start_byte, l.end_byte
+                 FROM symbol_locations l JOIN files f ON f.id=l.file_id
+                 WHERE l.symbol_id=?1 AND l.role='definition'
+                   AND (?2 IS NULL OR l.origin=?2)
+                 ORDER BY l.id LIMIT 1",
+                params![symbol_id, origin],
+                |r| {
+                    Ok(XrefLocSpan {
+                        path: r.get(0)?,
+                        line: r.get(1)?,
+                        col: r.get(2)?,
+                        end_line: r.get(3)?,
+                        end_col: r.get(4)?,
+                        start_byte: r.get(5)?,
+                        end_byte: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Resolve the cursor position to a four-state status plus ranked
     /// candidate targets. References are not embedded: clients page them
     /// through `refs_for_symbol_page` using the target's symbol id.
@@ -1315,6 +1373,11 @@ impl Store {
         let targets = self.target_at_symbol(file_id, line, col, origin)?;
         if !targets.is_empty() {
             let count = targets.len();
+            let primary_symbol_id = if count == 1 {
+                Some(targets[0].symbol_id)
+            } else {
+                None
+            };
             return Ok(XrefResult {
                 status: if count == 1 {
                     STATUS_RESOLVED
@@ -1322,6 +1385,7 @@ impl Store {
                     STATUS_AMBIGUOUS
                 }
                 .to_string(),
+                primary_symbol_id,
                 targets,
                 via_ref: false,
                 candidate_count: Some(count as u32),
@@ -1333,6 +1397,7 @@ impl Store {
         if refs.is_empty() {
             return Ok(XrefResult {
                 status: STATUS_UNRESOLVED.to_string(),
+                primary_symbol_id: None,
                 targets: Vec::new(),
                 via_ref: false,
                 candidate_count: None,
@@ -1355,7 +1420,7 @@ impl Store {
                 any_unsupported = true;
             }
             truncated |= m.candidates_truncated;
-            let targets = self.targets_for_ref(m.id)?;
+            let targets = self.targets_for_ref(m.id, origin)?;
             if m.status == STATUS_RESOLVED {
                 if let Some(first) = targets.first() {
                     resolved_primaries.insert(first.symbol_id);
@@ -1390,15 +1455,12 @@ impl Store {
         // resolved; different primaries conflict. Without resolved evidence,
         // an existing ambiguity stays ambiguous; otherwise unsupported /
         // unresolved follow the evidence.
-        let status = if resolved_primaries.len() == 1 {
-            STATUS_RESOLVED
-        } else if resolved_primaries.len() > 1 || any_ambiguous || !merged.is_empty() {
-            STATUS_AMBIGUOUS
-        } else if any_unsupported {
-            STATUS_UNSUPPORTED
-        } else {
-            STATUS_UNRESOLVED
-        };
+        let (status, primary_symbol_id) = evidence_status(
+            &resolved_primaries,
+            any_ambiguous,
+            any_unsupported,
+            !merged.is_empty(),
+        );
         let candidate_count = if refs.len() == 1 {
             refs[0].candidate_count
         } else if merged.is_empty() {
@@ -1408,6 +1470,7 @@ impl Store {
         };
         Ok(XrefResult {
             status: status.to_string(),
+            primary_symbol_id,
             candidate_count,
             targets: merged,
             via_ref: true,
@@ -1461,7 +1524,7 @@ impl Store {
              JOIN files f ON f.id = l.file_id
              WHERE l.file_id=?1
                AND (l.line < ?2 OR (l.line = ?2 AND l.col <= ?3))
-               AND (l.end_line > ?2 OR (l.end_line = ?2 AND l.end_col >= ?3))
+               AND (l.end_line > ?2 OR (l.end_line = ?2 AND l.end_col > ?3))
                AND ((?4 IS NOT NULL AND l.origin=?4)
                     OR (?4 IS NULL AND l.origin!='l1'))
              ORDER BY (l.end_byte - l.start_byte) ASC, l.id ASC",
@@ -1585,7 +1648,7 @@ impl Store {
              FROM refs
              WHERE file_id=?1
                AND (line < ?2 OR (line = ?2 AND col <= ?3))
-               AND (end_line > ?2 OR (end_line = ?2 AND end_col >= ?3))
+               AND (end_line > ?2 OR (end_line = ?2 AND end_col > ?3))
                AND ((?4 IS NULL AND (origin!='l1' OR NOT EXISTS (
                        SELECT 1 FROM document_coverage dc WHERE dc.file_id=refs.file_id)))
                     OR (?4 IS NOT NULL AND (origin=?4 OR (origin='l1' AND NOT EXISTS (
@@ -1666,7 +1729,12 @@ impl Store {
     }
 
     /// One target row with its representative location (definition first).
-    fn target_for_symbol(&self, symbol_id: i64, via: Option<&str>) -> Result<Option<XrefTarget>> {
+    fn target_for_symbol(
+        &self,
+        symbol_id: i64,
+        via: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<Option<XrefTarget>> {
         Ok(self
             .conn
             .query_row(
@@ -1675,12 +1743,13 @@ impl Store {
                  FROM symbols s
                  LEFT JOIN symbol_locations l ON l.id = (
                      SELECT l2.id FROM symbol_locations l2 WHERE l2.symbol_id=s.id
+                       AND (?2 IS NULL OR l2.origin=?2)
                      ORDER BY CASE l2.role WHEN 'definition' THEN 0 ELSE 1 END, l2.id
                      LIMIT 1
                  )
                  LEFT JOIN files f ON f.id=l.file_id
                  WHERE s.id=?1",
-                params![symbol_id],
+                params![symbol_id, origin],
                 |r| {
                     let path: Option<String> = r.get(6)?;
                     let line: Option<u32> = r.get(7)?;
@@ -1728,7 +1797,7 @@ impl Store {
             .optional()?)
     }
 
-    fn targets_for_ref(&self, ref_id: i64) -> Result<Vec<XrefTarget>> {
+    fn targets_for_ref(&self, ref_id: i64, origin: Option<&str>) -> Result<Vec<XrefTarget>> {
         // LEFT JOIN: a placeholder symbol has no location and must still be
         // returned as a target.
         let mut stmt = self.conn.prepare(
@@ -1739,6 +1808,7 @@ impl Store {
              JOIN symbols s ON s.id = t.symbol_id
              LEFT JOIN symbol_locations l ON l.id = (
                  SELECT l2.id FROM symbol_locations l2 WHERE l2.symbol_id = s.id
+                   AND (?2 IS NULL OR l2.origin=?2)
                  ORDER BY CASE l2.role WHEN 'definition' THEN 0 ELSE 1 END, l2.id
                  LIMIT 1
              )
@@ -1747,7 +1817,7 @@ impl Store {
              ORDER BY t.rank, CASE WHEN s.scheme='scip' THEN 0 ELSE 1 END, t.symbol_id
              LIMIT 100",
         )?;
-        let rows = stmt.query_map(params![ref_id], |r| {
+        let rows = stmt.query_map(params![ref_id, origin], |r| {
             let path: Option<String> = r.get(7)?;
             let line: Option<u32> = r.get(8)?;
             let col: Option<u32> = r.get(9)?;
@@ -1796,7 +1866,9 @@ impl Store {
         for t in targets {
             if t.scheme == "l1" {
                 if let Some(alias_id) = self.alias_of(t.symbol_id)? {
-                    if let Some(mut a) = self.target_for_symbol(alias_id, Some("l1+scip"))? {
+                    if let Some(mut a) =
+                        self.target_for_symbol(alias_id, Some("l1+scip"), origin)?
+                    {
                         a.rank = t.rank;
                         // L2 proves the definition identity, not the L1
                         // resolution relation: keep the L1 confidence.
@@ -2102,10 +2174,10 @@ struct RefAgg {
     name: String,
     kind: String,
     origins: HashSet<String>,
-    any_resolved: bool,
     any_ambiguous: bool,
     any_unsupported: bool,
     target_ids: HashSet<i64>,
+    resolved_primaries: HashSet<i64>,
     candidate_count: Option<u32>,
     scheme: Option<String>,
     confidence: Option<String>,
@@ -2183,10 +2255,32 @@ pub struct XrefLocSpan {
 #[derive(Debug, Clone)]
 pub struct XrefResult {
     pub status: String,
+    /// The one rank-0 symbol supported by every resolved origin. Only set
+    /// when `status == "resolved"`; array order is never the primary contract.
+    pub primary_symbol_id: Option<i64>,
     pub targets: Vec<XrefTarget>,
     pub via_ref: bool,
     pub candidate_count: Option<u32>,
     pub candidates_truncated: bool,
+}
+
+/// Shared status/primary rule for point xref and the spans batch view.
+fn evidence_status(
+    resolved_primaries: &HashSet<i64>,
+    any_ambiguous: bool,
+    any_unsupported: bool,
+    has_targets: bool,
+) -> (&'static str, Option<i64>) {
+    if resolved_primaries.len() == 1 {
+        let primary = *resolved_primaries.iter().next().unwrap();
+        (STATUS_RESOLVED, Some(primary))
+    } else if resolved_primaries.len() > 1 || any_ambiguous || has_targets {
+        (STATUS_AMBIGUOUS, None)
+    } else if any_unsupported {
+        (STATUS_UNSUPPORTED, None)
+    } else {
+        (STATUS_UNRESOLVED, None)
+    }
 }
 
 fn now_ms() -> i64 {
@@ -2206,9 +2300,9 @@ mod tests {
         (dir, store)
     }
 
-    fn add_file(s: &mut Store, path: &str) -> i64 {
+    fn add_file_with_doc(s: &mut Store, path: &str, doc_id: u32) -> i64 {
         s.insert_file(&FileInsert {
-            doc_id: 0,
+            doc_id,
             path,
             repo: None,
             lang: "c",
@@ -2221,6 +2315,10 @@ mod tests {
             content_length: 64,
         })
         .unwrap()
+    }
+
+    fn add_file(s: &mut Store, path: &str) -> i64 {
+        add_file_with_doc(s, path, 0)
     }
 
     fn add_symbol(s: &mut Store, key: &str, name: &str, kind: &str) -> i64 {
@@ -2392,6 +2490,325 @@ mod tests {
     }
 
     #[test]
+    fn xref_primary_is_explicit_not_target_order() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let x = add_symbol(&mut s, "c::x", "x", "function");
+        let y = add_symbol(&mut s, "c::y", "y", "function");
+
+        // Origin A: ambiguous X/Y. Origin B: resolved Y.
+        let a = s
+            .insert_ref(
+                fid,
+                0,
+                1,
+                1,
+                1,
+                1,
+                2,
+                "x",
+                "function",
+                None,
+                STATUS_AMBIGUOUS,
+            )
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: a,
+                symbol_id: x,
+                rank: 0,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: a,
+                symbol_id: y,
+                rank: 1,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+        ])
+        .unwrap();
+        s.conn()
+            .execute("UPDATE refs SET origin='scip-a' WHERE id=?1", params![a])
+            .unwrap();
+
+        let b = s
+            .insert_ref(
+                fid,
+                0,
+                1,
+                1,
+                1,
+                1,
+                2,
+                "x",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id: b,
+            symbol_id: y,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+        s.conn()
+            .execute("UPDATE refs SET origin='scip-b' WHERE id=?1", params![b])
+            .unwrap();
+        for origin in ["scip-a", "scip-b"] {
+            s.conn()
+                .execute(
+                    "INSERT INTO document_coverage(file_id,origin,state)
+                     VALUES(?1,?2,'covered')",
+                    params![fid, origin],
+                )
+                .unwrap();
+        }
+
+        let result = s.xref_at(fid, 1, 1).unwrap();
+        assert_eq!(result.status, STATUS_RESOLVED);
+        assert_eq!(result.primary_symbol_id, Some(y));
+        assert!(result.targets.len() >= 2, "targets: {:?}", result.targets);
+        assert_ne!(
+            result.targets[0].symbol_id, y,
+            "test must exercise primary != targets[0]"
+        );
+
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        let span = page
+            .spans
+            .iter()
+            .find(|span| span.start_byte == 0 && span.end_byte == 1)
+            .unwrap();
+        assert_eq!(span.status, STATUS_RESOLVED);
+        assert_eq!(span.symbol_id, Some(y));
+
+        // Reverse insertion order: the primary must not change even though
+        // the array order now starts with Y.
+        s.conn().execute("DELETE FROM refs", []).unwrap();
+        let b2 = s
+            .insert_ref(
+                fid,
+                0,
+                1,
+                1,
+                1,
+                1,
+                2,
+                "x",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id: b2,
+            symbol_id: y,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+        s.conn()
+            .execute("UPDATE refs SET origin='scip-b' WHERE id=?1", params![b2])
+            .unwrap();
+        let a2 = s
+            .insert_ref(
+                fid,
+                0,
+                1,
+                1,
+                1,
+                1,
+                2,
+                "x",
+                "function",
+                None,
+                STATUS_AMBIGUOUS,
+            )
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: a2,
+                symbol_id: x,
+                rank: 0,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: a2,
+                symbol_id: y,
+                rank: 1,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+        ])
+        .unwrap();
+        s.conn()
+            .execute("UPDATE refs SET origin='scip-a' WHERE id=?1", params![a2])
+            .unwrap();
+        let reversed = s.xref_at(fid, 1, 1).unwrap();
+        assert_eq!(reversed.status, STATUS_RESOLVED);
+        assert_eq!(reversed.primary_symbol_id, Some(y));
+    }
+
+    #[test]
+    fn definition_for_symbol_skips_declarations() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let sym = add_symbol(&mut s, "c::foo", "foo", "function");
+        s.insert_symbol_location(sym, fid, 0, 3, 1, 1, 1, 4, "declaration")
+            .unwrap();
+        s.insert_symbol_location(sym, fid, 10, 13, 2, 1, 2, 4, "definition")
+            .unwrap();
+        let def = s.definition_for_symbol(sym, None).unwrap().unwrap();
+        assert_eq!(def.line, 2);
+        assert_eq!(def.col, 1);
+
+        let decl_only = add_symbol(&mut s, "c::decl_only", "decl_only", "function");
+        s.insert_symbol_location(decl_only, fid, 20, 29, 3, 1, 3, 10, "declaration")
+            .unwrap();
+        assert!(s.definition_for_symbol(decl_only, None).unwrap().is_none());
+
+        let scoped = add_symbol(&mut s, "c::scoped", "scoped", "function");
+        s.insert_symbol_location(scoped, fid, 30, 36, 4, 1, 4, 7, "definition")
+            .unwrap();
+        s.insert_symbol_location(scoped, fid, 40, 46, 5, 1, 5, 7, "definition")
+            .unwrap();
+        s.conn()
+            .execute(
+                "UPDATE symbol_locations SET origin='ctx-a' WHERE symbol_id=?1 AND line=4",
+                params![scoped],
+            )
+            .unwrap();
+        s.conn()
+            .execute(
+                "UPDATE symbol_locations SET origin='ctx-b' WHERE symbol_id=?1 AND line=5",
+                params![scoped],
+            )
+            .unwrap();
+        assert_eq!(
+            s.definition_for_symbol(scoped, Some("ctx-a"))
+                .unwrap()
+                .unwrap()
+                .line,
+            4
+        );
+        assert_eq!(
+            s.definition_for_symbol(scoped, Some("ctx-b"))
+                .unwrap()
+                .unwrap()
+                .line,
+            5
+        );
+    }
+
+    #[test]
+    fn xref_point_query_uses_half_open_end_boundary() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let sym = add_symbol(&mut s, "c::foo", "foo", "function");
+        // 1-based byte columns 1..6, i.e. [start, end).
+        s.insert_symbol_location(sym, fid, 0, 5, 1, 1, 1, 6, "definition")
+            .unwrap();
+        assert_eq!(s.xref_at(fid, 1, 5).unwrap().status, STATUS_RESOLVED);
+        assert_eq!(s.xref_at(fid, 1, 6).unwrap().status, STATUS_UNRESOLVED);
+    }
+
+    #[test]
+    fn xref_target_location_respects_explicit_origin() {
+        let (_d, mut s) = tmp_store();
+        let use_fid = add_file_with_doc(&mut s, "use.c", 0);
+        let a_fid = add_file_with_doc(&mut s, "a.c", 1);
+        let b_fid = add_file_with_doc(&mut s, "b.c", 2);
+        let sym = add_symbol(&mut s, "c::foo", "foo", "function");
+        s.insert_symbol_location(sym, a_fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.insert_symbol_location(sym, b_fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.conn()
+            .execute(
+                "UPDATE symbol_locations SET origin='ctx-a' WHERE symbol_id=?1 AND file_id=?2",
+                params![sym, a_fid],
+            )
+            .unwrap();
+        s.conn()
+            .execute(
+                "UPDATE symbol_locations SET origin='ctx-b' WHERE symbol_id=?1 AND file_id=?2",
+                params![sym, b_fid],
+            )
+            .unwrap();
+        let ref_id = s
+            .insert_ref(
+                use_fid,
+                0,
+                3,
+                1,
+                1,
+                1,
+                4,
+                "foo",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id,
+            symbol_id: sym,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+
+        let a = s.xref_at_with_origin(use_fid, 1, 1, Some("ctx-a")).unwrap();
+        assert_eq!(a.targets[0].location.as_ref().unwrap().path, "a.c");
+        let b = s.xref_at_with_origin(use_fid, 1, 1, Some("ctx-b")).unwrap();
+        assert_eq!(b.targets[0].location.as_ref().unwrap().path, "b.c");
+    }
+
+    #[test]
+    fn xref_half_open_boundaries_are_adjacent_and_multiline_safe() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        let m = add_symbol(&mut s, "c::m", "m", "function");
+        s.insert_symbol_location(a, fid, 0, 1, 1, 1, 1, 2, "definition")
+            .unwrap();
+        s.insert_symbol_location(b, fid, 1, 2, 1, 2, 1, 3, "definition")
+            .unwrap();
+        s.insert_symbol_location(m, fid, 10, 20, 2, 1, 3, 3, "definition")
+            .unwrap();
+
+        assert_eq!(s.xref_at(fid, 1, 1).unwrap().targets[0].symbol_id, a);
+        assert_eq!(s.xref_at(fid, 1, 2).unwrap().targets[0].symbol_id, b);
+        assert_eq!(s.xref_at(fid, 2, 1).unwrap().targets[0].symbol_id, m);
+        assert_eq!(s.xref_at(fid, 3, 2).unwrap().targets[0].symbol_id, m);
+        assert_eq!(s.xref_at(fid, 3, 3).unwrap().status, STATUS_UNRESOLVED);
+
+        let first_line = s.spans_in_file(fid, 0, 1, None, 100).unwrap();
+        assert!(first_line.spans.iter().all(|span| span.start_byte < 2));
+        let second_line = s.spans_in_file(fid, 1, 2, None, 100).unwrap();
+        assert!(second_line
+            .spans
+            .iter()
+            .any(|span| span.symbol_id == Some(m)));
+    }
+
+    #[test]
     fn spans_are_bounded_by_window_and_cap() {
         let (_d, mut s) = tmp_store();
         let fid = add_file(&mut s, "a.c");
@@ -2411,6 +2828,12 @@ mod tests {
         let page = s.spans_in_file(fid, 0, 10, None, 2).unwrap();
         assert_eq!(page.spans.len(), 2);
         assert!(page.truncated);
+        // A raw-row cut may also have cut another origin of these spans.
+        // Do not present a unique target without complete evidence.
+        assert!(page
+            .spans
+            .iter()
+            .all(|span| span.status == STATUS_AMBIGUOUS && span.symbol_id.is_none()));
     }
 
     #[test]
@@ -2663,6 +3086,65 @@ mod tests {
     }
 
     #[test]
+    fn external_placeholder_materializes_without_splitting_identity() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let placeholder = s.upsert_external_symbol("ctx-a", "cxx ext#").unwrap();
+        let facts = xref_scip::ScipDocumentFacts {
+            path: "a.c".into(),
+            encoding: xref_scip::Encoding::Utf8,
+            encoding_defaulted: false,
+            occurrences: vec![xref_scip::ScipOccurrenceFacts {
+                symbol_key: "cxx ext#".into(),
+                raw_symbol: "cxx ext#".into(),
+                start_byte: 0,
+                end_byte: 3,
+                line: 1,
+                col: 1,
+                end_line: 1,
+                end_col: 4,
+                role: xref_scip::OccurrenceRole::Definition,
+            }],
+            symbols: vec![xref_scip::ScipSymbolFacts {
+                key: "cxx ext#".into(),
+                raw_symbol: "cxx ext#".into(),
+                name: "ext".into(),
+                kind: "class".into(),
+                container: None,
+                document: None,
+            }],
+        };
+        s.apply_scip_document(fid, "ctx-b", "exact", &facts)
+            .unwrap();
+        let (id, name, kind) = s
+            .conn()
+            .query_row(
+                "SELECT id, name, kind FROM symbols WHERE scheme='scip' AND key='cxx ext#'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(id, placeholder);
+        assert_eq!(name, "ext");
+        assert_eq!(kind, "class");
+        let locations: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM symbol_locations WHERE symbol_id=?1 AND file_id=?2",
+                params![placeholder, fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(locations, 1);
+    }
+
+    #[test]
     fn unresolved_without_targets_keeps_its_status() {
         let (_d, mut s) = tmp_store();
         let fid = s
@@ -2841,16 +3323,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, 1);
-        // This file's refs are now the L2 ones, deduplicated.
-        let (n, status): (i64, String) = s
+        // L1 and L2 refs coexist; coverage-aware queries choose the view.
+        let mut counts: HashMap<String, i64> = HashMap::new();
+        {
+            let mut stmt = s
+                .conn()
+                .prepare("SELECT origin, COUNT(*) FROM refs WHERE file_id=?1 GROUP BY origin")
+                .unwrap();
+            let rows = stmt
+                .query_map(params![fid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .unwrap();
+            for row in rows {
+                let (origin, n) = row.unwrap();
+                counts.insert(origin, n);
+            }
+        }
+        assert_eq!(counts.get("l1"), Some(&1));
+        assert_eq!(counts.get("scip:test"), Some(&1));
+        let status: String = s
             .conn()
             .query_row(
-                "SELECT COUNT(*), MAX(resolution_status) FROM refs WHERE file_id=?1",
+                "SELECT resolution_status FROM refs WHERE file_id=?1 AND origin='scip:test'",
                 params![fid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(n, 1);
         assert_eq!(status, "resolved");
         // Raw symbol is preserved next to the internal key.
         let (key, raw): (String, String) = s
@@ -2895,15 +3394,24 @@ mod tests {
             l2_after, l2_before,
             "re-import must not duplicate locations"
         );
-        let refs: i64 = s
+        let scip_refs: i64 = s
             .conn()
             .query_row(
-                "SELECT COUNT(*) FROM refs WHERE file_id=?1",
+                "SELECT COUNT(*) FROM refs WHERE file_id=?1 AND origin='scip:test'",
                 params![fid],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(refs, 1, "re-import must not duplicate refs");
+        assert_eq!(scip_refs, 1, "re-import must not duplicate L2 refs");
+        let l1_refs: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM refs WHERE file_id=?1 AND origin='l1'",
+                params![fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(l1_refs, 1, "re-import must preserve independent L1 refs");
     }
 
     #[test]
