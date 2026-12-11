@@ -7,6 +7,9 @@
 
 - 快照不可变：`snapshot_id` 即索引 generation（例如
   `gen-1796982958961`）。请求可带 `snapshot_id`；不匹配返回 `409`。
+- 当前前端在 stats 成功后固定 snapshot identity；此后所有快照读请求自动携带
+  `snapshot_id` 并校验响应。`409` 或响应 snapshot 不匹配时显示显式 Reload，
+  不把旧 symbol_id/坐标交给新代。`stats` 是唯一的 bootstrap 未 pin 请求。
 - 行/字符：**0-based UTF-16 line/character**，范围是半开区间
   `[start, end)`。API 的 `line`、`character` 与 URL 的 1-based `line/char`
   不同，前端负责转换。
@@ -41,7 +44,7 @@
 5000 行（`MAX_FILE_LINES`）。
 
 返回：`lines[]`、`start_line`、`end_line`、`total_lines`、`lang`、
-`encoding`（`utf-8-lossy` 或 `ascii`）、`snapshot_id`。
+`encoding`（当前固定 `utf-8-lossy`）、`snapshot_id`。
 
 ## 5. `GET /api/v1/xref/spans`
 
@@ -74,6 +77,7 @@
       "status": "resolved",
       "symbol_id": 123,
       "candidate_count": 1,
+      "candidate_count_raw": 1,
       "origins": ["l1"],
       "scheme": "l1",
       "confidence": "heuristic",
@@ -110,10 +114,11 @@
 - `incomplete=true` 只表示**当前 span 自身**的 raw-row 证据可能被切掉；它
   不是真实歧义，也不应被 UI 当成 resolved 的唯一目标。
 - `candidates_truncated=true` 表示该 reference 在索引期就截断了候选；此时
-  `candidate_count` 是**下界**，不是精确去重数。它与页面 `truncated`、span
-  `incomplete` 是三种不同标记，不能互相替代。
-- 证据完整时，span 的 `candidate_count` 是所有 rank 的规范化唯一 target 数，
-  与点查询一致；`resolved` 的 primary 仍只由 rank-0 resolved 目标决定。
+  `candidate_count` 是**已存规范化 target 的下界**，不是精确数量；原始
+  pre-truncation 计数在独立的 `candidate_count_raw` 诊断字段中。它与页面
+  `truncated`、span `incomplete` 是三种不同标记，不能互相替代。
+- 证据完整时，span/point 的 `candidate_count` 都是所有 rank 的规范化唯一
+  target 数；`resolved` 的 primary 仍只由 rank-0 resolved 目标决定。
 - span 的 `confidence`/`scheme` 只在唯一 primary 时给出；ambiguous span 为
   `null`，不会把某个候选的 `exact` 附给另一个 identity。
 - 同范围 definition 优先于 reference；部分重叠的同层 span 会保守标记为
@@ -124,7 +129,8 @@
 请求：`path`、`line`、`character`（均 0-based）、`origin?`、
 `snapshot_id?`。
 
-返回：`status`、`primary_symbol_id`、`refs_for`、`candidate_count`、
+返回：`status`、`primary_symbol_id`、`refs_for`、`candidate_count`（已存规范化
+target 数）、`candidate_count_raw`（截断前原始计数，诊断用）、
 `candidates_truncated`、`via_reference`、`targets[]`。
 
 `targets[]` 字段：
@@ -152,8 +158,8 @@ UI 契约：
 
 ## 7. `GET /api/v1/refs`
 
-请求：`symbol_id`、`limit`（默认 200）、`offset`、`origin?`、
-`snapshot_id?`。
+请求：`symbol_id`、`limit`（默认 **100**，服务端上限 1000）、`offset`、
+`origin?`、`snapshot_id?`。
 
 返回：`references[]`（`path`、`kind`、`status`、`confidence`、
 `confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、`complete`。

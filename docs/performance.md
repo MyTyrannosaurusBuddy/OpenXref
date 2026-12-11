@@ -196,6 +196,9 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 
 ## 文件内可点击符号 spans（2026-12-11，xnu 云端）
 
+> 历史记录：这组数字未保存当时的 snapshot/窗口/build 标识，不能与当前实现
+> 直接比较；保留仅用于说明当时的交互和数量级。
+
 - `GET /api/v1/xref/spans`，窗口 `kern_shutdown.c:0..600`：625 spans，
   响应 153,383 bytes。
 - 服务端 loopback：8.4–9.8ms/次；经 openresty + Tomcat：178–181ms/次
