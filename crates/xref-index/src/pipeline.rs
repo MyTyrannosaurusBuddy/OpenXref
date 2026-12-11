@@ -1213,9 +1213,13 @@ pub struct ScipImportOptions {
     pub scip_path: PathBuf,
     pub origin: String,
     pub strict: bool,
-    /// The importer was explicitly configured to trust this indexer, so its
-    /// facts may be marked `exact`; otherwise they are `heuristic`.
+    /// Explicitly trust this indexer. `exact` additionally requires a source
+    /// manifest fingerprint that matches the current snapshot bytes; without
+    /// evidence the facts stay `heuristic`.
     pub trusted: bool,
+    /// Source manifest path. `None` selects `<scip>.source.json` when it
+    /// exists; an explicit path must exist and be valid.
+    pub source_manifest: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -1223,7 +1227,20 @@ pub struct ScipImportReport {
     pub generation: String,
     pub documents: usize,
     pub covered: usize,
+    /// Documents not present in the snapshot.
     pub skipped: usize,
+    /// Documents whose manifest fingerprint matched.
+    pub matched: usize,
+    /// Documents whose manifest fingerprint did not match (not imported;
+    /// strict imports fail instead).
+    pub mismatched: usize,
+    /// Documents not covered by the manifest (imported as heuristic unless
+    /// strict).
+    pub unverified: usize,
+    /// `"none"`, `"default"` or `"explicit"`.
+    pub manifest_source: String,
+    /// Audit-only revision from the manifest; never a confidence input.
+    pub revision: Option<String>,
     pub external_symbols: usize,
 }
 
@@ -1238,6 +1255,31 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     // Same writer lock as a build: the import reads CURRENT, copies the
     // parent generation and republishes, so it must not race a build.
     let _lock = BuildLock::acquire(&opts.index_dir)?;
+    // Source binding: an explicit manifest must exist; the default one is
+    // only consulted when present. Any selected manifest that cannot be
+    // read or parsed fails the import before anything is published.
+    let default_manifest = PathBuf::from(format!("{}.source.json", opts.scip_path.display()));
+    let (manifest_source, source_manifest) = match &opts.source_manifest {
+        Some(p) => (
+            "explicit",
+            Some(xref_scip::source_manifest::load_source_manifest(p)?),
+        ),
+        None => match fs::metadata(&default_manifest) {
+            Ok(_) => (
+                "default",
+                Some(xref_scip::source_manifest::load_source_manifest(
+                    &default_manifest,
+                )?),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("none", None),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("stat source manifest {}", default_manifest.display())
+                })
+            }
+        },
+    };
+    let revision = source_manifest.as_ref().and_then(|m| m.revision.clone());
     let current_path = opts.index_dir.join("CURRENT");
     let current = fs::read_to_string(&current_path)
         .context("no index to import into; run `xref index` first")?
@@ -1269,6 +1311,9 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
 
     let mut covered = 0usize;
     let mut skipped = 0usize;
+    let mut matched = 0usize;
+    let mut mismatched = 0usize;
+    let mut unverified = 0usize;
     let file = fs::File::open(&opts.scip_path)
         .with_context(|| format!("open {}", opts.scip_path.display()))?;
     let mut reader = std::io::BufReader::new(file);
@@ -1312,16 +1357,42 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
                 skipped += 1;
                 return Ok(());
             };
+            // Confidence is evidence-driven: `trusted` alone never grants
+            // `exact`, and a mismatching fingerprint is not imported at all.
+            let confidence = match &source_manifest {
+                None => "heuristic",
+                Some(m) => match m.document_hash(&path) {
+                    Some(expected) if expected.eq_ignore_ascii_case(&meta.hash) => {
+                        matched += 1;
+                        if opts.trusted {
+                            "exact"
+                        } else {
+                            "heuristic"
+                        }
+                    }
+                    Some(_) => {
+                        mismatched += 1;
+                        anyhow::ensure!(
+                            !opts.strict,
+                            "source manifest fingerprint mismatch for {path}: the SCIP index was built from different bytes"
+                        );
+                        return Ok(());
+                    }
+                    None => {
+                        unverified += 1;
+                        anyhow::ensure!(
+                            !opts.strict,
+                            "source manifest has no fingerprint for {path}"
+                        );
+                        "heuristic"
+                    }
+                },
+            };
             let content = searcher.read_file(&path)?;
             let text = String::from_utf8_lossy(&content);
             let facts = xref_scip::document_facts(&doc, &text, &path)?;
             let mut s = store.borrow_mut();
-            s.apply_scip_document(
-                meta.id,
-                &opts.origin,
-                if opts.trusted { "exact" } else { "heuristic" },
-                &facts,
-            )?;
+            s.apply_scip_document(meta.id, &opts.origin, confidence, &facts)?;
             covered += 1;
             Ok(())
         },
@@ -1384,6 +1455,11 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         documents: meta.documents,
         covered,
         skipped,
+        matched,
+        mismatched,
+        unverified,
+        manifest_source: manifest_source.to_string(),
+        revision,
         external_symbols: meta.external_symbols,
     })
 }

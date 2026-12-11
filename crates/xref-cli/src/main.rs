@@ -66,13 +66,18 @@ enum Cmd {
         /// Origin recorded for the imported facts.
         #[arg(long, default_value = "scip")]
         origin: String,
-        /// Fail on documents that are not in the snapshot.
+        /// Fail on documents that are not in the snapshot, or that the source
+        /// manifest cannot vouch for.
         #[arg(long)]
         strict: bool,
-        /// Explicitly trust this indexer: its facts are marked `exact`
-        /// (default is `heuristic`).
+        /// Explicitly trust this indexer. `exact` also requires a matching
+        /// source fingerprint; without evidence facts stay `heuristic`.
         #[arg(long)]
         trusted_indexer: bool,
+        /// Source manifest (per-document BLAKE3). Defaults to
+        /// `<scip>.source.json` when that file exists.
+        #[arg(long)]
+        source_manifest: Option<PathBuf>,
     },
     /// Serve the JSON API and the web UI.
     Serve {
@@ -210,6 +215,7 @@ fn main() -> Result<()> {
             origin,
             strict,
             trusted_indexer,
+            source_manifest,
         } => {
             let r = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
                 index_dir: index,
@@ -217,11 +223,20 @@ fn main() -> Result<()> {
                 origin,
                 strict,
                 trusted: trusted_indexer,
+                source_manifest,
             })?;
             println!("generation: {}", r.generation);
             println!(
                 "documents:  {} (covered {}, skipped {})",
                 r.documents, r.covered, r.skipped
+            );
+            println!(
+                "source:     {} (manifest {}, matched {}, mismatched {}, unverified {})",
+                r.revision.as_deref().unwrap_or("-"),
+                r.manifest_source,
+                r.matched,
+                r.mismatched,
+                r.unverified
             );
             println!("external:   {}", r.external_symbols);
         }

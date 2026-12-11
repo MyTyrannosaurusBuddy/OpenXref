@@ -436,6 +436,7 @@ async fn external_target_is_visible_over_http() {
         origin: "scip:test".into(),
         strict: true,
         trusted: false,
+        source_manifest: None,
     })
     .unwrap();
 

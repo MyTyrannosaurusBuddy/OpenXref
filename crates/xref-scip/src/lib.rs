@@ -4,6 +4,8 @@
 //! external symbols) so documents are processed one at a time. `parse_index`
 //! decodes the whole message and is a **restricted MVP** for small inputs.
 
+pub mod source_manifest;
+
 use std::io::Read;
 
 use anyhow::{bail, Context, Result};

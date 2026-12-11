@@ -1574,6 +1574,9 @@ dependencies = [
  "anyhow",
  "protobuf",
  "scip",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

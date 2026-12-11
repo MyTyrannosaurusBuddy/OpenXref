@@ -1525,6 +1525,7 @@ fn scip_local_keys_do_not_collide_across_project_roots() {
             origin: format!("scip:{project}"),
             strict: true,
             trusted: false,
+            source_manifest: None,
         })
         .unwrap()
     };
@@ -1601,6 +1602,7 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
         origin: "scip:test".into(),
         strict: false,
         trusted: false,
+        source_manifest: None,
     })
     .unwrap();
     assert_eq!(report.covered, 1);
@@ -1686,16 +1688,34 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     );
     drop(s);
 
-    // Explicit trust: re-importing the same document marks both definition
-    // and reference targets exact (idempotent re-import).
-    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+    // Explicit trust needs evidence: a matching source manifest. Without it
+    // `trusted` alone stays heuristic (breaking correction).
+    let hash = blake3::hash(b"int foo(void) { return 0; }\n")
+        .to_hex()
+        .to_string();
+    fs::write(
+        root.path().join("index.scip.source.json"),
+        serde_json::json!({
+            "format": 1,
+            "algorithm": "blake3",
+            "revision": "test-rev",
+            "documents": { "a.c": hash }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let trusted = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
         index_dir: idx.path().to_path_buf(),
         scip_path: root.path().join("index.scip"),
         origin: "scip:test2".into(),
         strict: false,
         trusted: true,
+        source_manifest: None,
     })
     .unwrap();
+    assert_eq!(trusted.manifest_source, "default");
+    assert_eq!(trusted.matched, 1);
+    assert_eq!(trusted.revision.as_deref(), Some("test-rev"));
     let s = Searcher::open(root.path(), idx.path()).unwrap();
     let ref_conf: String = s
         .store()
@@ -1734,6 +1754,223 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     // Direct definition jump target is exact too (not hardcoded heuristic).
     let x = s.store().xref_at(a_id, 1, 5).unwrap();
     assert_eq!(x.targets[0].confidence, "exact");
+}
+
+/// A minimal SCIP index with one definition and one reference of `foo`.
+fn one_doc_scip(project_root: &Path, relative: &str) -> Vec<u8> {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let doc = Document {
+        relative_path: relative.into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![
+            Occurrence {
+                range: vec![0, 4, 0, 7],
+                symbol: "cxx . a.c/ foo#".into(),
+                symbol_roles: 1,
+                ..Default::default()
+            },
+            Occurrence {
+                range: vec![0, 9, 0, 13],
+                symbol: "cxx . a.c/ foo#".into(),
+                symbol_roles: 0,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", project_root.display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    }
+    .write_to_bytes()
+    .unwrap()
+}
+
+fn write_source_manifest(path: &Path, hash: Option<String>) {
+    let documents = match hash {
+        Some(h) => serde_json::json!({ "a.c": h }),
+        None => serde_json::json!({}),
+    };
+    fs::write(
+        path,
+        serde_json::json!({
+            "format": 1,
+            "algorithm": "blake3",
+            "revision": "rev-1",
+            "documents": documents,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn scip_source_manifest_controls_confidence() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let content = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", content);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, one_doc_scip(root.path(), "a.c")).unwrap();
+    let manifest_path = root.path().join("index.scip.source.json");
+    let good = blake3::hash(content.as_bytes()).to_hex().to_string();
+    let import = |trusted: bool, manifest: Option<std::path::PathBuf>| {
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: "scip:test".into(),
+            strict: false,
+            trusted,
+            source_manifest: manifest,
+        })
+    };
+    let scip_symbols = || -> i64 {
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        s.store()
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM symbols WHERE scheme='scip'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let ref_confidence = || -> String {
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        s.store()
+            .conn()
+            .query_row(
+                "SELECT t.confidence FROM ref_targets t
+                 JOIN symbols sy ON sy.id=t.symbol_id
+                 WHERE sy.scheme='scip' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // A mismatching fingerprint is not imported: L1 stays authoritative.
+    write_source_manifest(&manifest_path, Some("0".repeat(64)));
+    let r = import(false, None).unwrap();
+    assert_eq!(
+        (r.covered, r.matched, r.mismatched, r.unverified),
+        (0, 0, 1, 0)
+    );
+    assert_eq!(scip_symbols(), 0, "mismatched documents keep only L1");
+
+    // A document the manifest does not cover imports as heuristic.
+    write_source_manifest(&manifest_path, None);
+    let r = import(false, None).unwrap();
+    assert_eq!(
+        (r.covered, r.matched, r.mismatched, r.unverified),
+        (1, 0, 0, 1)
+    );
+    assert_eq!(ref_confidence(), "heuristic");
+
+    // Matching fingerprint + trusted indexer: exact.
+    write_source_manifest(&manifest_path, Some(good));
+    let r = import(true, None).unwrap();
+    assert_eq!(
+        (r.covered, r.matched, r.mismatched, r.unverified),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(r.manifest_source, "default");
+    assert_eq!(r.revision.as_deref(), Some("rev-1"));
+    assert_eq!(ref_confidence(), "exact");
+}
+
+#[test]
+fn scip_source_manifest_strict_and_missing_are_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int foo(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, one_doc_scip(root.path(), "a.c")).unwrap();
+    let manifest_path = root.path().join("index.scip.source.json");
+    let current = || fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let import = |strict: bool, manifest: Option<std::path::PathBuf>| {
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: "scip:test".into(),
+            strict,
+            trusted: false,
+            source_manifest: manifest,
+        })
+    };
+    let before = current();
+
+    // Strict + mismatching fingerprint: the whole import fails, nothing is
+    // published.
+    write_source_manifest(&manifest_path, Some("1".repeat(64)));
+    assert!(import(true, None).is_err());
+    assert_eq!(current(), before);
+
+    // Explicitly selected but missing: fails even without strict.
+    assert!(import(false, Some(root.path().join("missing.json"))).is_err());
+    assert_eq!(current(), before);
+
+    // Present but malformed default manifest: fails.
+    fs::write(&manifest_path, "{not json").unwrap();
+    assert!(import(false, None).is_err());
+    assert_eq!(current(), before);
+
+    // A valid matching manifest lets a strict import through.
+    let good = blake3::hash(b"int foo(void) { return 0; }\n")
+        .to_hex()
+        .to_string();
+    write_source_manifest(&manifest_path, Some(good));
+    let r = import(true, None).unwrap();
+    assert_eq!(r.covered, 1);
+    assert_eq!(r.matched, 1);
+}
+
+#[test]
+fn scip_trusted_without_manifest_stays_heuristic() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int foo(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, one_doc_scip(root.path(), "a.c")).unwrap();
+
+    // No manifest exists: there is no source evidence, so trusting the
+    // indexer alone must not produce `exact` (intentional correction).
+    let r = xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+    assert_eq!(r.manifest_source, "none");
+    assert_eq!((r.covered, r.matched, r.unverified), (1, 0, 0));
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let conf: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT t.confidence FROM ref_targets t
+             JOIN symbols sy ON sy.id=t.symbol_id
+             WHERE sy.scheme='scip' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(conf, "heuristic");
 }
 
 #[test]
@@ -1778,6 +2015,7 @@ fn failed_scip_import_does_not_publish() {
         origin: "scip:test".into(),
         strict: false,
         trusted: false,
+        source_manifest: None,
     })
     .unwrap_err()
     .to_string();
@@ -1841,6 +2079,7 @@ fn scip_import_maps_documents_through_project_root() {
         origin: "scip:test".into(),
         strict: true,
         trusted: false,
+        source_manifest: None,
     })
     .unwrap_or_else(|e| panic!("import failed: {e:#}"));
 
@@ -1879,6 +2118,7 @@ fn scip_import_rejects_missing_or_outside_project_root() {
             origin: "scip:test".into(),
             strict: false,
             trusted: false,
+            source_manifest: None,
         })
     };
 
@@ -1941,6 +2181,7 @@ fn duplicate_scip_documents_are_rejected() {
             origin: "scip:test".into(),
             strict: false,
             trusted: false,
+            source_manifest: None,
         })
         .is_err()
     );

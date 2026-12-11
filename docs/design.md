@@ -59,7 +59,7 @@
 |---|---|---|---|---|
 | L0 文本 | 所有通过过滤的文本文件 | 被索引文件 | 子串/正则 | 低 |
 | L1 语法 | tree-sitter | 常见语言 | 启发式名称解析，四态显式 | 中 |
-| L2 语义 | SCIP 导入（Kythe 为未来方向） | 按项目导入 | 由显式 trusted 配置决定（默认 heuristic） | 高 |
+| L2 语义 | SCIP 导入（Kythe 为未来方向） | 按项目导入 | `exact` 需显式 trusted 配置 + source manifest 指纹匹配（默认 heuristic） | 高 |
 
 UI 显示每个引用的状态与置信度枚举（heuristic / exact），并允许查看候选定义。
 **L1 的“必须准确”只适用于 §7.4 写死的最小 fixture 前提，不是对整个语言特性的保证。**
@@ -226,8 +226,9 @@ CREATE TABLE includes (
   才合并进该 definition。两个独立 definition 永不合并。
 - 参数列表 + 尾部 cv/ref 限定参与 key：`f()` 与 `f() const` 不同，重载不合并。
 - L2：保留 SCIP 原 symbol 字符串。SCIP `local ...` 只在 Document 内唯一，导入时用
-  document 作用域构造内部 key，同时保留原 symbol。SCIP 本身不保证 exact，精度由具体
-  indexer 与导入元数据标记。
+  **映射后的规范化 workspace path** 构造内部 key（不是 SCIP 原始 relative_path），同时
+  保留原 symbol；不同 `project_root` 下同名 relative_path 因此不会碰撞。SCIP 本身不保证
+  exact，`exact` 需 trusted-indexer + source manifest 指纹匹配。
 
 ### 5.4 trigram 索引格式
 
@@ -281,7 +282,9 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 
 ### 7.3 置信度
 
-`confidence` 是枚举：`heuristic`（L1）/ `exact`（L2，仅当显式 trusted-indexer 配置启用；默认 heuristic）。
+`confidence` 是枚举：`heuristic`（L1）/ `exact`（L2）。`exact` 必须同时满足显式
+trusted-indexer 配置与 source manifest 中该文档的指纹匹配；无法证明源码一致时一律
+`heuristic`，`--trusted-indexer` 单独不产生 `exact`。
 `rank` 只用于确定性展示，不把最优候选当事实。
 
 ### 7.4 M2 最小 fixture 矩阵
@@ -316,7 +319,7 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 | C++ 类型名→构造函数 | 已在 captured fixture（同文件、include 两条路径）修复；sampling-report 保留原始观察 |
 | 跨函数/跨文件同名局部 | 已用 `is_local` + named-scope 相等约束修复；普通 block 作用域、Python 闭包/global/nonlocal 仍未建模（open） |
 | 宏包裹定义的 enclosing | captured ATTR/匿名-name fixtures 已修复；匿名 identity 只隔离作用域、不恢复真实函数名；宏不展开、条件编译不建模；原 Redis 样本未重新运行 |
-| SCIP 导入 | M5 已实现（streaming、staging、文档级覆盖、external placeholder、trusted confidence）；Relationship 导入与真实 SCIP 工具验证仍 open |
+| SCIP 导入 | M5 已实现（streaming、staging、文档级覆盖、external placeholder、source manifest 指纹校验、trusted+指纹才 exact）；Relationship 导入与真实 SCIP 工具验证仍 open |
 | Kythe | 未来方向 |
 
 ## 8. 查询语言
@@ -416,9 +419,20 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 
 - **SCIP 导入（M5）**：streaming 解析；`project_root` 必须位于源码 root 内；staging
   generation + 事务，失败不发布；document 级覆盖（只替换该文件 refs，保留 L1
-  locations）；外部符号以无 location 的 placeholder 表示；`--trusted-indexer` 才标
-  `exact`，默认 `heuristic`。一次导入内重复 document 报错；多 origin 时最新导入生效，
-  coverage 按 origin 保留历史，`active_origin` 指向最新。
+  locations）；外部符号以无 location 的 placeholder 表示。一次导入内重复 document
+  报错；多 origin 时最新导入生效，coverage 按 origin 保留历史，`active_origin` 指向最新。
+- **SCIP 源码一致性契约**：SCIP 标准没有统一 revision，`--trusted-indexer` 只表示信任
+  索引器，不证明源码版本。导入可选 source manifest（默认 `<scip>.source.json`，或用
+  `--source-manifest` 指定）：`{format:1, algorithm:"blake3", revision?, documents:{path:hex}}`，
+  key 是映射后的规范化 workspace path，value 是文件精确字节的 BLAKE3。判定：
+  - 指纹匹配 → 允许导入；`exact` 必须同时满足 `trusted-indexer` 且该文档指纹匹配。
+  - 指纹不匹配 → 不导入该文档（保留 L1）；`strict` 下整个导入失败且不发布。
+  - 文档未被 manifest 覆盖 → 不授予 `exact`；`strict` 失败，非 strict 以 `heuristic` 导入。
+  - 显式指定的 manifest 缺失/不可读/格式错 → 失败；默认路径不存在才走无证据路径。
+  - 无 manifest → 一律 `heuristic`。**breaking correction**：`--trusted-indexer` 单独不再
+    产生 `exact`（旧行为有意修正）。
+  报告区分 `matched/mismatched/unverified`，并记录 manifest 来源与 revision 审计值；
+  revision 不参与置信度判定。manifest 校验路径规范化、64 位 hex、重复键与 16 MiB 上限。
 - **真实 SCIP 索引验证**：本机没有 scip-java/scip-clang，**未验证**；当前仅用手工
   fixture 与单元/端到端测试。
 - **分片**：按顶层目录/仓库分片与 fan-out 属 M6；M1 单 shard。
@@ -437,7 +451,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 | **M2** | 语法级符号/引用/能力矩阵：C/C++、Java、Python 最小 fixture | §7.4 矩阵；四态语义；多声明位置、嵌套 enclosing、新增定义使旧唯一解析失效；真实仓库抽样按语言报样本量与结果，不给无依据的总正确率 |
 | **M3** | axum API v1 + vanilla TS/CM6 | 搜索、浏览、定义/候选/引用跳转；不引入 React；不做编辑、权限、多版本 |
 | **M4** | repo manifest + correctness-first 增量 | 已实现：repo manifest；facts 缓存；稳定 doc_id；delta segment + tombstone；真实 compaction；跨代 content pack 复用；重启可见。严格模式默认内容 hash（`--fast` 为**未来选项**，尚未实现）。对拍测试覆盖修改/删除/新增/重命名/空文件/同尺寸同 mtime/二进制↔文本，并与全量重建逐项一致。性能记录见 `tools/bench-incremental.ps1`（只记录，不设门槛） |
-| **M5** | SCIP importer + 文档级覆盖 | 已实现：streaming 解析、range/encoding 转换、`project_root` 映射、staging 导入（失败不发布）、document coverage、external placeholder、显式 `--trusted-indexer` 置信度、L2 优先展示、重复 document 拒绝与多 origin 策略。**真实 SCIP 工具未验证**（本机无 scip-java/scip-clang，fixture 为手工构造），且假设源快照与 SCIP 生成时的代码版本匹配；Relationship 未导入（unsupported/未来项）；Kythe 仅未来方向 |
+| **M5** | SCIP importer + 文档级覆盖 | 已实现：streaming 解析、range/encoding 转换、`project_root` 映射、staging 导入（失败不发布）、document coverage、external placeholder、source manifest 指纹校验（`exact` 需 trusted + 匹配）、L2 优先展示、重复 document 拒绝与多 origin 策略。**真实 SCIP 工具未验证**（本机无 scip-java/scip-clang，fixture 为手工构造）；无 manifest 时一律 heuristic，不再假设源码版本匹配；Relationship 未导入（unsupported/未来项）；Kythe 仅未来方向 |
 | **M6** | 分布式分片、多版本、权限 | 后续 |
 
 ## 13. 原型现状与基准
