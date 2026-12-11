@@ -31,10 +31,11 @@ use xref_index::search::{
 };
 use xref_search::parse_query;
 
-/// Import-time `exact` is audit evidence, not proof that the current snapshot
-/// has the same macros/generated inputs/compiler flags. The API exposes it as
-/// heuristic plus `confidence_scope=import`.
-fn current_confidence(confidence: &str) -> &str {
+/// Current-semantics confidence. Import-time `exact` is audit evidence, not
+/// proof that the current snapshot has the same macros/generated inputs or
+/// compiler flags. HTTP and CLI both expose it as heuristic plus
+/// `confidence_scope=import`.
+pub fn current_confidence(confidence: &str) -> &str {
     if confidence == "exact" {
         "heuristic"
     } else {
@@ -42,7 +43,7 @@ fn current_confidence(confidence: &str) -> &str {
     }
 }
 
-fn confidence_scope(confidence: &str) -> &str {
+pub fn confidence_scope(confidence: &str) -> &str {
     if confidence == "exact" {
         "import"
     } else {

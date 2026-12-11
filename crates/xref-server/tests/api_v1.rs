@@ -10,7 +10,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use xref_index::pipeline::{build_index, IndexOptions};
-use xref_index::search::SearcherPool;
+use xref_index::search::{Searcher, SearcherPool};
 
 fn write(root: &Path, rel: &str, content: &str) {
     let p = root.join(rel);
@@ -555,6 +555,100 @@ async fn cors_preflight_is_allowlisted() {
     );
     let res = app.oneshot(preflight("http://evil.example")).await.unwrap();
     assert!(res.headers().get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn stale_build_inputs_are_not_exposed_as_current_exact() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "config.h", "#define OLD 1\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let doc = Document {
+        relative_path: "a.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, 4, 0, 7],
+            symbol: "cxx . a.c/ foo#".into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("a.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    let manifest = root.path().join("a.scip.source.json");
+    let hash = blake3::hash(a.as_bytes()).to_hex().to_string();
+    fs::write(
+        &manifest,
+        serde_json::json!({
+            "format": 1,
+            "algorithm": "blake3",
+            "revision": "rev-1",
+            "build_inputs": "old-config",
+            "documents": { "a.c": hash },
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let import = || {
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: "ctx".into(),
+            strict: false,
+            trusted: true,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+    import();
+
+    // The old SCIP + unchanged a.c still carries import-time exact...
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let db_confidence: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT confidence FROM symbol_locations WHERE origin='ctx' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(db_confidence, "exact");
+    drop(s);
+
+    // ...but config.h changed outside the SCIP documents and the index was
+    // rebuilt. Re-importing the same old SCIP must not be presented as a
+    // current verified exact result.
+    write(root.path(), "config.h", "#define OLD 2\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    import();
+
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+    let (s, v) = get(&app, "/api/v1/xref?path=a.c&line=0&character=4").await;
+    assert_eq!(s, StatusCode::OK, "body: {v}");
+    assert_eq!(v["status"], "resolved");
+    let target = &v["targets"][0];
+    assert_eq!(target["confidence"], "heuristic");
+    assert_eq!(target["confidence_scope"], "import");
 }
 
 #[tokio::test]

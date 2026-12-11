@@ -16,6 +16,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["fs", "cors", "compression-gzip"] }
 
 [dev-dependencies]
+blake3.workspace = true
 http-body-util = "0.1.5"
 protobuf = "3.7.2"
 scip = "0.10.0"

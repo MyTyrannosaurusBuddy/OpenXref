@@ -59,9 +59,9 @@
 |---|---|---|---|---|
 | L0 文本 | 所有通过过滤的文本文件 | 被索引文件 | 子串/正则 | 低 |
 | L1 语法 | tree-sitter | 常见语言 | 启发式名称解析，四态显式 | 中 |
-| L2 语义 | SCIP 导入（Kythe 为未来方向） | 按项目导入 | `exact` 需显式 trusted、source manifest 文档指纹匹配和 `build_inputs` 证据（默认 heuristic；inherited L2 保守降级 heuristic） | 高 |
+| L2 语义 | SCIP 导入（Kythe 为未来方向） | 按项目导入 | import-exact 需显式 trusted、source manifest 文档指纹匹配和 `build_inputs` 标签；对外当前语义一律 heuristic + `confidence_scope=import`（inherited L2 保守降级 heuristic） | 高 |
 
-UI 显示每个引用的状态与置信度枚举（heuristic / exact），并允许查看候选定义。
+UI 显示每个引用的当前状态与置信度（heuristic；import-exact 仅作导入审计），并允许查看候选定义。
 **L1 的“必须准确”只适用于 §7.4 写死的最小 fixture 前提，不是对整个语言特性的保证。**
 
 ## 3. 技术栈
@@ -235,9 +235,10 @@ CREATE TABLE includes (
 - L2：保留 SCIP 原 symbol 字符串。SCIP `local ...` 只在 Document 内唯一，导入时用
   **映射后的规范化 workspace path** 构造内部 key（不是 SCIP 原始 relative_path），同时
   保留原 symbol；不同 `project_root` 下同名 relative_path 因此不会碰撞。SCIP 本身不保证
-  exact，`exact` 需 trusted-indexer + source manifest 文档指纹匹配 + `build_inputs` 证据；
-    仅文档 hash 不足以证明宏/生成文件/编译参数未变化。inherited L2 未重新验证构建输入，
-    一律降级 heuristic。
+  exact（import 审计），`exact` 需 trusted-indexer + source manifest 文档指纹匹配 + `build_inputs`
+  标签；`build_inputs` 不是当前构建输入的自动验证，HTTP/CLI 对外输出 heuristic +
+  `confidence_scope=import`。仅文档 hash 不足以证明宏/生成文件/编译参数未变化。
+  inherited L2 未重新验证构建输入，一律降级 heuristic。
 
 ### 5.4 trigram 索引格式
 
@@ -291,9 +292,14 @@ postings: 按 gram 分组、升序的 doc_id: u32 数组
 
 ### 7.3 置信度
 
-`confidence` 是枚举：`heuristic`（L1）/ `exact`（L2）。`exact` 必须同时满足显式
-trusted-indexer 配置与 source manifest 中该文档的指纹匹配；无法证明源码一致时一律
-`heuristic`，`--trusted-indexer` 单独不产生 `exact`。
+`confidence` 是证据枚举：`heuristic`（L1）/ `exact`（L2）。`exact` 必须同时满足显式
+trusted-indexer 配置、source manifest 中该文档的指纹匹配和 `build_inputs` 标签；无法
+证明源码一致时一律 `heuristic`，`--trusted-indexer` 单独不产生 `exact`。
+
+`build_inputs` 目前只是导入时的审计标签，不是与当前宏/生成输入/编译参数的自动比对。
+因此 `exact` 只表示“可信索引器 + 导入时文档指纹匹配 + 声明了 build_inputs”的历史证据，
+**不等于当前快照的已验证精确**。HTTP 与 CLI 对外统一输出 `heuristic` +
+`confidence_scope=import` 来表达这一点；ambiguous span 不再继承任何候选的 `exact`。
 `rank` 只用于确定性展示，不把最优候选当事实。
 
 ### 7.4 M2 最小 fixture 矩阵
@@ -486,13 +492,16 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
   索引器，不证明源码版本。导入可选 source manifest（默认 `<scip>.source.json`，或用
   `--source-manifest` 指定）：`{format:1, algorithm:"blake3", revision?, documents:{path:hex}}`，
   key 是映射后的规范化 workspace path，value 是文件精确字节的 BLAKE3。判定：
-  - 指纹匹配 → 允许导入；`exact` 必须同时满足 `trusted-indexer` 且该文档指纹匹配。
+  - 指纹匹配 → 允许导入；`exact` 还必须声明 `build_inputs` 标签。该标签只是导入审计，
+    不是当前宏/生成输入/编译参数的验证。
   - 指纹不匹配 → 不导入该文档（保留 L1）；`strict` 下整个导入失败且不发布。
   - 文档未被 manifest 覆盖 → 不授予 `exact`；`strict` 失败，非 strict 以 `heuristic` 导入。
   - 显式指定的 manifest 缺失/不可读/格式错 → 失败；默认路径不存在才走无证据路径。
   - 无 manifest → 每个导入文档计入 `unverified`；`strict` 整体失败且不发布；非 strict 以
     `heuristic` 导入。**breaking correction**：`--trusted-indexer` 单独不再产生 `exact`
     （旧行为有意修正）。
+  - HTTP 与 CLI 不把 import-time `exact` 当 current exact：统一输出 `heuristic` 并附
+    `confidence_scope=import`；原始值只留在导入审计/DB 中。
   报告区分 `matched/mismatched/unverified`，并记录 manifest 来源与 revision 审计值；
   generation manifest 的 `import` 写入 `trusted_indexer`、`manifest_source`、
   `manifest_revision`、`matched/mismatched/unverified` 与 `exact_documents`（仅

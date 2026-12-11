@@ -187,12 +187,25 @@ fn main() -> Result<()> {
             for t in &x.targets {
                 match &t.location {
                     Some(l) => println!(
-                        "target: {} {} at {}:{}:{} (rank {}, {})",
-                        t.kind, t.name, l.path, l.line, l.col, t.rank, t.confidence
+                        "target: {} {} at {}:{}:{} (rank {}, {}, scope {})",
+                        t.kind,
+                        t.name,
+                        l.path,
+                        l.line,
+                        l.col,
+                        t.rank,
+                        xref_server::current_confidence(&t.confidence),
+                        xref_server::confidence_scope(&t.confidence)
                     ),
                     None => println!(
-                        "target: {} {} [{}:{}] (external, no location) (rank {}, {})",
-                        t.kind, t.name, t.scheme, t.raw_symbol, t.rank, t.confidence
+                        "target: {} {} [{}:{}] (external, no location) (rank {}, {}, scope {})",
+                        t.kind,
+                        t.name,
+                        t.scheme,
+                        t.raw_symbol,
+                        t.rank,
+                        xref_server::current_confidence(&t.confidence),
+                        xref_server::confidence_scope(&t.confidence)
                     ),
                 }
             }
