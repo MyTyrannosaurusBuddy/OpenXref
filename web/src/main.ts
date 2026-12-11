@@ -87,6 +87,7 @@ interface RefLocation {
   kind: string
   status: string
   confidence: string | null
+  confidence_scope?: string | null
   start_line: number
   start_character: number
   end_line: number
@@ -113,6 +114,7 @@ interface XrefSpan {
   origins: string[]
   scheme: string | null
   confidence: string | null
+  confidence_scope?: string | null
   /** Raw-row cap may have cut this span's evidence before merging. */
   incomplete?: boolean
   /** This reference's own candidate list hit the index-time limit. */
@@ -647,6 +649,7 @@ function applySpanDecorations(
       span.role,
       span.origins.length ? span.origins.join('+') : '',
       span.confidence ?? '',
+      span.confidence_scope === 'import' ? 'import evidence' : '',
       span.incomplete ? 'incomplete evidence' : '',
       span.candidates_truncated ? 'candidate list truncated' : '',
     ]
@@ -1219,7 +1222,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       const b = el('button', 'xref-ref')
       b.append(
         el('span', 'xref-ref-loc', `${r.path}:${r.start_line + 1}:${r.start_character + 1}`),
-        el('span', 'xref-ref-kind', `${r.kind}${r.status ? ` · ${r.status}` : ''}${r.confidence ? ` · ${r.confidence}` : ''}`),
+        el('span', 'xref-ref-kind', `${r.kind}${r.status ? ` · ${r.status}` : ''}${r.confidence ? ` · ${r.confidence}` : ''}${r.confidence_scope === 'import' ? ' · import' : ''}`),
       )
       b.onclick = () => {
         if (detail !== detailEpoch) return
