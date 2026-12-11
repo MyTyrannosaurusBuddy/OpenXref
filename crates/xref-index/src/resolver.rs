@@ -322,8 +322,9 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
             // Best entry per symbol (a symbol may have several locations).
             let mut top: Vec<(i32, u32, i64)> = Vec::with_capacity(scored.len().min(16));
+            let mut seen_ids: HashSet<i64> = HashSet::with_capacity(scored.len().min(16));
             for c in scored {
-                if !top.iter().any(|o| o.2 == c.2) {
+                if seen_ids.insert(c.2) {
                     top.push(c);
                 }
             }
@@ -951,6 +952,51 @@ mod tests {
             "a local from another file must not match by scope name alone"
         );
         assert_eq!(x.status, crate::store::STATUS_UNRESOLVED);
+    }
+
+    #[test]
+    fn duplicate_locations_yield_one_candidate() {
+        let (_d, mut s, main, _util, _other) = setup();
+        // One symbol, two locations: collected twice on the same evidence layer.
+        let twin = s
+            .upsert_symbol(
+                "l1",
+                "c::main::twin",
+                None,
+                "c",
+                "twin",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "tree-sitter",
+            )
+            .unwrap();
+        s.insert_symbol_location(twin, main, 0, 4, 1, 5, 1, 9, "definition")
+            .unwrap();
+        s.insert_symbol_location(twin, main, 20, 24, 2, 5, 2, 9, "declaration")
+            .unwrap();
+        s.insert_ref(
+            main,
+            100,
+            104,
+            10,
+            3,
+            10,
+            7,
+            "twin",
+            "call",
+            None,
+            "unresolved",
+        )
+        .unwrap();
+        resolve(&mut s).unwrap();
+        let x = s.xref_at(main, 10, 3).unwrap();
+        assert_eq!(x.status, STATUS_RESOLVED);
+        assert_eq!(x.targets.len(), 1, "one target per symbol id");
+        assert_eq!(x.candidate_count, Some(1), "one candidate per symbol id");
     }
 
     #[test]
