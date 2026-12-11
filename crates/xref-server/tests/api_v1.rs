@@ -159,6 +159,70 @@ async fn symbols_rejects_origin_instead_of_ignoring_it() {
 }
 
 #[tokio::test]
+async fn xref_spans_are_windowed_and_typed() {
+    let f = fixture(&[(
+        "a.c",
+        "int helper(void) { return 1; }\nint main(void) { return helper(); }\n",
+    )]);
+    let (s, v) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=2",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["start_line"], 0);
+    assert_eq!(v["end_line"], 2);
+    assert_eq!(v["complete"], true);
+    assert_eq!(v["truncated"], false);
+    let spans = v["spans"].as_array().unwrap();
+    assert!(!spans.is_empty(), "spans: {v}");
+
+    let helper = spans
+        .iter()
+        .find(|s| s["name"] == "helper" && s["role"] == "definition")
+        .expect("helper definition span");
+    assert_eq!(helper["start_line"], 0);
+    assert_eq!(helper["status"], "resolved");
+    assert!(helper["symbol_id"].is_number());
+    assert_eq!(helper["origins"], serde_json::json!(["l1"]));
+
+    let call = spans
+        .iter()
+        .find(|s| s["name"] == "helper" && s["role"] == "reference")
+        .expect("helper reference span");
+    assert_eq!(call["start_line"], 1);
+    assert_eq!(call["status"], "resolved");
+    assert!(call["start_character"].as_u64().unwrap() > 0);
+
+    // A narrower window drops the second line.
+    let (s, narrow) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=1",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(narrow["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["start_line"] == 0));
+
+    let (s, _) = get(
+        &f.app,
+        &format!("/api/v1/xref/spans?path=a.c&start_line=0&end_line=2&snapshot_id=gen-nope"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    let (s, _) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=3&end_line=1",
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn wrong_snapshot_is_a_conflict() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, _) = get(&f.app, "/api/v1/stats?snapshot_id=gen-nope").await;

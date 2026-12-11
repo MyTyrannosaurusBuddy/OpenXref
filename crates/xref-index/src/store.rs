@@ -9,7 +9,7 @@
 //! - `ref_targets` holds 0..N candidate targets per reference with rank and
 //!   confidence (`heuristic` / `exact`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -939,6 +939,295 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// One bounded page of symbol/reference spans for the code viewer.
+    ///
+    /// The range is 0-based, half-open (`start_line..end_line`). At most
+    /// `cap` unique spans are returned; `truncated` says whether the SQL
+    /// queries or the merged result hit the cap. Definition/declaration
+    /// locations win over references at the same byte span, so a reference
+    /// can never add a phantom second candidate to a definition.
+    pub fn spans_in_file(
+        &self,
+        file_id: i64,
+        start_line: u32,
+        end_line: u32,
+        origin: Option<&str>,
+        cap: usize,
+    ) -> Result<SpanPage> {
+        if end_line <= start_line || cap == 0 {
+            return Ok(SpanPage {
+                spans: Vec::new(),
+                truncated: false,
+            });
+        }
+        let filter = self.origin_filter(file_id, origin)?;
+        let (mode, origin_arg): (i64, Option<&str>) = match &filter {
+            OriginFilter::L1 => (0, None),
+            OriginFilter::Only(o) => (1, Some(o.as_str())),
+            OriginFilter::L2 => (2, None),
+        };
+        let start_db = start_line.saturating_add(1);
+        let end_db = end_line;
+        let raw_limit = cap.saturating_add(1) as i64;
+
+        let mut defs: BTreeMap<(u32, u32), DefAgg> = BTreeMap::new();
+        let mut defs_raw = 0usize;
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.id, s.name, s.kind, s.scheme, l.confidence,
+                        l.start_byte, l.end_byte, l.role, l.origin
+                 FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
+                 WHERE l.file_id=?1
+                   AND l.end_line >= ?2 AND l.line <= ?3
+                   AND ((?4=0 AND l.origin='l1')
+                        OR (?4=1 AND l.origin=?5)
+                        OR (?4=2 AND l.origin!='l1'))
+                 ORDER BY l.start_byte, l.end_byte, l.id
+                 LIMIT ?6",
+            )?;
+            let rows = stmt.query_map(
+                params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, u32>(5)?,
+                        r.get::<_, u32>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (id, name, kind, scheme, confidence, start_byte, end_byte, role, origin) = row?;
+                defs_raw += 1;
+                let exact = confidence == "exact";
+                let is_definition = role == "definition";
+                let e = defs
+                    .entry((start_byte, end_byte))
+                    .or_insert_with(|| DefAgg {
+                        name,
+                        kind,
+                        scheme,
+                        role: role.clone(),
+                        confidence: confidence.clone(),
+                        origins: HashSet::new(),
+                        symbol_ids: HashSet::new(),
+                    });
+                e.symbol_ids.insert(id);
+                e.origins.insert(origin);
+                if exact {
+                    e.confidence = "exact".to_string();
+                }
+                // Prefer a definition role if the same span has both.
+                if is_definition {
+                    e.role = role;
+                }
+            }
+        }
+
+        let mut refs: BTreeMap<(u32, u32), RefAgg> = BTreeMap::new();
+        let mut refs_raw = 0usize;
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT r.id, r.name, r.kind, r.start_byte, r.end_byte,
+                        r.resolution_status, r.candidate_count, r.origin,
+                        t.symbol_id, s.scheme, t.confidence
+                 FROM refs r
+                 LEFT JOIN ref_targets t ON t.ref_id=r.id AND t.rank=0
+                 LEFT JOIN symbols s ON s.id=t.symbol_id
+                 WHERE r.file_id=?1
+                   AND r.end_line >= ?2 AND r.line <= ?3
+                   AND ((?4=0 AND r.origin='l1')
+                        OR (?4=1 AND r.origin=?5)
+                        OR (?4=2 AND r.origin!='l1'))
+                 ORDER BY r.start_byte, r.end_byte, r.id
+                 LIMIT ?6",
+            )?;
+            let rows = stmt.query_map(
+                params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, u32>(3)?,
+                        r.get::<_, u32>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (
+                    _ref_id,
+                    name,
+                    kind,
+                    start_byte,
+                    end_byte,
+                    status,
+                    candidate_count,
+                    origin,
+                    target_id,
+                    target_scheme,
+                    target_confidence,
+                ) = row?;
+                refs_raw += 1;
+                let e = refs
+                    .entry((start_byte, end_byte))
+                    .or_insert_with(|| RefAgg {
+                        name,
+                        kind,
+                        origins: HashSet::new(),
+                        any_resolved: false,
+                        any_ambiguous: false,
+                        any_unsupported: false,
+                        target_ids: HashSet::new(),
+                        candidate_count: None,
+                        scheme: None,
+                        confidence: None,
+                    });
+                e.origins.insert(origin);
+                match status.as_str() {
+                    STATUS_RESOLVED => e.any_resolved = true,
+                    STATUS_AMBIGUOUS => e.any_ambiguous = true,
+                    STATUS_UNSUPPORTED => e.any_unsupported = true,
+                    _ => {}
+                }
+                if let Some(c) = candidate_count {
+                    let c = c.max(0) as u32;
+                    e.candidate_count = Some(e.candidate_count.map_or(c, |old| old.max(c)));
+                }
+                if let Some(id) = target_id {
+                    e.target_ids.insert(id);
+                }
+                if e.scheme.is_none() {
+                    e.scheme = target_scheme;
+                }
+                if target_confidence.as_deref() == Some("exact") {
+                    e.confidence = Some("exact".to_string());
+                } else if e.confidence.is_none() {
+                    e.confidence = Some("heuristic".to_string());
+                }
+            }
+        }
+
+        let mut keys: Vec<(u32, u32)> = defs.keys().chain(refs.keys()).copied().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let total_keys = keys.len();
+        let mut spans = Vec::with_capacity(keys.len().min(cap));
+        for &key in &keys {
+            if spans.len() >= cap {
+                break;
+            }
+            if let Some(d) = defs.get(&key) {
+                let mut origins: Vec<String> = d.origins.iter().cloned().collect();
+                origins.sort();
+                let symbol_id = if d.symbol_ids.len() == 1 {
+                    Some(*d.symbol_ids.iter().next().unwrap())
+                } else {
+                    None
+                };
+                spans.push(SpanAt {
+                    symbol_id,
+                    name: d.name.clone(),
+                    kind: d.kind.clone(),
+                    role: d.role.clone(),
+                    status: if d.symbol_ids.len() == 1 {
+                        STATUS_RESOLVED.to_string()
+                    } else {
+                        STATUS_AMBIGUOUS.to_string()
+                    },
+                    candidate_count: if d.symbol_ids.len() > 1 {
+                        Some(d.symbol_ids.len() as u32)
+                    } else {
+                        None
+                    },
+                    start_byte: key.0,
+                    end_byte: key.1,
+                    origins,
+                    scheme: Some(d.scheme.clone()),
+                    confidence: Some(d.confidence.clone()),
+                });
+            } else if let Some(r) = refs.get(&key) {
+                let mut origins: Vec<String> = r.origins.iter().cloned().collect();
+                origins.sort();
+                let status = if r.target_ids.len() > 1 || r.any_ambiguous {
+                    STATUS_AMBIGUOUS
+                } else if r.any_resolved {
+                    STATUS_RESOLVED
+                } else if r.any_unsupported {
+                    STATUS_UNSUPPORTED
+                } else {
+                    STATUS_UNRESOLVED
+                };
+                let symbol_id = if status == STATUS_RESOLVED && r.target_ids.len() == 1 {
+                    Some(*r.target_ids.iter().next().unwrap())
+                } else {
+                    None
+                };
+                let mut candidate_count = r.candidate_count;
+                if r.target_ids.len() > 1 {
+                    let n = r.target_ids.len() as u32;
+                    candidate_count = Some(candidate_count.map_or(n, |c| c.max(n)));
+                }
+                spans.push(SpanAt {
+                    symbol_id,
+                    name: r.name.clone(),
+                    kind: r.kind.clone(),
+                    role: "reference".to_string(),
+                    status: status.to_string(),
+                    candidate_count,
+                    start_byte: key.0,
+                    end_byte: key.1,
+                    origins,
+                    scheme: r.scheme.clone(),
+                    confidence: r.confidence.clone(),
+                });
+            }
+        }
+
+        Ok(SpanPage {
+            truncated: defs_raw > cap || refs_raw > cap || spans.len() < total_keys,
+            spans,
+        })
+    }
+
+    /// Same origin visibility rules as `xref_at_with_origin`.
+    fn origin_filter(&self, file_id: i64, origin: Option<&str>) -> Result<OriginFilter> {
+        if let Some(o) = origin {
+            let covered: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM document_coverage WHERE file_id=?1 AND origin=?2)",
+                params![file_id, o],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )?;
+            Ok(if covered {
+                OriginFilter::Only(o.to_string())
+            } else {
+                OriginFilter::L1
+            })
+        } else {
+            let covered: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM document_coverage WHERE file_id=?1)",
+                params![file_id],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )?;
+            Ok(if covered {
+                OriginFilter::L2
+            } else {
+                OriginFilter::L1
+            })
+        }
+    }
+
     /// References in one file with their resolution status.
     pub fn refs_in_file(&self, file_id: i64) -> Result<Vec<RefAt>> {
         let mut stmt = self.conn.prepare(
@@ -1770,6 +2059,58 @@ pub struct RefAt {
     pub enclosing: Option<i64>,
 }
 
+/// One clickable symbol or reference span for the code viewer.
+#[derive(Debug, Clone)]
+pub struct SpanAt {
+    pub symbol_id: Option<i64>,
+    pub name: String,
+    pub kind: String,
+    pub role: String,
+    pub status: String,
+    pub candidate_count: Option<u32>,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub origins: Vec<String>,
+    pub scheme: Option<String>,
+    pub confidence: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpanPage {
+    pub spans: Vec<SpanAt>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+enum OriginFilter {
+    L1,
+    Only(String),
+    L2,
+}
+
+struct DefAgg {
+    name: String,
+    kind: String,
+    scheme: String,
+    role: String,
+    confidence: String,
+    origins: HashSet<String>,
+    symbol_ids: HashSet<i64>,
+}
+
+struct RefAgg {
+    name: String,
+    kind: String,
+    origins: HashSet<String>,
+    any_resolved: bool,
+    any_ambiguous: bool,
+    any_unsupported: bool,
+    target_ids: HashSet<i64>,
+    candidate_count: Option<u32>,
+    scheme: Option<String>,
+    confidence: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SymbolFileRole {
     pub symbol_id: i64,
@@ -1863,6 +2204,213 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::create(&dir.path().join("t.db")).unwrap();
         (dir, store)
+    }
+
+    fn add_file(s: &mut Store, path: &str) -> i64 {
+        s.insert_file(&FileInsert {
+            doc_id: 0,
+            path,
+            repo: None,
+            lang: "c",
+            size: 64,
+            mtime: 1,
+            hash: "h",
+            is_ascii: true,
+            content_pack: "gen-1",
+            content_offset: 0,
+            content_length: 64,
+        })
+        .unwrap()
+    }
+
+    fn add_symbol(s: &mut Store, key: &str, name: &str, kind: &str) -> i64 {
+        s.upsert_symbol(
+            "l1",
+            key,
+            None,
+            "c",
+            name,
+            kind,
+            None,
+            None,
+            None,
+            None,
+            false,
+            "tree-sitter",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn spans_merge_definitions_and_refs_by_byte_range() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let sym = add_symbol(&mut s, "c::panic", "panic", "function");
+        s.insert_symbol_location(sym, fid, 0, 5, 1, 1, 1, 6, "definition")
+            .unwrap();
+        let ref_id = s
+            .insert_ref(
+                fid,
+                10,
+                15,
+                2,
+                1,
+                2,
+                6,
+                "panic",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id,
+            symbol_id: sym,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.spans.len(), 2);
+        let def = &page.spans[0];
+        assert_eq!(def.name, "panic");
+        assert_eq!(def.role, "definition");
+        assert_eq!(def.status, STATUS_RESOLVED);
+        assert_eq!(def.symbol_id, Some(sym));
+        assert_eq!(def.origins, vec!["l1"]);
+        let reference = &page.spans[1];
+        assert_eq!(reference.role, "reference");
+        assert_eq!(reference.status, STATUS_RESOLVED);
+        assert_eq!(reference.symbol_id, Some(sym));
+    }
+
+    #[test]
+    fn spans_do_not_let_a_ref_override_a_definition_at_the_same_span() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let sym = add_symbol(&mut s, "c::panic", "panic", "function");
+        s.insert_symbol_location(sym, fid, 0, 5, 1, 1, 1, 6, "definition")
+            .unwrap();
+        let ref_id = s
+            .insert_ref(
+                fid,
+                0,
+                5,
+                1,
+                1,
+                1,
+                6,
+                "other",
+                "identifier",
+                None,
+                STATUS_AMBIGUOUS,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id,
+            symbol_id: sym,
+            rank: 0,
+            status: STATUS_AMBIGUOUS,
+            candidate_count: Some(2),
+            truncated: false,
+        }])
+        .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        assert_eq!(page.spans.len(), 1);
+        assert_eq!(page.spans[0].role, "definition");
+        assert_eq!(page.spans[0].status, STATUS_RESOLVED);
+        assert_eq!(page.spans[0].symbol_id, Some(sym));
+    }
+
+    #[test]
+    fn spans_mark_overlapping_identities_ambiguous() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        s.insert_symbol_location(a, fid, 0, 1, 1, 1, 1, 2, "declaration")
+            .unwrap();
+        s.insert_symbol_location(b, fid, 0, 1, 1, 1, 1, 2, "declaration")
+            .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        assert_eq!(page.spans.len(), 1);
+        assert_eq!(page.spans[0].status, STATUS_AMBIGUOUS);
+        assert_eq!(page.spans[0].symbol_id, None);
+        assert_eq!(page.spans[0].candidate_count, Some(2));
+        assert_eq!(page.spans[0].origins, vec!["l1"]);
+    }
+
+    #[test]
+    fn spans_follow_xref_origin_visibility() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let l1 = add_symbol(&mut s, "c::l1", "l1", "function");
+        let l2 = s
+            .upsert_symbol(
+                "scip", "scip::l2", None, "c", "l2", "function", None, None, None, None, false,
+                "scip",
+            )
+            .unwrap();
+        s.insert_symbol_location(l1, fid, 0, 1, 1, 1, 1, 2, "definition")
+            .unwrap();
+        s.insert_symbol_location(l2, fid, 10, 11, 1, 11, 1, 12, "definition")
+            .unwrap();
+        s.conn()
+            .execute(
+                "UPDATE symbol_locations SET origin='scip', confidence='exact' WHERE symbol_id=?1",
+                params![l2],
+            )
+            .unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO document_coverage(file_id,origin,state) VALUES(?1,'scip','covered')",
+                params![fid],
+            )
+            .unwrap();
+
+        let default = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        assert_eq!(default.spans.len(), 1);
+        assert_eq!(default.spans[0].name, "l2");
+        assert_eq!(default.spans[0].origins, vec!["scip"]);
+        assert_eq!(default.spans[0].confidence.as_deref(), Some("exact"));
+
+        let explicit = s.spans_in_file(fid, 0, 10, Some("scip"), 100).unwrap();
+        assert_eq!(explicit.spans.len(), 1);
+        assert_eq!(explicit.spans[0].name, "l2");
+
+        // An uncovered explicit origin falls back to L1, like xref_at.
+        let fallback = s.spans_in_file(fid, 0, 10, Some("other"), 100).unwrap();
+        assert_eq!(fallback.spans.len(), 1);
+        assert_eq!(fallback.spans[0].name, "l1");
+        assert_eq!(fallback.spans[0].origins, vec!["l1"]);
+    }
+
+    #[test]
+    fn spans_are_bounded_by_window_and_cap() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        for i in 0..3 {
+            let name = format!("f{i}");
+            let key = format!("c::{name}");
+            let sym = add_symbol(&mut s, &key, &name, "function");
+            let line = (i + 1) as u32;
+            s.insert_symbol_location(sym, fid, i * 10, i * 10 + 1, line, 1, line, 2, "definition")
+                .unwrap();
+        }
+
+        let page = s.spans_in_file(fid, 0, 2, None, 100).unwrap();
+        assert_eq!(page.spans.len(), 2);
+        assert!(!page.truncated);
+
+        let page = s.spans_in_file(fid, 0, 10, None, 2).unwrap();
+        assert_eq!(page.spans.len(), 2);
+        assert!(page.truncated);
     }
 
     #[test]

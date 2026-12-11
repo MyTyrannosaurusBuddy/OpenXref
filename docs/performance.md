@@ -164,6 +164,18 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 - 峰值无变化(噪声内),merge 阶段反而慢约 1s;总耗时差异主要来自 store/stream 阶段的运行间波动。
 - 结论:不合入。峰值不由 merge 记录主导,该改动没有可测收益。
 
+## 文件内可点击符号 spans（2026-12-11，xnu 云端）
+
+- `GET /api/v1/xref/spans`，窗口 `kern_shutdown.c:0..600`：625 spans，
+  响应 153,383 bytes。
+- 服务端 loopback：8.4–9.8ms/次；经 openresty + Tomcat：178–181ms/次
+  （含 TLS/反代/网络）。
+- 对照的点查询 `/api/v1/xref` loopback：1.5–2.0ms/次。
+- 浏览器实测：`systemcalls.c` 渲染 129 个可点击 spans、2 个非链接
+  unresolved；点击 resolved reference `throttle_lowpri_io` 跳到
+  `spec_vnops.c:1963`，右侧加载 10 条 references；点击空白/unresolved
+  不新增 xref 请求。慢 A/快 B 的 spans、xref 竞态均已验证不会覆盖新视图。
+
 ## xnu 全量索引：计算云首次部署（2026-12-11）
 
 语料与主机：

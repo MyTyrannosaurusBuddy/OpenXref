@@ -379,6 +379,16 @@ GET /api/v1/xref?path=&line=&character=&snapshot_id=
       candidate_count, candidates_truncated, refs_endpoint }
   status 取四态; 不再只有单个 definition.
 
+GET /api/v1/xref/spans?path=&start_line=&end_line=&snapshot_id=&origin=
+  → { snapshot_id, path, start_line, end_line, complete, truncated,
+      spans: [{ start_line, start_character, end_line, end_character,
+                name, kind, role, status, symbol_id,
+                candidate_count, origins, scheme, confidence }] }
+  只返回当前文件窗口内的可点击符号/引用位置；definition 优先于同字节范围的
+  reference；同身份多 origin 合并；最多 20,000 spans，超出 truncated=true。
+  这是浏览器的装饰/命中区域接口，不替代点查询：点击后仍以 /api/v1/xref 的
+  targets/refs 为准。
+
 GET /api/v1/symbols?name=&snapshot_id=&limit=&offset=
   → { snapshot_id, symbols: [...], next_offset }
 
@@ -397,9 +407,14 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 ## 10. 前端（Web UI）
 
 - 布局：顶部搜索框；左侧文件树；中间代码视图；右侧引用/结果面板。
-- CodeMirror 6：语法高亮、行号、点击 token（定义跳转、引用高亮）。
+- CodeMirror 6：语法高亮、行号；`/api/v1/xref/spans` 返回的窗口内符号用
+  `Decoration.mark` 渲染为下划线/手型；resolved/ambiguous 可点击，
+  unresolved/unsupported 只做非链接标注。
+- 点击符号：唯一目标跳定义并加载 references；ambiguous 先显示候选，选定后
+  跳定义并加载 references；空白/非符号不发起 xref 请求。
 - 搜索结果：文件分组、上下文行、匹配高亮、键盘导航。
-- 交叉引用：定义/候选/引用列表可跳转。
+- 交叉引用：定义/候选/引用列表可跳转；spans、xref、refs 请求用 epoch/path
+  校验，慢响应不能覆盖新文件或新点击。
 - 无框架、无 CDN 依赖（vanilla TS），Vite 构建后由 axum 静态托管。
 
 ## 11. 规模、增量与多版本

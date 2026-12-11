@@ -1,5 +1,5 @@
-import { EditorView, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor, keymap } from '@codemirror/view'
-import { Compartment, EditorState } from '@codemirror/state'
+import { EditorView, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor, keymap, Decoration, type DecorationSet } from '@codemirror/view'
+import { Compartment, EditorState, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state'
 import { history, defaultKeymap, historyKeymap } from '@codemirror/commands'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { cpp } from '@codemirror/lang-cpp'
@@ -91,6 +91,30 @@ interface RefsResponse {
   next_offset: number | null
   complete: boolean
 }
+interface XrefSpan {
+  start_line: number
+  start_character: number
+  end_line: number
+  end_character: number
+  name: string
+  kind: string
+  role: 'definition' | 'declaration' | 'reference'
+  status: 'resolved' | 'ambiguous' | 'unresolved' | 'unsupported'
+  symbol_id: number | null
+  candidate_count: number | null
+  origins: string[]
+  scheme: string | null
+  confidence: string | null
+}
+interface XrefSpansResponse {
+  snapshot_id: string
+  path: string
+  start_line: number
+  end_line: number
+  complete: boolean
+  truncated: boolean
+  spans: XrefSpan[]
+}
 interface TreeEntry {
   path: string
   dir: boolean
@@ -159,6 +183,12 @@ let currentPath: string | null = null
 /** Absolute source line (0-based) of the first line in the editor. */
 let currentStartLine = 0
 let currentTotalLines = 0
+/** Bumped for every openFile; stale file/spans responses are dropped. */
+let requestEpoch = 0
+/** Bumped for every symbol click/navigation; stale xref/refs responses are dropped. */
+let detailEpoch = 0
+/** Whether the current file has a spans response (click fallback only if not). */
+let spansLoaded = false
 
 /** Lines loaded before/after a target line. */
 const WINDOW_BEFORE = 200
@@ -168,6 +198,18 @@ const WINDOW_SIZE = 1000
 let gutterOffset = 0
 
 const langCompartment = new Compartment()
+
+const setXrefSpans = StateEffect.define<DecorationSet>()
+const xrefSpansField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setXrefSpans)) return effect.value
+    }
+    return value.map(tr.changes)
+  },
+  provide: (field) => EditorView.decorations.from(field),
+})
 
 function langExt(lang: string | null): Extension {
   switch (lang) {
@@ -202,13 +244,21 @@ const view = new EditorView({
       keymap.of([...defaultKeymap, ...historyKeymap]),
       oneDark,
       langCompartment.of([]),
+      xrefSpansField,
       EditorView.domEventHandlers({
         click: (event, v) => {
+          // Once spans are available, only decorated symbols are links.
+          // Before that (or if the spans request failed), keep the old
+          // position fallback so a server hiccup never disables xref.
+          const decorated =
+            event.target instanceof Element &&
+            event.target.closest('.xref-symbol') != null
+          if (spansLoaded && !decorated) return false
           const pos = v.posAtCoords({ x: event.clientX, y: event.clientY })
           if (pos == null || !currentPath) return false
           const line = v.state.doc.lineAt(pos)
           // Absolute 0-based line and UTF-16 character.
-          void showXref(currentStartLine + line.number - 1, pos - line.from)
+          void showXref(currentStartLine + line.number - 1, pos - line.from, requestEpoch, true)
           return false
         },
       }),
@@ -287,11 +337,98 @@ function renderResults(res: SearchResponse) {
 // File viewer (bounded window around the target line)
 // ---------------------------------------------------------------------------
 
+function clearSpanDecorations() {
+  spansLoaded = false
+  view.dispatch({ effects: setXrefSpans.of(Decoration.none) })
+}
+
+function applySpanDecorations(
+  spans: XrefSpan[],
+  fileStartLine: number,
+  epoch: number,
+) {
+  if (epoch !== requestEpoch) return
+  const doc = view.state.doc
+  const builder = new RangeSetBuilder<Decoration>()
+  for (const span of spans) {
+    const relStart = span.start_line - fileStartLine
+    const relEnd = span.end_line - fileStartLine
+    if (relEnd < 0 || relStart >= doc.lines) continue
+    const startLine = doc.line(Math.max(0, relStart) + 1)
+    const endLine = doc.line(Math.min(doc.lines - 1, relEnd) + 1)
+    const from =
+      relStart < 0
+        ? startLine.from
+        : Math.min(startLine.from + span.start_character, startLine.to)
+    const to =
+      relEnd >= doc.lines
+        ? endLine.to
+        : Math.min(endLine.from + span.end_character, endLine.to)
+    if (to <= from) continue
+    const title = [
+      `${span.kind} ${span.name}`,
+      span.status,
+      span.role,
+      span.origins.length ? span.origins.join('+') : '',
+      span.confidence ?? '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    const attrs: Record<string, string> = { title }
+    const clickable = span.status === 'resolved' || span.status === 'ambiguous'
+    if (!clickable) attrs.title += ' · not clickable'
+    if (span.symbol_id != null) attrs['data-symbol-id'] = String(span.symbol_id)
+    builder.add(
+      from,
+      to,
+      Decoration.mark({
+        class: clickable ? `xref-symbol xref-${span.status}` : `xref-${span.status}`,
+        attributes: attrs,
+      }),
+    )
+  }
+  view.dispatch({ effects: setXrefSpans.of(builder.finish()) })
+  spansLoaded = true
+}
+
+async function loadSpans(
+  path: string,
+  start: number,
+  end: number,
+  epoch: number,
+) {
+  try {
+    const res = await api<XrefSpansResponse>(
+      `/api/v1/xref/spans?path=${qs(path)}&start_line=${start}&end_line=${end}` +
+        (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
+    )
+    if (epoch !== requestEpoch || currentPath !== path) return
+    applySpanDecorations(res.spans, start, epoch)
+    if (res.truncated) {
+      filebarEl.textContent += ' · symbols truncated'
+    }
+  } catch {
+    // Decorations are an enhancement: keep the old click fallback usable.
+    if (epoch === requestEpoch) {
+      spansLoaded = false
+      view.dispatch({ effects: setXrefSpans.of(Decoration.none) })
+    }
+  }
+}
+
 /**
  * Open a file. With a target line, load a bounded window around it and
  * remember its absolute start; without one, start at the beginning.
  */
-async function openFile(path: string, targetLine0?: number, targetChar?: number) {
+async function openFile(
+  path: string,
+  targetLine0?: number,
+  targetChar?: number,
+) {
+  const epoch = ++requestEpoch
+  ++detailEpoch
+  clearXref()
+  clearSpanDecorations()
   try {
     const start = targetLine0 !== undefined ? Math.max(0, targetLine0 - WINDOW_BEFORE) : 0
     const end = start + WINDOW_SIZE
@@ -299,6 +436,7 @@ async function openFile(path: string, targetLine0?: number, targetChar?: number)
       `/api/v1/file?path=${qs(path)}&start_line=${start}&end_line=${end}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
+    if (epoch !== requestEpoch) return
     currentPath = path
     currentStartLine = res.start_line
     currentTotalLines = res.total_lines
@@ -312,10 +450,13 @@ async function openFile(path: string, targetLine0?: number, targetChar?: number)
     })
     if (targetLine0 !== undefined) {
       scrollToAbsolute(targetLine0)
-      if (targetChar !== undefined) void showXref(targetLine0, targetChar)
+      if (targetChar !== undefined) {
+        void showXref(targetLine0, targetChar, epoch, false)
+      }
     }
-    clearXref()
+    void loadSpans(path, res.start_line, res.end_line, epoch)
   } catch (e) {
+    if (epoch !== requestEpoch) return
     resultsEl.replaceChildren(el('div', 'error', String(e)))
     show('results')
   }
@@ -344,21 +485,78 @@ function clearXref() {
   xrefEl.replaceChildren(el('div', 'xref-empty', 'Cross references appear here.'))
 }
 
-async function showXref(line0: number, char0: number) {
-  if (!currentPath) return
+async function showXref(
+  line0: number,
+  char0: number,
+  epoch = requestEpoch,
+  autoNavigate = false,
+) {
+  if (!currentPath || epoch !== requestEpoch) return
+  const detail = ++detailEpoch
   xrefEl.replaceChildren(el('div', 'loading', 'Resolving…'))
   try {
     const res = await api<XrefResponse>(
       `/api/v1/xref?path=${qs(currentPath)}&line=${line0}&character=${char0}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    renderXref(res)
+    if (epoch !== requestEpoch || detail !== detailEpoch) return
+    const target = res.targets[0]
+    if (autoNavigate && res.status === 'resolved' && target?.location) {
+      await navigateToTarget(target, `${target.kind} ${target.name}`, detail)
+      return
+    }
+    renderXref(res, detail)
   } catch (e) {
-    xrefEl.replaceChildren(el('div', 'error', String(e)))
+    if (detail === detailEpoch) {
+      xrefEl.replaceChildren(el('div', 'error', String(e)))
+    }
   }
 }
 
-function renderXref(res: XrefResponse) {
+function renderDefinitionHead(target: Target, title: string, detail: number) {
+  xrefEl.replaceChildren()
+  const head = el('div', 'xref-def')
+  const status = el('div', 'xref-status status-resolved')
+  status.textContent =
+    `RESOLVED · ${target.role}` +
+    (target.confidence === 'exact' ? ' · exact' : ' · heuristic')
+  head.appendChild(status)
+  head.appendChild(el('div', 'xref-name', title || `${target.kind} ${target.name}`))
+  if (target.location) {
+    const loc = el(
+      'button',
+      'xref-loc',
+      `${target.location.path}:${target.location.start_line + 1}:${target.location.start_character + 1}`,
+    )
+    loc.onclick = () => void navigateToTarget(target, title, detail)
+    head.appendChild(loc)
+  }
+  xrefEl.appendChild(head)
+}
+
+async function navigateToTarget(target: Target, title: string, detail: number) {
+  if (detail !== detailEpoch || !target.location) return
+  const loc = target.location
+  const rel1 = loc.start_line - currentStartLine + 1
+  if (
+    currentPath === loc.path &&
+    rel1 >= 1 &&
+    rel1 <= view.state.doc.lines
+  ) {
+    clearXref()
+    renderDefinitionHead(target, title, detail)
+    scrollToAbsolute(loc.start_line)
+    void loadRefs(target.symbol_id, title, detail)
+    return
+  }
+  await openFile(loc.path, loc.start_line)
+  if (currentPath !== loc.path) return
+  const navDetail = detailEpoch
+  renderDefinitionHead(target, title, navDetail)
+  void loadRefs(target.symbol_id, title, navDetail)
+}
+
+function renderXref(res: XrefResponse, detail: number) {
   xrefEl.replaceChildren()
   const head = el('div', 'xref-def')
   const status = el('div', `xref-status status-${res.status}`)
@@ -388,7 +586,11 @@ function renderXref(res: XrefResponse) {
         el('span', 'xref-name', `${t.kind} ${t.name}`),
         el('span', 'xref-target-loc', loc),
       )
-      b.onclick = () => void loadRefs(t.symbol_id, `${t.kind} ${t.name}`)
+      const label = `${t.kind} ${t.name}`
+      b.onclick = () => {
+        if (t.location) void navigateToTarget(t, label, detail)
+        else void loadRefs(t.symbol_id, label, detail)
+      }
       head.appendChild(b)
     }
     xrefEl.appendChild(head)
@@ -399,16 +601,17 @@ function renderXref(res: XrefResponse) {
   head.append(el('div', 'xref-name', `${t.kind} ${t.name}`))
   if (t.location) {
     const loc = el('button', 'xref-loc', `${t.location.path}:${t.location.start_line + 1}:${t.location.start_character + 1}`)
-    loc.onclick = () => void openFile(t.location!.path, t.location!.start_line)
+    loc.onclick = () => void navigateToTarget(t, `${t.kind} ${t.name}`, detail)
     head.appendChild(loc)
   } else {
     head.appendChild(el('div', 'xref-target-loc', `external · ${t.scheme}:${t.raw_symbol}`))
   }
   xrefEl.appendChild(head)
-  if (res.refs_for != null) void loadRefs(res.refs_for, '')
+  if (res.refs_for != null) void loadRefs(res.refs_for, '', detail)
 }
 
-async function loadRefs(symbolId: number, title: string) {
+async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
+  if (detail !== detailEpoch) return
   const box = el('div', 'xref-refs')
   box.appendChild(el('div', 'xref-title', title || 'References'))
   box.appendChild(el('div', 'loading', 'Loading references…'))
@@ -418,6 +621,7 @@ async function loadRefs(symbolId: number, title: string) {
       `/api/v1/refs?symbol_id=${symbolId}&limit=200` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
+    if (detail !== detailEpoch) return
     box.replaceChildren(el('div', 'xref-title', `${title || 'References'} (${res.references.length})`))
     if (res.references.length === 0) {
       box.appendChild(el('div', 'xref-empty', 'No references found.'))
@@ -433,7 +637,9 @@ async function loadRefs(symbolId: number, title: string) {
     }
     if (!res.complete) box.appendChild(el('div', 'xref-empty', 'More references available.'))
   } catch (e) {
-    box.replaceChildren(el('div', 'error', String(e)))
+    if (detail === detailEpoch) {
+      box.replaceChildren(el('div', 'error', String(e)))
+    }
   }
 }
 

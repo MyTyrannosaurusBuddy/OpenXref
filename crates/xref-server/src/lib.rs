@@ -36,6 +36,7 @@ const MAX_SEARCH_LIMIT: usize = 200;
 const MAX_OFFSET: usize = 10_000;
 const MAX_FILE_LINES: usize = 5_000;
 const DEFAULT_FILE_LINES: usize = 2_000;
+const MAX_SPANS: usize = 20_000;
 const MAX_TREE_DEPTH: usize = 3;
 /// Upper bound on concurrently executing blocking workers.
 const MAX_WORKERS: usize = 64;
@@ -117,6 +118,7 @@ pub fn router_with_workers(
         .route("/api/v1/search", get(v1_search))
         .route("/api/v1/file", get(v1_file))
         .route("/api/v1/tree", get(v1_tree))
+        .route("/api/v1/xref/spans", get(v1_xref_spans))
         .route("/api/v1/xref", get(v1_xref))
         .route("/api/v1/symbols", get(v1_symbols))
         .route("/api/v1/refs", get(v1_refs))
@@ -350,6 +352,116 @@ fn v1_tree_in(searcher: &Searcher, p: V1Tree) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "entries": entries,
+    })))
+}
+
+/// UTF-16 position lookup for one file. Building the line starts once keeps
+/// a spans response linear in the window instead of rescanning the file for
+/// every span.
+struct Utf16LineIndex<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> Utf16LineIndex<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut starts = Vec::with_capacity(text.bytes().filter(|b| *b == b'\n').count() + 1);
+        starts.push(0);
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        Self { text, starts }
+    }
+
+    fn position(&self, byte: usize) -> (u32, u32) {
+        let mut byte = byte.min(self.text.len());
+        while byte > 0 && !self.text.is_char_boundary(byte) {
+            byte -= 1;
+        }
+        let line = self
+            .starts
+            .partition_point(|start| *start <= byte)
+            .saturating_sub(1);
+        let line_start = self.starts[line];
+        let character = self.text[line_start..byte].encode_utf16().count() as u32;
+        (line as u32, character)
+    }
+}
+
+#[derive(Deserialize)]
+struct V1XrefSpans {
+    path: String,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    snapshot_id: Option<String>,
+    origin: Option<String>,
+}
+
+async fn v1_xref_spans(
+    State(st): State<Shared>,
+    Query(p): Query<V1XrefSpans>,
+) -> Result<Json<Value>, ApiError> {
+    run(&st, move |s| v1_xref_spans_in(s, p)).await
+}
+
+fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    let meta = searcher
+        .store()
+        .file_by_path(&p.path)?
+        .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
+    let content = String::from_utf8_lossy(&searcher.read_file(&p.path)?).into_owned();
+    let lines: Vec<&str> = content.split('\n').collect();
+    let start = p.start_line.unwrap_or(0);
+    let end = p.end_line.unwrap_or(start + DEFAULT_FILE_LINES);
+    if start > lines.len() || end < start {
+        return Err(ApiError::bad_request(format!(
+            "invalid line range: start={start}, end={end}, total={}",
+            lines.len()
+        )));
+    }
+    let want_end = end.min(start + MAX_FILE_LINES).min(lines.len());
+    let page = searcher.store().spans_in_file(
+        meta.id,
+        start as u32,
+        want_end as u32,
+        p.origin.as_deref(),
+        MAX_SPANS,
+    )?;
+    let index = Utf16LineIndex::new(&content);
+    let spans: Vec<Value> = page
+        .spans
+        .iter()
+        .map(|s| {
+            let (sl, sc) = index.position(s.start_byte as usize);
+            let (el, ec) = index.position(s.end_byte as usize);
+            json!({
+                "start_line": sl,
+                "start_character": sc,
+                "end_line": el,
+                "end_character": ec,
+                "name": s.name,
+                "kind": s.kind,
+                "role": s.role,
+                "status": s.status,
+                "symbol_id": s.symbol_id,
+                "candidate_count": s.candidate_count,
+                "origins": s.origins,
+                "scheme": s.scheme,
+                "confidence": s.confidence,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "path": p.path,
+        "start_line": start,
+        "end_line": want_end,
+        "complete": !page.truncated,
+        "truncated": page.truncated,
+        "spans": spans,
     })))
 }
 
@@ -658,6 +770,21 @@ pub fn manifest_root(index_dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf16_line_index_handles_emoji_crlf_and_empty_lines() {
+        let text = "a😀\r\nb\n";
+        let index = Utf16LineIndex::new(text);
+        assert_eq!(index.position(0), (0, 0));
+        assert_eq!(index.position(1), (0, 1));
+        assert_eq!(index.position(5), (0, 3));
+        assert_eq!(index.position(6), (0, 4));
+        assert_eq!(index.position(7), (1, 0));
+        assert_eq!(index.position(9), (2, 0));
+        // Non-boundary offsets round down.
+        assert_eq!(index.position(3), (0, 1));
+        assert_eq!(index.position(999), (2, 0));
+    }
 
     #[test]
     fn worker_count_is_bounded() {

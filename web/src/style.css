@@ -229,6 +229,30 @@ aside {
   overflow: auto;
 }
 
+/* Clickable symbols produced by /api/v1/xref/spans. */
+.xref-symbol {
+  cursor: pointer;
+  text-decoration: underline dotted var(--accent-dim);
+  text-underline-offset: 2px;
+}
+
+.xref-symbol:hover {
+  background: var(--panel-2);
+  text-decoration-color: var(--accent);
+}
+
+.xref-ambiguous {
+  text-decoration-style: dashed;
+  text-decoration-color: var(--hit);
+}
+
+.xref-unresolved,
+.xref-unsupported {
+  cursor: help;
+  text-decoration: underline dotted var(--muted);
+  text-underline-offset: 2px;
+}
+
 /* ---- tree ---- */
 
 .tree-dir,
