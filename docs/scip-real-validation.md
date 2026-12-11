@@ -61,7 +61,8 @@ npx --yes @sourcegraph/scip-typescript@0.6.2 index --output index.scip
 
 # 2. source manifest（BLAKE3 由独立工具计算，revision 为真实 commit）
 #    index.scip.source.json:
-#    {"format":1,"algorithm":"blake3","revision":"1fdb42b...","documents":{"src/foo.ts":"9ca0..."}}
+#    {"format":1,"algorithm":"blake3","revision":"1fdb42b...","build_inputs":"scip-typescript 0.6.2 + tsconfig","documents":{"src/foo.ts":"9ca0..."}}
+#    build_inputs 是 exact 的必要证据；没有它，即使 trusted + 文档指纹匹配也只能 heuristic。
 
 # 3. 建 xref 索引
 xref index C:\Users\wxj\AppData\Local\Temp\scip-real-ts -o %TEMP%\scip-real-idx2

@@ -59,7 +59,7 @@
 |---|---|---|---|---|
 | L0 文本 | 所有通过过滤的文本文件 | 被索引文件 | 子串/正则 | 低 |
 | L1 语法 | tree-sitter | 常见语言 | 启发式名称解析，四态显式 | 中 |
-| L2 语义 | SCIP 导入（Kythe 为未来方向） | 按项目导入 | `exact` 需显式 trusted 配置 + source manifest 指纹匹配（默认 heuristic） | 高 |
+| L2 语义 | SCIP 导入（Kythe 为未来方向） | 按项目导入 | `exact` 需显式 trusted、source manifest 文档指纹匹配和 `build_inputs` 证据（默认 heuristic；inherited L2 保守降级 heuristic） | 高 |
 
 UI 显示每个引用的状态与置信度枚举（heuristic / exact），并允许查看候选定义。
 **L1 的“必须准确”只适用于 §7.4 写死的最小 fixture 前提，不是对整个语言特性的保证。**
@@ -235,7 +235,9 @@ CREATE TABLE includes (
 - L2：保留 SCIP 原 symbol 字符串。SCIP `local ...` 只在 Document 内唯一，导入时用
   **映射后的规范化 workspace path** 构造内部 key（不是 SCIP 原始 relative_path），同时
   保留原 symbol；不同 `project_root` 下同名 relative_path 因此不会碰撞。SCIP 本身不保证
-  exact，`exact` 需 trusted-indexer + source manifest 指纹匹配。
+  exact，`exact` 需 trusted-indexer + source manifest 文档指纹匹配 + `build_inputs` 证据；
+    仅文档 hash 不足以证明宏/生成文件/编译参数未变化。inherited L2 未重新验证构建输入，
+    一律降级 heuristic。
 
 ### 5.4 trigram 索引格式
 

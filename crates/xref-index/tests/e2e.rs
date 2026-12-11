@@ -1989,6 +1989,7 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
             "format": 1,
             "algorithm": "blake3",
             "revision": "test-rev",
+            "build_inputs": "test-build-inputs",
             "documents": { "a.c": hash }
         })
         .to_string(),
@@ -2108,6 +2109,7 @@ fn write_source_manifest(path: &Path, hash: Option<String>) {
             "format": 1,
             "algorithm": "blake3",
             "revision": "rev-1",
+            "build_inputs": "test-build-inputs",
             "documents": documents,
         })
         .to_string(),
@@ -2126,6 +2128,7 @@ fn write_manifest_documents(path: &Path, docs: &[(&str, &str)]) {
             "format": 1,
             "algorithm": "blake3",
             "revision": "rev-2",
+            "build_inputs": "test-build-inputs",
             "documents": map,
         })
         .to_string(),
@@ -2235,6 +2238,62 @@ fn scip_source_manifest_controls_confidence() {
     assert_eq!(import["unverified"], 0);
     assert_eq!(import["exact_documents"], 1);
     assert!(import.get("trusted_exact").is_none());
+}
+
+#[test]
+fn scip_exact_requires_build_input_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let content = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", content);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, one_doc_scip(root.path(), "a.c")).unwrap();
+    let manifest_path = root.path().join("index.scip.source.json");
+    let good = blake3::hash(content.as_bytes()).to_hex().to_string();
+    let write_manifest = |with_build_inputs: bool| {
+        let mut m = serde_json::json!({
+            "format": 1,
+            "algorithm": "blake3",
+            "revision": "rev",
+            "documents": { "a.c": good },
+        });
+        if with_build_inputs {
+            m["build_inputs"] = serde_json::json!("cmake+cc:test");
+        }
+        fs::write(&manifest_path, m.to_string()).unwrap();
+    };
+    let import = || {
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: "scip:test".into(),
+            strict: false,
+            trusted: true,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+    let confidence = || -> String {
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        s.store()
+            .conn()
+            .query_row(
+                "SELECT t.confidence FROM ref_targets t
+                 JOIN refs r ON r.id=t.ref_id WHERE r.origin='scip:test' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    write_manifest(false);
+    import();
+    assert_eq!(confidence(), "heuristic");
+
+    write_manifest(true);
+    import();
+    assert_eq!(confidence(), "exact");
 }
 
 #[test]
@@ -2372,8 +2431,8 @@ fn build_inherits_l2_for_unchanged_documents_only() {
         )
         .unwrap();
     assert_eq!(
-        conf, "exact",
-        "unchanged document keeps its exact L2 target"
+        conf, "heuristic",
+        "inherited L2 is conservatively heuristic without current build inputs"
     );
     let manifest = current_manifest(idx.path());
     assert_eq!(manifest["import"]["inherited_documents"], 1);
@@ -2589,7 +2648,7 @@ fn build_inherits_external_l2_placeholders() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(conf, "exact");
+    assert_eq!(conf, "heuristic");
     assert_eq!(locs, 0, "external placeholder stays location-less");
     assert_eq!(
         current_manifest(idx.path())["import"]["inherited_documents"],
@@ -3282,7 +3341,7 @@ fn inherited_l2_invalidates_per_origin() {
         .store()
         .xref_at_with_origin(a_id, 1, 5, Some("scip-b"))
         .unwrap();
-    assert_eq!(xb.targets[0].confidence, "exact");
+    assert_eq!(xb.targets[0].confidence, "heuristic");
     let md = s.import_metadata().unwrap();
     let origins: Vec<&str> = md["origins"]
         .as_array()
@@ -3293,7 +3352,8 @@ fn inherited_l2_invalidates_per_origin() {
     assert!(origins.contains(&"scip-a"));
     assert!(origins.contains(&"scip-b"));
     assert_eq!(md["inherited_contexts"], 2);
-    // Inherited symbol confidence still merges exact over heuristic.
+    // Inherited confidence is conservatively heuristic without current build
+    // inputs, even if the parent had exact evidence.
     let conf: String = s
         .store()
         .conn()
@@ -3303,7 +3363,7 @@ fn inherited_l2_invalidates_per_origin() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(conf, "exact");
+    assert_eq!(conf, "heuristic");
 }
 
 #[test]

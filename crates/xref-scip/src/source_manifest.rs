@@ -26,6 +26,10 @@ const MAX_REVISION_LEN: usize = 512;
 pub struct SourceManifest {
     /// Opaque audit value (git commit, build id, ...). Not a confidence input.
     pub revision: Option<String>,
+    /// Optional digest/description of the build inputs that produced the
+    /// index. `exact` requires this evidence; document hashes alone only bind
+    /// file bytes, not macros/generated inputs/compiler flags.
+    pub build_inputs: Option<String>,
     /// Mapped workspace path -> BLAKE3 hex of the exact file bytes.
     pub documents: HashMap<String, String>,
 }
@@ -46,6 +50,8 @@ pub fn parse_source_manifest(bytes: &[u8]) -> Result<SourceManifest> {
         #[serde(default)]
         revision: Option<String>,
         #[serde(default)]
+        build_inputs: Option<String>,
+        #[serde(default)]
         documents: UniqueDocuments,
     }
 
@@ -65,6 +71,11 @@ pub fn parse_source_manifest(bytes: &[u8]) -> Result<SourceManifest> {
             bail!("source manifest revision must be 1..={MAX_REVISION_LEN} bytes");
         }
     }
+    if let Some(inputs) = &raw.build_inputs {
+        if inputs.is_empty() || inputs.len() > MAX_REVISION_LEN {
+            bail!("source manifest build_inputs must be 1..={MAX_REVISION_LEN} bytes");
+        }
+    }
     for (path, hash) in &raw.documents.0 {
         if !valid_workspace_path(path) {
             bail!("source manifest path is not a normalized relative path: {path:?}");
@@ -75,6 +86,7 @@ pub fn parse_source_manifest(bytes: &[u8]) -> Result<SourceManifest> {
     }
     Ok(SourceManifest {
         revision: raw.revision,
+        build_inputs: raw.build_inputs,
         documents: raw.documents.0,
     })
 }

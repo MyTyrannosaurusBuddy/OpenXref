@@ -1364,7 +1364,7 @@ fn inherit_l2(
                 params,
                 scope,
                 origin,
-                confidence,
+                _confidence,
             ) = row?;
             if !needed.contains(&old_id) {
                 continue;
@@ -1381,7 +1381,10 @@ fn inherit_l2(
                    scope=COALESCE(symbols.scope, excluded.scope),
                    confidence=CASE WHEN symbols.confidence='exact' OR excluded.confidence='exact'
                                    THEN 'exact' ELSE 'heuristic' END",
-                rusqlite::params![key, raw, lang, name, kind, container, signature, params, scope, origin, confidence],
+                // Inherited facts came from the parent snapshot's build. They
+                // are useful for navigation, but are not current-snapshot
+                // exact evidence unless build inputs are revalidated.
+                rusqlite::params![key, raw, lang, name, kind, container, signature, params, scope, origin, "heuristic"],
             )?;
             let new_id: i64 = tx.query_row(
                 "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
@@ -1389,6 +1392,12 @@ fn inherit_l2(
                 |r| r.get(0),
             )?;
             sym_map.insert(old_id, new_id);
+        }
+        for new_id in sym_map.values() {
+            tx.execute(
+                "UPDATE symbols SET confidence='heuristic' WHERE id=?1 AND scheme='scip'",
+                rusqlite::params![new_id],
+            )?;
         }
     }
 
@@ -1490,7 +1499,7 @@ fn inherit_l2(
             ))
         })?;
         for row in rows {
-            let (old_file, ref_origin, old_ref, old_sym, rank, origin, confidence) = row?;
+            let (old_file, ref_origin, old_ref, old_sym, rank, origin, _confidence) = row?;
             if !inherited.contains_key(&(old_file, ref_origin)) {
                 continue;
             }
@@ -1503,7 +1512,7 @@ fn inherit_l2(
             tx.execute(
                 "INSERT OR REPLACE INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
                  VALUES(?1,?2,?3,?4,?5)",
-                rusqlite::params![new_ref, new_sym, rank, origin, confidence],
+                rusqlite::params![new_ref, new_sym, rank, origin, "heuristic"],
             )?;
         }
     }
@@ -1541,7 +1550,7 @@ fn inherit_l2(
                 end_col,
                 role,
                 origin,
-                confidence,
+                _confidence,
             ) = row?;
             let Some(new_file) = inherited.get(&(old_file, origin.clone())) else {
                 continue;
@@ -1554,8 +1563,17 @@ fn inherit_l2(
                                               end_line,end_col,role,origin,confidence)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 rusqlite::params![
-                    new_sym, new_file, start_byte, end_byte, line, col, end_line, end_col, role,
-                    origin, confidence
+                    new_sym,
+                    new_file,
+                    start_byte,
+                    end_byte,
+                    line,
+                    col,
+                    end_line,
+                    end_col,
+                    role,
+                    origin,
+                    "heuristic"
                 ],
             )?;
         }
@@ -2154,9 +2172,11 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
                 Some(m) => match m.document_hash(&path) {
                     Some(expected) if expected.eq_ignore_ascii_case(&meta.hash) => {
                         matched += 1;
-                        if opts.trusted {
+                        if opts.trusted && m.build_inputs.is_some() {
                             "exact"
                         } else {
+                            // Document hashes prove bytes, not macros,
+                            // generated inputs or compiler flags.
                             "heuristic"
                         }
                     }
@@ -2290,8 +2310,21 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         "matched": matched,
         "mismatched": mismatched,
         "unverified": unverified,
-        // Only documents that were both trusted and fingerprint-matched.
-        "exact_documents": if opts.trusted { matched } else { 0 },
+        // Only documents with trusted fingerprints and explicit build-input
+        // evidence may claim exact.
+        "exact_documents": if opts.trusted
+            && source_manifest
+                .as_ref()
+                .and_then(|m| m.build_inputs.as_ref())
+                .is_some()
+        {
+            matched
+        } else {
+            0
+        },
+        "build_inputs": source_manifest
+            .as_ref()
+            .and_then(|m| m.build_inputs.as_deref()),
         "sources": sources,
     });
 
