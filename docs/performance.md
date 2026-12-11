@@ -2,6 +2,10 @@
 
 本文件只记录测量,不设门槛。所有数字都是本机、本语料的结果,不外推 AOSP。
 
+> 口径说明（2026-12）：Linux kernel 相关测量已按用户决定标记为「历史记录」，
+> 不再作为当前规模或性能结论；resolver-bucket 分支不再投入。当前实际部署目标
+> 仅为 `deploy/cloud` 的 XNU 索引。
+
 ## 语料与环境
 
 - 语料:Redis `b5e642e03d7bc1206ebecdf1d911e8108cf58e3a`(`git clone --depth 1`)

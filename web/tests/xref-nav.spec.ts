@@ -607,6 +607,62 @@ test('include paths are clickable navigation targets', async ({ page }) => {
   await expect(page.locator('#filebar')).toContainText('defs.c')
 })
 
+test('include candidate truncation is shown, not treated as resolved', async ({ page }) => {
+  const includeSpans = {
+    ...defaultSpans,
+    path: 'src/include.c',
+    spans: [],
+    includes: [
+      {
+        start_line: 0,
+        start_character: 10,
+        end_line: 0,
+        end_character: 16,
+        target: 'defs.h',
+        quoted: true,
+      },
+    ],
+  }
+  await installMocks(page, {
+    spans: (url) =>
+      url.searchParams.get('path') === 'src/include.c'
+        ? includeSpans
+        : { ...defaultSpans, path: 'src/systemcalls.c', spans: [] },
+  })
+  await page.route('**/api/v1/include**', async (route) => {
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        status: 'ambiguous',
+        truncated: true,
+        targets: [{ path: 'src/defs.c', line: 1, character: 1 }],
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('include')
+  await page.locator('#search').press('Enter')
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('include.c')
+  const link = page.locator('.xref-include')
+  await expect(link).toHaveText('defs.h')
+  let includeRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/include')) includeRequests++
+  })
+  // CodeMirror may redraw the decoration while scrolling; dispatch a bubbling
+  // click on the element so the include handler is exercised deterministically.
+  await link.evaluate((element) => {
+    element.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, cancelable: true }),
+    )
+  })
+  await page.waitForTimeout(300)
+  await expect(page.locator('#xref')).toContainText('More candidates were truncated')
+  await expect(page.locator('#xref')).toContainText('Choose a target')
+  expect(includeRequests).toBe(1)
+})
+
 test('deep link to a middle line still starts the file at line 1', async ({ page }) => {
   await installMocks(page)
   await page.goto('./?path=src/long.c&line=334')

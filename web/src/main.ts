@@ -642,7 +642,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
     if (epoch !== viewEpoch || detail !== detailEpoch) return
-    if (res.targets.length === 1) {
+    if (res.status === 'resolved' && !res.truncated && res.targets.length === 1) {
       await openFile(res.targets[0].path)
       return
     }
