@@ -725,7 +725,11 @@ async function openFile(
         // A stale/short file or an oversized URL must clamp, not reload the
         // same invalid window forever.
         targetLine = Math.max(0, res.total_lines - 1)
-      } else if (targetLine >= res.end_line && res.end_line < res.total_lines) {
+      }
+      // Clamp first, then load exactly one bounded window covering the target.
+      // Large-file deep links must not first commit a window that cannot
+      // contain the clamped line and then reopen it.
+      if (targetLine >= res.end_line && res.end_line < res.total_lines) {
         const start = Math.max(0, targetLine - WINDOW_BEFORE)
         res = await fetchFile(start, start + WINDOW_SIZE)
         if (targetLine >= res.total_lines) {
