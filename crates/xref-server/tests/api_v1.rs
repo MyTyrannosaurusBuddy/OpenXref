@@ -258,7 +258,7 @@ async fn xref_spans_are_windowed_and_typed() {
 
     let (s, _) = get(
         &f.app,
-        &format!("/api/v1/xref/spans?path=a.c&start_line=0&end_line=2&snapshot_id=gen-nope"),
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=2&snapshot_id=gen-nope",
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT);

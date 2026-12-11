@@ -3070,7 +3070,7 @@ mod tests {
             let name = format!("f{i}");
             let key = format!("c::{name}");
             let sym = add_symbol(&mut s, &key, &name, "function");
-            let line = (i + 1) as u32;
+            let line = i + 1;
             s.insert_symbol_location(sym, fid, i * 10, i * 10 + 1, line, 1, line, 2, "definition")
                 .unwrap();
         }
