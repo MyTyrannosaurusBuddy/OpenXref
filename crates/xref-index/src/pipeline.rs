@@ -1508,15 +1508,37 @@ fn inherit_l2(
         for row in rows {
             origins.push(row?);
         }
-        origins.sort();
-        origins.dedup();
     }
-    let sources = import
-        .get("sources")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!([]));
     origins.sort();
     origins.dedup();
+
+    // The import block of the first generation carries manifest_source /
+    // manifest_revision at the top level (no `sources` array yet). Preserve
+    // that known evidence as one source record instead of dropping it; an
+    // existing `sources` array is kept as-is. Unknown values stay null.
+    let mut sources: Vec<serde_json::Value> = import
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let has_source_fields =
+        import.get("manifest_source").is_some() || import.get("manifest_revision").is_some();
+    if has_source_fields {
+        let candidate = serde_json::json!({
+            "origin": origin,
+            "manifest_source": import.get("manifest_source").cloned().unwrap_or(serde_json::Value::Null),
+            "manifest_revision": import.get("manifest_revision").cloned().unwrap_or(serde_json::Value::Null),
+        });
+        let duplicate = sources.iter().any(|s| {
+            s.get("origin").and_then(|v| v.as_str())
+                == candidate.get("origin").and_then(|v| v.as_str())
+                && s.get("manifest_source") == candidate.get("manifest_source")
+                && s.get("manifest_revision") == candidate.get("manifest_revision")
+        });
+        if !duplicate {
+            sources.push(candidate);
+        }
+    }
 
     Ok(Some(InheritedL2 {
         import: serde_json::json!({

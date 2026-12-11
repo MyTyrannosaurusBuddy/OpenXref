@@ -2170,6 +2170,11 @@ fn build_inherits_l2_for_unchanged_documents_only() {
     assert_eq!(manifest["import"]["inherited_documents"], 1);
     assert_eq!(manifest["import"]["invalidated_documents"], 0);
     assert_eq!(manifest["import"]["origin"], "scip:test");
+    let sources = manifest["import"]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["origin"], "scip:test");
+    assert_eq!(sources[0]["manifest_source"], "default");
+    assert_eq!(sources[0]["manifest_revision"], "rev-1");
     drop(s);
 
     // A second unchanged build carries the same L2 forward again.
@@ -2177,6 +2182,12 @@ fn build_inherits_l2_for_unchanged_documents_only() {
     let manifest = current_manifest(idx.path());
     assert_eq!(manifest["import"]["inherited_documents"], 1);
     assert_eq!(manifest["import"]["invalidated_documents"], 0);
+    // Source evidence is preserved and never duplicated.
+    let sources = manifest["import"]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["origin"], "scip:test");
+    assert_eq!(sources[0]["manifest_source"], "default");
+    assert_eq!(sources[0]["manifest_revision"], "rev-1");
 
     // Changing a.c invalidates its own L2 facts: back to L1 only.
     write(root.path(), "a.c", "int foo(void) { return 2; }\n");
