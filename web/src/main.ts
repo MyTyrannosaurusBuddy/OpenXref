@@ -172,14 +172,92 @@ interface Stats {
 // prefix so the UI works both at `/` and behind a reverse proxy such as
 // `/openxref/`.
 const API_BASE = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '')
+const BUILD_COMMIT = __OPENXREF_BUILD_COMMIT__
+const BUILD_SHORT = __OPENXREF_BUILD_SHORT__
+const BUILD_DIRTY = __OPENXREF_BUILD_DIRTY__
+const BUILD_LABEL = `${BUILD_SHORT}${BUILD_DIRTY === 'true' ? '-dirty' : ''}`
+document.documentElement.dataset.openxrefBuild = BUILD_LABEL
+document.documentElement.dataset.openxrefCommit = BUILD_COMMIT
+{
+  const meta = document.createElement('meta')
+  meta.name = 'openxref-build'
+  meta.content = BUILD_LABEL
+  document.head.appendChild(meta)
+}
 
-async function api<T>(url: string): Promise<T> {
+class SnapshotError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'SnapshotError'
+  }
+}
+
+interface ApiOptions {
+  /** Stats is the bootstrap call; every other snapshot API must be pinned. */
+  requireSnapshot?: boolean
+  path?: string
+  /** Expected clamped window for /file and /spans responses. */
+  window?: { start: number; end: number }
+}
+
+async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
   const r = await fetch(`${API_BASE}${url}`)
   if (!r.ok) {
     const body = await r.json().catch(() => ({ error: r.statusText }))
+    if (r.status === 409) {
+      throw new SnapshotError(body.error || 'index snapshot changed')
+    }
     throw new Error(body.error || r.statusText)
   }
-  return r.json() as Promise<T>
+  const body = (await r.json()) as T & {
+    snapshot_id?: unknown
+    path?: unknown
+    start_line?: unknown
+    end_line?: unknown
+  }
+  if (options.requireSnapshot !== false) {
+    if (!snapshotId) throw new SnapshotError('snapshot not initialized')
+    if (body.snapshot_id !== snapshotId) {
+      throw new SnapshotError('index snapshot changed; reload required')
+    }
+  }
+  if (options.path !== undefined && body.path !== options.path) {
+    throw new SnapshotError('response file path does not match the request')
+  }
+  if (options.window) {
+    if (
+      body.start_line !== options.window.start ||
+      typeof body.end_line !== 'number' ||
+      body.end_line < options.window.start ||
+      body.end_line > options.window.end
+    ) {
+      throw new SnapshotError('response file window does not match the request')
+    }
+  }
+  return body
+}
+
+let snapshotErrorShown = false
+function showSnapshotError(error: unknown) {
+  if (snapshotErrorShown) return
+  snapshotErrorShown = true
+  statsEl.replaceChildren()
+  statsEl.appendChild(
+    el(
+      'span',
+      'error',
+      error instanceof SnapshotError
+        ? 'The index snapshot changed. Reload to continue.'
+        : String(error),
+    ),
+  )
+  const reload = el('button', 'file-link', 'Reload')
+  reload.onclick = () => location.reload()
+  statsEl.appendChild(reload)
+}
+
+function isSnapshotError(error: unknown): boolean {
+  return error instanceof SnapshotError
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -426,6 +504,10 @@ function show(which: 'welcome' | 'results' | 'editor') {
 async function runSearch(q: string, record = true) {
   const query = q.trim()
   if (!query) return
+  if (!snapshotId) {
+    showSnapshotError(new SnapshotError('snapshot not initialized'))
+    return
+  }
   const epoch = ++viewEpoch
   // A search is a new view intent: any in-flight file or xref response from
   // the previous view must not commit UI or rewrite the URL.
@@ -445,6 +527,10 @@ async function runSearch(q: string, record = true) {
     renderResults(res)
   } catch (e) {
     if (epoch !== viewEpoch) return
+    if (isSnapshotError(e)) {
+      showSnapshotError(e)
+      return
+    }
     resultsEl.replaceChildren(el('div', 'error', String(e)))
   }
 }
@@ -607,6 +693,7 @@ async function loadSpans(
     const res = await api<XrefSpansResponse>(
       `/api/v1/xref/spans?path=${qs(path)}&start_line=${start}&end_line=${end}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
+      { path, window: { start, end } },
     )
     if (epoch !== viewEpoch || currentPath !== path) return
     applySpanDecorations(res.spans, res.includes ?? [], start, epoch, res.truncated)
@@ -616,9 +703,10 @@ async function loadSpans(
     if (res.spans.some((span) => span.candidates_truncated)) {
       filebarEl.textContent += ' · some candidate lists truncated'
     }
-  } catch {
+  } catch (e) {
     // Decorations are an enhancement: keep the old click fallback usable.
     if (epoch === viewEpoch) {
+      if (isSnapshotError(e)) showSnapshotError(e)
       spanState = 'unavailable'
       view.dispatch({ effects: setXrefSpans.of(Decoration.none) })
     }
@@ -673,6 +761,10 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
     xrefEl.appendChild(head)
   } catch (e) {
     if (epoch === viewEpoch && detail === detailEpoch) {
+      if (isSnapshotError(e)) {
+        showSnapshotError(e)
+        return
+      }
       xrefEl.replaceChildren(el('div', 'error', String(e)))
     }
   }
@@ -699,6 +791,10 @@ async function openFile(
   targetChar?: number,
   opts: OpenFileOptions = {},
 ): Promise<OpenFileResult> {
+  if (!snapshotId) {
+    showSnapshotError(new SnapshotError('snapshot not initialized'))
+    return { status: 'failed' }
+  }
   const epoch = ++viewEpoch
   const detail = ++detailEpoch
   // Old content may still be on screen until the new file arrives; it must
@@ -707,11 +803,17 @@ async function openFile(
   clearXref()
   clearSpanDecorations()
   try {
-    const fetchFile = (start: number, end: number) =>
-      api<FileResponse>(
+    const fetchFile = async (start: number, end: number) => {
+      const res = await api<FileResponse>(
         `/api/v1/file?path=${qs(path)}&start_line=${start}&end_line=${end}` +
           (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
+        { path, window: { start, end } },
       )
+      if (res.lines.length !== res.end_line - res.start_line) {
+        throw new SnapshotError('file response line count does not match its window')
+      }
+      return res
+    }
 
     // Load the whole bounded file page first. The old line-200 window made
     // every deep link hide all preceding lines with no way to reach them.
@@ -769,6 +871,10 @@ async function openFile(
     return { status: 'committed', fileEpoch: epoch, detailEpoch: detail }
   } catch (e) {
     if (epoch !== viewEpoch) return { status: 'superseded' }
+    if (isSnapshotError(e)) {
+      showSnapshotError(e)
+      return { status: 'failed' }
+    }
     resultsEl.replaceChildren(el('div', 'error', String(e)))
     show('results')
     return { status: 'failed' }
@@ -832,6 +938,10 @@ async function showXref(
     renderXref(res, detail)
   } catch (e) {
     if (detail === detailEpoch) {
+      if (isSnapshotError(e)) {
+        showSnapshotError(e)
+        return
+      }
       xrefEl.replaceChildren(el('div', 'error', String(e)))
     }
   }
@@ -879,14 +989,7 @@ function renderDefinitionChoices(target: Target, title: string, detail: number) 
       ),
     )
     button.onclick = () => {
-      void (async () => {
-        const opened = await openFile(definition.path, definition.start_line, undefined, {
-          recordChar: definition.start_character,
-        })
-        if (opened.status === 'committed') {
-          void loadRefs(target.symbol_id, title, opened.detailEpoch)
-        }
-      })()
+      void navigateToTarget({ ...target, definition }, title, detail)
     }
     head.appendChild(button)
   }
@@ -917,6 +1020,11 @@ function renderDeclarationHead(target: Target, title: string, detail: number) {
 async function navigateToDeclaration(target: Target, title: string, detail: number) {
   const loc = target.location
   if (detail !== detailEpoch || !loc) return
+  if (selectCommitted(loc.path, loc.start_line, loc.start_character)) {
+    renderDeclarationHead(target, title, detail)
+    void loadRefs(target.symbol_id, title, detail)
+    return
+  }
   const opened = await openFile(loc.path, loc.start_line, undefined, {
     recordChar: loc.start_character,
   })
@@ -930,6 +1038,27 @@ async function navigateToDeclaration(target: Target, title: string, detail: numb
   }
   renderDeclarationHead(target, title, opened.detailEpoch)
   void loadRefs(target.symbol_id, title, opened.detailEpoch)
+}
+
+function inCommittedWindow(path: string, line0: number): boolean {
+  return (
+    currentPath === path &&
+    line0 >= currentStartLine &&
+    line0 < currentStartLine + view.state.doc.lines
+  )
+}
+
+/** Scroll/select inside the already committed document and update the URL. */
+function selectCommitted(path: string, line0: number, char0: number): boolean {
+  if (!inCommittedWindow(path, line0)) return false
+  const line = view.state.doc.line(line0 - currentStartLine + 1)
+  const pos = Math.min(line.from + char0, line.to)
+  view.dispatch({
+    selection: { anchor: pos },
+    effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+  })
+  recordState({ path, line: line0 + 1, char: char0 + 1 }, 'push')
+  return true
 }
 
 async function navigateToTarget(target: Target, title: string, detail: number) {
@@ -1074,10 +1203,13 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         el('span', 'xref-ref-loc', `${r.path}:${r.start_line + 1}:${r.start_character + 1}`),
         el('span', 'xref-ref-kind', `${r.kind}${r.status ? ` · ${r.status}` : ''}${r.confidence ? ` · ${r.confidence}` : ''}`),
       )
-      b.onclick = () =>
+      b.onclick = () => {
+        if (detail !== detailEpoch) return
+        if (selectCommitted(r.path, r.start_line, r.start_character)) return
         void openFile(r.path, r.start_line, undefined, {
           recordChar: r.start_character,
         })
+      }
       box.appendChild(b)
     }
     if (!res.complete) box.appendChild(el('div', 'xref-empty', 'More references available.'))
@@ -1146,6 +1278,7 @@ async function applyUrlState(state = readUrlState()) {
 }
 
 window.addEventListener('popstate', () => {
+  if (!snapshotId) return
   void applyUrlState(readUrlState())
 })
 
@@ -1157,25 +1290,40 @@ searchInput.addEventListener('keydown', (e) => {
   }
 })
 
-void (async () => {
+async function bootstrap() {
   clearXref()
+  snapshotErrorShown = false
+  statsEl.textContent = 'Loading index…'
+  let stats: Stats
   try {
-    const stats = await api<Stats>('/api/v1/stats')
-    snapshotId = stats.snapshot_id
-    let text = `${stats.indexed_files} files · ${stats.symbols} symbols · ${stats.refs} refs · ${stats.generation}`
-    if (stats.coverage) {
-      const covered = stats.coverage.by_origin
-        .filter((c) => c.state === 'covered')
-        .reduce((n, c) => n + c.count, 0)
-      text += ` · L2 ${covered} covered, ${stats.coverage.uncovered_snapshot_files} uncovered`
-      if (stats.coverage.skipped_scip_documents > 0) {
-        text += `, ${stats.coverage.skipped_scip_documents} SCIP skipped`
-      }
-    }
-    statsEl.textContent = text
-  } catch {
-    statsEl.textContent = 'no index'
+    stats = await api<Stats>('/api/v1/stats', { requireSnapshot: false })
+  } catch (e) {
+    statsEl.replaceChildren(
+      el('span', 'error', `Index unavailable: ${String(e)}`),
+    )
+    const retry = el('button', 'file-link', 'Retry')
+    retry.onclick = () => void bootstrap()
+    statsEl.appendChild(retry)
+    treeEl.replaceChildren()
+    return
   }
+  if (!stats.snapshot_id) {
+    showSnapshotError(new SnapshotError('index returned an empty snapshot id'))
+    return
+  }
+  snapshotId = stats.snapshot_id
+  let text = `${stats.indexed_files} files · ${stats.symbols} symbols · ${stats.refs} refs · ${stats.generation}`
+  if (stats.coverage) {
+    const covered = stats.coverage.by_origin
+      .filter((c) => c.state === 'covered')
+      .reduce((n, c) => n + c.count, 0)
+    text += ` · L2 ${covered} covered, ${stats.coverage.uncovered_snapshot_files} uncovered`
+    if (stats.coverage.skipped_scip_documents > 0) {
+      text += `, ${stats.coverage.skipped_scip_documents} SCIP skipped`
+    }
+  }
+  statsEl.textContent = text
+  statsEl.textContent += ` · build ${BUILD_LABEL}`
   try {
     await loadTree(treeEl, '')
   } catch (e) {
@@ -1187,4 +1335,6 @@ void (async () => {
   } else {
     history.replaceState({}, '', location.pathname)
   }
-})()
+}
+
+void bootstrap()

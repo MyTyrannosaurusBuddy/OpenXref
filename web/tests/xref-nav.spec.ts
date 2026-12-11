@@ -270,7 +270,11 @@ async function installMocks(page: Page, options: MockOptions = {}) {
                 truncated: false,
                 spans: [],
               }
-      await route.fulfill({ json: data })
+      const requestStart = Number(url.searchParams.get('start_line') ?? '0')
+      const requestEnd = Number(url.searchParams.get('end_line') ?? String(requestStart))
+      await route.fulfill({
+        json: { ...data, start_line: requestStart, end_line: requestEnd },
+      })
       return
     }
     if (p === '/api/v1/xref') {
@@ -975,6 +979,140 @@ test('back/forward during a pending file open restores the history entry', async
 
   await page.goForward()
   await expect(page.locator('#filebar')).toContainText('defs.c')
+})
+
+test('bootstrap failure blocks unpinned snapshot reads', async ({ page }) => {
+  await page.route('**/api/v1/stats', (route) =>
+    route.fulfill({ status: 500, json: { error: 'no index' } }),
+  )
+  const reads: string[] = []
+  page.on('request', (request) => {
+    if (
+      request.url().includes('/api/v1/file?') ||
+      request.url().includes('/api/v1/search?')
+    ) {
+      reads.push(request.url())
+    }
+  })
+  await page.goto('./?path=src/systemcalls.c')
+  await expect(page.locator('#stats')).toContainText('Index unavailable')
+  await expect(page.locator('#stats button')).toHaveText('Retry')
+  await page.waitForTimeout(300)
+  expect(reads).toHaveLength(0)
+  await expect(page.locator('#editor')).toBeHidden()
+})
+
+test('a 200 response with another snapshot is not committed', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/file**', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('path') !== 'src/systemcalls.c') {
+      await route.fallback()
+      return
+    }
+    await route.fulfill({
+      json: {
+        snapshot_id: 'another-snapshot',
+        path: 'src/systemcalls.c',
+        lang: 'c',
+        encoding: 'utf-8-lossy',
+        start_line: 0,
+        end_line: 6,
+        total_lines: 6,
+        lines: SYSTEMCALLS.split('\n'),
+      },
+    })
+  })
+  await page.goto('./?path=src/systemcalls.c')
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+  await expect(page.locator('#editor')).toBeHidden()
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/systemcalls.c')
+})
+
+test('spans for another path are ignored and do not decorate', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/xref/spans**', async (route) => {
+    await route.fulfill({
+      json: { ...defaultSpans, path: 'src/other.c', start_line: 0, end_line: 6 },
+    })
+  })
+  await openPanicFile(page, false)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.xref-symbol')).toHaveCount(0)
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+})
+
+test('a 409 from a snapshot API asks for an explicit reload', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/file**', async (route) => {
+    if (route.request().url().includes('/api/v1/file?')) {
+      await route.fulfill({
+        status: 409,
+        json: { error: 'snapshot mismatch' },
+      })
+      return
+    }
+    await route.fallback()
+  })
+  await page.goto('./?path=src/systemcalls.c')
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+  await expect(page.locator('#stats button')).toHaveText('Reload')
+  await expect(page.locator('#editor')).toBeHidden()
+})
+
+test('same-window definition choices reuse the committed document', async ({ page }) => {
+  const xref = structuredClone(defaultXref)
+  xref.targets = [
+    {
+      ...target(1, 'panic', location('src/systemcalls.c', 0, 5), null),
+      definitions: [
+        location('src/systemcalls.c', 0, 5),
+        location('src/systemcalls.c', 3, 4),
+      ],
+    },
+  ] as never
+  await installMocks(page, { xref })
+  await openPanicFile(page)
+  let fileRequests = 0
+  let spanRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file?')) fileRequests++
+    if (request.url().includes('/api/v1/xref/spans')) spanRequests++
+  })
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#xref')).toContainText('choose a definition')
+  await page.locator('#xref .xref-target').first().click()
+  await expect(page.locator('#xref')).toContainText('RESOLVED · definition')
+  await page.waitForTimeout(300)
+  expect(fileRequests).toBe(0)
+  expect(spanRequests).toBe(0)
+  expect(new URL(page.url()).searchParams.get('line')).toBe('1')
+})
+
+test('same-window reference clicks reuse the committed document', async ({ page }) => {
+  const refs = structuredClone(defaultRefs)
+  refs.references[0] = {
+    ...refs.references[0],
+    path: 'src/defs.c',
+    start_line: 0,
+    start_character: 5,
+  }
+  await installMocks(page, { refs })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await expect(page.locator('.xref-ref').first()).toBeVisible()
+  let fileRequests = 0
+  let spanRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file?')) fileRequests++
+    if (request.url().includes('/api/v1/xref/spans')) spanRequests++
+  })
+  await page.locator('.xref-ref').first().click()
+  await page.waitForTimeout(300)
+  expect(fileRequests).toBe(0)
+  expect(spanRequests).toBe(0)
+  expect(new URL(page.url()).searchParams.get('line')).toBe('1')
 })
 
 test('a user search wins during a slow history restore', async ({ page }) => {
