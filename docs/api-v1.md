@@ -75,7 +75,8 @@
       "scheme": "l1",
       "confidence": "heuristic",
       "confidence_scope": "current",
-      "incomplete": false
+      "incomplete": false,
+      "candidates_truncated": false
     }
   ],
   "includes": [
@@ -105,6 +106,11 @@
 - `truncated=true` 表示页面之外还有 span，或 raw-row cap 可能切掉了证据。
 - `incomplete=true` 只表示**当前 span 自身**的 raw-row 证据可能被切掉；它
   不是真实歧义，也不应被 UI 当成 resolved 的唯一目标。
+- `candidates_truncated=true` 表示该 reference 在索引期就截断了候选；此时
+  `candidate_count` 是**下界**，不是精确去重数。它与页面 `truncated`、span
+  `incomplete` 是三种不同标记，不能互相替代。
+- 证据完整时，span 的 `candidate_count` 是所有 rank 的规范化唯一 target 数，
+  与点查询一致；`resolved` 的 primary 仍只由 rank-0 resolved 目标决定。
 - span 的 `confidence`/`scheme` 只在唯一 primary 时给出；ambiguous span 为
   `null`，不会把某个候选的 `exact` 附给另一个 identity。
 - 同范围 definition 优先于 reference；部分重叠的同层 span 会保守标记为

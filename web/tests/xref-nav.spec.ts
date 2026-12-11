@@ -703,6 +703,16 @@ test('multiple definitions are an explicit choice, not an arbitrary jump', async
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
 })
 
+test('filebar shows candidate-list truncation without hover', async ({ page }) => {
+  const spans = structuredClone(defaultSpans) as typeof defaultSpans & {
+    spans: Array<(typeof defaultSpans.spans)[number] & { candidates_truncated?: boolean }>
+  }
+  spans.spans[0].candidates_truncated = true
+  await installMocks(page, { spans })
+  await openPanicFile(page)
+  await expect(page.locator('#filebar')).toContainText('some candidate lists truncated')
+})
+
 test('declaration-only targets stay visible and navigable', async ({ page }) => {
   const xref = structuredClone(defaultXref)
   xref.targets = [

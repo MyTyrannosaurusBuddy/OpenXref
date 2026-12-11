@@ -1154,17 +1154,17 @@ impl Store {
         {
             let mut stmt = self.conn.prepare(
                 "SELECT r.id, r.name, r.kind, r.start_byte, r.end_byte,
-                        r.resolution_status, r.candidate_count, r.origin,
-                        t.symbol_id, s.scheme, t.confidence
+                        r.resolution_status, r.candidate_count, r.candidates_truncated,
+                        r.origin, t.symbol_id, t.rank, s.scheme, t.confidence
                  FROM refs r
-                 LEFT JOIN ref_targets t ON t.ref_id=r.id AND t.rank=0
+                 LEFT JOIN ref_targets t ON t.ref_id=r.id
                  LEFT JOIN symbols s ON s.id=t.symbol_id
                  WHERE r.file_id=?1
                    AND r.end_line >= ?2 AND r.line <= ?3
                    AND ((?4=0 AND r.origin='l1')
                         OR (?4=1 AND r.origin=?5)
                         OR (?4=2 AND r.origin!='l1'))
-                 ORDER BY r.start_byte, r.end_byte, r.id
+                 ORDER BY r.start_byte, r.end_byte, r.id, t.rank
                  LIMIT ?6",
             )?;
             let rows = stmt.query_map(
@@ -1178,10 +1178,12 @@ impl Store {
                         r.get::<_, u32>(4)?,
                         r.get::<_, String>(5)?,
                         r.get::<_, Option<i64>>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, Option<i64>>(8)?,
-                        r.get::<_, Option<String>>(9)?,
-                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                        r.get::<_, Option<i64>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
                     ))
                 },
             )?;
@@ -1194,8 +1196,10 @@ impl Store {
                     end_byte,
                     status,
                     candidate_count,
+                    candidates_truncated,
                     origin,
                     target_id,
+                    target_rank,
                     _target_scheme,
                     target_confidence,
                 ) = row?;
@@ -1211,9 +1215,11 @@ impl Store {
                         target_ids: HashSet::new(),
                         resolved_primaries: HashSet::new(),
                         candidate_count: None,
+                        candidates_truncated: false,
                         evidence: HashMap::new(),
                     });
                 e.origins.insert(origin);
+                e.candidates_truncated |= candidates_truncated != 0;
                 match status.as_str() {
                     STATUS_AMBIGUOUS => e.any_ambiguous = true,
                     STATUS_UNSUPPORTED => e.any_unsupported = true,
@@ -1225,7 +1231,7 @@ impl Store {
                 }
                 if let Some(id) = target_id {
                     e.target_ids.insert(id);
-                    if status == STATUS_RESOLVED {
+                    if status == STATUS_RESOLVED && target_rank == Some(0) {
                         e.resolved_primaries.insert(id);
                     }
                     if let Some(c) = target_confidence {
@@ -1367,6 +1373,7 @@ impl Store {
                         // Ambiguous spans have no single confidence.
                         confidence: id.and_then(|i| d.evidence.get(&i).cloned()),
                         incomplete: false,
+                        candidates_truncated: false,
                     },
                     ids: d.symbol_ids.clone(),
                     def: true,
@@ -1392,11 +1399,15 @@ impl Store {
                 let primary = primary_id.and_then(|id| all.iter().find(|t| t.id == id));
                 let mut origins: Vec<String> = r.origins.iter().cloned().collect();
                 origins.sort();
-                let mut candidate_count = r.candidate_count;
-                if all.len() > 1 {
-                    let n = all.len() as u32;
-                    candidate_count = Some(candidate_count.map_or(n, |c| c.max(n)));
-                }
+                // Complete evidence: exact count of canonical unique targets.
+                // A per-ref index-time truncation makes this a lower bound.
+                let candidate_count = if all.is_empty() {
+                    r.candidate_count
+                } else if r.candidates_truncated {
+                    Some(r.candidate_count.unwrap_or(0).max(all.len() as u32))
+                } else {
+                    Some(all.len() as u32)
+                };
                 let ids: HashSet<i64> = all.iter().map(|t| t.id).collect();
                 drafts.push(SpanDraft {
                     span: SpanAt {
@@ -1416,6 +1427,7 @@ impl Store {
                         scheme: primary.map(|p| p.scheme.clone()),
                         confidence: primary.and_then(|p| p.confidence.clone()),
                         incomplete: false,
+                        candidates_truncated: r.candidates_truncated,
                     },
                     ids,
                     def: false,
@@ -2551,6 +2563,9 @@ pub struct SpanAt {
     /// semantic merge. Unlike `truncated`, this is about this span's own
     /// evidence, not about more spans existing beyond the page.
     pub incomplete: bool,
+    /// A reference's own candidate list hit its index-time limit. This is
+    /// different from page truncation and from `incomplete`.
+    pub candidates_truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2587,6 +2602,7 @@ struct RefAgg {
     target_ids: HashSet<i64>,
     resolved_primaries: HashSet<i64>,
     candidate_count: Option<u32>,
+    candidates_truncated: bool,
     /// Rank-0 target confidence per symbol id. Never take the max across
     /// different identities: that would attach ambiguous X's exact evidence
     /// to resolved Y.
@@ -3403,6 +3419,66 @@ mod tests {
         assert!(page.spans[0].confidence.is_none());
         assert!(page.spans[0].scheme.is_none());
         assert_eq!(s.xref_at(fid, 1, 1).unwrap().status, STATUS_AMBIGUOUS);
+    }
+
+    #[test]
+    fn span_candidate_count_matches_point_targets_for_ranked_candidates() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        let ref_id = s
+            .insert_ref(fid, 0, 1, 1, 1, 1, 2, "x", "call", None, STATUS_AMBIGUOUS)
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id,
+                symbol_id: b,
+                rank: 1,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: None,
+                truncated: false,
+            },
+        ])
+        .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        let span = page
+            .spans
+            .iter()
+            .find(|span| span.role == "reference")
+            .unwrap();
+        let point = s.xref_at(fid, 1, 1).unwrap();
+        assert_eq!(point.targets.len(), 2);
+        assert_eq!(span.candidate_count, Some(2));
+        assert!(!span.candidates_truncated);
+
+        s.conn
+            .execute(
+                "UPDATE refs SET candidates_truncated=1 WHERE id=?1",
+                params![ref_id],
+            )
+            .unwrap();
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        let span = page
+            .spans
+            .iter()
+            .find(|span| span.role == "reference")
+            .unwrap();
+        assert!(span.candidates_truncated);
+        assert_eq!(
+            span.candidate_count,
+            Some(2),
+            "truncated count is an explicit lower bound"
+        );
     }
 
     #[test]

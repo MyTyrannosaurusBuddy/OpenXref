@@ -506,6 +506,7 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
                 "confidence": s.confidence.as_deref().map(current_confidence),
                 "confidence_scope": s.confidence.as_deref().map(confidence_scope),
                 "incomplete": s.incomplete,
+                "candidates_truncated": s.candidates_truncated,
             })
         })
         .collect();

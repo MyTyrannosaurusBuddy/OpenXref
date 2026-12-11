@@ -113,6 +113,8 @@ interface XrefSpan {
   confidence: string | null
   /** Raw-row cap may have cut this span's evidence before merging. */
   incomplete?: boolean
+  /** This reference's own candidate list hit the index-time limit. */
+  candidates_truncated?: boolean
 }
 interface IncludeSpan {
   start_line: number
@@ -548,6 +550,7 @@ function applySpanDecorations(
       span.origins.length ? span.origins.join('+') : '',
       span.confidence ?? '',
       span.incomplete ? 'incomplete evidence' : '',
+      span.candidates_truncated ? 'candidate list truncated' : '',
     ]
       .filter(Boolean)
       .join(' · ')
@@ -609,6 +612,9 @@ async function loadSpans(
     applySpanDecorations(res.spans, res.includes ?? [], start, epoch, res.truncated)
     if (res.truncated) {
       filebarEl.textContent += ' · symbols truncated'
+    }
+    if (res.spans.some((span) => span.candidates_truncated)) {
+      filebarEl.textContent += ' · some candidate lists truncated'
     }
   } catch {
     // Decorations are an enhancement: keep the old click fallback usable.
