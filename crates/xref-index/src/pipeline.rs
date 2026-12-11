@@ -2462,6 +2462,9 @@ fn scip_uri_to_path(uri: &str) -> Result<PathBuf> {
         }
     };
     let decoded = percent_decode(path)?;
+    // `mut` is only used by the Windows drive-letter fixup below; the Linux
+    // build would otherwise warn on an unused mutability.
+    #[allow(unused_mut)]
     let mut p = match authority {
         "" | "localhost" => PathBuf::from(&decoded),
         other if cfg!(windows) => {
