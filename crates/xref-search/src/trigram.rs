@@ -419,6 +419,9 @@ pub struct BoundedIndexBuilder {
     max_gram_docs: usize,
 }
 
+/// Gram table entries: (gram, doc count, payload offset).
+type GramTable = Vec<(u32, u32, u64)>;
+
 impl BoundedIndexBuilder {
     pub fn new(tmp_dir: impl Into<std::path::PathBuf>, cfg: BuildConfig) -> std::io::Result<Self> {
         let tmp_dir = tmp_dir.into();
@@ -500,103 +503,92 @@ impl BoundedIndexBuilder {
         self.max_gram_docs
     }
 
-    /// Merge all runs and assemble the final segment.
-    ///
-    /// The final merge streams straight into `postings.tmp` (strict v2
-    /// delta+varint) while recording the gram table; only the table
-    /// (`grams * 16B`) and the final segment stay in memory.
-    pub fn finish(mut self) -> std::io::Result<Vec<u8>> {
+    /// Reduce all runs to the final postings file and gram table.
+    fn merge_runs(&mut self) -> std::io::Result<(GramTable, std::path::PathBuf)> {
         use std::io::Write;
-        let r = (|| -> std::io::Result<Vec<u8>> {
-            self.spill()?;
-            // Layered reduction down to at most fan-in runs (never to 1 and
-            // then reloaded).
-            let mut runs = std::mem::take(&mut self.runs);
-            let mut layer = 100usize;
-            while runs.len() > self.cfg.merge_fanin {
-                let mut next = Vec::new();
-                for (i, group) in runs.chunks(self.cfg.merge_fanin).enumerate() {
-                    let out = self.tmp_dir.join(format!("red-{layer}-{i}.bin"));
-                    merge_runs_to_run(group, &out, self.cfg.max_record_docs)?;
-                    for p in group {
-                        let _ = std::fs::remove_file(p);
-                    }
-                    next.push(out);
+        self.spill()?;
+        // Layered reduction down to at most fan-in runs (never to 1 and
+        // then reloaded).
+        let mut runs = std::mem::take(&mut self.runs);
+        let mut layer = 100usize;
+        while runs.len() > self.cfg.merge_fanin {
+            let mut next = Vec::new();
+            for (i, group) in runs.chunks(self.cfg.merge_fanin).enumerate() {
+                let out = self.tmp_dir.join(format!("red-{layer}-{i}.bin"));
+                merge_runs_to_run(group, &out, self.cfg.max_record_docs)?;
+                for p in group {
+                    let _ = std::fs::remove_file(p);
                 }
-                runs = next;
-                layer += 1;
+                next.push(out);
             }
+            runs = next;
+            layer += 1;
+        }
 
-            // Stream the final merge into postings.tmp + table.
-            let postings_path = self.tmp_dir.join("postings.tmp");
-            let mut table: Vec<(u32, u32, u64)> = Vec::new();
-            {
-                let mut readers: Vec<RunReader> = runs
-                    .iter()
-                    .map(|p| RunReader::open(p))
-                    .collect::<std::io::Result<_>>()?;
-                for rd in &mut readers {
-                    rd.advance()?;
+        // Stream the final merge into postings.tmp + table.
+        let postings_path = self.tmp_dir.join("postings.tmp");
+        let mut table: Vec<(u32, u32, u64)> = Vec::new();
+        {
+            let mut readers: Vec<RunReader> = runs
+                .iter()
+                .map(|p| RunReader::open(p))
+                .collect::<std::io::Result<_>>()?;
+            for rd in &mut readers {
+                rd.advance()?;
+            }
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&postings_path)?);
+            let mut offset: u64 = 0;
+            loop {
+                let mut min_gram: Option<u32> = None;
+                for rd in &readers {
+                    if let Some((g, _, _)) = &rd.cur {
+                        min_gram = Some(min_gram.map_or(*g, |m| m.min(*g)));
+                    }
                 }
-                let mut out = std::io::BufWriter::new(std::fs::File::create(&postings_path)?);
-                let mut offset: u64 = 0;
-                loop {
-                    let mut min_gram: Option<u32> = None;
-                    for rd in &readers {
-                        if let Some((g, _, _)) = &rd.cur {
-                            min_gram = Some(min_gram.map_or(*g, |m| m.min(*g)));
+                let Some(gram) = min_gram else { break };
+                // Stream the union: never materialize a whole gram group.
+                let start_offset = offset;
+                let mut prev = 0u32;
+                let mut first = true;
+                let count = stream_gram_union(&mut readers, gram, |d| {
+                    let delta = if first { d } else { d - prev };
+                    first = false;
+                    prev = d;
+                    let mut v = delta;
+                    loop {
+                        let mut b = (v & 0x7f) as u8;
+                        v >>= 7;
+                        if v != 0 {
+                            b |= 0x80;
+                        }
+                        out.write_all(&[b])?;
+                        offset += 1;
+                        if v == 0 {
+                            break;
                         }
                     }
-                    let Some(gram) = min_gram else { break };
-                    // Stream the union: never materialize a whole gram group.
-                    let start_offset = offset;
-                    let mut prev = 0u32;
-                    let mut first = true;
-                    let count = stream_gram_union(&mut readers, gram, |d| {
-                        let delta = if first { d } else { d - prev };
-                        first = false;
-                        prev = d;
-                        let mut v = delta;
-                        loop {
-                            let mut b = (v & 0x7f) as u8;
-                            v >>= 7;
-                            if v != 0 {
-                                b |= 0x80;
-                            }
-                            out.write_all(&[b])?;
-                            offset += 1;
-                            if v == 0 {
-                                break;
-                            }
-                        }
-                        Ok(())
-                    })?;
-                    table.push((gram, count, start_offset));
-                }
-                out.flush()?;
+                    Ok(())
+                })?;
+                table.push((gram, count, start_offset));
             }
+            out.flush()?;
+        }
+        for p in &runs {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok((table, postings_path))
+    }
 
-            // Assemble header + table + payload.
-            let mut buf = Vec::new();
-            buf.extend_from_slice(MAGIC);
-            buf.extend_from_slice(&VERSION.to_le_bytes());
-            buf.extend_from_slice(&(table.len() as u32).to_le_bytes());
-            let docs_header = if self.seen_any { self.max_doc + 1 } else { 0 };
-            buf.extend_from_slice(&docs_header.to_le_bytes());
-            for (g, count, off) in &table {
-                buf.extend_from_slice(&g.to_le_bytes());
-                buf.extend_from_slice(&count.to_le_bytes());
-                buf.extend_from_slice(&off.to_le_bytes());
-            }
-            let mut payload = std::io::BufReader::new(std::fs::File::open(&postings_path)?);
-            std::io::copy(&mut payload, &mut buf)?;
-            for p in &runs {
-                let _ = std::fs::remove_file(p);
-            }
-            let _ = std::fs::remove_file(&postings_path);
-            Ok(buf)
-        })();
-        if r.is_err() {
+    fn docs_header(&self) -> u32 {
+        if self.seen_any {
+            self.max_doc + 1
+        } else {
+            0
+        }
+    }
+
+    fn cleanup_tmp(&self, failed: bool) {
+        if failed {
             if let Ok(entries) = std::fs::read_dir(&self.tmp_dir) {
                 for e in entries.flatten() {
                     let _ = std::fs::remove_file(e.path());
@@ -605,8 +597,78 @@ impl BoundedIndexBuilder {
         } else {
             let _ = std::fs::remove_dir_all(&self.tmp_dir);
         }
+    }
+
+    /// Merge all runs and assemble the final segment.
+    ///
+    /// Kept for tests and small inputs; the indexing path uses `finish_to`,
+    /// which never holds the segment bytes.
+    pub fn finish(mut self) -> std::io::Result<Vec<u8>> {
+        let r = (|| -> std::io::Result<Vec<u8>> {
+            let (table, postings_path) = self.merge_runs()?;
+            let mut buf = Vec::new();
+            write_segment(&mut buf, &table, self.docs_header(), &postings_path)?;
+            let _ = std::fs::remove_file(&postings_path);
+            Ok(buf)
+        })();
+        self.cleanup_tmp(r.is_err());
         r
     }
+
+    /// Merge all runs and write the segment straight to `path`, returning
+    /// its size and counts. Only the gram table (`grams * 16B`) stays in
+    /// memory; the payload is never held as one buffer.
+    pub fn finish_to(mut self, path: &std::path::Path) -> std::io::Result<SegmentStats> {
+        use std::io::Write;
+        let r = (|| -> std::io::Result<SegmentStats> {
+            let (table, postings_path) = self.merge_runs()?;
+            let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+            write_segment(&mut out, &table, self.docs_header(), &postings_path)?;
+            out.flush()?;
+            let bytes = out.get_ref().metadata()?.len();
+            let _ = std::fs::remove_file(&postings_path);
+            Ok(SegmentStats {
+                bytes,
+                ngrams: table.len() as u32,
+                docs: self.docs_header(),
+            })
+        })();
+        if r.is_err() {
+            // Never leave a half-written segment behind in the staging dir.
+            let _ = std::fs::remove_file(path);
+        }
+        self.cleanup_tmp(r.is_err());
+        r
+    }
+}
+
+/// Statistics for a segment written straight to disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentStats {
+    pub bytes: u64,
+    pub ngrams: u32,
+    pub docs: u32,
+}
+
+/// Write one segment (header, gram table, postings) to `out`.
+fn write_segment(
+    out: &mut impl std::io::Write,
+    table: &[(u32, u32, u64)],
+    docs_header: u32,
+    postings_path: &std::path::Path,
+) -> std::io::Result<()> {
+    out.write_all(MAGIC)?;
+    out.write_all(&VERSION.to_le_bytes())?;
+    out.write_all(&(table.len() as u32).to_le_bytes())?;
+    out.write_all(&docs_header.to_le_bytes())?;
+    for (g, count, off) in table {
+        out.write_all(&g.to_le_bytes())?;
+        out.write_all(&count.to_le_bytes())?;
+        out.write_all(&off.to_le_bytes())?;
+    }
+    let mut payload = std::io::BufReader::new(std::fs::File::open(postings_path)?);
+    std::io::copy(&mut payload, out)?;
+    Ok(())
 }
 
 /// Merge one gram's documents across readers in sorted order, calling
@@ -1409,6 +1471,37 @@ mod tests {
         let common = trigram_bytes("common_token")[0];
         let hits = idx.postings(common).unwrap();
         assert_eq!(hits.len(), 4000);
+    }
+
+    #[test]
+    fn finish_to_matches_finish_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = || BuildConfig {
+            run_budget_bytes: 64 * 1024,
+            merge_fanin: 2,
+            max_record_docs: 2,
+        };
+        let add = |b: &mut BoundedIndexBuilder| {
+            for d in 0..2000u32 {
+                b.add_doc(d, &format!("function_number_{d} common_token"))
+                    .unwrap();
+            }
+        };
+        let mut b = BoundedIndexBuilder::new(tmp.path().join("a"), cfg()).unwrap();
+        add(&mut b);
+        let expected = b.finish().unwrap();
+
+        let mut b = BoundedIndexBuilder::new(tmp.path().join("b"), cfg()).unwrap();
+        add(&mut b);
+        let out = tmp.path().join("seg.xtg");
+        let stats = b.finish_to(&out).unwrap();
+        assert_eq!(stats.bytes, expected.len() as u64);
+        assert!(stats.ngrams > 0);
+        assert!(stats.docs > 0);
+        assert_eq!(std::fs::read(&out).unwrap(), expected);
+        // The written file is a fully valid segment.
+        let data = std::fs::read(&out).unwrap();
+        TrigramIndex::open(&data).unwrap().validate().unwrap();
     }
 
     #[test]

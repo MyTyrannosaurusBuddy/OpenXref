@@ -768,7 +768,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     // nothing to append: an empty delta would waste a segment slot.
     let mut docs_in_segment = 0usize;
     let mut trigram_bytes = 0u64;
-    let mut new_segment: Option<Vec<u8>> = None;
+    let mut new_segment: Option<PathBuf> = None;
     let mut segment_list: Vec<serde_json::Value> = if compact {
         Vec::new()
     } else {
@@ -792,20 +792,20 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             }
         }
         // Bounded, disk-backed build: runs spill under the staging dir and are
-        // merged; nothing is published on failure.
-        let run_tmp = gen_dir.join("trigram-tmp");
-        let segment = builder.finish().context("bounded trigram build")?;
-        let _ = fs::remove_dir_all(&run_tmp);
+        // merged; the segment is streamed to disk, never held as one buffer.
         let seg_name = format!("seg-{new_seq}.xtg");
-        fs::write(gen_dir.join(&seg_name), &segment)?;
-        trigram_bytes = segment.len() as u64;
+        let seg_path = gen_dir.join(&seg_name);
+        trigram_bytes = builder
+            .finish_to(&seg_path)
+            .context("bounded trigram build")?
+            .bytes;
         segment_list.push(serde_json::json!({
             "name": seg_name,
             "seq": new_seq,
             "generation": &gen_id,
             "docs": docs_in_segment,
         }));
-        new_segment = Some(segment);
+        new_segment = Some(seg_path);
     }
 
     let (files, symbols, refs) = store.counts()?;
@@ -821,8 +821,17 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     drop(pack_maps);
 
     anyhow::ensure!(content_bytes == written_bytes, "content pack size mismatch");
-    if let Some(segment) = &new_segment {
-        TrigramIndex::open(segment).context("trigram segment self-check")?;
+    if let Some(path) = &new_segment {
+        let f = fs::File::open(path)?;
+        // SAFETY: the freshly written segment is immutable for the rest of
+        // this build; nothing writes to it.
+        let mmap = unsafe { memmap2::Mmap::map(&f) }?;
+        // Full open + validate from the file (not just the writer's counts):
+        // a malformed segment must fail before publication.
+        TrigramIndex::open(&mmap)
+            .context("trigram segment self-check")?
+            .validate()
+            .context("trigram segment self-check")?;
     }
 
     // Content packs referenced by this generation: the local pack for
