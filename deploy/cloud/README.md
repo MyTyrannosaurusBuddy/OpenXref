@@ -5,7 +5,7 @@ Paths used on the compute host:
 ```
 ~/openxref/
   bin/xref                 static x86_64-linux-musl binary
-  web/                     Vite build with base=/openxref/
+  web/                     Vite build with base=/openxref/<project>/
   src/xnu -> ~/decompile/xnu   read-only source tree (symlink)
   index/xnu/               index snapshots; CURRENT is the published one
   logs/                    index and serve logs
@@ -14,8 +14,31 @@ Paths used on the compute host:
 ```
 
 The public URL is `https://competitor-opengrok.x-ringtek1.com/openxref/`.
-`openresty` forwards the path to Tomcat on 8080; `openxref.war` is a small
-reverse proxy that strips `/openxref` and forwards to `127.0.0.1:7891`.
+`openresty` forwards the path to Tomcat on 8080; `openxref.war` routes
+`/openxref/<project>/...` to the matching Rust backend and serves a project
+list at `/openxref/`.
+
+## Projects
+
+Each project is a separate Rust server + index + web bundle, mounted at
+`/openxref/<project>/`. The proxy mapping is configured with:
+
+```text
+-Dopenxref.projects="xnu=http://127.0.0.1:7891;other=http://127.0.0.1:7892"
+```
+
+`/openxref/` lists all configured projects and fetches each project's stats.
+`/openxref/xnu/api/v1/...` is the xnu project API; old
+`/openxref/?path=...` or `?q=...` links redirect to the first project.
+
+Build the web bundle with the project base:
+
+```bash
+OPENXREF_BASE=/openxref/xnu/ npm run build:openxref
+```
+
+The Rust server remains prefix-agnostic: the proxy strips
+`/openxref/<project>` before forwarding.
 
 ## First install
 

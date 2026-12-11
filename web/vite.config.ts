@@ -47,6 +47,7 @@ if (!['true', 'false', 'unknown'].includes(dirty)) {
 const short = commit === 'unknown' ? 'unknown' : commit.slice(0, 12)
 
 export default defineConfig({
+  base: process.env.OPENXREF_BASE || '/openxref/',
   define: {
     __OPENXREF_BUILD_COMMIT__: JSON.stringify(commit),
     __OPENXREF_BUILD_SHORT__: JSON.stringify(short),
