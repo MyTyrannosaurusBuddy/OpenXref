@@ -703,6 +703,25 @@ test('multiple definitions are an explicit choice, not an arbitrary jump', async
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
 })
 
+test('declaration-only targets stay visible and navigable', async ({ page }) => {
+  const xref = structuredClone(defaultXref)
+  xref.targets = [
+    {
+      ...target(1, 'panic', location('src/systemcalls.c', 0, 5), null),
+      definitions: [],
+    },
+  ] as never
+  await installMocks(page, { xref })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#xref')).toContainText('declaration available')
+  await expect(page.locator('#xref')).not.toContainText('external ·')
+  await page.locator('#xref .xref-loc').click()
+  await expect(page.locator('#xref')).toContainText('RESOLVED · declaration')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.xref-ref').first()).toBeVisible()
+})
+
 test('external symbols stay external and do not navigate', async ({ page }) => {
   const xref = structuredClone(defaultXref)
   xref.targets = [target(1, 'external_panic', location('src/systemcalls.c', 0, 5), null)]
@@ -946,6 +965,34 @@ test('back/forward during a pending file open restores the history entry', async
 
   await page.goForward()
   await expect(page.locator('#filebar')).toContainText('defs.c')
+})
+
+test('a user search wins during a slow history restore', async ({ page }) => {
+  await installMocks(page)
+  await page.goto('./?path=src/long.c&line=500')
+  await expect(page.locator('#filebar')).toContainText('lines 1–600 of 600')
+  await page.locator('.tree-file', { hasText: 'README.md' }).click()
+  await expect(page.locator('#filebar')).toContainText('README.md')
+
+  const release = await gateFirstFile(page, 'src/long.c')
+  const pending = page.waitForRequest(
+    (request) =>
+      request.url().includes('/api/v1/file?') &&
+      request.url().includes('path=src%2Flong.c'),
+  )
+  void page.goBack()
+  await pending
+
+  // The slow restore is still pending; the user starts a search.
+  await page.locator('#search').fill('deep')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toContainText('void deep')
+  expect(new URL(page.url()).searchParams.get('q')).toBe('deep')
+
+  release()
+  await page.waitForTimeout(600)
+  await expect(page.locator('.hit')).toContainText('void deep')
+  expect(new URL(page.url()).searchParams.get('q')).toBe('deep')
 })
 
 test('symbol clicks at the last glyph stay inside the half-open span', async ({ page }) => {

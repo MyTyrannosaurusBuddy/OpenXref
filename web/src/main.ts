@@ -206,10 +206,6 @@ interface UrlState {
   char?: number
 }
 
-let restoringHistory = false
-/** Makes overlapping popstate restores abort instead of clearing each other's flag. */
-let historyRestoreToken = 0
-
 function readUrlState(): UrlState {
   const params = new URLSearchParams(location.search)
   // Only positive safe integers are navigation input. Fractions, zero,
@@ -227,12 +223,7 @@ function readUrlState(): UrlState {
   }
 }
 
-function recordState(
-  state: UrlState,
-  mode: 'push' | 'replace' = 'push',
-  force = false,
-) {
-  if (restoringHistory && !force) return
+function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
   const params = new URLSearchParams()
   if (state.q) params.set('q', state.q)
   if (state.path) params.set('path', state.path)
@@ -760,7 +751,7 @@ async function openFile(
     } else {
       // Normalize refresh/history URLs in place: non-integer values are
       // dropped, an out-of-range line is clamped to the current EOF.
-      recordState(state, 'replace', true)
+      recordState(state, 'replace')
     }
     if (targetLine !== undefined) {
       scrollToAbsolute(targetLine)
@@ -896,6 +887,45 @@ function renderDefinitionChoices(target: Target, title: string, detail: number) 
   xrefEl.appendChild(head)
 }
 
+function renderDeclarationHead(target: Target, title: string, detail: number) {
+  xrefEl.replaceChildren()
+  xrefEl.scrollTop = 0
+  const head = el('div', 'xref-def')
+  const status = el('div', 'xref-status status-resolved')
+  status.textContent = 'RESOLVED · declaration'
+  head.appendChild(status)
+  head.appendChild(el('div', 'xref-name', title || `${target.kind} ${target.name}`))
+  const location = target.location
+  if (location) {
+    const loc = el(
+      'button',
+      'xref-loc',
+      `${location.path}:${location.start_line + 1}:${location.start_character + 1}`,
+    )
+    loc.onclick = () => void navigateToDeclaration(target, title, detail)
+    head.appendChild(loc)
+  }
+  xrefEl.appendChild(head)
+}
+
+async function navigateToDeclaration(target: Target, title: string, detail: number) {
+  const loc = target.location
+  if (detail !== detailEpoch || !loc) return
+  const opened = await openFile(loc.path, loc.start_line, undefined, {
+    recordChar: loc.start_character,
+  })
+  if (opened.status !== 'committed') return
+  if (
+    currentPath !== loc.path ||
+    opened.fileEpoch !== viewEpoch ||
+    opened.detailEpoch !== detailEpoch
+  ) {
+    return
+  }
+  renderDeclarationHead(target, title, opened.detailEpoch)
+  void loadRefs(target.symbol_id, title, opened.detailEpoch)
+}
+
 async function navigateToTarget(target: Target, title: string, detail: number) {
   if (detail !== detailEpoch || !target.definition) {
     if (detail === detailEpoch && (target.definitions?.length ?? 0) > 1) {
@@ -959,9 +989,11 @@ function renderXref(res: XrefResponse, detail: number) {
     head.appendChild(el('div', 'xref-title', `Choose a target (${res.targets.length})`))
     for (const t of res.targets) {
       const b = el('button', 'xref-target')
-      const loc = t.location
-        ? `${t.location.path}:${t.location.start_line + 1}:${t.location.start_character + 1} · ${t.role}`
-        : `external · ${t.scheme}:${t.raw_symbol}`
+      const loc = t.definition
+        ? `${t.definition.path}:${t.definition.start_line + 1}:${t.definition.start_character + 1} · definition`
+        : t.location
+          ? `${t.location.path}:${t.location.start_line + 1}:${t.location.start_character + 1} · ${t.role} (declaration)`
+          : `external · ${t.scheme}:${t.raw_symbol}`
       b.append(
         el('span', 'xref-name', `${t.kind} ${t.name}`),
         el('span', 'xref-target-loc', loc),
@@ -971,6 +1003,8 @@ function renderXref(res: XrefResponse, detail: number) {
         if (t.definition) void navigateToTarget(t, label, detail)
         else if ((t.definitions?.length ?? 0) > 1) {
           renderDefinitionChoices(t, label, detail)
+        } else if (t.location) {
+          void navigateToDeclaration(t, label, detail)
         } else {
           void loadRefs(t.symbol_id, label, detail)
         }
@@ -993,6 +1027,17 @@ function renderXref(res: XrefResponse, detail: number) {
   if (targetLocation) {
     const loc = el('button', 'xref-loc', `${targetLocation.path}:${targetLocation.start_line + 1}:${targetLocation.start_character + 1}`)
     loc.onclick = () => void navigateToTarget(t, `${t.kind} ${t.name}`, detail)
+    head.appendChild(loc)
+  } else if (t.location) {
+    head.appendChild(
+      el('div', 'xref-target-loc', 'No definition in this snapshot; declaration available:'),
+    )
+    const loc = el(
+      'button',
+      'xref-loc',
+      `${t.location.path}:${t.location.start_line + 1}:${t.location.start_character + 1}`,
+    )
+    loc.onclick = () => void navigateToDeclaration(t, `${t.kind} ${t.name}`, detail)
     head.appendChild(loc)
   } else {
     head.appendChild(el('div', 'xref-target-loc', `external · ${t.scheme}:${t.raw_symbol}`))
@@ -1071,29 +1116,26 @@ async function loadTree(container: HTMLElement, path: string) {
 // ---------------------------------------------------------------------------
 
 async function applyUrlState(state = readUrlState()) {
-  const restore = ++historyRestoreToken
   // History restoration is a view intent too: an in-flight file/search from
   // the previous entry must not commit after the user goes back/forward.
+  // Recording is controlled by the caller (`recordHistory: false` /
+  // `record: false`), not by a global suppression that would also drop a
+  // user's new search/file while a slow restore is still pending.
   ++viewEpoch
   ++detailEpoch
-  restoringHistory = true
-  try {
-    const q = state.q?.trim() ?? ''
-    searchInput.value = q
-    if (state.path) {
-      const line0 = state.line !== undefined ? state.line - 1 : undefined
-      const char0 = state.char !== undefined ? state.char - 1 : undefined
-      await openFile(state.path, line0, char0, { recordHistory: false })
-    } else if (q) {
-      await runSearch(q, false)
-    } else {
-      currentPath = null
-      clearXref()
-      clearSpanDecorations()
-      show('welcome')
-    }
-  } finally {
-    if (restore === historyRestoreToken) restoringHistory = false
+  const q = state.q?.trim() ?? ''
+  searchInput.value = q
+  if (state.path) {
+    const line0 = state.line !== undefined ? state.line - 1 : undefined
+    const char0 = state.char !== undefined ? state.char - 1 : undefined
+    await openFile(state.path, line0, char0, { recordHistory: false })
+  } else if (q) {
+    await runSearch(q, false)
+  } else {
+    currentPath = null
+    clearXref()
+    clearSpanDecorations()
+    show('welcome')
   }
 }
 

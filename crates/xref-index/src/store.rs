@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -228,24 +229,26 @@ impl IncludePathIndex {
     fn build(conn: &Connection) -> Result<Self> {
         let mut stmt = conn.prepare("SELECT id, path FROM files")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        let mut paths = HashMap::new();
+        let paths: HashMap<i64, String> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(Self::from_paths(&paths))
+    }
+
+    pub(crate) fn from_paths(paths: &HashMap<i64, String>) -> Self {
         let mut exact = HashMap::new();
         let mut basename: HashMap<String, Vec<i64>> = HashMap::new();
-        for row in rows {
-            let (id, path) = row?;
-            exact.insert(path.clone(), id);
-            let base = path.rsplit('/').next().unwrap_or(&path).to_string();
-            basename.entry(base).or_default().push(id);
-            paths.insert(id, path);
+        for (id, path) in paths {
+            exact.insert(path.clone(), *id);
+            let base = path.rsplit('/').next().unwrap_or(path).to_string();
+            basename.entry(base).or_default().push(*id);
         }
         for ids in basename.values_mut() {
             ids.sort_unstable();
         }
-        Ok(Self {
-            paths,
+        Self {
+            paths: paths.clone(),
             exact,
             basename,
-        })
+        }
     }
 
     pub fn path(&self, id: i64) -> Option<&str> {
@@ -267,9 +270,10 @@ impl IncludePathIndex {
 
 pub struct Store {
     conn: Connection,
-    /// Lazily built once per snapshot; include clicks must not rebuild the
-    /// whole path table on every request.
-    include_index: std::sync::OnceLock<IncludePathIndex>,
+    db_path: std::path::PathBuf,
+    /// Shared across SQLite workers of the same snapshot; built once per
+    /// generation DB path.
+    include_index: OnceLock<Arc<IncludePathIndex>>,
 }
 
 impl Store {
@@ -285,7 +289,8 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
             conn,
-            include_index: std::sync::OnceLock::new(),
+            db_path: path.to_path_buf(),
+            include_index: OnceLock::new(),
         })
     }
 
@@ -297,7 +302,8 @@ impl Store {
         .with_context(|| format!("open {}", path.display()))?;
         Ok(Self {
             conn,
-            include_index: std::sync::OnceLock::new(),
+            db_path: path.to_path_buf(),
+            include_index: OnceLock::new(),
         })
     }
 
@@ -314,7 +320,8 @@ impl Store {
         )?;
         Ok(Self {
             conn,
-            include_index: std::sync::OnceLock::new(),
+            db_path: path.to_path_buf(),
+            include_index: OnceLock::new(),
         })
     }
 
@@ -976,13 +983,28 @@ impl Store {
     /// snapshot spelling: on Linux `Foo.h` and `foo.h` are different files.
     pub fn include_index(&self) -> Result<&IncludePathIndex> {
         if self.include_index.get().is_none() {
-            let index = IncludePathIndex::build(&self.conn)?;
+            // SearcherPool opens one Store per SQLite worker for the same
+            // generation DB. Share one immutable index across them; Weak
+            // entries let it drop when the last worker closes.
+            static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, Weak<IncludePathIndex>>>> =
+                OnceLock::new();
+            let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut entries = cache.lock().expect("include index cache poisoned");
+            let index = match entries.get(&self.db_path).and_then(Weak::upgrade) {
+                Some(index) => index,
+                None => {
+                    let index = Arc::new(IncludePathIndex::build(&self.conn)?);
+                    entries.insert(self.db_path.clone(), Arc::downgrade(&index));
+                    index
+                }
+            };
             let _ = self.include_index.set(index);
         }
         Ok(self
             .include_index
             .get()
-            .expect("include index was just set"))
+            .expect("include index was just set")
+            .as_ref())
     }
 
     pub fn file_by_path(&self, path: &str) -> Result<Option<FileMeta>> {
@@ -1468,16 +1490,24 @@ impl Store {
     }
 
     /// One indexed include occurrence at a 1-based target line.
-    pub fn include_at(&self, file_id: i64, line: u32) -> Result<Option<(String, bool)>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT target, quoted FROM includes
-                 WHERE file_id=?1 AND line=?2 ORDER BY col LIMIT 1",
-                params![file_id, line],
-                |r| Ok((r.get(0)?, r.get::<_, i32>(1)? != 0)),
-            )
-            .optional()?)
+    /// True when this exact target/quoted pair was indexed on the line. A line
+    /// may contain several imports (e.g. Python `import a, b`), so this must
+    /// not stop at the first row.
+    pub fn include_occurrence_exists(
+        &self,
+        file_id: i64,
+        line: u32,
+        target: &str,
+        quoted: bool,
+    ) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM includes
+                WHERE file_id=?1 AND line=?2 AND target=?3 AND quoted=?4)",
+            params![file_id, line, target, quoted as i32],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
     }
 
     /// Include/import edges in a bounded line window.
@@ -1578,41 +1608,86 @@ impl Store {
 
     /// All real definition locations for one logical identity. The API must
     /// not silently choose the first location when multiple origins disagree.
+    /// All real definition locations for one logical identity, optionally
+    /// restricted to an effective evidence-origin set. Origin filtering is
+    /// applied BEFORE location dedup so an origin-specific query cannot lose
+    /// a valid definition to another origin's earlier row.
+    pub fn definitions_for_symbol_in_origins(
+        &self,
+        symbol_id: i64,
+        origins: Option<&HashSet<String>>,
+    ) -> Result<Vec<DefinitionLoc>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, l.line, l.col, l.end_line, l.end_col,
+                    l.start_byte, l.end_byte, l.origin, l.confidence
+             FROM symbol_locations l JOIN files f ON f.id=l.file_id
+             WHERE l.symbol_id=?1 AND l.role='definition'
+             ORDER BY l.start_byte, l.id",
+        )?;
+        let rows = stmt.query_map(params![symbol_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, u32>(3)?,
+                r.get::<_, u32>(4)?,
+                r.get::<_, u32>(5)?,
+                r.get::<_, u32>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        let mut out: Vec<DefinitionLoc> = Vec::new();
+        let mut by_key: HashMap<(String, u32, u32), usize> = HashMap::new();
+        for row in rows {
+            let (path, line, col, end_line, end_col, start_byte, end_byte, origin, confidence) =
+                row?;
+            if let Some(allowed) = origins {
+                if !allowed.contains(&origin) {
+                    continue;
+                }
+            }
+            let key = (path.clone(), start_byte, end_byte);
+            if let Some(&i) = by_key.get(&key) {
+                if !out[i].origins.contains(&origin) {
+                    out[i].origins.push(origin);
+                }
+                if confidence == "exact" {
+                    out[i].confidence = "exact".to_string();
+                }
+                continue;
+            }
+            by_key.insert(key, out.len());
+            out.push(DefinitionLoc {
+                path,
+                line,
+                col,
+                end_line,
+                end_col,
+                start_byte,
+                end_byte,
+                origins: vec![origin],
+                confidence,
+            });
+        }
+        for loc in &mut out {
+            loc.origins.sort();
+            loc.origins.dedup();
+        }
+        Ok(out)
+    }
+
+    /// All real definition locations for one logical identity, optionally
+    /// restricted to one origin. The API should normally use the exact
+    /// evidence-origin set via [`Self::definitions_for_symbol_in_origins`].
     pub fn definitions_for_symbol(
         &self,
         symbol_id: i64,
         origin: Option<&str>,
     ) -> Result<Vec<DefinitionLoc>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT f.path, l.line, l.col, l.end_line, l.end_col,
-                    l.start_byte, l.end_byte, l.origin
-             FROM symbol_locations l JOIN files f ON f.id=l.file_id
-             WHERE l.symbol_id=?1 AND l.role='definition'
-               AND (?2 IS NULL OR l.origin=?2)
-             ORDER BY l.start_byte, l.id",
-        )?;
-        let rows = stmt.query_map(params![symbol_id, origin], |r| {
-            Ok(DefinitionLoc {
-                path: r.get(0)?,
-                line: r.get(1)?,
-                col: r.get(2)?,
-                end_line: r.get(3)?,
-                end_col: r.get(4)?,
-                start_byte: r.get(5)?,
-                end_byte: r.get(6)?,
-                origin: r.get(7)?,
-            })
-        })?;
-        let mut out: Vec<DefinitionLoc> = Vec::new();
-        let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
-        for row in rows {
-            let row = row?;
-            if !seen.insert((row.path.clone(), row.start_byte, row.end_byte)) {
-                continue;
-            }
-            out.push(row);
-        }
-        Ok(out)
+        let allowed: Option<HashSet<String>> =
+            origin.map(|o| std::iter::once(o.to_string()).collect());
+        self.definitions_for_symbol_in_origins(symbol_id, allowed.as_ref())
     }
 
     /// The unique definition location, or None when there are zero/multiple.
@@ -2445,7 +2520,9 @@ pub struct DefinitionLoc {
     pub end_col: u32,
     pub start_byte: u32,
     pub end_byte: u32,
-    pub origin: String,
+    /// Every valid evidence origin at this exact location.
+    pub origins: Vec<String>,
+    pub confidence: String,
 }
 
 #[derive(Debug, Clone)]
@@ -3338,6 +3415,21 @@ mod tests {
         assert_eq!(first, second, "the snapshot path index must be built once");
         assert_eq!(s.include_index().unwrap().exact("dir/b.h"), Some(2));
         assert_eq!(s.include_index().unwrap().exact("DIR/b.h"), None);
+    }
+
+    #[test]
+    fn include_index_is_shared_across_store_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let mut s1 = Store::create(&db).unwrap();
+        add_file(&mut s1, "a.c");
+        let s2 = Store::open(&db).unwrap();
+        let first = s1.include_index().unwrap() as *const IncludePathIndex;
+        let second = s2.include_index().unwrap() as *const IncludePathIndex;
+        assert_eq!(
+            first, second,
+            "workers on the same generation DB share one immutable index"
+        );
     }
 
     #[test]

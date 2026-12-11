@@ -7,7 +7,7 @@
 //! read-only SQLite connections. Blocking work runs on `spawn_blocking`
 //! tasks bounded by a semaphore, so no global lock serializes queries.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -524,7 +524,10 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
 #[derive(Deserialize)]
 struct V1Include {
     path: String,
-    /// 0-based source line, matching the rest of API v1.
+    /// 0-based source line of the indexed include occurrence. When present,
+    /// it must exactly match an indexed target/quoted pair. When omitted, the
+    /// endpoint performs a heuristic target lookup without occurrence
+    /// validation. Returned target coordinates are 0-based.
     line: Option<u32>,
     target: String,
     quoted: Option<bool>,
@@ -548,11 +551,13 @@ fn v1_include_in(searcher: &Searcher, p: V1Include) -> Result<Json<Value>, ApiEr
     if let Some(line0) = p.line {
         // The request must point at a real indexed include occurrence, not an
         // arbitrary line that merely echoes the target text.
-        let found = searcher
-            .store()
-            .include_at(meta.id, line0.saturating_add(1))?;
-        let matches = matches!(&found, Some((target, q)) if target == &p.target && *q == quoted);
-        if !matches {
+        let exists = searcher.store().include_occurrence_exists(
+            meta.id,
+            line0.saturating_add(1),
+            &p.target,
+            quoted,
+        )?;
+        if !exists {
             return Ok(Json(json!({
                 "snapshot_id": searcher.snapshot_id(),
                 "path": p.path,
@@ -570,7 +575,7 @@ fn v1_include_in(searcher: &Searcher, p: V1Include) -> Result<Json<Value>, ApiEr
     let targets: Vec<Value> = resolution
         .paths
         .iter()
-        .map(|path| json!({ "path": path, "line": 1, "character": 1 }))
+        .map(|path| json!({ "path": path, "line": 0, "character": 0 }))
         .collect();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
@@ -646,14 +651,16 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
             None => None,
         };
         // A target's representative location may be the declaration the user
-        // clicked. Keep that location for display, but expose every real
-        // definition location compatible with the target's evidence origins.
+        // clicked, or an external/no-location row from the first origin. Keep
+        // that for display, but derive definitions independently from the
+        // target's evidence origins: never gate them on t.location.
+        let evidence_origins: HashSet<String> = t.origins.iter().cloned().collect();
         let mut definitions: Vec<Value> = Vec::new();
-        if t.location.is_some() {
-            for d in searcher.store().definitions_for_symbol(t.symbol_id, None)? {
-                if !t.origins.is_empty() && !t.origins.contains(&d.origin) {
-                    continue;
-                }
+        if !evidence_origins.is_empty() {
+            for d in searcher
+                .store()
+                .definitions_for_symbol_in_origins(t.symbol_id, Some(&evidence_origins))?
+            {
                 let text = file_text(searcher, &mut cache, &d.path)?;
                 let (sl, sc) = byte_to_utf16_position(text, d.start_byte as usize);
                 let (el, ec) = byte_to_utf16_position(text, d.end_byte as usize);
@@ -662,6 +669,9 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
                     "start_byte": d.start_byte, "end_byte": d.end_byte,
                     "start_line": sl, "start_character": sc,
                     "end_line": el, "end_character": ec,
+                    "origins": d.origins,
+                    "confidence": current_confidence(&d.confidence),
+                    "confidence_scope": confidence_scope(&d.confidence),
                 }));
             }
         }

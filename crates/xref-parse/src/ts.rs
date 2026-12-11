@@ -648,7 +648,13 @@ fn extract_includes(lang: Language, root: Node, source: &[u8]) -> Vec<Include> {
             return;
         };
         let pos = pos_of(n);
-        for (target, quoted, offset) in parse_include_text(lang, raw) {
+        let extracted: Vec<(String, bool, usize)> = if matches!(lang, Language::C | Language::Cpp) {
+            // Trust the grammar's path node; never scan for the first quote.
+            c_include_path(n, source).into_iter().collect()
+        } else {
+            parse_include_text(lang, raw)
+        };
+        for (target, quoted, offset) in extracted {
             let before = raw.get(..offset).unwrap_or(raw);
             let line_off = before.matches('\n').count() as u32;
             let col_off = before
@@ -678,6 +684,34 @@ fn extract_includes(lang: Language, root: Node, source: &[u8]) -> Vec<Include> {
     out
 }
 
+/// Locate the actual include path node produced by tree-sitter. This avoids
+/// picking a quoted token out of a comment before the real target.
+fn c_include_path(node: Node, source: &[u8]) -> Option<(String, bool, usize)> {
+    let from_children = {
+        let mut cursor = node.walk();
+        let found = node
+            .children(&mut cursor)
+            .find(|child| matches!(child.kind(), "string_literal" | "system_lib_string"));
+        found
+    };
+    let path = node.child_by_field_name("path").or(from_children)?;
+    let text = path.utf8_text(source).ok()?;
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let quoted = match (bytes[0], bytes[bytes.len() - 1]) {
+        (b'"', b'"') => true,
+        (b'<', b'>') => false,
+        _ => return None,
+    };
+    Some((
+        text[1..text.len() - 1].to_string(),
+        quoted,
+        path.start_byte() + 1 - node.start_byte(),
+    ))
+}
+
 /// Extract the imported/included target(s) and the byte offset of each target
 /// inside the declaration text. The offset lets spans decorate the real target
 /// instead of `find`-ing a repeated token.
@@ -685,25 +719,7 @@ fn parse_include_text(lang: Language, input: &str) -> Vec<(String, bool, usize)>
     let raw = input.trim();
     let offset = |part: &str| -> usize { part.as_ptr() as usize - input.as_ptr() as usize };
     match lang {
-        Language::C | Language::Cpp => {
-            // #include "foo/bar.h" | #include <foo/bar.h>; comments may sit
-            // between the directive and the target.
-            if let Some(rest) = raw.strip_prefix("#include").map(str::trim) {
-                if let Some(q) = rest.find('"') {
-                    if let Some(end) = rest[q + 1..].find('"') {
-                        let inner = &rest[q + 1..q + 1 + end];
-                        return vec![(inner.to_string(), true, offset(inner))];
-                    }
-                }
-                if let Some(lt) = rest.find('<') {
-                    if let Some(end) = rest[lt + 1..].find('>') {
-                        let inner = &rest[lt + 1..lt + 1 + end];
-                        return vec![(inner.to_string(), false, offset(inner))];
-                    }
-                }
-            }
-            Vec::new()
-        }
+        Language::C | Language::Cpp => Vec::new(),
         Language::Java => {
             let t = raw
                 .trim_start_matches("import")
@@ -823,6 +839,37 @@ int main(void) {
         let includes: Vec<_> = pf.includes.iter().map(|i| i.target.as_str()).collect();
         assert_eq!(includes, vec!["stdio.h", "local.h"]);
         assert!(pf.includes[1].quoted);
+    }
+
+    #[test]
+    fn c_include_uses_path_node_not_comments() {
+        let src = br#"#include /* "fake.h" */ <real.h>
+#include /* <fake2.h> */ "real2.h"
+"#;
+        let pf = parse_file(Language::C, src);
+        let includes: Vec<_> = pf
+            .includes
+            .iter()
+            .map(|i| (i.target.as_str(), i.quoted, i.target_line))
+            .collect();
+        assert_eq!(includes.len(), 2, "includes: {includes:?}");
+        assert_eq!(includes[0], ("real.h", false, 1));
+        assert_eq!(includes[1], ("real2.h", true, 2));
+    }
+
+    #[test]
+    fn python_same_line_import_keeps_each_target() {
+        let src = b"import a, b\n";
+        let pf = parse_file(Language::Python, src);
+        let includes: Vec<_> = pf
+            .includes
+            .iter()
+            .map(|i| (i.target.as_str(), i.target_line, i.target_col))
+            .collect();
+        assert_eq!(includes.len(), 2, "includes: {includes:?}");
+        assert_eq!(includes[0].0, "a");
+        assert_eq!(includes[1].0, "b");
+        assert_ne!(includes[0].2, includes[1].2);
     }
 
     #[test]

@@ -216,6 +216,27 @@ async fn include_decorations_use_the_recorded_target_offset() {
 }
 
 #[tokio::test]
+async fn include_occurrence_validation_accepts_second_same_line_import() {
+    let f = fixture(&[
+        ("use.py", "import a, b\n"),
+        ("a.py", "x = 1\n"),
+        ("b.py", "y = 2\n"),
+    ]);
+    for target in ["a", "b"] {
+        let (s, v) = get(
+            &f.app,
+            &format!("/api/v1/include?path=use.py&line=0&target={target}&quoted=false"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            v["reason"].is_null(),
+            "second same-line import must be indexed: {v}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn include_resolution_preserves_case_and_caps_candidates() {
     let owned: Vec<(String, String)> = (0..70)
         .map(|i| (format!("d{i}/x.h"), "#pragma once\n".to_string()))
@@ -278,6 +299,64 @@ async fn include_paths_are_exposed_and_resolved() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(resolved["status"], "resolved");
     assert_eq!(resolved["targets"][0]["path"], "b.h");
+}
+
+#[tokio::test]
+async fn span_coordinates_are_utf16_crlf_and_multiline_safe() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    // Emoji is 4 UTF-8 bytes / 2 UTF-16 units; CRLF is two bytes.
+    write(root.path(), "multi.txt", "😀x\r\nab😀\r\ncd");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let doc = Document {
+        relative_path: "multi.txt".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, 4, 1, 1],
+            symbol: "cxx . multi/ spanned#".into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip = root.path().join("multi.scip");
+    fs::write(&scip, index.write_to_bytes().unwrap()).unwrap();
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: scip,
+        origin: "ctx".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+    let (s, v) = get(
+        &app,
+        "/api/v1/xref/spans?path=multi.txt&start_line=0&end_line=3&origin=ctx",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let span = &v["spans"][0];
+    assert_eq!(span["start_line"], 0);
+    assert_eq!(span["start_character"], 2, "emoji is two UTF-16 units");
+    assert_eq!(span["end_line"], 1);
+    assert_eq!(span["end_character"], 1);
 }
 
 #[tokio::test]
@@ -722,6 +801,210 @@ async fn stale_build_inputs_are_not_exposed_as_current_exact() {
     let target = &v["targets"][0];
     assert_eq!(target["confidence"], "heuristic");
     assert_eq!(target["confidence_scope"], "import");
+}
+
+#[tokio::test]
+async fn shared_scip_key_filters_origins_before_definition_dedup() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let use_same = "call f_same here\n";
+    let use_diff = "call f_diff here\n";
+    let use_noloc = "call f_noloc here\n";
+    let def_same = "int f_same(void) { return 0; }\n";
+    let def_diff_a = "int f_diff(void) { return 1; }\n";
+    let def_diff_b = "int f_diff(void) { return 2; }\n";
+    let def_noloc = "int f_noloc(void) { return 3; }\n";
+    for (path, text) in [
+        ("use_same.c", use_same),
+        ("use_diff.c", use_diff),
+        ("use_noloc.c", use_noloc),
+        ("def_same.c", def_same),
+        ("def_diff_a.c", def_diff_a),
+        ("def_diff_b.c", def_diff_b),
+        ("def_noloc.c", def_noloc),
+    ] {
+        write(root.path(), path, text);
+    }
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let doc = |relative: &str, symbol: &str, start: i32, len: i32, roles: i32| Document {
+        relative_path: relative.into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, start, 0, start + len],
+            symbol: symbol.into(),
+            symbol_roles: roles,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let import = |origin: &str, documents: Vec<Document>| {
+        let index = Index {
+            metadata: Some(Metadata {
+                project_root: format!("file://{}", root.path().display()),
+                ..Default::default()
+            })
+            .into(),
+            documents,
+            ..Default::default()
+        };
+        let scip = root.path().join(format!("{origin}.scip"));
+        fs::write(&scip, index.write_to_bytes().unwrap()).unwrap();
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip,
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+        .unwrap();
+    };
+    let same = "cxx . shared/ f_same#";
+    let diff = "cxx . shared/ f_diff#";
+    let noloc = "cxx . shared/ f_noloc#";
+    let docs_a = vec![
+        doc("use_same.c", same, 5, 6, 8),
+        doc("def_same.c", same, 4, 6, 1),
+        doc("use_diff.c", diff, 5, 6, 8),
+        doc("def_diff_a.c", diff, 4, 6, 1),
+        doc("use_noloc.c", noloc, 5, 7, 8),
+    ];
+    let docs_b = vec![
+        doc("use_same.c", same, 5, 6, 8),
+        doc("def_same.c", same, 4, 6, 1),
+        doc("use_diff.c", diff, 5, 6, 8),
+        doc("def_diff_b.c", diff, 4, 6, 1),
+        doc("use_noloc.c", noloc, 5, 7, 8),
+        doc("def_noloc.c", noloc, 4, 7, 1),
+    ];
+    import("A", docs_a.clone());
+    import("B", docs_b.clone());
+
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+
+    // Same key, same location: an explicit B query must not lose the
+    // definition to A's earlier dedup row.
+    let (s, a) = get(
+        &app,
+        "/api/v1/xref?path=use_same.c&line=0&character=5&origin=A",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(a["status"], "resolved");
+    assert_eq!(a["targets"][0]["definition"]["path"], "def_same.c");
+    assert_eq!(
+        a["targets"][0]["definitions"][0]["origins"],
+        serde_json::json!(["A"])
+    );
+
+    let (s, b) = get(
+        &app,
+        "/api/v1/xref?path=use_same.c&line=0&character=5&origin=B",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["status"], "resolved");
+    assert_eq!(b["targets"][0]["definition"]["path"], "def_same.c");
+    assert_eq!(
+        b["targets"][0]["definitions"][0]["origins"],
+        serde_json::json!(["B"])
+    );
+
+    let (s, merged) = get(&app, "/api/v1/xref?path=use_same.c&line=0&character=5").await;
+    assert_eq!(s, StatusCode::OK, "{merged}");
+    assert_eq!(merged["status"], "resolved");
+    assert_eq!(
+        merged["targets"][0]["definitions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        merged["targets"][0]["definitions"][0]["origins"],
+        serde_json::json!(["A", "B"])
+    );
+
+    // Same key, different locations: default view exposes both, explicit
+    // origin exposes only its own.
+    let (s, all) = get(&app, "/api/v1/xref?path=use_diff.c&line=0&character=5").await;
+    assert_eq!(s, StatusCode::OK, "{all}");
+    assert_eq!(
+        all["targets"][0]["definitions"].as_array().unwrap().len(),
+        2
+    );
+    let (s, only_a) = get(
+        &app,
+        "/api/v1/xref?path=use_diff.c&line=0&character=5&origin=A",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{only_a}");
+    assert_eq!(only_a["targets"][0]["definition"]["path"], "def_diff_a.c");
+
+    // A has no location, B has one. Definitions must be derived from B's
+    // evidence even though A supplied the representative target first.
+    let (s, noloc_all) = get(&app, "/api/v1/xref?path=use_noloc.c&line=0&character=5").await;
+    assert_eq!(s, StatusCode::OK, "{noloc_all}");
+    assert_eq!(
+        noloc_all["targets"][0]["definitions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "B's definition must survive an A-first no-location target: {noloc_all}"
+    );
+    assert_eq!(noloc_all["targets"][0]["definition"]["path"], "def_noloc.c");
+
+    // Reverse import order must produce the same definition evidence.
+    let root2 = tempfile::tempdir().unwrap();
+    let idx2 = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("use_same.c", use_same),
+        ("use_diff.c", use_diff),
+        ("use_noloc.c", use_noloc),
+        ("def_same.c", def_same),
+        ("def_diff_a.c", def_diff_a),
+        ("def_diff_b.c", def_diff_b),
+        ("def_noloc.c", def_noloc),
+    ] {
+        write(root2.path(), path, text);
+    }
+    build_index(&IndexOptions::new(root2.path(), idx2.path())).unwrap();
+    let import2 = |origin: &str, documents: Vec<Document>| {
+        let index = Index {
+            metadata: Some(Metadata {
+                project_root: format!("file://{}", root2.path().display()),
+                ..Default::default()
+            })
+            .into(),
+            documents,
+            ..Default::default()
+        };
+        let scip = root2.path().join(format!("{origin}.scip"));
+        fs::write(&scip, index.write_to_bytes().unwrap()).unwrap();
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx2.path().to_path_buf(),
+            scip_path: scip,
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+        .unwrap();
+    };
+    import2("B", docs_b);
+    import2("A", docs_a);
+    let pool2 = SearcherPool::open(idx2.path(), 2).unwrap();
+    let app2 = xref_server::router_with_workers(pool2, None, 2, Vec::new());
+    let (s, reversed) = get(&app2, "/api/v1/xref?path=use_noloc.c&line=0&character=5").await;
+    assert_eq!(s, StatusCode::OK, "{reversed}");
+    assert_eq!(reversed["targets"][0]["definition"]["path"], "def_noloc.c");
 }
 
 #[tokio::test]

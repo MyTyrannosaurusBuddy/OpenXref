@@ -70,15 +70,11 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     let includes = store.all_includes()?;
     let paths = store.file_paths()?;
 
-    let mut path_to_id: HashMap<String, i64> = HashMap::new();
-    let mut basename_to_ids: HashMap<String, Vec<i64>> = HashMap::new();
+    let include_index = IncludePathIndex::from_paths(&paths);
     let mut dir_of: HashMap<i64, String> = HashMap::new();
     let mut by_dir: HashMap<String, Vec<i64>> = HashMap::new();
     for (id, p) in &paths {
         let key = p.to_lowercase();
-        path_to_id.insert(key.clone(), *id);
-        let base = key.rsplit('/').next().unwrap_or(&key).to_string();
-        basename_to_ids.entry(base).or_default().push(*id);
         let dir = key
             .rsplit_once('/')
             .map(|(d, _)| d.to_string())
@@ -94,13 +90,7 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             Some(p) => p,
             None => continue,
         };
-        let targets = resolve_include_target_legacy(
-            target,
-            *quoted,
-            from_path,
-            &path_to_id,
-            &basename_to_ids,
-        );
+        let targets = resolve_include_target(target, *quoted, from_path, &include_index);
         include_map.entry(*file_id).or_default().extend(targets);
     }
 
@@ -668,91 +658,6 @@ pub fn resolve_include_paths(
     })
 }
 
-/// Build-time include edges keep the historical case-insensitive matching so
-/// existing L1 reachability does not change in this patch. The read-only
-/// include endpoint uses the exact-case index path below.
-fn resolve_include_target_legacy(
-    target: &str,
-    quoted: bool,
-    from_path: &str,
-    path_to_id: &HashMap<String, i64>,
-    basename_to_ids: &HashMap<String, Vec<i64>>,
-) -> Vec<i64> {
-    let mut out = Vec::new();
-    let target_lc = target.to_lowercase().replace('\\', "/");
-    let from_dir = from_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-
-    if quoted || target_lc.starts_with('.') {
-        let mut rel_dir = from_dir.to_string();
-        let mut t = target_lc.as_str();
-        while let Some(rest) = t.strip_prefix("../") {
-            rel_dir = rel_dir
-                .rsplit_once('/')
-                .map(|(d, _)| d.to_string())
-                .unwrap_or_default();
-            t = rest;
-        }
-        let t = t.trim_start_matches("./");
-        let joined = if rel_dir.is_empty() {
-            t.to_string()
-        } else {
-            format!("{rel_dir}/{t}")
-        };
-        if let Some(id) = path_to_id.get(&joined) {
-            out.push(*id);
-        }
-        let dotted = joined.replace('.', "/");
-        for suffix in [".java", ".kt", ".py"] {
-            if let Some(id) = path_to_id.get(&(dotted.clone() + suffix)) {
-                out.push(*id);
-            }
-        }
-    }
-
-    if let Some(id) = path_to_id.get(&target_lc) {
-        out.push(*id);
-    }
-    let has_directory = target_lc.contains('/');
-    if has_directory {
-        let suffix = format!("/{target_lc}");
-        for (path, id) in path_to_id {
-            if path.ends_with(&suffix) {
-                out.push(*id);
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        if !out.is_empty() {
-            return out;
-        }
-        return out;
-    }
-    if target_lc.ends_with('/') {
-        for (p, id) in path_to_id {
-            if p.starts_with(&target_lc) {
-                out.push(*id);
-            }
-        }
-    }
-
-    let base = target_lc.rsplit('/').next().unwrap_or(&target_lc);
-    if let Some(ids) = basename_to_ids.get(base) {
-        out.extend(ids);
-    }
-    if target_lc.contains('.') && !target_lc.contains('/') {
-        let as_path = target_lc.replace('.', "/");
-        for (p, id) in path_to_id {
-            if p.ends_with(&format!("{as_path}.java")) || p.ends_with(&format!("{as_path}.kt")) {
-                out.push(*id);
-            }
-        }
-    }
-
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
 fn resolve_include_target(
     target: &str,
     quoted: bool,
@@ -797,14 +702,20 @@ fn resolve_include_target(
     if let Some(id) = index.exact(&target) {
         out.push(id);
     }
-    // A directory-qualified include must match the complete suffix. Do not
-    // degrade <mach/port.h> to every basename port.h (which would include
-    // unrelated ipc/port.h files).
+    // A directory-qualified include must match the complete suffix. Use the
+    // basename bucket so the work is bounded by same-named candidates, not
+    // every file in the snapshot. Do not degrade <mach/port.h> to unrelated
+    // ipc/port.h files.
+    let base = target.rsplit('/').next().unwrap_or(&target);
     let has_directory = target.contains('/');
     if has_directory {
         let suffix = format!("/{target}");
-        for (id, path) in index.all() {
-            if path.ends_with(&suffix) {
+        for id in index.basename(base) {
+            if index
+                .path(*id)
+                .map(|path| path.ends_with(&suffix))
+                .unwrap_or(false)
+            {
                 out.push(*id);
             }
         }
@@ -827,10 +738,14 @@ fn resolve_include_target(
     }
 
     // 3. Basename match only for unqualified headers/modules.
-    let base = target.rsplit('/').next().unwrap_or(&target);
     out.extend_from_slice(index.basename(base));
-    // Java dotted imports: match by trailing path components.
-    if target.contains('.') && !target.contains('/') {
+    // Java dotted imports: match by trailing path components. Do not run the
+    // full-path dotted fallback for ordinary header/source names like foo.h.
+    if out.is_empty()
+        && target.contains('.')
+        && !target.contains('/')
+        && !is_known_file_target(&target)
+    {
         let as_path = target.replace('.', "/");
         for (id, path) in index.all() {
             if path.ends_with(&format!("{as_path}.java"))
@@ -844,6 +759,34 @@ fn resolve_include_target(
     out.sort_unstable();
     out.dedup();
     out
+}
+
+fn is_known_file_target(target: &str) -> bool {
+    let ext = target.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    matches!(
+        ext,
+        "h" | "hpp"
+            | "hh"
+            | "hxx"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "m"
+            | "mm"
+            | "py"
+            | "java"
+            | "kt"
+            | "rs"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "txt"
+            | "md"
+            | "json"
+            | "xml"
+    )
 }
 
 #[cfg(test)]
@@ -1183,5 +1126,34 @@ mod tests {
         let rep = resolve(&mut s).unwrap();
         assert_eq!(rep.resolved, 0);
         assert_eq!(rep.unresolved, 1);
+    }
+
+    #[test]
+    fn warm_qualified_include_uses_basename_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::create(&dir.path().join("t.db")).unwrap();
+        let main = add_file(&mut s, "src/main.c", 0);
+        for i in 0..2_000u32 {
+            add_file(&mut s, &format!("d{i}/x{i}.h"), i + 1);
+        }
+        add_file(&mut s, "osfmk/mach/port.h", 2_001);
+        add_file(&mut s, "osfmk/ipc/port.h", 2_002);
+
+        // Build the shared index once, then measure warm lookups. The
+        // qualified target must be bounded by the `port.h` basename bucket,
+        // not a scan of all 2002 paths.
+        let first = resolve_include_paths(&s, main, "mach/port.h", false).unwrap();
+        assert_eq!(first.paths, vec!["osfmk/mach/port.h"]);
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            let res = resolve_include_paths(&s, main, "mach/port.h", false).unwrap();
+            assert_eq!(res.paths, vec!["osfmk/mach/port.h"]);
+        }
+        let elapsed = start.elapsed();
+        eprintln!("qualified include warm 100x = {elapsed:?} over 2002 files");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "warm qualified lookup should not scan all paths: {elapsed:?}"
+        );
     }
 }
