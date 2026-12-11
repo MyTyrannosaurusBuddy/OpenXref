@@ -91,7 +91,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
 
         if is_def {
             let scope = scope_path(node, source, lang);
-            let (sym_kind, declaration) = if is_function_declaration(node) {
+            let (sym_kind, declaration) = if is_function_declaration(node, lang) {
                 (SymbolKind::Function, true)
             } else {
                 (symbol_kind(&kind), false)
@@ -245,9 +245,14 @@ fn function_name_strict<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, No
                 let text = n.utf8_text(source).ok()?.to_string();
                 return Some((text, n));
             }
-            // Out-of-class definitions: `void S::f() {}`.
+            // Out-of-class definitions: `void S::f() {}`, `void n::S::f() {}`.
+            // Walk to the innermost name: the outer identifier's name field is
+            // itself a qualified identifier for nested qualifiers.
             "qualified_identifier" => {
-                let name_node = n.child_by_field_name("name")?;
+                let mut name_node = n.child_by_field_name("name")?;
+                while name_node.kind() == "qualified_identifier" {
+                    name_node = name_node.child_by_field_name("name")?;
+                }
                 let text = name_node.utf8_text(source).ok()?.to_string();
                 return Some((text, name_node));
             }
@@ -309,7 +314,24 @@ fn scope_chain(node: Node, source: &[u8], lang: Language) -> Vec<(String, bool)>
     let mut out = Vec::new();
     let mut cur = node.parent();
     while let Some(n) = cur {
-        if let Some(x) = scope_of_node(n, source, lang) {
+        if n.kind() == "function_definition" && matches!(lang, Language::C | Language::Cpp) {
+            // A function contributes its own name, and an out-of-class
+            // definition also contributes its qualifier (`S::f` -> S then f).
+            let name = match function_name_strict(n, source) {
+                Some((name, _)) => name,
+                None => format!("<anon@{}>", n.start_byte()),
+            };
+            out.push((name, true));
+            if lang == Language::Cpp {
+                if let Some(prefix) = qualified_scope_prefix(n, source) {
+                    // Collected inner-to-outer; the final reverse puts the
+                    // qualifier before the function name.
+                    for seg in prefix.into_iter().rev() {
+                        out.push((seg, false));
+                    }
+                }
+            }
+        } else if let Some(x) = scope_of_node(n, source, lang) {
             out.push(x);
         }
         cur = n.parent();
@@ -319,10 +341,61 @@ fn scope_chain(node: Node, source: &[u8], lang: Language) -> Vec<(String, bool)>
 }
 
 fn scope_path(node: Node, source: &[u8], lang: Language) -> Vec<String> {
-    scope_chain(node, source, lang)
+    let mut path: Vec<String> = scope_chain(node, source, lang)
         .into_iter()
         .map(|(name, _)| name)
-        .collect()
+        .collect();
+    // `scope_chain` starts at the parent, so the node itself is not included:
+    // an out-of-class definition contributes its qualifier as its scope.
+    if lang == Language::Cpp && node.kind() == "function_definition" {
+        if let Some(prefix) = qualified_scope_prefix(node, source) {
+            path.extend(prefix);
+        }
+    }
+    path
+}
+
+/// Qualifier segments of an out-of-class C++ definition (`n::S::f` -> [n, S]).
+/// A global qualification (`::f`) yields no segments: it stays the global
+/// scope. Destructors and operators keep their spelled name; only the scope
+/// node is read here.
+fn qualified_scope_prefix(node: Node, source: &[u8]) -> Option<Vec<String>> {
+    let mut cur = node.child_by_field_name("declarator")?;
+    loop {
+        match cur.kind() {
+            "qualified_identifier" => {
+                // Nested qualifiers are chained: `n::A::f` is
+                // qualified(scope=n, name=qualified(scope=A, name=f)).
+                // Collect each level's scope, outermost first.
+                let mut segs: Vec<String> = Vec::new();
+                let mut q = cur;
+                loop {
+                    if let Some(scope) = q.child_by_field_name("scope") {
+                        let text = scope.utf8_text(source).ok()?;
+                        for s in text.split("::") {
+                            let s = s.trim();
+                            if !s.is_empty() {
+                                segs.push(s.to_string());
+                            }
+                        }
+                    }
+                    match q.child_by_field_name("name") {
+                        Some(name) if name.kind() == "qualified_identifier" => q = name,
+                        _ => break,
+                    }
+                }
+                return if segs.is_empty() { None } else { Some(segs) };
+            }
+            "pointer_declarator"
+            | "function_declarator"
+            | "parenthesized_declarator"
+            | "reference_declarator"
+            | "array_declarator" => {
+                cur = cur.child_by_field_name("declarator")?;
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Enclosing scope path of a reference, encoded unambiguously.
@@ -395,18 +468,42 @@ fn signature_of(node: Node, source: &[u8]) -> Option<String> {
 
 /// A C/C++ `declaration` whose declarator is a function declarator is a
 /// function *declaration* (no body), not a variable.
-fn is_function_declaration(node: Node) -> bool {
-    if node.kind() != "declaration" {
-        return false;
-    }
-    let mut d = node.child_by_field_name("declarator");
-    while let Some(n) = d {
-        if n.kind() == "function_declarator" {
-            return true;
+fn is_function_declaration(node: Node, lang: Language) -> bool {
+    match node.kind() {
+        "declaration" => {
+            let mut d = node.child_by_field_name("declarator");
+            while let Some(n) = d {
+                if n.kind() == "function_declarator" {
+                    return true;
+                }
+                d = n.child_by_field_name("declarator");
+            }
+            false
         }
-        d = n.child_by_field_name("declarator");
+        // C++ in-class method declaration: `void f(int);`. Function-pointer
+        // fields (`void (*cb)(int);`) must stay fields, so the declarator chain
+        // right below the function declarator has to be a plain name.
+        "field_declaration" if lang == Language::Cpp => {
+            let Some(d) = node.child_by_field_name("declarator") else {
+                return false;
+            };
+            if d.kind() != "function_declarator" {
+                return false;
+            }
+            matches!(
+                d.child_by_field_name("declarator").map(|n| n.kind()),
+                Some(
+                    "identifier"
+                        | "field_identifier"
+                        | "qualified_identifier"
+                        | "destructor_name"
+                        | "operator_name"
+                        | "operator_cast"
+                )
+            )
+        }
+        _ => false,
     }
-    false
 }
 
 /// Normalized parameter list plus trailing cv/ref qualifiers, following the

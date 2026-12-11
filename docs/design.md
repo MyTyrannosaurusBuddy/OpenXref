@@ -148,6 +148,7 @@ CREATE TABLE symbols (
   raw_symbol TEXT,                    -- 原始 SCIP symbol(内部 key 之外)
   confidence TEXT NOT NULL DEFAULT 'heuristic',  -- exact | heuristic
   is_local   INTEGER NOT NULL DEFAULT 0,             -- 最近作用域是否函数
+  internal_linkage INTEGER NOT NULL DEFAULT 0,       -- C/C++ static 或匿名 namespace
   origin    TEXT NOT NULL,             -- tree-sitter | scip-java | ...
   UNIQUE(scheme, key)
 );
@@ -222,8 +223,14 @@ CREATE TABLE includes (
 
 - **位置默认独立**：L1 key 总含规范化文件路径：`<lang>|<file>|<scope path>|<kind>|<name>#<params>`。
 - 声明/定义按证据合并（`merge` 阶段）：只有 role 为 `declaration` 的符号，且存在**恰好一个**
-  同文件或 include/import 连通的 definition，并且 `params` 完全相同（双方都存在且相等）时，
-  才合并进该 definition。两个独立 definition 永不合并。
+  definition，并同时满足以下条件时才合并：
+  - 同一 `lang`、`kind`、`params`（双方都存在且相等）；
+  - `scope` 完全相等（namespace/class 不同不合并）；C++ 类外定义的 `S::f` / `n::S::f`
+    限定前缀由 parser 并入定义 scope，从而与类内声明对齐；无法证明的一律不合并；
+  - `internal_linkage` 相同（C/C++ `static` 或匿名 namespace）；internal 符号只允许
+    **同一文件内**合并，include 连通不作为证据；internal 与 external 不合并。
+  两个独立 definition 永不合并。C/C++ 合法的 `extern "C"` 跨语言声明/定义暂不合并
+  （无证据，宁可漏）。
 - 参数列表 + 尾部 cv/ref 限定参与 key：`f()` 与 `f() const` 不同，重载不合并。
 - L2：保留 SCIP 原 symbol 字符串。SCIP `local ...` 只在 Document 内唯一，导入时用
   **映射后的规范化 workspace path** 构造内部 key（不是 SCIP 原始 relative_path），同时
@@ -310,7 +317,7 @@ trusted-indexer 配置与 source manifest 中该文档的指纹匹配；无法�
 |---|---|
 | C/C++ 参数与 cv/ref 重载身份 | 已实现（key 层） |
 | 重载引用的多候选 | 已实现（`ambiguous` + 候选列表） |
-| 声明/定义按 include 证据合并 | 已实现（参数列表必须完全相同） |
+| 声明/定义按 include 证据合并 | 已实现（同 lang/scope/linkage + params 必须完全相同；internal 仅同文件） |
 | static / 匿名 namespace 文件级隔离 | 已实现 |
 | enclosing 作用域回填 | 已实现（完整 scope path 精确匹配，歧义为 NULL） |
 | 动态属性访问 | 已实现为 `unsupported`（不猜） |
@@ -413,7 +420,7 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
 - **跨代 content pack 复用**：unchanged 文件引用父代不可变 pack；manifest 的
   `content.packs` 聚合所有仍被引用的 pack。旧代在 M4 不回收（GC 属 M6）。
 - **服务语义**：发布后**重启可见**（`CURRENT` 指针），不做热切换；后续若需要热切换另行设计。
-- **格式**：`INDEX_FORMAT=14`（M4 历史版本为 7；不兼容的旧索引在打开时明确拒绝并提示重建）。SQLite 使用 8 KiB 页（`page_size=8192`）。
+- **格式**：`INDEX_FORMAT=15`（M4 历史版本为 7；不兼容的旧索引在打开时明确拒绝并提示重建）。SQLite 使用 8 KiB 页（`page_size=8192`）。
 - **性能记录**：`tools/bench-incremental.ps1` 分项记录 discover/capture/parse/store/
   resolve/trigram/publish 以及各代索引体积，只记录不下结论。
 
@@ -556,7 +563,7 @@ API v1（snapshot、0-based UTF-16 坐标、分页）→ M3（已完成）。
 ## 17. trigram posting v2（delta+varint）
 
 - posting 编码：升序去重 doc_id，首值绝对值 + 后续 delta 的 LEB128 varint；表项不变。
-- `TrigramIndex` `VERSION=2`；`INDEX_FORMAT=14`；旧 v1 代打开时明确拒绝并提示重建，无透明迁移。
+- `TrigramIndex` `VERSION=2`；`INDEX_FORMAT=15`；旧 v1 代打开时明确拒绝并提示重建，无透明迁移。
 - **严格失败**：截断、超长 varint、delta 溢出、零 delta、count 不符、未消费字节 → 结构化错误；快照加载时 `validate()` 完整校验一次，绝不返回前缀或静默漏结果。
 - 多代 segment 必须同版本；manifest 标新格式但 segment 为 v1 时放弃父代复用，全量重建并保留旧代。
 - 实验数据（本机 Redis）：segment 10.9MB → 3.9MB；冷启动 open+query 代理测量 189ms → 141ms（含进程启动，非精确分解）。

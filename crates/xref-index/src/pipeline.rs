@@ -47,7 +47,7 @@ macro_rules! mark {
 }
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 14;
+pub const INDEX_FORMAT: u32 = 15;
 
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
@@ -426,21 +426,21 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             }
             let t_sym = timing.then(std::time::Instant::now);
             if !work.parsed.symbols.is_empty() {
-                // Bounded multi-row symbol upsert (12 params per row).
+                // Bounded multi-row symbol upsert (13 params per row).
                 for chunk in work.parsed.symbols.chunks(100) {
                     let mut sql = String::from(
                         "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
-                                         signature,params,scope,is_local,origin) VALUES ",
+                                         signature,params,scope,is_local,internal_linkage,origin) VALUES ",
                     );
                     let mut vals: Vec<rusqlite::types::Value> =
-                        Vec::with_capacity(chunk.len() * 12);
+                        Vec::with_capacity(chunk.len() * 13);
                     for (i, sym) in chunk.iter().enumerate() {
                         if i > 0 {
                             sql.push(',');
                         }
-                        let b = i * 12;
+                        let b = i * 13;
                         sql.push_str(&format!(
-                            "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
+                            "(?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{},?{})",
                             b + 1,
                             b + 2,
                             b + 3,
@@ -452,7 +452,8 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                             b + 9,
                             b + 10,
                             b + 11,
-                            b + 12
+                            b + 12,
+                            b + 13
                         ));
                         use rusqlite::types::Value;
                         vals.push(Value::Text("l1".into()));
@@ -466,6 +467,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                         vals.push(opt_text(sym.params.clone()));
                         vals.push(Value::Text(xref_parse::parsed::encode_scope(&sym.scope)));
                         vals.push(Value::Integer(sym.is_local as i64));
+                        vals.push(Value::Integer(sym.internal_linkage as i64));
                         vals.push(Value::Text("tree-sitter".into()));
                     }
                     sql.push_str(
@@ -474,7 +476,8 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                         signature=COALESCE(symbols.signature, excluded.signature),
                         params=COALESCE(symbols.params, excluded.params),
                         scope=COALESCE(symbols.scope, excluded.scope),
-                        is_local=excluded.is_local",
+                        is_local=excluded.is_local,
+                        internal_linkage=excluded.internal_linkage",
                     );
                     store
                         .conn()

@@ -20,7 +20,7 @@ use xref_parse::ParsedFile;
 /// Bump when the serialized shape of `ParsedFile` changes.
 pub const FACTS_SCHEMA_VERSION: u32 = 1;
 /// Bump when extraction rules (queries, classification, scopes) change.
-pub const EXTRACTOR_VERSION: u32 = 1;
+pub const EXTRACTOR_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -178,6 +178,26 @@ mod tests {
         std::fs::create_dir_all(other_path.parent().unwrap()).unwrap();
         std::fs::copy(c.path_for(&k), &other_path).unwrap();
         assert!(c.get(&other).is_none());
+    }
+
+    #[test]
+    fn extractor_version_change_invalidates_old_entries() {
+        // Scope extraction changed: old facts must never satisfy a new key.
+        let old_key = format!("v{FACTS_SCHEMA_VERSION}-e{}-c-abc", EXTRACTOR_VERSION - 1);
+        let new_key = FactsCache::key(Language::C, "abc");
+        assert_ne!(new_key, old_key);
+        assert!(new_key.starts_with(&format!("v{FACTS_SCHEMA_VERSION}-e{EXTRACTOR_VERSION}-")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let c = FactsCache::new(dir.path());
+        c.put(&old_key, &sample("stale")).unwrap();
+        assert!(
+            c.get(&new_key).is_none(),
+            "old extractor facts must be a miss for the new scope semantics"
+        );
+        // The stale entry is still readable under its own key (not deleted,
+        // just unreachable from the new key).
+        assert_eq!(c.get(&old_key).unwrap().symbols[0].name, "stale");
     }
 
     #[test]

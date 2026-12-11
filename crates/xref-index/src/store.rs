@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS symbols (
   origin    TEXT NOT NULL,
   confidence TEXT NOT NULL DEFAULT 'heuristic',
   is_local  INTEGER NOT NULL DEFAULT 0,
+  internal_linkage INTEGER NOT NULL DEFAULT 0,  -- C/C++ static or anonymous namespace
   UNIQUE(scheme, key)
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
@@ -311,19 +312,46 @@ impl Store {
         is_local: bool,
         origin: &str,
     ) -> Result<i64> {
+        self.upsert_symbol_with_linkage(
+            scheme, key, raw_symbol, lang, name, kind, container, signature, params, scope,
+            is_local, false, origin,
+        )
+    }
+
+    /// Same as [`upsert_symbol`] with an explicit C/C++ linkage class.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_symbol_with_linkage(
+        &mut self,
+        scheme: &str,
+        key: &str,
+        raw_symbol: Option<&str>,
+        lang: &str,
+        name: &str,
+        kind: &str,
+        container: Option<&str>,
+        signature: Option<&str>,
+        params: Option<&str>,
+        scope: Option<&str>,
+        is_local: bool,
+        internal_linkage: bool,
+        origin: &str,
+    ) -> Result<i64> {
         // is_local rides along with the upsert; the id lookup stays a plain
         // SELECT (RETURNING measured slower here).
         self.conn.execute(
             "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
-                                 signature,params,scope,is_local,origin)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                                 signature,params,scope,is_local,internal_linkage,origin)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(scheme,key) DO UPDATE SET
                raw_symbol=COALESCE(symbols.raw_symbol, excluded.raw_symbol),
                container=COALESCE(symbols.container, excluded.container),
                signature=COALESCE(symbols.signature, excluded.signature),
                params=COALESCE(symbols.params, excluded.params),
                scope=COALESCE(symbols.scope, excluded.scope),
-               is_local=excluded.is_local",
+               is_local=excluded.is_local,
+               internal_linkage=CASE WHEN symbols.scheme='l1'
+                                     THEN excluded.internal_linkage
+                                     ELSE symbols.internal_linkage END",
             params![
                 scheme,
                 key,
@@ -336,6 +364,7 @@ impl Store {
                 params,
                 scope,
                 is_local as i32,
+                internal_linkage as i32,
                 origin
             ],
         )?;
@@ -538,7 +567,8 @@ impl Store {
     /// and/or a definition of the symbol.
     pub fn symbol_file_roles(&self) -> Result<Vec<SymbolFileRole>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.name, s.kind, s.params, l.file_id,
+            "SELECT s.id, s.lang, s.name, s.kind, s.params, s.scope, s.internal_linkage,
+                    l.file_id,
                     MAX(CASE WHEN l.role='declaration' THEN 1 ELSE 0 END),
                     MAX(CASE WHEN l.role='definition' THEN 1 ELSE 0 END)
              FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
@@ -547,12 +577,15 @@ impl Store {
         let rows = stmt.query_map([], |r| {
             Ok(SymbolFileRole {
                 symbol_id: r.get(0)?,
-                name: r.get(1)?,
-                kind: r.get(2)?,
-                params: r.get(3)?,
-                file_id: r.get(4)?,
-                has_decl: r.get::<_, i64>(5)? != 0,
-                has_def: r.get::<_, i64>(6)? != 0,
+                lang: r.get(1)?,
+                name: r.get(2)?,
+                kind: r.get(3)?,
+                params: r.get(4)?,
+                scope: r.get(5)?,
+                internal_linkage: r.get::<_, i64>(6)? != 0,
+                file_id: r.get(7)?,
+                has_decl: r.get::<_, i64>(8)? != 0,
+                has_def: r.get::<_, i64>(9)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1285,9 +1318,13 @@ pub struct RefAt {
 #[derive(Debug, Clone)]
 pub struct SymbolFileRole {
     pub symbol_id: i64,
+    pub lang: String,
     pub name: String,
     pub kind: String,
     pub params: Option<String>,
+    /// Encoded scope path; equality means the same enclosing scope.
+    pub scope: Option<String>,
+    pub internal_linkage: bool,
     pub file_id: i64,
     pub has_decl: bool,
     pub has_def: bool,
@@ -1468,6 +1505,81 @@ mod tests {
             .unwrap();
         let rows = s.symbols_by_name().unwrap();
         assert_eq!(rows["f"].len(), 1);
+    }
+
+    #[test]
+    fn upsert_linkage_never_overwrites_scip_symbols() {
+        let (_d, mut s) = tmp_store();
+        // A SCIP row is inserted through the same upsert path here to prove
+        // the guard: only L1 updates flip internal_linkage.
+        s.upsert_symbol_with_linkage(
+            "scip",
+            "cxx . a.c/ f#",
+            Some("cxx . a.c/ f#"),
+            "c",
+            "f",
+            "function",
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            "scip",
+        )
+        .unwrap();
+        s.upsert_symbol_with_linkage(
+            "scip",
+            "cxx . a.c/ f#",
+            Some("cxx . a.c/ f#"),
+            "c",
+            "f",
+            "function",
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            "scip",
+        )
+        .unwrap();
+        let v: i64 = s
+            .conn
+            .query_row(
+                "SELECT internal_linkage FROM symbols WHERE scheme='scip' AND key='cxx . a.c/ f#'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 0, "SCIP linkage must not be overwritten by an upsert");
+
+        // L1 rows do update it.
+        s.upsert_symbol_with_linkage(
+            "l1",
+            "c::g",
+            None,
+            "c",
+            "g",
+            "function",
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            "tree-sitter",
+        )
+        .unwrap();
+        let v: i64 = s
+            .conn
+            .query_row(
+                "SELECT internal_linkage FROM symbols WHERE scheme='l1' AND key='c::g'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 1);
     }
 
     #[test]

@@ -433,6 +433,21 @@ fn kind_bonus(ref_kind: &str, sym_kind: &str) -> i32 {
     }
 }
 
+/// Per-symbol declaration/definition evidence used by the merge planner.
+#[derive(Default)]
+struct MergeInfo {
+    lang: String,
+    name: String,
+    kind: String,
+    params: Option<String>,
+    /// Encoded enclosing scope path (empty string for the global scope).
+    scope: Option<String>,
+    internal_linkage: bool,
+    files: HashSet<i64>,
+    has_decl: bool,
+    has_def: bool,
+}
+
 /// Merge declaration-only symbols into a definition (or another declaration)
 /// when they share a file or are connected through include/import edges.
 /// Two independent definitions are never merged: they stay separate
@@ -441,32 +456,28 @@ fn merge_declarations(
     store: &mut Store,
     include_map: &HashMap<i64, HashSet<i64>>,
 ) -> Result<usize> {
-    #[derive(Default)]
-    struct Info {
-        name: String,
-        kind: String,
-        params: Option<String>,
-        files: HashSet<i64>,
-        has_decl: bool,
-        has_def: bool,
-    }
     let t_setup = std::time::Instant::now();
-    let mut by_symbol: HashMap<i64, Info> = HashMap::new();
+    let mut by_symbol: HashMap<i64, MergeInfo> = HashMap::new();
     for r in store.symbol_file_roles()? {
         let e = by_symbol.entry(r.symbol_id).or_default();
+        e.lang = r.lang;
         e.name = r.name;
         e.kind = r.kind;
         if e.params.is_none() {
             e.params = r.params;
         }
+        e.scope = r.scope;
+        e.internal_linkage = r.internal_linkage;
         e.files.insert(r.file_id);
         e.has_decl |= r.has_decl;
         e.has_def |= r.has_def;
     }
-    let mut groups: HashMap<(String, String), Vec<(i64, Info)>> = HashMap::new();
+    // A declaration and a definition merge only inside the same language,
+    // name, kind, scope and linkage class. Never across a language boundary.
+    let mut groups: HashMap<(String, String, String), Vec<(i64, MergeInfo)>> = HashMap::new();
     for (id, info) in by_symbol {
         groups
-            .entry((info.name.clone(), info.kind.clone()))
+            .entry((info.lang.clone(), info.name.clone(), info.kind.clone()))
             .or_default()
             .push((id, info));
     }
@@ -488,7 +499,7 @@ fn merge_declarations(
     }
     let mut merges: Vec<(i64, i64)> = Vec::new(); // declaration -> definition
     for entries in groups.into_values() {
-        let defs: Vec<(i64, &Info)> = entries
+        let defs: Vec<(i64, &MergeInfo)> = entries
             .iter()
             .filter(|(_, i)| i.has_def)
             .map(|(id, i)| (*id, i))
@@ -497,9 +508,9 @@ fn merge_declarations(
             continue;
         }
         let mut def_by_file: HashMap<i64, Vec<i64>> = HashMap::new();
-        let mut def_params: HashMap<i64, Option<&str>> = HashMap::new();
+        let mut def_meta: HashMap<i64, &MergeInfo> = HashMap::new();
         for (did, dinfo) in &defs {
-            def_params.insert(*did, dinfo.params.as_deref());
+            def_meta.insert(*did, dinfo);
             for f in &dinfo.files {
                 def_by_file.entry(*f).or_default().push(*did);
             }
@@ -510,34 +521,26 @@ fn merge_declarations(
             }
             let mut compatible: HashSet<i64> = HashSet::new();
             'files: for f in &info.files {
-                if collect_compatible(
-                    def_by_file.get(f),
-                    info.params.as_deref(),
-                    &def_params,
-                    &mut compatible,
-                ) {
+                if collect_compatible(def_by_file.get(f), info, &def_meta, &mut compatible) {
                     break 'files;
+                }
+                // File-internal linkage is never carried across include
+                // edges: only the same file may merge.
+                if info.internal_linkage {
+                    continue;
                 }
                 if let Some(incs) = include_map.get(f) {
                     for g in incs {
-                        if collect_compatible(
-                            def_by_file.get(g),
-                            info.params.as_deref(),
-                            &def_params,
-                            &mut compatible,
-                        ) {
+                        if collect_compatible(def_by_file.get(g), info, &def_meta, &mut compatible)
+                        {
                             break 'files;
                         }
                     }
                 }
                 if let Some(revs) = rev_include.get(f) {
                     for g in revs {
-                        if collect_compatible(
-                            def_by_file.get(g),
-                            info.params.as_deref(),
-                            &def_params,
-                            &mut compatible,
-                        ) {
+                        if collect_compatible(def_by_file.get(g), info, &def_meta, &mut compatible)
+                        {
                             break 'files;
                         }
                     }
@@ -566,17 +569,24 @@ fn params_compatible(a: Option<&str>, b: Option<&str>) -> bool {
     matches!((a, b), (Some(x), Some(y)) if x == y)
 }
 
-/// Add signature-compatible definition ids. Returns true once more than one
-/// candidate exists (the caller can stop: only "exactly one" merges).
+/// Add definition ids that can stand for `decl`: same language, scope,
+/// linkage class and (present, equal) parameter list.
 fn collect_compatible(
     ids: Option<&Vec<i64>>,
-    params: Option<&str>,
-    def_params: &HashMap<i64, Option<&str>>,
+    decl: &MergeInfo,
+    def_meta: &HashMap<i64, &MergeInfo>,
     compatible: &mut HashSet<i64>,
 ) -> bool {
     if let Some(ids) = ids {
         for did in ids {
-            if params_compatible(params, def_params[did]) {
+            let Some(d) = def_meta.get(did) else {
+                continue;
+            };
+            if d.lang == decl.lang
+                && d.scope == decl.scope
+                && d.internal_linkage == decl.internal_linkage
+                && params_compatible(decl.params.as_deref(), d.params.as_deref())
+            {
                 compatible.insert(*did);
                 if compatible.len() > 1 {
                     return true;

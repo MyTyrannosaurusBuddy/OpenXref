@@ -37,6 +37,19 @@ fn hit_paths(searcher: &Searcher, q: &str) -> HashSet<String> {
         .collect()
 }
 
+/// Number of L1 symbol identities with this exact name.
+fn symbol_count(searcher: &Searcher, name: &str) -> i64 {
+    searcher
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE scheme='l1' AND name=?1",
+            [name],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
 // ---------------------------------------------------------------------------
 // M1 correctness gate: regressions for the known P0 bugs.
 // ---------------------------------------------------------------------------
@@ -497,6 +510,87 @@ fn external_linkage_declaration_and_definition_merge() {
         .collect();
     roles.sort();
     assert_eq!(roles, vec!["declaration", "definition"]);
+}
+
+#[test]
+fn merge_requires_same_language_and_scope() {
+    // Same signature, include-connected, but C declaration vs C++ definition.
+    let (_r, _i, s) = indexed(&[
+        ("h.h", "int f(void);\n"),
+        ("b.cpp", "#include \"h.h\"\nint f(void) { return 0; }\n"),
+    ]);
+    assert_eq!(symbol_count(&s, "f"), 2, "never merge across languages");
+
+    // Same file, same signature, different namespaces.
+    let (_r, _i, s) = indexed(&[(
+        "ns.cpp",
+        "namespace n1 { int f(void); }\nnamespace n2 { int f(void) { return 0; } }\n",
+    )]);
+    assert_eq!(
+        symbol_count(&s, "f"),
+        2,
+        "different namespaces must not merge"
+    );
+
+    // Same file, same signature, different classes.
+    let (_r, _i, s) = indexed(&[(
+        "cls.cpp",
+        "class A { public: void g(void); };\nclass B { public: void g(void) {} };\n",
+    )]);
+    assert_eq!(symbol_count(&s, "g"), 2, "different classes must not merge");
+}
+
+#[test]
+fn merge_respects_c_linkage() {
+    // Same file: internal declaration + definition merge.
+    let (_r, _i, s) = indexed(&[(
+        "s1.c",
+        "static int st(void);\nstatic int st(void) { return 0; }\n",
+    )]);
+    assert_eq!(symbol_count(&s, "st"), 1);
+
+    // Include-connected but different files: internal symbols never merge.
+    let (_r, _i, s) = indexed(&[
+        ("s.h", "static int st2(void);\n"),
+        (
+            "s2.c",
+            "#include \"s.h\"\nstatic int st2(void) { return 0; }\n",
+        ),
+    ]);
+    assert_eq!(symbol_count(&s, "st2"), 2);
+
+    // extern declaration vs static definition: different linkage classes.
+    let (_r, _i, s) = indexed(&[
+        ("e.h", "extern int mix(void);\n"),
+        (
+            "e.c",
+            "#include \"e.h\"\nstatic int mix(void) { return 0; }\n",
+        ),
+    ]);
+    assert_eq!(symbol_count(&s, "mix"), 2);
+}
+
+#[test]
+fn cpp_out_of_class_definitions_merge_with_their_declarations() {
+    // Qualifier becomes the definition scope, so it matches the in-class
+    // declaration instead of the global scope.
+    let (_r, _i, s) = indexed(&[(
+        "out.cpp",
+        "class A { public: void h(int x); };\nvoid A::h(int x) { }\n",
+    )]);
+    assert_eq!(symbol_count(&s, "h"), 1);
+
+    // Nested namespace, destructor and operator keep their spelled names.
+    let (_r, _i, s) = indexed(&[(
+        "n.cpp",
+        "namespace n { class A { public: void k(void); ~A(); bool operator==(const A&); }; }\n\
+         void n::A::k(void) { }\n\
+         n::A::~A() { }\n\
+         bool n::A::operator==(const A&) { return true; }\n",
+    )]);
+    assert_eq!(symbol_count(&s, "k"), 1);
+    assert_eq!(symbol_count(&s, "~A"), 1);
+    assert_eq!(symbol_count(&s, "operator=="), 1);
 }
 
 #[test]
