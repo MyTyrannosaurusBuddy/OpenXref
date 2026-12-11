@@ -1906,6 +1906,37 @@ fn write_source_manifest(path: &Path, hash: Option<String>) {
     .unwrap();
 }
 
+fn write_manifest_documents(path: &Path, docs: &[(&str, &str)]) {
+    let mut map = serde_json::Map::new();
+    for (p, h) in docs {
+        map.insert((*p).to_string(), serde_json::json!(h));
+    }
+    fs::write(
+        path,
+        serde_json::json!({
+            "format": 1,
+            "algorithm": "blake3",
+            "revision": "rev-2",
+            "documents": map,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn current_manifest(idx: &Path) -> serde_json::Value {
+    let current = fs::read_to_string(idx.join("CURRENT")).unwrap();
+    serde_json::from_slice(
+        &fs::read(
+            idx.join("generations")
+                .join(current.trim())
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
 #[test]
 fn scip_source_manifest_controls_confidence() {
     let root = tempfile::tempdir().unwrap();
@@ -2088,6 +2119,410 @@ fn scip_trusted_without_manifest_stays_heuristic() {
         )
         .unwrap();
     assert_eq!(conf, "heuristic");
+}
+
+#[test]
+fn build_inherits_l2_for_unchanged_documents_only() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", "int bar(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, one_doc_scip(root.path(), "a.c")).unwrap();
+    write_source_manifest(
+        &root.path().join("index.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    // Unrelated file change: a.c is untouched and keeps its SCIP facts.
+    write(root.path(), "b.c", "int bar(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let conf: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT t.confidence FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id
+             JOIN symbols sy ON sy.id=t.symbol_id
+             WHERE f.path='a.c' AND sy.scheme='scip' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        conf, "exact",
+        "unchanged document keeps its exact L2 target"
+    );
+    let manifest = current_manifest(idx.path());
+    assert_eq!(manifest["import"]["inherited_documents"], 1);
+    assert_eq!(manifest["import"]["invalidated_documents"], 0);
+    assert_eq!(manifest["import"]["origin"], "scip:test");
+    drop(s);
+
+    // A second unchanged build carries the same L2 forward again.
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let manifest = current_manifest(idx.path());
+    assert_eq!(manifest["import"]["inherited_documents"], 1);
+    assert_eq!(manifest["import"]["invalidated_documents"], 0);
+
+    // Changing a.c invalidates its own L2 facts: back to L1 only.
+    write(root.path(), "a.c", "int foo(void) { return 2; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let scip: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE scheme='scip'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(scip, 0, "a changed document must not carry old SCIP facts");
+    let manifest = current_manifest(idx.path());
+    assert_eq!(manifest["import"]["inherited_documents"], 0);
+    assert_eq!(manifest["import"]["invalidated_documents"], 1);
+}
+
+#[test]
+fn build_invalidates_l2_when_a_target_definition_changes() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int use(void) { return foo(); }\n";
+    let b = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", b);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let doc = |path: &str, range: Vec<i32>, roles: i32| Document {
+        relative_path: path.into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range,
+            symbol: "cxx . b.c/ foo#".into(),
+            symbol_roles: roles,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    // a.c references foo; b.c defines it.
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![
+            doc("a.c", vec![0, 23, 0, 26], 0),
+            doc("b.c", vec![0, 4, 0, 7], 1),
+        ],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    write_manifest_documents(
+        &root.path().join("index.scip.source.json"),
+        &[
+            ("a.c", blake3::hash(a.as_bytes()).to_hex().as_str()),
+            ("b.c", blake3::hash(b.as_bytes()).to_hex().as_str()),
+        ],
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+    {
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        let conf: String = s
+            .store()
+            .conn()
+            .query_row(
+                "SELECT t.confidence FROM ref_targets t
+                 JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id
+                 WHERE f.path='a.c' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(conf, "exact");
+    }
+
+    // b.c changes: a.c's target no longer has an inherited location, so the
+    // whole a.c L2 view must fall back to L1 (transitive dependency rule).
+    write(root.path(), "b.c", "int foo(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let scip: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE scheme='scip'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(scip, 0, "a stale cross-document target must invalidate a.c");
+    let target_scheme: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT sy.scheme FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id
+             JOIN symbols sy ON sy.id=t.symbol_id
+             WHERE f.path='a.c' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(target_scheme, "l1", "a.c is served by L1 again");
+    let manifest = current_manifest(idx.path());
+    assert_eq!(manifest["import"]["inherited_documents"], 0);
+    assert_eq!(manifest["import"]["invalidated_documents"], 2);
+}
+
+#[test]
+fn build_inherits_external_l2_placeholders() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int use(void) { return ext(); }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", "int bar(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let doc = Document {
+        relative_path: "a.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, 23, 0, 26],
+            symbol: "cxx . external/ ext#".into(),
+            symbol_roles: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    write_source_manifest(
+        &root.path().join("index.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    // Unrelated change: the external placeholder has no location to go stale.
+    write(root.path(), "b.c", "int bar(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (conf, locs): (String, i64) = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT t.confidence,
+                    (SELECT COUNT(*) FROM symbol_locations l WHERE l.symbol_id=sy.id)
+             FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id
+             JOIN symbols sy ON sy.id=t.symbol_id
+             WHERE f.path='a.c' AND sy.key='cxx . external/ ext#'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(conf, "exact");
+    assert_eq!(locs, 0, "external placeholder stays location-less");
+    assert_eq!(
+        current_manifest(idx.path())["import"]["inherited_documents"],
+        1
+    );
+}
+
+#[test]
+fn build_does_not_inherit_l2_across_rename_or_delete() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", "int bar(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    fs::write(
+        root.path().join("index.scip"),
+        one_doc_scip(root.path(), "a.c"),
+    )
+    .unwrap();
+    write_source_manifest(
+        &root.path().join("index.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: root.path().join("index.scip"),
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    // Rename keeps the bytes but changes the path: SCIP local keys are
+    // path-bound, so nothing may be carried over.
+    fs::rename(root.path().join("a.c"), root.path().join("c.c")).unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let scip: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE scheme='scip'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(scip, 0, "renamed document must not inherit SCIP facts");
+    assert_eq!(
+        current_manifest(idx.path())["import"]["invalidated_documents"],
+        1
+    );
+
+    // Deletion is invalid too.
+    let root2 = tempfile::tempdir().unwrap();
+    let idx2 = tempfile::tempdir().unwrap();
+    write(root2.path(), "a.c", a);
+    build_index(&IndexOptions::new(root2.path(), idx2.path())).unwrap();
+    fs::write(
+        root2.path().join("index.scip"),
+        one_doc_scip(root2.path(), "a.c"),
+    )
+    .unwrap();
+    write_source_manifest(
+        &root2.path().join("index.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx2.path().to_path_buf(),
+        scip_path: root2.path().join("index.scip"),
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+    fs::remove_file(root2.path().join("a.c")).unwrap();
+    build_index(&IndexOptions::new(root2.path(), idx2.path())).unwrap();
+    let s = Searcher::open(root2.path(), idx2.path()).unwrap();
+    let scip: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE scheme='scip'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(scip, 0, "deleted document must not inherit SCIP facts");
+    assert_eq!(
+        current_manifest(idx2.path())["import"]["invalidated_documents"],
+        1
+    );
+}
+
+#[test]
+fn build_does_not_inherit_l2_from_an_incompatible_parent() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", "int bar(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    fs::write(
+        root.path().join("index.scip"),
+        one_doc_scip(root.path(), "a.c"),
+    )
+    .unwrap();
+    write_source_manifest(
+        &root.path().join("index.scip.source.json"),
+        Some(blake3::hash(a.as_bytes()).to_hex().to_string()),
+    );
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: root.path().join("index.scip"),
+        origin: "scip:test".into(),
+        strict: false,
+        trusted: true,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    // Pretend the parent was written by an older format: it must not be
+    // reused for L2 (or segments), but the build still succeeds on L1.
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let parent_manifest = idx
+        .path()
+        .join("generations")
+        .join(current.trim())
+        .join("manifest.json");
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&fs::read(&parent_manifest).unwrap()).unwrap();
+    v["format"] = serde_json::json!(14);
+    fs::write(&parent_manifest, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let manifest = current_manifest(idx.path());
+    assert!(
+        manifest.get("import").is_none(),
+        "incompatible parent must not contribute L2 facts"
+    );
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let scip: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE scheme='scip'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(scip, 0);
 }
 
 #[test]

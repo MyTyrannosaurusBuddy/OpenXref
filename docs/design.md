@@ -444,6 +444,18 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
   `manifest_revision`、`matched/mismatched/unverified` 与 `exact_documents`（仅
   trusted 且匹配的文档）。revision 不参与置信度判定。manifest 校验路径规范化、64 位 hex、
   重复键与 16 MiB 上限。
+- **普通 build 的 L2 继承**：父代存在、格式相同且 DB 可读时，只对 **path 与 content hash
+  都未变化** 且父代被 SCIP 覆盖的文档继承 L2；rename/删除/hash 变化一律失效回 L1。
+  依赖失效是不动点：某文档任一 SCIP target 符号若在父代拥有任何不在最终继承集合内的
+  location，该文档整个 L2 覆盖失效（防跨文档 stale exact）；target 无 location 的
+  external placeholder 可以继承。复制范围仅限最终继承文档的 locations、以及被保留 refs
+  引用的 external placeholders，不无差别 upsert 全部旧符号。
+  - `file_id` 按 path 重映射，`symbol_id` 按 `(scheme,key)` 重映射，`ref_id` 重建；
+    `enclosing_symbol_id` 映射不到则 NULL；任何 target 映射缺失视为父代损坏，build 失败。
+  - 继承在 L1 resolver 之后单事务执行；L2 refs 不参与 L1 解析。
+  - 新代 manifest 的 `import` 写 `origin/origins/inherited_from/inherited_documents/
+    invalidated_documents/sources`；来源无法从父代重建时 `origin` 为 `unknown`，不伪造
+    `sources`。`active_origin` 取 `import.origin`。
 - **真实 SCIP 索引验证**：本机没有 scip-java/scip-clang，**未验证**；当前仅用手工
   fixture 与单元/端到端测试。
 - **分片**：按顶层目录/仓库分片与 fan-out 属 M6；M1 单 shard。
