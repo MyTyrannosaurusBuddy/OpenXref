@@ -111,6 +111,8 @@ interface XrefSpan {
   origins: string[]
   scheme: string | null
   confidence: string | null
+  /** Raw-row cap may have cut this span's evidence before merging. */
+  incomplete?: boolean
 }
 interface IncludeSpan {
   start_line: number
@@ -539,6 +541,7 @@ function applySpanDecorations(
       span.role,
       span.origins.length ? span.origins.join('+') : '',
       span.confidence ?? '',
+      span.incomplete ? 'incomplete evidence' : '',
     ]
       .filter(Boolean)
       .join(' · ')

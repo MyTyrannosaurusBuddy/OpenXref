@@ -3232,6 +3232,18 @@ fn l1_refs_join_l2_identity_without_upgrading_confidence() {
         "an L1 ref must never be upgraded to exact by an alias"
     );
 
+    // Spans must use the same canonical identity as the point query.
+    let page = s.store().spans_in_file(b_id, 0, 1, None, 100).unwrap();
+    let ref_span = page
+        .spans
+        .iter()
+        .find(|span| span.role == "reference")
+        .unwrap();
+    assert_eq!(ref_span.symbol_id, Some(t.symbol_id));
+    assert_eq!(ref_span.scheme.as_deref(), Some("scip"));
+    assert_eq!(ref_span.confidence.as_deref(), Some("heuristic"));
+    assert_eq!(ref_span.status, "resolved");
+
     // A reference list for either identity contains both layers' refs.
     let scip_id: i64 = s
         .store()

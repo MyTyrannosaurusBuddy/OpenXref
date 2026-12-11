@@ -1027,19 +1027,25 @@ impl Store {
                 let e = defs
                     .entry((start_byte, end_byte))
                     .or_insert_with(|| DefAgg {
-                        name,
-                        kind,
-                        scheme,
+                        name: name.clone(),
+                        kind: kind.clone(),
                         role: role.clone(),
-                        confidence: confidence.clone(),
                         origins: HashSet::new(),
                         symbol_ids: HashSet::new(),
+                        evidence: HashMap::new(),
+                        meta: HashMap::new(),
                     });
                 e.symbol_ids.insert(id);
                 e.origins.insert(origin);
-                if exact {
-                    e.confidence = "exact".to_string();
-                }
+                e.meta.insert(id, (name, kind, scheme));
+                e.evidence
+                    .entry(id)
+                    .and_modify(|c| {
+                        if exact {
+                            *c = "exact".to_string();
+                        }
+                    })
+                    .or_insert(confidence);
                 // Prefer a definition role if the same span has both.
                 if is_definition {
                     e.role = role;
@@ -1094,7 +1100,7 @@ impl Store {
                     candidate_count,
                     origin,
                     target_id,
-                    target_scheme,
+                    _target_scheme,
                     target_confidence,
                 ) = row?;
                 refs_raw += 1;
@@ -1109,8 +1115,7 @@ impl Store {
                         target_ids: HashSet::new(),
                         resolved_primaries: HashSet::new(),
                         candidate_count: None,
-                        scheme: None,
-                        confidence: None,
+                        evidence: HashMap::new(),
                     });
                 e.origins.insert(origin);
                 match status.as_str() {
@@ -1127,99 +1132,211 @@ impl Store {
                     if status == STATUS_RESOLVED {
                         e.resolved_primaries.insert(id);
                     }
-                }
-                if e.scheme.is_none() {
-                    e.scheme = target_scheme;
-                }
-                if target_confidence.as_deref() == Some("exact") {
-                    e.confidence = Some("exact".to_string());
-                } else if e.confidence.is_none() {
-                    e.confidence = Some("heuristic".to_string());
+                    if let Some(c) = target_confidence {
+                        let exact = c == "exact";
+                        e.evidence
+                            .entry(id)
+                            .and_modify(|old| {
+                                if exact {
+                                    *old = "exact".to_string();
+                                }
+                            })
+                            .or_insert(c);
+                    }
                 }
             }
         }
 
+        // Identity normalization is shared with the point query: an exact
+        // bidirectional L1→SCIP alias keeps the SCIP identity but the L1
+        // evidence confidence. Cache both lookups so this stays O(symbols),
+        // not one point query per span.
+        let mut alias_cache: HashMap<i64, Option<i64>> = HashMap::new();
+        let mut meta_cache: HashMap<i64, (String, String, String)> = HashMap::new();
+        let mut canonical = |id: i64, confidence: Option<&String>| -> Result<CanonicalTarget> {
+            let meta = match meta_cache.get(&id) {
+                Some(m) => m.clone(),
+                None => {
+                    let m = self.symbol_identity(id)?;
+                    meta_cache.insert(id, m.clone());
+                    m
+                }
+            };
+            let (scheme, name, kind) = meta;
+            if scheme == "l1" {
+                let alias = match alias_cache.get(&id) {
+                    Some(a) => *a,
+                    None => {
+                        let a = self.alias_of(id)?;
+                        alias_cache.insert(id, a);
+                        a
+                    }
+                };
+                if let Some(alias_id) = alias {
+                    let meta = match meta_cache.get(&alias_id) {
+                        Some(m) => m.clone(),
+                        None => {
+                            let m = self.symbol_identity(alias_id)?;
+                            meta_cache.insert(alias_id, m.clone());
+                            m
+                        }
+                    };
+                    return Ok(CanonicalTarget {
+                        id: alias_id,
+                        scheme: meta.0,
+                        name: meta.1,
+                        kind: meta.2,
+                        confidence: confidence.cloned(),
+                    });
+                }
+            }
+            Ok(CanonicalTarget {
+                id,
+                scheme,
+                name,
+                kind,
+                confidence: confidence.cloned(),
+            })
+        };
+
+        struct SpanDraft {
+            span: SpanAt,
+            /// Canonical identities represented by this span. Two partially
+            /// overlapping spans with disjoint identities must not each claim
+            /// a unique resolution.
+            ids: HashSet<i64>,
+            def: bool,
+        }
         let mut keys: Vec<(u32, u32)> = defs.keys().chain(refs.keys()).copied().collect();
         keys.sort_unstable();
         keys.dedup();
         let total_keys = keys.len();
-        let mut spans = Vec::with_capacity(keys.len().min(cap));
+        let mut drafts: Vec<SpanDraft> = Vec::with_capacity(keys.len().min(cap));
         for &key in &keys {
-            if spans.len() >= cap {
+            if drafts.len() >= cap {
                 break;
             }
             if let Some(d) = defs.get(&key) {
+                // Definitions keep their own identity: the point query's
+                // target_at_symbol does not alias L1 definitions, only refs.
+                let single = d.symbol_ids.len() == 1;
+                let id = single.then(|| *d.symbol_ids.iter().next().unwrap());
+                let meta = id.and_then(|i| d.meta.get(&i));
                 let mut origins: Vec<String> = d.origins.iter().cloned().collect();
                 origins.sort();
-                let symbol_id = if d.symbol_ids.len() == 1 {
-                    Some(*d.symbol_ids.iter().next().unwrap())
-                } else {
-                    None
-                };
-                spans.push(SpanAt {
-                    symbol_id,
-                    name: d.name.clone(),
-                    kind: d.kind.clone(),
-                    role: d.role.clone(),
-                    status: if d.symbol_ids.len() == 1 {
-                        STATUS_RESOLVED.to_string()
-                    } else {
-                        STATUS_AMBIGUOUS.to_string()
+                drafts.push(SpanDraft {
+                    span: SpanAt {
+                        symbol_id: id,
+                        name: meta.map(|m| m.0.clone()).unwrap_or_else(|| d.name.clone()),
+                        kind: meta.map(|m| m.1.clone()).unwrap_or_else(|| d.kind.clone()),
+                        role: d.role.clone(),
+                        status: if single {
+                            STATUS_RESOLVED.to_string()
+                        } else {
+                            STATUS_AMBIGUOUS.to_string()
+                        },
+                        candidate_count: if single {
+                            None
+                        } else {
+                            Some(d.symbol_ids.len() as u32)
+                        },
+                        start_byte: key.0,
+                        end_byte: key.1,
+                        origins,
+                        scheme: meta.map(|m| m.2.clone()),
+                        // Only a unique identity may claim exact/heuristic.
+                        // Ambiguous spans have no single confidence.
+                        confidence: id.and_then(|i| d.evidence.get(&i).cloned()),
+                        incomplete: false,
                     },
-                    candidate_count: if d.symbol_ids.len() > 1 {
-                        Some(d.symbol_ids.len() as u32)
-                    } else {
-                        None
-                    },
-                    start_byte: key.0,
-                    end_byte: key.1,
-                    origins,
-                    scheme: Some(d.scheme.clone()),
-                    confidence: Some(d.confidence.clone()),
+                    ids: d.symbol_ids.clone(),
+                    def: true,
                 });
             } else if let Some(r) = refs.get(&key) {
-                let mut origins: Vec<String> = r.origins.iter().cloned().collect();
-                origins.sort();
-                let (status, symbol_id) = evidence_status(
-                    &r.resolved_primaries,
+                let mut all: Vec<CanonicalTarget> = Vec::new();
+                for id in &r.target_ids {
+                    let c = canonical(*id, r.evidence.get(id))?;
+                    if !all.iter().any(|seen| seen.id == c.id) {
+                        all.push(c);
+                    }
+                }
+                let mut primary_ids: HashSet<i64> = HashSet::new();
+                for id in &r.resolved_primaries {
+                    primary_ids.insert(canonical(*id, r.evidence.get(id))?.id);
+                }
+                let (status, primary_id) = evidence_status(
+                    &primary_ids,
                     r.any_ambiguous,
                     r.any_unsupported,
-                    !r.target_ids.is_empty(),
+                    !all.is_empty(),
                 );
+                let primary = primary_id.and_then(|id| all.iter().find(|t| t.id == id));
+                let mut origins: Vec<String> = r.origins.iter().cloned().collect();
+                origins.sort();
                 let mut candidate_count = r.candidate_count;
-                if r.target_ids.len() > 1 {
-                    let n = r.target_ids.len() as u32;
+                if all.len() > 1 {
+                    let n = all.len() as u32;
                     candidate_count = Some(candidate_count.map_or(n, |c| c.max(n)));
                 }
-                spans.push(SpanAt {
-                    symbol_id,
-                    name: r.name.clone(),
-                    kind: r.kind.clone(),
-                    role: "reference".to_string(),
-                    status: status.to_string(),
-                    candidate_count,
-                    start_byte: key.0,
-                    end_byte: key.1,
-                    origins,
-                    scheme: r.scheme.clone(),
-                    confidence: r.confidence.clone(),
+                let ids: HashSet<i64> = all.iter().map(|t| t.id).collect();
+                drafts.push(SpanDraft {
+                    span: SpanAt {
+                        symbol_id: primary.map(|p| p.id),
+                        name: primary
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| r.name.clone()),
+                        kind: primary
+                            .map(|p| p.kind.clone())
+                            .unwrap_or_else(|| r.kind.clone()),
+                        role: "reference".to_string(),
+                        status: status.to_string(),
+                        candidate_count,
+                        start_byte: key.0,
+                        end_byte: key.1,
+                        origins,
+                        scheme: primary.map(|p| p.scheme.clone()),
+                        confidence: primary.and_then(|p| p.confidence.clone()),
+                        incomplete: false,
+                    },
+                    ids,
+                    def: false,
                 });
             }
         }
 
         let evidence_incomplete = defs_raw > cap || refs_raw > cap;
         if evidence_incomplete {
-            // The raw row cap may have cut some origins of a span before the
-            // semantic merge. Never keep a resolved/primary claim that could
-            // be missing evidence; the point query still has the complete DB.
-            for span in &mut spans {
-                if span.status == STATUS_RESOLVED {
-                    span.status = STATUS_AMBIGUOUS.to_string();
-                    span.symbol_id = None;
-                }
+            // The raw-row cap may have cut some origins before the semantic
+            // merge. Mark the evidence incomplete instead of pretending it is
+            // a true ambiguity; the point query still reads the complete DB.
+            for draft in &mut drafts {
+                draft.span.incomplete = true;
             }
         }
 
+        // Partial overlap is the same conflict as identical ranges: a cursor
+        // in the shared bytes is ambiguous for the point query. Do not let
+        // each overlapping span claim its own unique resolution.
+        let mut active: Vec<usize> = Vec::new();
+        for i in 0..drafts.len() {
+            let start = drafts[i].span.start_byte;
+            active.retain(|&j| drafts[j].span.end_byte > start);
+            for &j in &active {
+                if drafts[i].def != drafts[j].def {
+                    continue;
+                }
+                let disjoint = drafts[i].ids.is_empty()
+                    || drafts[j].ids.is_empty()
+                    || drafts[i].ids.is_disjoint(&drafts[j].ids);
+                if disjoint {
+                    mark_overlap_ambiguous(&mut drafts[i].span);
+                    mark_overlap_ambiguous(&mut drafts[j].span);
+                }
+            }
+            active.push(i);
+        }
+
+        let spans: Vec<SpanAt> = drafts.into_iter().map(|d| d.span).collect();
         Ok(SpanPage {
             truncated: evidence_incomplete || spans.len() < total_keys,
             spans,
@@ -1748,6 +1865,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Layer, display name and kind for one symbol id. Used by span
+    /// canonicalization to keep alias metadata consistent with point queries.
+    fn symbol_identity(&self, id: i64) -> Result<(String, String, String)> {
+        Ok(self.conn.query_row(
+            "SELECT scheme, name, kind FROM symbols WHERE id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+
     /// Unique alias in the other layer, proven by exact bidirectional
     /// location overlap with compatible kinds. Conflicts are aggregated, not
     /// logged per request.
@@ -2226,6 +2353,10 @@ pub struct SpanAt {
     pub origins: Vec<String>,
     pub scheme: Option<String>,
     pub confidence: Option<String>,
+    /// True when a raw-row cap may have cut this span's evidence before the
+    /// semantic merge. Unlike `truncated`, this is about this span's own
+    /// evidence, not about more spans existing beyond the page.
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2244,11 +2375,13 @@ enum OriginFilter {
 struct DefAgg {
     name: String,
     kind: String,
-    scheme: String,
     role: String,
-    confidence: String,
     origins: HashSet<String>,
     symbol_ids: HashSet<i64>,
+    /// Location-level confidence per symbol id (L1 evidence, not alias).
+    evidence: HashMap<i64, String>,
+    /// Per-identity display metadata from this span's own rows.
+    meta: HashMap<i64, (String, String, String)>,
 }
 
 struct RefAgg {
@@ -2260,7 +2393,20 @@ struct RefAgg {
     target_ids: HashSet<i64>,
     resolved_primaries: HashSet<i64>,
     candidate_count: Option<u32>,
-    scheme: Option<String>,
+    /// Rank-0 target confidence per symbol id. Never take the max across
+    /// different identities: that would attach ambiguous X's exact evidence
+    /// to resolved Y.
+    evidence: HashMap<i64, String>,
+}
+
+/// One identity after applying the same L1→SCIP alias rule as the point
+/// query. `confidence` stays the evidence-layer confidence (L1 for aliased
+/// targets), matching `targets_for_ref`.
+struct CanonicalTarget {
+    id: i64,
+    scheme: String,
+    name: String,
+    kind: String,
     confidence: Option<String>,
 }
 
@@ -2346,6 +2492,14 @@ pub struct XrefResult {
 }
 
 /// Shared status/primary rule for point xref and the spans batch view.
+fn mark_overlap_ambiguous(span: &mut SpanAt) {
+    span.status = STATUS_AMBIGUOUS.to_string();
+    span.symbol_id = None;
+    span.scheme = None;
+    span.confidence = None;
+    span.candidate_count = Some(span.candidate_count.unwrap_or(0).max(2));
+}
+
 fn evidence_status(
     resolved_primaries: &HashSet<i64>,
     any_ambiguous: bool,
@@ -2925,15 +3079,136 @@ mod tests {
         assert_eq!(page.spans.len(), 2);
         assert!(!page.truncated);
 
+        // Exactly at the cap: all spans are present and complete.
+        let page = s.spans_in_file(fid, 0, 10, None, 3).unwrap();
+        assert_eq!(page.spans.len(), 3);
+        assert!(!page.truncated);
+        assert!(page.spans.iter().all(|span| !span.incomplete));
+
         let page = s.spans_in_file(fid, 0, 10, None, 2).unwrap();
         assert_eq!(page.spans.len(), 2);
         assert!(page.truncated);
-        // A raw-row cut may also have cut another origin of these spans.
-        // Do not present a unique target without complete evidence.
+        // A raw-row cut may have cut another origin of these spans. Keep the
+        // evidence seen so far, but mark it incomplete instead of pretending
+        // it is a real ambiguity.
+        assert!(page.spans.iter().all(|span| span.incomplete));
         assert!(page
             .spans
             .iter()
-            .all(|span| span.status == STATUS_AMBIGUOUS && span.symbol_id.is_none()));
+            .all(|span| span.status == STATUS_RESOLVED && span.symbol_id.is_some()));
+    }
+
+    #[test]
+    fn spans_apply_the_same_l1_scip_ref_alias_as_point_query() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let l1 = add_symbol(&mut s, "c::foo", "foo", "function");
+        s.insert_symbol_location(l1, fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        let scip = s
+            .upsert_symbol(
+                "scip",
+                "cxx foo",
+                Some("cxx foo"),
+                "c",
+                "foo",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "ctx",
+            )
+            .unwrap();
+        s.insert_symbol_location(scip, fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        let ref_id = s
+            .insert_ref(
+                fid,
+                10,
+                13,
+                2,
+                1,
+                2,
+                4,
+                "foo",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id,
+            symbol_id: l1,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        let ref_span = page
+            .spans
+            .iter()
+            .find(|span| span.role == "reference")
+            .unwrap();
+        let point = s.xref_at(fid, 2, 1).unwrap();
+        assert_eq!(point.targets[0].symbol_id, scip);
+        assert_eq!(point.targets[0].scheme, "scip");
+        assert_eq!(ref_span.symbol_id, Some(point.targets[0].symbol_id));
+        assert_eq!(ref_span.scheme.as_deref(), Some("scip"));
+        assert_eq!(ref_span.confidence.as_deref(), Some("heuristic"));
+    }
+
+    #[test]
+    fn partially_overlapping_spans_do_not_claim_unique_resolution() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        s.insert_symbol_location(a, fid, 0, 10, 1, 1, 1, 11, "definition")
+            .unwrap();
+        s.insert_symbol_location(b, fid, 5, 15, 1, 6, 1, 16, "definition")
+            .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 2, None, 100).unwrap();
+        assert_eq!(page.spans.len(), 2);
+        assert!(page.spans.iter().all(|span| {
+            span.status == STATUS_AMBIGUOUS
+                && span.symbol_id.is_none()
+                && span.candidate_count == Some(2)
+        }));
+        // The point query is still exact outside the shared bytes and
+        // ambiguous inside them; the overlap marking is conservative.
+        assert_eq!(s.xref_at(fid, 1, 1).unwrap().status, STATUS_RESOLVED);
+        assert_eq!(s.xref_at(fid, 1, 8).unwrap().status, STATUS_AMBIGUOUS);
+    }
+
+    #[test]
+    fn ambiguous_spans_do_not_inherit_exact_confidence() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        s.insert_symbol_location(a, fid, 0, 5, 1, 1, 1, 6, "definition")
+            .unwrap();
+        s.insert_symbol_location(b, fid, 0, 5, 1, 1, 1, 6, "definition")
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE symbol_locations SET confidence='exact' WHERE symbol_id=?1",
+                params![a],
+            )
+            .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 1, None, 100).unwrap();
+        assert_eq!(page.spans.len(), 1);
+        assert_eq!(page.spans[0].status, STATUS_AMBIGUOUS);
+        assert!(page.spans[0].confidence.is_none());
+        assert!(page.spans[0].scheme.is_none());
+        assert_eq!(s.xref_at(fid, 1, 1).unwrap().status, STATUS_AMBIGUOUS);
     }
 
     #[test]
