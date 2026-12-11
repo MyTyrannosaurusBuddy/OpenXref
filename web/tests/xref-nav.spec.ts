@@ -1,42 +1,278 @@
 import { expect, test, type Page } from '@playwright/test'
 
-const APP_URL =
-  process.env.OPENXREF_URL ??
-  'https://competitor-opengrok.x-ringtek1.com/openxref/'
+const SNAPSHOT = 'fixture-snapshot-1'
+
+const SYSTEMCALLS = `void panic(const char *msg);
+
+void caller(void) {
+    panic("x");
+}
+`
+const DEFS = `void panic(const char *msg) { }
+`
+const TWO = `void slow(void) { }
+void fast(void) { }
+`
+
+const hit = (path: string, line: number, character: number, text: string) => ({
+  path,
+  kind: 'reference',
+  text,
+  start_line: line,
+  start_character: character,
+  end_line: line,
+  end_character: character + text.trim().length,
+  start_byte: 0,
+  end_byte: 0,
+})
+
+const span = (
+  name: string,
+  line: number,
+  character: number,
+  status: 'resolved' | 'ambiguous' | 'unresolved' | 'unsupported',
+  symbolId: number | null,
+  role: 'definition' | 'declaration' | 'reference',
+) => ({
+  start_line: line,
+  start_character: character,
+  end_line: line,
+  end_character: character + name.length,
+  name,
+  kind: 'function',
+  role,
+  status,
+  symbol_id: symbolId,
+  candidate_count: null,
+  origins: ['l1'],
+  scheme: 'l1',
+  confidence: 'heuristic',
+})
+
+const location = (path: string, line: number, character: number) => ({
+  path,
+  start_line: line,
+  start_character: character,
+  end_line: line,
+  end_character: character + 5,
+})
+
+const target = (
+  symbolId: number,
+  name: string,
+  loc: ReturnType<typeof location>,
+  definition: ReturnType<typeof location> | null = loc,
+) => ({
+  symbol_id: symbolId,
+  rank: 0,
+  confidence: 'heuristic',
+  name,
+  kind: 'function',
+  role: 'definition',
+  scheme: 'l1',
+  raw_symbol: name,
+  location: loc,
+  definition,
+  via: null,
+  origins: ['l1'],
+})
+
+const defaultSpans = {
+  snapshot_id: SNAPSHOT,
+  path: 'src/systemcalls.c',
+  start_line: 0,
+  end_line: 6,
+  complete: true,
+  truncated: false,
+  spans: [
+    span('panic', 0, 5, 'resolved', 1, 'declaration'),
+    span('panic', 3, 4, 'resolved', 1, 'reference'),
+  ],
+}
+
+const defaultXref = {
+  snapshot_id: SNAPSHOT,
+  status: 'resolved',
+  primary_symbol_id: 1,
+  targets: [target(1, 'panic', location('src/defs.c', 0, 5))],
+  refs_for: 1,
+  refs_endpoint: '/api/v1/refs',
+  via_reference: true,
+  candidate_count: 1,
+  candidates_truncated: false,
+}
+
+const defaultRefs = {
+  snapshot_id: SNAPSHOT,
+  references: [
+    {
+      path: 'src/systemcalls.c',
+      kind: 'call',
+      status: 'resolved',
+      confidence: 'heuristic',
+      start_line: 3,
+      start_character: 4,
+      end_line: 3,
+      end_character: 9,
+    },
+  ],
+  next_offset: null,
+  complete: true,
+}
+
+interface MockOptions {
+  spans?: typeof defaultSpans | ((url: URL) => typeof defaultSpans)
+  xref?: typeof defaultXref | ((url: URL) => typeof defaultXref)
+  refs?: typeof defaultRefs
+  spansDelayMs?: number
+  xrefDelayMs?: number | ((url: URL) => number)
+  refsDelayMs?: number
+}
+
+async function installMocks(page: Page, options: MockOptions = {}) {
+  await page.route('**/api/v1/**', async (route) => {
+    const url = new URL(route.request().url())
+    const p = url.pathname.replace(/^\/openxref/, '')
+    const delay = async (ms: number) => {
+      if (ms > 0) await new Promise((resolve) => setTimeout(resolve, ms))
+    }
+    if (p === '/api/v1/stats') {
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          generation: SNAPSHOT,
+          files: 2,
+          symbols: 3,
+          refs: 2,
+          indexed_files: 2,
+          coverage: { by_origin: [], uncovered_snapshot_files: 2, skipped_scip_documents: 0 },
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/search') {
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          hits: [hit('src/systemcalls.c', 3, 4, '    panic("x");')],
+          next_offset: null,
+          complete: true,
+          truncated: false,
+          candidate_files: 1,
+          scanned_files: 1,
+          full_scan: false,
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/file') {
+      const path = url.searchParams.get('path') ?? ''
+      const content = path === 'src/defs.c' ? DEFS : path === 'src/two.c' ? TWO : path === 'README.md' ? '# fixture\n' : SYSTEMCALLS
+      const lines = content.split('\n')
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          path,
+          lang: path.endsWith('.c') ? 'c' : null,
+          encoding: 'utf-8-lossy',
+          start_line: 0,
+          end_line: lines.length,
+          total_lines: lines.length,
+          lines,
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/tree') {
+      const path = url.searchParams.get('path') ?? ''
+      const entries =
+        path === 'src'
+          ? [
+              { path: 'src/systemcalls.c', dir: false, lang: 'c' },
+              { path: 'src/defs.c', dir: false, lang: 'c' },
+              { path: 'src/two.c', dir: false, lang: 'c' },
+            ]
+          : path === ''
+            ? [
+                { path: 'src', dir: true, lang: null },
+                { path: 'README.md', dir: false, lang: 'markdown' },
+              ]
+            : []
+      await route.fulfill({ json: { snapshot_id: SNAPSHOT, entries } })
+      return
+    }
+    if (p === '/api/v1/xref/spans') {
+      await delay(options.spansDelayMs ?? 0)
+      const requestedPath = url.searchParams.get('path') ?? ''
+      const data =
+        typeof options.spans === 'function'
+          ? options.spans(url)
+          : requestedPath === 'src/systemcalls.c'
+            ? options.spans ?? defaultSpans
+            : {
+                snapshot_id: SNAPSHOT,
+                path: requestedPath,
+                start_line: 0,
+                end_line: 0,
+                complete: true,
+                truncated: false,
+                spans: [],
+              }
+      await route.fulfill({ json: data })
+      return
+    }
+    if (p === '/api/v1/xref') {
+      const delayMs =
+        typeof options.xrefDelayMs === 'function'
+          ? options.xrefDelayMs(url)
+          : options.xrefDelayMs ?? 0
+      await delay(delayMs)
+      const data = typeof options.xref === 'function' ? options.xref(url) : options.xref ?? defaultXref
+      await route.fulfill({ json: data })
+      return
+    }
+    if (p === '/api/v1/refs') {
+      await delay(options.refsDelayMs ?? 0)
+      await route.fulfill({ json: options.refs ?? defaultRefs })
+      return
+    }
+    await route.fulfill({ status: 404, json: { error: `unmocked ${p}` } })
+  })
+}
+
+async function openApp(page: Page) {
+  await page.goto('./')
+  await expect(page.locator('#stats')).toContainText('2 files')
+}
 
 async function openPanicFile(page: Page, expectSymbols = true) {
-  await page.goto(APP_URL, { waitUntil: 'domcontentloaded' })
-  await expect(page.locator('#stats')).toContainText('files')
+  await openApp(page)
   await page.locator('#search').fill('panic')
   await page.locator('#search').press('Enter')
   await expect(page.locator('.hit').first()).toBeVisible()
-  await page
-    .locator('.hit')
-    .filter({ hasText: 'unix_syscall' })
-    .first()
-    .click()
+  await page.locator('.hit').first().click()
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
-  if (expectSymbols) {
-    await expect(page.locator('.xref-symbol').first()).toBeVisible()
-  }
+  if (expectSymbols) await expect(page.locator('.xref-symbol').first()).toBeVisible()
 }
 
 async function clickSymbol(page: Page, text: string) {
-  const symbol = page.locator('.xref-symbol').filter({ hasText: text }).first()
+  const symbol = page.locator('.xref-symbol').filter({ hasText: text }).last()
   await symbol.scrollIntoViewIfNeeded()
   await symbol.click()
 }
 
 test('clickable symbols navigate to definition and references', async ({ page }) => {
+  await installMocks(page)
   await openPanicFile(page)
-  expect(await page.locator('.xref-symbol').count()).toBeGreaterThan(20)
-  await clickSymbol(page, 'throttle_lowpri_io')
-  await expect(page.locator('#filebar')).toContainText('spec_vnops.c')
+  expect(await page.locator('.xref-symbol').count()).toBeGreaterThan(0)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
   await expect(page.locator('#xref')).toContainText('RESOLVED')
   await expect(page.locator('.xref-ref').first()).toBeVisible()
 })
 
 test('source viewer is read-only but remains selectable', async ({ page }) => {
+  await installMocks(page)
   await openPanicFile(page)
   const content = page.locator('.cm-content')
   const before = await content.innerText()
@@ -47,20 +283,20 @@ test('source viewer is read-only but remains selectable', async ({ page }) => {
 })
 
 test('blank and unresolved clicks do not issue xref requests', async ({ page }) => {
+  const spans = structuredClone(defaultSpans)
+  spans.spans.push(span('msg', 0, 18, 'unresolved', null, 'declaration'))
+  await installMocks(page, { spans })
   let xrefRequests = 0
   page.on('request', (request) => {
     if (request.url().includes('/api/v1/xref?')) xrefRequests++
   })
   await openPanicFile(page)
   const before = xrefRequests
-
   const unresolved = page.locator('.xref-unresolved').first()
-  if ((await unresolved.count()) > 0) {
-    await unresolved.scrollIntoViewIfNeeded()
-    await unresolved.click()
-    await page.waitForTimeout(400)
-    expect(xrefRequests).toBe(before)
-  }
+  await expect(unresolved).toBeVisible()
+  await unresolved.click()
+  await page.waitForTimeout(250)
+  expect(xrefRequests).toBe(before)
 
   const blank = await page.evaluate(() => {
     const line = [...document.querySelectorAll('.cm-line')].find(
@@ -76,26 +312,16 @@ test('blank and unresolved clicks do not issue xref requests', async ({ page }) 
   })
   expect(blank).not.toBeNull()
   await page.mouse.click(blank!.x, blank!.y)
-  await page.waitForTimeout(400)
+  await page.waitForTimeout(250)
   expect(xrefRequests).toBe(before)
 })
 
 test('truncated spans keep the point-query fallback', async ({ page }) => {
-  await page.route(/\/api\/v1\/xref\/spans/, (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        snapshot_id: 'test',
-        path: 'test.c',
-        start_line: 0,
-        end_line: 1000,
-        complete: false,
-        truncated: true,
-        spans: [],
-      }),
-    }),
-  )
+  const spans = structuredClone(defaultSpans)
+  spans.complete = false
+  spans.truncated = true
+  spans.spans = []
+  await installMocks(page, { spans })
   let xrefRequests = 0
   page.on('request', (request) => {
     if (request.url().includes('/api/v1/xref?')) xrefRequests++
@@ -103,137 +329,99 @@ test('truncated spans keep the point-query fallback', async ({ page }) => {
   await openPanicFile(page, false)
   expect(await page.locator('.xref-symbol').count()).toBe(0)
   const before = xrefRequests
-  const line = page.locator('.cm-line').filter({ hasText: 'panic(' }).first()
-  await expect(line).toBeVisible()
-  await line.click({ position: { x: 12, y: 5 } })
-  await page.waitForTimeout(500)
+  await page.locator('.cm-line').filter({ hasText: 'panic(' }).first().click({
+    position: { x: 12, y: 5 },
+  })
+  await page.waitForTimeout(300)
   expect(xrefRequests).toBeGreaterThan(before)
 })
 
 test('slow spans for A cannot overwrite a faster B', async ({ page }) => {
-  await page.route(/\/api\/v1\/xref\/spans/, async (route) => {
-    if (route.request().url().includes('systemcalls.c')) {
-      await new Promise((resolve) => setTimeout(resolve, 1800))
-    }
-    await route.continue()
-  })
-  await page.goto(APP_URL, { waitUntil: 'domcontentloaded' })
+  await installMocks(page, { spansDelayMs: 1200 })
+  await openApp(page)
   await page.locator('#search').fill('panic')
   await page.locator('#search').press('Enter')
   await expect(page.locator('.hit').first()).toBeVisible()
-  await page
-    .locator('.hit')
-    .filter({ hasText: 'unix_syscall' })
-    .first()
-    .click()
+  await page.locator('.hit').first().click()
   await page.locator('.tree-file', { hasText: 'README.md' }).click()
   await expect(page.locator('#filebar')).toContainText('README.md')
-  await page.waitForTimeout(2200)
+  await page.waitForTimeout(1500)
   await expect(page.locator('#filebar')).toContainText('README.md')
   expect(await page.locator('.xref-symbol').count()).toBe(0)
 })
 
 test('slow xref/refs for A cannot overwrite a faster B', async ({ page }) => {
-  await page.route(/\/api\/v1\/xref\?/, async (route) => {
-    if (route.request().url().includes('systemcalls.c')) {
-      await new Promise((resolve) => setTimeout(resolve, 1800))
-    }
-    await route.continue()
-  })
-  await page.route(/\/api\/v1\/refs\?/, async (route) => {
-    await new Promise((resolve) => setTimeout(resolve, 1800))
-    await route.continue()
-  })
+  await installMocks(page, { xrefDelayMs: 1200, refsDelayMs: 1200 })
   await openPanicFile(page)
-  const symbol = page
-    .locator('.xref-symbol')
-    .filter({ hasText: 'throttle_lowpri_io' })
-    .first()
-  await symbol.scrollIntoViewIfNeeded()
+  const symbol = page.locator('.xref-symbol').filter({ hasText: 'panic' }).last()
   await symbol.click()
   await page.locator('.tree-file', { hasText: 'README.md' }).click()
   await expect(page.locator('#filebar')).toContainText('README.md')
-  await page.waitForTimeout(2200)
+  await page.waitForTimeout(1500)
   await expect(page.locator('#filebar')).toContainText('README.md')
   await expect(page.locator('#xref')).toContainText('Cross references appear here')
   expect(await page.locator('.xref-ref').count()).toBe(0)
 })
 
-test('primary_symbol_id, not targets[0], controls navigation', async ({ page }) => {
+test('same-file slow navigation cannot overwrite a faster one', async ({ page }) => {
+  const twoSpans = {
+    ...defaultSpans,
+    path: 'src/two.c',
+    spans: [
+      span('slow', 0, 5, 'resolved', 10, 'definition'),
+      span('fast', 1, 5, 'resolved', 11, 'definition'),
+    ],
+  }
+  const xrefFor = (url: URL) => {
+    const line = Number(url.searchParams.get('line'))
+    const name = line < 1 ? 'slow' : 'fast'
+    const symbolId = line < 1 ? 10 : 11
+    const response = structuredClone(defaultXref)
+    response.primary_symbol_id = symbolId
+    response.refs_for = symbolId
+    response.targets = [target(symbolId, name, location('src/two.c', line, 5))]
+    return response
+  }
+  await installMocks(page, {
+    spans: (url) =>
+      url.searchParams.get('path') === 'src/two.c'
+        ? twoSpans
+        : { ...defaultSpans, path: 'src/systemcalls.c', spans: [] },
+    xref: xrefFor,
+    xrefDelayMs: (url) => (Number(url.searchParams.get('line')) < 1 ? 1200 : 0),
+  })
+  await openApp(page)
+  await page.locator('.tree-dir', { hasText: 'src' }).click()
+  await page.locator('.tree-file', { hasText: 'two.c' }).click()
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await clickSymbol(page, 'slow')
+  await clickSymbol(page, 'fast')
+  await page.waitForTimeout(1500)
+  await expect(page.locator('#xref')).toContainText('fast')
+})
+
+test('declaration location and primary identity choose the real definition', async ({ page }) => {
+  const xref = structuredClone(defaultXref)
+  xref.primary_symbol_id = 2
+  xref.refs_for = 2
+  xref.targets = [
+    target(1, 'wrong', location('src/systemcalls.c', 0, 5), null),
+    target(2, 'right', location('src/systemcalls.c', 0, 5), location('src/defs.c', 0, 5)),
+  ]
+  await installMocks(page, { xref })
   await openPanicFile(page)
-  await page.route(/\/api\/v1\/xref\?/, (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        snapshot_id: 'test',
-        status: 'resolved',
-        primary_symbol_id: 2,
-        targets: [
-          {
-            symbol_id: 1,
-            rank: 0,
-            confidence: 'heuristic',
-            name: 'wrong',
-            kind: 'function',
-            role: 'definition',
-            scheme: 'l1',
-            raw_symbol: 'wrong',
-            location: {
-              path: 'bsd/dev/arm/systemcalls.c',
-              start_line: 200,
-              start_character: 0,
-              end_line: 200,
-              end_character: 5,
-            },
-            definition: {
-              path: 'bsd/dev/arm/systemcalls.c',
-              start_line: 200,
-              start_character: 0,
-              end_line: 200,
-              end_character: 5,
-            },
-            via: null,
-            origins: ['l1'],
-          },
-          {
-            symbol_id: 2,
-            rank: 0,
-            confidence: 'heuristic',
-            name: 'right',
-            kind: 'function',
-            role: 'definition',
-            scheme: 'l1',
-            raw_symbol: 'right',
-            // The clicked occurrence is a declaration in the current file;
-            // navigation must use the separate real definition below.
-            location: {
-              path: 'bsd/dev/arm/systemcalls.c',
-              start_line: 200,
-              start_character: 0,
-              end_line: 200,
-              end_character: 5,
-            },
-            definition: {
-              path: 'bsd/kern/kern_shutdown.c',
-              start_line: 100,
-              start_character: 0,
-              end_line: 100,
-              end_character: 5,
-            },
-            via: null,
-            origins: ['l1'],
-          },
-        ],
-        refs_for: 2,
-        refs_endpoint: '/api/v1/refs',
-        via_reference: true,
-        candidate_count: 2,
-        candidates_truncated: false,
-      }),
-    }),
-  )
   await clickSymbol(page, 'panic')
-  await expect(page.locator('#filebar')).toContainText('kern_shutdown.c')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
   await expect(page.locator('#xref')).toContainText('right')
+})
+
+test('external symbols stay external and do not navigate', async ({ page }) => {
+  const xref = structuredClone(defaultXref)
+  xref.targets = [target(1, 'external_panic', location('src/systemcalls.c', 0, 5), null)]
+  xref.targets[0].location = null as never
+  await installMocks(page, { xref })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('#xref')).toContainText('external')
 })

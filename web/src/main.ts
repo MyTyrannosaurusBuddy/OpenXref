@@ -372,7 +372,14 @@ function applySpanDecorations(
   if (epoch !== requestEpoch) return
   const doc = view.state.doc
   const builder = new RangeSetBuilder<Decoration>()
-  for (const span of spans) {
+  const ordered = [...spans].sort(
+    (a, b) =>
+      a.start_line - b.start_line ||
+      a.start_character - b.start_character ||
+      a.end_line - b.end_line ||
+      a.end_character - b.end_character,
+  )
+  for (const span of ordered) {
     const relStart = span.start_line - fileStartLine
     const relEnd = span.end_line - fileStartLine
     if (relEnd < 0 || relStart >= doc.lines) continue
@@ -543,7 +550,8 @@ async function showXref(
       autoNavigate &&
       res.status === 'resolved' &&
       res.primary_symbol_id != null &&
-      target
+      target &&
+      (target.definition ?? target.location) != null
     ) {
       await navigateToTarget(target, `${target.kind} ${target.name}`, detail)
       return

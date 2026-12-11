@@ -7,11 +7,16 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: 'list',
+  webServer: {
+    command: 'node tests/serve-dist.mjs',
+    url: 'http://127.0.0.1:4173/openxref/',
+    reuseExistingServer: false,
+    timeout: 120_000,
+  },
   use: {
-    baseURL: process.env.OPENXREF_URL ?? 'https://competitor-opengrok.x-ringtek1.com/openxref/',
+    baseURL: 'http://127.0.0.1:4173/openxref/',
     channel: 'chrome',
     headless: true,
-    ignoreHTTPSErrors: true,
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
   },

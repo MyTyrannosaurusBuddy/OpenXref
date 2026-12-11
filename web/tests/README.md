@@ -1,0 +1,31 @@
+# Browser regression tests
+
+`npm run test:ui` is hermetic:
+
+1. rebuilds `web/dist-openxref` with Vite;
+2. starts `tests/serve-dist.mjs` on `127.0.0.1:4173`, serving only that build;
+3. intercepts `/api/v1/*` with fixed fixture responses in `xref-nav.spec.ts`.
+
+It does **not** contact the cloud deployment, does not use the network, and does not
+disable TLS verification. The fixture snapshot is `fixture-snapshot-1`; all file,
+tree, search, spans, xref and refs responses are pinned in the test file.
+
+Coverage:
+
+- clickable symbols → definition + references
+- read-only CodeMirror
+- blank/unresolved clicks make no xref requests
+- truncated spans keep the point-query fallback
+- slow spans A / fast file B
+- slow xref/refs A / fast file B
+- same-file slow/fast navigation
+- explicit primary identity + declaration→definition
+- external target stays external
+
+The tests are written against commit `1f2e0be` and the test harness at the commit
+that adds this file. Report the actual commit with:
+
+```powershell
+git rev-parse HEAD
+npm run test:ui
+```

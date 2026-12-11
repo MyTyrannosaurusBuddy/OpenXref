@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "build:openxref": "tsc && vite build --base=/openxref/ --outDir dist-openxref",
-    "test:ui": "playwright test",
+    "test:ui": "npm run build:openxref && playwright test",
     "preview": "vite preview"
   },
   "devDependencies": {
