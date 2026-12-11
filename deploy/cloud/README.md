@@ -59,11 +59,14 @@ deploy/cloud/write-manifest.sh
 cat deploy/artifact-manifest.json
 ```
 
-`write-manifest.sh` fails if binary commit != running backend commit, index
-format is incompatible, `CURRENT` != live `snapshot_id`, or the index builder
-is not the deployed binary. It records `binary_commit`, `web_commit`,
-`index_builder_commit`, `live_backend`, `war_sha256` (when a WAR path exists)
-and `disk_live_consistent`.
+`write-manifest.sh` fails on incompatible index format, `CURRENT` != live
+`snapshot_id`, or binary/live commit/version mismatch. It records
+`source_metadata_match`, `artifact_bytes_verified` (via `/proc/<pid>/exe`),
+`web_served_verified` (served index/build-info/asset hashes), plus
+`running_binary`, `web_served`, `index.builder_compatible`, `war_sha256` and
+`disk_live_consistent`. `unknown`/dirty builds are never marked verified;
+`war_verified=false` means the WAR hash is disk-only. A different but
+compatible index builder commit is recorded, not treated as a format failure.
 
 `build-info` prints `commit: unknown` when the source bundle had no git
 metadata and no `OPENXREF_BUILD_COMMIT`/`OPENXREF_BUILD_DIRTY` was supplied;

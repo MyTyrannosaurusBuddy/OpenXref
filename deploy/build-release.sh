@@ -8,8 +8,8 @@ cd "$(dirname "$0")/.."
 
 if [ -n "${OPENXREF_BUILD_COMMIT:-}" ]; then
   COMMIT="$OPENXREF_BUILD_COMMIT"
-  if ! printf '%s' "$COMMIT" | grep -Eq '^([0-9a-fA-F]{7,64}|unknown)$'; then
-    echo "OPENXREF_BUILD_COMMIT must be hex or unknown" >&2
+  if ! printf '%s' "$COMMIT" | grep -Eq '^([0-9a-fA-F]{40}|[0-9a-fA-F]{64}|unknown)$'; then
+    echo "OPENXREF_BUILD_COMMIT must be a full 40/64 hex SHA or unknown" >&2
     exit 1
   fi
 else
@@ -21,10 +21,11 @@ if [ -n "${OPENXREF_BUILD_DIRTY:-}" ]; then
 else
   if [ "$COMMIT" = "unknown" ]; then
     DIRTY="unknown"
-  elif [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
-    DIRTY="true"
+  elif STATUS="$(git status --porcelain --untracked-files=no 2>/dev/null)"; then
+    if [ -n "$STATUS" ]; then DIRTY="true"; else DIRTY="false"; fi
   else
-    DIRTY="false"
+    # A git status failure is not evidence of a clean worktree.
+    DIRTY="unknown"
   fi
 fi
 case "$DIRTY" in

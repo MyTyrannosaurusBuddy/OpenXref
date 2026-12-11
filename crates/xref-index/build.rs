@@ -26,7 +26,8 @@ fn main() {
         .filter(|v| !v.trim().is_empty());
     if let Some(value) = &commit_env {
         let valid = value == "unknown"
-            || ((7..=64).contains(&value.len()) && value.chars().all(|c| c.is_ascii_hexdigit()));
+            || ((value.len() == 40 || value.len() == 64)
+                && value.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(valid, "OPENXREF_BUILD_COMMIT must be hex or `unknown`");
     }
     let commit = commit_env

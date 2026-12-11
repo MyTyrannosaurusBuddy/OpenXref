@@ -2,31 +2,44 @@ import { execSync } from 'node:child_process'
 
 import { defineConfig } from 'vite'
 
-function git(command: string): string {
+interface GitResult {
+  ok: boolean
+  value: string
+}
+
+function git(command: string): GitResult {
   try {
-    return execSync(command, { stdio: ['ignore', 'pipe', 'ignore'] })
-      .toString()
-      .trim()
+    return {
+      ok: true,
+      value: execSync(command, { stdio: ['ignore', 'pipe', 'ignore'] })
+        .toString()
+        .trim(),
+    }
   } catch {
-    return ''
+    return { ok: false, value: '' }
   }
 }
 
 const envCommit = process.env.OPENXREF_BUILD_COMMIT
 const gitCommit = git('git rev-parse HEAD')
-const commit = envCommit || gitCommit || 'unknown'
+const commit = envCommit || gitCommit.value || 'unknown'
 const validCommit =
   commit === 'unknown' ||
-  ((commit.length >= 7 && commit.length <= 64) &&
+  ((commit.length === 40 || commit.length === 64) &&
     [...commit].every((c) => /[0-9a-fA-F]/.test(c)))
-if (!validCommit) throw new Error('OPENXREF_BUILD_COMMIT must be hex or unknown')
+if (!validCommit) {
+  throw new Error('OPENXREF_BUILD_COMMIT must be a full 40/64 hex SHA or unknown')
+}
 
 const envDirty = process.env.OPENXREF_BUILD_DIRTY
-const gitDirty = gitCommit
+const status = gitCommit.ok
   ? git('git status --porcelain --untracked-files=no')
+  : { ok: false, value: '' }
+const gitDirty = !gitCommit.ok || !status.ok
+  ? 'unknown'
+  : status.value
     ? 'true'
     : 'false'
-  : 'unknown'
 const dirty = envDirty || gitDirty
 if (!['true', 'false', 'unknown'].includes(dirty)) {
   throw new Error('OPENXREF_BUILD_DIRTY must be true, false or unknown')
