@@ -301,12 +301,12 @@ test('line numbers are clickable and symbols stay visually quiet', async ({ page
 
   const line = page
     .locator('.cm-lineNumbers .cm-gutterElement')
-    .filter({ hasText: /^4$/ })
+    .filter({ hasText: /^2$/ })
     .first()
   await line.click()
   const url = new URL(page.url())
   expect(url.searchParams.get('path')).toBe('src/systemcalls.c')
-  expect(url.searchParams.get('line')).toBe('4')
+  expect(url.searchParams.get('line')).toBe('2')
 })
 
 test('light theme keeps selection and symbols visible', async ({ page }) => {
