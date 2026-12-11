@@ -741,30 +741,13 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     }
 
     // Truly bounded: postings spill during add_doc, so the full corpus is
-    // never resident.
-    let run_tmp = gen_dir.join("trigram-tmp");
-    let mut builder = xref_search::trigram::BoundedIndexBuilder::new(
-        &run_tmp,
-        xref_search::trigram::BuildConfig::default(),
-    )?;
+    // never resident. An incremental generation with nothing changed or
+    // deleted has nothing to append: an empty delta would waste a segment
+    // slot and force compaction earlier.
+    let no_changes = !compact && changed.is_empty() && deleted.is_empty();
     let mut docs_in_segment = 0usize;
-    for inp in &inputs {
-        if compact || changed.contains(&inp.doc_id) {
-            let bytes = pack_range(pack_maps.get(&inp.content_pack), inp);
-            let text = std::str::from_utf8(bytes).unwrap_or("");
-            builder.add_doc(inp.doc_id, text)?;
-            docs_in_segment += 1;
-        }
-    }
-    // Bounded, disk-backed build: runs spill under the staging dir and are
-    // merged; nothing is published on failure.
-    let run_tmp = gen_dir.join("trigram-tmp");
-    let segment = builder.finish().context("bounded trigram build")?;
-    let _ = fs::remove_dir_all(&run_tmp);
-    let seg_name = format!("seg-{new_seq}.xtg");
-    fs::write(gen_dir.join(&seg_name), &segment)?;
-    let trigram_bytes = segment.len() as u64;
-
+    let mut trigram_bytes = 0u64;
+    let mut new_segment: Option<Vec<u8>> = None;
     let mut segment_list: Vec<serde_json::Value> = if compact {
         Vec::new()
     } else {
@@ -773,12 +756,36 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
             .map(|p| p.segments.clone())
             .unwrap_or_default()
     };
-    segment_list.push(serde_json::json!({
-        "name": seg_name,
-        "seq": new_seq,
-        "generation": &gen_id,
-        "docs": docs_in_segment,
-    }));
+    if !no_changes {
+        let run_tmp = gen_dir.join("trigram-tmp");
+        let mut builder = xref_search::trigram::BoundedIndexBuilder::new(
+            &run_tmp,
+            xref_search::trigram::BuildConfig::default(),
+        )?;
+        for inp in &inputs {
+            if compact || changed.contains(&inp.doc_id) {
+                let bytes = pack_range(pack_maps.get(&inp.content_pack), inp);
+                let text = std::str::from_utf8(bytes).unwrap_or("");
+                builder.add_doc(inp.doc_id, text)?;
+                docs_in_segment += 1;
+            }
+        }
+        // Bounded, disk-backed build: runs spill under the staging dir and are
+        // merged; nothing is published on failure.
+        let run_tmp = gen_dir.join("trigram-tmp");
+        let segment = builder.finish().context("bounded trigram build")?;
+        let _ = fs::remove_dir_all(&run_tmp);
+        let seg_name = format!("seg-{new_seq}.xtg");
+        fs::write(gen_dir.join(&seg_name), &segment)?;
+        trigram_bytes = segment.len() as u64;
+        segment_list.push(serde_json::json!({
+            "name": seg_name,
+            "seq": new_seq,
+            "generation": &gen_id,
+            "docs": docs_in_segment,
+        }));
+        new_segment = Some(segment);
+    }
 
     let (files, symbols, refs) = store.counts()?;
     mark!("trigram", t);
@@ -793,7 +800,9 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     drop(pack_maps);
 
     anyhow::ensure!(content_bytes == written_bytes, "content pack size mismatch");
-    TrigramIndex::open(&segment).context("trigram segment self-check")?;
+    if let Some(segment) = &new_segment {
+        TrigramIndex::open(segment).context("trigram segment self-check")?;
+    }
 
     // Content packs referenced by this generation: the local pack for
     // changed/new files plus any parent pack still referenced by unchanged

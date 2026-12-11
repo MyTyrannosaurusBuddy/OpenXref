@@ -1284,6 +1284,24 @@ fn manifest_stats(idx: &Path) -> (usize, usize) {
 }
 
 #[test]
+fn unchanged_rebuild_writes_no_empty_delta() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int needle(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (segs, states) = manifest_stats(idx.path());
+    assert_eq!(segs, 1, "first build is a single base");
+
+    // Nothing changed: a rebuild must not append an empty delta segment.
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert_eq!(manifest_stats(idx.path()), (segs, states));
+
+    // The snapshot still serves the content.
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(s.search(&parse_query("needle"), 10).unwrap().hits.len(), 1);
+}
+
+#[test]
 fn content_packs_are_reused_across_generations() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
