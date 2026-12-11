@@ -695,6 +695,13 @@ fn merge_runs_to_run(runs: &[std::path::PathBuf], out: &std::path::Path) -> std:
     }
     w.flush()
 }
+/// Parsed segment header. Full payload validation stays in `validate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub ngrams: u32,
+    pub docs: u32,
+}
+
 /// Read-only view over a serialized trigram index.
 pub struct TrigramIndex<'a> {
     data: &'a [u8],
@@ -703,7 +710,8 @@ pub struct TrigramIndex<'a> {
 }
 
 impl<'a> TrigramIndex<'a> {
-    pub fn open(data: &'a [u8]) -> Result<Self, TrigramError> {
+    /// Parse only the header: magic, version and the two counts. O(1).
+    pub fn open_header(data: &'a [u8]) -> Result<Header, TrigramError> {
         if data.len() < HEADER {
             return Err(TrigramError::Truncated);
         }
@@ -714,8 +722,34 @@ impl<'a> TrigramIndex<'a> {
         if version != VERSION {
             return Err(TrigramError::Version(version));
         }
-        let ngrams = u32::from_le_bytes(data[8..12].try_into().unwrap());
-        let docs = u32::from_le_bytes(data[12..16].try_into().unwrap());
+        Ok(Header {
+            ngrams: u32::from_le_bytes(data[8..12].try_into().unwrap()),
+            docs: u32::from_le_bytes(data[12..16].try_into().unwrap()),
+        })
+    }
+
+    /// Wrap bytes whose full [`validate`](Self::validate) already succeeded.
+    /// O(1): no table walk, no payload scan. Callers must guarantee that the
+    /// same bytes were validated before (the snapshot loader is the only
+    /// such place; queries must not validate per request).
+    pub fn from_validated(data: &'a [u8], header: Header) -> Self {
+        Self {
+            data,
+            ngrams: header.ngrams,
+            docs: header.docs,
+        }
+    }
+
+    pub fn header(&self) -> Header {
+        Header {
+            ngrams: self.ngrams,
+            docs: self.docs,
+        }
+    }
+
+    pub fn open(data: &'a [u8]) -> Result<Self, TrigramError> {
+        let header = Self::open_header(data)?;
+        let ngrams = header.ngrams;
         let table_end = HEADER
             .checked_add(ngrams as usize * ENTRY)
             .ok_or(TrigramError::Truncated)?;
@@ -734,7 +768,11 @@ impl<'a> TrigramIndex<'a> {
                 return Err(TrigramError::Truncated);
             }
         }
-        Ok(Self { data, ngrams, docs })
+        Ok(Self {
+            data,
+            ngrams,
+            docs: header.docs,
+        })
     }
 
     fn entry_at(data: &[u8], i: u32) -> (u32, u32, u64) {
@@ -1176,6 +1214,35 @@ mod tests {
         assert_eq!(got.len(), 10_000);
         assert_eq!(got[0], 0);
         assert_eq!(got[9_999], 9_999 * 3);
+    }
+
+    #[test]
+    fn header_only_open_matches_full_open_and_still_validates() {
+        let mut b = IndexBuilder::new();
+        b.add_doc(1, "hello world");
+        b.add_doc(5, "hello");
+        let data = b.build();
+
+        // The header path is O(1) and reports the same counts.
+        let header = TrigramIndex::open_header(&data).unwrap();
+        let full = TrigramIndex::open(&data).unwrap();
+        assert_eq!(full.header(), header);
+
+        // A broken payload passes the header check but fails full validation:
+        // the loader must use validate, not open_header alone.
+        let cut = &data[..data.len() - 1];
+        let header = TrigramIndex::open_header(cut).unwrap();
+        assert!(
+            TrigramIndex::open(cut)
+                .and_then(|idx| idx.validate())
+                .is_err(),
+            "truncated payload must fail full validation"
+        );
+
+        // from_validated is the loader-only O(1) wrapper; decoding still
+        // bounds-checks and never panics.
+        let idx = TrigramIndex::from_validated(cut, header);
+        let _ = idx.and_t(&trigram_bytes("hello"));
     }
 
     #[test]

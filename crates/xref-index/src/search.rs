@@ -11,7 +11,7 @@ use regex::{Regex, RegexBuilder};
 use xref_search::{
     candidate::{self, Constraint},
     query::{Pattern, Query},
-    trigram::TrigramIndex,
+    trigram::{Header, TrigramIndex},
 };
 
 use crate::store::{FileMeta, Store};
@@ -35,6 +35,9 @@ impl std::error::Error for QueryError {}
 pub struct LoadedSegment {
     pub seq: u32,
     pub mmap: Mmap,
+    /// Header parsed and fully validated once at load; queries wrap the same
+    /// bytes with `TrigramIndex::from_validated` (O(1)).
+    pub header: Header,
 }
 
 /// Immutable per-snapshot data, shared by all read workers.
@@ -205,16 +208,22 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
         let mmap = unsafe { Mmap::map(&f)? };
         // Fully decode and verify every posting once at load. Any malformed
         // payload aborts the snapshot: queries must never see bad data.
-        TrigramIndex::open(&mmap[..])
-            .with_context(|| format!("segment {}/{}", seg.generation, seg.name))?
-            .validate()
-            .with_context(|| {
+        let header = {
+            let idx = TrigramIndex::open(&mmap[..])
+                .with_context(|| format!("segment {}/{}", seg.generation, seg.name))?;
+            idx.validate().with_context(|| {
                 format!(
                     "segment {}/{} is corrupt; rebuild the index",
                     seg.generation, seg.name
                 )
             })?;
-        segments.push(LoadedSegment { seq: seg.seq, mmap });
+            idx.header()
+        };
+        segments.push(LoadedSegment {
+            seq: seg.seq,
+            mmap,
+            header,
+        });
     }
     let doc_states = crate::segments::doc_states(&manifest)?;
     let mut content: HashMap<String, Mmap> = HashMap::new();
@@ -543,7 +552,9 @@ impl Searcher {
             _ => {
                 let mut union: HashSet<u32> = HashSet::new();
                 for seg in &self.snapshot.segments {
-                    let idx = TrigramIndex::open(&seg.mmap[..])?;
+                    // Load-time validation already covered these bytes: do not
+                    // re-walk the gram table on every query.
+                    let idx = TrigramIndex::from_validated(&seg.mmap[..], seg.header);
                     let mut hits = eval_in_segment(&idx, c)?;
                     // Hide postings superseded by a newer generation, then
                     // still verify against content.bin before reporting.
