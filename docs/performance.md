@@ -156,3 +156,10 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 - (name,id) 索引:创建 3.62s、125.8MB
 
 结论:按名查询的成本远低于当前 resolve(该子集约 87s),分桶在查询侧可行;最终是否值得仍以完整对拍、峰值与总耗时为准。
+
+## merge 记录流式化实验(kernel 子集,开发测量)
+
+- 基线(7d69a24):140.2s,峰值 1,987.0MB;merge 5.14s(setup 3.10s、plan 1.14s)
+- 流式 symbol_file_roles + Vec 文件去重:185.1s,峰值 1,986.8MB;merge 6.20s(setup 3.61s、plan 1.48s)
+- 峰值无变化(噪声内),merge 阶段反而慢约 1s;总耗时差异主要来自 store/stream 阶段的运行间波动。
+- 结论:不合入。峰值不由 merge 记录主导,该改动没有可测收益。
