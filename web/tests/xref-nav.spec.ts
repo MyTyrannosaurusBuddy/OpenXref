@@ -19,6 +19,13 @@ int use(void) { return 0; }
 const LONG = Array.from({ length: 600 }, (_, i) =>
   i === 500 ? 'void deep(void) { }' : `int line_${i};`,
 ).join('\n')
+const HUGE = Array.from({ length: 6000 }, (_, i) =>
+  i === 5200
+    ? 'void late_marker(void) { }'
+    : i === 100
+      ? 'void early_marker(void) { }'
+      : `int huge_${i};`,
+).join('\n')
 
 const hit = (path: string, line: number, character: number, text: string) => ({
   path,
@@ -129,7 +136,7 @@ const defaultRefs = {
 interface MockOptions {
   spans?: typeof defaultSpans | ((url: URL) => typeof defaultSpans)
   xref?: typeof defaultXref | ((url: URL) => typeof defaultXref)
-  refs?: typeof defaultRefs
+  refs?: typeof defaultRefs | ((url: URL) => typeof defaultRefs)
   spansDelayMs?: number
   xrefDelayMs?: number | ((url: URL) => number)
   refsDelayMs?: number
@@ -163,7 +170,11 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           ? [hit('src/long.c', 500, 5, 'void deep(void) { }')]
           : query === 'include'
             ? [hit('src/include.c', 0, 10, '#include "defs.h"')]
-            : [hit('src/systemcalls.c', 3, 4, '    panic("x");')]
+            : query === 'late'
+              ? [hit('src/huge.c', 5200, 5, 'void late_marker(void) { }')]
+              : query === 'early'
+                ? [hit('src/huge.c', 100, 5, 'void early_marker(void) { }')]
+                : [hit('src/systemcalls.c', 3, 4, '    panic("x");')]
       await route.fulfill({
         json: {
           snapshot_id: SNAPSHOT,
@@ -187,11 +198,13 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             ? TWO
             : path === 'src/long.c'
               ? LONG
-              : path === 'src/include.c'
-                ? INCLUDE
-                : path === 'README.md'
-                  ? '# fixture\n'
-                  : SYSTEMCALLS
+              : path === 'src/huge.c'
+                ? HUGE
+                : path === 'src/include.c'
+                  ? INCLUDE
+                  : path === 'README.md'
+                    ? '# fixture\n'
+                    : SYSTEMCALLS
       const allLines = content.split('\n')
       const startLine = Number(url.searchParams.get('start_line') ?? '0')
       const requestedEnd = Number(url.searchParams.get('end_line') ?? String(allLines.length))
@@ -272,7 +285,8 @@ async function installMocks(page: Page, options: MockOptions = {}) {
     }
     if (p === '/api/v1/refs') {
       await delay(options.refsDelayMs ?? 0)
-      await route.fulfill({ json: options.refs ?? defaultRefs })
+      const data = typeof options.refs === 'function' ? options.refs(url) : options.refs ?? defaultRefs
+      await route.fulfill({ json: data })
       return
     }
     await route.fulfill({ status: 404, json: { error: `unmocked ${p}` } })
@@ -648,4 +662,232 @@ test('external symbols stay external and do not navigate', async ({ page }) => {
   await expect(page.locator('#xref')).toContainText('external')
   await expect(page.locator('.xref-ref').first()).toBeVisible()
   expect(fileRequests).toBe(0)
+})
+
+// A route registered after installMocks runs first (Playwright is LIFO);
+// fallback() forwards to the fixture handler. Gates are promises, not sleeps.
+async function gateFirstFile(page: Page, path: string) {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let held = false
+  await page.route('**/api/v1/file**', async (route) => {
+    const url = new URL(route.request().url())
+    if (!held && url.searchParams.get('path') === path) {
+      held = true
+      await gate
+    }
+    await route.fallback()
+  })
+  return release
+}
+
+test('slow file response cannot overwrite a newer search', async ({ page }) => {
+  await installMocks(page)
+  const releaseFile = await gateFirstFile(page, 'src/defs.c')
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  // The defs.c /file request is now pending; start an unrelated search.
+  await page.locator('#search').fill('deep')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toContainText('void deep')
+  releaseFile()
+  await page.waitForTimeout(500)
+  await expect(page.locator('.hit')).toContainText('void deep')
+  expect(new URL(page.url()).searchParams.get('q')).toBe('deep')
+  await expect(page.locator('#editor')).toBeHidden()
+})
+
+test('slow search response cannot overwrite a newer search', async ({ page }) => {
+  await installMocks(page)
+  let releaseSearch!: () => void
+  const gate = new Promise<void>((resolve) => {
+    releaseSearch = resolve
+  })
+  await page.route('**/api/v1/search**', async (route) => {
+    const query = new URL(route.request().url()).searchParams.get('q')
+    if (query === 'late') await gate
+    await route.fallback()
+  })
+  await openApp(page)
+  await page.locator('#search').fill('late')
+  await page.locator('#search').press('Enter')
+  await page.locator('#search').fill('deep')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toContainText('void deep')
+  releaseSearch()
+  await page.waitForTimeout(500)
+  await expect(page.locator('.hit')).toContainText('void deep')
+  expect(new URL(page.url()).searchParams.get('q')).toBe('deep')
+})
+
+test('slow include response cannot overwrite a newer same-file symbol xref', async ({ page }) => {
+  const includeSpans = {
+    ...defaultSpans,
+    path: 'src/include.c',
+    spans: [span('use', 1, 4, 'resolved', 30, 'definition')],
+    includes: [
+      {
+        start_line: 0,
+        start_character: 10,
+        end_line: 0,
+        end_character: 16,
+        target: 'defs.h',
+        quoted: true,
+      },
+    ],
+  }
+  const xrefFor = () => {
+    const response = structuredClone(defaultXref)
+    response.primary_symbol_id = 30
+    response.refs_for = 30
+    response.targets = [target(30, 'use', location('src/include.c', 1, 4))]
+    return response
+  }
+  await installMocks(page, {
+    spans: (url) =>
+      url.searchParams.get('path') === 'src/include.c'
+        ? includeSpans
+        : { ...defaultSpans, path: 'src/systemcalls.c', spans: [] },
+    xref: xrefFor,
+  })
+  let releaseInclude!: () => void
+  const gate = new Promise<void>((resolve) => {
+    releaseInclude = resolve
+  })
+  await page.route('**/api/v1/include**', async (route) => {
+    await gate
+    await route.fallback()
+  })
+  await openApp(page)
+  await page.locator('#search').fill('include')
+  await page.locator('#search').press('Enter')
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('include.c')
+  await page.locator('.xref-include').click()
+  await expect(page.locator('#xref')).toContainText('Resolving include')
+  await clickSymbol(page, 'use')
+  await expect(page.locator('#xref')).toContainText('use')
+  releaseInclude()
+  await page.waitForTimeout(500)
+  await expect(page.locator('#filebar')).toContainText('include.c')
+  await expect(page.locator('#xref')).toContainText('use')
+  await expect(page.locator('#xref')).not.toContainText('INCLUDE')
+})
+
+test('clicks on the old view during a pending file open are ignored', async ({ page }) => {
+  await installMocks(page)
+  const releaseFile = await gateFirstFile(page, 'src/defs.c')
+  await openPanicFile(page)
+  let xrefRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/xref?')) xrefRequests++
+  })
+  await clickSymbol(page, 'panic')
+  await page.waitForTimeout(100)
+  const before = xrefRequests
+  // The old file content is still visible, but currentPath is null while the
+  // new file is pending; clicks must not borrow the new request's identity.
+  await page
+    .locator('.cm-line')
+    .filter({ hasText: 'panic(' })
+    .first()
+    .click({ position: { x: 12, y: 5 } })
+  await page.waitForTimeout(300)
+  expect(xrefRequests).toBe(before)
+  releaseFile()
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+})
+
+test('stale slow /file cannot overwrite a newer window or refs in the same file', async ({
+  page,
+}) => {
+  const xrefFor = (url: URL) => {
+    const line = Number(url.searchParams.get('line'))
+    const early = line < 5000
+    const symbol = early ? 30 : 20
+    const response = structuredClone(defaultXref)
+    response.primary_symbol_id = symbol
+    response.refs_for = symbol
+    response.targets = [
+      target(
+        symbol,
+        early ? 'early_marker' : 'late_marker',
+        location('src/huge.c', line, 5),
+      ),
+    ]
+    return response
+  }
+  const refsFor = (url: URL) => {
+    const symbol = Number(url.searchParams.get('symbol_id'))
+    return {
+      ...structuredClone(defaultRefs),
+      references: [
+        {
+          ...defaultRefs.references[0],
+          path: symbol === 30 ? 'src/early_ref.c' : 'src/late_ref.c',
+        },
+      ],
+    }
+  }
+  await installMocks(page, { xref: xrefFor, refs: refsFor })
+  const releaseFile = await gateFirstFile(page, 'src/huge.c')
+
+  await openApp(page)
+  // A: deep link at line 5201; its first /file (0..5000) is gated.
+  await page.locator('#search').fill('late')
+  await page.locator('#search').press('Enter')
+  await page.locator('.hit').first().click()
+
+  // B: another deep link in the same file, window 0..5000. It commits while
+  // A is still pending, so the two final windows do not overlap.
+  await page.locator('#search').fill('early')
+  await page.locator('#search').press('Enter')
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6000')
+  await expect(page.locator('.xref-ref')).toContainText('src/early_ref.c')
+
+  releaseFile()
+  await page.waitForTimeout(800)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6000')
+  await expect(page.locator('.xref-ref')).toContainText('src/early_ref.c')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('101')
+})
+
+test('a failed file request reports an error instead of keeping stale content', async ({
+  page,
+}) => {
+  await installMocks(page)
+  await page.route('**/api/v1/file**', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('path') === 'src/broken.c') {
+      await route.fulfill({ status: 500, json: { error: 'boom' } })
+      return
+    }
+    await route.fallback()
+  })
+  await page.goto('./?path=src/broken.c')
+  await expect(page.locator('#results .error')).toContainText('boom')
+  await expect(page.locator('#editor')).toBeHidden()
+})
+
+test('back/forward during a pending file open restores the history entry', async ({ page }) => {
+  await installMocks(page)
+  const releaseFile = await gateFirstFile(page, 'src/two.c')
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+
+  await page.locator('.tree-dir', { hasText: 'src' }).click()
+  await page.locator('.tree-file', { hasText: 'two.c' }).click()
+  // two.c is pending; going back must win over its late /file response.
+  await page.goBack()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  releaseFile()
+  await page.waitForTimeout(500)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+
+  await page.goForward()
+  await expect(page.locator('#filebar')).toContainText('defs.c')
 })

@@ -204,6 +204,8 @@ interface UrlState {
 }
 
 let restoringHistory = false
+/** Makes overlapping popstate restores abort instead of clearing each other's flag. */
+let historyRestoreToken = 0
 
 function readUrlState(): UrlState {
   const params = new URLSearchParams(location.search)
@@ -248,9 +250,10 @@ let currentPath: string | null = null
 /** Absolute source line (0-based) of the first line in the editor. */
 let currentStartLine = 0
 let currentTotalLines = 0
-/** Bumped for every openFile; stale file/spans responses are dropped. */
-let requestEpoch = 0
-/** Bumped for every symbol click/navigation; stale xref/refs responses are dropped. */
+/** Bumped for every view intent: file, search, welcome, or history restore.
+ * Stale file/search responses must never commit UI or write a URL. */
+let viewEpoch = 0
+/** Bumped for every symbol/include/refs intent; stale detail responses are dropped. */
 let detailEpoch = 0
 type SpanState = 'unavailable' | 'partial' | 'complete'
 /** Complete blocks undecorated clicks; partial keeps the fallback. */
@@ -370,7 +373,7 @@ const view = new EditorView({
           void showXref(
             currentStartLine + line.number - 1,
             clickPos - line.from,
-            requestEpoch,
+            viewEpoch,
             true,
           )
           return false
@@ -418,6 +421,10 @@ function show(which: 'welcome' | 'results' | 'editor') {
 async function runSearch(q: string, record = true) {
   const query = q.trim()
   if (!query) return
+  const epoch = ++viewEpoch
+  // A search is a new view intent: any in-flight file or xref response from
+  // the previous view must not commit UI or rewrite the URL.
+  ++detailEpoch
   searchInput.value = query
   if (record) recordState({ q: query }, 'push')
   currentPath = null
@@ -429,8 +436,10 @@ async function runSearch(q: string, record = true) {
     const res = await api<SearchResponse>(
       `/api/v1/search?q=${qs(query)}&limit=500${snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''}`,
     )
+    if (epoch !== viewEpoch) return
     renderResults(res)
   } catch (e) {
+    if (epoch !== viewEpoch) return
     resultsEl.replaceChildren(el('div', 'error', String(e)))
   }
 }
@@ -489,7 +498,7 @@ function applySpanDecorations(
   epoch: number,
   truncated: boolean,
 ) {
-  if (epoch !== requestEpoch) return
+  if (epoch !== viewEpoch) return
   const doc = view.state.doc
   const marks: Array<{
     from: number
@@ -587,14 +596,14 @@ async function loadSpans(
       `/api/v1/xref/spans?path=${qs(path)}&start_line=${start}&end_line=${end}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== requestEpoch || currentPath !== path) return
+    if (epoch !== viewEpoch || currentPath !== path) return
     applySpanDecorations(res.spans, res.includes ?? [], start, epoch, res.truncated)
     if (res.truncated) {
       filebarEl.textContent += ' · symbols truncated'
     }
   } catch {
     // Decorations are an enhancement: keep the old click fallback usable.
-    if (epoch === requestEpoch) {
+    if (epoch === viewEpoch) {
       spanState = 'unavailable'
       view.dispatch({ effects: setXrefSpans.of(Decoration.none) })
     }
@@ -603,7 +612,10 @@ async function loadSpans(
 
 async function openInclude(target: string, line0: number, quoted: boolean) {
   if (!currentPath) return
-  const epoch = requestEpoch
+  const epoch = viewEpoch
+  // Include resolution is a detail intent: a later symbol click, include
+  // click, or navigation must invalidate this response.
+  const detail = ++detailEpoch
   xrefEl.replaceChildren(el('div', 'loading', 'Resolving include…'))
   xrefEl.scrollTop = 0
   try {
@@ -611,7 +623,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
       `/api/v1/include?path=${qs(currentPath)}&line=${line0}&target=${qs(target)}&quoted=${quoted ? 'true' : 'false'}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== requestEpoch) return
+    if (epoch !== viewEpoch || detail !== detailEpoch) return
     if (res.targets.length === 1) {
       await openFile(res.targets[0].path)
       return
@@ -632,13 +644,15 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
           el('span', 'xref-name', t.path),
           el('span', 'xref-target-loc', 'include target'),
         )
-        button.onclick = () => void openFile(t.path)
+        button.onclick = () => {
+          if (detail === detailEpoch) void openFile(t.path)
+        }
         head.appendChild(button)
       }
     }
     xrefEl.appendChild(head)
   } catch (e) {
-    if (epoch === requestEpoch) {
+    if (epoch === viewEpoch && detail === detailEpoch) {
       xrefEl.replaceChildren(el('div', 'error', String(e)))
     }
   }
@@ -665,7 +679,7 @@ async function openFile(
   targetChar?: number,
   opts: OpenFileOptions = {},
 ): Promise<OpenFileResult> {
-  const epoch = ++requestEpoch
+  const epoch = ++viewEpoch
   const detail = ++detailEpoch
   // Old content may still be on screen until the new file arrives; it must
   // not accept clicks that would use the new request's coordinates.
@@ -690,7 +704,7 @@ async function openFile(
       const start = Math.max(0, targetLine0 - WINDOW_BEFORE)
       res = await fetchFile(start, start + WINDOW_SIZE)
     }
-    if (epoch !== requestEpoch) return { status: 'superseded' }
+    if (epoch !== viewEpoch) return { status: 'superseded' }
     currentPath = path
     currentStartLine = res.start_line
     currentTotalLines = res.total_lines
@@ -702,13 +716,6 @@ async function openFile(
       changes: { from: 0, to: view.state.doc.length, insert: res.lines.join('\n') },
       effects: langCompartment.reconfigure(langExt(res.lang)),
     })
-    if (targetLine0 !== undefined) {
-      scrollToAbsolute(targetLine0)
-      if (targetChar !== undefined) {
-        void showXref(targetLine0, targetChar, epoch, false)
-      }
-    }
-    void loadSpans(path, res.start_line, res.end_line, epoch)
     if (opts.recordHistory !== false) {
       const urlChar = opts.recordChar ?? targetChar
       const state: UrlState = {
@@ -718,9 +725,16 @@ async function openFile(
       if (urlChar !== undefined) state.char = urlChar + 1
       recordState(state, 'push')
     }
+    if (targetLine0 !== undefined) {
+      scrollToAbsolute(targetLine0)
+      if (targetChar !== undefined) {
+        void showXref(targetLine0, targetChar, epoch, false)
+      }
+    }
+    void loadSpans(path, res.start_line, res.end_line, epoch)
     return { status: 'committed', fileEpoch: epoch, detailEpoch: detail }
   } catch (e) {
-    if (epoch !== requestEpoch) return { status: 'superseded' }
+    if (epoch !== viewEpoch) return { status: 'superseded' }
     resultsEl.replaceChildren(el('div', 'error', String(e)))
     show('results')
     return { status: 'failed' }
@@ -754,10 +768,10 @@ function clearXref() {
 async function showXref(
   line0: number,
   char0: number,
-  epoch = requestEpoch,
+  epoch = viewEpoch,
   autoNavigate = false,
 ) {
-  if (!currentPath || epoch !== requestEpoch) return
+  if (!currentPath || epoch !== viewEpoch) return
   const detail = ++detailEpoch
   xrefEl.replaceChildren(el('div', 'loading', 'Resolving…'))
   xrefEl.scrollTop = 0
@@ -766,7 +780,7 @@ async function showXref(
       `/api/v1/xref?path=${qs(currentPath)}&line=${line0}&character=${char0}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== requestEpoch || detail !== detailEpoch) return
+    if (epoch !== viewEpoch || detail !== detailEpoch) return
     const target = res.targets.find(
       (candidate) => candidate.symbol_id === res.primary_symbol_id,
     )
@@ -874,7 +888,7 @@ async function navigateToTarget(target: Target, title: string, detail: number) {
   if (opened.status !== 'committed') return
   if (
     currentPath !== loc.path ||
-    opened.fileEpoch !== requestEpoch ||
+    opened.fileEpoch !== viewEpoch ||
     opened.detailEpoch !== detailEpoch
   ) {
     return
@@ -1019,6 +1033,11 @@ async function loadTree(container: HTMLElement, path: string) {
 // ---------------------------------------------------------------------------
 
 async function applyUrlState(state = readUrlState()) {
+  const restore = ++historyRestoreToken
+  // History restoration is a view intent too: an in-flight file/search from
+  // the previous entry must not commit after the user goes back/forward.
+  ++viewEpoch
+  ++detailEpoch
   restoringHistory = true
   try {
     const q = state.q?.trim() ?? ''
@@ -1036,7 +1055,7 @@ async function applyUrlState(state = readUrlState()) {
       show('welcome')
     }
   } finally {
-    restoringHistory = false
+    if (restore === historyRestoreToken) restoringHistory = false
   }
 }
 
