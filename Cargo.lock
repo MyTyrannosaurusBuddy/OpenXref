@@ -1600,6 +1600,7 @@ dependencies = [
  "blake3",
  "http-body-util",
  "protobuf",
+ "rusqlite",
  "scip",
  "serde",
  "serde_json",

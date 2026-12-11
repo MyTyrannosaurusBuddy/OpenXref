@@ -350,6 +350,7 @@ mod tests {
             targets: vec![target(1), target(2)],
             via_ref: true,
             candidate_count: Some(2),
+            candidate_count_raw: Some(2),
             candidates_truncated: false,
         };
         assert_eq!(refs_symbol_id(&x), Some(2));
@@ -360,6 +361,7 @@ mod tests {
             targets: vec![target(1), target(2)],
             via_ref: true,
             candidate_count: Some(2),
+            candidate_count_raw: Some(2),
             candidates_truncated: false,
         };
         assert_eq!(refs_symbol_id(&ambiguous), None);

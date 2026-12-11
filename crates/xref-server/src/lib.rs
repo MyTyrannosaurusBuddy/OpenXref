@@ -463,13 +463,13 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         .into_iter()
         .filter_map(|inc| {
             let line_text = lines.get(inc.line.saturating_sub(1) as usize)?;
-            // `col` is the parser-recorded 1-based target byte column. Old
-            // snapshots used the directive column, so fall back to a bounded
-            // search when the stored column does not point at the target.
+            // Format 18 records the exact target column. If it does not point
+            // at the target, skip the decoration instead of `find`-ing the
+            // first arbitrary textual match.
             let recorded = inc.col.saturating_sub(1) as usize;
             let byte = match line_text.get(recorded..) {
                 Some(rest) if rest.starts_with(&inc.target) => recorded,
-                _ => line_text.find(&inc.target)?,
+                _ => return None,
             };
             let sc = line_text[..byte].encode_utf16().count() as u32;
             let ec = sc + inc.target.encode_utf16().count() as u32;
@@ -501,6 +501,7 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
                 "status": s.status,
                 "symbol_id": s.symbol_id,
                 "candidate_count": s.candidate_count,
+                "candidate_count_raw": s.candidate_count_raw,
                 "origins": s.origins,
                 "scheme": s.scheme,
                 "confidence": s.confidence.as_deref().map(current_confidence),
@@ -705,6 +706,7 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
         "refs_endpoint": "/api/v1/refs",
         "via_reference": x.via_ref,
         "candidate_count": x.candidate_count,
+        "candidate_count_raw": x.candidate_count_raw,
         "candidates_truncated": x.candidates_truncated,
     })))
 }

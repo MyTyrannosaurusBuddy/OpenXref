@@ -739,19 +739,27 @@ fn resolve_include_target(
 
     // 3. Basename match only for unqualified headers/modules.
     out.extend_from_slice(index.basename(base));
-    // Java dotted imports: match by trailing path components. Do not run the
-    // full-path dotted fallback for ordinary header/source names like foo.h.
+    // Java dotted imports: match by trailing path components. Use the
+    // `Foo.java`/`Foo.kt` basename buckets, then verify the complete dotted
+    // suffix; do not rescan every path for each import.
     if out.is_empty()
         && target.contains('.')
         && !target.contains('/')
         && !is_known_file_target(&target)
     {
         let as_path = target.replace('.', "/");
-        for (id, path) in index.all() {
-            if path.ends_with(&format!("{as_path}.java"))
-                || path.ends_with(&format!("{as_path}.kt"))
-            {
-                out.push(*id);
+        let leaf = target.rsplit('.').next().unwrap_or(&target);
+        for ext in [".java", ".kt"] {
+            let base = format!("{leaf}{ext}");
+            let suffix = format!("{as_path}{ext}");
+            for id in index.basename(&base) {
+                if index
+                    .path(*id)
+                    .map(|path| path.ends_with(&suffix))
+                    .unwrap_or(false)
+                {
+                    out.push(*id);
+                }
             }
         }
     }
@@ -1154,6 +1162,35 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_millis(500),
             "warm qualified lookup should not scan all paths: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn dotted_java_import_uses_basename_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::create(&dir.path().join("t.db")).unwrap();
+        let main = add_file(&mut s, "src/Main.java", 0);
+        for i in 0..2_000u32 {
+            add_file(&mut s, &format!("pkg{i}/Thing{i}.java"), i + 1);
+        }
+        add_file(&mut s, "com/example/Foo.java", 2_001);
+        add_file(&mut s, "com/example/Bar.kt", 2_002);
+
+        let res = resolve_include_paths(&s, main, "com.example.Foo", false).unwrap();
+        assert_eq!(res.paths, vec!["com/example/Foo.java"]);
+        let res = resolve_include_paths(&s, main, "com.example.Bar", false).unwrap();
+        assert_eq!(res.paths, vec!["com/example/Bar.kt"]);
+
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            let res = resolve_include_paths(&s, main, "com.example.Foo", false).unwrap();
+            assert_eq!(res.paths, vec!["com/example/Foo.java"]);
+        }
+        let elapsed = start.elapsed();
+        eprintln!("dotted include warm 100x = {elapsed:?} over 2002 files");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "dotted import must use the basename bucket: {elapsed:?}"
         );
     }
 }

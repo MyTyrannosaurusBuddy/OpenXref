@@ -183,6 +183,29 @@ async fn qualified_include_does_not_fall_back_to_basename() {
 }
 
 #[tokio::test]
+async fn inconsistent_include_column_is_skipped() {
+    let f = fixture(&[("a.c", "#include \"b.h\"\n"), ("b.h", "#pragma once\n")]);
+    let current = fs::read_to_string(f._idx.path().join("CURRENT")).unwrap();
+    let db = f
+        ._idx
+        .path()
+        .join("generations")
+        .join(current.trim())
+        .join("index.sqlite");
+    {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("UPDATE includes SET col=1", []).unwrap();
+    }
+    let (s, v) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=1",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["includes"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn include_decorations_use_the_recorded_target_offset() {
     let f = fixture(&[
         (

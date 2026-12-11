@@ -1365,6 +1365,7 @@ impl Store {
                         } else {
                             Some(d.symbol_ids.len() as u32)
                         },
+                        candidate_count_raw: None,
                         start_byte: key.0,
                         end_byte: key.1,
                         origins,
@@ -1421,6 +1422,7 @@ impl Store {
                         role: "reference".to_string(),
                         status: status.to_string(),
                         candidate_count,
+                        candidate_count_raw: r.candidate_count,
                         start_byte: key.0,
                         end_byte: key.1,
                         origins,
@@ -1761,6 +1763,7 @@ impl Store {
                 targets,
                 via_ref: false,
                 candidate_count: Some(count as u32),
+                candidate_count_raw: Some(count as u32),
                 candidates_truncated: false,
             });
         }
@@ -1773,6 +1776,7 @@ impl Store {
                 targets: Vec::new(),
                 via_ref: false,
                 candidate_count: None,
+                candidate_count_raw: None,
                 candidates_truncated: false,
             });
         }
@@ -1835,9 +1839,8 @@ impl Store {
             any_unsupported,
             !merged.is_empty(),
         );
-        let candidate_count = if refs.len() == 1 {
-            refs[0].candidate_count
-        } else if merged.is_empty() {
+        let candidate_count_raw = refs.iter().filter_map(|m| m.candidate_count).max();
+        let candidate_count = if merged.is_empty() {
             None
         } else {
             Some(merged.len() as u32)
@@ -1846,6 +1849,7 @@ impl Store {
             status: status.to_string(),
             primary_symbol_id,
             candidate_count,
+            candidate_count_raw,
             targets: merged,
             via_ref: true,
             candidates_truncated: truncated,
@@ -2554,6 +2558,8 @@ pub struct SpanAt {
     pub role: String,
     pub status: String,
     pub candidate_count: Option<u32>,
+    /// Raw per-ref count before the index-time cap; diagnostic only.
+    pub candidate_count_raw: Option<u32>,
     pub start_byte: u32,
     pub end_byte: u32,
     pub origins: Vec<String>,
@@ -2698,6 +2704,9 @@ pub struct XrefResult {
     pub targets: Vec<XrefTarget>,
     pub via_ref: bool,
     pub candidate_count: Option<u32>,
+    /// Raw per-reference candidate count before the index-time cap. Diagnostic
+    /// only; the public `candidate_count` is the stored/returned lower bound.
+    pub candidate_count_raw: Option<u32>,
     pub candidates_truncated: bool,
 }
 
@@ -3427,6 +3436,7 @@ mod tests {
         let fid = add_file(&mut s, "a.c");
         let a = add_symbol(&mut s, "c::a", "a", "function");
         let b = add_symbol(&mut s, "c::b", "b", "function");
+        let c = add_symbol(&mut s, "c::c", "c", "function");
         let ref_id = s
             .insert_ref(fid, 0, 1, 1, 1, 1, 2, "x", "call", None, STATUS_AMBIGUOUS)
             .unwrap();
@@ -3447,6 +3457,14 @@ mod tests {
                 candidate_count: None,
                 truncated: false,
             },
+            Resolution {
+                ref_id,
+                symbol_id: c,
+                rank: 2,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: None,
+                truncated: false,
+            },
         ])
         .unwrap();
 
@@ -3457,13 +3475,15 @@ mod tests {
             .find(|span| span.role == "reference")
             .unwrap();
         let point = s.xref_at(fid, 1, 1).unwrap();
-        assert_eq!(point.targets.len(), 2);
-        assert_eq!(span.candidate_count, Some(2));
+        assert_eq!(point.targets.len(), 3);
+        assert_eq!(span.candidate_count, Some(3));
         assert!(!span.candidates_truncated);
 
+        // Real shape: 5 candidates existed, only 3 were stored. Public count
+        // is the stored lower bound; the raw pre-truncation count is separate.
         s.conn
             .execute(
-                "UPDATE refs SET candidates_truncated=1 WHERE id=?1",
+                "UPDATE refs SET candidate_count=5, candidates_truncated=1 WHERE id=?1",
                 params![ref_id],
             )
             .unwrap();
@@ -3473,12 +3493,96 @@ mod tests {
             .iter()
             .find(|span| span.role == "reference")
             .unwrap();
+        let point = s.xref_at(fid, 1, 1).unwrap();
         assert!(span.candidates_truncated);
-        assert_eq!(
-            span.candidate_count,
-            Some(2),
-            "truncated count is an explicit lower bound"
-        );
+        assert_eq!(span.candidate_count, Some(3));
+        assert_eq!(span.candidate_count_raw, Some(5));
+        assert_eq!(point.candidate_count, Some(3));
+        assert_eq!(point.candidate_count_raw, Some(5));
+        assert!(point.candidates_truncated);
+    }
+
+    #[test]
+    fn spans_candidate_count_matches_point_across_origins_with_ranked_targets() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        let c = add_symbol(&mut s, "c::c", "c", "function");
+        let r1 = s
+            .insert_ref(fid, 0, 1, 1, 1, 1, 2, "x", "call", None, STATUS_AMBIGUOUS)
+            .unwrap();
+        let r2 = s
+            .insert_ref(fid, 0, 1, 1, 1, 1, 2, "x", "call", None, STATUS_AMBIGUOUS)
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-a' WHERE id=?1", params![r1])
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-b' WHERE id=?1", params![r2])
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO document_coverage(file_id,origin,state)
+                 VALUES(?1,'ctx-a','covered'),(?1,'ctx-b','covered')",
+                params![fid],
+            )
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: r1,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r1,
+                symbol_id: b,
+                rank: 1,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: None,
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r2,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r2,
+                symbol_id: c,
+                rank: 1,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: None,
+                truncated: false,
+            },
+        ])
+        .unwrap();
+
+        let point = s.xref_at(fid, 1, 1).unwrap();
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        let span = page
+            .spans
+            .iter()
+            .find(|span| span.role == "reference")
+            .unwrap();
+        assert_eq!(point.targets.len(), 3);
+        assert_eq!(span.candidate_count, Some(3));
+
+        let point_a = s.xref_at_with_origin(fid, 1, 1, Some("ctx-a")).unwrap();
+        let page_a = s.spans_in_file(fid, 0, 10, Some("ctx-a"), 100).unwrap();
+        let span_a = page_a
+            .spans
+            .iter()
+            .find(|span| span.role == "reference")
+            .unwrap();
+        assert_eq!(point_a.targets.len(), 2);
+        assert_eq!(span_a.candidate_count, Some(2));
     }
 
     #[test]
