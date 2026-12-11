@@ -185,6 +185,10 @@ impl BuildConfig {
 struct RunReader {
     r: std::io::BufReader<std::fs::File>,
     cur: Option<(u32, Vec<u32>, usize)>,
+    /// Reused record byte buffer (4 bytes per doc); avoids a second
+    /// allocation per record and keeps the old record from being held while
+    /// the next one is read.
+    buf: Vec<u8>,
 }
 
 impl RunReader {
@@ -192,16 +196,18 @@ impl RunReader {
         Ok(Self {
             r: std::io::BufReader::new(std::fs::File::open(path)?),
             cur: None,
+            buf: Vec::new(),
         })
     }
 
     fn advance(&mut self) -> std::io::Result<()> {
         use std::io::Read;
+        // Release the finished record before allocating the next docs vector.
+        self.cur = None;
         let mut head = [0u8; 8];
         match self.r.read_exact(&mut head) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                self.cur = None;
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -209,10 +215,10 @@ impl RunReader {
         let gram = u32::from_le_bytes(head[0..4].try_into().unwrap());
         let count = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
         let mut docs = vec![0u32; count];
-        let mut buf = vec![0u8; count * 4];
-        self.r.read_exact(&mut buf)?;
+        self.buf.resize(count * 4, 0);
+        self.r.read_exact(&mut self.buf[..count * 4])?;
         for (i, d) in docs.iter_mut().enumerate() {
-            *d = u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+            *d = u32::from_le_bytes(self.buf[i * 4..i * 4 + 4].try_into().unwrap());
         }
         self.cur = Some((gram, docs, 0));
         Ok(())
@@ -310,7 +316,7 @@ impl IndexBuilder {
                 let mut next = Vec::new();
                 for (i, group) in run_paths.chunks(cfg.merge_fanin).enumerate() {
                     let out = tmp_dir.join(format!("merge-{layer}-{i}.bin"));
-                    merge_runs_to_run(group, &out)?;
+                    merge_runs_to_run(group, &out, cfg.max_record_docs)?;
                     next.push(out);
                 }
                 run_paths = next;
@@ -511,7 +517,7 @@ impl BoundedIndexBuilder {
                 let mut next = Vec::new();
                 for (i, group) in runs.chunks(self.cfg.merge_fanin).enumerate() {
                     let out = self.tmp_dir.join(format!("red-{layer}-{i}.bin"));
-                    merge_runs_to_run(group, &out)?;
+                    merge_runs_to_run(group, &out, self.cfg.max_record_docs)?;
                     for p in group {
                         let _ = std::fs::remove_file(p);
                     }
@@ -663,8 +669,15 @@ impl Drop for BoundedIndexBuilder {
 }
 
 /// Merge `runs` into one sorted run file (used for layered reduction).
-fn merge_runs_to_run(runs: &[std::path::PathBuf], out: &std::path::Path) -> std::io::Result<()> {
+/// Records are re-chunked at `max_record_docs`: merging layers must never
+/// recombine a bounded spill record into one unbounded record.
+fn merge_runs_to_run(
+    runs: &[std::path::PathBuf],
+    out: &std::path::Path,
+    max_record_docs: usize,
+) -> std::io::Result<()> {
     use std::io::Write;
+    let max_record_docs = max_record_docs.max(1);
     let mut readers: Vec<RunReader> = runs
         .iter()
         .map(|p| RunReader::open(p))
@@ -681,17 +694,28 @@ fn merge_runs_to_run(runs: &[std::path::PathBuf], out: &std::path::Path) -> std:
             }
         }
         let Some(gram) = min_gram else { break };
-        w.write_all(&gram.to_le_bytes())?;
-        // The count precedes the docs in the run format: reserve it, stream
-        // the union doc by doc, then patch it in place.
-        use std::io::Seek;
-        let count_pos = w.stream_position()?;
-        w.write_all(&0u32.to_le_bytes())?;
-        let count = stream_gram_union(&mut readers, gram, |d| w.write_all(&d.to_le_bytes()))?;
-        let end = w.stream_position()?;
-        w.seek(std::io::SeekFrom::Start(count_pos))?;
-        w.write_all(&count.to_le_bytes())?;
-        w.seek(std::io::SeekFrom::Start(end))?;
+        // Stream the union in bounded chunks; each chunk becomes one record.
+        let mut chunk: Vec<u32> = Vec::with_capacity(max_record_docs.min(4096));
+        let write_chunk =
+            |w: &mut std::io::BufWriter<std::fs::File>, docs: &[u32]| -> std::io::Result<()> {
+                w.write_all(&gram.to_le_bytes())?;
+                w.write_all(&(docs.len() as u32).to_le_bytes())?;
+                for d in docs {
+                    w.write_all(&d.to_le_bytes())?;
+                }
+                Ok(())
+            };
+        stream_gram_union(&mut readers, gram, |d| {
+            chunk.push(d);
+            if chunk.len() == max_record_docs {
+                write_chunk(&mut w, &chunk)?;
+                chunk.clear();
+            }
+            Ok(())
+        })?;
+        if !chunk.is_empty() {
+            write_chunk(&mut w, &chunk)?;
+        }
     }
     w.flush()
 }
@@ -1385,6 +1409,68 @@ mod tests {
         let common = trigram_bytes("common_token")[0];
         let hits = idx.postings(common).unwrap();
         assert_eq!(hits.len(), 4000);
+    }
+
+    #[test]
+    fn layered_merge_rechunks_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = BuildConfig {
+            run_budget_bytes: 1,
+            merge_fanin: 2,
+            max_record_docs: 2,
+        };
+        let mut b = BoundedIndexBuilder::new(tmp.path().join("t"), cfg).unwrap();
+        // Four runs of five docs each: the shared trigram's union is 20 docs.
+        for chunk in (0..20u32).collect::<Vec<_>>().chunks(5) {
+            for d in chunk {
+                b.add_doc(*d, "common_token").unwrap();
+            }
+            b.spill().unwrap();
+        }
+        let runs = b.runs.clone();
+        assert!(
+            runs.len() >= 4,
+            "need several runs to merge, got {}",
+            runs.len()
+        );
+
+        let out = tmp.path().join("merged.bin");
+        merge_runs_to_run(&runs, &out, 2).unwrap();
+        let data = std::fs::read(&out).unwrap();
+        let mut pos = 0usize;
+        let mut records = 0usize;
+        let mut docs: Vec<(u32, u32)> = Vec::new();
+        while pos < data.len() {
+            assert!(pos + 8 <= data.len(), "truncated record header");
+            let gram = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            let count = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            assert!(
+                (1..=2).contains(&count),
+                "layered merge must re-chunk at max_record_docs, got {count}"
+            );
+            assert!(pos + count * 4 <= data.len(), "truncated record body");
+            for i in 0..count {
+                let d = u32::from_le_bytes(data[pos + i * 4..pos + i * 4 + 4].try_into().unwrap());
+                docs.push((gram, d));
+            }
+            pos += count * 4;
+            records += 1;
+        }
+        assert_eq!(pos, data.len(), "no trailing bytes");
+        assert!(
+            records >= 10,
+            "20 docs / 2 per record => >=10 records, got {records}"
+        );
+
+        // The shared trigram still carries every doc exactly once, in order.
+        let gram = docs[0].0;
+        let ids: Vec<u32> = docs
+            .iter()
+            .filter(|(g, _)| *g == gram)
+            .map(|(_, d)| *d)
+            .collect();
+        assert_eq!(ids, (0..20).collect::<Vec<_>>());
     }
 
     #[test]
