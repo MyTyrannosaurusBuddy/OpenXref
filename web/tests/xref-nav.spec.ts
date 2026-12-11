@@ -614,6 +614,25 @@ test('declaration location and primary identity choose the real definition', asy
   await expect(page.locator('#xref')).toContainText('right')
 })
 
+test('multiple definitions are an explicit choice, not an arbitrary jump', async ({ page }) => {
+  const xref = structuredClone(defaultXref)
+  xref.targets = [
+    {
+      ...target(1, 'panic', location('src/systemcalls.c', 0, 5), null),
+      definitions: [
+        location('src/defs.c', 0, 5),
+        location('src/two.c', 0, 5),
+      ],
+    },
+  ] as never
+  await installMocks(page, { xref })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#xref')).toContainText('choose a definition')
+  await expect(page.locator('#xref')).toContainText('defs.c')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+})
+
 test('external symbols stay external and do not navigate', async ({ page }) => {
   const xref = structuredClone(defaultXref)
   xref.targets = [target(1, 'external_panic', location('src/systemcalls.c', 0, 5), null)]

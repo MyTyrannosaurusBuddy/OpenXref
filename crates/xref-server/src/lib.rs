@@ -611,24 +611,27 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
             None => None,
         };
         // A target's representative location may be the declaration the user
-        // clicked. Keep that location for display, but separately expose the
-        // real definition so navigation does not bounce back to the header.
-        let definition = if t.location.is_some() {
-            searcher
-                .store()
-                .definition_for_symbol(t.symbol_id, p.origin.as_deref())?
-                .map(|d| -> Result<Value, ApiError> {
-                    let text = file_text(searcher, &mut cache, &d.path)?;
-                    let (sl, sc) = byte_to_utf16_position(text, d.start_byte as usize);
-                    let (el, ec) = byte_to_utf16_position(text, d.end_byte as usize);
-                    Ok(json!({
-                        "path": d.path,
-                        "start_byte": d.start_byte, "end_byte": d.end_byte,
-                        "start_line": sl, "start_character": sc,
-                        "end_line": el, "end_character": ec,
-                    }))
-                })
-                .transpose()?
+        // clicked. Keep that location for display, but expose every real
+        // definition location compatible with the target's evidence origins.
+        let mut definitions: Vec<Value> = Vec::new();
+        if t.location.is_some() {
+            for d in searcher.store().definitions_for_symbol(t.symbol_id, None)? {
+                if !t.origins.is_empty() && !t.origins.contains(&d.origin) {
+                    continue;
+                }
+                let text = file_text(searcher, &mut cache, &d.path)?;
+                let (sl, sc) = byte_to_utf16_position(text, d.start_byte as usize);
+                let (el, ec) = byte_to_utf16_position(text, d.end_byte as usize);
+                definitions.push(json!({
+                    "path": d.path,
+                    "start_byte": d.start_byte, "end_byte": d.end_byte,
+                    "start_line": sl, "start_character": sc,
+                    "end_line": el, "end_character": ec,
+                }));
+            }
+        }
+        let definition = if definitions.len() == 1 {
+            Some(definitions[0].clone())
         } else {
             None
         };
@@ -640,6 +643,7 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
             "scheme": t.scheme, "raw_symbol": t.raw_symbol,
             "location": location,
             "definition": definition,
+            "definitions": definitions,
             "via": t.via,
             "origins": t.origins,
         }));

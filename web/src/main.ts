@@ -62,6 +62,8 @@ interface Target {
   location: TargetLocation | null
   /** Real definition, separate from a clicked declaration location. */
   definition: TargetLocation | null
+  /** All definitions compatible with the target's evidence origins. */
+  definitions?: TargetLocation[]
   /** Set when an L1 target was promoted to its proven SCIP alias. */
   via?: string | null
   /** Contexts supporting this target (ref origins / definition origins). */
@@ -773,7 +775,7 @@ async function showXref(
       res.status === 'resolved' &&
       res.primary_symbol_id != null &&
       target &&
-      (target.definition ?? target.location) != null
+      target.definition != null
     ) {
       await navigateToTarget(target, `${target.kind} ${target.name}`, detail)
       return
@@ -796,7 +798,7 @@ function renderDefinitionHead(target: Target, title: string, detail: number) {
     (target.confidence === 'exact' ? ' · exact' : ' · heuristic')
   head.appendChild(status)
   head.appendChild(el('div', 'xref-name', title || `${target.kind} ${target.name}`))
-  const location = target.definition ?? target.location
+  const location = target.definition
   if (location) {
     const loc = el(
       'button',
@@ -809,9 +811,47 @@ function renderDefinitionHead(target: Target, title: string, detail: number) {
   xrefEl.appendChild(head)
 }
 
+function renderDefinitionChoices(target: Target, title: string, detail: number) {
+  xrefEl.replaceChildren()
+  xrefEl.scrollTop = 0
+  const head = el('div', 'xref-def')
+  const status = el('div', 'xref-status status-resolved')
+  status.textContent = 'RESOLVED · choose a definition'
+  head.appendChild(status)
+  head.appendChild(el('div', 'xref-name', title || `${target.kind} ${target.name}`))
+  for (const definition of target.definitions ?? []) {
+    const button = el('button', 'xref-target')
+    button.append(
+      el('span', 'xref-name', definition.path),
+      el(
+        'span',
+        'xref-target-loc',
+        `${definition.start_line + 1}:${definition.start_character + 1}`,
+      ),
+    )
+    button.onclick = () => {
+      void (async () => {
+        const opened = await openFile(definition.path, definition.start_line, undefined, {
+          recordChar: definition.start_character,
+        })
+        if (opened.status === 'committed') {
+          void loadRefs(target.symbol_id, title, opened.detailEpoch)
+        }
+      })()
+    }
+    head.appendChild(button)
+  }
+  xrefEl.appendChild(head)
+}
+
 async function navigateToTarget(target: Target, title: string, detail: number) {
-  if (detail !== detailEpoch || !target.location) return
-  const loc = target.definition ?? target.location
+  if (detail !== detailEpoch || !target.definition) {
+    if (detail === detailEpoch && (target.definitions?.length ?? 0) > 1) {
+      renderDefinitionChoices(target, title, detail)
+    }
+    return
+  }
+  const loc = target.definition
   const rel1 = loc.start_line - currentStartLine + 1
   if (
     currentPath === loc.path &&
@@ -876,8 +916,12 @@ function renderXref(res: XrefResponse, detail: number) {
       )
       const label = `${t.kind} ${t.name}`
       b.onclick = () => {
-        if (t.location) void navigateToTarget(t, label, detail)
-        else void loadRefs(t.symbol_id, label, detail)
+        if (t.definition) void navigateToTarget(t, label, detail)
+        else if ((t.definitions?.length ?? 0) > 1) {
+          renderDefinitionChoices(t, label, detail)
+        } else {
+          void loadRefs(t.symbol_id, label, detail)
+        }
       }
       head.appendChild(b)
     }
@@ -888,8 +932,12 @@ function renderXref(res: XrefResponse, detail: number) {
   const t =
     res.targets.find((candidate) => candidate.symbol_id === res.primary_symbol_id) ??
     res.targets[0]
+  if ((t.definitions?.length ?? 0) > 1) {
+    renderDefinitionChoices(t, `${t.kind} ${t.name}`, detail)
+    return
+  }
   head.append(el('div', 'xref-name', `${t.kind} ${t.name}`))
-  const targetLocation = t.definition ?? t.location
+  const targetLocation = t.definition
   if (targetLocation) {
     const loc = el('button', 'xref-loc', `${targetLocation.path}:${targetLocation.start_line + 1}:${targetLocation.start_character + 1}`)
     loc.onclick = () => void navigateToTarget(t, `${t.kind} ${t.name}`, detail)

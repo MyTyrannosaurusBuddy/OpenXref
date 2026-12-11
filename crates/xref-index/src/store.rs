@@ -1349,37 +1349,66 @@ impl Store {
         Ok((files as u64, symbols as u64, refs as u64))
     }
 
-    /// The real definition location for one logical symbol identity, if any.
-    /// Declarations are intentionally not used as a fallback here: callers
-    /// that want a fallback still have the occurrence location.
+    /// All real definition locations for one logical identity. The API must
+    /// not silently choose the first location when multiple origins disagree.
+    pub fn definitions_for_symbol(
+        &self,
+        symbol_id: i64,
+        origin: Option<&str>,
+    ) -> Result<Vec<DefinitionLoc>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, l.line, l.col, l.end_line, l.end_col,
+                    l.start_byte, l.end_byte, l.origin
+             FROM symbol_locations l JOIN files f ON f.id=l.file_id
+             WHERE l.symbol_id=?1 AND l.role='definition'
+               AND (?2 IS NULL OR l.origin=?2)
+             ORDER BY l.start_byte, l.id",
+        )?;
+        let rows = stmt.query_map(params![symbol_id, origin], |r| {
+            Ok(DefinitionLoc {
+                path: r.get(0)?,
+                line: r.get(1)?,
+                col: r.get(2)?,
+                end_line: r.get(3)?,
+                end_col: r.get(4)?,
+                start_byte: r.get(5)?,
+                end_byte: r.get(6)?,
+                origin: r.get(7)?,
+            })
+        })?;
+        let mut out: Vec<DefinitionLoc> = Vec::new();
+        let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
+        for row in rows {
+            let row = row?;
+            if !seen.insert((row.path.clone(), row.start_byte, row.end_byte)) {
+                continue;
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// The unique definition location, or None when there are zero/multiple.
+    /// Kept for callers that explicitly want a single navigation target.
     pub fn definition_for_symbol(
         &self,
         symbol_id: i64,
         origin: Option<&str>,
     ) -> Result<Option<XrefLocSpan>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT f.path, l.line, l.col, l.end_line, l.end_col,
-                        l.start_byte, l.end_byte
-                 FROM symbol_locations l JOIN files f ON f.id=l.file_id
-                 WHERE l.symbol_id=?1 AND l.role='definition'
-                   AND (?2 IS NULL OR l.origin=?2)
-                 ORDER BY l.id LIMIT 1",
-                params![symbol_id, origin],
-                |r| {
-                    Ok(XrefLocSpan {
-                        path: r.get(0)?,
-                        line: r.get(1)?,
-                        col: r.get(2)?,
-                        end_line: r.get(3)?,
-                        end_col: r.get(4)?,
-                        start_byte: r.get(5)?,
-                        end_byte: r.get(6)?,
-                    })
-                },
-            )
-            .optional()?)
+        let mut defs = self.definitions_for_symbol(symbol_id, origin)?;
+        if defs.len() != 1 {
+            return Ok(None);
+        }
+        let d = defs.remove(0);
+        Ok(Some(XrefLocSpan {
+            path: d.path,
+            line: d.line,
+            col: d.col,
+            end_line: d.end_line,
+            end_col: d.end_col,
+            start_byte: d.start_byte,
+            end_byte: d.end_byte,
+        }))
     }
 
     /// Resolve the cursor position to a four-state status plus ranked
@@ -2164,6 +2193,18 @@ pub struct RefAt {
 
 /// One clickable symbol or reference span for the code viewer.
 #[derive(Debug, Clone)]
+pub struct DefinitionLoc {
+    pub path: String,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub origin: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct IncludeAt {
     pub target: String,
     pub quoted: bool,
@@ -2750,6 +2791,10 @@ mod tests {
                 .unwrap()
                 .line,
             5
+        );
+        assert!(
+            s.definition_for_symbol(scoped, None).unwrap().is_none(),
+            "multiple definitions must not silently choose the first"
         );
     }
 
