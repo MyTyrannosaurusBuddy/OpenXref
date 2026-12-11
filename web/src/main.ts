@@ -1,7 +1,7 @@
 import { EditorView, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, keymap, Decoration, type DecorationSet } from '@codemirror/view'
 import { Compartment, EditorState, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state'
 import { defaultKeymap } from '@codemirror/commands'
-import { oneDark } from '@codemirror/theme-one-dark'
+import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { cpp } from '@codemirror/lang-cpp'
 import { java } from '@codemirror/lang-java'
 import { python } from '@codemirror/lang-python'
@@ -249,7 +249,22 @@ const view = new EditorView({
       EditorState.readOnly.of(true),
       EditorView.editable.of(false),
       keymap.of(defaultKeymap),
-      oneDark,
+      syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+      EditorView.theme({
+        '&': { color: '#1f2328', backgroundColor: '#ffffff' },
+        '.cm-content': { caretColor: '#1f2328' },
+        '.cm-scroller': { color: '#1f2328' },
+        '.cm-gutters': {
+          backgroundColor: '#f6f8fa',
+          color: '#6e7781',
+          borderRight: '1px solid #d0d7de',
+        },
+        '.cm-activeLine': { backgroundColor: '#f0f3f6' },
+        '.cm-activeLineGutter': { backgroundColor: '#e6ebf0' },
+        '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection':
+          { backgroundColor: '#b6d7ff !important', color: '#1f2328 !important' },
+        '.cm-cursor': { borderLeftColor: '#1f2328' },
+      }),
       langCompartment.of([]),
       xrefSpansField,
       EditorView.domEventHandlers({

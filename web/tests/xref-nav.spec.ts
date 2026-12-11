@@ -289,6 +289,22 @@ test('clickable symbols navigate to definition and references', async ({ page })
   await expect(page.locator('.xref-ref').first()).toBeVisible()
 })
 
+test('light theme keeps selection and symbols visible', async ({ page }) => {
+  await installMocks(page)
+  await openPanicFile(page)
+  expect(await page.evaluate(() => getComputedStyle(document.body).backgroundColor)).toBe(
+    'rgb(246, 248, 250)',
+  )
+  expect(
+    await page.evaluate(() => getComputedStyle(document.querySelector('.cm-editor')!).backgroundColor),
+  ).toBe('rgb(255, 255, 255)')
+  expect(
+    await page.evaluate(() =>
+      getComputedStyle(document.documentElement).getPropertyValue('--selection').trim(),
+    ),
+  ).toBe('#b6d7ff')
+})
+
 test('source viewer is read-only but remains selectable', async ({ page }) => {
   await installMocks(page)
   await openPanicFile(page)
