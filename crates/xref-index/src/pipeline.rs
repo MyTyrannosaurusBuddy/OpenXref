@@ -1504,4 +1504,3 @@ mod tests {
         assert_eq!(size as u64, content.len() as u64);
     }
 }
-

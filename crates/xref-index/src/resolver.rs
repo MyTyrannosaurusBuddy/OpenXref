@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::Result;
 
-use crate::store::{Resolution, Store, STATUS_AMBIGUOUS, STATUS_RESOLVED};
+use crate::store::{RefRow, Resolution, Store, STATUS_AMBIGUOUS, STATUS_RESOLVED};
 
 #[derive(Debug, Default, Clone)]
 pub struct ResolveReport {
@@ -34,6 +34,7 @@ struct SymbolMeta {
     container: Option<String>,
     is_local: bool,
     scope: Option<String>,
+    file_id: i64,
 }
 
 /// Maximum include-graph depth for reachability.
@@ -146,6 +147,7 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             container: c.container.clone(),
             is_local: c.is_local,
             scope: c.scope.clone(),
+            file_id: c.file_id,
         });
         by_file
             .entry(c.file_id)
@@ -240,6 +242,9 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
                 .or_insert_with(|| reachable_files(r.file_id, &include_map));
 
             // Short-circuiting evidence search: strongest evidence first.
+            // Every layer is filtered for lexical visibility BEFORE deciding
+            // it found nothing, so an invisible local never hides a weaker
+            // but visible layer.
             let mut scored: Vec<(i32, u32, i64)> = Vec::new();
             // 1a. Same file and same full enclosing scope: shadowing wins.
             if let Some(enc) = &r.enclosing_key {
@@ -252,14 +257,17 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
                     }
                 }
             }
+            retain_visible(&mut scored, r, &meta_of);
             // 1b. Same file.
             if scored.is_empty() {
                 collect_from_file(&mut scored, &by_file, r.file_id, &r.name, r.line, 101);
+                retain_visible(&mut scored, r, &meta_of);
             }
             if scored.is_empty() {
                 for fid in reachable.iter() {
                     collect_from_file(&mut scored, &by_file, *fid, &r.name, r.line, 51);
                 }
+                retain_visible(&mut scored, r, &meta_of);
             }
             if scored.is_empty() {
                 if let Some(ids) = dir_of.get(&r.file_id).and_then(|d| by_dir.get(d)) {
@@ -274,6 +282,7 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
                             .map(|m| m.container.is_none())
                             .unwrap_or(true)
                     });
+                    retain_visible(&mut scored, r, &meta_of);
                 }
             }
             if scored.is_empty() && unique_names.contains(r.name.as_str()) {
@@ -297,16 +306,6 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
                 report.unresolved += 1;
                 continue;
             }
-            // Uniform lexical-visibility rule: a local symbol only participates in
-            // the exact named scope that contains it. Prefix matching would make an
-            // outer function's local visible inside a nested one, which is wrong
-            // for C/C++ and not modeled for Python closures / Java captures yet.
-            scored.retain(|c| {
-                if !meta_of.get(&c.2).map(|m| m.is_local).unwrap_or(false) {
-                    return true;
-                }
-                meta_of.get(&c.2).and_then(|m| m.scope.as_deref()) == r.enclosing_key.as_deref()
-            });
             if scored.is_empty() {
                 report.unresolved += 1;
                 continue;
@@ -375,6 +374,27 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     }
     mark!("apply", t_apply);
     Ok(report)
+}
+
+/// Drop candidates that are not lexically visible from the reference.
+///
+/// A function-local symbol is visible only in its own file and its exact
+/// named scope: matching the scope string alone would let a same-named local
+/// from another file pass (scope paths do not include the file). Prefix
+/// matching is deliberately not used: an outer function's local is not
+/// visible inside a nested one (C/C++), and Python closures / Java captures
+/// are not modeled.
+fn retain_visible(
+    scored: &mut Vec<(i32, u32, i64)>,
+    r: &RefRow,
+    meta_of: &HashMap<i64, SymbolMeta>,
+) {
+    scored.retain(|c| {
+        let Some(m) = meta_of.get(&c.2) else {
+            return true;
+        };
+        !m.is_local || (m.file_id == r.file_id && m.scope.as_deref() == r.enclosing_key.as_deref())
+    });
 }
 
 /// Push all symbols named `name` defined in `file_id`, scored at `base`.
@@ -812,6 +832,125 @@ mod tests {
         assert!(!params_compatible(None, None));
         assert!(!params_compatible(Some("(int)"), None));
         assert!(!params_compatible(None, Some("(int)")));
+    }
+
+    #[test]
+    fn local_shadow_does_not_hide_include_evidence() {
+        let (_d, mut s, main, util_h, _other) = setup();
+        // extern int count; in util.h (module-level declaration).
+        let global = s
+            .upsert_symbol(
+                "l1",
+                "c::util.h::count",
+                None,
+                "c",
+                "count",
+                "variable",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "tree-sitter",
+            )
+            .unwrap();
+        s.insert_symbol_location(global, util_h, 0, 6, 2, 5, 2, 11, "declaration")
+            .unwrap();
+        // int count; local to foo() in main.c: not visible from bar().
+        let foo_scope = xref_parse::parsed::encode_scope(&["foo".to_string()]);
+        let local = s
+            .upsert_symbol(
+                "l1",
+                "c::main.c::foo::count",
+                None,
+                "c",
+                "count",
+                "variable",
+                Some("foo"),
+                None,
+                None,
+                Some(&foo_scope),
+                true,
+                "tree-sitter",
+            )
+            .unwrap();
+        s.insert_symbol_location(local, main, 10, 15, 3, 5, 3, 10, "definition")
+            .unwrap();
+        s.insert_include(main, "util.h", true, "include", 1, 10)
+            .unwrap();
+        // bar() uses count: the invisible local must not short-circuit the
+        // include layer.
+        let bar_scope = xref_parse::parsed::encode_scope(&["bar".to_string()]);
+        s.insert_ref(
+            main,
+            30,
+            35,
+            5,
+            3,
+            5,
+            8,
+            "count",
+            "use",
+            Some(&bar_scope),
+            "unresolved",
+        )
+        .unwrap();
+        resolve(&mut s).unwrap();
+        let x = s.xref_at(main, 5, 3).unwrap();
+        assert_eq!(x.status, STATUS_RESOLVED);
+        assert_eq!(
+            x.targets[0].location.as_ref().map(|l| l.path.as_str()),
+            Some("src/util.h")
+        );
+    }
+
+    #[test]
+    fn cross_file_local_with_same_scope_is_not_visible() {
+        let (_d, mut s, main, _util, other) = setup();
+        // foo() in other/thing.c has a local count; main.c includes it.
+        let foo_scope = xref_parse::parsed::encode_scope(&["foo".to_string()]);
+        let foreign = s
+            .upsert_symbol(
+                "l1",
+                "c::thing.c::foo::count",
+                None,
+                "c",
+                "count",
+                "variable",
+                Some("foo"),
+                None,
+                None,
+                Some(&foo_scope),
+                true,
+                "tree-sitter",
+            )
+            .unwrap();
+        s.insert_symbol_location(foreign, other, 10, 15, 3, 5, 3, 10, "definition")
+            .unwrap();
+        s.insert_include(main, "thing.c", true, "include", 1, 10)
+            .unwrap();
+        // A reference inside foo() of main.c: same scope name, other file.
+        s.insert_ref(
+            main,
+            30,
+            35,
+            5,
+            3,
+            5,
+            8,
+            "count",
+            "use",
+            Some(&foo_scope),
+            "unresolved",
+        )
+        .unwrap();
+        resolve(&mut s).unwrap();
+        let x = s.xref_at(main, 5, 3).unwrap();
+        assert_ne!(
+            x.status, STATUS_RESOLVED,
+            "a local from another file must not match by scope name alone"
+        );
+        assert_eq!(x.status, crate::store::STATUS_UNRESOLVED);
     }
 
     #[test]
