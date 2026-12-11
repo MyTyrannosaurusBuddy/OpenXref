@@ -1482,6 +1482,74 @@ fn corrupt_parent_content_range_fails_the_build() {
 }
 
 #[test]
+fn scip_local_keys_do_not_collide_across_project_roots() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    // Same relative path under two project roots; both files are indexed.
+    write(root.path(), "proj1/src/a.c", "int one;\n");
+    write(root.path(), "proj2/src/a.c", "int two;\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let import = |project: &str| {
+        let doc = Document {
+            relative_path: "src/a.c".into(),
+            position_encoding: EnumOrUnknown::new(
+                PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+            ),
+            occurrences: vec![Occurrence {
+                range: vec![0, 0, 0, 5],
+                symbol: "local 1".into(),
+                symbol_roles: 8,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let index = Index {
+            metadata: Some(Metadata {
+                project_root: format!("file://{}", root.path().join(project).display()),
+                ..Default::default()
+            })
+            .into(),
+            documents: vec![doc],
+            ..Default::default()
+        };
+        let scip_path = root.path().join(format!("{project}.scip"));
+        fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path,
+            origin: format!("scip:{project}"),
+            strict: true,
+            trusted: false,
+        })
+        .unwrap()
+    };
+    let first = import("proj1");
+    assert_eq!(first.covered, 1);
+    let second = import("proj2");
+    assert_eq!(second.covered, 1);
+
+    // The local symbol from each project keeps its own mapped path.
+    let gen_dir = idx.path().join("generations").join(&second.generation);
+    let db = rusqlite::Connection::open(gen_dir.join("index.sqlite")).unwrap();
+    let keys: Vec<String> = db
+        .prepare("SELECT key FROM symbols WHERE scheme='scip' AND key LIKE 'scip|%|local 1' ORDER BY key")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        keys,
+        vec!["scip|proj1/src/a.c|local 1", "scip|proj2/src/a.c|local 1"]
+    );
+}
+
+#[test]
 fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     use protobuf::EnumOrUnknown;
     use protobuf::Message;
