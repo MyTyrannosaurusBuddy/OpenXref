@@ -168,7 +168,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     // range is reused: if docids.sqlite is missing or disagrees, old postings
     // would point at different files. Discard the parent entirely then.
     if let Some(p) = &parent {
-        let mut alloc = DocIdAllocator::open(&opts.out_dir)?;
+        let alloc = DocIdAllocator::open(&opts.out_dir)?;
         let present: HashSet<String> = discovered
             .iter()
             .filter_map(|abs| xref_core::path::normalize_path(&root, abs))
@@ -1504,3 +1504,4 @@ mod tests {
         assert_eq!(size as u64, content.len() as u64);
     }
 }
+
