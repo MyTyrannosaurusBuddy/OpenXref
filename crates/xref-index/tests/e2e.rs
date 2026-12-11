@@ -2552,6 +2552,162 @@ fn scip_reimport_replaces_the_origin_document_set() {
 }
 
 #[test]
+fn external_only_import_order_preserves_materialized_identity() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding, SymbolInformation};
+
+    let key = "cxx . b/ K#";
+    let metadata = |root: &Path| {
+        Some(Metadata {
+            project_root: format!("file://{}", root.display()),
+            ..Default::default()
+        })
+        .into()
+    };
+    let doc = |relative: &str, start: i32, roles: i32| Document {
+        relative_path: relative.into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, start, 0, start + 1],
+            symbol: key.into(),
+            symbol_roles: roles,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let external_index = |root: &Path| Index {
+        metadata: metadata(root),
+        documents: vec![],
+        external_symbols: vec![SymbolInformation {
+            symbol: key.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let real_index = |root: &Path| Index {
+        metadata: metadata(root),
+        documents: vec![doc("def_b.c", 4, 1), doc("use_b.c", 25, 8)],
+        external_symbols: vec![],
+        ..Default::default()
+    };
+
+    let setup = || {
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        write(root.path(), "def_b.c", "int K(void) { return 0; }\n");
+        write(root.path(), "use_b.c", "int use_b(void) { return K(); }\n");
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let ext = root.path().join("ext.scip");
+        fs::write(&ext, external_index(root.path()).write_to_bytes().unwrap()).unwrap();
+        let real = root.path().join("real.scip");
+        fs::write(&real, real_index(root.path()).write_to_bytes().unwrap()).unwrap();
+        (root, idx, ext, real)
+    };
+    let import = |idx: &Path, scip: &Path, origin: &str| {
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.to_path_buf(),
+            scip_path: scip.to_path_buf(),
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+    };
+    let state = |root: &Path, idx: &Path| {
+        let s = Searcher::open(root, idx).unwrap();
+        let (id, name, kind, container): (i64, String, String, Option<String>) = s
+            .store()
+            .conn()
+            .query_row(
+                "SELECT id,name,kind,container FROM symbols
+                 WHERE scheme='scip' AND key=?1",
+                rusqlite::params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        let location: (String, u32, u32) = s
+            .store()
+            .conn()
+            .query_row(
+                "SELECT f.path,l.line,l.col FROM symbol_locations l
+                 JOIN files f ON f.id=l.file_id
+                 WHERE l.symbol_id=?1 ORDER BY f.path,l.line,l.col LIMIT 1",
+                rusqlite::params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let mut stmt = s
+            .store()
+            .conn()
+            .prepare(
+                "SELECT f.path,r.line,r.col FROM ref_targets t
+                 JOIN refs r ON r.id=t.ref_id JOIN files f ON f.id=r.file_id
+                 WHERE t.symbol_id=?1 ORDER BY f.path,r.line,r.col",
+            )
+            .unwrap();
+        let refs: Vec<(String, u32, u32)> = stmt
+            .query_map(rusqlite::params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let confidence: String = s
+            .store()
+            .conn()
+            .query_row(
+                "SELECT confidence FROM symbols WHERE id=?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (name, kind, container, location, refs, confidence)
+    };
+
+    let (root1, idx1, ext1, real1) = setup();
+    import(idx1.path(), &ext1, "A").unwrap();
+    import(idx1.path(), &real1, "B").unwrap();
+    let forward = state(root1.path(), idx1.path());
+
+    let (root2, idx2, ext2, real2) = setup();
+    import(idx2.path(), &real2, "B").unwrap();
+    import(idx2.path(), &ext2, "A").unwrap();
+    let reverse = state(root2.path(), idx2.path());
+    assert_eq!(
+        forward, reverse,
+        "import order must not change final evidence"
+    );
+
+    // A real descriptor conflict across origins still fails and publishes
+    // nothing, even though external placeholders may materialize.
+    let before = fs::read_to_string(idx1.path().join("CURRENT")).unwrap();
+    let db = idx1
+        .path()
+        .join("generations")
+        .join(before.trim())
+        .join("index.sqlite");
+    {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(
+            "UPDATE symbols SET name='corrupt' WHERE scheme='scip' AND key=?1",
+            rusqlite::params![key],
+        )
+        .unwrap();
+    }
+    let err = match import(idx1.path(), &real1, "C") {
+        Ok(_) => panic!("expected metadata conflict"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("metadata conflict"), "unexpected error: {err}");
+    assert_eq!(
+        fs::read_to_string(idx1.path().join("CURRENT")).unwrap(),
+        before,
+        "failed import must not publish"
+    );
+}
+
+#[test]
 fn scip_reimport_replaces_stale_descriptors_before_conflict_check() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
