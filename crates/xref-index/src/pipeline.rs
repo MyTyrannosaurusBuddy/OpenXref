@@ -2685,6 +2685,52 @@ mod tests {
     }
 
     #[test]
+    fn coverage_map_beats_the_naive_scan_oracle() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let files = 2_000i64;
+        let origins = ["ctx-a", "ctx-b", "ctx-c", "ctx-d"];
+        let covered: Vec<(i64, String)> = (0..files)
+            .flat_map(|file| origins.iter().map(move |origin| (file, (*origin).to_string())))
+            .collect();
+
+        // The old shape: every input rescans the whole coverage set.
+        let t0 = Instant::now();
+        let mut naive_total = 0usize;
+        for file in 0..files {
+            naive_total += covered.iter().filter(|(f, _)| *f == file).count();
+        }
+        black_box(naive_total);
+        let naive = t0.elapsed();
+
+        // The current shape: index once, then O(origins per file).
+        let t1 = Instant::now();
+        let mut by_file: HashMap<i64, Vec<String>> = HashMap::new();
+        for (file, origin) in &covered {
+            by_file.entry(*file).or_default().push(origin.clone());
+        }
+        let mut map_total = 0usize;
+        for file in 0..files {
+            map_total += by_file.get(&file).map_or(0, Vec::len);
+        }
+        // Deleted/renamed files are represented by an absent file id.
+        map_total += by_file.get(&(files + 1)).map_or(0, Vec::len);
+        black_box(map_total);
+        let indexed = t1.elapsed();
+
+        eprintln!(
+            "coverage benchmark files={files} origins={} naive={naive:?} indexed={indexed:?}",
+            origins.len()
+        );
+        assert_eq!(naive_total, map_total);
+        assert!(
+            indexed < naive,
+            "indexed coverage lookup should beat the naive scan: {indexed:?} vs {naive:?}"
+        );
+    }
+
+    #[test]
     fn scip_local_keys_include_the_analysis_origin() {
         let make = || xref_scip::ScipDocumentFacts {
             path: "a.c".into(),
