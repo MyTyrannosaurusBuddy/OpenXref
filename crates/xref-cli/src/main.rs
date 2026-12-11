@@ -9,6 +9,16 @@ use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::Searcher;
 use xref_search::parse_query;
 
+/// Refs must use the explicit primary identity. Ambiguous views have no
+/// single primary and therefore no reference list.
+fn refs_symbol_id(x: &xref_index::store::XrefResult) -> Option<i64> {
+    if x.status == "resolved" {
+        x.primary_symbol_id
+    } else {
+        None
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "xref",
@@ -186,11 +196,11 @@ fn main() -> Result<()> {
                     ),
                 }
             }
-            if x.status == "resolved" {
-                let page = match x.targets.first() {
-                    Some(t) => s.store().refs_for_symbol_page(t.symbol_id, 51, 0)?,
-                    None => Vec::new(),
-                };
+            if let Some(primary) = refs_symbol_id(&x) {
+                // Refs belong to the explicit primary, never targets[0]:
+                // target order is display order, not semantic order.
+                let page = s.store().refs_for_symbol_page(primary, 51, 0)?;
+                println!("primary: {primary}");
                 let more = page.len() > 50;
                 let shown: Vec<_> = page.into_iter().take(50).collect();
                 println!(
@@ -274,4 +284,49 @@ fn main() -> Result<()> {
 fn resolve_root(root: Option<PathBuf>, index: &Path) -> PathBuf {
     root.or_else(|| xref_server::manifest_root(index))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refs_symbol_id;
+    use xref_index::store::{XrefResult, XrefTarget};
+
+    fn target(id: i64) -> XrefTarget {
+        XrefTarget {
+            symbol_id: id,
+            rank: 0,
+            confidence: "heuristic".into(),
+            name: format!("t{id}"),
+            kind: "function".into(),
+            scheme: "l1".into(),
+            raw_symbol: format!("t{id}"),
+            location: None,
+            role: "definition".into(),
+            via: None,
+            origins: vec!["l1".into()],
+        }
+    }
+
+    #[test]
+    fn refs_follow_primary_not_target_order() {
+        let x = XrefResult {
+            status: "resolved".into(),
+            primary_symbol_id: Some(2),
+            targets: vec![target(1), target(2)],
+            via_ref: true,
+            candidate_count: Some(2),
+            candidates_truncated: false,
+        };
+        assert_eq!(refs_symbol_id(&x), Some(2));
+
+        let ambiguous = XrefResult {
+            status: "ambiguous".into(),
+            primary_symbol_id: None,
+            targets: vec![target(1), target(2)],
+            via_ref: true,
+            candidate_count: Some(2),
+            candidates_truncated: false,
+        };
+        assert_eq!(refs_symbol_id(&ambiguous), None);
+    }
 }

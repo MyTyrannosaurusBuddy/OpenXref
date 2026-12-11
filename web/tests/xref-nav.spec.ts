@@ -891,3 +891,98 @@ test('back/forward during a pending file open restores the history entry', async
   await page.goForward()
   await expect(page.locator('#filebar')).toContainText('defs.c')
 })
+
+test('symbol clicks at the last glyph stay inside the half-open span', async ({ page }) => {
+  await installMocks(page)
+  await openPanicFile(page)
+  const symbol = page
+    .locator('.xref-symbol')
+    .filter({ hasText: 'panic' })
+    .first()
+  await expect(symbol).toHaveAttribute('data-xref-from', /\d+/)
+  await expect(symbol).toHaveAttribute('data-xref-to', /\d+/)
+  const box = await symbol.boundingBox()
+  expect(box).not.toBeNull()
+  const request = page.waitForRequest((r) => r.url().includes('/api/v1/xref?'))
+  await page.mouse.click(box!.x + box!.width - 1, box!.y + box!.height / 2)
+  const url = new URL((await request).url())
+  expect(Number(url.searchParams.get('line'))).toBe(0)
+  const character = Number(url.searchParams.get('character'))
+  expect(character).toBeGreaterThanOrEqual(5)
+  expect(character).toBeLessThan(10)
+})
+
+test('oversized URL line clamps to EOF without looping', async ({ page }) => {
+  await installMocks(page)
+  let fileRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file?')) fileRequests++
+  })
+  await page.goto('./?path=src/long.c&line=999999999')
+  await expect(page.locator('#filebar')).toContainText('lines 1–600 of 600')
+  await page.waitForTimeout(500)
+  expect(fileRequests).toBe(1)
+  expect(new URL(page.url()).searchParams.get('line')).toBe('600')
+})
+
+test('fractional or zero URL line is ignored and normalized', async ({ page }) => {
+  await installMocks(page)
+  let fileRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file?')) fileRequests++
+  })
+  await page.goto('./?path=src/long.c&line=1.5&char=0')
+  await expect(page.locator('#filebar')).toContainText('lines 1–600 of 600')
+  await page.waitForTimeout(300)
+  expect(fileRequests).toBe(1)
+  const url = new URL(page.url())
+  expect(url.searchParams.get('line')).toBe('1')
+  expect(url.searchParams.get('char')).toBeNull()
+})
+
+test('a history link above the new EOF is clamped in place', async ({ page }) => {
+  await installMocks(page)
+  let lines = LONG.split('\n')
+  await page.route('**/api/v1/file**', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('path') !== 'src/long.c') {
+      await route.fallback()
+      return
+    }
+    const startLine = Number(url.searchParams.get('start_line') ?? '0')
+    const requestedEnd = Number(
+      url.searchParams.get('end_line') ?? String(lines.length),
+    )
+    const endLine = Math.min(requestedEnd, lines.length)
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        path: 'src/long.c',
+        lang: 'c',
+        encoding: 'utf-8-lossy',
+        start_line: startLine,
+        end_line: endLine,
+        total_lines: lines.length,
+        lines: lines.slice(startLine, endLine),
+      },
+    })
+  })
+  let fileRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file?')) fileRequests++
+  })
+
+  await page.goto('./?path=src/long.c&line=500')
+  await expect(page.locator('#filebar')).toContainText('lines 1–600 of 600')
+  await expect(page.locator('#stats')).toContainText('2 files')
+  const before = fileRequests
+
+  await page.locator('.tree-file', { hasText: 'README.md' }).click()
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  lines = lines.slice(0, 10)
+  await page.goBack()
+  await expect(page.locator('#filebar')).toContainText('lines 1–10 of 10')
+  await page.waitForTimeout(300)
+  expect(fileRequests - before).toBeLessThanOrEqual(2)
+  expect(new URL(page.url()).searchParams.get('line')).toBe('10')
+})

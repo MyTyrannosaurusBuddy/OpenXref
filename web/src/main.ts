@@ -211,18 +211,27 @@ let historyRestoreToken = 0
 
 function readUrlState(): UrlState {
   const params = new URLSearchParams(location.search)
-  const line = Number(params.get('line') ?? '')
-  const char = Number(params.get('char') ?? '')
+  // Only positive safe integers are navigation input. Fractions, zero,
+  // negatives and huge values are ignored instead of creating reload loops.
+  const positiveInt = (raw: string | null): number | undefined => {
+    if (!raw || !/^[1-9]\d*$/.test(raw)) return undefined
+    const n = Number(raw)
+    return Number.isSafeInteger(n) ? n : undefined
+  }
   return {
     q: params.get('q') || undefined,
     path: params.get('path') || undefined,
-    line: Number.isFinite(line) && line > 0 ? line : undefined,
-    char: Number.isFinite(char) && char > 0 ? char : undefined,
+    line: positiveInt(params.get('line')),
+    char: positiveInt(params.get('char')),
   }
 }
 
-function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
-  if (restoringHistory) return
+function recordState(
+  state: UrlState,
+  mode: 'push' | 'replace' = 'push',
+  force = false,
+) {
+  if (restoringHistory && !force) return
   const params = new URLSearchParams()
   if (state.q) params.set('q', state.q)
   if (state.path) params.set('path', state.path)
@@ -531,6 +540,11 @@ function applySpanDecorations(
         ? endLine.to
         : Math.min(endLine.from + endChar, endLine.to)
     if (to <= from) return
+    // The click handler clamps to these exact decoration bounds. Without
+    // them a click on the right half of the last glyph resolves to the
+    // half-open end boundary and may hit the wrong symbol.
+    attrs['data-xref-from'] = String(from)
+    attrs['data-xref-to'] = String(to)
     marks.push({ from, to, cls, attrs })
   }
 
@@ -699,13 +713,19 @@ async function openFile(
     // Load the whole bounded file page first. The old line-200 window made
     // every deep link hide all preceding lines with no way to reach them.
     let res = await fetchFile(0, FULL_FILE_WINDOW)
-    if (
-      targetLine0 !== undefined &&
-      targetLine0 >= res.end_line &&
-      res.end_line < res.total_lines
-    ) {
-      const start = Math.max(0, targetLine0 - WINDOW_BEFORE)
-      res = await fetchFile(start, start + WINDOW_SIZE)
+    let targetLine = targetLine0
+    if (targetLine !== undefined) {
+      if (targetLine >= res.total_lines) {
+        // A stale/short file or an oversized URL must clamp, not reload the
+        // same invalid window forever.
+        targetLine = Math.max(0, res.total_lines - 1)
+      } else if (targetLine >= res.end_line && res.end_line < res.total_lines) {
+        const start = Math.max(0, targetLine - WINDOW_BEFORE)
+        res = await fetchFile(start, start + WINDOW_SIZE)
+        if (targetLine >= res.total_lines) {
+          targetLine = Math.max(0, res.total_lines - 1)
+        }
+      }
     }
     if (epoch !== viewEpoch) return { status: 'superseded' }
     currentPath = path
@@ -719,19 +739,23 @@ async function openFile(
       changes: { from: 0, to: view.state.doc.length, insert: res.lines.join('\n') },
       effects: langCompartment.reconfigure(langExt(res.lang)),
     })
-    if (opts.recordHistory !== false) {
-      const urlChar = opts.recordChar ?? targetChar
-      const state: UrlState = {
-        path,
-        line: (targetLine0 !== undefined ? targetLine0 : 0) + 1,
-      }
-      if (urlChar !== undefined) state.char = urlChar + 1
-      recordState(state, 'push')
+    const urlChar = opts.recordChar ?? targetChar
+    const state: UrlState = {
+      path,
+      line: (targetLine !== undefined ? targetLine : 0) + 1,
     }
-    if (targetLine0 !== undefined) {
-      scrollToAbsolute(targetLine0)
+    if (urlChar !== undefined) state.char = urlChar + 1
+    if (opts.recordHistory !== false) {
+      recordState(state, 'push')
+    } else {
+      // Normalize refresh/history URLs in place: non-integer values are
+      // dropped, an out-of-range line is clamped to the current EOF.
+      recordState(state, 'replace', true)
+    }
+    if (targetLine !== undefined) {
+      scrollToAbsolute(targetLine)
       if (targetChar !== undefined) {
-        void showXref(targetLine0, targetChar, epoch, false)
+        void showXref(targetLine, targetChar, epoch, false)
       }
     }
     void loadSpans(path, res.start_line, res.end_line, epoch)
@@ -746,6 +770,7 @@ async function openFile(
 
 /** Scroll to an absolute 0-based source line, reopening the window if needed. */
 function scrollToAbsolute(line0: number) {
+  if (line0 < 0 || line0 >= currentTotalLines) return
   const rel1 = line0 - currentStartLine + 1
   if (rel1 < 1 || rel1 > view.state.doc.lines) {
     // Outside the loaded window: reload centered on the target.
