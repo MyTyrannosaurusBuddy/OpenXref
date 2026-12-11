@@ -542,6 +542,121 @@ async fn cors_preflight_is_allowlisted() {
 }
 
 #[tokio::test]
+async fn real_scip_origins_expose_distinct_definitions_over_http() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.txt", "call f here\n");
+    write(root.path(), "d1.txt", "def one\n");
+    write(root.path(), "d2.txt", "def two\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let doc = |relative: &str, occurrences: Vec<Occurrence>| Document {
+        relative_path: relative.into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences,
+        ..Default::default()
+    };
+    let occ = |start: i32, end: i32, symbol: &str, roles: i32| Occurrence {
+        range: vec![0, start, 0, end],
+        symbol: symbol.into(),
+        symbol_roles: roles,
+        ..Default::default()
+    };
+    let import = |origin: &str, documents: Vec<Document>| {
+        let index = Index {
+            metadata: Some(Metadata {
+                project_root: format!("file://{}", root.path().display()),
+                ..Default::default()
+            })
+            .into(),
+            documents,
+            ..Default::default()
+        };
+        let scip = root.path().join(format!("{origin}.scip"));
+        fs::write(&scip, index.write_to_bytes().unwrap()).unwrap();
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip,
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+        .unwrap();
+    };
+    // Two real analysis contexts disagree about what `f` resolves to. Both
+    // cover the same call site, so the merged view must stay ambiguous.
+    import(
+        "ctx-a",
+        vec![
+            doc("a.txt", vec![occ(5, 6, "cxx . ctx-a/ f#", 8)]),
+            doc("d1.txt", vec![occ(0, 1, "cxx . ctx-a/ f#", 1)]),
+        ],
+    );
+    import(
+        "ctx-b",
+        vec![
+            doc("a.txt", vec![occ(5, 6, "cxx . ctx-b/ f#", 8)]),
+            doc("d2.txt", vec![occ(0, 1, "cxx . ctx-b/ f#", 1)]),
+        ],
+    );
+
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+
+    let (s, all) = get(&app, "/api/v1/xref?path=a.txt&line=0&character=5").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(all["status"], "ambiguous");
+    let targets = all["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2, "both origins must be visible: {all}");
+    let mut def_paths: Vec<&str> = targets
+        .iter()
+        .map(|t| {
+            let defs = t["definitions"].as_array().unwrap();
+            assert_eq!(defs.len(), 1, "one definition per origin: {t}");
+            defs[0]["path"].as_str().unwrap()
+        })
+        .collect();
+    def_paths.sort_unstable();
+    assert_eq!(def_paths, ["d1.txt", "d2.txt"]);
+
+    let (s, a) = get(
+        &app,
+        "/api/v1/xref?path=a.txt&line=0&character=5&origin=ctx-a",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(a["status"], "resolved");
+    assert_eq!(a["targets"][0]["definition"]["path"], "d1.txt");
+    assert_eq!(a["targets"][0]["origins"], serde_json::json!(["ctx-a"]));
+    let a_symbol = a["refs_for"].as_i64().unwrap();
+
+    let (s, b) = get(
+        &app,
+        "/api/v1/xref?path=a.txt&line=0&character=5&origin=ctx-b",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["status"], "resolved");
+    assert_eq!(b["targets"][0]["definition"]["path"], "d2.txt");
+    assert_eq!(b["targets"][0]["origins"], serde_json::json!(["ctx-b"]));
+    let b_symbol = b["refs_for"].as_i64().unwrap();
+    assert_ne!(a_symbol, b_symbol, "origins must not share a primary");
+
+    for symbol in [a_symbol, b_symbol] {
+        let (s, refs) = get(&app, &format!("/api/v1/refs?symbol_id={symbol}")).await;
+        assert_eq!(s, StatusCode::OK);
+        let references = refs["references"].as_array().unwrap();
+        assert_eq!(references.len(), 1, "refs must not leak across origins");
+        assert_eq!(references[0]["path"], "a.txt");
+    }
+}
+
+#[tokio::test]
 async fn external_target_is_visible_over_http() {
     use protobuf::EnumOrUnknown;
     use protobuf::Message;
