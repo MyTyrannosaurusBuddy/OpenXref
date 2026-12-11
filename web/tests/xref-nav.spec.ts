@@ -486,6 +486,38 @@ test('xref panel stays floating while code is scrolled deep', async ({ page }) =
   expect(await page.evaluate(() => window.scrollY)).toBe(0)
 })
 
+test('search, file and line survive URL refresh and history', async ({ page }) => {
+  await installMocks(page)
+  await page.goto('./?q=panic')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('q')).toBe('panic')
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const fileUrl = new URL(page.url())
+  expect(fileUrl.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(fileUrl.searchParams.get('line')).toBe('4')
+
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  const defUrl = new URL(page.url())
+  expect(defUrl.searchParams.get('path')).toBe('src/defs.c')
+  expect(defUrl.searchParams.get('line')).toBe('1')
+  expect(defUrl.searchParams.get('char')).toBe('6')
+
+  await page.reload()
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await expect(page.locator('#xref')).toContainText('RESOLVED')
+
+  await page.goBack()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.goBack()
+  await expect(page.locator('.hit').first()).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('q')).toBe('panic')
+
+  await page.goForward()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+})
+
 test('declaration location and primary identity choose the real definition', async ({ page }) => {
   const xref = structuredClone(defaultXref)
   xref.primary_symbol_id = 2

@@ -170,6 +170,46 @@ function el<K extends keyof HTMLElementTagNameMap>(
 const qs = (v: string) => encodeURIComponent(v)
 
 // ---------------------------------------------------------------------------
+// URL state (shareable/refreshable/back-forward)
+// ---------------------------------------------------------------------------
+
+interface UrlState {
+  q?: string
+  path?: string
+  /** 1-based line in the URL; internal editor positions remain 0-based. */
+  line?: number
+  /** 1-based UTF-16 character in the URL. */
+  char?: number
+}
+
+let restoringHistory = false
+
+function readUrlState(): UrlState {
+  const params = new URLSearchParams(location.search)
+  const line = Number(params.get('line') ?? '')
+  const char = Number(params.get('char') ?? '')
+  return {
+    q: params.get('q') || undefined,
+    path: params.get('path') || undefined,
+    line: Number.isFinite(line) && line > 0 ? line : undefined,
+    char: Number.isFinite(char) && char > 0 ? char : undefined,
+  }
+}
+
+function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
+  if (restoringHistory) return
+  const params = new URLSearchParams()
+  if (state.q) params.set('q', state.q)
+  if (state.path) params.set('path', state.path)
+  if (state.line) params.set('line', String(state.line))
+  if (state.char) params.set('char', String(state.char))
+  const suffix = params.toString()
+  const url = `${location.pathname}${suffix ? `?${suffix}` : ''}`
+  if (mode === 'replace') history.replaceState(state, '', url)
+  else history.pushState(state, '', url)
+}
+
+// ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 
@@ -321,19 +361,29 @@ function show(which: 'welcome' | 'results' | 'editor') {
 // Search
 // ---------------------------------------------------------------------------
 
-async function doSearch() {
-  const q = searchInput.value.trim()
-  if (!q) return
+async function runSearch(q: string, record = true) {
+  const query = q.trim()
+  if (!query) return
+  searchInput.value = query
+  if (record) recordState({ q: query }, 'push')
+  currentPath = null
+  clearXref()
+  clearSpanDecorations()
   show('results')
   resultsEl.replaceChildren(el('div', 'loading', 'Searching…'))
   try {
     const res = await api<SearchResponse>(
-      `/api/v1/search?q=${qs(q)}&limit=500${snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''}`,
+      `/api/v1/search?q=${qs(query)}&limit=500${snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''}`,
     )
     renderResults(res)
   } catch (e) {
     resultsEl.replaceChildren(el('div', 'error', String(e)))
   }
+}
+
+function doSearch() {
+  const q = searchInput.value.trim()
+  if (q) void runSearch(q, true)
 }
 
 function renderResults(res: SearchResponse) {
@@ -469,6 +519,12 @@ type OpenFileResult =
   | { status: 'superseded' }
   | { status: 'failed' }
 
+interface OpenFileOptions {
+  recordHistory?: boolean
+  /** Character to put in the URL when the caller does not open an xref panel. */
+  recordChar?: number
+}
+
 /**
  * Open a file. With a target line, load a bounded window around it and
  * remember its absolute start; without one, start at the beginning.
@@ -477,6 +533,7 @@ async function openFile(
   path: string,
   targetLine0?: number,
   targetChar?: number,
+  opts: OpenFileOptions = {},
 ): Promise<OpenFileResult> {
   const epoch = ++requestEpoch
   const detail = ++detailEpoch
@@ -511,6 +568,15 @@ async function openFile(
       }
     }
     void loadSpans(path, res.start_line, res.end_line, epoch)
+    if (opts.recordHistory !== false) {
+      const urlChar = opts.recordChar ?? targetChar
+      const state: UrlState = {
+        path,
+        line: (targetLine0 !== undefined ? targetLine0 : 0) + 1,
+      }
+      if (urlChar !== undefined) state.char = urlChar + 1
+      recordState(state, 'push')
+    }
     return { status: 'committed', fileEpoch: epoch, detailEpoch: detail }
   } catch (e) {
     if (epoch !== requestEpoch) return { status: 'superseded' }
@@ -525,7 +591,7 @@ function scrollToAbsolute(line0: number) {
   const rel1 = line0 - currentStartLine + 1
   if (rel1 < 1 || rel1 > view.state.doc.lines) {
     // Outside the loaded window: reload centered on the target.
-    if (currentPath) void openFile(currentPath, line0)
+    if (currentPath) void openFile(currentPath, line0, undefined, { recordHistory: false })
     return
   }
   const l = view.state.doc.line(rel1)
@@ -616,10 +682,16 @@ async function navigateToTarget(target: Target, title: string, detail: number) {
     clearXref()
     renderDefinitionHead(target, title, detail)
     scrollToAbsolute(loc.start_line)
+    recordState(
+      { path: loc.path, line: loc.start_line + 1, char: loc.start_character + 1 },
+      'push',
+    )
     void loadRefs(target.symbol_id, title, detail)
     return
   }
-  const opened = await openFile(loc.path, loc.start_line)
+  const opened = await openFile(loc.path, loc.start_line, undefined, {
+    recordChar: loc.start_character,
+  })
   if (opened.status !== 'committed') return
   if (
     currentPath !== loc.path ||
@@ -712,7 +784,10 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         el('span', 'xref-ref-loc', `${r.path}:${r.start_line + 1}:${r.start_character + 1}`),
         el('span', 'xref-ref-kind', `${r.kind}${r.status ? ` · ${r.status}` : ''}${r.confidence ? ` · ${r.confidence}` : ''}`),
       )
-      b.onclick = () => void openFile(r.path, r.start_line)
+      b.onclick = () =>
+        void openFile(r.path, r.start_line, undefined, {
+          recordChar: r.start_character,
+        })
       box.appendChild(b)
     }
     if (!res.complete) box.appendChild(el('div', 'xref-empty', 'More references available.'))
@@ -756,6 +831,32 @@ async function loadTree(container: HTMLElement, path: string) {
 // Init
 // ---------------------------------------------------------------------------
 
+async function applyUrlState(state = readUrlState()) {
+  restoringHistory = true
+  try {
+    const q = state.q?.trim() ?? ''
+    searchInput.value = q
+    if (state.path) {
+      const line0 = state.line !== undefined ? state.line - 1 : undefined
+      const char0 = state.char !== undefined ? state.char - 1 : undefined
+      await openFile(state.path, line0, char0, { recordHistory: false })
+    } else if (q) {
+      await runSearch(q, false)
+    } else {
+      currentPath = null
+      clearXref()
+      clearSpanDecorations()
+      show('welcome')
+    }
+  } finally {
+    restoringHistory = false
+  }
+}
+
+window.addEventListener('popstate', () => {
+  void applyUrlState(readUrlState())
+})
+
 searchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') void doSearch()
   if (e.key === 'Escape') {
@@ -787,5 +888,11 @@ void (async () => {
     await loadTree(treeEl, '')
   } catch (e) {
     treeEl.appendChild(el('div', 'error', String(e)))
+  }
+  const initial = readUrlState()
+  if (initial.q || initial.path) {
+    await applyUrlState(initial)
+  } else {
+    history.replaceState({}, '', location.pathname)
   }
 })()
