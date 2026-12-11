@@ -471,6 +471,47 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Unresolved refs whose name is in the current bucket, in id order.
+    /// Scans refs sequentially instead of one index range per name.
+    pub fn unresolved_refs_in_bucket(&self) -> Result<Vec<RefRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.file_id, r.name, r.kind, r.line, r.col, r.enclosing_key
+             FROM refs r
+             WHERE r.resolution_status=?1
+               AND EXISTS (SELECT 1 FROM name_bucket n WHERE n.name = r.name)
+             ORDER BY r.id",
+        )?;
+        let rows = stmt.query_map(params![STATUS_UNRESOLVED], |r| {
+            Ok(RefRow {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                name: r.get(2)?,
+                kind: r.get(3)?,
+                line: r.get(4)?,
+                col: r.get(5)?,
+                enclosing_key: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Fill the temporary name bucket for one resolver batch.
+    pub fn fill_name_bucket(&mut self, names: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS name_bucket(name TEXT PRIMARY KEY);
+             DELETE FROM name_bucket;",
+        )?;
+        {
+            let mut ins = tx.prepare("INSERT OR IGNORE INTO name_bucket(name) VALUES(?1)")?;
+            for n in names {
+                ins.execute(params![n])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Temporary composite index for the name-batched resolver.
     pub fn create_refs_name_index(&mut self) -> Result<()> {
         self.conn

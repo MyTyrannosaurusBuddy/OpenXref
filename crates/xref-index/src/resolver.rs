@@ -212,7 +212,8 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             .collect();
 
         d_index += t_index.elapsed();
-        let batch = store.unresolved_refs_by_names(name_chunk)?;
+        store.fill_name_bucket(name_chunk)?;
+        let batch = store.unresolved_refs_in_bucket()?;
         report.refs += batch.len();
         if std::env::var_os("XREF_TIMING").is_some() {
             eprintln!(
@@ -895,4 +896,5 @@ mod tests {
         assert_eq!(rep.unresolved, 1);
     }
 }
+
 
