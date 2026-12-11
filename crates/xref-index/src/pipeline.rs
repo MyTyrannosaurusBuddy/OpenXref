@@ -1131,7 +1131,48 @@ fn now_ms() -> i64 {
 }
 
 /// One-shot helper: capture then analyze.
+/// Cross-process writer lock: one build or import per index at a time.
+///
+/// Backed by an SQLite exclusive transaction on a dedicated lock file, so
+/// the OS releases it when the process dies: no stale lock to clean up.
+struct BuildLock {
+    conn: rusqlite::Connection,
+}
+
+impl BuildLock {
+    fn acquire(index_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(index_dir)?;
+        let path = index_dir.join(".lock.sqlite");
+        let conn = rusqlite::Connection::open(&path)
+            .with_context(|| format!("open lock {}", path.display()))?;
+        // Fail fast: a concurrent writer should be reported, not waited on.
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        match conn.execute_batch("BEGIN EXCLUSIVE") {
+            Ok(()) => Ok(Self { conn }),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+                    || e.code == rusqlite::ErrorCode::DatabaseLocked =>
+            {
+                Err(anyhow::anyhow!(
+                    "another build or import is running on this index ({}); retry when it finishes",
+                    index_dir.display()
+                ))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        let _ = self.conn.execute_batch("ROLLBACK");
+    }
+}
+
 pub fn build_index(opts: &IndexOptions) -> Result<IndexReport> {
+    // One writer per index: concurrent builds would both read the same
+    // parent and the last CURRENT rename would silently drop the other.
+    let _lock = BuildLock::acquire(&opts.out_dir)?;
     finish_index(capture_tree(opts)?)
 }
 
@@ -1166,6 +1207,9 @@ pub struct ScipImportReport {
 pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     use std::cell::RefCell;
 
+    // Same writer lock as a build: the import reads CURRENT, copies the
+    // parent generation and republishes, so it must not race a build.
+    let _lock = BuildLock::acquire(&opts.index_dir)?;
     let current_path = opts.index_dir.join("CURRENT");
     let current = fs::read_to_string(&current_path)
         .context("no index to import into; run `xref index` first")?
@@ -1429,6 +1473,44 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn build_lock_is_exclusive_per_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = BuildLock::acquire(dir.path()).unwrap();
+        let err = BuildLock::acquire(dir.path())
+            .err()
+            .expect("second must fail");
+        assert!(
+            format!("{err:#}").contains("another build"),
+            "clear error, got: {err:#}"
+        );
+        drop(first);
+        let _second = BuildLock::acquire(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn build_refuses_while_another_writer_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "src/a.c",
+            "int stable_fn(void) { return 0; }\n",
+        );
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+
+        let lock = BuildLock::acquire(idx.path()).unwrap();
+        assert!(build_index(&IndexOptions::new(root.path(), idx.path())).is_err());
+        // Nothing was touched while the lock was held.
+        assert_eq!(
+            fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+            current
+        );
+        drop(lock);
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
     }
 
     #[cfg(windows)]
