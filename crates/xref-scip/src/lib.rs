@@ -277,6 +277,17 @@ fn non_negative(v: i32, what: &str) -> Result<u32> {
 /// surrogate) rounds down to the character start; `end < start` is rejected.
 pub fn range_to_bytes(content: &str, enc: Encoding, r: ScipRange) -> Result<(u32, u32)> {
     let starts = line_starts(content);
+    range_to_bytes_with_starts(content, enc, r, &starts)
+}
+
+/// Same as [`range_to_bytes`] with the line index computed once by the
+/// caller: per-document conversion must not rescan the file per occurrence.
+pub fn range_to_bytes_with_starts(
+    content: &str,
+    enc: Encoding,
+    r: ScipRange,
+    starts: &[usize],
+) -> Result<(u32, u32)> {
     let line_text = |line: u32| -> Result<&str> {
         let idx = line as usize;
         anyhow::ensure!(idx < starts.len(), "line {line} out of range");
@@ -410,9 +421,16 @@ pub struct ScipDocumentFacts {
 
 /// Convert one SCIP document into byte-ranged L2 facts.
 ///
-/// `content` is the file text of that document (from the snapshot). Every
-/// occurrence range must convert successfully; any error fails the document.
-pub fn document_facts(doc: &Document, content: &str) -> Result<ScipDocumentFacts> {
+/// `content` is the file text of that document (from the snapshot) and
+/// `document_path` is its mapped, normalized workspace path: local symbol
+/// keys use it, so identical relative paths from different project roots do
+/// not collide. Every occurrence range must convert successfully; any error
+/// fails the document.
+pub fn document_facts(
+    doc: &Document,
+    content: &str,
+    document_path: &str,
+) -> Result<ScipDocumentFacts> {
     let (enc, defaulted) = encoding_of(doc)?;
     let starts = line_starts(content);
     let pos_of = |byte: u32| -> (u32, u32) {
@@ -431,11 +449,11 @@ pub fn document_facts(doc: &Document, content: &str) -> Result<ScipDocumentFacts
             continue;
         }
         let range = occurrence_range(occ)?;
-        let (start, end) = range_to_bytes(content, enc, range)?;
-        let key = symbol_key(&occ.symbol, &doc.relative_path);
+        let (start, end) = range_to_bytes_with_starts(content, enc, range, &starts)?;
+        let key = symbol_key(&occ.symbol, document_path);
         symbols
             .entry(key.clone())
-            .or_insert_with(|| symbol_facts(&occ.symbol, &doc.relative_path));
+            .or_insert_with(|| symbol_facts(&occ.symbol, document_path));
         let (line, col) = pos_of(start);
         let (end_line, end_col) = pos_of(end);
         occurrences.push(ScipOccurrenceFacts {
@@ -456,13 +474,13 @@ pub fn document_facts(doc: &Document, content: &str) -> Result<ScipDocumentFacts
         if info.symbol.is_empty() {
             continue;
         }
-        let key = symbol_key(&info.symbol, &doc.relative_path);
+        let key = symbol_key(&info.symbol, document_path);
         symbols
             .entry(key)
-            .or_insert_with(|| symbol_facts(&info.symbol, &doc.relative_path));
+            .or_insert_with(|| symbol_facts(&info.symbol, document_path));
     }
     Ok(ScipDocumentFacts {
-        path: doc.relative_path.clone(),
+        path: document_path.to_string(),
         encoding: enc,
         encoding_defaulted: defaulted,
         occurrences,
@@ -632,6 +650,30 @@ mod tests {
     }
 
     #[test]
+    fn local_keys_use_the_mapped_document_path() {
+        let content = "int x;\n";
+        let doc = |path: &str| Document {
+            relative_path: path.into(),
+            occurrences: vec![Occurrence {
+                range: vec![0, 0, 0, 5],
+                symbol: "local 1".into(),
+                symbol_roles: 8,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Two project roots both contain src/a.c; the importer maps each to a
+        // distinct workspace path. Keys must follow the mapped path.
+        let one = document_facts(&doc("src/a.c"), content, "proj1/src/a.c").unwrap();
+        let two = document_facts(&doc("src/a.c"), content, "proj2/src/a.c").unwrap();
+        assert_eq!(one.symbols[0].key, "scip|proj1/src/a.c|local 1");
+        assert_eq!(two.symbols[0].key, "scip|proj2/src/a.c|local 1");
+        assert_ne!(one.symbols[0].key, two.symbols[0].key);
+        assert_eq!(one.path, "proj1/src/a.c");
+        assert_eq!(one.symbols[0].document.as_deref(), Some("proj1/src/a.c"));
+    }
+
+    #[test]
     fn document_facts_qualify_locals_and_keep_raw_symbols() {
         let content = "int x;\n";
         let doc = |path: &str| Document {
@@ -656,7 +698,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let a = document_facts(&doc("a.c"), content).unwrap();
+        let a = document_facts(&doc("a.c"), content, "a.c").unwrap();
         assert_eq!(a.occurrences.len(), 2, "same-range occurrences are kept");
         assert_eq!(a.symbols.len(), 1);
         assert_eq!(a.symbols[0].key, "scip|a.c|local 7");
@@ -664,7 +706,7 @@ mod tests {
         assert_eq!(a.symbols[0].document.as_deref(), Some("a.c"));
 
         // The same local string in another document is a different symbol.
-        let b = document_facts(&doc("b.c"), content).unwrap();
+        let b = document_facts(&doc("b.c"), content, "b.c").unwrap();
         assert_ne!(a.symbols[0].key, b.symbols[0].key);
 
         // Second document with UTF-8 encoding is not defaulted.
@@ -685,7 +727,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let facts = document_facts(&doc, "int x;\n").unwrap();
+        let facts = document_facts(&doc, "int x;\n", "a.c").unwrap();
         assert_eq!(facts.symbols[0].key, raw);
         assert_eq!(facts.symbols[0].raw_symbol, raw);
         // Display name falls back to the raw symbol when it cannot be parsed.
@@ -704,7 +746,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(document_facts(&doc, "int x;\n").is_err());
+        assert!(document_facts(&doc, "int x;\n", "a.c").is_err());
     }
 
     #[test]
@@ -717,7 +759,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let facts = document_facts(&doc, "int x;\n").unwrap();
+        let facts = document_facts(&doc, "int x;\n", "a.c").unwrap();
         assert_eq!(facts.symbols.len(), 1);
         assert_eq!(facts.symbols[0].key, "cxx . a.c/ listed#");
         assert_eq!(facts.symbols[0].raw_symbol, "cxx . a.c/ listed#");

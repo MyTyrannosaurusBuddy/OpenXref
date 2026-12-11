@@ -1314,7 +1314,7 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
             };
             let content = searcher.read_file(&path)?;
             let text = String::from_utf8_lossy(&content);
-            let facts = xref_scip::document_facts(&doc, &text)?;
+            let facts = xref_scip::document_facts(&doc, &text, &path)?;
             let mut s = store.borrow_mut();
             s.apply_scip_document(
                 meta.id,
