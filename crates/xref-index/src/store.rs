@@ -1400,11 +1400,11 @@ impl Store {
                 let mut origins: Vec<String> = r.origins.iter().cloned().collect();
                 origins.sort();
                 // Complete evidence: exact count of canonical unique targets.
-                // A per-ref index-time truncation makes this a lower bound.
+                // When the ref was truncated at index time, this is the
+                // number of stored targets (a lower bound); the separate
+                // `candidates_truncated` flag carries the uncertainty.
                 let candidate_count = if all.is_empty() {
                     r.candidate_count
-                } else if r.candidates_truncated {
-                    Some(r.candidate_count.unwrap_or(0).max(all.len() as u32))
                 } else {
                     Some(all.len() as u32)
                 };
