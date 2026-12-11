@@ -2098,6 +2098,41 @@ fn one_doc_scip(project_root: &Path, relative: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// SCIP index with one definition in each listed document.
+fn scip_for_docs(project_root: &Path, docs: &[(&str, &str)]) -> Vec<u8> {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let documents = docs
+        .iter()
+        .map(|(relative, symbol)| Document {
+            relative_path: (*relative).into(),
+            position_encoding: EnumOrUnknown::new(
+                PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+            ),
+            occurrences: vec![Occurrence {
+                range: vec![0, 4, 0, 7],
+                symbol: (*symbol).into(),
+                symbol_roles: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .collect();
+    Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", project_root.display()),
+            ..Default::default()
+        })
+        .into(),
+        documents,
+        ..Default::default()
+    }
+    .write_to_bytes()
+    .unwrap()
+}
+
 fn write_source_manifest(path: &Path, hash: Option<String>) {
     let documents = match hash {
         Some(h) => serde_json::json!({ "a.c": h }),
@@ -2294,6 +2329,119 @@ fn scip_exact_requires_build_input_evidence() {
     write_manifest(true);
     import();
     assert_eq!(confidence(), "exact");
+}
+
+#[test]
+fn scip_reimport_replaces_the_origin_document_set() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let a = "int foo(void) { return 0; }\n";
+    let b = "int bar(void) { return 0; }\n";
+    write(root.path(), "a.c", a);
+    write(root.path(), "b.c", b);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("index.scip");
+    let manifest = root.path().join("index.scip.source.json");
+    let import = || {
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: "scip:replace".into(),
+            strict: false,
+            trusted: true,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+
+    fs::write(
+        &scip_path,
+        scip_for_docs(
+            root.path(),
+            &[("a.c", "cxx . a.c/ foo#"), ("b.c", "cxx . b.c/ bar#")],
+        ),
+    )
+    .unwrap();
+    write_manifest_documents(
+        &manifest,
+        &[
+            ("a.c", blake3::hash(a.as_bytes()).to_hex().as_str()),
+            ("b.c", blake3::hash(b.as_bytes()).to_hex().as_str()),
+        ],
+    );
+    import();
+
+    {
+        let s = Searcher::open(root.path(), idx.path()).unwrap();
+        let covered: i64 = s
+            .store()
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM document_coverage WHERE origin='scip:replace'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(covered, 2);
+    }
+
+    // Replace with a smaller document set: b.c must not keep stale coverage,
+    // locations or targets merely because the old generation still exists.
+    fs::write(
+        &scip_path,
+        scip_for_docs(root.path(), &[("a.c", "cxx . a.c/ foo#")]),
+    )
+    .unwrap();
+    write_manifest_documents(
+        &manifest,
+        &[("a.c", blake3::hash(a.as_bytes()).to_hex().as_str())],
+    );
+    import();
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let b_covered: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM document_coverage dc JOIN files f ON f.id=dc.file_id
+             WHERE dc.origin='scip:replace' AND f.path='b.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(b_covered, 0);
+    let b_locs: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbol_locations l JOIN files f ON f.id=l.file_id
+             WHERE l.origin='scip:replace' AND f.path='b.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(b_locs, 0);
+    let a_covered: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM document_coverage dc JOIN files f ON f.id=dc.file_id
+             WHERE dc.origin='scip:replace' AND f.path='a.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(a_covered, 1);
+    let b_conf: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT confidence FROM symbols WHERE scheme='scip' AND key='cxx . b.c/ bar#'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(b_conf, "heuristic", "removed exact evidence must downgrade");
 }
 
 #[test]
