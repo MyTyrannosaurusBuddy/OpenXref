@@ -526,6 +526,7 @@ function scrollToAbsolute(line0: number) {
 
 function clearXref() {
   xrefEl.replaceChildren(el('div', 'xref-empty', 'Cross references appear here.'))
+  xrefEl.scrollTop = 0
 }
 
 async function showXref(
@@ -537,6 +538,7 @@ async function showXref(
   if (!currentPath || epoch !== requestEpoch) return
   const detail = ++detailEpoch
   xrefEl.replaceChildren(el('div', 'loading', 'Resolving…'))
+  xrefEl.scrollTop = 0
   try {
     const res = await api<XrefResponse>(
       `/api/v1/xref?path=${qs(currentPath)}&line=${line0}&character=${char0}` +
@@ -566,6 +568,7 @@ async function showXref(
 
 function renderDefinitionHead(target: Target, title: string, detail: number) {
   xrefEl.replaceChildren()
+  xrefEl.scrollTop = 0
   const head = el('div', 'xref-def')
   const status = el('div', 'xref-status status-resolved')
   status.textContent =
@@ -616,6 +619,7 @@ async function navigateToTarget(target: Target, title: string, detail: number) {
 
 function renderXref(res: XrefResponse, detail: number) {
   xrefEl.replaceChildren()
+  xrefEl.scrollTop = 0
   const head = el('div', 'xref-def')
   const status = el('div', `xref-status status-${res.status}`)
   status.textContent =

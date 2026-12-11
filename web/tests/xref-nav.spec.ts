@@ -13,6 +13,9 @@ const DEFS = `void panic(const char *msg) { }
 const TWO = `void slow(void) { }
 void fast(void) { }
 `
+const LONG = Array.from({ length: 600 }, (_, i) =>
+  i === 500 ? 'void deep(void) { }' : `int line_${i};`,
+).join('\n')
 
 const hit = (path: string, line: number, character: number, text: string) => ({
   path,
@@ -151,10 +154,15 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       return
     }
     if (p === '/api/v1/search') {
+      const query = url.searchParams.get('q') ?? ''
+      const hits =
+        query === 'deep'
+          ? [hit('src/long.c', 500, 5, 'void deep(void) { }')]
+          : [hit('src/systemcalls.c', 3, 4, '    panic("x");')]
       await route.fulfill({
         json: {
           snapshot_id: SNAPSHOT,
-          hits: [hit('src/systemcalls.c', 3, 4, '    panic("x");')],
+          hits,
           next_offset: null,
           complete: true,
           truncated: false,
@@ -167,7 +175,16 @@ async function installMocks(page: Page, options: MockOptions = {}) {
     }
     if (p === '/api/v1/file') {
       const path = url.searchParams.get('path') ?? ''
-      const content = path === 'src/defs.c' ? DEFS : path === 'src/two.c' ? TWO : path === 'README.md' ? '# fixture\n' : SYSTEMCALLS
+      const content =
+        path === 'src/defs.c'
+          ? DEFS
+          : path === 'src/two.c'
+            ? TWO
+            : path === 'src/long.c'
+              ? LONG
+              : path === 'README.md'
+                ? '# fixture\n'
+                : SYSTEMCALLS
       const lines = content.split('\n')
       await route.fulfill({
         json: {
@@ -191,6 +208,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               { path: 'src/systemcalls.c', dir: false, lang: 'c' },
               { path: 'src/defs.c', dir: false, lang: 'c' },
               { path: 'src/two.c', dir: false, lang: 'c' },
+              { path: 'src/long.c', dir: false, lang: 'c' },
             ]
           : path === ''
             ? [
@@ -398,6 +416,47 @@ test('same-file slow navigation cannot overwrite a faster one', async ({ page })
   await clickSymbol(page, 'fast')
   await page.waitForTimeout(1500)
   await expect(page.locator('#xref')).toContainText('fast')
+})
+
+test('xref panel stays floating while code is scrolled deep', async ({ page }) => {
+  const longSpans = {
+    ...defaultSpans,
+    path: 'src/long.c',
+    end_line: 600,
+    spans: [span('deep', 500, 5, 'resolved', 20, 'definition')],
+  }
+  const xref = (url: URL) => {
+    const response = structuredClone(defaultXref)
+    response.primary_symbol_id = 20
+    response.refs_for = 20
+    response.targets = [
+      target(20, 'deep', location('src/long.c', 500, 5)),
+    ]
+    return response
+  }
+  await installMocks(page, {
+    spans: (url) =>
+      url.searchParams.get('path') === 'src/long.c'
+        ? longSpans
+        : { ...defaultSpans, spans: [] },
+    xref,
+  })
+  await openApp(page)
+  await page.locator('#search').fill('deep')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('long.c')
+  await expect(page.locator('.xref-symbol').filter({ hasText: 'deep' })).toBeVisible()
+  const box = await page.locator('#xref').boundingBox()
+  expect(box).not.toBeNull()
+  expect(box!.y).toBeCloseTo(48, 0)
+  expect(box!.height).toBeGreaterThan(500)
+  await clickSymbol(page, 'deep')
+  await expect(page.locator('#xref')).toContainText('deep')
+  const after = await page.locator('#xref').boundingBox()
+  expect(after!.y).toBeCloseTo(48, 0)
+  expect(await page.evaluate(() => window.scrollY)).toBe(0)
 })
 
 test('declaration location and primary identity choose the real definition', async ({ page }) => {

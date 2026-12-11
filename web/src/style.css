@@ -21,6 +21,7 @@ html,
 body {
   margin: 0;
   height: 100%;
+  overflow: hidden;
   background: var(--bg);
   color: var(--text);
   font-family: var(--sans);
@@ -81,6 +82,8 @@ main {
   display: grid;
   grid-template-columns: 250px minmax(0, 1fr) 330px;
   min-height: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 aside {
@@ -96,8 +99,19 @@ aside {
 }
 
 #xref {
+  /* Keep the cross-reference panel in the viewport while the code scroller
+     moves independently. The grid still reserves the same right column. */
+  position: fixed;
+  top: 48px;
+  right: 0;
+  width: 330px;
+  height: calc(100vh - 48px);
+  overflow: auto;
+  z-index: 20;
   border-left: 1px solid var(--border);
   padding: 10px;
+  background: var(--panel);
+  box-shadow: -8px 0 20px rgba(0, 0, 0, 0.18);
 }
 
 #viewer {

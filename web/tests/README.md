@@ -19,6 +19,7 @@ Coverage:
 - slow spans A / fast file B
 - slow xref/refs A / fast file B
 - same-file slow/fast navigation
+- xref panel remains floating while code is scrolled deep
 - explicit primary identity + declaration→definition
 - external target stays external
 
