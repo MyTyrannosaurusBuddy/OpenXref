@@ -309,6 +309,28 @@ const view = new EditorView({
       xrefSpansField,
       EditorView.domEventHandlers({
         click: (event, v) => {
+          // OpenGrok/CS-style line links: the gutter number is a navigation
+          // target and is recorded in the URL/history.
+          const gutter =
+            event.target instanceof Element
+              ? event.target.closest(
+                  '.cm-lineNumbers .cm-gutterElement',
+                )
+              : null
+          if (gutter && currentPath) {
+            const line1 = Number(gutter.textContent?.trim())
+            if (Number.isInteger(line1) && line1 > 0) {
+              scrollToAbsolute(line1 - 1)
+              recordState(
+                {
+                  path: currentPath,
+                  line: line1,
+                },
+                'push',
+              )
+              return true
+            }
+          }
           // Once spans are complete, only decorated symbols are links.
           // Partial/failed spans keep the old fallback.
           const targetEl =

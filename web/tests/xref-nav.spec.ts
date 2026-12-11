@@ -289,6 +289,26 @@ test('clickable symbols navigate to definition and references', async ({ page })
   await expect(page.locator('.xref-ref').first()).toBeVisible()
 })
 
+test('line numbers are clickable and symbols stay visually quiet', async ({ page }) => {
+  await installMocks(page)
+  await openPanicFile(page)
+  expect(
+    await page.evaluate(() => {
+      const element = document.querySelector('.xref-symbol') as HTMLElement
+      return getComputedStyle(element).textDecorationLine
+    }),
+  ).toBe('none')
+
+  const line = page
+    .locator('.cm-lineNumbers .cm-gutterElement')
+    .filter({ hasText: /^4$/ })
+    .first()
+  await line.click()
+  const url = new URL(page.url())
+  expect(url.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(url.searchParams.get('line')).toBe('4')
+})
+
 test('light theme keeps selection and symbols visible', async ({ page }) => {
   await installMocks(page)
   await openPanicFile(page)

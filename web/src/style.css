@@ -253,19 +253,23 @@ aside {
   overflow: auto;
 }
 
-/* Clickable symbols produced by /api/v1/xref/spans. */
+/* Clickable symbols produced by /api/v1/xref/spans. Keep them visually
+   quiet by default; link affordance appears on hover, like code search. */
 .xref-symbol {
   cursor: pointer;
-  text-decoration: underline dotted var(--accent-dim);
-  text-underline-offset: 2px;
+  text-decoration: none;
+  border-radius: 2px;
 }
 
 .xref-symbol:hover {
-  background: var(--panel-2);
+  background: #ddf4ff;
+  box-shadow: 0 0 0 1px #b6d7ff;
+  text-decoration: underline;
   text-decoration-color: var(--accent);
+  text-underline-offset: 2px;
 }
 
-.xref-ambiguous {
+.xref-ambiguous:hover {
   text-decoration-style: dashed;
   text-decoration-color: var(--hit);
 }
@@ -273,8 +277,22 @@ aside {
 .xref-unresolved,
 .xref-unsupported {
   cursor: help;
-  text-decoration: underline dotted var(--muted);
-  text-underline-offset: 2px;
+  text-decoration: none;
+  border-radius: 2px;
+}
+
+.xref-unresolved:hover,
+.xref-unsupported:hover {
+  background: var(--panel-2);
+}
+
+.cm-lineNumbers .cm-gutterElement {
+  cursor: pointer;
+}
+
+.cm-lineNumbers .cm-gutterElement:hover {
+  color: var(--accent);
+  text-decoration: underline;
 }
 
 /* ---- tree ---- */
