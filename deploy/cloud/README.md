@@ -61,12 +61,14 @@ cat deploy/artifact-manifest.json
 
 `write-manifest.sh` fails on incompatible index format, `CURRENT` != live
 `snapshot_id`, or binary/live commit/version mismatch. It records
-`source_metadata_match`, `artifact_bytes_verified` (via `/proc/<pid>/exe`),
-`web_served_verified` (served index/build-info/asset hashes), plus
-`running_binary`, `web_served`, `index.builder_compatible`, `war_sha256` and
+`source_metadata_match`, `artifact_bytes_verified` (pidfile `/proc/<pid>/exe`
+matches disk **and** that PID owns the listening port), `web_served_verified`
+(served index/build-info/asset hashes and declared commit), plus
+`running_binary`, `web_served`, `index.index_format_compatible`,
+`index.builder_commit_matches_binary`, `war_sha256` and
 `disk_live_consistent`. `unknown`/dirty builds are never marked verified;
-`war_verified=false` means the WAR hash is disk-only. A different but
-compatible index builder commit is recorded, not treated as a format failure.
+`war_verified=false` means the WAR hash is disk-only. A compatible index
+built by a different commit is recorded, not treated as a format failure.
 
 `build-info` prints `commit: unknown` when the source bundle had no git
 metadata and no `OPENXREF_BUILD_COMMIT`/`OPENXREF_BUILD_DIRTY` was supplied;
