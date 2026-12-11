@@ -3191,7 +3191,7 @@ fn build_does_not_inherit_l2_from_an_incompatible_parent() {
 }
 
 #[test]
-fn l1_refs_join_l2_identity_without_upgrading_confidence() {
+fn uncovered_origin_refs_keep_navigable_l1_identity() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
     let a = "int foo(void) { return 0; }\n";
@@ -3221,16 +3221,17 @@ fn l1_refs_join_l2_identity_without_upgrading_confidence() {
     assert_eq!(x.status, "resolved");
     assert_eq!(x.targets.len(), 1);
     let t = &x.targets[0];
+    // b.c is not covered by scip:test, so the point query falls back to L1.
+    // The alias target exists in another evidence context and is not
+    // navigable from this one; the L1 identity must be kept instead.
+    assert_eq!(t.scheme, "l1");
+    assert_eq!(t.via, None);
     assert_eq!(
-        t.scheme, "scip",
-        "the logical target is shown as its L2 identity"
+        t.location.as_ref().unwrap().path,
+        "a.c",
+        "the L1 definition stays navigable"
     );
-    assert_eq!(t.via.as_deref(), Some("l1+scip"));
-    // L2 proves the definition identity, not the L1 resolution relation.
-    assert_eq!(
-        t.confidence, "heuristic",
-        "an L1 ref must never be upgraded to exact by an alias"
-    );
+    assert_eq!(t.confidence, "heuristic");
 
     // Spans must use the same canonical identity as the point query.
     let page = s.store().spans_in_file(b_id, 0, 1, None, 100).unwrap();
@@ -3240,7 +3241,7 @@ fn l1_refs_join_l2_identity_without_upgrading_confidence() {
         .find(|span| span.role == "reference")
         .unwrap();
     assert_eq!(ref_span.symbol_id, Some(t.symbol_id));
-    assert_eq!(ref_span.scheme.as_deref(), Some("scip"));
+    assert_eq!(ref_span.scheme.as_deref(), Some("l1"));
     assert_eq!(ref_span.confidence.as_deref(), Some("heuristic"));
     assert_eq!(ref_span.status, "resolved");
 
@@ -3287,6 +3288,100 @@ fn l1_refs_join_l2_identity_without_upgrading_confidence() {
         (p0[0].path.clone(), p0[0].line, p0[0].col),
         (p1[0].path.clone(), p1[0].line, p1[0].col)
     );
+}
+
+#[test]
+fn uncovered_origin_keeps_navigable_l1_target_over_alias() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let b = "int foo(void) { return 0; }\nint use(void) { return foo(); }\n";
+    write(root.path(), "b.c", b);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    // Origin A covers b.c and defines foo at exactly the same bytes as L1.
+    // Origin B does not cover b.c, so a B-scoped query falls back to L1.
+    let doc = Document {
+        relative_path: "b.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![
+            Occurrence {
+                range: vec![0, 4, 0, 7],
+                symbol: "cxx . b.c/ foo#".into(),
+                symbol_roles: 1,
+                ..Default::default()
+            },
+            Occurrence {
+                range: vec![1, 23, 1, 26],
+                symbol: "cxx . b.c/ foo#".into(),
+                symbol_roles: 8,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("b.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "A".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (b_id, line, col) = ref_pos(&s, "b.c", "foo");
+    let x = s
+        .store()
+        .xref_at_with_origin(b_id, line, col, Some("B"))
+        .unwrap();
+    assert_eq!(x.status, "resolved");
+    assert_eq!(x.targets.len(), 1, "alias must not duplicate the target");
+    assert_eq!(x.targets[0].scheme, "l1");
+    assert_eq!(
+        x.targets[0].location.as_ref().unwrap().path,
+        "b.c",
+        "the uncovered-origin fallback must stay navigable"
+    );
+
+    let l1_id: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='l1' AND name='foo'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let page = s.store().spans_in_file(b_id, 1, 2, Some("B"), 100).unwrap();
+    let span = page
+        .spans
+        .iter()
+        .find(|span| span.role == "reference")
+        .unwrap();
+    assert_eq!(span.symbol_id, Some(l1_id));
+    assert_eq!(span.scheme.as_deref(), Some("l1"));
+
+    // The default view sees A's SCIP evidence only, still one navigable target.
+    let default = s.store().xref_at(b_id, line, col).unwrap();
+    assert_eq!(default.targets.len(), 1);
+    assert_eq!(default.targets[0].scheme, "scip");
+    assert!(default.targets[0].location.is_some());
 }
 
 #[test]
@@ -3366,7 +3461,7 @@ fn alias_requires_exact_location_overlap() {
 }
 
 #[test]
-fn alias_keeps_ambiguous_candidates() {
+fn uncovered_alias_does_not_collapse_ambiguity() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
     let a = "int foo(void) { return 0; }\n";
@@ -3410,14 +3505,10 @@ fn alias_keeps_ambiguous_candidates() {
     assert_eq!(x.targets.len(), 2, "both candidates are kept");
     let scip = x.targets.iter().filter(|t| t.scheme == "scip").count();
     let l1 = x.targets.iter().filter(|t| t.scheme == "l1").count();
-    assert_eq!((scip, l1), (1, 1));
-    // The promoted candidate still keeps the L1 confidence.
-    for t in &x.targets {
-        if t.scheme == "scip" {
-            assert_eq!(t.confidence, "heuristic");
-            assert_eq!(t.via.as_deref(), Some("l1+scip"));
-        }
-    }
+    // b.c is uncovered, so both candidates stay L1 and navigable.
+    assert_eq!((scip, l1), (0, 2));
+    assert!(x.targets.iter().all(|t| t.location.is_some()));
+    assert!(x.targets.iter().all(|t| t.via.is_none()));
 }
 
 #[test]

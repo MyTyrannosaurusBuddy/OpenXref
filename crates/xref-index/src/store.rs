@@ -1151,6 +1151,11 @@ impl Store {
         // bidirectional L1→SCIP alias keeps the SCIP identity but the L1
         // evidence confidence. Cache both lookups so this stays O(symbols),
         // not one point query per span.
+        let view_origin: Option<String> = match &filter {
+            OriginFilter::L1 => Some("l1".to_string()),
+            OriginFilter::Only(o) => Some(o.clone()),
+            OriginFilter::L2 => None,
+        };
         let mut alias_cache: HashMap<i64, Option<i64>> = HashMap::new();
         let mut meta_cache: HashMap<i64, (String, String, String)> = HashMap::new();
         let mut canonical = |id: i64, confidence: Option<&String>| -> Result<CanonicalTarget> {
@@ -1173,21 +1178,39 @@ impl Store {
                     }
                 };
                 if let Some(alias_id) = alias {
-                    let meta = match meta_cache.get(&alias_id) {
-                        Some(m) => m.clone(),
-                        None => {
-                            let m = self.symbol_identity(alias_id)?;
-                            meta_cache.insert(alias_id, m.clone());
-                            m
-                        }
+                    // Same rule as the point query: only replace L1 when the
+                    // alias has a location visible in this origin.
+                    let navigable = match view_origin.as_deref() {
+                        Some(o) => self.conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM symbol_locations
+                                          WHERE symbol_id=?1 AND origin=?2)",
+                            params![alias_id, o],
+                            |r| r.get::<_, i64>(0).map(|v| v != 0),
+                        )?,
+                        None => self.conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM symbol_locations
+                                          WHERE symbol_id=?1)",
+                            params![alias_id],
+                            |r| r.get::<_, i64>(0).map(|v| v != 0),
+                        )?,
                     };
-                    return Ok(CanonicalTarget {
-                        id: alias_id,
-                        scheme: meta.0,
-                        name: meta.1,
-                        kind: meta.2,
-                        confidence: confidence.cloned(),
-                    });
+                    if navigable {
+                        let meta = match meta_cache.get(&alias_id) {
+                            Some(m) => m.clone(),
+                            None => {
+                                let m = self.symbol_identity(alias_id)?;
+                                meta_cache.insert(alias_id, m.clone());
+                                m
+                            }
+                        };
+                        return Ok(CanonicalTarget {
+                            id: alias_id,
+                            scheme: meta.0,
+                            name: meta.1,
+                            kind: meta.2,
+                            confidence: confidence.cloned(),
+                        });
+                    }
                 }
             }
             Ok(CanonicalTarget {
@@ -2056,14 +2079,21 @@ impl Store {
                     if let Some(mut a) =
                         self.target_for_symbol(alias_id, Some("l1+scip"), origin)?
                     {
-                        a.rank = t.rank;
-                        // L2 proves the definition identity, not the L1
-                        // resolution relation: keep the L1 confidence.
-                        a.confidence = t.confidence.clone();
-                        if seen.insert(a.symbol_id) {
-                            out.push(a);
+                        // Only replace the L1 identity when the alias has a
+                        // navigable location in this evidence context. An
+                        // uncovered-origin fallback must keep the L1 target
+                        // instead of dropping it because the SCIP row belongs
+                        // to a different origin.
+                        if a.location.is_some() {
+                            a.rank = t.rank;
+                            // L2 proves the definition identity, not the L1
+                            // resolution relation: keep the L1 confidence.
+                            a.confidence = t.confidence.clone();
+                            if seen.insert(a.symbol_id) {
+                                out.push(a);
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
             }
