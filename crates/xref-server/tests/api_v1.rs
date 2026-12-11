@@ -208,6 +208,22 @@ async fn include_paths_are_exposed_and_resolved() {
 }
 
 #[tokio::test]
+async fn xref_spans_can_expose_incomplete_evidence_with_lower_cap() {
+    let f = fixture(&[("a.c", "void a(void) {}\nvoid b(void) {}\nvoid c(void) {}\n")]);
+    let (s, v) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=3&cap=2",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["complete"], false);
+    let spans = v["spans"].as_array().unwrap();
+    assert_eq!(spans.len(), 2);
+    assert!(spans.iter().all(|span| span["incomplete"] == true));
+}
+
+#[tokio::test]
 async fn xref_spans_are_windowed_and_typed() {
     let f = fixture(&[(
         "a.c",

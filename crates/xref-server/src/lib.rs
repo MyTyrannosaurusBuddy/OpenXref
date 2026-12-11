@@ -417,6 +417,9 @@ struct V1XrefSpans {
     end_line: Option<usize>,
     snapshot_id: Option<String>,
     origin: Option<String>,
+    /// Optional lower cap for reproducing/observing `incomplete` evidence.
+    /// Clamped to the server hard cap; it can never raise it.
+    cap: Option<usize>,
 }
 
 async fn v1_xref_spans(
@@ -443,12 +446,15 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         )));
     }
     let want_end = end.min(start + MAX_FILE_LINES).min(lines.len());
+    // A caller may lower the span cap to inspect evidence completeness; the
+    // server hard cap is still the upper bound.
+    let span_cap = p.cap.unwrap_or(MAX_SPANS).clamp(1, MAX_SPANS);
     let page = searcher.store().spans_in_file(
         meta.id,
         start as u32,
         want_end as u32,
         p.origin.as_deref(),
-        MAX_SPANS,
+        span_cap,
     )?;
     let includes: Vec<Value> = searcher
         .store()
