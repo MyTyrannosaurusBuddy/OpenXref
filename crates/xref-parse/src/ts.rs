@@ -621,15 +621,18 @@ fn symbol_kind(kind: &str) -> SymbolKind {
     }
 }
 
-fn is_c_non_symbol_ref(name: &str, kind: &str) -> bool {
+fn is_c_non_symbol_ref(name: &str, _kind: &str) -> bool {
     const PRIMITIVES: &[&str] = &[
         "char", "int", "long", "short", "float", "double", "void", "signed", "unsigned", "bool",
         "_Bool", "_Complex",
     ];
-    if kind == "type" && PRIMITIVES.contains(&name) {
+    if PRIMITIVES.contains(&name) {
         return true;
     }
-    if name.starts_with("__builtin") || name.starts_with("__attribute") {
+    if name.starts_with("__builtin")
+        || name.starts_with("__attribute")
+        || name.starts_with("attribute_")
+    {
         return true;
     }
     if name.starts_with("__") && name.ends_with("__") {

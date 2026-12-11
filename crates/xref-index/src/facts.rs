@@ -20,7 +20,7 @@ use xref_parse::ParsedFile;
 /// Bump when the serialized shape of `ParsedFile` changes.
 pub const FACTS_SCHEMA_VERSION: u32 = 2;
 /// Bump when extraction rules (queries, classification, scopes) change.
-pub const EXTRACTOR_VERSION: u32 = 5;
+pub const EXTRACTOR_VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
