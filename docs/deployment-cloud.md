@@ -1,0 +1,122 @@
+# OpenXref on the compute cloud
+
+Deployment target: `10.227.192.155` (256 cores, 503 GB RAM), serving the xnu
+source tree at:
+
+```
+https://competitor-opengrok.x-ringtek1.com/openxref/
+```
+
+The host has no GitHub access and no Rust toolchain. The binary is built
+locally in WSL with the static musl target and uploaded.
+
+## Request path
+
+```
+browser
+  -> openresty on 10.227.193.59 (public HTTPS)
+  -> 10.227.192.155:8080 (Tomcat, existing OpenGrok host)
+  -> /openxref context: deploy/tomcat-proxy (small reverse-proxy servlet)
+  -> 127.0.0.1:7891 (xref serve)
+```
+
+The servlet strips the `/openxref` prefix before forwarding, so the Rust
+server does not need a base-path option. The web UI is built with
+`npm run build:openxref`, which sets Vite's `base` and therefore the asset
+and API URLs to `/openxref/...`.
+
+Tomcat already has `autoDeploy=true`; dropping `openxref.war` into
+`webapps/` deploys the context without touching the OpenGrok root app.
+
+## Server layout
+
+```
+~/openxref/
+  bin/xref                      static x86_64-linux-musl binary
+  web/                          Vite build with base=/openxref/
+  src/xnu -> ~/decompile/xnu    read-only source symlink
+  index/xnu/                    index snapshots; CURRENT is published atomically
+  logs/index.log, index.err     index stdout/timing
+  logs/serve.log                HTTP server log
+  run/index.pid, serve.pid
+  deploy/                       uploaded WAR, source bundle, scripts
+```
+
+## Build the binary locally
+
+```bash
+# One-time WSL setup
+rustup target add x86_64-unknown-linux-musl
+sudo apt-get install -y musl-tools
+
+# In the repo, with current source
+cargo build --release --target x86_64-unknown-linux-musl -j 8
+```
+
+`rusqlite` is bundled and tree-sitter's C parsers compile with `musl-gcc`,
+so the resulting binary has no glibc dependency. This matters because the
+cloud host is Ubuntu 20.04 (glibc 2.31) while the build host is newer.
+
+## Build the web UI and WAR
+
+```powershell
+cd web
+npm run build:openxref
+
+# output/deploy/openxref.war (Servlet API jar copied from the server's Tomcat)
+.\deploy\tomcat-proxy\build.ps1
+```
+
+## First index
+
+The source is never copied into the output tree and is never modified. The
+indexer only reads through `~/openxref/src/xnu`; all writes go to
+`~/openxref/index/xnu`.
+
+```bash
+ln -sfn ~/decompile/xnu ~/openxref/src/xnu
+RAYON_NUM_THREADS=128 bash ~/openxref/deploy/cloud/index-xnu.sh
+```
+
+The index is published only when `index/xnu/CURRENT` exists. A failed build
+leaves staging data behind but does not publish a half snapshot.
+
+## Run
+
+```bash
+bash ~/openxref/deploy/cloud/start.sh
+bash ~/openxref/deploy/cloud/status.sh
+bash ~/openxref/deploy/cloud/stop.sh
+```
+
+`start.sh` binds `127.0.0.1:7891`; only the Tomcat proxy exposes it.
+
+## Threading
+
+File parsing and extraction are parallel through Rayon. The SQLite writer
+and the reference resolver are serial. `RAYON_NUM_THREADS` is the only
+thread knob; the deployment script defaults to 128 on this 256-core host.
+The measured index run and peak RSS are recorded in `docs/performance.md`.
+The 2026-12-11 first full xnu index took 197s wall with 128 Rayon threads,
+peaked at about 658 MiB RSS, and produced 434,529 symbols / 2,150,402 refs.
+
+## Updates
+
+1. Build a new `xref` binary and `web/` with the same commands.
+2. Upload them over the existing files; keep the old binary until the new
+   index has published `CURRENT`.
+3. Run `index-xnu.sh` (incremental when `CURRENT` already exists).
+4. Restart `xref serve`; it opens the `CURRENT` generation at startup.
+5. If the proxy changed, upload `openxref.war` and let Tomcat redeploy.
+
+The full source snapshot and a git bundle are uploaded to
+`~/openxref/deploy/` so the server-side deployment can be audited without
+GitHub access.
+
+## Limits
+
+- This deployment indexes xnu only. It is not an AOSP-scale claim.
+- Static source is read-only by construction: the binary has no write path
+  into the source tree, and output/caches live under `~/openxref/index/xnu`.
+- The server process is started with `nohup`; it does not install a system
+  service (the account has no passwordless sudo).

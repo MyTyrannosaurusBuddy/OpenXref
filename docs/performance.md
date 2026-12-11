@@ -163,3 +163,43 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
 - 流式 symbol_file_roles + Vec 文件去重:185.1s,峰值 1,986.8MB;merge 6.20s(setup 3.61s、plan 1.48s)
 - 峰值无变化(噪声内),merge 阶段反而慢约 1s;总耗时差异主要来自 store/stream 阶段的运行间波动。
 - 结论:不合入。峰值不由 merge 记录主导,该改动没有可测收益。
+
+## xnu 全量索引：计算云首次部署（2026-12-11）
+
+语料与主机：
+
+- 源码：`~/decompile/xnu`，commit `f6217f891ac0bb64f3d375211650a4c1ff8ca1ea`，244MB；
+  `find` 统计 5,730 个文件；索引器记录 5,683 个文件（4,262 parsed、13 skipped）。
+- 主机：10.227.192.155，256 核 / 503GB RAM / Ubuntu 20.04；运行前 load average 约 13。
+- 参数：`RAYON_NUM_THREADS=128`，默认 `parse_chunk=256`、`ref_batch=100000`。
+- 源码通过 `~/openxref/src/xnu -> ~/decompile/xnu` 软链接只读访问；
+  所有输出在 `~/openxref/index/xnu`。
+
+结果（首次全量，无父代）：
+
+| 指标 | 数值 |
+|---|---|
+| wall（`/usr/bin/time`） | **197.140s（3:17）** |
+| user / sys | 237.90s / 5,720.24s |
+| CPU（`/usr/bin/time`） | 3022% |
+| 真实峰值 RSS | **674,272 KB（约 658 MiB）** |
+| files | 5,683（4,262 parsed、13 skipped） |
+| symbols | 434,529 |
+| refs | 2,150,402（1,442,725 resolved、239,184 ambiguous、177,559 unresolved） |
+| includes | 33,006 |
+| trigram | 11.2 MB |
+| facts | 24 hits / 4,238 misses（首建） |
+| 输出体积 | 1.3GB |
+| generation | `gen-1796970896924` |
+
+说明：
+
+- 这是单机、单语料的一次测量，不外推 AOSP；xnu 只有 5,683 个索引文件。
+- 3022% CPU 说明解析阶段确实并行；SQLite 写入和 resolver 仍串行。
+  `sys` 时间远大于 wall 是并行线程系统调用累计值，不是墙钟。
+- 索引发布后 `CURRENT` 存在；`git -C ~/decompile/xnu status --porcelain`
+  为空，索引期间未修改源码。
+- 外网端到端验证（同一域名、经 openresty + Tomcat 代理）：
+  `panic` 搜索返回 200 hits，客户端耗时约 262ms；stats、tree、file、
+  xref 请求均为 200。真实 Chrome 中搜索、打开
+  `bsd/dev/arm/systemcalls.c`、显示 xref 候选均正常。

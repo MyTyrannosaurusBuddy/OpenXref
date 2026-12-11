@@ -3,6 +3,7 @@
 /output
 /web/node_modules
 /web/dist
+/web/dist-openxref
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

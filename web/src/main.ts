@@ -114,8 +114,13 @@ interface Stats {
 // Helpers
 // ---------------------------------------------------------------------------
 
+// Vite sets BASE_URL from the build `base`. Keep API calls under the same
+// prefix so the UI works both at `/` and behind a reverse proxy such as
+// `/openxref/`.
+const API_BASE = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '')
+
 async function api<T>(url: string): Promise<T> {
-  const r = await fetch(url)
+  const r = await fetch(`${API_BASE}${url}`)
   if (!r.ok) {
     const body = await r.json().catch(() => ({ error: r.statusText }))
     throw new Error(body.error || r.statusText)
