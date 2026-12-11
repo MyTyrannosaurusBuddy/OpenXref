@@ -451,10 +451,15 @@ schema v2 改造归属：content/doc_id/pack → M1（已完成）；symbol/ref/
     `symbols` 仍是共享逻辑身份；元数据（raw_symbol/name/kind/container）跨 origin
     冲突时拒绝导入，不静默 last-wins。
   - 默认查询合并所有有效 origin：occurrence 按 `(file,start,end,name)` 合并，target 取
-    并集（同一 target 的 `origins` 聚合，confidence 取支持它的最高值）；status 规则：
-    跨 origin 的 rank-0 target 唯一 → resolved；不同 → ambiguous；无 target 时按
-    unsupported/unresolved 证据。`candidate_count` 按唯一身份计数。显式 `origin`
-    只返回该 origin 的视图；该 origin 未覆盖文档时回退 L1。
+    并集（同一 target 的 `origins` 聚合，confidence 取支持它的最高值）。直接定义路径同样
+    返回合并集合：同身份同位置去重，不同身份并存，默认多于一个 target 即 `ambiguous`；
+    显式 `origin` 才单视图。status 规则：跨 origin 的 rank-0 target 唯一 → resolved；
+    不同 → ambiguous；无 target 时按 unsupported/unresolved 证据。`candidate_count` 按
+    唯一身份计数。
+  - 显式 `origin` 是否回退 L1 只看 `document_coverage(file, origin)`：该 origin 覆盖
+    文档就只用它的 locations/refs，绝不因同 span 有 L1 定义而混回 L1；未覆盖时才回退 L1。
+    `/api/v1/symbols` 不支持 origin 过滤（身份跨 origin 共享），传参会返回 400 而不是
+    被静默忽略。
   - 普通 build 按 `(path, origin, hash)` 独立继承/失效，依赖检查也只用同 origin 的
     locations；一个 origin 失效不会误撤另一个。
   - generation manifest 的 `import` 记录 `origins` 与逐 origin 的 `contexts`

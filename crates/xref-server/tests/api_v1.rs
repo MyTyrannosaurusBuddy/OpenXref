@@ -145,6 +145,20 @@ async fn last_page_at_the_offset_limit_has_no_next() {
 }
 
 #[tokio::test]
+async fn symbols_rejects_origin_instead_of_ignoring_it() {
+    let f = fixture(&[("a.c", "int foo(void) { return 0; }\n")]);
+    let (s, v) = get(&f.app, "/api/v1/symbols?name=foo&origin=scip-a").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("shared across origins"),
+        "unexpected error: {v}"
+    );
+}
+
+#[tokio::test]
 async fn wrong_snapshot_is_a_conflict() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, _) = get(&f.app, "/api/v1/stats?snapshot_id=gen-nope").await;

@@ -62,6 +62,8 @@ interface Target {
   location: TargetLocation | null
   /** Set when an L1 target was promoted to its proven SCIP alias. */
   via?: string | null
+  /** Contexts supporting this target (ref origins / definition origins). */
+  origins?: string[]
 }
 interface XrefResponse {
   snapshot_id: string

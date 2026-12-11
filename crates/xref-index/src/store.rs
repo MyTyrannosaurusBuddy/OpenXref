@@ -1022,13 +1022,20 @@ impl Store {
         col: u32,
         origin: Option<&str>,
     ) -> Result<XrefResult> {
-        // 1. Cursor inside a symbol definition/declaration.
-        if let Some(t) = self.target_at_symbol(file_id, line, col, origin)? {
+        // 1. Cursor inside one or more symbol definitions/declarations.
+        let targets = self.target_at_symbol(file_id, line, col, origin)?;
+        if !targets.is_empty() {
+            let count = targets.len();
             return Ok(XrefResult {
-                status: STATUS_RESOLVED.to_string(),
-                targets: vec![t],
+                status: if count == 1 {
+                    STATUS_RESOLVED
+                } else {
+                    STATUS_AMBIGUOUS
+                }
+                .to_string(),
+                targets,
                 via_ref: false,
-                candidate_count: Some(1),
+                candidate_count: Some(count as u32),
                 candidates_truncated: false,
             });
         }
@@ -1119,71 +1126,150 @@ impl Store {
         })
     }
 
+    /// All symbol identities overlapping the cursor, merged per identity.
+    /// With an explicit origin, only that origin's view is used when it
+    /// covers the document; L1 is a fallback only for uncovered documents
+    /// (never a same-span heuristic). The default view uses all L2 origins
+    /// and excludes L1 for covered documents.
     fn target_at_symbol(
         &self,
         file_id: i64,
         line: u32,
         col: u32,
         origin: Option<&str>,
-    ) -> Result<Option<XrefTarget>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT s.id, s.name, s.kind, s.scheme, COALESCE(s.raw_symbol, s.key),
-                        f.path, l.line, l.col, l.end_line, l.end_col,
-                        l.start_byte, l.end_byte, l.role, l.confidence,
-                        (SELECT GROUP_CONCAT(DISTINCT l2.origin)
-                         FROM symbol_locations l2
-                         WHERE l2.symbol_id=s.id AND l2.file_id=l.file_id
-                           AND l2.start_byte=l.start_byte AND l2.end_byte=l.end_byte)
-                 FROM symbols s
-                 JOIN symbol_locations l ON l.symbol_id = s.id
-                 JOIN files f ON f.id = l.file_id
-                 WHERE l.file_id=?1
-                   AND (l.line < ?2 OR (l.line = ?2 AND l.col <= ?3))
-                   AND (l.end_line > ?2 OR (l.end_line = ?2 AND l.end_col >= ?3))
-                   AND (?4 IS NULL
-                        OR l.origin=?4
-                        OR (l.origin='l1' AND NOT EXISTS (
-                              SELECT 1 FROM symbol_locations l3
-                              WHERE l3.file_id=l.file_id AND l3.start_byte=l.start_byte
-                                AND l3.end_byte=l.end_byte AND l3.origin=?4)))
-                 ORDER BY CASE WHEN ?4 IS NOT NULL AND l.origin=?4 THEN 0 ELSE 1 END,
-                          CASE l.confidence WHEN 'exact' THEN 0 ELSE 1 END,
-                          CASE WHEN s.scheme='scip' THEN 0 ELSE 1 END,
-                          (l.end_byte - l.start_byte) ASC, l.id ASC
-                 LIMIT 1",
-                params![file_id, line, col, origin],
-                |r| {
-                    let origins: String = r.get::<_, Option<String>>(14)?.unwrap_or_default();
-                    Ok(XrefTarget {
-                        symbol_id: r.get(0)?,
-                        rank: 0,
-                        confidence: r.get(13)?,
-                        name: r.get(1)?,
-                        kind: r.get(2)?,
-                        scheme: r.get(3)?,
-                        raw_symbol: r.get(4)?,
-                        location: Some(XrefLocSpan {
-                            path: r.get(5)?,
-                            line: r.get(6)?,
-                            col: r.get(7)?,
-                            end_line: r.get(8)?,
-                            end_col: r.get(9)?,
-                            start_byte: r.get(10)?,
-                            end_byte: r.get(11)?,
-                        }),
-                        role: r.get(12)?,
-                        via: None,
-                        origins: origins
-                            .split(',')
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect(),
-                    })
-                },
-            )
-            .optional()?)
+    ) -> Result<Vec<XrefTarget>> {
+        let covered_by_origin: Option<bool> = match origin {
+            Some(o) => Some(self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM document_coverage WHERE file_id=?1 AND origin=?2)",
+                params![file_id, o],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )?),
+            None => None,
+        };
+        let filter: Option<&str> = match (origin, covered_by_origin) {
+            (Some(o), Some(true)) => Some(o),
+            (Some(_), Some(false)) => Some("l1"),
+            _ => {
+                let covered: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM document_coverage WHERE file_id=?1)",
+                    params![file_id],
+                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                )?;
+                if covered {
+                    None
+                } else {
+                    Some("l1")
+                }
+            }
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.name, s.kind, s.scheme, COALESCE(s.raw_symbol, s.key),
+                    f.path, l.line, l.col, l.end_line, l.end_col,
+                    l.start_byte, l.end_byte, l.role, l.confidence, l.origin
+             FROM symbols s
+             JOIN symbol_locations l ON l.symbol_id = s.id
+             JOIN files f ON f.id = l.file_id
+             WHERE l.file_id=?1
+               AND (l.line < ?2 OR (l.line = ?2 AND l.col <= ?3))
+               AND (l.end_line > ?2 OR (l.end_line = ?2 AND l.end_col >= ?3))
+               AND ((?4 IS NOT NULL AND l.origin=?4)
+                    OR (?4 IS NULL AND l.origin!='l1'))
+             ORDER BY (l.end_byte - l.start_byte) ASC, l.id ASC",
+        )?;
+        let rows = stmt.query_map(params![file_id, line, col, filter], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, u32>(6)?,
+                r.get::<_, u32>(7)?,
+                r.get::<_, u32>(8)?,
+                r.get::<_, u32>(9)?,
+                r.get::<_, u32>(10)?,
+                r.get::<_, u32>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
+                r.get::<_, String>(14)?,
+            ))
+        })?;
+
+        // symbol id -> (target, span length). Same identity and same span
+        // merges origins/confidence; a shorter overlapping span replaces it.
+        let mut best: HashMap<i64, (XrefTarget, u32)> = HashMap::new();
+        for row in rows {
+            let (
+                symbol_id,
+                name,
+                kind,
+                scheme,
+                raw_symbol,
+                path,
+                l_line,
+                l_col,
+                end_line,
+                end_col,
+                start_byte,
+                end_byte,
+                role,
+                confidence,
+                origin,
+            ) = row?;
+            let span = end_byte.saturating_sub(start_byte);
+            let mut target = XrefTarget {
+                symbol_id,
+                rank: 0,
+                confidence,
+                name,
+                kind,
+                scheme,
+                raw_symbol,
+                location: Some(XrefLocSpan {
+                    path,
+                    line: l_line,
+                    col: l_col,
+                    end_line,
+                    end_col,
+                    start_byte,
+                    end_byte,
+                }),
+                role,
+                via: None,
+                origins: vec![origin],
+            };
+            match best.get_mut(&symbol_id) {
+                Some((existing, best_span)) if *best_span == span => {
+                    existing.origins.append(&mut target.origins);
+                    existing.origins.sort();
+                    existing.origins.dedup();
+                    if target.confidence == "exact" {
+                        existing.confidence = "exact".to_string();
+                    }
+                }
+                Some((existing, best_span)) if span < *best_span => {
+                    *existing = target;
+                    *best_span = span;
+                }
+                Some(_) => {}
+                None => {
+                    best.insert(symbol_id, (target, span));
+                }
+            }
+        }
+        let mut targets: Vec<(XrefTarget, u32)> = best.into_values().collect();
+        // Deterministic display order: proven confidence, SCIP identity,
+        // shortest span, symbol id.
+        targets.sort_by(|a, b| {
+            (a.0.confidence != "exact")
+                .cmp(&(b.0.confidence != "exact"))
+                .then((a.0.scheme != "scip").cmp(&(b.0.scheme != "scip")))
+                .then(a.1.cmp(&b.1))
+                .then(a.0.symbol_id.cmp(&b.0.symbol_id))
+        });
+        Ok(targets.into_iter().map(|(t, _)| t).collect())
     }
 
     /// References whose span covers the cursor. With an explicit origin the

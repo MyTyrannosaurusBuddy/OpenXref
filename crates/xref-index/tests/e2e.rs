@@ -3282,6 +3282,147 @@ fn inherited_l2_invalidates_per_origin() {
 }
 
 #[test]
+fn definition_conflict_across_origins_is_ambiguous() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int foo(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let import = |origin: &str, symbol: &str| {
+        let index = Index {
+            metadata: Some(Metadata {
+                project_root: format!("file://{}", root.path().display()),
+                ..Default::default()
+            })
+            .into(),
+            documents: vec![Document {
+                relative_path: "a.c".into(),
+                position_encoding: EnumOrUnknown::new(
+                    PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+                ),
+                occurrences: vec![Occurrence {
+                    range: vec![0, 4, 0, 7],
+                    symbol: symbol.into(),
+                    symbol_roles: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let path = root.path().join(format!("{origin}.scip"));
+        fs::write(&path, index.write_to_bytes().unwrap()).unwrap();
+        xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: path,
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+        .unwrap();
+    };
+    import("scip-a", "cxx . a.c/ alpha#");
+    import("scip-b", "cxx . a.c/ beta#");
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let a_id: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+        .unwrap();
+
+    // Different identities at the same definition span: ambiguous by default.
+    let x = s.store().xref_at(a_id, 1, 5).unwrap();
+    assert_eq!(x.status, "ambiguous");
+    assert_eq!(x.targets.len(), 2);
+    assert_eq!(x.candidate_count, Some(2));
+
+    // Explicit origins see only their own definition.
+    let a = s
+        .store()
+        .xref_at_with_origin(a_id, 1, 5, Some("scip-a"))
+        .unwrap();
+    assert_eq!(a.status, "resolved");
+    assert_eq!(a.targets.len(), 1);
+    assert_eq!(a.targets[0].raw_symbol, "cxx . a.c/ alpha#");
+    assert!(a.targets[0].origins.iter().any(|o| o == "scip-a"));
+    let b = s
+        .store()
+        .xref_at_with_origin(a_id, 1, 5, Some("scip-b"))
+        .unwrap();
+    assert_eq!(b.targets[0].raw_symbol, "cxx . a.c/ beta#");
+}
+
+#[test]
+fn explicit_origin_does_not_fall_back_to_l1_definition() {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{Document, Index, Metadata, Occurrence, PositionEncoding};
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int foo(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    // The origin covers a.c but its only definition is at a different span.
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![Document {
+            relative_path: "a.c".into(),
+            position_encoding: EnumOrUnknown::new(
+                PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+            ),
+            occurrences: vec![Occurrence {
+                range: vec![0, 9, 0, 12],
+                symbol: "cxx . a.c/ bar#".into(),
+                symbol_roles: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("index.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "scip-a".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let a_id: i64 = s
+        .store()
+        .conn()
+        .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+        .unwrap();
+    // The origin *covers* the document, so its view has no definition here;
+    // L1 must not be re-added just because a same-span L1 location exists.
+    let x = s
+        .store()
+        .xref_at_with_origin(a_id, 1, 5, Some("scip-a"))
+        .unwrap();
+    assert_eq!(x.status, "unresolved");
+    assert!(x.targets.is_empty());
+    // The default L2 view hides L1 for a covered document too.
+    let x = s.store().xref_at(a_id, 1, 5).unwrap();
+    assert_eq!(x.status, "unresolved");
+    assert!(x.targets.is_empty());
+}
+
+#[test]
 fn failed_scip_import_does_not_publish() {
     use protobuf::EnumOrUnknown;
     use protobuf::Message;

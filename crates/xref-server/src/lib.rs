@@ -436,6 +436,9 @@ struct V1Symbols {
     snapshot_id: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    /// Not supported for this endpoint: identities are shared across
+    /// origins. Rejecting beats silently ignoring the parameter.
+    origin: Option<String>,
 }
 
 async fn v1_symbols(
@@ -447,6 +450,12 @@ async fn v1_symbols(
 
 fn v1_symbols_in(searcher: &Searcher, p: V1Symbols) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    if p.origin.is_some() {
+        return Err(ApiError::bad_request(
+            "origin filtering is not supported for /api/v1/symbols: symbol identities are shared across origins"
+                .to_string(),
+        ));
+    }
     let limit = p.limit.unwrap_or(50).clamp(1, 500);
     let offset = paged_offset(p.offset)?;
     let rows = searcher
