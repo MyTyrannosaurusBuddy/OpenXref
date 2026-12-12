@@ -156,7 +156,24 @@ UI 契约：
   查看 refs。
 - 点击位置是声明时，导航使用 `definition`，不是点击的 occurrence。
 
-## 7. `GET /api/v1/refs`
+## 7. `GET /api/v1/symbols`
+
+请求：`name`（子串匹配，按精确名优先）、`role?`（`definition` /
+`declaration`）、`limit`（默认 50，上限 500）、`offset`、`snapshot_id?`。
+
+返回：`symbols[]`（`symbol_id`、`name`、`kind`、`path`、`role`、0-based
+UTF-16/字节范围）、`next_offset`。`role=definition` 用于 Definition 搜索模式；
+默认 Symbol 模式同时返回声明和定义的代表位置。
+
+## 8. `GET /api/v1/files`
+
+请求：`path`（子串匹配）、`limit`（默认 100，上限 500）、`offset`、
+`snapshot_id?`。
+
+返回：`files[]`（`path`、`lang`、`size`、`mtime`）、`next_offset`。
+用于 File Path 搜索模式。
+
+## 9. `GET /api/v1/refs`
 
 请求：`symbol_id`、`limit`（默认 **100**，服务端上限 1000）、`offset`、
 `origin?`、`snapshot_id?`。

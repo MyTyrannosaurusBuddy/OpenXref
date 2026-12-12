@@ -1148,6 +1148,24 @@ async fn real_scip_origins_expose_distinct_definitions_over_http() {
 }
 
 #[tokio::test]
+async fn symbol_definition_and_file_path_search_contracts() {
+    let f = fixture(&[("a.c", "int foo(void);\nint foo(void) { return 0; }\n")]);
+    let (s, v) = get(&f.app, "/api/v1/symbols?name=foo&role=definition&limit=10").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let symbols = v["symbols"].as_array().unwrap();
+    assert!(!symbols.is_empty());
+    assert!(symbols.iter().all(|symbol| symbol["role"] == "definition"));
+
+    let (s, bad) = get(&f.app, "/api/v1/symbols?name=foo&role=bogus&limit=10").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+
+    let (s, files) = get(&f.app, "/api/v1/files?path=a.c&limit=10").await;
+    assert_eq!(s, StatusCode::OK, "{files}");
+    assert_eq!(files["files"][0]["path"], "a.c");
+    assert!(files["files"][0]["size"].is_number());
+}
+
+#[tokio::test]
 async fn external_target_is_visible_over_http() {
     use protobuf::EnumOrUnknown;
     use protobuf::Message;

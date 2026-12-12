@@ -29,17 +29,17 @@ OpenXref 现在：
 | 能力 | OpenGrok | OpenXref 当前 |
 |---|---|---|
 | 全文搜索 | `full=` | `q=`，支持词/短语/正则/`file:`/`lang:` |
-| Definition 搜索 | 有 | 无 |
-| Symbol 搜索 | 有 | 无 |
-| 文件路径搜索 | 有独立入口 | 只能用 `file:` 语法 |
+| Definition 搜索 | 有 | 有（`/api/v1/symbols?role=definition`，UI 模式） |
+| Symbol 搜索 | 有 | 有（UI 模式） |
+| 文件路径搜索 | 有独立入口 | 有（`/api/v1/files`，UI 模式） |
 | History 搜索 | 有 | 无 |
 | Type 过滤 | 有 | 无 |
 | 多项目选择 | 有，项目多选 | 项目列表可进入，但无跨项目搜索 |
-| 结果分组 | 按目录 + 文件 | 仅按文件 |
-| 行级摘要 | 有，带上下文省略 | 有原始行文本，无高亮 |
-| 命中高亮 | 有 | 无 |
+| 结果分组 | 按目录 + 文件 | 全文结果已按目录 + 文件 |
+| 行级摘要 | 有，带上下文省略 | 有原始行文本，已高亮命中词 |
+| 命中高亮 | 有 | 有（简单词/短语；复杂正则不保证） |
 | 总数 | 显示 `Results 1–25 of 750` | 只显示“已显示 N / more available”，没有总数 |
-| 分页 | 25/页，页码 | 100/页，`Load more`（本轮新增） |
+| 分页 | 25/页，页码 | 100/页，`Load more` |
 | 排序 | relevance / last modified / path | 固定内部顺序 |
 | 搜索范围 | 多 project | 单 project |
 
@@ -91,8 +91,8 @@ OpenXref `q=panic` 实测：100/页，可 `Load more`，但没有总数、目录
 
 P0（检索可用性）：
 
-1. Definition / Symbol / File Path / History 检索入口
-2. 搜索结果按目录+文件分组、命中高亮、总数/排序
+1. ~~Definition / Symbol / File Path 检索入口~~（已完成）
+2. ~~搜索结果按目录+文件分组、命中高亮~~；总数/排序仍缺
 3. 文件页目录元数据（#Lines/LOC/大小）与面包屑
 
 P1（语义与规模）：

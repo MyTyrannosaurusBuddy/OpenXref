@@ -1007,6 +1007,24 @@ impl Store {
             .as_ref())
     }
 
+    /// Path search for the file-picker UI. Substring match, ordered by path.
+    pub fn search_files(
+        &self,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, Option<String>, i64, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, lang, size, mtime FROM files
+             WHERE path LIKE ?1 ESCAPE '\\'
+             ORDER BY path LIMIT ?2",
+        )?;
+        let like = format!("%{}%", escape_like(pattern));
+        let rows = stmt.query_map(params![like, limit as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn file_by_path(&self, path: &str) -> Result<Option<FileMeta>> {
         Ok(self
             .conn
@@ -2428,7 +2446,12 @@ impl Store {
     /// Search symbols by name. Each row is one symbol with a single
     /// representative location (definition first), ordered by a total order
     /// (exact name, length, name, symbol id) so pages are stable.
-    pub fn search_symbols(&self, name: &str, limit: usize) -> Result<Vec<XrefSymbol>> {
+    pub fn search_symbols(
+        &self,
+        name: &str,
+        limit: usize,
+        role: Option<&str>,
+    ) -> Result<Vec<XrefSymbol>> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.name, s.kind, l.file_id, l.line, l.col, l.end_line, l.end_col,
                     l.start_byte, l.end_byte, l.role, f.path
@@ -2440,11 +2463,12 @@ impl Store {
              )
              JOIN files f ON f.id = l.file_id
              WHERE s.name LIKE ?1 ESCAPE '\\'
+               AND (?4 IS NULL OR l.role = ?4)
              ORDER BY (s.name = ?2) DESC, length(s.name), s.name, s.id
              LIMIT ?3",
         )?;
         let like = format!("%{}%", escape_like(name));
-        let rows = stmt.query_map(params![like, name, limit as i64], |r| {
+        let rows = stmt.query_map(params![like, name, limit as i64, role], |r| {
             Ok(XrefSymbol {
                 id: r.get(0)?,
                 name: r.get(1)?,

@@ -142,6 +142,7 @@ pub fn router_with_workers(
         .route("/api/v1/xref/spans", get(v1_xref_spans))
         .route("/api/v1/xref", get(v1_xref))
         .route("/api/v1/symbols", get(v1_symbols))
+        .route("/api/v1/files", get(v1_files))
         .route("/api/v1/refs", get(v1_refs))
         .route("/api/v1/stats", get(v1_stats));
 
@@ -717,6 +718,8 @@ struct V1Symbols {
     snapshot_id: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    /// Optional `definition` / `declaration` filter.
+    role: Option<String>,
     /// Not supported for this endpoint: identities are shared across
     /// origins. Rejecting beats silently ignoring the parameter.
     origin: Option<String>,
@@ -739,9 +742,19 @@ fn v1_symbols_in(searcher: &Searcher, p: V1Symbols) -> Result<Json<Value>, ApiEr
     }
     let limit = p.limit.unwrap_or(50).clamp(1, 500);
     let offset = paged_offset(p.offset)?;
+    let role = match p.role.as_deref() {
+        None => None,
+        Some("definition") => Some("definition"),
+        Some("declaration") => Some("declaration"),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "role must be definition or declaration".to_string(),
+            ))
+        }
+    };
     let rows = searcher
         .store()
-        .search_symbols(&p.name, limit + offset + 1)?;
+        .search_symbols(&p.name, limit + offset + 1, role)?;
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut symbols: Vec<Value> = Vec::new();
     for s in rows.iter().skip(offset).take(limit) {
@@ -762,6 +775,44 @@ fn v1_symbols_in(searcher: &Searcher, p: V1Symbols) -> Result<Json<Value>, ApiEr
         // Each entry is one symbol with its representative location
         // (definition first); pages are ordered by (name, symbol id).
         "symbols": symbols,
+        "next_offset": next_offset,
+    })))
+}
+
+#[derive(Deserialize)]
+struct V1Files {
+    path: String,
+    snapshot_id: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn v1_files(
+    State(st): State<Shared>,
+    Query(p): Query<V1Files>,
+) -> Result<Json<Value>, ApiError> {
+    run(&st, move |s| v1_files_in(s, p)).await
+}
+
+fn v1_files_in(searcher: &Searcher, p: V1Files) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    let limit = p.limit.unwrap_or(100).clamp(1, 500);
+    let offset = paged_offset(p.offset)?;
+    let rows = searcher.store().search_files(&p.path, limit + offset + 1)?;
+    let files: Vec<Value> = rows
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(path, lang, size, mtime)| {
+            json!({
+                "path": path, "lang": lang, "size": size, "mtime": mtime,
+            })
+        })
+        .collect();
+    let next_offset = next_page(offset, files.len(), rows.len() > offset + files.len());
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "files": files,
         "next_offset": next_offset,
     })))
 }
