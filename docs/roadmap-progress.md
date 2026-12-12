@@ -73,7 +73,7 @@ predicates, query capabilities and oracle differential tests.
 Not yet delivered: per-language capability API, skip/parse-failure reasons,
 bounded coverage counters and grammar registration.
 
-### #36 (commit `ed0aa30`)
+### #36 (commit `ed0aa30`, follow-up `7249418`)
 
 - `GET /api/v1/health`: snapshot identity, worker count, active jobs,
   available workers, queue timeout and build identity.
@@ -102,6 +102,5 @@ preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `4b740ea` (binary) + `51faec9` (web); index
-  `gen-1797087495117` built by `384df9f`, extractor 8, format 18 (builder
-  mismatch expected, compatible).
+- Deployment `7249418`: binary/web; index `gen-1797087495117` built by
+  `384df9f`, extractor 8, format 18 (builder mismatch expected, compatible).
