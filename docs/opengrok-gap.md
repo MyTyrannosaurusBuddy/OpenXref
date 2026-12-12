@@ -4,8 +4,8 @@
 
 - OpenGrok：`https://competitor-opengrok.x-ringtek1.com/source/`，项目 `xnu`
 - OpenXref：`https://competitor-opengrok.x-ringtek1.com/openxref/xnu/`
-- OpenXref 部署：二进制/索引 `64e8482`，web `cd58e40`（仅目录 mtime
-  毫秒格式化修复），索引 `gen-1797065813771`，format 18，extractor 7
+- OpenXref 部署：二进制/web `384df9f`，索引 `gen-1797087495117`，format 18，
+  extractor 8
 
 ## 1. 项目模型（已完成对齐）
 
@@ -79,29 +79,31 @@ OpenXref `q=panic` 实测：100/页，可 `Load more`，目录/文件分组和�
 
 ## 4. XNU 索引质量
 
-当前索引是 L1（tree-sitter）单一 origin，部署 `64e8482` / extractor 7：
+当前索引是 L1（tree-sitter）单一 origin，部署 `384df9f` / extractor 8：
 
 - refs 2,149,101
-- resolved 1,467,378
-- unsupported 302,395
-- ambiguous 213,654
-- unresolved 165,674（约 7.7%）
+- resolved 1,467,981
+- unsupported 300,829
+- ambiguous 214,615
+- unresolved 165,676（约 7.7%）
 - symbols 435,926
 
-与上一快照（`gen-1797004798227`，2,131,107 refs）相比：
+与 extractor 7 快照（`gen-1797065813771`）相比：
 
-- refs +17,994，主要是保留的 builtin/attribute occurrence；它们现在标记为
-  `unsupported`（unsupported +11,461）。
-- 非 unsupported refs +6,533：`aligned`、`attribute_count`、`__MY_FEATURE__`
-  这类真实项目标识符不再被名字形状误删。
-- unresolved 165,186 → 165,674（+488）：新保留的 ref 中有一部分在 snapshot 内
-  确实没有定义；没有为了降低数字而猜目标。
+- refs 总数不变；resolved +603、ambiguous +961、unresolved +2、
+  unsupported -1,566。
+- 变化来自两个修正：attribute 参数表达式不再被当作属性名；`__builtin_*`/
+  预定义名先走正常 resolver，只有仍 unresolved 且没有任何 definition 时才
+  改为 `unsupported`。有项目定义的内置式名字可以真正解析。
+- 仍有 3 个 `__builtin_*` ref 因存在 definition 证据但未能唯一解析而保留
+  unresolved，没有强行改成 unsupported。
 
 已修掉的假 unresolved 来源：
 
-- 编译器内置/预定义/属性：`__func__`、`__builtin_*`、`__x86_64__`、
-  `always_inline`、`attribute_*`、primitive type 拼写。现在 occurrence 仍保留，
-  但标记为 `unsupported`；不再按名字形状丢弃真实项目标识符。
+- 编译器内置/预定义：`__func__`、`__builtin_*`、`__x86_64__` 等不再按名字
+  提前排除；attribute 只把真实属性名（如 `always_inline`、`aligned`）标为
+  `unsupported`，`aligned(ALIGNMENT)` 里的 `ALIGNMENT` 正常解析。
+- primitive type 拼写仍按语法类型处理。
 - Python 默认参数/类型参数现在建符号（`cmd_args`、`cmd_options` 等）
 
 剩余 unresolved 主要不是 resolver bug，而是 snapshot 内没有定义：
