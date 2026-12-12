@@ -334,6 +334,15 @@ impl Searcher {
         self.snapshot.files.len()
     }
 
+    /// Index root (`<index>/generations/<gen>/index.sqlite`).
+    pub fn index_dir(&self) -> Option<&Path> {
+        self.snapshot
+            .sqlite_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+    }
+
     /// Execute a query, returning up to `limit` hits.
     pub fn search(&self, q: &Query, limit: usize) -> Result<SearchOutcome> {
         // 1. Compile patterns. Unsupported regex dialects are an error: we

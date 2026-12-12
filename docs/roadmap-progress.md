@@ -8,7 +8,7 @@ slices.
 |---|---|---|---|
 | #32 | Reproducible scale/quality/latency benchmarks | Not started | Synthetic 10k/100k fixture generator + XNU baseline JSON with build/index identity |
 | #33 | Workspace/repository/revision identity | First slice shipped | `/api/v1/workspace` exposes repo names/file counts; next: actual commit/dirty or explicit unknown per repo |
-| #34 | Retained immutable snapshots | Blocked on #33 | Snapshot list/retention dry-run; one retained generation per process first |
+| #34 | Retained immutable snapshots | First slice shipped | `/api/v1/snapshots` lists generations/current/loaded; next explicit retained selection + GC dry-run |
 | #35 | Resumable bounded search/refs | Partial | Refs keyset cursor with snapshot/symbol binding; then search continuation sessions |
 | #36 | Admission, budgets, latency isolation | First slice shipped | Per-query work budget, cancellation accounting, richer metrics; current health/503 deadline are in place |
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
@@ -23,6 +23,15 @@ slices.
 | #46 | CI/releases/compatibility gates | Not started | SHA-bound Linux/Windows/macOS CI, release artifacts and compatibility matrix |
 
 ## Delivered first slices
+
+### #34 (commit pending)
+
+- `GET /api/v1/snapshots` lists discoverable generations with
+  `current`/`loaded`, format compatibility and builder identity.
+- It never switches the served generation or deletes anything.
+
+Not yet delivered: explicit retained-snapshot selection, leases, rollback and
+GC dry-run/retention policy.
 
 ### #42 (commit `46a01e8`)
 

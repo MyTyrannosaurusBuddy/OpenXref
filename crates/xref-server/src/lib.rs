@@ -8,6 +8,7 @@
 //! tasks bounded by a semaphore, so no global lock serializes queries.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -179,7 +180,8 @@ pub fn router_with_workers(
         .route("/api/v1/refs", get(v1_refs))
         .route("/api/v1/stats", get(v1_stats))
         .route("/api/v1/health", get(v1_health))
-        .route("/api/v1/workspace", get(v1_workspace));
+        .route("/api/v1/workspace", get(v1_workspace))
+        .route("/api/v1/snapshots", get(v1_snapshots));
 
     let mut api = v1.with_state(state);
     // CORS is off by default; only explicitly allowlisted origins are served.
@@ -1038,6 +1040,64 @@ fn v1_workspace_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
             "dirty": build.dirty,
             "index_format": build.index_format,
         },
+    })))
+}
+
+async fn v1_snapshots(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
+    run(&st, v1_snapshots_in).await
+}
+
+fn v1_snapshots_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
+    let index_dir = searcher
+        .index_dir()
+        .ok_or_else(|| ApiError::internal("cannot resolve index directory".into()))?;
+    let current = fs::read_to_string(index_dir.join("CURRENT"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let mut snapshots: Vec<Value> = Vec::new();
+    if let Ok(entries) = fs::read_dir(index_dir.join("generations")) {
+        for entry in entries.flatten() {
+            let generation = entry.file_name().to_string_lossy().into_owned();
+            let manifest_path = entry.path().join("manifest.json");
+            let Ok(bytes) = fs::read(&manifest_path) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let format = manifest["format"].as_u64().unwrap_or(0) as u32;
+            snapshots.push(json!({
+                "generation": generation,
+                "created_ms": manifest["created_ms"],
+                "files": manifest["files"],
+                "symbols": manifest["symbols"],
+                "refs": manifest["refs"],
+                "format": format,
+                "format_compatible": format == xref_index::pipeline::INDEX_FORMAT,
+                "builder": manifest["builder"],
+                "current": generation == current,
+                "loaded": generation == searcher.generation(),
+            }));
+        }
+    }
+    // Newest first, then stable name order.
+    snapshots.sort_by(|a, b| {
+        b["created_ms"]
+            .as_i64()
+            .unwrap_or(0)
+            .cmp(&a["created_ms"].as_i64().unwrap_or(0))
+            .then_with(|| {
+                a["generation"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["generation"].as_str().unwrap_or(""))
+            })
+    });
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "loaded_generation": searcher.generation(),
+        "snapshots": snapshots,
     })))
 }
 

@@ -54,6 +54,13 @@
 unknown，不伪造 commit。该 API 是 #33 的第一切片，后续会替换 unknown 为
 实际仓库身份。
 
+## 2.3 `GET /api/v1/snapshots`
+
+列出 index 目录中可发现的 generation，并标记 `current`（CURRENT 指向）与
+`loaded`（本进程实际打开）。每项包含 `created_ms`、files/symbols/refs、
+`format`、`format_compatible` 和 `builder`。该 API 只读，不会切换当前服务
+generation；选择/加载 retained snapshot 仍是后续工作。
+
 ## 3. `GET /api/v1/search`
 
 请求：`q`、`limit`（服务端上限 200）、`offset`、`snapshot_id`。

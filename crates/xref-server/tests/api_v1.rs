@@ -99,6 +99,22 @@ async fn workspace_reports_repository_identity_without_faking_revisions() {
 }
 
 #[tokio::test]
+async fn snapshots_lists_the_loaded_generation_without_switching_to_it() {
+    let f = fixture(&[("a.txt", "hello\n")]);
+    let (s, v) = get(&f.app, "/api/v1/snapshots").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["snapshot_id"], f.snapshot);
+    assert_eq!(v["loaded_generation"], f.snapshot);
+    let snaps = v["snapshots"].as_array().unwrap();
+    assert_eq!(snaps.len(), 1, "{v}");
+    assert_eq!(snaps[0]["generation"], f.snapshot);
+    assert_eq!(snaps[0]["current"], true);
+    assert_eq!(snaps[0]["loaded"], true);
+    assert_eq!(snaps[0]["format"], 18);
+    assert_eq!(snaps[0]["format_compatible"], true);
+}
+
+#[tokio::test]
 async fn health_is_snapshot_scoped_and_does_not_require_pinning() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, v) = get(&f.app, "/api/v1/health").await;
