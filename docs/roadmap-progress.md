@@ -24,7 +24,7 @@ slices.
 
 ## Delivered first slices
 
-### #34 (commit pending)
+### #34 (commit `4b740ea`)
 
 - `GET /api/v1/snapshots` lists discoverable generations with
   `current`/`loaded`, format compatibility and builder identity.
@@ -100,5 +100,6 @@ preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `51faec9`: binary/web; index `gen-1797087495117` built by
-  `384df9f`, extractor 8, format 18 (builder mismatch expected, compatible).
+- Deployment `4b740ea` (binary) + `51faec9` (web); index
+  `gen-1797087495117` built by `384df9f`, extractor 8, format 18 (builder
+  mismatch expected, compatible).
