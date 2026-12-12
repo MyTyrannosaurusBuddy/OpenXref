@@ -72,13 +72,14 @@ impl Language {
     }
 
     /// Whether a tree-sitter grammar is wired up for this language in xref-parse.
+    /// Keep this in sync with `xref_parse::langs::config_for`; Kotlin is
+    /// detected for L0 search but has no grammar yet.
     pub fn is_parsed(self) -> bool {
         matches!(
             self,
             Language::C
                 | Language::Cpp
                 | Language::Java
-                | Language::Kotlin
                 | Language::Python
                 | Language::JavaScript
                 | Language::TypeScript
@@ -235,6 +236,13 @@ mod tests {
         assert_eq!(got, detect_with_content(&h, &bytes), "deterministic");
         // The C++ marker is past the window, so it stays C.
         assert_eq!(got, Language::C);
+    }
+
+    #[test]
+    fn kotlin_is_detected_but_not_claimed_as_parsed() {
+        assert_eq!(detect(Path::new("src/Foo.kt")), Language::Kotlin);
+        assert!(!Language::Kotlin.is_parsed());
+        assert!(Language::C.is_parsed());
     }
 
     #[test]

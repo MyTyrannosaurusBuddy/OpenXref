@@ -173,6 +173,25 @@ async fn search_highlight_handles_emoji_and_cropped_snippets() {
 }
 
 #[tokio::test]
+async fn full_search_rejects_ignored_clauses_and_filter_only_queries() {
+    let f = fixture(&[("a.txt", "hello\n")]);
+    let (s, v) = get(&f.app, "/api/v1/search?q=hello%20file%3Aa.txt").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let (s, v) = get(&f.app, "/api/v1/search?q=hello%20sym%3Amain").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["code"], "bad_request");
+    assert!(v["error"].as_str().unwrap().contains("sym:"));
+
+    let (s, v) = get(&f.app, "/api/v1/search?q=file%3Aa.txt").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("at least one text pattern"));
+}
+
+#[tokio::test]
 async fn search_pagination_is_a_stable_prefix() {
     let f = fixture(&[("a.txt", "x1\nx2\nx3\n")]);
     let (_, p0) = get(&f.app, "/api/v1/search?q=x&limit=1").await;

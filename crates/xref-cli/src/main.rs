@@ -177,6 +177,14 @@ fn main() -> Result<()> {
             let root = resolve_root(root, &index);
             let s = Searcher::open(&root, &index)?;
             let q = parse_query(&query.join(" "));
+            if q.patterns().next().is_none() {
+                anyhow::bail!(
+                    "full-text search requires at least one text pattern; file:/lang:/path: alone is not a text query"
+                );
+            }
+            if q.symbols().next().is_some() {
+                anyhow::bail!("sym: is not supported by `xref search`; use a symbol query");
+            }
             let out = s.search(&q, limit)?;
             for h in &out.hits {
                 println!("{}:{}:{}: {}", h.path, h.line, h.col, h.text.trim());

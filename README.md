@@ -79,11 +79,11 @@ npm run build     # or: npm run dev (proxies /api to :7890)
 ```
 foo bar               implicit AND, substring
 "foo bar"             exact phrase
-/foo.*bar/            regex (Rust regex dialect; unsupported constructs degrade to literal)
+/foo.*bar/            regex (Rust regex dialect; invalid/unsupported patterns return 400, never silently rewritten)
 file:\.h$             path filter (regex or substring)
 -path:test/           exclude paths
 lang:c++              language filter
-sym:main              symbol filter (symbol endpoint)
+sym:main              symbol filter; full-text search rejects it and points at the symbol endpoint
 case:yes              case-sensitive
 ```
 
@@ -96,8 +96,8 @@ case:yes              case-sensitive
 | SQLite symbol/reference model | working, tested |
 | Heuristic xref resolution | working, tested |
 | Web UI (search / browse / xref) | working |
-| Incremental indexing | planned (M4) |
-| SCIP import (L2) | planned (M5) |
+| Incremental indexing | working (bounded diff + inherited segments) |
+| SCIP import (L2) | working (synthetic/real fixture; scip-clang/scip-java validation pending) |
 | Distributed sharding / multi-version | planned (M6) |
 
 ## Development

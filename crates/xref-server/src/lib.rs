@@ -31,7 +31,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher, SearcherPool,
 };
-use xref_search::parse_query;
+use xref_search::{parse_query, Query as SearchQuery};
 
 /// Current-semantics confidence. Import-time `exact` is audit evidence, not
 /// proof that the current snapshot has the same macros/generated inputs or
@@ -300,11 +300,29 @@ async fn v1_search(
     run(&st, move |s| v1_search_in(s, p)).await
 }
 
+/// Full-text search must not silently ignore recognized clauses or accept a
+/// filter-only query as an empty result. Unsupported filters get a typed 400
+/// pointing at the endpoint that does implement them.
+fn validate_full_query(q: &SearchQuery) -> Result<(), ApiError> {
+    if q.patterns().next().is_none() {
+        return Err(ApiError::bad_request(
+            "full-text search requires at least one text pattern; file:/lang:/path: alone is not a text query".into(),
+        ));
+    }
+    if q.symbols().next().is_some() {
+        return Err(ApiError::bad_request(
+            "sym: is not supported by /api/v1/search; use /api/v1/symbols".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
     let offset = paged_offset(p.offset)?;
     let query = parse_query(&p.q);
+    validate_full_query(&query)?;
     let out = searcher.search(&query, limit + offset + 1)?;
 
     let mut cache: HashMap<String, String> = HashMap::new();
