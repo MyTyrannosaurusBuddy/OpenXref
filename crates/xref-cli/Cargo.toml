@@ -17,3 +17,4 @@ anyhow.workspace = true
 clap.workspace = true
 tokio = { version = "1.54.1", features = ["full"] }
 xref-server = { version = "0.1.0", path = "../xref-server" }
+serde_json.workspace = true

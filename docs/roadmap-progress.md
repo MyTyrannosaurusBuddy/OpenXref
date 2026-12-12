@@ -16,13 +16,24 @@ slices.
 | #39 | Real SCIP C/C++/Java validation | Not started | Fixed public buildable fixture + real scip-clang/scip-java artifact |
 | #40 | Explicit language/corpus capabilities | Partial | Kotlin no longer claimed parsed; next per-language capability matrix and skip reasons |
 | #41 | Evidence-aware relationships | Not started | Typed SCIP enclosing/call edges with origin/provenance; one-hop API |
-| #42 | Agent-native typed API/CLI/MCP | Not started | JSON CLI for search/xref and a capability/error contract shared with HTTP |
+| #42 | Agent-native typed API/CLI/MCP | First slice shipped | `xref search --json` shares the HTTP hit shape; next `xref xref --json`, capabilities/schema and context bundle |
 | #43 | Human reading workbench | First slice shipped | Refs paging done; next file outline and keyboard navigation |
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
 | #46 | CI/releases/compatibility gates | Not started | SHA-bound Linux/Windows/macOS CI, release artifacts and compatibility matrix |
 
 ## Delivered first slices
+
+### #42 (commit pending)
+
+- `xref search ... --json` emits the same JSON hit shape as
+  `GET /api/v1/search` (0-based UTF-16 lines/characters, snapshot id,
+  highlight ranges, complete/truncated/candidate counters).
+- HTTP and CLI share `xref_server::full_search_json`, so there is one
+  serializer rather than a second ad-hoc contract.
+
+Not yet delivered: `xref xref --json`, capabilities/OpenAPI schema, context
+bundle, MCP adapter and explicit symbol handles.
 
 ### #33 (commit `f4b5bc3`)
 

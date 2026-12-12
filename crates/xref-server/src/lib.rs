@@ -304,28 +304,31 @@ async fn v1_search(
 /// Full-text search must not silently ignore recognized clauses or accept a
 /// filter-only query as an empty result. Unsupported filters get a typed 400
 /// pointing at the endpoint that does implement them.
-fn validate_full_query(q: &SearchQuery) -> Result<(), ApiError> {
+fn validate_full_query(q: &SearchQuery) -> Result<(), QueryError> {
     if q.patterns().next().is_none() {
-        return Err(ApiError::bad_request(
+        return Err(QueryError(
             "full-text search requires at least one text pattern; file:/lang:/path: alone is not a text query".into(),
         ));
     }
     if q.symbols().next().is_some() {
-        return Err(ApiError::bad_request(
+        return Err(QueryError(
             "sym: is not supported by /api/v1/search; use /api/v1/symbols".into(),
         ));
     }
     Ok(())
 }
 
-fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiError> {
-    check_snapshot(searcher, p.snapshot_id.as_deref())?;
-    let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
-    let offset = paged_offset(p.offset)?;
-    let query = parse_query(&p.q);
+/// Shared text-search response used by HTTP and the structured CLI. `limit`
+/// and `offset` are already validated by the caller.
+pub fn full_search_json(
+    searcher: &Searcher,
+    q: &str,
+    limit: usize,
+    offset: usize,
+) -> anyhow::Result<Value> {
+    let query = parse_query(q);
     validate_full_query(&query)?;
     let out = searcher.search(&query, limit + offset + 1)?;
-
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut hits = Vec::new();
     for h in out.hits.iter().skip(offset).take(limit) {
@@ -345,7 +348,7 @@ fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiErro
     let has_more = out.hits.len() > offset + hits.len();
     let next_offset = next_page(offset, hits.len(), has_more);
     let complete = !out.truncated && !has_more;
-    Ok(Json(json!({
+    Ok(json!({
         "snapshot_id": searcher.snapshot_id(),
         "hits": hits,
         "next_offset": next_offset,
@@ -354,7 +357,14 @@ fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiErro
         "candidate_files": out.candidate_files,
         "scanned_files": out.scanned_files,
         "full_scan": out.full_scan,
-    })))
+    }))
+}
+
+fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
+    let offset = paged_offset(p.offset)?;
+    Ok(Json(full_search_json(searcher, &p.q, limit, offset)?))
 }
 
 #[derive(Deserialize)]
@@ -1059,6 +1069,7 @@ fn v1_stats_in(searcher: &Searcher, p: V1Stats) -> Result<Json<Value>, ApiError>
 // Errors
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -1102,6 +1113,14 @@ impl ApiError {
         }
     }
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {

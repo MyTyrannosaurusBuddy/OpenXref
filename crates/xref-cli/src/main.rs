@@ -71,6 +71,9 @@ enum Cmd {
         root: Option<PathBuf>,
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
+        /// Emit the same JSON hit shape as GET /api/v1/search.
+        #[arg(long)]
+        json: bool,
     },
     /// Show cross-references at a file position (1-based line and column).
     Xref {
@@ -173,9 +176,17 @@ fn main() -> Result<()> {
             index,
             root,
             limit,
+            json,
         } => {
             let root = resolve_root(root, &index);
             let s = Searcher::open(&root, &index)?;
+            if json {
+                println!(
+                    "{}",
+                    xref_server::full_search_json(&s, &query.join(" "), limit.clamp(1, 200), 0)?
+                );
+                return Ok(());
+            }
             let q = parse_query(&query.join(" "));
             if q.patterns().next().is_none() {
                 anyhow::bail!(
