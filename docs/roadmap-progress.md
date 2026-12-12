@@ -24,7 +24,7 @@ slices.
 
 ## Delivered first slices
 
-### #42 (commit pending)
+### #42 (commit `46a01e8`)
 
 - `xref search ... --json` emits the same JSON hit shape as
   `GET /api/v1/search` (0-based UTF-16 lines/characters, snapshot id,
@@ -89,5 +89,6 @@ definition preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `f4b5bc3`: binary/web; index `gen-1797087495117` built by
-  `384df9f`, extractor 8, format 18 (builder mismatch expected, compatible).
+- Deployment `46a01e8` (binary) + `f4b5bc3` (web); index
+  `gen-1797087495117` built by `384df9f`, extractor 8, format 18 (builder
+  mismatch expected, compatible).

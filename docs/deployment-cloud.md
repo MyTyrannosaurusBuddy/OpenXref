@@ -111,7 +111,7 @@ bash ~/openxref/deploy/cloud/stop.sh
 
 Verified 2026-12-12 after deploying `f4b5bc3`:
 
-- binary/web commit `f4b5bc39fe05a25842c808284c5f13d80cc07e9c`, dirty `false`
+- binary commit `46a01e8`, web `f4b5bc3`, dirty `false`
 - index `gen-1797087495117`, format 18, extractor 8
 - index builder `384df9f`; `builder_commit_matches_binary=false` is expected for
   this API/web-only release (format remains compatible), not a format failure
