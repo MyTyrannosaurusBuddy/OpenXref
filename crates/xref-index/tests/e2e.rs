@@ -2807,6 +2807,24 @@ fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
         .find(|span| span.name == "aligned")
         .expect("attribute name span");
     assert_eq!(attribute.status, "unsupported");
+
+    let symbol_id: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT s.id FROM symbols s
+             JOIN symbol_locations l ON l.symbol_id=s.id
+             WHERE s.name='ALIGNMENT' AND l.role='definition'
+             LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let reverse = s.store().refs_for_symbol(symbol_id).unwrap();
+    assert!(
+        reverse.iter().any(|r| r.path == "a.c" && r.line == 2),
+        "attribute argument missing from reverse refs: {reverse:?}"
+    );
 }
 
 #[test]
