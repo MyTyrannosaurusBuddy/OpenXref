@@ -75,7 +75,7 @@ Not yet delivered: per-query candidate/byte/occurrence budgets, cooperative
 cancellation of blocking work, structured metrics endpoint and mixed-load
 benchmark evidence.
 
-### #43 (commit `ed0aa30` + outline follow-up)
+### #43 (commit `51faec9`)
 
 - Reference panel continues past the first 200 entries with stable offset
   paging, pending/retry state and visible `(N+)` count.
@@ -91,6 +91,5 @@ preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `46a01e8` (binary) + `f4b5bc3` (web); index
-  `gen-1797087495117` built by `384df9f`, extractor 8, format 18 (builder
-  mismatch expected, compatible).
+- Deployment `51faec9`: binary/web; index `gen-1797087495117` built by
+  `384df9f`, extractor 8, format 18 (builder mismatch expected, compatible).
