@@ -17,7 +17,7 @@ slices.
 | #40 | Explicit language/corpus capabilities | Partial | Kotlin no longer claimed parsed; next per-language capability matrix and skip reasons |
 | #41 | Evidence-aware relationships | Not started | Typed SCIP enclosing/call edges with origin/provenance; one-hop API |
 | #42 | Agent-native typed API/CLI/MCP | First slice shipped | `xref search --json` shares the HTTP hit shape; next `xref xref --json`, capabilities/schema and context bundle |
-| #43 | Human reading workbench | First slice shipped | Refs paging done; next file outline and keyboard navigation |
+| #43 | Human reading workbench | Partial | Refs paging + file outline shipped; next keyboard/open-preview and definition filters |
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
 | #46 | CI/releases/compatibility gates | Not started | SHA-bound Linux/Windows/macOS CI, release artifacts and compatibility matrix |
@@ -75,14 +75,16 @@ Not yet delivered: per-query candidate/byte/occurrence budgets, cooperative
 cancellation of blocking work, structured metrics endpoint and mixed-load
 benchmark evidence.
 
-### #43 (commit `ed0aa30`)
+### #43 (commit `ed0aa30` + outline follow-up)
 
 - Reference panel continues past the first 200 entries with stable offset
   paging, pending/retry state and visible `(N+)` count.
 - Hermetic Playwright covers a 200+1 reference fixture.
+- `GET /api/v1/file/symbols` + collapsible file outline; clicking a row
+  selects the symbol in the committed window or reopens at its exact range.
 
-Not yet delivered: kind/path/origin/confidence filters, snippets, file outline,
-definition preview and keyboard navigation.
+Not yet delivered: kind/path/origin/confidence filters, snippets, definition
+preview and keyboard navigation.
 
 ### Earlier prerequisite work
 

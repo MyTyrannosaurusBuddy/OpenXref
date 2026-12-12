@@ -82,6 +82,14 @@ unknown，不伪造 commit。该 API 是 #33 的第一切片，后续会替换 u
 返回：`lines[]`、`start_line`、`end_line`、`total_lines`、`lang`、
 `encoding`（当前固定 `utf-8-lossy`）、`snapshot_id`。
 
+## 4.1 `GET /api/v1/file/symbols`
+
+请求：`path`、`limit?`（默认 500，上限 2000）、`snapshot_id`。
+
+返回该文件已索引符号的 outline：`symbols[]`（`symbol_id`、`name`、`kind`、
+0-based UTF-16/byte 范围）、`truncated`。按行/列稳定排序；`truncated=true`
+表示超过 limit，不是文件没有更多符号。
+
 ## 5. `GET /api/v1/xref/spans`
 
 请求：`path`、`start_line`、`end_line`、`origin?`、`snapshot_id?`、`cap?`。

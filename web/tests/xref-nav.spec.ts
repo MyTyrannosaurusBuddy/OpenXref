@@ -205,6 +205,36 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       })
       return
     }
+    if (p === '/api/v1/file/symbols') {
+      const path = url.searchParams.get('path') ?? ''
+      const symbols =
+        path === 'src/systemcalls.c'
+          ? [
+              {
+                symbol_id: 1,
+                name: 'panic',
+                kind: 'function',
+                start_line: 0,
+                start_character: 5,
+                end_line: 0,
+                end_character: 10,
+              },
+              {
+                symbol_id: 2,
+                name: 'caller',
+                kind: 'function',
+                start_line: 2,
+                start_character: 5,
+                end_line: 4,
+                end_character: 1,
+              },
+            ]
+          : []
+      await route.fulfill({
+        json: { snapshot_id: SNAPSHOT, path, symbols, truncated: false },
+      })
+      return
+    }
     if (p === '/api/v1/file') {
       const path = url.searchParams.get('path') ?? ''
       const content =
@@ -845,6 +875,16 @@ test('filebar breadcrumb opens a directory listing with metadata', async ({ page
   await page.locator('.dir-row', { hasText: 'systemcalls.c' }).click()
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
   expect(new URL(page.url()).searchParams.get('path')).toBe('src/systemcalls.c')
+})
+
+test('file outline lists symbols and navigates without reopening', async ({ page }) => {
+  await installMocks(page)
+  await openPanicFile(page)
+  await expect(page.locator('#outline')).toBeVisible()
+  await expect(page.locator('.outline-name', { hasText: 'caller' })).toBeVisible()
+  await page.locator('.outline-row', { hasText: 'caller' }).click()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('3')
 })
 
 test('deep link to a directory listing', async ({ page }) => {

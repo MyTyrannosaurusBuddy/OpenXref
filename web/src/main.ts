@@ -187,6 +187,15 @@ interface TreeEntry {
   size?: number | null
   mtime?: number | null
 }
+interface FileSymbol {
+  symbol_id: number
+  name: string
+  kind: string
+  start_line: number
+  start_character: number
+  end_line: number
+  end_character: number
+}
 interface Stats {
   snapshot_id: string
   generation: string
@@ -386,6 +395,8 @@ const treeEl = document.getElementById('tree') as HTMLElement
 const resultsEl = document.getElementById('results') as HTMLDivElement
 const editorEl = document.getElementById('editor') as HTMLDivElement
 const filebarEl = document.getElementById('filebar') as HTMLDivElement
+const outlineEl = document.getElementById('outline') as HTMLDetailsElement
+const outlineListEl = document.getElementById('outline-list') as HTMLDivElement
 const welcomeEl = document.getElementById('welcome') as HTMLDivElement
 const xrefEl = document.getElementById('xref') as HTMLElement
 
@@ -558,6 +569,7 @@ function show(which: 'welcome' | 'results' | 'editor') {
   resultsEl.hidden = which !== 'results'
   editorEl.hidden = which !== 'editor'
   filebarEl.hidden = which !== 'editor'
+  outlineEl.hidden = which !== 'editor'
 }
 
 // ---------------------------------------------------------------------------
@@ -955,6 +967,47 @@ function appendFilebarNote(note: string) {
   if (meta) meta.textContent = `${meta.textContent} · ${note}`
 }
 
+async function loadOutline(path: string, epoch: number) {
+  outlineListEl.replaceChildren(el('div', 'loading', 'Loading outline…'))
+  try {
+    const res = await api<{ snapshot_id: string; symbols: FileSymbol[]; truncated: boolean }>(
+      `/api/v1/file/symbols?path=${qs(path)}&limit=2000` +
+        (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
+    )
+    if (epoch !== viewEpoch || currentPath !== path) return
+    outlineListEl.replaceChildren()
+    if (res.symbols.length === 0) {
+      outlineListEl.appendChild(el('div', 'outline-empty', 'No symbols in this file.'))
+      return
+    }
+    for (const symbol of res.symbols) {
+      const row = el('button', 'outline-row')
+      row.append(
+        el('span', 'outline-line', String(symbol.start_line + 1)),
+        el('span', 'outline-kind', symbol.kind),
+        el('span', 'outline-name', symbol.name),
+      )
+      row.onclick = () => {
+        if (epoch !== viewEpoch || currentPath !== path) return
+        if (selectCommitted(path, symbol.start_line, symbol.start_character)) return
+        void openFile(path, symbol.start_line, undefined, {
+          recordChar: symbol.start_character,
+        })
+      }
+      outlineListEl.appendChild(row)
+    }
+    if (res.truncated) {
+      outlineListEl.appendChild(
+        el('div', 'outline-empty', 'Outline truncated; use search for the rest.'),
+      )
+    }
+  } catch (e) {
+    if (epoch === viewEpoch && currentPath === path) {
+      outlineListEl.replaceChildren(el('div', 'error', `Outline failed: ${String(e)}`))
+    }
+  }
+}
+
 function renderFilebar(path: string, start: number, end: number, total: number) {
   filebarEl.replaceChildren()
   const parts = path.split('/').filter(Boolean)
@@ -1242,6 +1295,7 @@ async function openFile(
     gutterOffset = res.start_line
     show('editor')
     renderFilebar(path, res.start_line, res.end_line, res.total_lines)
+    void loadOutline(path, epoch)
     view.dispatch({
       changes: {
         from: 0,

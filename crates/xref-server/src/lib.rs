@@ -169,6 +169,7 @@ pub fn router_with_workers(
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
         .route("/api/v1/file", get(v1_file))
+        .route("/api/v1/file/symbols", get(v1_file_symbols))
         .route("/api/v1/tree", get(v1_tree))
         .route("/api/v1/include", get(v1_include))
         .route("/api/v1/xref/spans", get(v1_xref_spans))
@@ -365,6 +366,57 @@ fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiErro
     let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
     let offset = paged_offset(p.offset)?;
     Ok(Json(full_search_json(searcher, &p.q, limit, offset)?))
+}
+
+#[derive(Deserialize)]
+struct V1FileSymbols {
+    path: String,
+    snapshot_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn v1_file_symbols(
+    State(st): State<Shared>,
+    Query(p): Query<V1FileSymbols>,
+) -> Result<Json<Value>, ApiError> {
+    run(&st, move |s| v1_file_symbols_in(s, p)).await
+}
+
+fn v1_file_symbols_in(searcher: &Searcher, p: V1FileSymbols) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    let meta = searcher
+        .store()
+        .file_by_path(&p.path)?
+        .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
+    let limit = p.limit.unwrap_or(500).clamp(1, 2_000);
+    let mut rows = searcher.store().symbols_in_file(meta.id, limit + 1)?;
+    let truncated = rows.len() > limit;
+    rows.truncate(limit);
+    let text = String::from_utf8_lossy(&searcher.read_file(&p.path)?).into_owned();
+    let symbols: Vec<Value> = rows
+        .into_iter()
+        .map(|s| {
+            let (sl, sc) = byte_to_utf16_position(&text, s.start_byte as usize);
+            let (el, ec) = byte_to_utf16_position(&text, s.end_byte as usize);
+            json!({
+                "symbol_id": s.id,
+                "name": s.name,
+                "kind": s.kind,
+                "start_byte": s.start_byte,
+                "end_byte": s.end_byte,
+                "start_line": sl,
+                "start_character": sc,
+                "end_line": el,
+                "end_character": ec,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "path": p.path,
+        "symbols": symbols,
+        "truncated": truncated,
+    })))
 }
 
 #[derive(Deserialize)]

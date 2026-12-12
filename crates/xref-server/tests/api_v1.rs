@@ -709,6 +709,24 @@ async fn standalone_static_and_api_share_the_root_mount() {
 }
 
 #[tokio::test]
+async fn file_symbols_gives_a_bounded_outline_with_utf16_ranges() {
+    let f = fixture(&[(
+        "a.c",
+        "int alpha(void) { return 0; }\nint beta(void) { return alpha(); }\n",
+    )]);
+    let (s, v) = get(&f.app, "/api/v1/file/symbols?path=a.c&limit=1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["truncated"], true);
+    let symbols = v["symbols"].as_array().unwrap();
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(symbols[0]["name"], "alpha");
+    assert_eq!(symbols[0]["start_line"], 0);
+    assert_eq!(symbols[0]["start_character"], 4);
+    let (s, _) = get(&f.app, "/api/v1/file/symbols?path=missing.c").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn xref_ambiguous_has_no_embedded_refs() {
     let src = "class Over {\n  int f(int x) { return x; }\n  int f(String y) { return y.length(); }\n  int g() { return f(1); }\n}\n";
     let f = fixture(&[("Over.java", src)]);

@@ -1110,13 +1110,14 @@ impl Store {
     }
 
     /// Symbols defined in one file (for the code viewer).
-    pub fn symbols_in_file(&self, file_id: i64) -> Result<Vec<SymbolAt>> {
+    pub fn symbols_in_file(&self, file_id: i64, limit: usize) -> Result<Vec<SymbolAt>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.name, s.kind, l.line, l.col, l.end_line, l.end_col
+            "SELECT s.id, s.name, s.kind, l.line, l.col, l.end_line, l.end_col,
+                    l.start_byte, l.end_byte
              FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
-             WHERE l.file_id=?1 ORDER BY l.line, l.col",
+             WHERE l.file_id=?1 ORDER BY l.line, l.col, l.id LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![file_id], |r| {
+        let rows = stmt.query_map(params![file_id, limit as i64], |r| {
             Ok(SymbolAt {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -1125,6 +1126,8 @@ impl Store {
                 col: r.get(4)?,
                 end_line: r.get(5)?,
                 end_col: r.get(6)?,
+                start_byte: r.get(7)?,
+                end_byte: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2593,6 +2596,8 @@ pub struct SymbolAt {
     pub col: u32,
     pub end_line: u32,
     pub end_col: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
 }
 
 #[derive(Debug, Clone)]
