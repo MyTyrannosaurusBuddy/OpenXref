@@ -39,6 +39,21 @@
 `available_workers`、`queue_timeout_ms`、`build`。这是 admission/readiness
 探针，不表示索引即将更新、源码 checkout 可读或所有 origin 都完整。
 
+## 2.2 `GET /api/v1/workspace`
+
+返回当前快照的 workspace/repository 第一层身份：
+
+- `snapshot_id`、`generation`
+- `repositories[]`：`.repo/manifest.xml` 中的项目名 `name`、文件数 `files`，
+  以及当前明确为 `revision: "unknown"` 的占位
+- `source_revision`：当前为 `status=unknown`，因为还没有捕获实际
+  per-repository commit/dirty 身份
+- `build`：OpenXref 工具自身的版本/commit/format，**不是**语料 revision
+
+没有 `.repo` manifest 的普通 checkout 返回空数组；旧索引同样返回空数组和
+unknown，不伪造 commit。该 API 是 #33 的第一切片，后续会替换 unknown 为
+实际仓库身份。
+
 ## 3. `GET /api/v1/search`
 
 请求：`q`、`limit`（服务端上限 200）、`offset`、`snapshot_id`。

@@ -7,14 +7,14 @@ slices.
 | Issue | Theme | State | Next concrete slice |
 |---|---|---|---|
 | #32 | Reproducible scale/quality/latency benchmarks | Not started | Synthetic 10k/100k fixture generator + XNU baseline JSON with build/index identity |
-| #33 | Workspace/repository/revision identity | Not started | Versioned workspace manifest + `/api/v1/workspace`; actual commit or explicit unknown |
+| #33 | Workspace/repository/revision identity | First slice shipped | `/api/v1/workspace` exposes repo names/file counts; next: actual commit/dirty or explicit unknown per repo |
 | #34 | Retained immutable snapshots | Blocked on #33 | Snapshot list/retention dry-run; one retained generation per process first |
 | #35 | Resumable bounded search/refs | Partial | Refs keyset cursor with snapshot/symbol binding; then search continuation sessions |
 | #36 | Admission, budgets, latency isolation | First slice shipped | Per-query work budget, cancellation accounting, richer metrics; current health/503 deadline are in place |
-| #37 | Composable query semantics | Not started | Reject or implement unsupported `sym:`/filter-only clauses; versioned query AST |
+| #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
 | #38 | Metadata navigation and suggestions | Not started | Shared path index for children; bounded prefix suggest API |
 | #39 | Real SCIP C/C++/Java validation | Not started | Fixed public buildable fixture + real scip-clang/scip-java artifact |
-| #40 | Explicit language/corpus capabilities | Not started | Per-language capability matrix; stop advertising Kotlin as parsed without a grammar |
+| #40 | Explicit language/corpus capabilities | Partial | Kotlin no longer claimed parsed; next per-language capability matrix and skip reasons |
 | #41 | Evidence-aware relationships | Not started | Typed SCIP enclosing/call edges with origin/provenance; one-hop API |
 | #42 | Agent-native typed API/CLI/MCP | Not started | JSON CLI for search/xref and a capability/error contract shared with HTTP |
 | #43 | Human reading workbench | First slice shipped | Refs paging done; next file outline and keyboard navigation |
@@ -23,6 +23,33 @@ slices.
 | #46 | CI/releases/compatibility gates | Not started | SHA-bound Linux/Windows/macOS CI, release artifacts and compatibility matrix |
 
 ## Delivered first slices
+
+### #33 (commit `672b5a3`)
+
+- `GET /api/v1/workspace` lists `.repo` repository names and file counts.
+- Returns `source_revision.status=unknown` and `revision=unknown` per repo;
+  it never substitutes the tool builder commit for a corpus revision.
+
+Not yet delivered: actual per-repository commit/branch/dirty, workspace ID,
+nested/worktree/local-manifest support and repo/revision filters on search.
+
+### #37 (commit `672b5a3`)
+
+- `/api/v1/search` now returns typed 400 for `sym:` (use `/api/v1/symbols`)
+  and for filter-only queries instead of silently ignoring them.
+- CLI `xref search` applies the same validation.
+- README corrected: invalid regex is a 400, not a silent literal fallback.
+
+Not yet delivered: boolean/parenthesized query AST, occurrence-level
+predicates, query capabilities and oracle differential tests.
+
+### #40 (commit `672b5a3`)
+
+- `Language::is_parsed` no longer claims Kotlin; detection remains for L0 text
+  search. This matches `xref_parse::langs::config_for`.
+
+Not yet delivered: per-language capability API, skip/parse-failure reasons,
+bounded coverage counters and grammar registration.
 
 ### #36 (commit `ed0aa30`)
 

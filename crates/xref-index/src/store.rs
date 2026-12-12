@@ -601,6 +601,19 @@ impl Store {
         Ok(map)
     }
 
+    /// Repository names recorded from the `.repo` manifest, with file counts.
+    /// This is repository identity only; per-repository commits are not
+    /// captured yet and must be reported as unknown by callers.
+    pub fn repo_counts(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT repo, COUNT(*) FROM files
+             WHERE repo IS NOT NULL AND repo <> ''
+             GROUP BY repo ORDER BY repo",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// One page of unresolved references ordered by id (bounded reads).
     pub fn unresolved_refs_after(&self, after_id: i64, limit: usize) -> Result<Vec<RefRow>> {
         let mut stmt = self.conn.prepare(

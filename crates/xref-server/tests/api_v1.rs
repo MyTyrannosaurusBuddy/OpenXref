@@ -71,6 +71,34 @@ async fn stats_reports_the_snapshot() {
 }
 
 #[tokio::test]
+async fn workspace_reports_repository_identity_without_faking_revisions() {
+    let f = fixture(&[
+        (
+            ".repo/manifest.xml",
+            r#"<manifest>
+                 <project name="platform/a" path="a"/>
+                 <project name="platform/b" path="b"/>
+               </manifest>"#,
+        ),
+        ("a/foo.c", "int foo(void) { return 0; }\n"),
+        ("b/bar.c", "int bar(void) { return 0; }\n"),
+    ]);
+    let (s, v) = get(&f.app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["snapshot_id"], f.snapshot);
+    let repos = v["repositories"].as_array().unwrap();
+    assert_eq!(repos.len(), 2, "{v}");
+    assert!(repos
+        .iter()
+        .any(|r| r["name"] == "platform/a" && r["files"] == 1));
+    assert!(repos
+        .iter()
+        .any(|r| r["name"] == "platform/b" && r["files"] == 1));
+    assert!(repos.iter().all(|r| r["revision"] == "unknown"));
+    assert_eq!(v["source_revision"]["status"], "unknown");
+}
+
+#[tokio::test]
 async fn health_is_snapshot_scoped_and_does_not_require_pinning() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, v) = get(&f.app, "/api/v1/health").await;

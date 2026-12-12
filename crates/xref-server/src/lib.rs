@@ -177,7 +177,8 @@ pub fn router_with_workers(
         .route("/api/v1/files", get(v1_files))
         .route("/api/v1/refs", get(v1_refs))
         .route("/api/v1/stats", get(v1_stats))
-        .route("/api/v1/health", get(v1_health));
+        .route("/api/v1/health", get(v1_health))
+        .route("/api/v1/workspace", get(v1_workspace));
 
     let mut api = v1.with_state(state);
     // CORS is off by default; only explicitly allowlisted origins are served.
@@ -939,6 +940,43 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
 #[derive(Deserialize)]
 struct V1Stats {
     snapshot_id: Option<String>,
+}
+
+async fn v1_workspace(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
+    run(&st, |s| v1_workspace_in(s)).await
+}
+
+fn v1_workspace_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
+    let repositories: Vec<Value> = searcher
+        .store()
+        .repo_counts()?
+        .into_iter()
+        .map(|(name, files)| {
+            json!({
+                "name": name,
+                "files": files,
+                "revision": "unknown",
+            })
+        })
+        .collect();
+    let build = xref_index::build_info();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "generation": searcher.generation(),
+        "repositories": repositories,
+        // These are different identities: the builder commit is the tool, not
+        // the corpus revision.
+        "source_revision": {
+            "status": "unknown",
+            "reason": "per-repository commits and dirty state are not captured yet",
+        },
+        "build": {
+            "version": build.version,
+            "commit": build.commit,
+            "dirty": build.dirty,
+            "index_format": build.index_format,
+        },
+    })))
 }
 
 async fn v1_health(State(st): State<Shared>) -> Json<Value> {
