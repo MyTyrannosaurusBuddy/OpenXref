@@ -202,6 +202,13 @@ pub struct FileMeta {
     pub content_length: u64,
 }
 
+pub struct FileSearchRow {
+    pub path: String,
+    pub lang: Option<String>,
+    pub size: i64,
+    pub mtime: i64,
+}
+
 /// Input for `Store::insert_file`.
 pub struct FileInsert<'a> {
     pub doc_id: u32,
@@ -1008,11 +1015,7 @@ impl Store {
     }
 
     /// Path search for the file-picker UI. Substring match, ordered by path.
-    pub fn search_files(
-        &self,
-        pattern: &str,
-        limit: usize,
-    ) -> Result<Vec<(String, Option<String>, i64, i64)>> {
+    pub fn search_files(&self, pattern: &str, limit: usize) -> Result<Vec<FileSearchRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT path, lang, size, mtime FROM files
              WHERE path LIKE ?1 ESCAPE '\\'
@@ -1020,7 +1023,12 @@ impl Store {
         )?;
         let like = format!("%{}%", escape_like(pattern));
         let rows = stmt.query_map(params![like, limit as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok(FileSearchRow {
+                path: r.get(0)?,
+                lang: r.get(1)?,
+                size: r.get(2)?,
+                mtime: r.get(3)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

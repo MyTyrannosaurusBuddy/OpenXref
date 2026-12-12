@@ -803,9 +803,12 @@ fn v1_files_in(searcher: &Searcher, p: V1Files) -> Result<Json<Value>, ApiError>
         .iter()
         .skip(offset)
         .take(limit)
-        .map(|(path, lang, size, mtime)| {
+        .map(|row| {
             json!({
-                "path": path, "lang": lang, "size": size, "mtime": mtime,
+                "path": &row.path,
+                "lang": &row.lang,
+                "size": row.size,
+                "mtime": row.mtime,
             })
         })
         .collect();
