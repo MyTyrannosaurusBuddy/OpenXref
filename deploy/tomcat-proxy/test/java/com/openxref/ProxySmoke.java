@@ -142,6 +142,28 @@ public final class ProxySmoke {
         check("http://127.0.0.1:1".equals(duplicate.get("xnu")), "first identity wins");
         check("".equals(ProxyServlet.legacyProject(duplicate, "nope")), "unknown legacy");
         check("xnu".equals(ProxyServlet.legacyProject(duplicate, " xnu ")), "legacy trim");
+
+        // The actual startup entry point: empty config keeps the legacy
+        // single-project default, but an explicit invalid config must fail.
+        String target = "http://127.0.0.1:7891";
+        check(ProxyServlet.loadProjects("", target).size() == 1, "empty config fallback");
+        check(ProxyServlet.loadProjects("   ", target).size() == 1, "blank config fallback");
+        check(
+                ProxyServlet.loadProjects("xnu=http://127.0.0.1:1;other=bad", target)
+                        .size() == 1,
+                "one valid entry survives");
+        expectStartupFailure("xnu=not-a-url", target);
+        expectStartupFailure("xnu=ftp://127.0.0.1", target);
+        expectStartupFailure("..=http://127.0.0.1:1", target);
+    }
+
+    private static void expectStartupFailure(String spec, String target) {
+        try {
+            ProxyServlet.loadProjects(spec, target);
+        } catch (IllegalStateException expected) {
+            return;
+        }
+        throw new AssertionError("expected startup failure for " + spec);
     }
 
     private static HttpServer startBackend(String name, List<String> seen) throws IOException {

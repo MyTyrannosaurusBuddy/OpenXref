@@ -13,7 +13,9 @@
   `/openxref/<project>/`，query 保留；未知项目返回 404。
 - 项目名只允许 `[A-Za-z0-9._-]`，拒绝 `.`、`..`、重复名字；backend 必须是
   `http(s)` URL，且不能带 userinfo、query 或 fragment。重复名字只保留第一个，
-  避免项目重排后悄悄指向另一份语料。
+  避免项目重排后悄悄指向另一份语料。显式设置了 `openxref.projects` 但没有
+  任何有效条目时启动失败；只有未配置/留空时才回退到
+  `openxref.target` 的单项目 `xnu`。
 - 旧 `/openxref/api/v1/...` 不再兼容；API 迁移到
   `/openxref/<project>/api/v1/...`。旧 `?path`/`?q` 页面链接见下一条。
 - 旧 `/openxref/?path=...` / `?q=...` 只有在显式

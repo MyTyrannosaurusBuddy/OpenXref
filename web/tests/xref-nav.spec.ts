@@ -908,6 +908,69 @@ test('a failed load more restores the button and keeps shown results', async ({ 
   await expect(page.locator('.search-more')).toHaveCount(0)
 })
 
+test('mode draft does not retarget an old load more after clearing the query', async ({ page }) => {
+  await installMocks(page)
+  let fileRequests = 0
+  await page.route('**/api/v1/files**', async (route) => {
+    fileRequests += 1
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        files: [],
+        next_offset: null,
+        complete: true,
+      },
+    })
+  })
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const offset = Number(url.searchParams.get('offset') ?? '0')
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits:
+          offset === 0
+            ? [hit('src/full.c', 0, 0, 'full first')]
+            : [hit('src/full.c', 1, 0, 'full second')],
+        next_offset: offset === 0 ? 100 : null,
+        complete: offset !== 0,
+        truncated: false,
+        candidate_files: 1,
+        scanned_files: 1,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('old')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(1)
+
+  // A draft mode change must not rewrite the committed full-search intent.
+  await page.locator('#search').fill('')
+  await page.locator('#search-mode').selectOption('file')
+  await page.locator('.search-more').click()
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('.hit').last()).toContainText('full second')
+  expect(fileRequests).toBe(0)
+  expect(new URL(page.url()).searchParams.get('mode')).toBeNull()
+})
+
+test('an invalid mode in the URL falls back to full search', async ({ page }) => {
+  await installMocks(page)
+  let fileRequests = 0
+  await page.route('**/api/v1/files**', async (route) => {
+    fileRequests += 1
+    await route.fulfill({
+      json: { snapshot_id: SNAPSHOT, files: [], next_offset: null, complete: true },
+    })
+  })
+  await page.goto('./?q=panic&mode=bogus')
+  await expect(page.locator('.hit')).toHaveCount(1)
+  expect(fileRequests).toBe(0)
+  await expect(page.locator('#search-mode')).toHaveValue('full')
+})
+
 test('terminal search caps are shown instead of a dead Load more', async ({ page }) => {
   await installMocks(page)
   await page.route('**/api/v1/search**', async (route) => {

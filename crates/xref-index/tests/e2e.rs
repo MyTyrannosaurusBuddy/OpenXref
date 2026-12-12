@@ -2771,6 +2771,71 @@ fn attribute_like_and_dunder_project_refs_resolve_end_to_end() {
 }
 
 #[test]
+fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "defs.h", "#define ALIGNMENT 16\n");
+    write(
+        root.path(),
+        "a.c",
+        "#include \"defs.h\"\nint x __attribute__((aligned(ALIGNMENT)));\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+
+    let (file_id, line, col) = ref_pos(&s, "a.c", "ALIGNMENT");
+    let x = s.store().xref_at(file_id, line, col).unwrap();
+    assert_eq!(x.status, "resolved");
+    let target = x.targets[0].location.as_ref().unwrap();
+    assert_eq!(target.path, "defs.h");
+    // Internal symbol locations are 1-based; the HTTP API converts to 0-based.
+    assert_eq!(target.line, 1);
+
+    let spans = s
+        .store()
+        .spans_in_file(file_id, line - 1, line, None, 100)
+        .unwrap();
+    let argument = spans
+        .spans
+        .iter()
+        .find(|span| span.name == "ALIGNMENT")
+        .expect("attribute argument span");
+    assert_eq!(argument.status, "resolved");
+    let attribute = spans
+        .spans
+        .iter()
+        .find(|span| span.name == "aligned")
+        .expect("attribute name span");
+    assert_eq!(attribute.status, "unsupported");
+}
+
+#[test]
+fn project_defined_builtin_like_name_wins_over_syntax_heuristic() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "defs.h", "int __builtin_project(int x);\n");
+    write(
+        root.path(),
+        "a.c",
+        "#include \"defs.h\"\nint use(void) { return __builtin_project(1) + __builtin_missing(); }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+
+    let (file_id, line, col) = ref_pos(&s, "a.c", "__builtin_project");
+    let x = s.store().xref_at(file_id, line, col).unwrap();
+    assert_eq!(x.status, "resolved");
+    assert_eq!(x.targets[0].location.as_ref().unwrap().path, "defs.h");
+
+    let (missing_id, missing_line, missing_col) = ref_pos(&s, "a.c", "__builtin_missing");
+    let missing = s
+        .store()
+        .xref_at(missing_id, missing_line, missing_col)
+        .unwrap();
+    assert_eq!(missing.status, "unsupported");
+}
+
+#[test]
 fn scip_reimport_replaces_stale_descriptors_before_conflict_check() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

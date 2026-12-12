@@ -640,6 +640,41 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// True when any file defines a symbol with this name. Used before
+    /// classifying an unresolved compiler-looking name as unsupported: a
+    /// project definition always wins over the heuristic.
+    pub fn name_has_definition(&self, name: &str) -> Result<bool> {
+        let found: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM symbols s
+                 JOIN symbol_locations l ON l.symbol_id = s.id
+                 WHERE s.name = ?1 AND l.role = 'definition'
+             )",
+            params![name],
+            |r| r.get(0),
+        )?;
+        Ok(found != 0)
+    }
+
+    /// Convert a bounded set of still-unresolved refs to `unsupported`.
+    pub fn mark_refs_unsupported(&mut self, ids: &[i64]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE refs SET resolution_status=?1
+                 WHERE id=?2 AND resolution_status=?3",
+            )?;
+            for id in ids {
+                stmt.execute(params![STATUS_UNSUPPORTED, id, STATUS_UNRESOLVED])?;
+            }
+        }
+        tx.commit()?;
+        Ok(ids.len())
+    }
+
     /// (file_id, target, quoted) for every include/import edge.
     pub fn all_includes(&self) -> Result<Vec<(i64, String, bool)>> {
         let mut stmt = self

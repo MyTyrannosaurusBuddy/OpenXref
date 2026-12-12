@@ -335,6 +335,12 @@ interface UrlState {
   char?: number
 }
 
+function normalizeSearchMode(value: string | null | undefined): SearchMode {
+  return value === 'defs' || value === 'symbol' || value === 'file'
+    ? value
+    : 'full'
+}
+
 function readUrlState(): UrlState {
   const params = new URLSearchParams(location.search)
   // Only positive safe integers are navigation input. Fractions, zero,
@@ -346,7 +352,7 @@ function readUrlState(): UrlState {
   }
   return {
     q: params.get('q') || undefined,
-    mode: params.get('mode') || undefined,
+    mode: params.get('mode') ? normalizeSearchMode(params.get('mode')) : undefined,
     dir: params.has('dir') ? params.get('dir') ?? '' : undefined,
     path: params.get('path') || undefined,
     line: positiveInt(params.get('line')),
@@ -374,7 +380,7 @@ function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
 
 const searchInput = document.getElementById('search') as HTMLInputElement
 const searchModeEl = document.getElementById('search-mode') as HTMLSelectElement
-let searchMode = 'full'
+let searchMode: SearchMode = 'full'
 const statsEl = document.getElementById('stats') as HTMLDivElement
 const treeEl = document.getElementById('tree') as HTMLElement
 const resultsEl = document.getElementById('results') as HTMLDivElement
@@ -561,7 +567,7 @@ function show(which: 'welcome' | 'results' | 'editor') {
 async function runSearch(
   q: string,
   record = true,
-  mode: SearchMode = searchMode as SearchMode,
+  mode: SearchMode = searchMode,
 ) {
   const query = q.trim()
   if (!query) return
@@ -644,7 +650,7 @@ let searchPending: {
 async function loadMoreSearch() {
   if (!searchQuery || !snapshotId) return
   const query = searchQuery
-  const mode = searchMode as SearchMode
+  const mode = searchMode
   const offset = searchOffset
   if (
     searchPending &&
@@ -691,7 +697,7 @@ async function loadMoreSearch() {
 
 function doSearch() {
   const q = searchInput.value.trim()
-  if (q) void runSearch(q, true, searchModeEl.value as SearchMode)
+  if (q) void runSearch(q, true, normalizeSearchMode(searchModeEl.value))
 }
 
 function searchMeta(text: string, append: boolean) {
@@ -1680,7 +1686,7 @@ async function applyUrlState(state = readUrlState()) {
   } else if (state.dir !== undefined) {
     await showDirectory(state.dir, false)
   } else if (q) {
-    await runSearch(q, false, (state.mode as SearchMode | undefined) ?? 'full')
+    await runSearch(q, false, normalizeSearchMode(state.mode))
   } else {
     currentPath = null
     clearXref()
@@ -1703,9 +1709,9 @@ searchInput.addEventListener('keydown', (e) => {
 })
 
 searchModeEl.addEventListener('change', () => {
-  searchMode = searchModeEl.value
   const q = searchInput.value.trim()
-  if (q) void runSearch(q, true, searchMode as SearchMode)
+  if (!q) return
+  void runSearch(q, true, normalizeSearchMode(searchModeEl.value))
 })
 
 async function bootstrap() {

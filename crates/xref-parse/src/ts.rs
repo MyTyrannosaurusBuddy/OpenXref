@@ -126,7 +126,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 enclosing_key: enclosing_key(node, source, lang, &mut scope_cache),
                 unsupported: is_dynamic_member(node)
                     || (matches!(lang, Language::C | Language::Cpp)
-                        && is_c_builtin_reference(node, &name, &kind)),
+                        && is_c_syntax_reference(node, &name, &kind)),
             });
         }
     }
@@ -614,7 +614,7 @@ fn symbol_kind(kind: &str) -> SymbolKind {
     }
 }
 
-fn is_c_builtin_reference(node: Node, name: &str, kind: &str) -> bool {
+fn is_c_syntax_reference(node: Node, name: &str, kind: &str) -> bool {
     const PRIMITIVES: &[&str] = &[
         "char", "int", "long", "short", "float", "double", "void", "signed", "unsigned", "bool",
         "_Bool", "_Complex",
@@ -622,52 +622,70 @@ fn is_c_builtin_reference(node: Node, name: &str, kind: &str) -> bool {
     if kind == "type" && PRIMITIVES.contains(&name) {
         return true;
     }
-    if name.starts_with("__builtin_") {
-        return true;
+    // Only the attribute name itself is syntax. Attribute arguments are
+    // ordinary expressions and may reference project macros/types; they must
+    // go through the normal resolver. Tree-sitter-c represents
+    // `__attribute__((aligned(X)))` as an attribute_specifier containing an
+    // argument_list with a call_expression, so distinguish the call target
+    // from its arguments.
+    let mut cur = node;
+    for _ in 0..6 {
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            "attribute" => {
+                return ["name", "prefix"].iter().any(|field| {
+                    parent
+                        .child_by_field_name(field)
+                        .is_some_and(|n| n.id() == node.id())
+                });
+            }
+            "ms_declspec_modifier" => {
+                return parent.child(0).is_some_and(|n| n.id() == node.id());
+            }
+            "argument_list" => {
+                // Direct identifiers in the outer attribute list are names;
+                // identifiers in a nested call's argument list are values.
+                if parent.parent().is_some_and(|p| {
+                    matches!(
+                        p.kind(),
+                        "attribute_specifier"
+                            | "attribute_declaration"
+                            | "attribute"
+                            | "ms_declspec_modifier"
+                    )
+                }) {
+                    return true;
+                }
+                cur = parent;
+            }
+            "call_expression" => {
+                let is_callee = parent
+                    .child_by_field_name("function")
+                    .is_some_and(|n| n.id() == node.id());
+                return is_callee && attribute_ancestor(parent);
+            }
+            "attribute_specifier" | "attribute_declaration" => return false,
+            _ => return false,
+        }
     }
-    // Attribute names are only compiler syntax inside an attribute node.
+    false
+}
+
+fn attribute_ancestor(node: Node) -> bool {
     let mut cur = node.parent();
     for _ in 0..6 {
-        let Some(parent) = cur else { break };
+        let Some(parent) = cur else { return false };
         if matches!(
             parent.kind(),
-            "attribute_specifier" | "attribute_declaration" | "ms_declspec_modifier" | "attribute"
+            "attribute_specifier" | "attribute_declaration" | "attribute"
         ) {
             return true;
         }
         cur = parent.parent();
     }
-    matches!(
-        name,
-        "__func__"
-            | "__FUNCTION__"
-            | "__PRETTY_FUNCTION__"
-            | "__FILE__"
-            | "__LINE__"
-            | "__DATE__"
-            | "__TIME__"
-            | "__cplusplus"
-            | "__STDC__"
-            | "__STDC_VERSION__"
-            | "__GNUC__"
-            | "__clang__"
-            | "__x86_64__"
-            | "__aarch64__"
-            | "__arm__"
-            | "__arm64__"
-            | "__APPLE__"
-            | "__MACH__"
-            | "__LP64__"
-            | "__ILP32__"
-            | "__OBJC__"
-            | "__attribute__"
-            | "__attribute"
-            | "__extension__"
-            | "__asm__"
-            | "__volatile__"
-            | "__inline__"
-            | "__restrict__"
-    )
+    false
 }
 
 /// Classify a reference by its immediate syntactic context.
@@ -931,7 +949,7 @@ int main(void) {
     }
 
     #[test]
-    fn c_builtins_and_attributes_are_unsupported_not_dropped() {
+    fn c_attribute_names_are_unsupported_but_builtin_refs_are_normal() {
         let src = br#"
 __attribute__((always_inline))
 static int f(void) {
@@ -940,14 +958,44 @@ static int f(void) {
 }
 "#;
         let pf = parse_file(Language::C, src);
-        for builtin in ["__builtin_expect", "__func__", "always_inline"] {
+        let attribute = pf
+            .refs
+            .iter()
+            .find(|r| r.name == "always_inline")
+            .expect("attribute name ref");
+        assert!(attribute.unsupported, "attribute name is syntax");
+        for builtin in ["__builtin_expect", "__func__"] {
             let reference = pf
                 .refs
                 .iter()
                 .find(|r| r.name == builtin)
                 .unwrap_or_else(|| panic!("missing builtin ref {builtin}"));
-            assert!(reference.unsupported, "builtin should be unsupported");
+            assert!(
+                !reference.unsupported,
+                "{builtin} must stay resolvable so a project definition can win"
+            );
         }
+    }
+
+    #[test]
+    fn c_attribute_arguments_are_normal_references() {
+        let src = br#"
+#define ALIGNMENT 16
+int x __attribute__((aligned(ALIGNMENT)));
+"#;
+        let pf = parse_file(Language::C, src);
+        let attribute = pf
+            .refs
+            .iter()
+            .find(|r| r.name == "aligned")
+            .expect("attribute name ref");
+        assert!(attribute.unsupported, "attribute name is syntax");
+        let argument = pf
+            .refs
+            .iter()
+            .find(|r| r.name == "ALIGNMENT")
+            .expect("attribute argument ref");
+        assert!(!argument.unsupported, "attribute argument is an expression");
     }
 
     #[test]

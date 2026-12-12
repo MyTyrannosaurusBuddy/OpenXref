@@ -28,6 +28,80 @@ pub struct ResolveReport {
     pub ambiguous: usize,
     /// Declaration/definition symbols merged by evidence.
     pub merged: usize,
+    /// Still-unresolved refs reclassified as compiler/predefined syntax after
+    /// the normal resolver failed to find any project definition.
+    pub syntax_unsupported: usize,
+}
+
+/// Names that are compiler syntax/predefined rather than project symbols.
+/// They are only reclassified after normal resolution proves there is no
+/// definition for them; `__builtin_*` stays broad on purpose because a project
+/// definition must win when one exists.
+fn is_syntax_only_name(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "__func__",
+        "__FUNCTION__",
+        "__PRETTY_FUNCTION__",
+        "__FILE__",
+        "__LINE__",
+        "__DATE__",
+        "__TIME__",
+        "__cplusplus",
+        "__STDC__",
+        "__STDC_VERSION__",
+        "__GNUC__",
+        "__clang__",
+        "__x86_64__",
+        "__aarch64__",
+        "__arm__",
+        "__arm64__",
+        "__APPLE__",
+        "__MACH__",
+        "__LP64__",
+        "__ILP32__",
+        "__OBJC__",
+        "__attribute__",
+        "__attribute",
+        "__extension__",
+        "__asm__",
+        "__volatile__",
+        "__inline__",
+        "__restrict__",
+    ];
+    name.starts_with("__builtin_") || NAMES.contains(&name)
+}
+
+fn mark_unresolved_syntax_refs(store: &mut Store) -> Result<usize> {
+    let mut after_id = 0i64;
+    let mut candidates: Vec<(i64, String)> = Vec::new();
+    loop {
+        let batch = store.unresolved_refs_after(after_id, 1000)?;
+        if batch.is_empty() {
+            break;
+        }
+        after_id = batch.last().unwrap().id;
+        for r in batch {
+            if is_syntax_only_name(&r.name) {
+                candidates.push((r.id, r.name));
+            }
+        }
+    }
+    let mut has_definition: HashMap<String, bool> = HashMap::new();
+    let mut ids: Vec<i64> = Vec::new();
+    for (id, name) in candidates {
+        let defined = match has_definition.get(&name) {
+            Some(v) => *v,
+            None => {
+                let v = store.name_has_definition(&name)?;
+                has_definition.insert(name.clone(), v);
+                v
+            }
+        };
+        if !defined {
+            ids.push(id);
+        }
+    }
+    store.mark_refs_unsupported(&ids)
 }
 
 /// Everything the resolver needs per symbol id, stored once.
@@ -371,6 +445,15 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
         );
     }
     mark!("apply", t_apply);
+
+    // Compiler/predefined names are only converted after the normal resolver
+    // had a chance to link them to a real project definition.
+    let t_syntax = std::time::Instant::now();
+    let syntax_unsupported = mark_unresolved_syntax_refs(store)?;
+    report.syntax_unsupported = syntax_unsupported;
+    report.unresolved = report.unresolved.saturating_sub(syntax_unsupported);
+    mark!("syntax_unsupported", t_syntax);
+
     Ok(report)
 }
 

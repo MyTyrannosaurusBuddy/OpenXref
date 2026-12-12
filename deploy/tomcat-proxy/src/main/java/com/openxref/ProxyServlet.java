@@ -49,9 +49,12 @@ public final class ProxyServlet extends HttpServlet {
         if (spec == null) {
             return projects;
         }
-        for (String part : spec.trim().split("[,;]")) {
+        String[] parts = spec.trim().split("[,;]");
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i];
             int eq = part.indexOf('=');
             if (eq <= 0 || eq == part.length() - 1) {
+                warn("ignoring invalid project mapping entry " + (i + 1));
                 continue;
             }
             String name = part.substring(0, eq).trim();
@@ -60,45 +63,66 @@ public final class ProxyServlet extends HttpServlet {
                     || name.equals(".")
                     || name.contains("..")
                     || base.isEmpty()) {
+                warn("ignoring invalid project mapping entry " + (i + 1));
                 continue;
             }
             try {
                 URL url = new URL(base);
                 String scheme = url.getProtocol();
-                if (!scheme.equals("http") && !scheme.equals("https")) {
-                    continue;
-                }
-                if (url.getHost() == null || url.getHost().isEmpty()
+                if ((!scheme.equals("http") && !scheme.equals("https"))
+                        || url.getHost() == null
+                        || url.getHost().isEmpty()
                         || url.getUserInfo() != null
                         || url.getQuery() != null
                         || url.getRef() != null) {
+                    warn("ignoring invalid project backend for '" + name + "'");
                     continue;
                 }
             } catch (Exception ignored) {
+                warn("ignoring invalid project backend for '" + name + "'");
                 continue;
             }
             // First definition wins; a later duplicate must not silently
             // re-point an already published project name.
-            projects.putIfAbsent(name, trimSlash(base));
+            if (projects.putIfAbsent(name, trimSlash(base)) != null) {
+                warn("duplicate project '" + name + "' ignored");
+            }
         }
         return projects;
     }
 
+    private static void warn(String message) {
+        System.err.println("openxref proxy: " + message);
+    }
+
     private static Map<String, String> loadProjects() {
-        Map<String, String> projects = parseProjects(
-                System.getProperty("openxref.projects", ""));
-        if (projects.isEmpty()) {
-            String target = System.getProperty(
-                    "openxref.target", "http://127.0.0.1:7891");
-            Map<String, String> fallback = parseProjects("xnu=" + target);
-            if (fallback.isEmpty()) {
-                // Never install an unvalidated target.
+        return loadProjects(
+                System.getProperty("openxref.projects", ""),
+                System.getProperty("openxref.target", "http://127.0.0.1:7891"));
+    }
+
+    /**
+     * Empty/absent `openxref.projects` keeps the single-project legacy target.
+     * A non-empty configuration with no valid entries must fail startup: it
+     * must never silently route to a possibly different corpus.
+     */
+    static Map<String, String> loadProjects(String spec, String target) {
+        String trimmed = spec == null ? "" : spec.trim();
+        if (!trimmed.isEmpty()) {
+            Map<String, String> projects = parseProjects(trimmed);
+            if (projects.isEmpty()) {
                 throw new IllegalStateException(
-                        "openxref.target must be an http(s) base URL without query");
+                        "openxref.projects is set but contains no valid project mapping");
             }
-            projects.putAll(fallback);
+            return projects;
         }
-        return projects;
+        Map<String, String> fallback = parseProjects("xnu=" + target);
+        if (fallback.isEmpty()) {
+            // Never install an unvalidated target.
+            throw new IllegalStateException(
+                    "openxref.target must be an http(s) base URL without query");
+        }
+        return fallback;
     }
 
     private static String trimSlash(String value) {
