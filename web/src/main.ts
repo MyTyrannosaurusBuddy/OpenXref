@@ -1588,44 +1588,78 @@ function renderXref(res: XrefResponse, detail: number) {
 async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   if (detail !== detailEpoch) return
   const box = el('div', 'xref-refs')
-  box.appendChild(el('div', 'xref-title', title || 'References'))
-  box.appendChild(el('div', 'loading', 'Loading references…'))
+  const head = el('div', 'xref-title', title || 'References')
+  box.append(head, el('div', 'loading', 'Loading references…'))
   xrefEl.appendChild(box)
-  try {
-    const res = await api<RefsResponse>(
-      `/api/v1/refs?symbol_id=${symbolId}&limit=200` +
-        (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
-    )
-    if (detail !== detailEpoch) return
-    box.replaceChildren(el('div', 'xref-title', `${title || 'References'} (${res.references.length})`))
-    if (res.references.length === 0) {
-      box.appendChild(el('div', 'xref-empty', 'No references found.'))
+  let offset = 0
+  let shown = 0
+  let loading = false
+
+  const request = async (append: boolean) => {
+    if (loading || detail !== detailEpoch) return
+    loading = true
+    const oldMore = box.querySelector<HTMLButtonElement>('.xref-refs-more')
+    if (oldMore) {
+      oldMore.disabled = true
+      oldMore.textContent = 'Loading…'
     }
-    for (const r of res.references) {
-      const b = el('button', 'xref-ref')
-      b.append(
-        el('span', 'xref-ref-loc', `${r.path}:${r.start_line + 1}:${r.start_character + 1}`),
-        el('span', 'xref-ref-kind', `${r.kind}${r.status ? ` · ${r.status}` : ''}${r.confidence ? ` · ${r.confidence}` : ''}${r.confidence_scope === 'import' ? ' · import' : ''}`),
+    try {
+      const res = await api<RefsResponse>(
+        `/api/v1/refs?symbol_id=${symbolId}&limit=200&offset=${offset}` +
+          (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
       )
-      b.onclick = () => {
-        if (detail !== detailEpoch) return
-        if (selectCommitted(r.path, r.start_line, r.start_character)) return
-        void openFile(r.path, r.start_line, undefined, {
-          recordChar: r.start_character,
-        })
+      if (detail !== detailEpoch) return
+      oldMore?.remove()
+      if (!append) box.replaceChildren()
+      shown += res.references.length
+      head.textContent = `${title || 'References'} (${shown}${res.complete ? '' : '+'})`
+      if (!head.isConnected) box.appendChild(head)
+      for (const r of res.references) {
+        const b = el('button', 'xref-ref')
+        b.append(
+          el('span', 'xref-ref-loc', `${r.path}:${r.start_line + 1}:${r.start_character + 1}`),
+          el('span', 'xref-ref-kind', `${r.kind}${r.status ? ` · ${r.status}` : ''}${r.confidence ? ` · ${r.confidence}` : ''}${r.confidence_scope === 'import' ? ' · import' : ''}`),
+        )
+        b.onclick = () => {
+          if (detail !== detailEpoch) return
+          if (selectCommitted(r.path, r.start_line, r.start_character)) return
+          void openFile(r.path, r.start_line, undefined, {
+            recordChar: r.start_character,
+          })
+        }
+        box.appendChild(b)
       }
-      box.appendChild(b)
-    }
-    if (!res.complete) box.appendChild(el('div', 'xref-empty', 'More references available.'))
-  } catch (e) {
-    if (detail === detailEpoch) {
-      if (isSnapshotError(e)) {
-        showSnapshotError(e)
-        return
+      if (res.references.length === 0 && shown === 0) {
+        box.appendChild(el('div', 'xref-empty', 'No references found.'))
       }
-      box.replaceChildren(el('div', 'error', String(e)))
+      if (res.next_offset != null) {
+        const more = el('button', 'file-link xref-refs-more', 'Load more references')
+        more.onclick = () => void request(true)
+        box.appendChild(more)
+      } else if (!res.complete) {
+        box.appendChild(
+          el('div', 'xref-empty', 'Reference limit reached; select a narrower symbol.'),
+        )
+      }
+      offset = res.next_offset ?? offset
+    } catch (e) {
+      if (detail === detailEpoch) {
+        if (isSnapshotError(e)) {
+          showSnapshotError(e)
+          return
+        }
+        box.appendChild(el('div', 'error', `Loading references failed: ${String(e)}`))
+      }
+    } finally {
+      loading = false
+      if (oldMore?.isConnected) {
+        oldMore.disabled = false
+        oldMore.textContent = 'Load more references'
+      }
     }
   }
+
+  await request(false)
 }
 
 // ---------------------------------------------------------------------------

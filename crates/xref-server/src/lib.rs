@@ -10,7 +10,9 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use axum::{
@@ -64,6 +66,9 @@ const MAX_WORKERS: usize = 64;
 pub struct AppState {
     pool: Arc<SearcherPool>,
     sem: Arc<Semaphore>,
+    workers: usize,
+    active_jobs: Arc<AtomicUsize>,
+    queue_timeout: Duration,
 }
 
 type Shared = Arc<AppState>;
@@ -71,10 +76,29 @@ type Shared = Arc<AppState>;
 impl AppState {
     pub fn new(pool: Arc<SearcherPool>, workers: usize) -> Arc<Self> {
         let workers = workers.clamp(1, MAX_WORKERS).min(pool.workers().max(1));
+        // Waiting forever under a slow client is not isolation. The default
+        // is intentionally short enough to fail fast but longer than a normal
+        // interactive query.
+        let queue_timeout_ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10_000)
+            .clamp(1, 300_000);
         Arc::new(Self {
             pool,
             sem: Arc::new(Semaphore::new(workers)),
+            workers,
+            active_jobs: Arc::new(AtomicUsize::new(0)),
+            queue_timeout: Duration::from_millis(queue_timeout_ms),
         })
+    }
+}
+
+/// Decrements the active-job gauge even if the blocking closure unwinds.
+struct ActiveGuard(Arc<AtomicUsize>);
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -84,15 +108,23 @@ where
     T: Send + 'static,
     F: FnOnce(&Searcher) -> Result<T, ApiError> + Send + 'static,
 {
-    let permit = st
-        .sem
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ApiError::internal("server shutting down".into()))?;
+    let permit = match tokio::time::timeout(st.queue_timeout, st.sem.clone().acquire_owned()).await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => return Err(ApiError::internal("server shutting down".into())),
+        Err(_) => {
+            return Err(ApiError::busy(format!(
+                "query queue exceeded {} ms",
+                st.queue_timeout.as_millis()
+            )))
+        }
+    };
     let pool = Arc::clone(&st.pool);
+    let active = Arc::clone(&st.active_jobs);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        active.fetch_add(1, Ordering::Relaxed);
+        let _active = ActiveGuard(active);
         let searcher = pool
             .acquire()
             .ok_or_else(|| ApiError::internal("no idle connection".into()))?;
@@ -144,7 +176,8 @@ pub fn router_with_workers(
         .route("/api/v1/symbols", get(v1_symbols))
         .route("/api/v1/files", get(v1_files))
         .route("/api/v1/refs", get(v1_refs))
-        .route("/api/v1/stats", get(v1_stats));
+        .route("/api/v1/stats", get(v1_stats))
+        .route("/api/v1/health", get(v1_health));
 
     let mut api = v1.with_state(state);
     // CORS is off by default; only explicitly allowlisted origins are served.
@@ -890,6 +923,26 @@ struct V1Stats {
     snapshot_id: Option<String>,
 }
 
+async fn v1_health(State(st): State<Shared>) -> Json<Value> {
+    let build = xref_index::build_info();
+    let active = st.active_jobs.load(Ordering::Relaxed);
+    Json(json!({
+        "status": "ok",
+        "ready": true,
+        "snapshot_id": st.pool.snapshot_id(),
+        "workers": st.workers,
+        "active_jobs": active,
+        "available_workers": st.sem.available_permits(),
+        "queue_timeout_ms": st.queue_timeout.as_millis(),
+        "build": {
+            "version": build.version,
+            "commit": build.commit,
+            "dirty": build.dirty,
+            "index_format": build.index_format,
+        },
+    }))
+}
+
 async fn v1_stats(
     State(st): State<Shared>,
     Query(p): Query<V1Stats>,
@@ -952,6 +1005,7 @@ fn v1_stats_in(searcher: &Searcher, p: V1Stats) -> Result<Json<Value>, ApiError>
 
 struct ApiError {
     status: StatusCode,
+    code: &'static str,
     message: String,
 }
 
@@ -959,24 +1013,35 @@ impl ApiError {
     fn not_found(message: String) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
+            code: "not_found",
             message,
         }
     }
     fn conflict(message: String) -> Self {
         Self {
             status: StatusCode::CONFLICT,
+            code: "snapshot_mismatch",
             message,
         }
     }
     fn bad_request(message: String) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            code: "bad_request",
             message,
         }
     }
     fn internal(message: String) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "internal",
+            message,
+        }
+    }
+    fn busy(message: String) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "busy",
             message,
         }
     }
@@ -999,7 +1064,21 @@ impl From<anyhow::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let retryable = self.status == StatusCode::SERVICE_UNAVAILABLE;
+        let mut res = (
+            self.status,
+            Json(json!({
+                "error": self.message,
+                "code": self.code,
+                "retryable": retryable,
+            })),
+        )
+            .into_response();
+        if retryable {
+            res.headers_mut()
+                .insert("retry-after", axum::http::HeaderValue::from_static("1"));
+        }
+        res
     }
 }
 

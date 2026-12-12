@@ -20,6 +20,9 @@
   `heuristic`，并附 `confidence_scope: "import"`；普通证据为
   `confidence_scope: "current"`。`exact` 只表示导入审计，不等于当前构建输入
   已验证。
+- 错误响应为 `{"error": "...", "code": "...", "retryable": bool}`。`503`
+  表示 admission 队列超过 `OPENXREF_QUEUE_TIMEOUT_MS`（默认 10000ms），带
+  `Retry-After: 1`；客户端应退避重试，而不是把 503 当成空结果。
 
 ## 2. `GET /api/v1/stats`
 
@@ -28,6 +31,13 @@
 `build`（`version`、完整 `commit`、`dirty`/`unknown`、`index_format`）。
 `build.commit` 来自构建时 git 或显式 `OPENXREF_BUILD_COMMIT`；无法取得时显式
 为 `unknown`，不会伪造 SHA。
+
+## 2.1 `GET /api/v1/health`
+
+不要求 snapshot pin。返回进程存活、当前加载的快照与有界执行器状态：
+`status`、`ready`、`snapshot_id`、`workers`、`active_jobs`、
+`available_workers`、`queue_timeout_ms`、`build`。这是 admission/readiness
+探针，不表示索引即将更新、源码 checkout 可读或所有 origin 都完整。
 
 ## 3. `GET /api/v1/search`
 

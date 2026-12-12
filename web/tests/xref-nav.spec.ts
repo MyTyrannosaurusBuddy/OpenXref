@@ -145,10 +145,17 @@ const defaultRefs = {
 interface MockOptions {
   spans?: typeof defaultSpans | ((url: URL) => typeof defaultSpans)
   xref?: typeof defaultXref | ((url: URL) => typeof defaultXref)
-  refs?: typeof defaultRefs | ((url: URL) => typeof defaultRefs)
+  refs?: RefsFixture | ((url: URL) => RefsFixture)
   spansDelayMs?: number
   xrefDelayMs?: number | ((url: URL) => number)
   refsDelayMs?: number
+}
+
+type RefsFixture = {
+  snapshot_id: string
+  references: (typeof defaultRefs)['references']
+  next_offset: number | null
+  complete: boolean
 }
 
 async function installMocks(page: Page, options: MockOptions = {}) {
@@ -377,6 +384,40 @@ test('clickable symbols navigate to definition and references', async ({ page })
   await expect(page.locator('#filebar')).toContainText('defs.c')
   await expect(page.locator('#xref')).toContainText('RESOLVED')
   await expect(page.locator('.xref-ref').first()).toBeVisible()
+})
+
+test('references can page beyond the first 200 entries', async ({ page }) => {
+  await installMocks(page, {
+    refs: (url) => {
+      const offset = Number(url.searchParams.get('offset') ?? '0')
+      if (offset === 0) {
+        const references = Array.from({ length: 200 }, (_, i) => ({
+          ...defaultRefs.references[0],
+          path: `src/ref_${i}.c`,
+          start_line: i,
+        }))
+        return {
+          snapshot_id: SNAPSHOT,
+          references,
+          next_offset: 200,
+          complete: false,
+        }
+      }
+      return {
+        snapshot_id: SNAPSHOT,
+        references: [{ ...defaultRefs.references[0], path: 'src/ref_last.c', start_line: 999 }],
+        next_offset: null,
+        complete: true,
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(200+)')
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(201)')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-loc').last()).toContainText('src/ref_last.c')
 })
 
 test('line numbers are clickable and symbols stay visually quiet', async ({ page }) => {

@@ -71,6 +71,20 @@ async fn stats_reports_the_snapshot() {
 }
 
 #[tokio::test]
+async fn health_is_snapshot_scoped_and_does_not_require_pinning() {
+    let f = fixture(&[("a.txt", "hello\n")]);
+    let (s, v) = get(&f.app, "/api/v1/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["ready"], true);
+    assert_eq!(v["snapshot_id"], f.snapshot);
+    assert!(v["workers"].as_u64().unwrap() >= 1);
+    assert!(v["available_workers"].as_u64().unwrap() >= 1);
+    assert!(v["queue_timeout_ms"].as_u64().unwrap() >= 1);
+    assert!(v["build"]["commit"].is_string());
+}
+
+#[tokio::test]
 async fn search_reports_utf16_positions() {
     // Line 2 contains CJK (1 unit each) and an emoji (2 units).
     let f = fixture(&[("a.txt", "first\n中x😀 end\n")]);
