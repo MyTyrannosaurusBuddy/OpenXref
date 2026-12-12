@@ -76,21 +76,22 @@ type Shared = Arc<AppState>;
 
 impl AppState {
     pub fn new(pool: Arc<SearcherPool>, workers: usize) -> Arc<Self> {
-        let workers = workers.clamp(1, MAX_WORKERS).min(pool.workers().max(1));
-        // Waiting forever under a slow client is not isolation. The default
-        // is intentionally short enough to fail fast but longer than a normal
-        // interactive query.
         let queue_timeout_ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(10_000)
             .clamp(1, 300_000);
+        Self::with_timeout(pool, workers, Duration::from_millis(queue_timeout_ms))
+    }
+
+    fn with_timeout(pool: Arc<SearcherPool>, workers: usize, queue_timeout: Duration) -> Arc<Self> {
+        let workers = workers.clamp(1, MAX_WORKERS).min(pool.workers().max(1));
         Arc::new(Self {
             pool,
             sem: Arc::new(Semaphore::new(workers)),
             workers,
             active_jobs: Arc::new(AtomicUsize::new(0)),
-            queue_timeout: Duration::from_millis(queue_timeout_ms),
+            queue_timeout,
         })
     }
 }
@@ -1334,6 +1335,38 @@ mod tests {
         assert_eq!(effective_workers(10_000, 8), 8);
         assert_eq!(effective_workers(10_000, 10_000), MAX_WORKERS);
         assert_eq!(effective_workers(4, 0), 1);
+    }
+
+    #[tokio::test]
+    async fn queue_deadline_returns_busy_and_recovers_the_active_gauge() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+        use xref_index::search::SearcherPool;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.c"), "int x(void) { return 0; }\n").unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let pool = SearcherPool::open(idx.path(), 1).unwrap();
+        let st = AppState::with_timeout(pool, 1, Duration::from_millis(30));
+
+        let first = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move {
+                run(&st, |_| {
+                    std::thread::sleep(Duration::from_millis(150));
+                    Ok(())
+                })
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let busy = run(&st, |_| Ok(())).await.unwrap_err();
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.code, "busy");
+        first.await.unwrap().unwrap();
+        // After the gate releases, a normal query works and the gauge is clean.
+        run(&st, |_| Ok(())).await.unwrap();
+        assert_eq!(st.active_jobs.load(Ordering::Relaxed), 0);
     }
 
     #[test]
