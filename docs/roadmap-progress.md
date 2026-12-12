@@ -24,7 +24,7 @@ slices.
 
 ## Delivered first slices
 
-### #33 (commit `672b5a3`)
+### #33 (commit `f4b5bc3`)
 
 - `GET /api/v1/workspace` lists `.repo` repository names and file counts.
 - Returns `source_revision.status=unknown` and `revision=unknown` per repo;
@@ -78,5 +78,5 @@ definition preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `ed0aa30`: binary/web; index `gen-1797087495117` built by
+- Deployment `f4b5bc3`: binary/web; index `gen-1797087495117` built by
   `384df9f`, extractor 8, format 18 (builder mismatch expected, compatible).

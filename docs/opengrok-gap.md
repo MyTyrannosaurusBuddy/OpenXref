@@ -4,7 +4,7 @@
 
 - OpenGrok：`https://competitor-opengrok.x-ringtek1.com/source/`，项目 `xnu`
 - OpenXref：`https://competitor-opengrok.x-ringtek1.com/openxref/xnu/`
-- OpenXref 部署：二进制/web `ed0aa30`，索引 `gen-1797087495117`（由 `384df9f`
+- OpenXref 部署：二进制/web `f4b5bc3`，索引 `gen-1797087495117`（由 `384df9f`
   构建，format 18，extractor 8）
 
 ## 1. 项目模型（已完成对齐）

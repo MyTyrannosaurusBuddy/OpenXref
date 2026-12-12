@@ -109,9 +109,9 @@ bash ~/openxref/deploy/cloud/stop.sh
 
 ## Current xnu deployment
 
-Verified 2026-12-12 after deploying `ed0aa30`:
+Verified 2026-12-12 after deploying `f4b5bc3`:
 
-- binary/web commit `ed0aa30aa86f79edb5637ebde7d5cbc3e4ba6fbd`, dirty `false`
+- binary/web commit `f4b5bc39fe05a25842c808284c5f13d80cc07e9c`, dirty `false`
 - index `gen-1797087495117`, format 18, extractor 8
 - index builder `384df9f`; `builder_commit_matches_binary=false` is expected for
   this API/web-only release (format remains compatible), not a format failure
