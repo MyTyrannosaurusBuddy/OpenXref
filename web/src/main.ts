@@ -880,7 +880,7 @@ function formatMtime(ms: number | null | undefined): string {
   return new Date(ms).toISOString().slice(0, 10)
 }
 
-function directoryBar(path: string, _record: boolean) {
+function directoryBar(path: string) {
   const bar = el('div', 'dirbar')
   const home = el('button', 'file-link', 'Home')
   home.onclick = () => void showDirectory('', true)
@@ -917,7 +917,7 @@ async function showDirectory(path: string, record = true) {
     )
     if (epoch !== viewEpoch) return
     resultsEl.replaceChildren()
-    resultsEl.appendChild(directoryBar(path, record))
+    resultsEl.appendChild(directoryBar(path))
     const table = el('div', 'dir-table')
     for (const entry of res.entries) {
       const row = el('button', entry.dir ? 'dir-row dir-link' : 'dir-row file-link')
@@ -931,7 +931,9 @@ async function showDirectory(path: string, record = true) {
       )
       row.append(name, meta)
       row.onclick = () =>
-        entry.dir ? void showDirectory(entry.path, record) : void openFile(entry.path)
+        entry.dir
+          ? void showDirectory(entry.path, true)
+          : void openFile(entry.path)
       table.appendChild(row)
     }
     if (res.entries.length === 0) {

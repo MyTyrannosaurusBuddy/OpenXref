@@ -276,13 +276,16 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       const entries =
         path === 'src'
           ? [
+              { path: 'src/nested', dir: true, lang: null },
               { path: 'src/systemcalls.c', dir: false, lang: 'c', size: 120, mtime: 1764575351000 },
               { path: 'src/defs.c', dir: false, lang: 'c' },
               { path: 'src/two.c', dir: false, lang: 'c' },
               { path: 'src/long.c', dir: false, lang: 'c' },
               { path: 'src/include.c', dir: false, lang: 'c' },
             ]
-          : path === ''
+          : path === 'src/nested'
+            ? [{ path: 'src/nested/deep.c', dir: false, lang: 'c', size: 10, mtime: 1764575351000 }]
+            : path === ''
             ? [
                 { path: 'src', dir: true, lang: null },
                 { path: 'README.md', dir: false, lang: 'markdown' },
@@ -807,6 +810,43 @@ test('deep link to a directory listing', async ({ page }) => {
   await installMocks(page)
   await page.goto('./?dir=src')
   await expect(page.locator('.dir-table')).toContainText('systemcalls.c')
+})
+
+test('user directory navigation after a deep link is recorded', async ({ page }) => {
+  await installMocks(page)
+  await page.goto('./?dir=')
+  await expect(page.locator('.dir-table')).toContainText('README.md')
+  await page.locator('.dir-row', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-table')).toContainText('systemcalls.c')
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+
+  await page.reload()
+  await expect(page.locator('.dir-table')).toContainText('systemcalls.c')
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+
+  await page.goBack()
+  await expect(page.locator('.dir-table')).toContainText('README.md')
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('')
+  await page.goForward()
+  await expect(page.locator('.dir-table')).toContainText('systemcalls.c')
+})
+
+test('a child directory clicked after a history restore is recorded', async ({ page }) => {
+  await installMocks(page)
+  await page.goto('./?dir=')
+  await page.locator('.dir-row', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-table')).toContainText('systemcalls.c')
+
+  await page.goBack()
+  await expect(page.locator('.dir-table')).toContainText('README.md')
+  await page.locator('.dir-row', { hasText: 'src' }).click()
+  await page.locator('.dir-row', { hasText: 'nested' }).click()
+  await expect(page.locator('.dir-table')).toContainText('deep.c')
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src/nested')
+
+  await page.reload()
+  await expect(page.locator('.dir-table')).toContainText('deep.c')
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src/nested')
 })
 
 test('a slow load-more from A cannot block or contaminate B', async ({ page }) => {
