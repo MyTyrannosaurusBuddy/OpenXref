@@ -76,12 +76,42 @@ header {
   box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.15);
 }
 
+#search-mode {
+  height: 30px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
 #stats {
   margin-left: auto;
   color: var(--muted);
   font-family: var(--mono);
   font-size: 11px;
   white-space: nowrap;
+}
+
+.search-dir {
+  margin: 14px 0 2px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 2px;
+}
+
+mark {
+  background: #fff8c5;
+  color: inherit;
+  border-radius: 2px;
+}
+
+.symbol-hit .ln,
+.file-hit .ln {
+  min-width: 64px;
 }
 
 main {

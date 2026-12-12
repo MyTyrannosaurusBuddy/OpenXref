@@ -9,6 +9,12 @@
     <div id="app">
       <header>
         <div class="brand">OpenXref</div>
+        <select id="search-mode" aria-label="Search mode">
+          <option value="full">Full</option>
+          <option value="defs">Definition</option>
+          <option value="symbol">Symbol</option>
+          <option value="file">File path</option>
+        </select>
         <input
           id="search"
           placeholder="Search  foo bar · &quot;exact phrase&quot; · /regex/ · file:*.h · lang:c++ · -path:test/"

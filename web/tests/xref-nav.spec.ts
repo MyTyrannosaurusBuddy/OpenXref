@@ -226,6 +226,41 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       })
       return
     }
+    if (p === '/api/v1/symbols') {
+      const name = url.searchParams.get('name') ?? ''
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          symbols: [
+            {
+              symbol_id: 1,
+              name,
+              kind: 'function',
+              path: 'src/defs.c',
+              role: 'definition',
+              start_line: 0,
+              start_character: 5,
+              end_line: 0,
+              end_character: 10,
+            },
+          ],
+          next_offset: null,
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/files') {
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          files: [
+            { path: 'src/systemcalls.c', lang: 'c', size: 120, mtime: 1 },
+          ],
+          next_offset: null,
+        },
+      })
+      return
+    }
     if (p === '/api/v1/tree') {
       const path = url.searchParams.get('path') ?? ''
       const entries =
@@ -699,6 +734,23 @@ test('search loads additional pages instead of stopping at the first cap', async
   await page.locator('.search-more').click()
   await expect(page.locator('.hit')).toHaveCount(2)
   await expect(page.locator('.search-more')).toHaveCount(0)
+})
+
+test('definition and file-path search modes', async ({ page }) => {
+  await installMocks(page)
+  await openApp(page)
+  await page.selectOption('#search-mode', 'defs')
+  await page.locator('#search').fill('panic')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-hit')).toContainText('panic')
+  await expect(page.locator('.symbol-hit')).toContainText('defs.c')
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('defs')
+
+  await page.selectOption('#search-mode', 'file')
+  await page.locator('#search').fill('kern')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.file-hit')).toContainText('systemcalls.c')
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('file')
 })
 
 test('deep link to a middle line still starts the file at line 1', async ({ page }) => {

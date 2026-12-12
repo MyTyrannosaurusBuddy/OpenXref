@@ -33,6 +33,33 @@ interface SearchResponse {
   scanned_files: number
   full_scan: boolean
 }
+interface SymbolHit {
+  symbol_id: number
+  name: string
+  kind: string
+  path: string
+  role: string
+  start_line: number
+  start_character: number
+  end_line: number
+  end_character: number
+}
+interface SymbolSearchResponse {
+  snapshot_id: string
+  symbols: SymbolHit[]
+  next_offset: number | null
+}
+interface FileHit {
+  path: string
+  lang: string | null
+  size: number
+  mtime: number
+}
+interface FileSearchResponse {
+  snapshot_id: string
+  files: FileHit[]
+  next_offset: number | null
+}
 interface FileResponse {
   snapshot_id: string
   path: string
@@ -291,6 +318,8 @@ const qs = (v: string) => encodeURIComponent(v)
 
 interface UrlState {
   q?: string
+  /** Search mode: full | defs | symbol | file. */
+  mode?: string
   path?: string
   /** 1-based line in the URL; internal editor positions remain 0-based. */
   line?: number
@@ -309,6 +338,7 @@ function readUrlState(): UrlState {
   }
   return {
     q: params.get('q') || undefined,
+    mode: params.get('mode') || undefined,
     path: params.get('path') || undefined,
     line: positiveInt(params.get('line')),
     char: positiveInt(params.get('char')),
@@ -318,6 +348,7 @@ function readUrlState(): UrlState {
 function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
   const params = new URLSearchParams()
   if (state.q) params.set('q', state.q)
+  if (state.mode && state.mode !== 'full') params.set('mode', state.mode)
   if (state.path) params.set('path', state.path)
   if (state.line) params.set('line', String(state.line))
   if (state.char) params.set('char', String(state.char))
@@ -332,6 +363,8 @@ function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
 // ---------------------------------------------------------------------------
 
 const searchInput = document.getElementById('search') as HTMLInputElement
+const searchModeEl = document.getElementById('search-mode') as HTMLSelectElement
+let searchMode = 'full'
 const statsEl = document.getElementById('stats') as HTMLDivElement
 const treeEl = document.getElementById('tree') as HTMLElement
 const resultsEl = document.getElementById('results') as HTMLDivElement
@@ -515,13 +548,19 @@ function show(which: 'welcome' | 'results' | 'editor') {
 // Search
 // ---------------------------------------------------------------------------
 
-async function runSearch(q: string, record = true) {
+async function runSearch(
+  q: string,
+  record = true,
+  mode: SearchMode = searchMode as SearchMode,
+) {
   const query = q.trim()
   if (!query) return
   if (!snapshotId) {
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return
   }
+  searchMode = mode
+  searchModeEl.value = mode
   const epoch = ++viewEpoch
   // A search is a new view intent: any in-flight file or xref response from
   // the previous view must not commit UI or rewrite the URL.
@@ -530,18 +569,16 @@ async function runSearch(q: string, record = true) {
   searchOffset = 0
   searchShown = 0
   searchInput.value = query
-  if (record) recordState({ q: query }, 'push')
+  if (record) recordState({ q: query, mode }, 'push')
   currentPath = null
   clearXref()
   clearSpanDecorations()
   show('results')
   resultsEl.replaceChildren(el('div', 'loading', 'Searching…'))
   try {
-    const res = await api<SearchResponse>(
-      `/api/v1/search?q=${qs(query)}&limit=100&offset=0${snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''}`,
-    )
+    const res = await fetchSearchPage(mode, query, 0)
     if (epoch !== viewEpoch) return
-    renderResults(res, false)
+    renderSearchPage(mode, res, false)
   } catch (e) {
     if (epoch !== viewEpoch) return
     if (isSnapshotError(e)) {
@@ -552,21 +589,54 @@ async function runSearch(q: string, record = true) {
   }
 }
 
+type SearchMode = 'full' | 'defs' | 'symbol' | 'file'
+type SearchPage =
+  | { kind: 'full'; res: SearchResponse }
+  | { kind: 'symbols'; res: SymbolSearchResponse }
+  | { kind: 'files'; res: FileSearchResponse }
+
 let searchQuery = ''
 let searchOffset = 0
 let searchShown = 0
 let searchLoading = false
+
+async function fetchSearchPage(
+  mode: SearchMode,
+  query: string,
+  offset: number,
+): Promise<SearchPage> {
+  const pin = snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''
+  if (mode === 'defs' || mode === 'symbol') {
+    const role = mode === 'defs' ? '&role=definition' : ''
+    const res = await api<SymbolSearchResponse>(
+      `/api/v1/symbols?name=${qs(query)}&limit=100&offset=${offset}${role}${pin}`,
+    )
+    return { kind: 'symbols', res }
+  }
+  if (mode === 'file') {
+    const res = await api<FileSearchResponse>(
+      `/api/v1/files?path=${qs(query)}&limit=100&offset=${offset}${pin}`,
+    )
+    return { kind: 'files', res }
+  }
+  const res = await api<SearchResponse>(
+    `/api/v1/search?q=${qs(query)}&limit=100&offset=${offset}${pin}`,
+  )
+  return { kind: 'full', res }
+}
 
 async function loadMoreSearch() {
   if (!searchQuery || searchLoading || !snapshotId) return
   const epoch = viewEpoch
   searchLoading = true
   try {
-    const res = await api<SearchResponse>(
-      `/api/v1/search?q=${qs(searchQuery)}&limit=100&offset=${searchOffset}${snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''}`,
+    const res = await fetchSearchPage(
+      searchMode as SearchMode,
+      searchQuery,
+      searchOffset,
     )
     if (epoch !== viewEpoch) return
-    renderResults(res, true)
+    renderSearchPage(searchMode as SearchMode, res, true)
   } catch (e) {
     if (epoch !== viewEpoch) return
     if (isSnapshotError(e)) {
@@ -581,38 +651,108 @@ async function loadMoreSearch() {
 
 function doSearch() {
   const q = searchInput.value.trim()
-  if (q) void runSearch(q, true)
+  if (q) void runSearch(q, true, searchModeEl.value as SearchMode)
 }
 
-function renderResults(res: SearchResponse, append: boolean) {
-  if (!append) resultsEl.replaceChildren()
-  const oldMore = resultsEl.querySelector('.search-more')
-  if (oldMore) oldMore.remove()
-  searchShown += res.hits.length
+function searchMeta(text: string, append: boolean) {
   let meta = resultsEl.querySelector('.meta') as HTMLElement | null
   if (!meta || !append) {
     meta = el('div', 'meta')
     resultsEl.insertBefore(meta, resultsEl.firstChild)
   }
-  meta.textContent =
-    `${searchShown} shown · ${res.candidate_files} candidates, ${res.scanned_files} scanned` +
-    `${res.full_scan ? ' (full scan)' : ''}${res.truncated ? ' (truncated)' : ''}` +
-    `${res.complete ? '' : ' · more available'} · ${res.snapshot_id}`
+  meta.textContent = text
+}
 
+function finishSearchPage(nextOffset: number | null, append: boolean) {
+  const oldMore = resultsEl.querySelector('.search-more')
+  if (oldMore) oldMore.remove()
+  searchOffset = nextOffset ?? searchOffset
+  if (nextOffset != null) {
+    const more = el('button', 'file-link search-more', 'Load more')
+    more.onclick = () => void loadMoreSearch()
+    resultsEl.appendChild(more)
+  }
+  if (searchShown === 0 && append) {
+    resultsEl.appendChild(el('div', 'loading', 'No matches.'))
+  }
+}
+
+function highlightText(text: string, query: string): DocumentFragment {
+  const terms = query
+    .split(/\s+/)
+    .map((term) => term.replace(/^-/, ''))
+    .filter(
+      (term) =>
+        term.length > 0 &&
+        !term.includes(':') &&
+        !term.includes('/') &&
+        !term.includes('"'),
+    )
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const fragment = document.createDocumentFragment()
+  if (terms.length === 0) {
+    fragment.appendChild(document.createTextNode(text))
+    return fragment
+  }
+  const re = new RegExp(`(${terms.join('|')})`, 'ig')
+  let last = 0
+  for (const match of text.matchAll(re)) {
+    const index = match.index ?? 0
+    if (index > last) {
+      fragment.appendChild(document.createTextNode(text.slice(last, index)))
+    }
+    const mark = document.createElement('mark')
+    mark.textContent = match[0]
+    fragment.appendChild(mark)
+    last = index + match[0].length
+  }
+  if (last < text.length) {
+    fragment.appendChild(document.createTextNode(text.slice(last)))
+  }
+  return fragment
+}
+
+function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
+  if (!append) resultsEl.replaceChildren()
+  if (page.kind === 'full') {
+    renderFullResults(page.res, append)
+  } else if (page.kind === 'symbols') {
+    renderSymbolResults(page.res, append)
+  } else {
+    renderFileResults(page.res, append)
+  }
+}
+
+function renderFullResults(res: SearchResponse, append: boolean) {
+  searchShown += res.hits.length
+  searchMeta(
+    `${searchShown} shown · ${res.candidate_files} candidates, ${res.scanned_files} scanned` +
+      `${res.full_scan ? ' (full scan)' : ''}${res.truncated ? ' (truncated)' : ''}` +
+      `${res.complete ? '' : ' · more available'} · ${res.snapshot_id}`,
+    append,
+  )
   const groups = new Map<string, SearchHit[]>()
   for (const h of res.hits) {
     const arr = groups.get(h.path) ?? []
     arr.push(h)
     groups.set(h.path, arr)
   }
+  let currentDir = ''
   for (const [path, hits] of groups) {
+    const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.'
+    if (dir !== currentDir) {
+      resultsEl.appendChild(el('div', 'search-dir', dir))
+      currentDir = dir
+    }
     const group = el('div', 'group')
     const title = el('button', 'file-link', path)
     title.onclick = () => void openFile(path)
     group.appendChild(title)
     for (const h of hits) {
       const row = el('button', 'hit')
-      row.append(el('span', 'ln', String(h.start_line + 1)), el('span', 'tx', h.text))
+      const text = el('span', 'tx')
+      text.appendChild(highlightText(h.text, searchQuery))
+      row.append(el('span', 'ln', String(h.start_line + 1)), text)
       row.onclick = () => void openFile(path, h.start_line, h.start_character)
       group.appendChild(row)
     }
@@ -621,12 +761,54 @@ function renderResults(res: SearchResponse, append: boolean) {
   if (res.hits.length === 0 && searchShown === 0) {
     resultsEl.appendChild(el('div', 'loading', 'No matches.'))
   }
-  searchOffset = res.next_offset ?? searchOffset + res.hits.length
-  if (!res.complete && res.next_offset != null) {
-    const more = el('button', 'file-link search-more', 'Load more')
-    more.onclick = () => void loadMoreSearch()
-    resultsEl.appendChild(more)
+  finishSearchPage(res.next_offset, append)
+}
+
+function renderSymbolResults(res: SymbolSearchResponse, append: boolean) {
+  searchShown += res.symbols.length
+  searchMeta(
+    `${searchShown} symbols${res.next_offset != null ? ' · more available' : ''} · ${res.snapshot_id}`,
+    append,
+  )
+  for (const symbol of res.symbols) {
+    const row = el('button', 'hit symbol-hit')
+    row.append(
+      el('span', 'ln', symbol.kind),
+      el('span', 'tx', `${symbol.name} · ${symbol.path}:${symbol.start_line + 1}:${symbol.start_character + 1} · ${symbol.role}`),
+    )
+    row.onclick = () =>
+      void openFile(
+        symbol.path,
+        symbol.start_line,
+        symbol.start_character,
+      )
+    resultsEl.appendChild(row)
   }
+  if (res.symbols.length === 0 && searchShown === 0) {
+    resultsEl.appendChild(el('div', 'loading', 'No symbols.'))
+  }
+  finishSearchPage(res.next_offset, append)
+}
+
+function renderFileResults(res: FileSearchResponse, append: boolean) {
+  searchShown += res.files.length
+  searchMeta(
+    `${searchShown} files${res.next_offset != null ? ' · more available' : ''} · ${res.snapshot_id}`,
+    append,
+  )
+  for (const file of res.files) {
+    const row = el('button', 'hit file-hit')
+    row.append(
+      el('span', 'ln', file.lang ?? 'file'),
+      el('span', 'tx', file.path),
+    )
+    row.onclick = () => void openFile(file.path)
+    resultsEl.appendChild(row)
+  }
+  if (res.files.length === 0 && searchShown === 0) {
+    resultsEl.appendChild(el('div', 'loading', 'No files.'))
+  }
+  finishSearchPage(res.next_offset, append)
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,7 +1527,7 @@ async function applyUrlState(state = readUrlState()) {
     const char0 = state.char !== undefined ? state.char - 1 : undefined
     await openFile(state.path, line0, char0, { recordHistory: false })
   } else if (q) {
-    await runSearch(q, false)
+    await runSearch(q, false, (state.mode as SearchMode | undefined) ?? 'full')
   } else {
     currentPath = null
     clearXref()
@@ -1365,6 +1547,12 @@ searchInput.addEventListener('keydown', (e) => {
     searchInput.value = ''
     searchInput.blur()
   }
+})
+
+searchModeEl.addEventListener('change', () => {
+  searchMode = searchModeEl.value
+  const q = searchInput.value.trim()
+  if (q) void runSearch(q, true, searchMode as SearchMode)
 })
 
 async function bootstrap() {
