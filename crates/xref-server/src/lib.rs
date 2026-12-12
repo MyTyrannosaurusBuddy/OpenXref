@@ -943,7 +943,7 @@ struct V1Stats {
 }
 
 async fn v1_workspace(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
-    run(&st, |s| v1_workspace_in(s)).await
+    run(&st, v1_workspace_in).await
 }
 
 fn v1_workspace_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
