@@ -111,7 +111,8 @@ bash ~/openxref/deploy/cloud/stop.sh
 
 Verified 2026-12-12 after deploying `64e8482`:
 
-- binary/web commit `64e84824f370662205c2e0a5699ae5a4750abf4e`, dirty `false`
+- binary commit `64e84824f370662205c2e0a5699ae5a4750abf4e`, dirty `false`
+- web commit `cd58e4078aa217bf7e9041c564e06172780ca429` (mtime formatting fix)
 - index `gen-1797065813771`, format 18, extractor 7; builder commit matches binary
 - refs 2,149,101; symbols 435,926
 - `deploy/artifact-manifest.json`: `project=xnu`, `disk_live_consistent=true`,
