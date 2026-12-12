@@ -204,8 +204,8 @@ offset 硬上限。
 请求：`path?`（目录前缀）、`depth?`（默认 1，上限 3）、`snapshot_id?`。
 
 返回：`entries[]`（`path`、`dir`、`lang`、`size?`、`mtime?`）。目录项只带
-`path/dir`；文件项带 `lang`、字节大小 `size` 和秒级 `mtime`。仅返回已索引
-文件，不是完整磁盘目录。
+`path/dir`；文件项带 `lang`、字节大小 `size` 和 epoch 毫秒级 `mtime`。仅返回
+已索引文件，不是完整磁盘目录。
 
 ## 11. `GET /api/v1/include`
 

@@ -871,7 +871,7 @@ function formatBytes(size: number | null | undefined): string {
 
 function formatMtime(ms: number | null | undefined): string {
   if (ms == null || ms <= 0) return ''
-  return new Date(ms * 1000).toISOString().slice(0, 10)
+  return new Date(ms).toISOString().slice(0, 10)
 }
 
 function directoryBar(path: string, _record: boolean) {

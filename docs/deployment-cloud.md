@@ -107,6 +107,20 @@ bash ~/openxref/deploy/cloud/stop.sh
 
 `start.sh` binds `127.0.0.1:7891`; only the Tomcat proxy exposes it.
 
+## Current xnu deployment
+
+Verified 2026-12-12 after deploying `64e8482`:
+
+- binary/web commit `64e84824f370662205c2e0a5699ae5a4750abf4e`, dirty `false`
+- index `gen-1797065813771`, format 18, extractor 7; builder commit matches binary
+- refs 2,149,101; symbols 435,926
+- `deploy/artifact-manifest.json`: `project=xnu`, `disk_live_consistent=true`,
+  `artifact_bytes_verified=true`, `web_served_verified=true`
+- `war_verified=false` means only the WAR disk hash is recorded; the proxy
+  routing was validated separately with two loopback mock backends
+- Tomcat `setenv.sh` sets
+  `-Dopenxref.projects=xnu=http://127.0.0.1:7891 -Dopenxref.legacyProject=xnu`
+
 ## Threading
 
 File parsing and extraction are parallel through Rayon. The SQLite writer

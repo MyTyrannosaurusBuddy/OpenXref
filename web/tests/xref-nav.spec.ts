@@ -276,7 +276,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       const entries =
         path === 'src'
           ? [
-              { path: 'src/systemcalls.c', dir: false, lang: 'c' },
+              { path: 'src/systemcalls.c', dir: false, lang: 'c', size: 120, mtime: 1764575351000 },
               { path: 'src/defs.c', dir: false, lang: 'c' },
               { path: 'src/two.c', dir: false, lang: 'c' },
               { path: 'src/long.c', dir: false, lang: 'c' },
@@ -795,6 +795,8 @@ test('filebar breadcrumb opens a directory listing with metadata', async ({ page
   await openPanicFile(page)
   await page.locator('#filebar .file-link', { hasText: 'src' }).click()
   await expect(page.locator('.dir-table')).toContainText('systemcalls.c')
+  await expect(page.locator('.dir-row', { hasText: 'systemcalls.c' })).toContainText('120 B')
+  await expect(page.locator('.dir-row', { hasText: 'systemcalls.c' })).toContainText('2025-12-01')
   expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
   await page.locator('.dir-row', { hasText: 'systemcalls.c' }).click()
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
