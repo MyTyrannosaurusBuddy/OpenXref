@@ -2732,6 +2732,45 @@ fn external_only_import_order_preserves_materialized_identity() {
 }
 
 #[test]
+fn attribute_like_and_dunder_project_refs_resolve_end_to_end() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "defs.h",
+        "int aligned(int x);\nint attribute_count(void);\n#define __MY_FEATURE__ 1\n",
+    );
+    write(
+        root.path(),
+        "a.c",
+        "#include \"defs.h\"\nint aligned(int x) { return x; }\nint attribute_count(void) { return 1; }\n",
+    );
+    write(
+        root.path(),
+        "b.c",
+        "#include \"defs.h\"\nint caller(void) { return aligned(attribute_count()) + __MY_FEATURE__; }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (b_id, line, col) = ref_pos(&s, "b.c", "aligned");
+    let x = s.store().xref_at(b_id, line, col).unwrap();
+    assert_eq!(x.status, "resolved");
+    assert_eq!(x.targets[0].location.as_ref().unwrap().path, "a.c");
+
+    let spans = s
+        .store()
+        .spans_in_file(b_id, line - 1, line, None, 100)
+        .unwrap();
+    for name in ["aligned", "attribute_count", "__MY_FEATURE__"] {
+        assert!(
+            spans.spans.iter().any(|span| span.name == name),
+            "missing span {name}: {:?}",
+            spans.spans
+        );
+    }
+}
+
+#[test]
 fn scip_reimport_replaces_stale_descriptors_before_conflict_check() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

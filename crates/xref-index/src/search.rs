@@ -132,6 +132,9 @@ pub struct SearchHit {
     pub end_byte: u32,
     pub text: String,
     pub kind: String,
+    /// UTF-16 half-open range inside `text`, if the actual match is visible.
+    pub highlight_start: Option<u32>,
+    pub highlight_end: Option<u32>,
 }
 
 /// Convert a byte offset to an LSP-style position: 0-based line and
@@ -500,14 +503,23 @@ impl Searcher {
                         count += 1;
                         continue;
                     }
+                    let match_end_in_line = m
+                        .end()
+                        .min(line_end)
+                        .saturating_sub(line_start)
+                        .min(line_text.len());
+                    let (snippet_text, highlight) =
+                        snippet(line_text, start - line_start, match_end_in_line, 200);
                     file_hits.push(SearchHit {
                         path: meta.path.clone(),
                         line: line_no,
                         col,
                         start_byte: start as u32,
                         end_byte: m.end() as u32,
-                        text: snippet(line_text, start - line_start, 200),
+                        text: snippet_text,
                         kind: "match".to_string(),
+                        highlight_start: highlight.map(|(s, _)| s as u32),
+                        highlight_end: highlight.map(|(_, e)| e as u32),
                     });
                     count += 1;
                 }
@@ -625,6 +637,8 @@ impl Searcher {
                         } else {
                             Some(meta.lang.clone())
                         },
+                        size: if is_dir { None } else { Some(meta.size) },
+                        mtime: if is_dir { None } else { Some(meta.mtime) },
                     });
                 }
             }
@@ -639,6 +653,8 @@ pub struct TreeEntry {
     pub path: String,
     pub is_dir: bool,
     pub lang: Option<String>,
+    pub size: Option<u64>,
+    pub mtime: Option<i64>,
 }
 
 /// Evaluate a constraint inside one segment's posting lists.
@@ -722,13 +738,24 @@ fn compile_filter(s: &str) -> Result<Regex> {
         .map_err(|e| QueryError(format!("invalid path filter regex {s:?}: {e}")).into())
 }
 
-/// Center a one-line snippet around `col` (byte offset in line).
-fn snippet(line: &str, col: usize, max: usize) -> String {
+/// Center a one-line snippet around the match. Returns the snippet and the
+/// UTF-16 half-open match range relative to it, when the match is visible.
+fn snippet(
+    line: &str,
+    match_start: usize,
+    match_end: usize,
+    max: usize,
+) -> (String, Option<(usize, usize)>) {
     let line = line.trim_end();
+    let match_start = match_start.min(line.len());
+    let match_end = match_end.min(line.len());
     if line.len() <= max {
-        return line.to_string();
+        let text = line.to_string();
+        let start = text[..match_start].encode_utf16().count();
+        let end = text[..match_end].encode_utf16().count();
+        return (text, (start < end).then_some((start, end)));
     }
-    let start = col.saturating_sub(max / 2);
+    let start = match_start.saturating_sub(max / 2);
     // Snap to char boundaries.
     let mut start = start.min(line.len().saturating_sub(1));
     while start > 0 && !line.is_char_boundary(start) {
@@ -739,6 +766,7 @@ fn snippet(line: &str, col: usize, max: usize) -> String {
         end += 1;
     }
     let mut out = String::new();
+    let prefix = if start > 0 { "…".len() } else { 0 };
     if start > 0 {
         out.push('…');
     }
@@ -746,7 +774,18 @@ fn snippet(line: &str, col: usize, max: usize) -> String {
     if end < line.len() {
         out.push('…');
     }
-    out
+    let visible_start = match_start.max(start);
+    let visible_end = match_end.min(end);
+    let highlight = if visible_start < visible_end {
+        let rel_start = prefix + (visible_start - start);
+        let rel_end = prefix + (visible_end - start);
+        let start_utf16 = out[..rel_start].encode_utf16().count();
+        let end_utf16 = out[..rel_end].encode_utf16().count();
+        (start_utf16 < end_utf16).then_some((start_utf16, end_utf16))
+    } else {
+        None
+    };
+    (out, highlight)
 }
 
 #[cfg(test)]
@@ -756,10 +795,22 @@ mod tests {
     #[test]
     fn snippet_centers_and_truncates() {
         let line = "a".repeat(300);
-        let s = snippet(&line, 150, 100);
+        let (s, highlight) = snippet(&line, 150, 151, 100);
         assert!(s.starts_with('…'));
         assert!(s.ends_with('…'));
         assert!(s.chars().count() <= 102);
+        assert!(highlight.is_some());
+    }
+
+    #[test]
+    fn snippet_highlight_is_utf16_relative_to_the_visible_text() {
+        let (text, highlight) = snippet("foo bar", 0, 3, 100);
+        assert_eq!(text, "foo bar");
+        assert_eq!(highlight, Some((0, 3)));
+
+        let (text, highlight) = snippet("😀foo", 4, 7, 100);
+        assert_eq!(text, "😀foo");
+        assert_eq!(highlight, Some((2, 5)), "emoji is two UTF-16 units");
     }
 
     #[test]

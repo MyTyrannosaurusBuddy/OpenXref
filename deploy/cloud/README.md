@@ -29,16 +29,25 @@ Each project is a separate Rust server + index + web bundle, mounted at
 
 `/openxref/` lists all configured projects and fetches each project's stats.
 `/openxref/xnu/api/v1/...` is the xnu project API; old
-`/openxref/?path=...` or `?q=...` links redirect to the first project.
+`/openxref/?path=...` or `?q=...` links migrate only through the explicit
+`-Dopenxref.legacyProject=xnu` mapping; otherwise the picker is shown.
 
-Build the web bundle with the project base:
+Build the web bundle for a project (the base must match its public path):
 
 ```bash
-OPENXREF_BASE=/openxref/xnu/ npm run build:openxref
+cd web
+npm run build:project -- /openxref/xnu/
 ```
 
+`npm run build` is the standalone root build (base `/`), served directly by
+`xref serve --static-dir` without Tomcat; verify it with
+`npm run test:build-base`. `npm run build:openxref` remains the single-context
+`/openxref/` build used by the hermetic tests.
+
 The Rust server remains prefix-agnostic: the proxy strips
-`/openxref/<project>` before forwarding.
+`/openxref/<project>` before forwarding. Old deep links are migrated only when
+`-Dopenxref.legacyProject=xnu` is set; otherwise `/openxref/?path=...` shows
+the project picker instead of guessing by mapping order.
 
 ## First install
 
@@ -78,9 +87,16 @@ deploy/build-release.sh
 curl -fsS http://127.0.0.1:7891/api/v1/stats | python3 -m json.tool | grep -A5 '"build"'
 
 # Binary and web content hashes + index generation/format
-deploy/cloud/write-manifest.sh
+OPENXREF_PROJECT=xnu OPENXREF_PORT=7891 deploy/cloud/write-manifest.sh
 cat deploy/artifact-manifest.json
 ```
+
+Run one manifest per deployed project: `OPENXREF_PROJECT` selects the identity
+and default `index/<project>` directory; `OPENXREF_WEB`, `OPENXREF_BIN`,
+`OPENXREF_INDEX_DIR`, `OPENXREF_PORT`, `OPENXREF_PIDFILE` and
+`OPENXREF_MANIFEST` override the paths/ports when a project does not use the
+`xnu` defaults. The JSON includes the `project` field; never use one manifest
+as evidence for a different corpus.
 
 `write-manifest.sh` fails on incompatible index format, `CURRENT` != live
 `snapshot_id`, or binary/live commit/version mismatch. It records

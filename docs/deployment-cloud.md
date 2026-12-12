@@ -17,13 +17,16 @@ browser
   -> openresty on 10.227.193.59 (public HTTPS)
   -> 10.227.192.155:8080 (Tomcat, existing OpenGrok host)
   -> /openxref context: deploy/tomcat-proxy (small reverse-proxy servlet)
-  -> 127.0.0.1:7891 (xref serve)
+  -> 127.0.0.1:7891 (xref serve for the xnu project)
 ```
 
-The servlet strips the `/openxref` prefix before forwarding, so the Rust
-server does not need a base-path option. The web UI is built with
-`npm run build:openxref`, which sets Vite's `base` and therefore the asset
-and API URLs to `/openxref/...`.
+The servlet routes `/openxref/<project>/...` by the first path segment and
+strips that prefix before forwarding, so the Rust server does not need a
+base-path option. `/openxref/` is the project picker; the xnu project is
+`/openxref/xnu/`. The web UI is built per project with
+`npm run build:project -- /openxref/xnu/`, which sets Vite's `base` so assets
+and API URLs stay under the project prefix. A standalone root deployment uses
+`npm run build` (base `/`) and `xref serve --static-dir` without Tomcat.
 
 Tomcat already has `autoDeploy=true`; dropping `openxref.war` into
 `webapps/` deploys the context without touching the OpenGrok root app.
@@ -61,11 +64,24 @@ cloud host is Ubuntu 20.04 (glibc 2.31) while the build host is newer.
 
 ```powershell
 cd web
-npm run build:openxref
+npm run test:build-base   # root /, /openxref/, and /openxref/xnu/ asset bases
+npm run build:project -- /openxref/xnu/
 
 # output/deploy/openxref.war (Servlet API jar copied from the server's Tomcat)
 .\deploy\tomcat-proxy\build.ps1
 ```
+
+Configure Tomcat with one mapping per deployed project:
+
+```text
+-Dopenxref.projects="xnu=http://127.0.0.1:7891"
+-Dopenxref.legacyProject=xnu
+```
+
+Old `/openxref/?path=...` links migrate only when `legacyProject` names a real
+project; otherwise `/openxref/` shows the project picker. The old
+`/openxref/api/v1/...` mount is not preserved: API clients must move to
+`/openxref/<project>/api/v1/...`.
 
 ## First index
 

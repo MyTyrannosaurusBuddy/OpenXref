@@ -194,6 +194,7 @@ pub struct FileMeta {
     pub path: String,
     pub lang: String,
     pub size: u64,
+    pub mtime: i64,
     /// BLAKE3 hex of the captured bytes, as recorded at capture time.
     pub hash: String,
     pub is_ascii: bool,
@@ -650,7 +651,7 @@ impl Store {
 
     pub fn all_files(&self) -> Result<Vec<FileMeta>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, doc_id, path, lang, size, hash, is_ascii, content_pack, content_offset, content_length
+            "SELECT id, doc_id, path, lang, size, hash, is_ascii, content_pack, content_offset, content_length, mtime
              FROM files",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -665,6 +666,7 @@ impl Store {
                 content_pack: r.get(7)?,
                 content_offset: r.get::<_, i64>(8)? as u64,
                 content_length: r.get::<_, i64>(9)? as u64,
+                mtime: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1037,7 +1039,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, doc_id, path, lang, size, hash, is_ascii, content_pack, content_offset, content_length
+                "SELECT id, doc_id, path, lang, size, hash, is_ascii, content_pack, content_offset, content_length, mtime
                  FROM files WHERE path_key=?1",
                 params![path_lookup_key(path)],
                 |r| {
@@ -1052,6 +1054,7 @@ impl Store {
                         content_pack: r.get(7)?,
                         content_offset: r.get::<_, i64>(8)? as u64,
                         content_length: r.get::<_, i64>(9)? as u64,
+                        mtime: r.get(10)?,
                     })
                 },
             )
@@ -2466,12 +2469,12 @@ impl Store {
              FROM symbols s
              JOIN symbol_locations l ON l.id = (
                  SELECT l2.id FROM symbol_locations l2 WHERE l2.symbol_id = s.id
+                   AND (?4 IS NULL OR l2.role = ?4)
                  ORDER BY CASE l2.role WHEN 'definition' THEN 0 ELSE 1 END, l2.id
                  LIMIT 1
              )
              JOIN files f ON f.id = l.file_id
              WHERE s.name LIKE ?1 ESCAPE '\\'
-               AND (?4 IS NULL OR l.role = ?4)
              ORDER BY (s.name = ?2) DESC, length(s.name), s.name, s.id
              LIMIT ?3",
         )?;

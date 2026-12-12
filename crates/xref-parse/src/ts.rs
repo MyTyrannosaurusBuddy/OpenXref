@@ -84,15 +84,6 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         if name.is_empty() || name.len() > 256 {
             continue;
         }
-        if !is_def
-            && matches!(lang, Language::C | Language::Cpp)
-            && is_c_non_symbol_ref(&name, &kind)
-        {
-            // Compiler builtins, predefined macros, attributes and primitive
-            // type spellings are not linkable source symbols. Emitting them
-            // as refs only creates noise in the unresolved state.
-            continue;
-        }
         let pos = pos_of(name_node);
         if !seen.insert((pos.line, pos.col, name.clone(), kind.clone())) {
             continue;
@@ -128,12 +119,14 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 ref_kind(node)
             };
             out.refs.push(ParsedRef {
-                name,
+                name: name.clone(),
                 kind: rk,
                 pos,
                 scope: Vec::new(),
                 enclosing_key: enclosing_key(node, source, lang, &mut scope_cache),
-                unsupported: is_dynamic_member(node),
+                unsupported: is_dynamic_member(node)
+                    || (matches!(lang, Language::C | Language::Cpp)
+                        && is_c_builtin_reference(node, &name, &kind)),
             });
         }
     }
@@ -621,35 +614,59 @@ fn symbol_kind(kind: &str) -> SymbolKind {
     }
 }
 
-fn is_c_non_symbol_ref(name: &str, _kind: &str) -> bool {
+fn is_c_builtin_reference(node: Node, name: &str, kind: &str) -> bool {
     const PRIMITIVES: &[&str] = &[
         "char", "int", "long", "short", "float", "double", "void", "signed", "unsigned", "bool",
         "_Bool", "_Complex",
     ];
-    if PRIMITIVES.contains(&name) {
+    if kind == "type" && PRIMITIVES.contains(&name) {
         return true;
     }
-    if name.starts_with("__builtin")
-        || name.starts_with("__attribute")
-        || name.starts_with("attribute_")
-    {
+    if name.starts_with("__builtin_") {
         return true;
     }
-    if name.starts_with("__") && name.ends_with("__") {
-        return true;
+    // Attribute names are only compiler syntax inside an attribute node.
+    let mut cur = node.parent();
+    for _ in 0..6 {
+        let Some(parent) = cur else { break };
+        if matches!(
+            parent.kind(),
+            "attribute_specifier" | "attribute_declaration" | "ms_declspec_modifier" | "attribute"
+        ) {
+            return true;
+        }
+        cur = parent.parent();
     }
     matches!(
         name,
-        "__cplusplus"
+        "__func__"
+            | "__FUNCTION__"
+            | "__PRETTY_FUNCTION__"
+            | "__FILE__"
+            | "__LINE__"
+            | "__DATE__"
+            | "__TIME__"
+            | "__cplusplus"
+            | "__STDC__"
             | "__STDC_VERSION__"
+            | "__GNUC__"
+            | "__clang__"
+            | "__x86_64__"
+            | "__aarch64__"
+            | "__arm__"
+            | "__arm64__"
+            | "__APPLE__"
+            | "__MACH__"
+            | "__LP64__"
+            | "__ILP32__"
+            | "__OBJC__"
+            | "__attribute__"
+            | "__attribute"
             | "__extension__"
             | "__asm__"
             | "__volatile__"
             | "__inline__"
             | "__restrict__"
-            | "always_inline"
-            | "noinline"
-            | "aligned"
     )
 }
 
@@ -914,7 +931,7 @@ int main(void) {
     }
 
     #[test]
-    fn c_builtins_and_attributes_are_not_symbol_refs() {
+    fn c_builtins_and_attributes_are_unsupported_not_dropped() {
         let src = br#"
 __attribute__((always_inline))
 static int f(void) {
@@ -923,18 +940,32 @@ static int f(void) {
 }
 "#;
         let pf = parse_file(Language::C, src);
-        let names: Vec<_> = pf.refs.iter().map(|r| r.name.as_str()).collect();
-        for unwanted in [
-            "__builtin_expect",
-            "__func__",
-            "__attribute__",
-            "always_inline",
-            "char",
-        ] {
-            assert!(
-                !names.contains(&unwanted),
-                "unexpected builtin ref {unwanted}: {names:?}"
-            );
+        for builtin in ["__builtin_expect", "__func__", "always_inline"] {
+            let reference = pf
+                .refs
+                .iter()
+                .find(|r| r.name == builtin)
+                .unwrap_or_else(|| panic!("missing builtin ref {builtin}"));
+            assert!(reference.unsupported, "builtin should be unsupported");
+        }
+    }
+
+    #[test]
+    fn c_project_names_that_look_like_attributes_stay_real_refs() {
+        let src = br#"
+int aligned(int x) { return x; }
+int attribute_count(void) { return 1; }
+#define __MY_FEATURE__ 1
+int caller(void) { return aligned(attribute_count()) + __MY_FEATURE__; }
+"#;
+        let pf = parse_file(Language::C, src);
+        for name in ["aligned", "attribute_count", "__MY_FEATURE__"] {
+            let reference = pf
+                .refs
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("missing real ref {name}"));
+            assert!(!reference.unsupported, "{name} must stay supported");
         }
     }
 

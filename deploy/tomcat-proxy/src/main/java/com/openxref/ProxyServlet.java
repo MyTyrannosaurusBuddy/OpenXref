@@ -27,31 +27,76 @@ public final class ProxyServlet extends HttpServlet {
      * -Dopenxref.projects="xnu=http://127.0.0.1:7891;other=http://127.0.0.1:7892".
      */
     private static final Map<String, String> PROJECTS = loadProjects();
+    /** Explicit legacy target for old /openxref/?path=... links. Empty = never guess. */
+    private static final String LEGACY_PROJECT = legacyProject(
+            PROJECTS, System.getProperty("openxref.legacyProject", ""));
     private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int READ_TIMEOUT_MS = 120_000;
     private static final int BUFFER_SIZE = 64 * 1024;
 
-    private static Map<String, String> loadProjects() {
+    static String legacyProject(Map<String, String> projects, String requested) {
+        String legacy = requested == null ? "" : requested.trim();
+        return projects.containsKey(legacy) ? legacy : "";
+    }
+
+    /**
+     * Parse `name=http://host:port[;name=...]`. Invalid, duplicate or unsafe
+     * entries are ignored rather than installed under a surprising identity.
+     * Exposed for the routing smoke test.
+     */
+    static Map<String, String> parseProjects(String spec) {
         Map<String, String> projects = new LinkedHashMap<>();
-        String spec = System.getProperty("openxref.projects", "").trim();
-        if (!spec.isEmpty()) {
-            for (String part : spec.split("[,;]")) {
-                int eq = part.indexOf('=');
-                if (eq <= 0 || eq == part.length() - 1) {
-                    continue;
-                }
-                String name = part.substring(0, eq).trim();
-                String base = part.substring(eq + 1).trim();
-                if (!name.matches("[A-Za-z0-9._-]+") || base.isEmpty()) {
-                    continue;
-                }
-                projects.put(name, trimSlash(base));
-            }
+        if (spec == null) {
+            return projects;
         }
+        for (String part : spec.trim().split("[,;]")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0 || eq == part.length() - 1) {
+                continue;
+            }
+            String name = part.substring(0, eq).trim();
+            String base = part.substring(eq + 1).trim();
+            if (!name.matches("[A-Za-z0-9._-]+")
+                    || name.equals(".")
+                    || name.contains("..")
+                    || base.isEmpty()) {
+                continue;
+            }
+            try {
+                URL url = new URL(base);
+                String scheme = url.getProtocol();
+                if (!scheme.equals("http") && !scheme.equals("https")) {
+                    continue;
+                }
+                if (url.getHost() == null || url.getHost().isEmpty()
+                        || url.getUserInfo() != null
+                        || url.getQuery() != null
+                        || url.getRef() != null) {
+                    continue;
+                }
+            } catch (Exception ignored) {
+                continue;
+            }
+            // First definition wins; a later duplicate must not silently
+            // re-point an already published project name.
+            projects.putIfAbsent(name, trimSlash(base));
+        }
+        return projects;
+    }
+
+    private static Map<String, String> loadProjects() {
+        Map<String, String> projects = parseProjects(
+                System.getProperty("openxref.projects", ""));
         if (projects.isEmpty()) {
             String target = System.getProperty(
                     "openxref.target", "http://127.0.0.1:7891");
-            projects.put("xnu", trimSlash(target));
+            Map<String, String> fallback = parseProjects("xnu=" + target);
+            if (fallback.isEmpty()) {
+                // Never install an unvalidated target.
+                throw new IllegalStateException(
+                        "openxref.target must be an http(s) base URL without query");
+            }
+            projects.putAll(fallback);
         }
         return projects;
     }
@@ -65,7 +110,10 @@ public final class ProxyServlet extends HttpServlet {
     }
 
     private void serveLanding(
-            HttpServletResponse resp, String context, String method) throws IOException {
+            HttpServletResponse resp,
+            String context,
+            String method,
+            String notice) throws IOException {
         resp.setStatus(HttpServletResponse.SC_OK);
         resp.setContentType("text/html; charset=utf-8");
         resp.setCharacterEncoding("UTF-8");
@@ -92,7 +140,11 @@ public final class ProxyServlet extends HttpServlet {
                 + "padding:12px 0;border-bottom:1px solid #d8dee4}a{font-weight:600;"
                 + "color:#0969da;text-decoration:none}span{color:#57606a;font-size:14px}"
                 + "code{background:#eaeef2;padding:2px 6px;border-radius:4px}</style></head><body>"
-                + "<h1>OpenXref projects</h1><p>选择项目进入代码搜索与交叉引用。</p><ul>"
+                + "<h1>OpenXref projects</h1>"
+                + (notice == null || notice.isEmpty()
+                        ? ""
+                        : "<p class=\"notice\">" + escapeHtml(notice) + "</p>")
+                + "<p>选择项目进入代码搜索与交叉引用。</p><ul>"
                 + links
                 + "</ul><p><code>/openxref/&lt;project&gt;/</code> 是项目入口；"
                 + "多项目时同一页面会列出所有已部署项目。</p><script>"
@@ -135,8 +187,15 @@ public final class ProxyServlet extends HttpServlet {
         if (uri.equals(context)) {
             // Keep the redirect scheme-relative. Tomcat sits behind TLS
             // termination and would otherwise emit an absolute http:// URL.
+            String query = req.getQueryString();
+            String location = context + "/";
+            if (query != null && isLegacyQuery(query) && !LEGACY_PROJECT.isEmpty()) {
+                location = context + "/" + LEGACY_PROJECT + "/?" + query;
+            } else if (query != null) {
+                location = context + "/?" + query;
+            }
             resp.setStatus(HttpServletResponse.SC_FOUND);
-            resp.setHeader("Location", context + "/");
+            resp.setHeader("Location", location);
             return;
         }
         String path = uri.substring(context.length());
@@ -146,16 +205,21 @@ public final class ProxyServlet extends HttpServlet {
         String query = req.getQueryString();
 
         if (path.equals("/")) {
-            // Backward-compatible demo links used /openxref/?path=... before
-            // projects were introduced. Send them to the first project.
-            if (query != null && (query.contains("path=") || query.contains("q="))
-                    && !PROJECTS.isEmpty()) {
-                String first = PROJECTS.keySet().iterator().next();
+            // Old links are migrated only through an explicit legacy mapping.
+            if (query != null && isLegacyQuery(query) && !LEGACY_PROJECT.isEmpty()) {
                 resp.setStatus(HttpServletResponse.SC_FOUND);
-                resp.setHeader("Location", context + "/" + first + "/?" + query);
+                resp.setHeader(
+                        "Location",
+                        context + "/" + LEGACY_PROJECT + "/?" + query);
                 return;
             }
-            serveLanding(resp, context, method);
+            serveLanding(
+                    resp,
+                    context,
+                    method,
+                    query != null && isLegacyQuery(query)
+                            ? "旧链接未配置 legacy 项目，请从下面选择项目。"
+                            : "");
             return;
         }
 
@@ -248,6 +312,10 @@ public final class ProxyServlet extends HttpServlet {
         } finally {
             conn.disconnect();
         }
+    }
+
+    private static boolean isLegacyQuery(String query) {
+        return query.contains("path=") || query.contains("q=");
     }
 
     private static boolean isHopByHop(String name) {

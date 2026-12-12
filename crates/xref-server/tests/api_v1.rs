@@ -84,6 +84,80 @@ async fn search_reports_utf16_positions() {
     assert_eq!(hit["end_character"], 8);
 }
 
+fn utf16_slice(text: &str, start: u32, end: u32) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    String::from_utf16(&units[start as usize..end as usize]).unwrap()
+}
+
+#[tokio::test]
+async fn search_highlights_are_the_actual_match_range() {
+    // Phrase: the browser must not re-split it into `foo` and `bar`.
+    let f = fixture(&[("a.txt", "say foo bar and foo\n")]);
+    let (_, v) = get(&f.app, "/api/v1/search?q=%22foo%20bar%22").await;
+    let hit = &v["hits"][0];
+    let (start, end) = (
+        hit["highlight_start"].as_u64().unwrap() as u32,
+        hit["highlight_end"].as_u64().unwrap() as u32,
+    );
+    assert_eq!(
+        utf16_slice(hit["text"].as_str().unwrap(), start, end),
+        "foo bar"
+    );
+}
+
+#[tokio::test]
+async fn search_highlight_respects_case_and_literal_dash() {
+    let f = fixture(&[("a.txt", "Foo foo -foo\n")]);
+    let (_, v) = get(&f.app, "/api/v1/search?q=case%3Ayes%20Foo").await;
+    let hit = &v["hits"][0];
+    let (start, end) = (
+        hit["highlight_start"].as_u64().unwrap() as u32,
+        hit["highlight_end"].as_u64().unwrap() as u32,
+    );
+    assert_eq!(
+        utf16_slice(hit["text"].as_str().unwrap(), start, end),
+        "Foo"
+    );
+
+    let (_, v) = get(&f.app, "/api/v1/search?q=-foo").await;
+    let hit = &v["hits"][0];
+    let (start, end) = (
+        hit["highlight_start"].as_u64().unwrap() as u32,
+        hit["highlight_end"].as_u64().unwrap() as u32,
+    );
+    // The leading '-' is part of the server-side pattern.
+    assert_eq!(
+        utf16_slice(hit["text"].as_str().unwrap(), start, end),
+        "-foo"
+    );
+}
+
+#[tokio::test]
+async fn search_highlight_handles_emoji_and_cropped_snippets() {
+    let f = fixture(&[("a.txt", "😀foo\n")]);
+    let (_, v) = get(&f.app, "/api/v1/search?q=foo").await;
+    let hit = &v["hits"][0];
+    let text = hit["text"].as_str().unwrap();
+    let (start, end) = (
+        hit["highlight_start"].as_u64().unwrap() as u32,
+        hit["highlight_end"].as_u64().unwrap() as u32,
+    );
+    assert_eq!(utf16_slice(text, start, end), "foo");
+    assert_eq!(start, 2, "the emoji occupies two UTF-16 units");
+
+    let long = format!("{}needle tail", "a".repeat(300));
+    let f = fixture(&[("long.txt", &long)]);
+    let (_, v) = get(&f.app, "/api/v1/search?q=needle").await;
+    let hit = &v["hits"][0];
+    let text = hit["text"].as_str().unwrap();
+    assert!(text.starts_with('…'), "snippet should be cropped: {text}");
+    let (start, end) = (
+        hit["highlight_start"].as_u64().unwrap() as u32,
+        hit["highlight_end"].as_u64().unwrap() as u32,
+    );
+    assert_eq!(utf16_slice(text, start, end), "needle");
+}
+
 #[tokio::test]
 async fn search_pagination_is_a_stable_prefix() {
     let f = fixture(&[("a.txt", "x1\nx2\nx3\n")]);
@@ -505,7 +579,72 @@ async fn tree_is_lazy_and_bounded() {
         .any(|e| e["path"] == "a" && e["dir"] == true));
     let (_, v) = get(&f.app, "/api/v1/tree?path=a&depth=99").await;
     let entries = v["entries"].as_array().unwrap();
-    assert!(entries.iter().any(|e| e["path"] == "a/b/c/d.txt"));
+    let file = entries
+        .iter()
+        .find(|e| e["path"] == "a/b/c/d.txt")
+        .expect("file entry");
+    assert_eq!(file["dir"], false);
+    assert_eq!(file["size"], 2);
+    assert!(file["mtime"].as_i64().unwrap_or(0) > 0);
+}
+
+#[tokio::test]
+async fn standalone_static_and_api_share_the_root_mount() {
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "a.txt", "hello\n");
+    let idx = tempfile::tempdir().unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let web = tempfile::tempdir().unwrap();
+    fs::create_dir_all(web.path().join("assets")).unwrap();
+    fs::write(
+        web.path().join("index.html"),
+        "<!doctype html><script src=\"/assets/app.js\"></script>\n",
+    )
+    .unwrap();
+    fs::write(web.path().join("assets/app.js"), "console.log('root')\n").unwrap();
+
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let snapshot = pool.snapshot_id().to_string();
+    let app = xref_server::router_with_workers(pool, Some(web.path().to_path_buf()), 2, Vec::new());
+
+    let get_raw = |uri: &str| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let res = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (status, body)
+        }
+    };
+
+    let (s, body) = get_raw("/").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(std::str::from_utf8(&body)
+        .unwrap()
+        .contains("/assets/app.js"));
+
+    let (s, body) = get_raw("/assets/app.js").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(std::str::from_utf8(&body).unwrap(), "console.log('root')\n");
+
+    let (s, body) = get_raw("/api/v1/stats").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["snapshot_id"], snapshot);
+
+    // The Rust server is root-mounted: it does not strip a project prefix.
+    // A Tomcat-style `/openxref/...` URL falls back to the SPA entry instead
+    // of silently serving a second copy of the API.
+    let (s, body) = get_raw("/openxref/assets/app.js").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(std::str::from_utf8(&body)
+        .unwrap()
+        .contains("<!doctype html>"));
 }
 
 #[tokio::test]
@@ -1149,12 +1288,67 @@ async fn real_scip_origins_expose_distinct_definitions_over_http() {
 
 #[tokio::test]
 async fn symbol_definition_and_file_path_search_contracts() {
-    let f = fixture(&[("a.c", "int foo(void);\nint foo(void) { return 0; }\n")]);
-    let (s, v) = get(&f.app, "/api/v1/symbols?name=foo&role=definition&limit=10").await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    let symbols = v["symbols"].as_array().unwrap();
-    assert!(!symbols.is_empty());
-    assert!(symbols.iter().all(|symbol| symbol["role"] == "definition"));
+    let f = fixture(&[
+        ("a.h", "int foo(void);\nint only_decl(void);\n"),
+        (
+            "a.c",
+            "#include \"a.h\"\nint foo(void) { return 0; }\nint only_def(void) { return 1; }\n",
+        ),
+    ]);
+
+    let (s, defs) = get(&f.app, "/api/v1/symbols?name=foo&role=definition&limit=10").await;
+    assert_eq!(s, StatusCode::OK, "{defs}");
+    let definitions = defs["symbols"].as_array().unwrap();
+    assert_eq!(definitions.len(), 1, "{defs}");
+    let foo_id = definitions[0]["symbol_id"].as_i64().unwrap();
+    assert_eq!(definitions[0]["role"], "definition");
+    assert_eq!(definitions[0]["path"], "a.c");
+    assert_eq!(definitions[0]["start_line"], 1);
+
+    let (s, decl) = get(&f.app, "/api/v1/symbols?name=foo&role=declaration&limit=10").await;
+    assert_eq!(s, StatusCode::OK, "{decl}");
+    let declarations = decl["symbols"].as_array().unwrap();
+    assert_eq!(declarations.len(), 1, "declaration missing: {decl}");
+    assert_eq!(declarations[0]["symbol_id"], foo_id);
+    assert_eq!(declarations[0]["role"], "declaration");
+    assert_eq!(declarations[0]["path"], "a.h");
+    assert_eq!(declarations[0]["start_line"], 0);
+
+    // No role: one representative row, still definition-first.
+    let (s, any) = get(&f.app, "/api/v1/symbols?name=foo&limit=10").await;
+    assert_eq!(s, StatusCode::OK, "{any}");
+    let rows = any["symbols"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{any}");
+    assert_eq!(rows[0]["symbol_id"], foo_id);
+    assert_eq!(rows[0]["role"], "definition");
+    assert_eq!(rows[0]["path"], "a.c");
+
+    // Single-role symbols must not disappear when the other role is absent.
+    let (_, only_decl) = get(
+        &f.app,
+        "/api/v1/symbols?name=only_decl&role=declaration&limit=10",
+    )
+    .await;
+    assert_eq!(only_decl["symbols"][0]["path"], "a.h");
+    let (_, no_def) = get(
+        &f.app,
+        "/api/v1/symbols?name=only_decl&role=definition&limit=10",
+    )
+    .await;
+    assert_eq!(no_def["symbols"].as_array().unwrap().len(), 0);
+
+    let (_, only_def) = get(
+        &f.app,
+        "/api/v1/symbols?name=only_def&role=definition&limit=10",
+    )
+    .await;
+    assert_eq!(only_def["symbols"][0]["path"], "a.c");
+    let (_, no_decl) = get(
+        &f.app,
+        "/api/v1/symbols?name=only_def&role=declaration&limit=10",
+    )
+    .await;
+    assert_eq!(no_decl["symbols"].as_array().unwrap().len(), 0);
 
     let (s, bad) = get(&f.app, "/api/v1/symbols?name=foo&role=bogus&limit=10").await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");

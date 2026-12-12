@@ -245,7 +245,7 @@ fn paged_offset(offset: Option<usize>) -> Result<usize, ApiError> {
 /// Next page token, never past the server offset limit: a token beyond it
 /// would be rejected and could never make progress.
 fn next_page(offset: usize, returned: usize, has_more: bool) -> Value {
-    if has_more && offset + returned <= MAX_OFFSET {
+    if has_more && returned > 0 && offset + returned <= MAX_OFFSET {
         json!(offset + returned)
     } else {
         Value::Null
@@ -285,6 +285,8 @@ fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiErro
             "start_byte": h.start_byte, "end_byte": h.end_byte,
             "start_line": sl, "start_character": sc,
             "end_line": el, "end_character": ec,
+            "highlight_start": h.highlight_start,
+            "highlight_end": h.highlight_end,
         }));
     }
     // `has_more` is about retained hits; `complete` also covers local caps.
@@ -369,7 +371,15 @@ fn v1_tree_in(searcher: &Searcher, p: V1Tree) -> Result<Json<Value>, ApiError> {
     let entries: Vec<Value> = searcher
         .tree(p.path.as_deref().unwrap_or(""), depth)
         .into_iter()
-        .map(|e| json!({ "path": e.path, "dir": e.is_dir, "lang": e.lang }))
+        .map(|e| {
+            json!({
+                "path": e.path,
+                "dir": e.is_dir,
+                "lang": e.lang,
+                "size": e.size,
+                "mtime": e.mtime,
+            })
+        })
         .collect();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
@@ -769,13 +779,15 @@ fn v1_symbols_in(searcher: &Searcher, p: V1Symbols) -> Result<Json<Value>, ApiEr
             "end_line": el, "end_character": ec,
         }));
     }
-    let next_offset = next_page(offset, symbols.len(), rows.len() > offset + symbols.len());
+    let has_more = rows.len() > offset + symbols.len();
+    let next_offset = next_page(offset, symbols.len(), has_more);
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         // Each entry is one symbol with its representative location
         // (definition first); pages are ordered by (name, symbol id).
         "symbols": symbols,
         "next_offset": next_offset,
+        "complete": !has_more,
     })))
 }
 
@@ -812,11 +824,13 @@ fn v1_files_in(searcher: &Searcher, p: V1Files) -> Result<Json<Value>, ApiError>
             })
         })
         .collect();
-    let next_offset = next_page(offset, files.len(), rows.len() > offset + files.len());
+    let has_more = rows.len() > offset + files.len();
+    let next_offset = next_page(offset, files.len(), has_more);
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "files": files,
         "next_offset": next_offset,
+        "complete": !has_more,
     })))
 }
 
@@ -1054,6 +1068,8 @@ mod tests {
         // More data exists, but the next token would be clamped back to the
         // same page: never hand it out.
         assert_eq!(next_page(MAX_OFFSET - 50, 100, true), Value::Null);
+        // Empty pages can never make progress.
+        assert_eq!(next_page(0, 0, true), Value::Null);
         assert_eq!(next_page(0, 10, false), Value::Null);
     }
 }

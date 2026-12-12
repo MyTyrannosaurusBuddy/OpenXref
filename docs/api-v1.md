@@ -34,9 +34,20 @@
 请求：`q`、`limit`（服务端上限 200）、`offset`、`snapshot_id`。
 
 返回：`hits[]`（`path`、`kind`、`text`、`start_line`、`start_character`、
-`end_line`、`end_character`、`start_byte`、`end_byte`）、`candidate_files`、
-`scanned_files`、`full_scan`、`truncated`、`complete`、`next_offset`。
+`end_line`、`end_character`、`start_byte`、`end_byte`、`highlight_start?`、
+`highlight_end?`）、`candidate_files`、`scanned_files`、`full_scan`、
+`truncated`、`complete`、`next_offset`。
+
+`highlight_start`/`highlight_end` 是服务端实际正则命中在 `text` 内的
+0-based UTF-16 半开区间，已经处理 snippet 居中截取、省略号和 Unicode。
+`null` 表示命中不可见（例如多行匹配被裁掉），此时客户端必须不高亮；不要拿
+`q` 在浏览器重新解释词义/大小写。
+
 `complete=false` 表示本地候选/结果上限被触发，不能当成“没有更多命中”。
+`next_offset=null && complete=false` 表示硬上限已到（每个 pattern 每文件
+500 条，或服务端 offset 上限 10000）；UI 必须明确显示结果不完整并提示收窄
+查询，不能显示一个永远点不出下一页的 `Load more`。`complete=true` 才表示
+当前查询已枚举完。
 
 ## 4. `GET /api/v1/file`
 
@@ -162,16 +173,22 @@ UI 契约：
 `declaration`）、`limit`（默认 50，上限 500）、`offset`、`snapshot_id?`。
 
 返回：`symbols[]`（`symbol_id`、`name`、`kind`、`path`、`role`、0-based
-UTF-16/字节范围）、`next_offset`。`role=definition` 用于 Definition 搜索模式；
-默认 Symbol 模式同时返回声明和定义的代表位置。
+UTF-16/字节范围）、`next_offset`、`complete`。`role=definition` 用于 Definition
+搜索模式；默认 Symbol 模式同时返回声明和定义的代表位置。`complete=false`
+且 `next_offset=null` 表示到达 offset 硬上限。
+
+每个 symbol 只返回一个代表位置（definition 优先），不等于枚举该 identity 的
+所有 occurrence。多 origin/多定义位置必须通过既有 `/api/v1/xref` 查看完整
+targets，不能把这里的代表位置当成唯一已解析目标。
 
 ## 8. `GET /api/v1/files`
 
 请求：`path`（子串匹配）、`limit`（默认 100，上限 500）、`offset`、
 `snapshot_id?`。
 
-返回：`files[]`（`path`、`lang`、`size`、`mtime`）、`next_offset`。
-用于 File Path 搜索模式。
+返回：`files[]`（`path`、`lang`、`size`、`mtime`）、`next_offset`、`complete`。
+用于 File Path 搜索模式。`complete=false` 且 `next_offset=null` 表示到达
+offset 硬上限。
 
 ## 9. `GET /api/v1/refs`
 
@@ -182,7 +199,15 @@ UTF-16/字节范围）、`next_offset`。`role=definition` 用于 Definition 搜
 `confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、`complete`。
 `complete=false` 时继续带 `offset` 翻页；不要假定第一页就是全部。
 
-## 8. `GET /api/v1/include`
+## 10. `GET /api/v1/tree`
+
+请求：`path?`（目录前缀）、`depth?`（默认 1，上限 3）、`snapshot_id?`。
+
+返回：`entries[]`（`path`、`dir`、`lang`、`size?`、`mtime?`）。目录项只带
+`path/dir`；文件项带 `lang`、字节大小 `size` 和秒级 `mtime`。仅返回已索引
+文件，不是完整磁盘目录。
+
+## 11. `GET /api/v1/include`
 
 请求：`path`、`line?`、`target`、`quoted?`、`snapshot_id?`。
 
@@ -199,7 +224,7 @@ UTF-16/字节范围）、`next_offset`。`role=definition` 用于 Definition 搜
 Linux 上 `Foo.h` 与 `foo.h` 是不同文件；目录限定只匹配完整 `/{target}`
 后缀；缺失目标不回退到 basename 猜测。
 
-## 9. 未验证/限制
+## 12. 未验证/限制
 
 - 当前云端 XNU 快照只有 L1（`origins=["l1"]`）；SCIP 多 origin 行为由
   hermetic Rust/HTTP fixture 覆盖，尚未在云端真实 SCIP 语料验证。
@@ -207,3 +232,6 @@ Linux 上 `Foo.h` 与 `foo.h` 是不同文件；目录限定只匹配完整 `/{t
   `MAX_SPANS=20000` 不会在单个 5000 行 XNU 窗口自然触发。
 - `exact` 仍是导入审计值；没有完整的当前宏/生成输入/编译参数验证。
 - 分页/候选截断和 `incomplete` 是三种不同语义，不能互相替代。
+- 全文搜索的分页范围是有限枚举：`limit<=200`、`offset<=10000`，每个
+  pattern 每文件最多 500 条；`complete=false && next_offset=null` 时必须显示
+  硬上限，不得伪装成“已全部枚举”。symbols/files/refs 的 `complete` 同理。

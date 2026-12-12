@@ -45,9 +45,13 @@ if (!['true', 'false', 'unknown'].includes(dirty)) {
   throw new Error('OPENXREF_BUILD_DIRTY must be true, false or unknown')
 }
 const short = commit === 'unknown' ? 'unknown' : commit.slice(0, 12)
+const base = process.env.OPENXREF_BASE || '/'
+const apiPrefix = (base.replace(/\/+$/, '') || '') + '/api'
 
 export default defineConfig({
-  base: process.env.OPENXREF_BASE || '/openxref/',
+  // Standalone/root builds are the default. Project builds pass
+  // OPENXREF_BASE=/openxref/<project>/ explicitly.
+  base,
   define: {
     __OPENXREF_BUILD_COMMIT__: JSON.stringify(commit),
     __OPENXREF_BUILD_SHORT__: JSON.stringify(short),
@@ -68,7 +72,12 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://127.0.0.1:7890',
+      // The editor calls `${BASE_URL}api/v1/...`. In dev the Rust server is
+      // root-mounted, so strip a project base before forwarding.
+      [apiPrefix]: {
+        target: process.env.OPENXREF_DEV_API || 'http://127.0.0.1:7890',
+        rewrite: (path) => path.replace(apiPrefix, '/api'),
+      },
     },
   },
   build: {

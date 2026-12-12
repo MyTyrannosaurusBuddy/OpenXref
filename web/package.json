@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "build:openxref": "tsc && vite build --outDir dist-openxref",
+    "build:openxref": "tsc && vite build --base=/openxref/ --outDir dist-openxref",
+    "build:project": "tsc && node scripts/build-project.mjs",
+    "test:build-base": "npm run build && node scripts/check-build-base.mjs dist / && npm run build:openxref && node scripts/check-build-base.mjs dist-openxref /openxref/ && npm run build:project -- /openxref/xnu/ && node scripts/check-build-base.mjs dist-openxref /openxref/xnu/",
     "test:ui": "npm run build:openxref && playwright test",
     "preview": "vite preview"
   },

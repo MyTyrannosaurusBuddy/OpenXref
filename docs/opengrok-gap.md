@@ -18,11 +18,16 @@ OpenXref 现在：
 - `/openxref/` 项目列表，逐个拉取 `/api/v1/stats` 展示文件/符号/refs
 - `/openxref/xnu/` xnu 项目入口
 - `/openxref/xnu/api/v1/...` 项目 API
-- 旧 `/openxref/?path=...` / `?q=...` 302 到第一个项目
+- 旧 `/openxref/?path=...` / `?q=...` 仅在显式
+  `-Dopenxref.legacyProject=xnu` 时迁移到该项目；未配置时显示项目选择页，
+  绝不按配置顺序猜测语料
 - Tomcat `ProxyServlet` 按第一段路径路由：
   `-Dopenxref.projects="xnu=http://127.0.0.1:7891;other=http://127.0.0.1:7892"`
 - 每个项目仍是一个独立 Rust 进程 + 独立索引 + 独立 web bundle
-  （web 构建 `OPENXREF_BASE=/openxref/<project>/`）
+  （`npm run build:project -- /openxref/<project>/`；独立根部署仍用
+  `npm run build`，默认 base `/`）
+- 项目名/backend URL 在启动时校验；重复项目名只保留第一个，非法 scheme、
+  userinfo、query/fragment、`.`/`..` 名会被拒绝
 
 ## 2. 检索差距
 
@@ -35,29 +40,39 @@ OpenXref 现在：
 | History 搜索 | 有 | 无 |
 | Type 过滤 | 有 | 无 |
 | 多项目选择 | 有，项目多选 | 项目列表可进入，但无跨项目搜索 |
-| 结果分组 | 按目录 + 文件 | 全文结果已按目录 + 文件 |
-| 行级摘要 | 有，带上下文省略 | 有原始行文本，已高亮命中词 |
-| 命中高亮 | 有 | 有（简单词/短语；复杂正则不保证） |
+| 结果分组 | 按目录 + 文件 | 全文结果已按目录 + 文件；跨页复用同文件分组 |
+| 行级摘要 | 有，带上下文省略 | 有原始行文本，按服务端实际命中范围高亮 |
+| 命中高亮 | 有 | 有（phrase/case/literal `-`/regex 都由服务端给出精确 UTF-16 范围；不可见命中不高亮） |
 | 总数 | 显示 `Results 1–25 of 750` | 只显示“已显示 N / more available”，没有总数 |
-| 分页 | 25/页，页码 | 100/页，`Load more` |
+| 分页 | 25/页，页码 | 100/页，`Load more`；见下方上限说明 |
 | 排序 | relevance / last modified / path | 固定内部顺序 |
 | 搜索范围 | 多 project | 单 project |
 
 OpenGrok `full=panic` 实测：750 条，25/页，按目录/文件分组，带 snippet。
-OpenXref `q=panic` 实测：100/页，可 `Load more`，但没有总数、目录分组、高亮和排序。
+OpenXref `q=panic` 实测：100/页，可 `Load more`，目录/文件分组和精确命中高亮
+已具备；仍没有总数、排序和跨项目搜索。
+
+分页上限（当前实现，不宣称完整枚举）：
+
+- HTTP `limit` 上限 200，默认 100。
+- `offset` 上限 10000；超过返回 400，不会重复最后一页。
+- 搜索器每个 pattern 在每个文件最多保留 500 条命中。
+- `complete=false` 且 `next_offset=null` 表示已到硬上限；UI 显示
+  “result limit reached; narrow the query”，保留已显示结果。
+- 分页通过重跑 `limit+offset` 前缀实现，不是恒定成本的服务端 cursor。
 
 ## 3. 文件/展示差距
 
 | 能力 | OpenGrok | OpenXref 当前 |
 |---|---|---|
-| 目录浏览 | 名称/日期/大小/#Lines/LOC | 左侧树，只有名称 |
-| 文件面包屑 | 有 | 仅 filebar 路径文本 |
+| 目录浏览 | 名称/日期/大小/#Lines/LOC | 左侧树只有名称；结果区目录视图有文件大小/mtime（无 LOC） |
+| 文件面包屑 | 有 | 有，可点击进入目录列表与文件 |
 | 行号/行链接 | 有 | 有 |
 | 符号点击/xref | 有 | 有 |
 | 引用/定义面板 | 有 | 有，含 refs/definitions |
 | History | 有 | 无 |
 | Annotate/blame | 有 | 无 |
-| 文件元数据 | 日期、大小、行数、LOC | 只显示行范围 |
+| 文件元数据 | 日期、大小、行数、LOC | 目录列表显示大小/修改时间；文件页显示行范围 |
 | 编码/二进制 | 多种编码、二进制处理 | `utf-8-lossy` 文本 |
 | 主题/阅读体验 | 经典 OpenGrok 表格 | CodeMirror 浅色、固定 xref 面板 |
 
@@ -70,11 +85,17 @@ OpenXref `q=panic` 实测：100/页，可 `Load more`，但没有总数、目录
 - ambiguous 211,259
 - unresolved 165,186（约 7.7%）
 
-最近已修掉约 12,660 个假 unresolved：
+最近已减少约 12,660 个假 unresolved：
 
 - 编译器内置/预定义/属性：`__func__`、`__builtin_*`、`__x86_64__`、
-  `always_inline`、`attribute_*`、primitive type 拼写
+  `always_inline`、`attribute_*`、primitive type 拼写。现在 occurrence 仍保留，
+  但标记为 `unsupported`；不再按名字形状丢弃 `aligned`、`__MY_FEATURE__`
+  这类真实项目标识符。
 - Python 默认参数/类型参数现在建符号（`cmd_args`、`cmd_options` 等）
+
+以上数字来自当前线上快照（由旧 parser 构建）。保留真实 dunder/attribute-like
+引用并标记 builtin 为 `unsupported` 的修复尚未重建 XNU 索引；下次重建后需要
+重新统计 resolved/unsupported/unresolved，不能把旧数字当成修复后的结果。
 
 剩余 unresolved 主要不是 resolver bug，而是 snapshot 内没有定义：
 
@@ -92,8 +113,8 @@ OpenXref `q=panic` 实测：100/页，可 `Load more`，但没有总数、目录
 P0（检索可用性）：
 
 1. ~~Definition / Symbol / File Path 检索入口~~（已完成）
-2. ~~搜索结果按目录+文件分组、命中高亮~~；总数/排序仍缺
-3. 文件页目录元数据（#Lines/LOC/大小）与面包屑
+2. ~~搜索结果按目录+文件分组、精确命中高亮、intent-scoped 分页~~；总数/排序仍缺
+3. ~~文件页目录元数据（大小/mtime）与可点击面包屑~~（已完成；#Lines/LOC 仍缺）
 
 P1（语义与规模）：
 

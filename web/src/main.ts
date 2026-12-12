@@ -22,6 +22,8 @@ interface SearchHit {
   start_character: number
   end_line: number
   end_character: number
+  highlight_start?: number | null
+  highlight_end?: number | null
 }
 interface SearchResponse {
   snapshot_id: string
@@ -48,6 +50,7 @@ interface SymbolSearchResponse {
   snapshot_id: string
   symbols: SymbolHit[]
   next_offset: number | null
+  complete: boolean
 }
 interface FileHit {
   path: string
@@ -59,6 +62,7 @@ interface FileSearchResponse {
   snapshot_id: string
   files: FileHit[]
   next_offset: number | null
+  complete: boolean
 }
 interface FileResponse {
   snapshot_id: string
@@ -180,6 +184,8 @@ interface TreeEntry {
   path: string
   dir: boolean
   lang: string | null
+  size?: number | null
+  mtime?: number | null
 }
 interface Stats {
   snapshot_id: string
@@ -320,6 +326,8 @@ interface UrlState {
   q?: string
   /** Search mode: full | defs | symbol | file. */
   mode?: string
+  /** Directory listing path. */
+  dir?: string
   path?: string
   /** 1-based line in the URL; internal editor positions remain 0-based. */
   line?: number
@@ -339,6 +347,7 @@ function readUrlState(): UrlState {
   return {
     q: params.get('q') || undefined,
     mode: params.get('mode') || undefined,
+    dir: params.has('dir') ? params.get('dir') ?? '' : undefined,
     path: params.get('path') || undefined,
     line: positiveInt(params.get('line')),
     char: positiveInt(params.get('char')),
@@ -349,6 +358,7 @@ function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
   const params = new URLSearchParams()
   if (state.q) params.set('q', state.q)
   if (state.mode && state.mode !== 'full') params.set('mode', state.mode)
+  if (state.dir !== undefined) params.set('dir', state.dir)
   if (state.path) params.set('path', state.path)
   if (state.line) params.set('line', String(state.line))
   if (state.char) params.set('char', String(state.char))
@@ -568,6 +578,7 @@ async function runSearch(
   searchQuery = query
   searchOffset = 0
   searchShown = 0
+  searchPending = null
   searchInput.value = query
   if (record) recordState({ q: query, mode }, 'push')
   currentPath = null
@@ -598,7 +609,6 @@ type SearchPage =
 let searchQuery = ''
 let searchOffset = 0
 let searchShown = 0
-let searchLoading = false
 
 async function fetchSearchPage(
   mode: SearchMode,
@@ -625,27 +635,57 @@ async function fetchSearchPage(
   return { kind: 'full', res }
 }
 
+let searchPending: {
+  query: string
+  mode: SearchMode
+  offset: number
+} | null = null
+
 async function loadMoreSearch() {
-  if (!searchQuery || searchLoading || !snapshotId) return
+  if (!searchQuery || !snapshotId) return
+  const query = searchQuery
+  const mode = searchMode as SearchMode
+  const offset = searchOffset
+  if (
+    searchPending &&
+    searchPending.query === query &&
+    searchPending.mode === mode &&
+    searchPending.offset === offset
+  ) {
+    return
+  }
+  const pending = { query, mode, offset }
+  searchPending = pending
   const epoch = viewEpoch
-  searchLoading = true
+  const button = resultsEl.querySelector<HTMLButtonElement>('.search-more')
+  if (button) {
+    button.disabled = true
+    button.textContent = 'Loading…'
+  }
   try {
-    const res = await fetchSearchPage(
-      searchMode as SearchMode,
-      searchQuery,
-      searchOffset,
-    )
-    if (epoch !== viewEpoch) return
-    renderSearchPage(searchMode as SearchMode, res, true)
+    const res = await fetchSearchPage(mode, query, offset)
+    if (
+      epoch !== viewEpoch ||
+      searchQuery !== query ||
+      searchMode !== mode ||
+      searchOffset !== offset
+    ) {
+      return
+    }
+    renderSearchPage(mode, res, true)
   } catch (e) {
     if (epoch !== viewEpoch) return
     if (isSnapshotError(e)) {
       showSnapshotError(e)
       return
     }
-    resultsEl.appendChild(el('div', 'error', String(e)))
+    resultsEl.appendChild(el('div', 'error', `Load more failed: ${String(e)}`))
   } finally {
-    searchLoading = false
+    if (searchPending === pending) searchPending = null
+    if (button?.isConnected) {
+      button.disabled = false
+      button.textContent = 'Load more'
+    }
   }
 }
 
@@ -677,37 +717,30 @@ function finishSearchPage(nextOffset: number | null, append: boolean) {
   }
 }
 
-function highlightText(text: string, query: string): DocumentFragment {
-  const terms = query
-    .split(/\s+/)
-    .map((term) => term.replace(/^-/, ''))
-    .filter(
-      (term) =>
-        term.length > 0 &&
-        !term.includes(':') &&
-        !term.includes('/') &&
-        !term.includes('"'),
-    )
-    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+function highlightRange(
+  text: string,
+  start: number | null | undefined,
+  end: number | null | undefined,
+): DocumentFragment {
   const fragment = document.createDocumentFragment()
-  if (terms.length === 0) {
+  if (
+    start == null ||
+    end == null ||
+    start < 0 ||
+    end > text.length ||
+    start >= end
+  ) {
     fragment.appendChild(document.createTextNode(text))
     return fragment
   }
-  const re = new RegExp(`(${terms.join('|')})`, 'ig')
-  let last = 0
-  for (const match of text.matchAll(re)) {
-    const index = match.index ?? 0
-    if (index > last) {
-      fragment.appendChild(document.createTextNode(text.slice(last, index)))
-    }
-    const mark = document.createElement('mark')
-    mark.textContent = match[0]
-    fragment.appendChild(mark)
-    last = index + match[0].length
+  if (start > 0) {
+    fragment.appendChild(document.createTextNode(text.slice(0, start)))
   }
-  if (last < text.length) {
-    fragment.appendChild(document.createTextNode(text.slice(last)))
+  const mark = document.createElement('mark')
+  mark.textContent = text.slice(start, end)
+  fragment.appendChild(mark)
+  if (end < text.length) {
+    fragment.appendChild(document.createTextNode(text.slice(end)))
   }
   return fragment
 }
@@ -723,12 +756,20 @@ function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
   }
 }
 
+function paginationNote(complete: boolean, nextOffset: number | null): string {
+  if (complete) return ''
+  return nextOffset == null
+    ? ' · result limit reached; narrow the query'
+    : ' · more available'
+}
+
 function renderFullResults(res: SearchResponse, append: boolean) {
   searchShown += res.hits.length
+  const moreNote = paginationNote(res.complete, res.next_offset)
   searchMeta(
     `${searchShown} shown · ${res.candidate_files} candidates, ${res.scanned_files} scanned` +
       `${res.full_scan ? ' (full scan)' : ''}${res.truncated ? ' (truncated)' : ''}` +
-      `${res.complete ? '' : ' · more available'} · ${res.snapshot_id}`,
+      `${moreNote} · ${res.snapshot_id}`,
     append,
   )
   const groups = new Map<string, SearchHit[]>()
@@ -737,26 +778,36 @@ function renderFullResults(res: SearchResponse, append: boolean) {
     arr.push(h)
     groups.set(h.path, arr)
   }
+  const existing = new Map<string, HTMLElement>()
+  if (append) {
+    for (const group of resultsEl.querySelectorAll<HTMLElement>('.group[data-path]')) {
+      if (group.dataset.path) existing.set(group.dataset.path, group)
+    }
+  }
   let currentDir = ''
   for (const [path, hits] of groups) {
-    const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.'
-    if (dir !== currentDir) {
-      resultsEl.appendChild(el('div', 'search-dir', dir))
-      currentDir = dir
+    let group = existing.get(path)
+    if (!group) {
+      const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.'
+      if (dir !== currentDir) {
+        resultsEl.appendChild(el('div', 'search-dir', dir))
+        currentDir = dir
+      }
+      group = el('div', 'group')
+      group.dataset.path = path
+      const title = el('button', 'file-link', path)
+      title.onclick = () => void openFile(path)
+      group.appendChild(title)
+      resultsEl.appendChild(group)
     }
-    const group = el('div', 'group')
-    const title = el('button', 'file-link', path)
-    title.onclick = () => void openFile(path)
-    group.appendChild(title)
     for (const h of hits) {
       const row = el('button', 'hit')
       const text = el('span', 'tx')
-      text.appendChild(highlightText(h.text, searchQuery))
+      text.appendChild(highlightRange(h.text, h.highlight_start, h.highlight_end))
       row.append(el('span', 'ln', String(h.start_line + 1)), text)
       row.onclick = () => void openFile(path, h.start_line, h.start_character)
       group.appendChild(row)
     }
-    resultsEl.appendChild(group)
   }
   if (res.hits.length === 0 && searchShown === 0) {
     resultsEl.appendChild(el('div', 'loading', 'No matches.'))
@@ -767,7 +818,7 @@ function renderFullResults(res: SearchResponse, append: boolean) {
 function renderSymbolResults(res: SymbolSearchResponse, append: boolean) {
   searchShown += res.symbols.length
   searchMeta(
-    `${searchShown} symbols${res.next_offset != null ? ' · more available' : ''} · ${res.snapshot_id}`,
+    `${searchShown} symbols${paginationNote(res.complete, res.next_offset)} · ${res.snapshot_id}`,
     append,
   )
   for (const symbol of res.symbols) {
@@ -793,7 +844,7 @@ function renderSymbolResults(res: SymbolSearchResponse, append: boolean) {
 function renderFileResults(res: FileSearchResponse, append: boolean) {
   searchShown += res.files.length
   searchMeta(
-    `${searchShown} files${res.next_offset != null ? ' · more available' : ''} · ${res.snapshot_id}`,
+    `${searchShown} files${paginationNote(res.complete, res.next_offset)} · ${res.snapshot_id}`,
     append,
   )
   for (const file of res.files) {
@@ -811,9 +862,110 @@ function renderFileResults(res: FileSearchResponse, append: boolean) {
   finishSearchPage(res.next_offset, append)
 }
 
-// ---------------------------------------------------------------------------
-// File viewer (bounded window around the target line)
-// ---------------------------------------------------------------------------
+function formatBytes(size: number | null | undefined): string {
+  if (size == null) return ''
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function formatMtime(ms: number | null | undefined): string {
+  if (ms == null || ms <= 0) return ''
+  return new Date(ms * 1000).toISOString().slice(0, 10)
+}
+
+function directoryBar(path: string, _record: boolean) {
+  const bar = el('div', 'dirbar')
+  const home = el('button', 'file-link', 'Home')
+  home.onclick = () => void showDirectory('', true)
+  bar.appendChild(home)
+  const parts = path.split('/').filter(Boolean)
+  let prefix = ''
+  for (const part of parts) {
+    prefix = prefix ? `${prefix}/${part}` : part
+    bar.appendChild(document.createTextNode('/'))
+    const button = el('button', 'file-link', part)
+    const target = prefix
+    button.onclick = () => void showDirectory(target, true)
+    bar.appendChild(button)
+  }
+  return bar
+}
+
+async function showDirectory(path: string, record = true) {
+  if (!snapshotId) {
+    showSnapshotError(new SnapshotError('snapshot not initialized'))
+    return
+  }
+  const epoch = ++viewEpoch
+  ++detailEpoch
+  currentPath = null
+  clearXref()
+  clearSpanDecorations()
+  show('results')
+  if (record) recordState({ dir: path }, 'push')
+  resultsEl.replaceChildren(el('div', 'loading', 'Loading directory…'))
+  try {
+    const res = await api<{ entries: TreeEntry[] }>(
+      `/api/v1/tree?path=${qs(path)}&depth=1`,
+    )
+    if (epoch !== viewEpoch) return
+    resultsEl.replaceChildren()
+    resultsEl.appendChild(directoryBar(path, record))
+    const table = el('div', 'dir-table')
+    for (const entry of res.entries) {
+      const row = el('button', entry.dir ? 'dir-row dir-link' : 'dir-row file-link')
+      const name = el('span', 'dir-name', entry.path.split('/').pop() ?? entry.path)
+      const meta = el(
+        'span',
+        'dir-meta',
+        entry.dir
+          ? 'directory'
+          : `${entry.lang ?? 'file'} · ${formatBytes(entry.size)} · ${formatMtime(entry.mtime)}`,
+      )
+      row.append(name, meta)
+      row.onclick = () =>
+        entry.dir ? void showDirectory(entry.path, record) : void openFile(entry.path)
+      table.appendChild(row)
+    }
+    if (res.entries.length === 0) {
+      table.appendChild(el('div', 'loading', 'Empty directory.'))
+    }
+    resultsEl.appendChild(table)
+  } catch (e) {
+    if (epoch !== viewEpoch) return
+    if (isSnapshotError(e)) {
+      showSnapshotError(e)
+      return
+    }
+    resultsEl.replaceChildren(el('div', 'error', String(e)))
+  }
+}
+
+function appendFilebarNote(note: string) {
+  const meta = filebarEl.querySelector('.filebar-meta')
+  if (meta) meta.textContent = `${meta.textContent} · ${note}`
+}
+
+function renderFilebar(path: string, start: number, end: number, total: number) {
+  filebarEl.replaceChildren()
+  const parts = path.split('/').filter(Boolean)
+  let prefix = ''
+  for (const part of parts) {
+    prefix = prefix ? `${prefix}/${part}` : part
+    const button = el('button', 'file-link', part)
+    const target = prefix
+    button.onclick = () => {
+      const dir = target === path ? path.split('/').slice(0, -1).join('/') : target
+      void showDirectory(dir, true)
+    }
+    filebarEl.appendChild(button)
+    filebarEl.appendChild(document.createTextNode('/'))
+  }
+  filebarEl.appendChild(
+    el('span', 'filebar-meta', `lines ${start + 1}–${end} of ${total}`),
+  )
+}
 
 function clearSpanDecorations() {
   spanState = 'unavailable'
@@ -937,10 +1089,10 @@ async function loadSpans(
     if (epoch !== viewEpoch || currentPath !== path) return
     applySpanDecorations(res.spans, res.includes ?? [], start, epoch, res.truncated)
     if (res.truncated) {
-      filebarEl.textContent += ' · symbols truncated'
+      appendFilebarNote('symbols truncated')
     }
     if (res.spans.some((span) => span.candidates_truncated)) {
-      filebarEl.textContent += ' · some candidate lists truncated'
+      appendFilebarNote('some candidate lists truncated')
     }
   } catch (e) {
     // Decorations are an enhancement: keep the old click fallback usable.
@@ -1081,8 +1233,7 @@ async function openFile(
     currentTotalLines = res.total_lines
     gutterOffset = res.start_line
     show('editor')
-    filebarEl.textContent =
-      `${path} · lines ${res.start_line + 1}–${res.end_line} of ${res.total_lines}`
+    renderFilebar(path, res.start_line, res.end_line, res.total_lines)
     view.dispatch({
       changes: {
         from: 0,
@@ -1526,6 +1677,8 @@ async function applyUrlState(state = readUrlState()) {
     const line0 = state.line !== undefined ? state.line - 1 : undefined
     const char0 = state.char !== undefined ? state.char - 1 : undefined
     await openFile(state.path, line0, char0, { recordHistory: false })
+  } else if (state.dir !== undefined) {
+    await showDirectory(state.dir, false)
   } else if (q) {
     await runSearch(q, false, (state.mode as SearchMode | undefined) ?? 'full')
   } else {
@@ -1595,7 +1748,7 @@ async function bootstrap() {
     treeEl.appendChild(el('div', 'error', String(e)))
   }
   const initial = readUrlState()
-  if (initial.q || initial.path) {
+  if (initial.q || initial.path || initial.dir !== undefined) {
     await applyUrlState(initial)
   } else {
     history.replaceState({}, '', location.pathname)

@@ -28,7 +28,13 @@ const HUGE = Array.from({ length: 6000 }, (_, i) =>
       : `int huge_${i};`,
 ).join('\n')
 
-const hit = (path: string, line: number, character: number, text: string) => ({
+const hit = (
+  path: string,
+  line: number,
+  character: number,
+  text: string,
+  highlight?: [number, number] | null,
+) => ({
   path,
   kind: 'reference',
   text,
@@ -38,6 +44,8 @@ const hit = (path: string, line: number, character: number, text: string) => ({
   end_character: character + text.trim().length,
   start_byte: 0,
   end_byte: 0,
+  highlight_start: highlight?.[0] ?? null,
+  highlight_end: highlight?.[1] ?? null,
 })
 
 const span = (
@@ -245,6 +253,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             },
           ],
           next_offset: null,
+          complete: true,
         },
       })
       return
@@ -257,6 +266,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             { path: 'src/systemcalls.c', lang: 'c', size: 120, mtime: 1 },
           ],
           next_offset: null,
+          complete: true,
         },
       })
       return
@@ -736,6 +746,33 @@ test('search loads additional pages instead of stopping at the first cap', async
   await expect(page.locator('.search-more')).toHaveCount(0)
 })
 
+test('search highlights only the server-reported match range', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits: [
+          hit('src/phrase.c', 0, 0, 'say foo bar now', [4, 11]),
+          hit('src/other.c', 1, 0, 'foo bar foo', null),
+        ],
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: 2,
+        scanned_files: 2,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('"foo bar"')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('.hit').first().locator('mark')).toHaveText('foo bar')
+  await expect(page.locator('.hit').nth(1).locator('mark')).toHaveCount(0)
+})
+
 test('definition and file-path search modes', async ({ page }) => {
   await installMocks(page)
   await openApp(page)
@@ -751,6 +788,146 @@ test('definition and file-path search modes', async ({ page }) => {
   await page.locator('#search').press('Enter')
   await expect(page.locator('.file-hit')).toContainText('systemcalls.c')
   expect(new URL(page.url()).searchParams.get('mode')).toBe('file')
+})
+
+test('filebar breadcrumb opens a directory listing with metadata', async ({ page }) => {
+  await installMocks(page)
+  await openPanicFile(page)
+  await page.locator('#filebar .file-link', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-table')).toContainText('systemcalls.c')
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+  await page.locator('.dir-row', { hasText: 'systemcalls.c' }).click()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/systemcalls.c')
+})
+
+test('deep link to a directory listing', async ({ page }) => {
+  await installMocks(page)
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-table')).toContainText('systemcalls.c')
+})
+
+test('a slow load-more from A cannot block or contaminate B', async ({ page }) => {
+  await installMocks(page)
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let held = false
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const query = url.searchParams.get('q') ?? ''
+    const offset = Number(url.searchParams.get('offset') ?? '0')
+    if (query === 'A' && offset === 100 && !held) {
+      held = true
+      await gate
+    }
+    const pageHits =
+      query === 'A'
+        ? [hit('src/long.c', 0, 0, 'A hit')]
+        : offset === 0
+          ? [hit('src/systemcalls.c', 0, 0, 'B first')]
+          : [hit('src/systemcalls.c', 1, 0, 'B second')]
+    const next = query === 'A' ? (offset === 0 ? 100 : null) : offset === 0 ? 1 : null
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits: pageHits,
+        next_offset: next,
+        complete: next == null,
+        truncated: false,
+        candidate_files: 2,
+        scanned_files: 2,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('A')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(1)
+  await page.locator('.search-more').click()
+  await expect(page.locator('.search-more')).toBeDisabled()
+  await expect(page.locator('.search-more')).toHaveText('Loading…')
+
+  // A's second page is pending now; B starts a fresh intent.
+  await page.locator('#search').fill('B')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(1)
+  await expect(page.locator('.hit')).toContainText('B first')
+  await page.locator('.search-more').click()
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('.hit').last()).toContainText('B second')
+
+  release()
+  await page.waitForTimeout(400)
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('.hit').last()).toContainText('B second')
+  expect(new URL(page.url()).searchParams.get('q')).toBe('B')
+})
+
+test('a failed load more restores the button and keeps shown results', async ({ page }) => {
+  await installMocks(page)
+  let failures = 0
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const offset = Number(url.searchParams.get('offset') ?? '0')
+    if (offset === 100 && failures === 0) {
+      failures += 1
+      await route.fulfill({ status: 500, json: { error: 'boom' } })
+      return
+    }
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits:
+          offset === 0
+            ? [hit('src/a.c', 0, 0, 'first page')]
+            : [hit('src/a.c', 1, 0, 'second page')],
+        next_offset: offset === 0 ? 100 : null,
+        complete: offset !== 0,
+        truncated: false,
+        candidate_files: 1,
+        scanned_files: 1,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('retry')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(1)
+  await page.locator('.search-more').click()
+  await expect(page.locator('.error')).toContainText('Load more failed')
+  await expect(page.locator('.hit')).toHaveCount(1)
+  await expect(page.locator('.search-more')).toBeEnabled()
+  await page.locator('.search-more').click()
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+})
+
+test('terminal search caps are shown instead of a dead Load more', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits: [hit('README.md', 0, 0, 'capped')],
+        next_offset: null,
+        complete: false,
+        truncated: true,
+        candidate_files: 2,
+        scanned_files: 2,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('capped')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.meta')).toContainText('result limit reached')
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  await expect(page.locator('.hit')).toHaveCount(1)
 })
 
 test('deep link to a middle line still starts the file at line 1', async ({ page }) => {

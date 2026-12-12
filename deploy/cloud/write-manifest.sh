@@ -5,12 +5,15 @@
 set -euo pipefail
 
 BASE="${OPENXREF_HOME:-$HOME/openxref}"
-INDEX="$BASE/index/xnu"
-WEB="$BASE/web"
-BIN="$BASE/bin/xref"
-OUT="$BASE/deploy/artifact-manifest.json"
+PROJECT="${OPENXREF_PROJECT:-xnu}"
+INDEX="${OPENXREF_INDEX_DIR:-$BASE/index/$PROJECT}"
+WEB="${OPENXREF_WEB:-$BASE/web}"
+BIN="${OPENXREF_BIN:-$BASE/bin/xref}"
+OUT="${OPENXREF_MANIFEST:-$BASE/deploy/artifact-manifest.json}"
 PORT="${OPENXREF_PORT:-7891}"
 WAR="${OPENXREF_WAR:-$BASE/deploy/openxref.war}"
+PIDFILE="${OPENXREF_PIDFILE:-$BASE/run/serve.pid}"
+SOURCE_FILE="${OPENXREF_SOURCE_COMMIT_FILE:-$BASE/deploy/SOURCE_COMMIT}"
 
 for required in "$INDEX/CURRENT" "$BIN" "$WEB/index.html" "$WEB/build-info.json"; do
   if [ ! -f "$required" ]; then
@@ -41,7 +44,7 @@ set -- $BUILDER
 BUILDER_COMMIT="$1"
 BUILDER_VERSION="$2"
 BUILDER_DIRTY="$3"
-SOURCE="$(cat "$BASE/deploy/SOURCE_COMMIT" 2>/dev/null || echo unknown)"
+SOURCE="$(cat "$SOURCE_FILE" 2>/dev/null || echo unknown)"
 WAR_SHA=""
 if [ -f "$WAR" ]; then
   WAR_SHA="$(sha256sum "$WAR" | awk '{print $1}')"
@@ -72,8 +75,8 @@ RUN_PID="unknown"
 RUN_PATH="unknown"
 RUN_SHA="unknown"
 PIDFILE_EXE_MATCH=false
-if [ -f "$BASE/run/serve.pid" ]; then
-  RUN_PID="$(cat "$BASE/run/serve.pid" 2>/dev/null || echo unknown)"
+if [ -f "$PIDFILE" ]; then
+  RUN_PID="$(cat "$PIDFILE" 2>/dev/null || echo unknown)"
   if [ "$RUN_PID" != "unknown" ] && [ -e "/proc/$RUN_PID/exe" ]; then
     RUN_PATH="$(readlink -f "/proc/$RUN_PID/exe" 2>/dev/null || echo unknown)"
     RUN_SHA="$(sha256sum "/proc/$RUN_PID/exe" 2>/dev/null | awk '{print $1}')"
@@ -160,7 +163,7 @@ else
   BUILDER_COMMIT_MATCHES=false
 fi
 
-python3 - "$OUT" "$SOURCE" "$BIN_COMMIT" "$BIN_VERSION" "$BIN_DIRTY" "$BIN_SHA" \
+python3 - "$OUT" "$PROJECT" "$SOURCE" "$BIN_COMMIT" "$BIN_VERSION" "$BIN_DIRTY" "$BIN_SHA" \
   "$WEB_COMMIT" "$WEB_ENTRY" "$WEB_SHA" "$WEB_INFO_SHA" "$GEN" "$FORMAT" \
   "$BUILDER_COMMIT" "$BUILDER_VERSION" "$BUILDER_DIRTY" "$INDEX_FORMAT_COMPATIBLE" "$BUILDER_COMMIT_MATCHES" \
   "$LIVE_COMMIT" "$LIVE_VERSION" "$LIVE_DIRTY" "$LIVE_SNAPSHOT" "$LIVE_FORMAT" \
@@ -169,7 +172,7 @@ python3 - "$OUT" "$SOURCE" "$BIN_COMMIT" "$BIN_VERSION" "$BIN_DIRTY" "$BIN_SHA" 
   "$INDEX_HTML_MATCH" "$INFO_JSON_MATCH" "$WEB_SERVED_MATCH" \
   "$WAR_SHA" "$SOURCE_MATCH" <<'PY'
 import json, sys
-(a, source, bin_commit, bin_version, bin_dirty, bin_sha,
+(a, project, source, bin_commit, bin_version, bin_dirty, bin_sha,
  web_commit, web_entry, web_sha, web_info_sha, gen, fmt,
  builder_commit, builder_version, builder_dirty, format_compatible, builder_matches,
  live_commit, live_version, live_dirty, live_snapshot, live_format,
@@ -183,6 +186,7 @@ web_served_verified = to_bool(served_match)
 source_metadata_match = to_bool(source_match)
 with open(a, "w", encoding="utf-8") as f:
     json.dump({
+        "project": project,
         "source_commit": source,
         "binary": {
             "commit": bin_commit, "version": bin_version, "dirty": bin_dirty,
