@@ -48,18 +48,23 @@
   以及当前明确为 `revision: "unknown"` 的占位
 - `source_revision`：当前为 `status=unknown`，因为还没有捕获实际
   per-repository commit/dirty 身份
-- `build`：OpenXref 工具自身的版本/commit/format，**不是**语料 revision
+- `runtime_build`：OpenXref 运行 binary 的版本/commit/format，**不是**语料
+  revision，也不是索引 builder 身份
 
-没有 `.repo` manifest 的普通 checkout 返回空数组；旧索引同样返回空数组和
-unknown，不伪造 commit。该 API 是 #33 的第一切片，后续会替换 unknown 为
-实际仓库身份。
+请求可带 `snapshot_id`；不匹配返回 `409 snapshot_mismatch`，与其它快照 API
+一致。没有 `.repo` manifest 的普通 checkout 返回空数组；旧索引同样返回空
+数组和 unknown，不伪造 commit。该 API 是 #33 的第一切片，后续会替换 unknown
+为实际仓库身份。
 
 ## 2.3 `GET /api/v1/snapshots`
 
 列出 index 目录中可发现的 generation，并标记 `current`（CURRENT 指向）与
 `loaded`（本进程实际打开）。每项包含 `created_ms`、files/symbols/refs、
-`format`、`format_compatible` 和 `builder`。该 API 只读，不会切换当前服务
-generation；选择/加载 retained snapshot 仍是后续工作。
+`format`、`format_compatible`、`manifest_matches_directory`、`status`
+（`discovered`/`invalid`）和 `builder`。`catalog_complete=false` 表示某些
+目录/manifest 读取失败；`current_known=false` 表示 CURRENT 不可读。该 API
+只读，不会切换当前服务 generation；`discovered` 不等于已经通过完整 loader
+验证或可安全选择。选择/加载 retained snapshot 仍是后续工作。
 
 ## 3. `GET /api/v1/search`
 

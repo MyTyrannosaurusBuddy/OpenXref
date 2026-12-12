@@ -74,6 +74,12 @@ enum Cmd {
         /// Emit the same JSON hit shape as GET /api/v1/search.
         #[arg(long)]
         json: bool,
+        /// Require this snapshot/generation (reject a different CURRENT).
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// Page offset for JSON output; default 0.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Show cross-references at a file position (1-based line and column).
     Xref {
@@ -177,25 +183,28 @@ fn main() -> Result<()> {
             root,
             limit,
             json,
+            snapshot,
+            offset,
         } => {
             let root = resolve_root(root, &index);
             let s = Searcher::open(&root, &index)?;
+            if let Some(expected) = snapshot {
+                if expected != s.snapshot_id() {
+                    anyhow::bail!(
+                        "snapshot mismatch: expected {}, loaded {}",
+                        expected,
+                        s.snapshot_id()
+                    );
+                }
+            }
             if json {
                 println!(
                     "{}",
-                    xref_server::full_search_json(&s, &query.join(" "), limit.clamp(1, 200), 0)?
+                    xref_server::full_search_json(&s, &query.join(" "), limit, offset)?
                 );
                 return Ok(());
             }
             let q = parse_query(&query.join(" "));
-            if q.patterns().next().is_none() {
-                anyhow::bail!(
-                    "full-text search requires at least one text pattern; file:/lang:/path: alone is not a text query"
-                );
-            }
-            if q.symbols().next().is_some() {
-                anyhow::bail!("sym: is not supported by `xref search`; use a symbol query");
-            }
             let out = s.search(&q, limit)?;
             for h in &out.hits {
                 println!("{}:{}:{}: {}", h.path, h.line, h.col, h.text.trim());

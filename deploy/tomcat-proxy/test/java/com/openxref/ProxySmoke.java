@@ -16,6 +16,7 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -38,11 +39,16 @@ public final class ProxySmoke {
         List<String> seenB = Collections.synchronizedList(new ArrayList<>());
         HttpServer a = startBackend("A", seenA);
         HttpServer b = startBackend("B", seenB);
+        int downPort;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            downPort = socket.getLocalPort();
+        }
         try {
             System.setProperty(
                     "openxref.projects",
                     "xnu=http://127.0.0.1:" + a.getAddress().getPort()
-                            + "/;other=http://127.0.0.1:" + b.getAddress().getPort());
+                            + "/;other=http://127.0.0.1:" + b.getAddress().getPort()
+                            + ";down=http://127.0.0.1:" + downPort);
             System.setProperty(
                     "openxref.legacyProject", mode.equals("legacy") ? "xnu" : "");
             ProxyServlet servlet = new ProxyServlet();
@@ -79,6 +85,33 @@ public final class ProxySmoke {
             r = call(servlet, "HEAD", "/openxref/xnu/api/v1/stats", null);
             check(r.status == 200, "HEAD status " + r.status);
             check(r.body.size() == 0, "HEAD returned a body");
+
+            r = call(servlet, "GET", "/openxref/xnu/status/503", null);
+            check(r.status == 503, "503 status " + r.status);
+            check(r.text().contains("\"code\":\"busy\""), "503 code: " + r.text());
+            check(r.text().contains("\"retryable\":true"), "503 retryable: " + r.text());
+            check(r.text().contains("\"error\":\"OpenXref backend busy\""), "503 body: " + r.text());
+            check(!r.text().contains("secret"), "503 leaked backend text");
+            check("3".equals(r.header("Retry-After")), "503 retry header " + r.header("Retry-After"));
+            check(r.header("Content-Type") != null
+                            && r.header("Content-Type").startsWith("application/json"),
+                    "503 content type " + r.header("Content-Type"));
+
+            r = call(servlet, "GET", "/openxref/xnu/status/500", null);
+            check(r.status == 500, "500 status " + r.status);
+            check(r.text().contains("\"code\":\"backend_error\""), "500 code: " + r.text());
+            check(r.text().contains("\"retryable\":false"), "500 retryable: " + r.text());
+            check(!r.text().contains("secret"), "500 leaked backend text");
+            check(r.header("Content-Encoding") == null, "500 kept stale encoding");
+            check(r.header("Content-Type") != null
+                            && r.header("Content-Type").startsWith("application/json"),
+                    "500 content type " + r.header("Content-Type"));
+
+            r = call(servlet, "GET", "/openxref/down/api/v1/stats", null);
+            check(r.status == 502, "down status " + r.status);
+            check(r.text().contains("\"code\":\"backend_unavailable\""),
+                    "down code: " + r.text());
+            check(r.text().contains("\"retryable\":true"), "down retryable: " + r.text());
 
             r = call(servlet, "GET", "/openxref/xnu", "snapshot_id=s1");
             check(r.status == 302, "missing slash status " + r.status);
@@ -172,6 +205,24 @@ public final class ProxySmoke {
             String method = exchange.getRequestMethod();
             String uri = exchange.getRequestURI().toString();
             seen.add(method + " " + uri);
+            if (uri.startsWith("/status/503")) {
+                byte[] body = "secret backend 503".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "text/plain");
+                exchange.getResponseHeaders().add("Retry-After", "3");
+                exchange.sendResponseHeaders(503, body.length);
+                exchange.getResponseBody().write(body);
+                exchange.close();
+                return;
+            }
+            if (uri.startsWith("/status/500")) {
+                byte[] body = "secret backend stack trace".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "text/plain");
+                exchange.getResponseHeaders().add("Content-Encoding", "gzip");
+                exchange.sendResponseHeaders(500, body.length);
+                exchange.getResponseBody().write(body);
+                exchange.close();
+                return;
+            }
             byte[] body = (name + " " + method + " " + uri)
                     .getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
@@ -294,6 +345,13 @@ public final class ProxySmoke {
                     out.headers
                             .computeIfAbsent((String) args[0], k -> new ArrayList<>())
                             .add(String.valueOf(args[1]));
+                    return null;
+                case "setContentType":
+                    out.headers.put(
+                            "Content-Type",
+                            new ArrayList<>(List.of(String.valueOf(args[0]))));
+                    return null;
+                case "setCharacterEncoding":
                     return null;
                 case "getWriter":
                     return out.writer();

@@ -298,7 +298,8 @@ public final class ProxyServlet extends HttpServlet {
                 String name = entry.getKey();
                 if (name == null || isHopByHop(name)
                         || name.equalsIgnoreCase("content-length")
-                        || (status >= 500 && name.equalsIgnoreCase("content-type"))) {
+                        || (status >= 500 && (name.equalsIgnoreCase("content-type")
+                                || name.equalsIgnoreCase("content-encoding")))) {
                     continue;
                 }
                 for (String value : entry.getValue()) {
@@ -312,9 +313,24 @@ public final class ProxyServlet extends HttpServlet {
 
             if (!method.equals("HEAD")) {
                 if (status >= 500) {
-                    // Do not leak backend exception text or internal details.
-                    resp.setContentType("text/plain; charset=utf-8");
-                    resp.getWriter().println("OpenXref backend error");
+                    // Known busy and generic backend failures stay machine
+                    // readable, while never forwarding the backend's internal
+                    // exception text or unsafe entity headers.
+                    if (status == HttpServletResponse.SC_SERVICE_UNAVAILABLE) {
+                        writeJsonError(
+                                resp,
+                                status,
+                                "OpenXref backend busy",
+                                "busy",
+                                true);
+                    } else {
+                        writeJsonError(
+                                resp,
+                                status,
+                                "OpenXref backend error",
+                                "backend_error",
+                                false);
+                    }
                 } else {
                     InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
                     if (in != null) {
@@ -326,16 +342,42 @@ public final class ProxyServlet extends HttpServlet {
             }
             resp.flushBuffer();
         } catch (IOException e) {
-            log("OpenXref backend proxy failure", e);
+            logProxyFailure("OpenXref backend proxy failure", e);
             if (!resp.isCommitted()) {
                 resp.reset();
-                resp.setStatus(HttpServletResponse.SC_BAD_GATEWAY);
-                resp.setContentType("text/plain; charset=utf-8");
-                resp.getWriter().println("OpenXref backend unavailable");
+                writeJsonError(
+                        resp,
+                        HttpServletResponse.SC_BAD_GATEWAY,
+                        "OpenXref backend unavailable",
+                        "backend_unavailable",
+                        true);
             }
         } finally {
             conn.disconnect();
         }
+    }
+
+    private void logProxyFailure(String message, Throwable error) {
+        if (getServletConfig() != null) {
+            log(message, error);
+        } else {
+            // Direct invocation (routing smoke tests) has no ServletContext.
+            System.err.println("openxref proxy: " + message + ": " + error);
+        }
+    }
+
+    private static void writeJsonError(
+            HttpServletResponse resp,
+            int status,
+            String message,
+            String code,
+            boolean retryable) throws IOException {
+        resp.setStatus(status);
+        resp.setContentType("application/json; charset=utf-8");
+        resp.setCharacterEncoding("UTF-8");
+        resp.getWriter().write(
+                "{\"error\":\"" + message + "\",\"code\":\"" + code
+                        + "\",\"retryable\":" + retryable + "}");
     }
 
     private static boolean isLegacyQuery(String query) {

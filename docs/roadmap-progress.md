@@ -40,6 +40,8 @@ GC dry-run/retention policy.
   highlight ranges, complete/truncated/candidate counters).
 - HTTP and CLI share `xref_server::full_search_json`, so there is one
   serializer rather than a second ad-hoc contract.
+- JSON CLI accepts explicit `--snapshot` (rejects a different CURRENT) and
+  `--offset`; `full_search_json` validates limit/offset with checked arithmetic.
 
 Not yet delivered: `xref xref --json`, capabilities/OpenAPI schema, context
 bundle, MCP adapter and explicit symbol handles.

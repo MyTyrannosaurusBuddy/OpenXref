@@ -345,6 +345,18 @@ impl Searcher {
 
     /// Execute a query, returning up to `limit` hits.
     pub fn search(&self, q: &Query, limit: usize) -> Result<SearchOutcome> {
+        if q.symbols().next().is_some() {
+            return Err(QueryError(
+                "sym: is not supported by full-text search; use the symbol endpoint".into(),
+            )
+            .into());
+        }
+        if q.patterns().next().is_none() {
+            return Err(QueryError(
+                "full-text search requires at least one text pattern; file:/lang:/path: alone is not a text query".into(),
+            )
+            .into());
+        }
         // 1. Compile patterns. Unsupported regex dialects are an error: we
         //    never silently change the query's semantics.
         let mut compiled: Vec<Regex> = Vec::new();

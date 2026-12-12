@@ -56,6 +56,7 @@ xref search "pthread_mutex" -i /path/to/source/.xref
 xref search "/\bfopen\s*\(/" -i .xref
 xref search "helper file:src/*.h" -i .xref
 xref search needle -i .xref --json   # same JSON shape as /api/v1/search
+xref search needle -i .xref --json --snapshot gen-... --offset 100
 
 # Cross-references at file:line:col (1-based)
 xref xref src/util.c 42 7 -i .xref

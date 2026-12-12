@@ -37,6 +37,21 @@ fn hit_paths(searcher: &Searcher, q: &str) -> HashSet<String> {
         .collect()
 }
 
+#[test]
+fn full_text_core_rejects_symbol_and_filter_only_queries() {
+    let (_root, _idx, s) = indexed(&[("a.c", "int main(void) { return 0; }\n")]);
+    let err = s
+        .search(&parse_query("file:a.c"), 10)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("at least one text pattern"), "{err}");
+    let err = s
+        .search(&parse_query("main sym:main"), 10)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("sym:"), "{err}");
+}
+
 /// Number of L1 symbol identities with this exact name.
 fn symbol_count(searcher: &Searcher, name: &str) -> i64 {
     searcher

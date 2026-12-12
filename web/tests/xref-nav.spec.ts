@@ -146,6 +146,8 @@ interface MockOptions {
   spans?: typeof defaultSpans | ((url: URL) => typeof defaultSpans)
   xref?: typeof defaultXref | ((url: URL) => typeof defaultXref)
   refs?: RefsFixture | ((url: URL) => RefsFixture)
+  refsFailures?: number
+  refsFailOnOffset?: number
   spansDelayMs?: number
   xrefDelayMs?: number | ((url: URL) => number)
   refsDelayMs?: number
@@ -159,6 +161,8 @@ type RefsFixture = {
 }
 
 async function installMocks(page: Page, options: MockOptions = {}) {
+  let refsFailures = options.refsFailures ?? 0
+  let refsFailedOffset = false
   await page.route('**/api/v1/**', async (route) => {
     const url = new URL(route.request().url())
     const p = url.pathname.replace(/^\/openxref/, '')
@@ -376,6 +380,17 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       return
     }
     if (p === '/api/v1/refs') {
+      const offset = Number(url.searchParams.get('offset') ?? '0')
+      if (refsFailures > 0) {
+        refsFailures -= 1
+        await route.fulfill({ status: 500, json: { error: 'refs down' } })
+        return
+      }
+      if (!refsFailedOffset && options.refsFailOnOffset === offset) {
+        refsFailedOffset = true
+        await route.fulfill({ status: 500, json: { error: 'refs page down' } })
+        return
+      }
       await delay(options.refsDelayMs ?? 0)
       const data = typeof options.refs === 'function' ? options.refs(url) : options.refs ?? defaultRefs
       await route.fulfill({ json: data })
@@ -448,6 +463,53 @@ test('references can page beyond the first 200 entries', async ({ page }) => {
   await expect(page.locator('.xref-refs .xref-title')).toContainText('(201)')
   await expect(page.locator('.xref-refs-more')).toHaveCount(0)
   await expect(page.locator('.xref-ref-loc').last()).toContainText('src/ref_last.c')
+})
+
+test('a failed initial refs page can retry without losing the panel', async ({ page }) => {
+  await installMocks(page, { refsFailures: 2 })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-refs .error')).toContainText('Loading references failed')
+  await expect(page.locator('.xref-refs .loading')).toHaveCount(0)
+  await page.locator('.xref-refs-retry').click()
+  await expect(page.locator('.xref-refs .error')).toHaveCount(0)
+  await expect(page.locator('.xref-ref')).toHaveCount(1)
+})
+
+test('a failed second refs page keeps results and retries', async ({ page }) => {
+  await installMocks(page, {
+    refsFailOnOffset: 200,
+    refs: (url) => {
+      const offset = Number(url.searchParams.get('offset') ?? '0')
+      if (offset === 0) {
+        return {
+          snapshot_id: SNAPSHOT,
+          references: Array.from({ length: 200 }, (_, i) => ({
+            ...defaultRefs.references[0],
+            path: `src/page_${i}.c`,
+          })),
+          next_offset: 200,
+          complete: false,
+        }
+      }
+      return {
+        snapshot_id: SNAPSHOT,
+        references: [{ ...defaultRefs.references[0], path: 'src/page_last.c' }],
+        next_offset: null,
+        complete: true,
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref')).toHaveCount(200)
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-refs .error')).toContainText('Loading references failed')
+  await expect(page.locator('.xref-ref')).toHaveCount(200)
+  await page.locator('.xref-refs-retry').click()
+  await expect(page.locator('.xref-refs .error')).toHaveCount(0)
+  await expect(page.locator('.xref-ref')).toHaveCount(201)
+  await expect(page.locator('.xref-ref-loc').last()).toContainText('src/page_last.c')
 })
 
 test('line numbers are clickable and symbols stay visually quiet', async ({ page }) => {
@@ -879,12 +941,17 @@ test('filebar breadcrumb opens a directory listing with metadata', async ({ page
 
 test('file outline lists symbols and navigates without reopening', async ({ page }) => {
   await installMocks(page)
+  let outlineRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file/symbols')) outlineRequests += 1
+  })
   await openPanicFile(page)
   await expect(page.locator('#outline')).toBeVisible()
   await expect(page.locator('.outline-name', { hasText: 'caller' })).toBeVisible()
   await page.locator('.outline-row', { hasText: 'caller' }).click()
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
   expect(new URL(page.url()).searchParams.get('line')).toBe('3')
+  expect(outlineRequests).toBe(1)
 })
 
 test('deep link to a directory listing', async ({ page }) => {

@@ -971,8 +971,8 @@ async function loadOutline(path: string, epoch: number) {
   outlineListEl.replaceChildren(el('div', 'loading', 'Loading outline…'))
   try {
     const res = await api<{ snapshot_id: string; symbols: FileSymbol[]; truncated: boolean }>(
-      `/api/v1/file/symbols?path=${qs(path)}&limit=2000` +
-        (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
+      `/api/v1/file/symbols?path=${qs(path)}&limit=2000`,
+      { path },
     )
     if (epoch !== viewEpoch || currentPath !== path) return
     outlineListEl.replaceChildren()
@@ -1003,6 +1003,10 @@ async function loadOutline(path: string, epoch: number) {
     }
   } catch (e) {
     if (epoch === viewEpoch && currentPath === path) {
+      if (isSnapshotError(e)) {
+        showSnapshotError(e)
+        return
+      }
       outlineListEl.replaceChildren(el('div', 'error', `Outline failed: ${String(e)}`))
     }
   }
@@ -1648,10 +1652,27 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   let offset = 0
   let shown = 0
   let loading = false
+  let errorEl: HTMLElement | null = null
+  const clearError = () => {
+    errorEl?.remove()
+    errorEl = null
+  }
+  const showError = (message: string) => {
+    clearError()
+    const err = el('div', 'error', message)
+    const retry = el('button', 'file-link xref-refs-retry', 'Retry')
+    retry.onclick = () => {
+      if (detail === detailEpoch) void request(shown > 0)
+    }
+    err.appendChild(retry)
+    box.appendChild(err)
+    errorEl = err
+  }
 
   const request = async (append: boolean) => {
     if (loading || detail !== detailEpoch) return
     loading = true
+    clearError()
     const oldMore = box.querySelector<HTMLButtonElement>('.xref-refs-more')
     if (oldMore) {
       oldMore.disabled = true
@@ -1686,7 +1707,11 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       if (res.references.length === 0 && shown === 0) {
         box.appendChild(el('div', 'xref-empty', 'No references found.'))
       }
-      if (res.next_offset != null) {
+      let next = res.next_offset
+      if (next != null && next <= offset) {
+        showError('Reference pagination did not advance; results are incomplete.')
+        next = null
+      } else if (next != null) {
         const more = el('button', 'file-link xref-refs-more', 'Load more references')
         more.onclick = () => void request(true)
         box.appendChild(more)
@@ -1695,14 +1720,15 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           el('div', 'xref-empty', 'Reference limit reached; select a narrower symbol.'),
         )
       }
-      offset = res.next_offset ?? offset
+      if (next != null) offset = next
     } catch (e) {
       if (detail === detailEpoch) {
         if (isSnapshotError(e)) {
           showSnapshotError(e)
           return
         }
-        box.appendChild(el('div', 'error', `Loading references failed: ${String(e)}`))
+        box.querySelector('.loading')?.remove()
+        showError(`Loading references failed: ${String(e)}`)
       }
     } finally {
       loading = false

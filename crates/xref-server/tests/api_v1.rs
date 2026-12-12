@@ -96,6 +96,15 @@ async fn workspace_reports_repository_identity_without_faking_revisions() {
         .any(|r| r["name"] == "platform/b" && r["files"] == 1));
     assert!(repos.iter().all(|r| r["revision"] == "unknown"));
     assert_eq!(v["source_revision"]["status"], "unknown");
+    assert!(v["runtime_build"]["commit"].is_string());
+
+    let (s, mismatch) = get(
+        &f.app,
+        &format!("/api/v1/workspace?snapshot_id={}", "gen-wrong"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{mismatch}");
+    assert_eq!(mismatch["code"], "snapshot_mismatch");
 }
 
 #[tokio::test]
@@ -105,9 +114,15 @@ async fn snapshots_lists_the_loaded_generation_without_switching_to_it() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["snapshot_id"], f.snapshot);
     assert_eq!(v["loaded_generation"], f.snapshot);
+    assert_eq!(v["current_generation"], f.snapshot);
+    assert_eq!(v["current_known"], true);
+    assert_eq!(v["catalog_complete"], true);
     let snaps = v["snapshots"].as_array().unwrap();
     assert_eq!(snaps.len(), 1, "{v}");
     assert_eq!(snaps[0]["generation"], f.snapshot);
+    assert_eq!(snaps[0]["manifest_generation"], f.snapshot);
+    assert_eq!(snaps[0]["manifest_matches_directory"], true);
+    assert_eq!(snaps[0]["status"], "discovered");
     assert_eq!(snaps[0]["current"], true);
     assert_eq!(snaps[0]["loaded"], true);
     assert_eq!(snaps[0]["format"], 18);

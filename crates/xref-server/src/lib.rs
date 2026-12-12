@@ -32,7 +32,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher, SearcherPool,
 };
-use xref_search::{parse_query, Query as SearchQuery};
+use xref_search::parse_query;
 
 /// Current-semantics confidence. Import-time `exact` is audit evidence, not
 /// proof that the current snapshot has the same macros/generated inputs or
@@ -304,23 +304,6 @@ async fn v1_search(
     run(&st, move |s| v1_search_in(s, p)).await
 }
 
-/// Full-text search must not silently ignore recognized clauses or accept a
-/// filter-only query as an empty result. Unsupported filters get a typed 400
-/// pointing at the endpoint that does implement them.
-fn validate_full_query(q: &SearchQuery) -> Result<(), QueryError> {
-    if q.patterns().next().is_none() {
-        return Err(QueryError(
-            "full-text search requires at least one text pattern; file:/lang:/path: alone is not a text query".into(),
-        ));
-    }
-    if q.symbols().next().is_some() {
-        return Err(QueryError(
-            "sym: is not supported by /api/v1/search; use /api/v1/symbols".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Shared text-search response used by HTTP and the structured CLI. `limit`
 /// and `offset` are already validated by the caller.
 pub fn full_search_json(
@@ -329,9 +312,21 @@ pub fn full_search_json(
     limit: usize,
     offset: usize,
 ) -> anyhow::Result<Value> {
+    if limit == 0 || limit > MAX_SEARCH_LIMIT {
+        return Err(QueryError(format!("limit must be between 1 and {MAX_SEARCH_LIMIT}")).into());
+    }
+    if offset > MAX_OFFSET {
+        return Err(QueryError(format!(
+            "offset {offset} exceeds the server limit of {MAX_OFFSET}"
+        ))
+        .into());
+    }
+    let want = limit
+        .checked_add(offset)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| QueryError("limit + offset overflows usize".into()))?;
     let query = parse_query(q);
-    validate_full_query(&query)?;
-    let out = searcher.search(&query, limit + offset + 1)?;
+    let out = searcher.search(&query, want)?;
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut hits = Vec::new();
     for h in out.hits.iter().skip(offset).take(limit) {
@@ -395,11 +390,12 @@ fn v1_file_symbols_in(searcher: &Searcher, p: V1FileSymbols) -> Result<Json<Valu
     let truncated = rows.len() > limit;
     rows.truncate(limit);
     let text = String::from_utf8_lossy(&searcher.read_file(&p.path)?).into_owned();
+    let index = Utf16LineIndex::new(&text);
     let symbols: Vec<Value> = rows
         .into_iter()
         .map(|s| {
-            let (sl, sc) = byte_to_utf16_position(&text, s.start_byte as usize);
-            let (el, ec) = byte_to_utf16_position(&text, s.end_byte as usize);
+            let (sl, sc) = index.position(s.start_byte as usize);
+            let (el, ec) = index.position(s.end_byte as usize);
             json!({
                 "symbol_id": s.id,
                 "name": s.name,
@@ -1006,11 +1002,20 @@ struct V1Stats {
     snapshot_id: Option<String>,
 }
 
-async fn v1_workspace(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
-    run(&st, v1_workspace_in).await
+#[derive(Deserialize)]
+struct V1Workspace {
+    snapshot_id: Option<String>,
 }
 
-fn v1_workspace_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
+async fn v1_workspace(
+    State(st): State<Shared>,
+    Query(p): Query<V1Workspace>,
+) -> Result<Json<Value>, ApiError> {
+    run(&st, move |s| v1_workspace_in(s, p)).await
+}
+
+fn v1_workspace_in(searcher: &Searcher, p: V1Workspace) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let repositories: Vec<Value> = searcher
         .store()
         .repo_counts()?
@@ -1034,7 +1039,7 @@ fn v1_workspace_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
             "status": "unknown",
             "reason": "per-repository commits and dirty state are not captured yet",
         },
-        "build": {
+        "runtime_build": {
             "version": build.version,
             "commit": build.commit,
             "dirty": build.dirty,
@@ -1052,34 +1057,46 @@ fn v1_snapshots_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
         .index_dir()
         .ok_or_else(|| ApiError::internal("cannot resolve index directory".into()))?;
     let current = fs::read_to_string(index_dir.join("CURRENT"))
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut snapshots: Vec<Value> = Vec::new();
-    if let Ok(entries) = fs::read_dir(index_dir.join("generations")) {
-        for entry in entries.flatten() {
-            let generation = entry.file_name().to_string_lossy().into_owned();
-            let manifest_path = entry.path().join("manifest.json");
-            let Ok(bytes) = fs::read(&manifest_path) else {
-                continue;
-            };
-            let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            let format = manifest["format"].as_u64().unwrap_or(0) as u32;
-            snapshots.push(json!({
-                "generation": generation,
-                "created_ms": manifest["created_ms"],
-                "files": manifest["files"],
-                "symbols": manifest["symbols"],
-                "refs": manifest["refs"],
-                "format": format,
-                "format_compatible": format == xref_index::pipeline::INDEX_FORMAT,
-                "builder": manifest["builder"],
-                "current": generation == current,
-                "loaded": generation == searcher.generation(),
-            }));
+    let mut catalog_complete = true;
+    match fs::read_dir(index_dir.join("generations")) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let generation = entry.file_name().to_string_lossy().into_owned();
+                let manifest_path = entry.path().join("manifest.json");
+                let Ok(bytes) = fs::read(&manifest_path) else {
+                    catalog_complete = false;
+                    continue;
+                };
+                let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else {
+                    catalog_complete = false;
+                    continue;
+                };
+                let format = manifest["format"].as_u64().unwrap_or(0) as u32;
+                let manifest_generation = manifest["generation"].as_str().unwrap_or("");
+                let manifest_matches = manifest_generation == generation;
+                snapshots.push(json!({
+                    "generation": generation,
+                    "manifest_generation": manifest_generation,
+                    "manifest_matches_directory": manifest_matches,
+                    "status": if manifest_matches { "discovered" } else { "invalid" },
+                    "created_ms": manifest["created_ms"],
+                    "files": manifest["files"],
+                    "symbols": manifest["symbols"],
+                    "refs": manifest["refs"],
+                    "format": format,
+                    "format_compatible": manifest_matches
+                        && format == xref_index::pipeline::INDEX_FORMAT,
+                    "builder": manifest["builder"],
+                    "current": Some(generation.clone()) == current,
+                    "loaded": generation == searcher.generation(),
+                }));
+            }
         }
+        Err(_) => catalog_complete = false,
     }
     // Newest first, then stable name order.
     snapshots.sort_by(|a, b| {
@@ -1097,6 +1114,9 @@ fn v1_snapshots_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "loaded_generation": searcher.generation(),
+        "current_generation": current,
+        "current_known": current.is_some(),
+        "catalog_complete": catalog_complete,
         "snapshots": snapshots,
     })))
 }
