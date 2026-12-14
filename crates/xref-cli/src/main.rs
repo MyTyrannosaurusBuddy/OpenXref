@@ -204,6 +204,9 @@ fn main() -> Result<()> {
                 );
                 return Ok(());
             }
+            if offset != 0 {
+                anyhow::bail!("--offset is only supported with --json; text output is not paged");
+            }
             let q = parse_query(&query.join(" "));
             let out = s.search(&q, limit)?;
             for h in &out.hits {

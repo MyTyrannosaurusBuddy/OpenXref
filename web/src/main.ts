@@ -1657,14 +1657,16 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     errorEl?.remove()
     errorEl = null
   }
-  const showError = (message: string) => {
+  const showError = (message: string, retryable = true) => {
     clearError()
     const err = el('div', 'error', message)
-    const retry = el('button', 'file-link xref-refs-retry', 'Retry')
-    retry.onclick = () => {
-      if (detail === detailEpoch) void request(shown > 0)
+    if (retryable) {
+      const retry = el('button', 'file-link xref-refs-retry', 'Retry')
+      retry.onclick = () => {
+        if (detail === detailEpoch) void request(shown > 0)
+      }
+      err.appendChild(retry)
     }
-    err.appendChild(retry)
     box.appendChild(err)
     errorEl = err
   }
@@ -1684,6 +1686,18 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
       )
       if (detail !== detailEpoch) return
+      const next = res.next_offset
+      if (
+        (next != null && (!Number.isSafeInteger(next) || next <= offset)) ||
+        (res.complete && next != null)
+      ) {
+        box.querySelector('.loading')?.remove()
+        showError(
+          'Reference pagination is inconsistent; keeping the results already shown.',
+          false,
+        )
+        return
+      }
       oldMore?.remove()
       if (!append) box.replaceChildren()
       shown += res.references.length
@@ -1707,11 +1721,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       if (res.references.length === 0 && shown === 0) {
         box.appendChild(el('div', 'xref-empty', 'No references found.'))
       }
-      let next = res.next_offset
-      if (next != null && next <= offset) {
-        showError('Reference pagination did not advance; results are incomplete.')
-        next = null
-      } else if (next != null) {
+      if (next != null) {
         const more = el('button', 'file-link xref-refs-more', 'Load more references')
         more.onclick = () => void request(true)
         box.appendChild(more)

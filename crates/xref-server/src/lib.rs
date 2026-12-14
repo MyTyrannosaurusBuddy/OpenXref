@@ -1065,7 +1065,14 @@ fn v1_snapshots_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
     let mut catalog_complete = true;
     match fs::read_dir(index_dir.join("generations")) {
         Ok(entries) => {
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        catalog_complete = false;
+                        continue;
+                    }
+                };
                 let generation = entry.file_name().to_string_lossy().into_owned();
                 let manifest_path = entry.path().join("manifest.json");
                 let Ok(bytes) = fs::read(&manifest_path) else {
@@ -1076,7 +1083,7 @@ fn v1_snapshots_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
                     catalog_complete = false;
                     continue;
                 };
-                let format = manifest["format"].as_u64().unwrap_or(0) as u32;
+                let format = manifest["format"].as_u64();
                 let manifest_generation = manifest["generation"].as_str().unwrap_or("");
                 let manifest_matches = manifest_generation == generation;
                 snapshots.push(json!({
@@ -1090,7 +1097,7 @@ fn v1_snapshots_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
                     "refs": manifest["refs"],
                     "format": format,
                     "format_compatible": manifest_matches
-                        && format == xref_index::pipeline::INDEX_FORMAT,
+                        && format == Some(xref_index::pipeline::INDEX_FORMAT as u64),
                     "builder": manifest["builder"],
                     "current": Some(generation.clone()) == current,
                     "loaded": generation == searcher.generation(),
@@ -1349,20 +1356,39 @@ mod tests {
         let pool = SearcherPool::open(idx.path(), 1).unwrap();
         let st = AppState::with_timeout(pool, 1, Duration::from_millis(30));
 
+        // Deterministic gate: the worker announces entry, then waits for an
+        // explicit release. No sleeps decide whether it is occupied.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let first = tokio::spawn({
             let st = Arc::clone(&st);
             async move {
-                run(&st, |_| {
-                    std::thread::sleep(Duration::from_millis(150));
+                run(&st, move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
                     Ok(())
                 })
                 .await
             }
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        entered_rx.await.expect("first worker entered");
+
         let busy = run(&st, |_| Ok(())).await.unwrap_err();
         assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(busy.code, "busy");
+        let response = ApiError::busy("busy".into()).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get("retry-after").unwrap(),
+            "1",
+            "busy responses carry Retry-After"
+        );
+        // Health does not need a worker permit while the queue is occupied.
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(health["status"], "ok");
+        assert!(health["active_jobs"].as_u64().unwrap() >= 1);
+
+        release_tx.send(()).unwrap();
         first.await.unwrap().unwrap();
         // After the gate releases, a normal query works and the gauge is clean.
         run(&st, |_| Ok(())).await.unwrap();

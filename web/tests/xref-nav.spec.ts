@@ -148,6 +148,7 @@ interface MockOptions {
   refs?: RefsFixture | ((url: URL) => RefsFixture)
   refsFailures?: number
   refsFailOnOffset?: number
+  refsFailureControl?: { enabled: boolean; remaining: number }
   spansDelayMs?: number
   xrefDelayMs?: number | ((url: URL) => number)
   refsDelayMs?: number
@@ -381,6 +382,12 @@ async function installMocks(page: Page, options: MockOptions = {}) {
     }
     if (p === '/api/v1/refs') {
       const offset = Number(url.searchParams.get('offset') ?? '0')
+      const control = options.refsFailureControl
+      if (control?.enabled && control.remaining > 0) {
+        control.remaining -= 1
+        await route.fulfill({ status: 500, json: { error: 'refs down' } })
+        return
+      }
       if (refsFailures > 0) {
         refsFailures -= 1
         await route.fulfill({ status: 500, json: { error: 'refs down' } })
@@ -466,8 +473,10 @@ test('references can page beyond the first 200 entries', async ({ page }) => {
 })
 
 test('a failed initial refs page can retry without losing the panel', async ({ page }) => {
-  await installMocks(page, { refsFailures: 2 })
+  const control = { enabled: false, remaining: 1 }
+  await installMocks(page, { refsFailureControl: control })
   await openPanicFile(page)
+  control.enabled = true
   await clickSymbol(page, 'panic')
   await expect(page.locator('.xref-refs .error')).toContainText('Loading references failed')
   await expect(page.locator('.xref-refs .loading')).toHaveCount(0)
@@ -510,6 +519,38 @@ test('a failed second refs page keeps results and retries', async ({ page }) => 
   await expect(page.locator('.xref-refs .error')).toHaveCount(0)
   await expect(page.locator('.xref-ref')).toHaveCount(201)
   await expect(page.locator('.xref-ref-loc').last()).toContainText('src/page_last.c')
+})
+
+test('a non-advancing refs cursor is rejected without appending', async ({ page }) => {
+  await installMocks(page, {
+    refs: (url) => {
+      const offset = Number(url.searchParams.get('offset') ?? '0')
+      if (offset === 0) {
+        return {
+          snapshot_id: SNAPSHOT,
+          references: Array.from({ length: 200 }, (_, i) => ({
+            ...defaultRefs.references[0],
+            path: `src/stuck_${i}.c`,
+          })),
+          next_offset: 200,
+          complete: false,
+        }
+      }
+      return {
+        snapshot_id: SNAPSHOT,
+        references: [{ ...defaultRefs.references[0], path: 'src/stuck_next.c' }],
+        next_offset: 200,
+        complete: false,
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref')).toHaveCount(200)
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-refs .error')).toContainText('pagination is inconsistent')
+  await expect(page.locator('.xref-ref')).toHaveCount(200)
+  await expect(page.locator('.xref-refs-retry')).toHaveCount(0)
 })
 
 test('line numbers are clickable and symbols stay visually quiet', async ({ page }) => {
