@@ -65,6 +65,10 @@ xref xref src/util.c 42 7 -i .xref
 xref serve -i .xref --static-dir web/dist --port 7890
 ```
 
+`--snapshot` rejects a different CURRENT. `--offset` is JSON-only and requires
+`--json`; JSON rejects `limit` outside 1..200, while HTTP clamps it. Both use
+the same validated query evaluator.
+
 On Windows, set `CC=gcc` (or any working C compiler) if the MSVC C toolchain
 is not installed.
 
