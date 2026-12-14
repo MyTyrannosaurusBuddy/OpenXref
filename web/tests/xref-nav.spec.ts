@@ -149,6 +149,9 @@ interface MockOptions {
   refsFailures?: number
   refsFailOnOffset?: number
   refsFailureControl?: { enabled: boolean; remaining: number }
+  fileSymbols?:
+    | { symbols: Array<Record<string, unknown>>; truncated: boolean }
+    | ((url: URL) => { symbols: Array<Record<string, unknown>>; truncated: boolean })
   spansDelayMs?: number
   xrefDelayMs?: number | ((url: URL) => number)
   refsDelayMs?: number
@@ -212,6 +215,14 @@ async function installMocks(page: Page, options: MockOptions = {}) {
     }
     if (p === '/api/v1/file/symbols') {
       const path = url.searchParams.get('path') ?? ''
+      const custom =
+        typeof options.fileSymbols === 'function'
+          ? options.fileSymbols(url)
+          : options.fileSymbols
+      if (custom) {
+        await route.fulfill({ json: { snapshot_id: SNAPSHOT, path, ...custom } })
+        return
+      }
       const symbols =
         path === 'src/systemcalls.c'
           ? [
@@ -989,11 +1000,44 @@ test('file outline lists symbols and navigates without reopening', async ({ page
   })
   await openPanicFile(page)
   await expect(page.locator('#outline')).toBeVisible()
+  expect(await page.locator('#outline').evaluate((el: HTMLDetailsElement) => el.open)).toBe(false)
+  await expect(page.locator('#outline-list')).toBeHidden()
+  await page.locator('#outline summary').click()
+  await expect(page.locator('.outline-name', { hasText: 'caller' })).toBeVisible()
+  await page.locator('#outline summary').click()
+  await expect(page.locator('#outline-list')).toBeHidden()
+  await page.locator('#outline summary').click()
   await expect(page.locator('.outline-name', { hasText: 'caller' })).toBeVisible()
   await page.locator('.outline-row', { hasText: 'caller' }).click()
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
   expect(new URL(page.url()).searchParams.get('line')).toBe('3')
   expect(outlineRequests).toBe(1)
+})
+
+test('outline summary stays visible while its list scrolls', async ({ page }) => {
+  const symbols = Array.from({ length: 100 }, (_, i) => ({
+    symbol_id: i + 1,
+    name: `sym_${i}`,
+    kind: 'function',
+    start_line: i,
+    start_character: 0,
+    end_line: i,
+    end_character: 3,
+  }))
+  await installMocks(page, { fileSymbols: { symbols, truncated: false } })
+  await openPanicFile(page)
+  await page.locator('#outline summary').click()
+  await expect(page.locator('.outline-row')).toHaveCount(100)
+  const before = await page.locator('#outline summary').boundingBox()
+  const list = page.locator('#outline-list')
+  await list.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+  })
+  expect(await list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0)
+  const after = await page.locator('#outline summary').boundingBox()
+  expect(after?.y).toBe(before?.y)
+  await page.locator('#outline summary').click()
+  await expect(list).toBeHidden()
 })
 
 test('deep link to a directory listing', async ({ page }) => {
