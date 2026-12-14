@@ -1255,21 +1255,28 @@ impl Store {
 
         let mut refs: BTreeMap<(u32, u32), RefAgg> = BTreeMap::new();
         let mut refs_raw = 0usize;
+        let mut ref_ids_seen: HashSet<i64> = HashSet::new();
         {
             let mut stmt = self.conn.prepare(
                 "SELECT r.id, r.name, r.kind, r.start_byte, r.end_byte,
                         r.resolution_status, r.candidate_count, r.candidates_truncated,
                         r.origin, t.symbol_id, t.rank, s.scheme, t.confidence
-                 FROM refs r
+                 FROM (
+                     SELECT id, name, kind, start_byte, end_byte,
+                            resolution_status, candidate_count, candidates_truncated,
+                            origin
+                     FROM refs
+                     WHERE file_id=?1
+                       AND end_line >= ?2 AND line <= ?3
+                       AND ((?4=0 AND origin='l1')
+                            OR (?4=1 AND origin=?5)
+                            OR (?4=2 AND origin!='l1'))
+                     ORDER BY start_byte, end_byte, id
+                     LIMIT ?6
+                 ) r
                  LEFT JOIN ref_targets t ON t.ref_id=r.id
                  LEFT JOIN symbols s ON s.id=t.symbol_id
-                 WHERE r.file_id=?1
-                   AND r.end_line >= ?2 AND r.line <= ?3
-                   AND ((?4=0 AND r.origin='l1')
-                        OR (?4=1 AND r.origin=?5)
-                        OR (?4=2 AND r.origin!='l1'))
-                 ORDER BY r.start_byte, r.end_byte, r.id, t.rank
-                 LIMIT ?6",
+                 ORDER BY r.start_byte, r.end_byte, r.id, t.rank",
             )?;
             let rows = stmt.query_map(
                 params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
@@ -1293,7 +1300,7 @@ impl Store {
             )?;
             for row in rows {
                 let (
-                    _ref_id,
+                    ref_id,
                     name,
                     kind,
                     start_byte,
@@ -1307,7 +1314,9 @@ impl Store {
                     _target_scheme,
                     target_confidence,
                 ) = row?;
-                refs_raw += 1;
+                if ref_ids_seen.insert(ref_id) {
+                    refs_raw += 1;
+                }
                 let e = refs
                     .entry((start_byte, end_byte))
                     .or_insert_with(|| RefAgg {
@@ -3427,6 +3436,62 @@ mod tests {
             .spans
             .iter()
             .all(|span| span.status == STATUS_RESOLVED && span.symbol_id.is_some()));
+    }
+
+    #[test]
+    fn spans_cap_counts_refs_not_target_rows_and_keeps_all_targets() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let mut symbols = Vec::new();
+        for i in 0..3 {
+            let name = format!("t{i}");
+            let id = add_symbol(&mut s, &format!("c::{name}"), &name, "function");
+            s.insert_symbol_location(id, fid, i * 10, i * 10 + 1, 1, 1, 1, 2, "definition")
+                .unwrap();
+            symbols.push(id);
+        }
+        for i in 0..4u32 {
+            let ref_id = s
+                .insert_ref(
+                    fid,
+                    100 + i * 10,
+                    105 + i * 10,
+                    10 + i,
+                    1,
+                    10 + i,
+                    6,
+                    "target",
+                    "function",
+                    None,
+                    STATUS_AMBIGUOUS,
+                )
+                .unwrap();
+            let updates: Vec<Resolution> = symbols
+                .iter()
+                .enumerate()
+                .map(|(rank, id)| Resolution {
+                    ref_id,
+                    symbol_id: *id,
+                    rank: rank as i32,
+                    status: STATUS_AMBIGUOUS,
+                    candidate_count: Some(3),
+                    truncated: false,
+                })
+                .collect();
+            s.apply_resolutions(&updates).unwrap();
+        }
+        let page = s.spans_in_file(fid, 9, 20, None, 2).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.spans.len(), 2);
+        for span in &page.spans {
+            assert_eq!(span.status, STATUS_AMBIGUOUS);
+            assert_eq!(
+                span.candidate_count,
+                Some(3),
+                "cap must count refs, not target rows"
+            );
+            assert!(!span.candidates_truncated);
+        }
     }
 
     #[test]
