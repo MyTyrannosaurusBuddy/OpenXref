@@ -1095,29 +1095,42 @@ impl Store {
     }
 
     pub fn file_by_path(&self, path: &str) -> Result<Option<FileMeta>> {
-        Ok(self
+        let map = |r: &rusqlite::Row<'_>| {
+            Ok(FileMeta {
+                id: r.get(0)?,
+                doc_id: r.get(1)?,
+                path: r.get(2)?,
+                lang: r.get(3)?,
+                size: r.get::<_, i64>(4)? as u64,
+                hash: r.get(5)?,
+                is_ascii: r.get::<_, i32>(6)? != 0,
+                content_pack: r.get(7)?,
+                content_offset: r.get::<_, i64>(8)? as u64,
+                content_length: r.get::<_, i64>(9)? as u64,
+                mtime: r.get(10)?,
+            })
+        };
+        let exact = self
             .conn
             .query_row(
                 "SELECT id, doc_id, path, lang, size, hash, is_ascii, content_pack, content_offset, content_length, mtime
                  FROM files WHERE path_key=?1",
                 params![path_lookup_key(path)],
-                |r| {
-                    Ok(FileMeta {
-                        id: r.get(0)?,
-                        doc_id: r.get(1)?,
-                        path: r.get(2)?,
-                        lang: r.get(3)?,
-                        size: r.get::<_, i64>(4)? as u64,
-                        hash: r.get(5)?,
-                        is_ascii: r.get::<_, i32>(6)? != 0,
-                        content_pack: r.get(7)?,
-                        content_offset: r.get::<_, i64>(8)? as u64,
-                        content_length: r.get::<_, i64>(9)? as u64,
-                        mtime: r.get(10)?,
-                    })
-                },
+                map,
             )
-            .optional()?)
+            .optional()?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        // Convenience fallback only when the case-insensitive spelling has a
+        // unique match. Ambiguity must not silently pick one path.
+        let mut stmt = self.conn.prepare(
+            "SELECT id, doc_id, path, lang, size, hash, is_ascii, content_pack, content_offset, content_length, mtime
+             FROM files WHERE lower(path_key)=lower(?1) LIMIT 2",
+        )?;
+        let rows = stmt.query_map(params![path_lookup_key(path)], map)?;
+        let matches = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((matches.len() == 1).then(|| matches.into_iter().next().unwrap()))
     }
 
     /// Symbols defined in one file (for the code viewer).
@@ -3735,14 +3748,8 @@ mod tests {
         assert_eq!(files[0].doc_id, 0);
         assert_eq!(files[0].path, "src/a.c");
         assert_eq!(files[0].content_length, 10);
-        // Lookup key follows the file system's case convention. On
-        // case-sensitive platforms the second path is a different document,
-        // so it also needs a different doc_id.
-        let second_doc = if cfg!(any(windows, target_os = "macos")) {
-            0
-        } else {
-            1
-        };
+        // Path identity preserves spelling on every platform.
+        let second_doc = 1;
         let id2 = s
             .insert_file(&FileInsert {
                 doc_id: second_doc,
@@ -3758,11 +3765,11 @@ mod tests {
                 content_length: 10,
             })
             .unwrap();
-        if cfg!(any(windows, target_os = "macos")) {
-            assert_eq!(id, id2);
-        } else {
-            assert_ne!(id, id2);
-        }
+        assert_ne!(id, id2);
+        assert_eq!(s.file_by_path("src/a.c").unwrap().unwrap().path, "src/a.c");
+        assert_eq!(s.file_by_path("SRC/A.C").unwrap().unwrap().path, "SRC/A.C");
+        // A mixed-case spelling matches two distinct paths: refuse to guess.
+        assert!(s.file_by_path("Src/a.c").unwrap().is_none());
     }
 
     #[test]

@@ -63,7 +63,10 @@ async fn stats_reports_the_snapshot() {
     assert_eq!(v["snapshot_id"], f.snapshot);
     assert_eq!(v["files"], 1);
     assert!(v["build"]["commit"].is_string());
-    assert_eq!(v["build"]["index_format"], 18);
+    assert_eq!(
+        v["build"]["index_format"],
+        xref_index::pipeline::INDEX_FORMAT as u64
+    );
     // No SCIP import yet: every snapshot file is uncovered, none skipped.
     assert_eq!(v["coverage"]["uncovered_snapshot_files"], 1);
     assert_eq!(v["coverage"]["skipped_scip_documents"], 0);
@@ -125,7 +128,10 @@ async fn snapshots_lists_the_loaded_generation_without_switching_to_it() {
     assert_eq!(snaps[0]["status"], "discovered");
     assert_eq!(snaps[0]["current"], true);
     assert_eq!(snaps[0]["loaded"], true);
-    assert_eq!(snaps[0]["format"], 18);
+    assert_eq!(
+        snaps[0]["format"],
+        xref_index::pipeline::INDEX_FORMAT as u64
+    );
     assert_eq!(snaps[0]["format_compatible"], true);
 }
 
@@ -194,7 +200,7 @@ async fn capabilities_publish_limits_and_snapshot_identity() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["api_version"], "v1");
     assert_eq!(v["snapshot_id"], f.snapshot);
-    assert_eq!(v["index_format"], 18);
+    assert_eq!(v["index_format"], xref_index::pipeline::INDEX_FORMAT as u64);
     assert_eq!(v["limits"]["search_limit_max"], 200);
     assert_eq!(v["limits"]["offset_max"], 10000);
     assert_eq!(v["limits"]["file_symbols_max"], 2000);

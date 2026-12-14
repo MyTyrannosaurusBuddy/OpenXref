@@ -2,8 +2,8 @@
 //!
 //! All indexed paths are relative to the index root, use '/' separators,
 //! contain no '.'/'..' components, and are stored with their original case.
-//! Lookup keys are lowercased separately (Windows/macOS file systems are
-//! case-insensitive).
+//! Lookup keys preserve that spelling; case-insensitive convenience lookup is
+//! a separate, ambiguity-rejecting operation.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -27,14 +27,11 @@ pub fn normalize_path(root: &Path, path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Lookup key for a path. Case folding follows the file system convention:
-/// case-insensitive on Windows/macOS, case-sensitive elsewhere.
+/// Lookup key for a path. Snapshot identity preserves the original spelling
+/// on every host; a case-insensitive convenience lookup is separate and may
+/// only resolve when unique.
 pub fn path_lookup_key(path: &str) -> String {
-    if cfg!(any(windows, target_os = "macos")) {
-        path.to_lowercase()
-    } else {
-        path.to_string()
-    }
+    path.to_string()
 }
 
 /// Normalize a user-supplied relative path string for lookup.
