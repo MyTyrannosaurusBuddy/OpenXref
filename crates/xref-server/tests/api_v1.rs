@@ -218,12 +218,33 @@ async fn health_is_snapshot_scoped_and_does_not_require_pinning() {
     let (s, v) = get(&f.app, "/api/v1/health").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["status"], "ok");
+    assert_eq!(v["liveness"], "ok");
+    assert_eq!(v["readiness"], "loaded_snapshot");
     assert_eq!(v["ready"], true);
+    assert_eq!(v["overloaded"], false);
     assert_eq!(v["snapshot_id"], f.snapshot);
+    assert_eq!(v["loaded_generation"], f.snapshot);
     assert!(v["workers"].as_u64().unwrap() >= 1);
     assert!(v["available_workers"].as_u64().unwrap() >= 1);
     assert!(v["queue_timeout_ms"].as_u64().unwrap() >= 1);
     assert!(v["build"]["commit"].is_string());
+}
+
+#[tokio::test]
+async fn refs_report_relation_to_the_requested_identity() {
+    let f = fixture(&[(
+        "a.c",
+        "int x(void) { return 0; }\nint use(void) { return x(); }\n",
+    )]);
+    let (_, syms) = get(&f.app, "/api/v1/symbols?name=x&role=definition").await;
+    let id = syms["symbols"][0]["symbol_id"].as_i64().unwrap();
+    let (s, v) = get(&f.app, &format!("/api/v1/refs?symbol_id={id}")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["requested_symbol_id"], id);
+    let reference = &v["references"][0];
+    assert_eq!(reference["relation"], "primary");
+    assert_eq!(reference["target_symbol_id"], id);
+    assert_eq!(reference["target_rank"], 0);
 }
 
 #[tokio::test]

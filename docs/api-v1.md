@@ -34,10 +34,12 @@
 为 `unknown`，不会伪造 SHA。
 
 ## 2.1 `GET /api/v1/health`
-不要求 snapshot pin。返回进程存活、当前加载的快照与有界执行器状态：
-`status`、`ready`、`snapshot_id`、`workers`、`active_jobs`、
-`available_workers`、`queue_timeout_ms`、`build`。这是 admission/readiness
-探针，不表示索引即将更新、源码 checkout 可读或所有 origin 都完整。
+请求不要求 snapshot pin。返回进程存活、当前加载的快照与有界执行器状态：
+`status`/`liveness`、`readiness`（`loaded_snapshot`）、`ready`、`overloaded`、
+`snapshot_id`、`loaded_generation`、`workers`、`active_jobs`、
+`available_workers`、`queue_timeout_ms`、`build`。这是 liveness + loaded
+snapshot + admission telemetry，不表示磁盘 CURRENT 检查、资源配额或所有
+origin 都完整；`overloaded=true` 说明当前活跃 job 已达到 worker 上限。
 
 ## 2.2 `GET /api/v1/workspace`
 
@@ -249,9 +251,13 @@ offset 硬上限。
 请求：`symbol_id`、`limit`（默认 **100**，服务端上限 1000）、`offset`、
 `origin?`、`snapshot_id?`。
 
-返回：`references[]`（`path`、`kind`、`status`、`confidence`、
-`confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、`complete`。
-`complete=false` 时继续带 `offset` 翻页；不要假定第一页就是全部。
+返回：`references[]`（`path`、`kind`、`status`、`relation`、
+`target_symbol_id`、`target_rank`、`confidence`、`confidence_scope`、0-based
+UTF-16/字节范围）、`next_offset`、`complete`，以及 `requested_symbol_id`。
+`relation` 是该 occurrence 相对请求身份的已验证关系：
+`primary`/`candidate`/`alias_primary`/`other`；`target_symbol_id` 与
+`target_rank` 只在可证明时给出，其余为 null。`complete=false` 时继续带
+`offset` 翻页；不要假定第一页就是全部。
 
 ## 10. `GET /api/v1/tree`
 

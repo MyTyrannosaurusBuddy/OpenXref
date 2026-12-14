@@ -1009,6 +1009,9 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
         let (el, ec) = byte_to_utf16_position(text, r.end_byte as usize);
         references.push(json!({
             "path": r.path, "kind": r.kind, "status": r.status,
+            "relation": r.relation,
+            "target_symbol_id": r.target_symbol_id,
+            "target_rank": r.target_rank,
             "confidence": r.confidence.as_deref().map(current_confidence),
             "confidence_scope": r.confidence.as_deref().map(confidence_scope),
             "start_byte": r.start_byte, "end_byte": r.end_byte,
@@ -1018,6 +1021,7 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
     let complete = page.len() <= limit;
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
+        "requested_symbol_id": p.symbol_id,
         "references": references,
         "next_offset": next_page(offset, references.len(), !complete),
         "complete": complete,
@@ -1213,8 +1217,12 @@ async fn v1_health(State(st): State<Shared>) -> Json<Value> {
     let active = st.active_jobs.load(Ordering::Relaxed);
     Json(json!({
         "status": "ok",
+        "liveness": "ok",
+        "readiness": "loaded_snapshot",
         "ready": true,
+        "overloaded": active >= st.workers,
         "snapshot_id": st.pool.snapshot_id(),
+        "loaded_generation": st.pool.snapshot_id(),
         "workers": st.workers,
         "active_jobs": active,
         "available_workers": st.sem.available_permits(),

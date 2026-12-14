@@ -1095,42 +1095,29 @@ impl Store {
     }
 
     pub fn file_by_path(&self, path: &str) -> Result<Option<FileMeta>> {
-        let map = |r: &rusqlite::Row<'_>| {
-            Ok(FileMeta {
-                id: r.get(0)?,
-                doc_id: r.get(1)?,
-                path: r.get(2)?,
-                lang: r.get(3)?,
-                size: r.get::<_, i64>(4)? as u64,
-                hash: r.get(5)?,
-                is_ascii: r.get::<_, i32>(6)? != 0,
-                content_pack: r.get(7)?,
-                content_offset: r.get::<_, i64>(8)? as u64,
-                content_length: r.get::<_, i64>(9)? as u64,
-                mtime: r.get(10)?,
-            })
-        };
-        let exact = self
+        Ok(self
             .conn
             .query_row(
                 "SELECT id, doc_id, path, lang, size, hash, is_ascii, content_pack, content_offset, content_length, mtime
                  FROM files WHERE path_key=?1",
                 params![path_lookup_key(path)],
-                map,
+                |r| {
+                    Ok(FileMeta {
+                        id: r.get(0)?,
+                        doc_id: r.get(1)?,
+                        path: r.get(2)?,
+                        lang: r.get(3)?,
+                        size: r.get::<_, i64>(4)? as u64,
+                        hash: r.get(5)?,
+                        is_ascii: r.get::<_, i32>(6)? != 0,
+                        content_pack: r.get(7)?,
+                        content_offset: r.get::<_, i64>(8)? as u64,
+                        content_length: r.get::<_, i64>(9)? as u64,
+                        mtime: r.get(10)?,
+                    })
+                },
             )
-            .optional()?;
-        if exact.is_some() {
-            return Ok(exact);
-        }
-        // Convenience fallback only when the case-insensitive spelling has a
-        // unique match. Ambiguity must not silently pick one path.
-        let mut stmt = self.conn.prepare(
-            "SELECT id, doc_id, path, lang, size, hash, is_ascii, content_pack, content_offset, content_length, mtime
-             FROM files WHERE lower(path_key)=lower(?1) LIMIT 2",
-        )?;
-        let rows = stmt.query_map(params![path_lookup_key(path)], map)?;
-        let matches = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok((matches.len() == 1).then(|| matches.into_iter().next().unwrap()))
+            .optional()?)
     }
 
     /// Symbols defined in one file (for the code viewer).
@@ -2472,6 +2459,9 @@ impl Store {
                 kind: r.get(8)?,
                 status: r.get(9)?,
                 confidence: r.get(10)?,
+                relation: None,
+                target_symbol_id: Some(symbol_id),
+                target_rank: Some(0),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2508,7 +2498,12 @@ impl Store {
                     MAX(CASE r.resolution_status
                         WHEN 'resolved' THEN 4 WHEN 'ambiguous' THEN 3
                         WHEN 'unsupported' THEN 2 ELSE 1 END),
-                    MAX(CASE t.confidence WHEN 'exact' THEN 1 ELSE 0 END)
+                    MAX(CASE t.confidence WHEN 'exact' THEN 1 ELSE 0 END),
+                    MAX(CASE WHEN t.symbol_id=?1 AND t.rank=0
+                              AND r.resolution_status='resolved' THEN 1 ELSE 0 END),
+                    MAX(CASE WHEN t.symbol_id=?1 THEN t.rank ELSE NULL END),
+                    MAX(CASE WHEN t.symbol_id=?2 AND t.rank=0
+                              AND r.resolution_status='resolved' THEN 1 ELSE 0 END)
              FROM refs r
              JOIN files f ON f.id=r.file_id
              JOIN ref_targets t ON t.ref_id=r.id
@@ -2533,6 +2528,24 @@ impl Store {
                     _ => "unresolved",
                 };
                 let exact: i64 = r.get(10)?;
+                let requested_primary: i64 = r.get(11)?;
+                let requested_rank: Option<i64> = r.get(12)?;
+                let alias_primary: i64 = r.get(13)?;
+                let (relation, target_symbol_id, target_rank) = if requested_rank.is_some() {
+                    (
+                        if requested_primary != 0 {
+                            "primary"
+                        } else {
+                            "candidate"
+                        },
+                        Some(symbol_id),
+                        requested_rank,
+                    )
+                } else if alias_primary != 0 {
+                    ("alias_primary", Some(other), Some(0))
+                } else {
+                    ("other", None, None)
+                };
                 Ok(XrefLocation {
                     symbol_id: Some(r.get(0)?),
                     line: r.get(1)?,
@@ -2549,6 +2562,9 @@ impl Store {
                     } else {
                         "heuristic".to_string()
                     }),
+                    relation: Some(relation.to_string()),
+                    target_symbol_id,
+                    target_rank,
                 })
             },
         )?;
@@ -2635,6 +2651,11 @@ pub struct XrefLocation {
     pub kind: String,
     pub status: Option<String>,
     pub confidence: Option<String>,
+    /// How this occurrence relates to the requested symbol identity, when the
+    /// page query can prove it: primary/candidate/alias_primary/other.
+    pub relation: Option<String>,
+    pub target_symbol_id: Option<i64>,
+    pub target_rank: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
