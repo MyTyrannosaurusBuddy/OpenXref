@@ -33,7 +33,6 @@
 为 `unknown`，不会伪造 SHA。
 
 ## 2.1 `GET /api/v1/health`
-
 不要求 snapshot pin。返回进程存活、当前加载的快照与有界执行器状态：
 `status`、`ready`、`snapshot_id`、`workers`、`active_jobs`、
 `available_workers`、`queue_timeout_ms`、`build`。这是 admission/readiness
@@ -65,6 +64,15 @@
 目录/manifest 读取失败；`current_known=false` 表示 CURRENT 不可读。该 API
 只读，不会切换当前服务 generation；`discovered` 不等于已经通过完整 loader
 验证或可安全选择。选择/加载 retained snapshot 仍是后续工作。
+
+## 2.4 `GET /api/v1/capabilities`
+
+返回 version/limits/feature negotiation：
+`api_version`、`snapshot_id`、`index_format`、`build`、`endpoints[]`、
+`limits`（search/offset/file lines/file symbols/refs/symbols/files/spans）和
+`features`（full text、definition/symbol/file search、refs、include、
+workspace/snapshot catalog、file outline）。这是编译期能力的声明，不表示
+私有部署授权或某个语料已覆盖所有语言。
 
 ## 3. `GET /api/v1/search`
 

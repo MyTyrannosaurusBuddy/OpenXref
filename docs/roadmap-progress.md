@@ -42,9 +42,11 @@ GC dry-run/retention policy.
   serializer rather than a second ad-hoc contract.
 - JSON CLI accepts explicit `--snapshot` (rejects a different CURRENT) and
   `--offset`; `full_search_json` validates limit/offset with checked arithmetic.
+- `GET /api/v1/capabilities` publishes api version, snapshot, endpoints,
+  numeric limits and feature flags for machine negotiation.
 
-Not yet delivered: `xref xref --json`, capabilities/OpenAPI schema, context
-bundle, MCP adapter and explicit symbol handles.
+Not yet delivered: `xref xref --json`, OpenAPI schema, typed JSON errors,
+context bundle, MCP adapter and explicit symbol handles.
 
 ### #33 (commit `f4b5bc3`)
 

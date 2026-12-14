@@ -181,6 +181,7 @@ pub fn router_with_workers(
         .route("/api/v1/refs", get(v1_refs))
         .route("/api/v1/stats", get(v1_stats))
         .route("/api/v1/health", get(v1_health))
+        .route("/api/v1/capabilities", get(v1_capabilities))
         .route("/api/v1/workspace", get(v1_workspace))
         .route("/api/v1/snapshots", get(v1_snapshots));
 
@@ -1006,6 +1007,59 @@ struct V1Stats {
 #[derive(Deserialize)]
 struct V1Workspace {
     snapshot_id: Option<String>,
+}
+
+async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
+    let build = xref_index::build_info();
+    Ok(Json(json!({
+        "api_version": "v1",
+        "snapshot_id": st.pool.snapshot_id(),
+        "index_format": xref_index::pipeline::INDEX_FORMAT,
+        "build": {
+            "version": build.version,
+            "commit": build.commit,
+            "dirty": build.dirty,
+        },
+        "endpoints": [
+            "/api/v1/capabilities",
+            "/api/v1/health",
+            "/api/v1/stats",
+            "/api/v1/search",
+            "/api/v1/file",
+            "/api/v1/file/symbols",
+            "/api/v1/tree",
+            "/api/v1/include",
+            "/api/v1/xref",
+            "/api/v1/xref/spans",
+            "/api/v1/symbols",
+            "/api/v1/files",
+            "/api/v1/refs",
+            "/api/v1/workspace",
+            "/api/v1/snapshots",
+        ],
+        "limits": {
+            "search_limit_max": MAX_SEARCH_LIMIT,
+            "offset_max": MAX_OFFSET,
+            "file_lines_max": MAX_FILE_LINES,
+            "file_symbols_max": 2_000,
+            "refs_limit_max": 1_000,
+            "symbols_limit_max": 500,
+            "files_limit_max": 500,
+            "spans_max": MAX_SPANS,
+        },
+        "features": {
+            "full_text": true,
+            "definition_search": true,
+            "symbol_search": true,
+            "file_path_search": true,
+            "references": true,
+            "include_resolution": true,
+            "workspace_catalog": true,
+            "snapshot_catalog": true,
+            "file_outline": true,
+            "cors": false,
+        },
+    })))
 }
 
 async fn v1_workspace(

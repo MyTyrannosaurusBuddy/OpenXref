@@ -188,6 +188,25 @@ async fn snapshots_catalog_reports_synthetic_published_generation_and_broken_man
 }
 
 #[tokio::test]
+async fn capabilities_publish_limits_and_snapshot_identity() {
+    let f = fixture(&[("a.txt", "hello\n")]);
+    let (s, v) = get(&f.app, "/api/v1/capabilities").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["api_version"], "v1");
+    assert_eq!(v["snapshot_id"], f.snapshot);
+    assert_eq!(v["index_format"], 18);
+    assert_eq!(v["limits"]["search_limit_max"], 200);
+    assert_eq!(v["limits"]["offset_max"], 10000);
+    assert_eq!(v["limits"]["file_symbols_max"], 2000);
+    assert!(v["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e == "/api/v1/refs"));
+    assert_eq!(v["features"]["full_text"], true);
+}
+
+#[tokio::test]
 async fn health_is_snapshot_scoped_and_does_not_require_pinning() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, v) = get(&f.app, "/api/v1/health").await;
