@@ -132,5 +132,5 @@ preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `91aba8d`: binary/web; index `gen-1797218160989`, extractor 9,
-  format 18; builder matches binary.
+- Deployment `58acb9c` (binary) + `91aba8d` (web); index
+  `gen-1797218759850`, extractor 9, format 19; builder matches binary.
