@@ -1443,6 +1443,7 @@ impl Store {
             /// overlapping spans with disjoint identities must not each claim
             /// a unique resolution.
             ids: HashSet<i64>,
+            primary_id: Option<i64>,
             def: bool,
         }
         let mut keys: Vec<(u32, u32)> = defs.keys().chain(refs.keys()).copied().collect();
@@ -1490,6 +1491,7 @@ impl Store {
                         candidates_truncated: false,
                     },
                     ids: d.symbol_ids.clone(),
+                    primary_id: id,
                     def: true,
                 });
             } else if let Some(r) = refs.get(&key) {
@@ -1545,6 +1547,7 @@ impl Store {
                         candidates_truncated: r.candidates_truncated,
                     },
                     ids,
+                    primary_id: primary.map(|p| p.id),
                     def: false,
                 });
             }
@@ -1557,6 +1560,11 @@ impl Store {
             // a true ambiguity; the point query still reads the complete DB.
             for draft in &mut drafts {
                 draft.span.incomplete = true;
+                // A truncated ref can have an omitted overlapping occurrence,
+                // so it must not keep claiming a unique resolved primary.
+                if !draft.def {
+                    mark_overlap_ambiguous(&mut draft.span);
+                }
             }
         }
 
@@ -1574,7 +1582,13 @@ impl Store {
                 let disjoint = drafts[i].ids.is_empty()
                     || drafts[j].ids.is_empty()
                     || drafts[i].ids.is_disjoint(&drafts[j].ids);
-                if disjoint {
+                let primary_conflict = match (drafts[i].primary_id, drafts[j].primary_id) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => false,
+                };
+                let unresolved_overlap = drafts[i].span.status != STATUS_RESOLVED
+                    || drafts[j].span.status != STATUS_RESOLVED;
+                if disjoint || primary_conflict || unresolved_overlap {
                     mark_overlap_ambiguous(&mut drafts[i].span);
                     mark_overlap_ambiguous(&mut drafts[j].span);
                 }
@@ -3492,6 +3506,92 @@ mod tests {
             );
             assert!(!span.candidates_truncated);
         }
+    }
+
+    #[test]
+    fn overlapping_spans_with_different_primaries_are_both_ambiguous() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let x = add_symbol(&mut s, "c::x", "x", "function");
+        let y = add_symbol(&mut s, "c::y", "y", "function");
+        for (id, off) in [(x, 0), (y, 10)] {
+            s.insert_symbol_location(id, fid, off, off + 1, 1, 1, 1, 2, "definition")
+                .unwrap();
+        }
+        let r1 = s
+            .insert_ref(
+                fid,
+                0,
+                10,
+                1,
+                1,
+                1,
+                11,
+                "x",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        let r2 = s
+            .insert_ref(
+                fid,
+                5,
+                15,
+                1,
+                1,
+                1,
+                16,
+                "y",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: r1,
+                symbol_id: x,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r1,
+                symbol_id: y,
+                rank: 1,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r2,
+                symbol_id: y,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r2,
+                symbol_id: x,
+                rank: 1,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+        ])
+        .unwrap();
+        let page = s.spans_in_file(fid, 0, 2, None, 100).unwrap();
+        let refs: Vec<_> = page
+            .spans
+            .iter()
+            .filter(|span| span.role == "reference")
+            .collect();
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().all(|span| span.status == STATUS_AMBIGUOUS));
+        assert!(refs.iter().all(|span| span.symbol_id.is_none()));
     }
 
     #[test]
