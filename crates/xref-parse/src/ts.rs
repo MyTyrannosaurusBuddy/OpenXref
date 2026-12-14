@@ -664,26 +664,29 @@ fn is_c_syntax_reference(node: Node, name: &str, kind: &str) -> bool {
                 let is_callee = parent
                     .child_by_field_name("function")
                     .is_some_and(|n| n.id() == node.id());
-                return is_callee && attribute_ancestor(parent);
+                if !is_callee {
+                    return false;
+                }
+                // Only the outermost call directly inside the attribute list
+                // is an attribute name. A nested call such as
+                // `aligned(MAX_ALIGN(x))` has its own call_expression on the
+                // path and must stay a normal project reference.
+                let mut cur = parent.parent();
+                for _ in 0..6 {
+                    let Some(ancestor) = cur else { return false };
+                    match ancestor.kind() {
+                        "call_expression" => return false,
+                        "attribute_specifier" | "attribute_declaration" | "attribute" => {
+                            return true
+                        }
+                        _ => cur = ancestor.parent(),
+                    }
+                }
+                return false;
             }
             "attribute_specifier" | "attribute_declaration" => return false,
             _ => return false,
         }
-    }
-    false
-}
-
-fn attribute_ancestor(node: Node) -> bool {
-    let mut cur = node.parent();
-    for _ in 0..6 {
-        let Some(parent) = cur else { return false };
-        if matches!(
-            parent.kind(),
-            "attribute_specifier" | "attribute_declaration" | "attribute"
-        ) {
-            return true;
-        }
-        cur = parent.parent();
     }
     false
 }
@@ -1015,6 +1018,27 @@ int caller(void) { return aligned(attribute_count()) + __MY_FEATURE__; }
                 .unwrap_or_else(|| panic!("missing real ref {name}"));
             assert!(!reference.unsupported, "{name} must stay supported");
         }
+    }
+
+    #[test]
+    fn c_nested_attribute_argument_call_is_not_an_attribute_name() {
+        let src = br#"
+#define MAX_ALIGN(x) (x)
+int x __attribute__((aligned(MAX_ALIGN(16))));
+"#;
+        let pf = parse_file(Language::C, src);
+        let attribute = pf
+            .refs
+            .iter()
+            .find(|r| r.name == "aligned")
+            .expect("attribute name ref");
+        assert!(attribute.unsupported, "outer attribute name is syntax");
+        let nested = pf
+            .refs
+            .iter()
+            .find(|r| r.name == "MAX_ALIGN")
+            .expect("nested call ref");
+        assert!(!nested.unsupported, "nested call is a project reference");
     }
 
     #[test]

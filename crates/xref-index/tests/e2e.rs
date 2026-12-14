@@ -2789,11 +2789,15 @@ fn attribute_like_and_dunder_project_refs_resolve_end_to_end() {
 fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
-    write(root.path(), "defs.h", "#define ALIGNMENT 16\n");
+    write(
+        root.path(),
+        "defs.h",
+        "#define ALIGNMENT 16\n#define MAX_ALIGN(x) (x)\n",
+    );
     write(
         root.path(),
         "a.c",
-        "#include \"defs.h\"\nint x __attribute__((aligned(ALIGNMENT)));\n",
+        "#include \"defs.h\"\nint x __attribute__((aligned(MAX_ALIGN(ALIGNMENT))));\n",
     );
     build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
     let s = Searcher::open(root.path(), idx.path()).unwrap();
@@ -2822,6 +2826,14 @@ fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
         .find(|span| span.name == "aligned")
         .expect("attribute name span");
     assert_eq!(attribute.status, "unsupported");
+
+    let (nested_id, nested_line, nested_col) = ref_pos(&s, "a.c", "MAX_ALIGN");
+    let nested = s
+        .store()
+        .xref_at(nested_id, nested_line, nested_col)
+        .unwrap();
+    assert_eq!(nested.status, "resolved");
+    assert_eq!(nested.targets[0].location.as_ref().unwrap().path, "defs.h");
 
     let symbol_id: i64 = s
         .store()

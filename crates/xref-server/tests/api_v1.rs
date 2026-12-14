@@ -221,6 +221,23 @@ async fn health_is_snapshot_scoped_and_does_not_require_pinning() {
 }
 
 #[tokio::test]
+async fn refs_distinguish_unknown_symbols_from_valid_zero_reference_symbols() {
+    let f = fixture(&[("a.c", "int zero(void) { return 0; }\n")]);
+    let (s, v) = get(&f.app, "/api/v1/refs?symbol_id=999999").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["code"], "not_found");
+
+    let (s, v) = get(&f.app, "/api/v1/symbols?name=zero&role=definition").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let id = v["symbols"][0]["symbol_id"].as_i64().unwrap();
+    let (s, v) = get(&f.app, &format!("/api/v1/refs?symbol_id={id}")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["references"].as_array().unwrap().len(), 0);
+    assert_eq!(v["complete"], true);
+    assert_eq!(v["next_offset"], Value::Null);
+}
+
+#[tokio::test]
 async fn search_reports_utf16_positions() {
     // Line 2 contains CJK (1 unit each) and an emoji (2 units).
     let f = fixture(&[("a.txt", "first\n中x😀 end\n")]);

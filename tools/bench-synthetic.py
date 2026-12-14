@@ -15,25 +15,17 @@ import sys
 import time
 from pathlib import Path
 
-try:
-    import resource
-except ImportError:  # Windows
-    resource = None
-
 
 def run(cmd, cwd=None):
     started = time.perf_counter()
-    before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss if resource else 0
     proc = subprocess.run(
         cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
     elapsed = time.perf_counter() - started
-    after = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss if resource else 0
     return {
         "cmd": [str(c) for c in cmd],
         "exit": proc.returncode,
         "wall_s": round(elapsed, 4),
-        "max_rss_kb_delta": max(0, after - before) if resource else None,
         "stdout": proc.stdout,
         "stderr": proc.stderr,
     }, proc.returncode
@@ -108,6 +100,12 @@ def main():
             "files": args.files,
             "bytes": dir_bytes(corpus),
             "generator": "deterministic C files, needle every 10th file",
+            "generator_version": 1,
+        },
+        "measurement": {
+            "peak_rss": None,
+            "peak_rss_supported": False,
+            "reason": "per-process peak RSS is not measured; RUSAGE_CHILDREN is a high-water mark and cannot be differenced per phase",
         },
         "phases": {},
         "queries": [],
@@ -144,9 +142,20 @@ def main():
         }
 
     # A repeated build measures the incremental/no-op path.
-    noop_result, _ = run([binary, "index", str(corpus), "-o", str(index)])
+    noop_result, noop_code = run([binary, "index", str(corpus), "-o", str(index)])
     report["phases"]["index_noop"] = noop_result
     report["index"]["noop_bytes"] = dir_bytes(index)
+    generation_after = (index / "CURRENT").read_text().strip()
+    report["index"]["noop_generation_unchanged"] = (
+        generation_after == report["index"]["generation"]
+    )
+    if noop_code != 0 or not report["index"]["noop_generation_unchanged"]:
+        report["error"] = "no-op index failed or changed generation"
+        report_path = args.out / "report.json"
+        report_path.write_text(
+            json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        raise SystemExit(report["error"])
 
     queries = [
         ("rare_symbol", f"sym_{args.files - 1}"),
@@ -155,27 +164,51 @@ def main():
         ("path_filter", "needle file:d0000"),
         ("no_hit", "definitely_absent_token_xyz"),
     ]
+    query_failed = False
     for name, query in queries:
         result, code = run(
-            [binary, "search", query, "-i", str(index), "--json", "-l", str(args.limit)]
+            [
+                binary,
+                "search",
+                query,
+                "-i",
+                str(index),
+                "--json",
+                "-l",
+                str(args.limit),
+                "--snapshot",
+                report["index"]["generation"],
+            ]
         )
         item = {"name": name, "query": query, "exit": code, "wall_s": result["wall_s"]}
-        if code == 0:
+        if code != 0:
+            query_failed = True
+            item["stderr"] = result["stderr"][-500:]
+        else:
             payload = json.loads(result["stdout"])
+            hits = len(payload.get("hits", []))
             item.update(
                 {
-                    "hits": len(payload.get("hits", [])),
+                    "hits": hits,
                     "candidate_files": payload.get("candidate_files"),
                     "scanned_files": payload.get("scanned_files"),
                     "truncated": payload.get("truncated"),
                     "complete": payload.get("complete"),
                 }
             )
+            if name == "rare_symbol" and hits < 1:
+                query_failed = True
+                item["golden_error"] = "expected at least one hit"
+            if name == "no_hit" and hits != 0:
+                query_failed = True
+                item["golden_error"] = "expected zero hits"
         report["queries"].append(item)
 
     report_path = args.out / "report.json"
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(report_path)
+    if query_failed:
+        raise SystemExit("one or more queries failed; see report.json")
     if not args.keep:
         shutil.rmtree(corpus, ignore_errors=True)
     return 0

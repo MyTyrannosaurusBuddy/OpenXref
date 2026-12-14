@@ -565,6 +565,16 @@ test('a non-advancing refs cursor is rejected without appending', async ({ page 
   await expect(page.locator('.xref-refs-more')).toHaveCount(0)
 })
 
+test('resolved xref without the declared primary refuses to guess', async ({ page }) => {
+  await installMocks(page, {
+    xref: () => ({ ...defaultXref, primary_symbol_id: 999999 }),
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#xref')).toContainText('Primary target unavailable')
+  await expect(page.locator('#xref')).toContainText('refusing to guess')
+})
+
 test('line numbers are clickable and symbols stay visually quiet', async ({ page }) => {
   await installMocks(page)
   await openPanicFile(page)
@@ -1247,6 +1257,34 @@ test('an invalid mode in the URL falls back to full search', async ({ page }) =>
   await expect(page.locator('.hit')).toHaveCount(1)
   expect(fileRequests).toBe(0)
   await expect(page.locator('#search-mode')).toHaveValue('full')
+})
+
+test('a non-advancing search cursor is rejected without appending', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const offset = Number(url.searchParams.get('offset') ?? '0')
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits: [hit('src/stuck.c', offset === 0 ? 0 : 1, 0, `page ${offset}`)],
+        next_offset: 100,
+        complete: false,
+        truncated: false,
+        candidate_files: 1,
+        scanned_files: 1,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('stuck')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(1)
+  await page.locator('.search-more').click()
+  await expect(page.locator('.error')).toContainText('pagination is inconsistent')
+  await expect(page.locator('.hit')).toHaveCount(1)
+  await expect(page.locator('.search-more')).toHaveCount(0)
 })
 
 test('terminal search caps are shown instead of a dead Load more', async ({ page }) => {

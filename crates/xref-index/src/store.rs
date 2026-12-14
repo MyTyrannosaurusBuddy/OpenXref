@@ -601,6 +601,17 @@ impl Store {
         Ok(map)
     }
 
+    /// True when the symbol id exists in this snapshot. Used to distinguish
+    /// an unknown identity from a real symbol with zero references.
+    pub fn symbol_exists(&self, symbol_id: i64) -> Result<bool> {
+        let found: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM symbols WHERE id=?1)",
+            params![symbol_id],
+            |r| r.get(0),
+        )?;
+        Ok(found != 0)
+    }
+
     /// Repository names recorded from the `.repo` manifest, with file counts.
     /// This is repository identity only; per-repository commits are not
     /// captured yet and must be reported as unknown by callers.

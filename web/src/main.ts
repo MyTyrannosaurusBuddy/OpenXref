@@ -763,7 +763,28 @@ function highlightRange(
   return fragment
 }
 
+function searchPageCursor(page: SearchPage): { next: number | null; complete: boolean } {
+  if (page.kind === 'full') {
+    return { next: page.res.next_offset, complete: page.res.complete }
+  }
+  return { next: page.res.next_offset, complete: page.res.complete }
+}
+
 function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
+  const cursor = searchPageCursor(page)
+  const offset = append ? searchOffset : 0
+  if (
+    (cursor.next != null &&
+      (!Number.isSafeInteger(cursor.next) || cursor.next <= offset)) ||
+    (cursor.complete && cursor.next != null)
+  ) {
+    resultsEl.querySelector('.search-more')?.remove()
+    if (!append) resultsEl.replaceChildren()
+    resultsEl.appendChild(
+      el('div', 'error', 'Search pagination is inconsistent; keeping the results already shown.'),
+    )
+    return
+  }
   if (!append) resultsEl.replaceChildren()
   if (page.kind === 'full') {
     renderFullResults(page.res, append)
@@ -1305,7 +1326,7 @@ async function openFile(
         from: 0,
         to: view.state.doc.length,
         insert: res.lines
-          .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+          .map((line) => line.replace(/\r+$/, ''))
           .join('\n'),
       },
       effects: langCompartment.reconfigure(langExt(res.lang)),
@@ -1433,6 +1454,7 @@ function renderDefinitionHead(target: Target, title: string, detail: number) {
 }
 
 function renderDefinitionChoices(target: Target, title: string, detail: number) {
+  if (detail !== detailEpoch) return
   xrefEl.replaceChildren()
   xrefEl.scrollTop = 0
   const head = el('div', 'xref-def')
@@ -1531,19 +1553,10 @@ async function navigateToTarget(target: Target, title: string, detail: number) {
     return
   }
   const loc = target.definition
-  const rel1 = loc.start_line - currentStartLine + 1
-  if (
-    currentPath === loc.path &&
-    rel1 >= 1 &&
-    rel1 <= view.state.doc.lines
-  ) {
+  if (currentPath === loc.path && inCommittedWindow(loc.path, loc.start_line)) {
+    if (!selectCommitted(loc.path, loc.start_line, loc.start_character)) return
     clearXref()
     renderDefinitionHead(target, title, detail)
-    scrollToAbsolute(loc.start_line)
-    recordState(
-      { path: loc.path, line: loc.start_line + 1, char: loc.start_character + 1 },
-      'push',
-    )
     void loadRefs(target.symbol_id, title, detail)
     return
   }
@@ -1603,6 +1616,8 @@ function renderXref(res: XrefResponse, detail: number) {
         } else if (t.location) {
           void navigateToDeclaration(t, label, detail)
         } else {
+          if (detail !== detailEpoch) return
+          xrefEl.replaceChildren()
           void loadRefs(t.symbol_id, label, detail)
         }
       }
@@ -1612,9 +1627,19 @@ function renderXref(res: XrefResponse, detail: number) {
     return
   }
 
-  const t =
-    res.targets.find((candidate) => candidate.symbol_id === res.primary_symbol_id) ??
-    res.targets[0]
+  const t = res.targets.find((candidate) => candidate.symbol_id === res.primary_symbol_id)
+  if (!t) {
+    head.appendChild(el('div', 'xref-title', 'Primary target unavailable'))
+    head.appendChild(
+      el(
+        'div',
+        'xref-empty',
+        'The backend did not return the declared primary target; refusing to guess from display order.',
+      ),
+    )
+    xrefEl.appendChild(head)
+    return
+  }
   if ((t.definitions?.length ?? 0) > 1) {
     renderDefinitionChoices(t, `${t.kind} ${t.name}`, detail)
     return

@@ -70,21 +70,31 @@ pub struct AppState {
     workers: usize,
     active_jobs: Arc<AtomicUsize>,
     queue_timeout: Duration,
+    cors_enabled: bool,
 }
 
 type Shared = Arc<AppState>;
 
 impl AppState {
-    pub fn new(pool: Arc<SearcherPool>, workers: usize) -> Arc<Self> {
-        let queue_timeout_ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(10_000)
-            .clamp(1, 300_000);
-        Self::with_timeout(pool, workers, Duration::from_millis(queue_timeout_ms))
+    #[cfg(test)]
+    fn with_timeout(pool: Arc<SearcherPool>, workers: usize, queue_timeout: Duration) -> Arc<Self> {
+        Self::with_options(pool, workers, Some(queue_timeout), false)
     }
 
-    fn with_timeout(pool: Arc<SearcherPool>, workers: usize, queue_timeout: Duration) -> Arc<Self> {
+    fn with_options(
+        pool: Arc<SearcherPool>,
+        workers: usize,
+        queue_timeout: Option<Duration>,
+        cors_enabled: bool,
+    ) -> Arc<Self> {
+        let queue_timeout = queue_timeout.unwrap_or_else(|| {
+            let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(10_000)
+                .clamp(1, 300_000);
+            Duration::from_millis(ms)
+        });
         let workers = workers.clamp(1, MAX_WORKERS).min(pool.workers().max(1));
         Arc::new(Self {
             pool,
@@ -92,6 +102,7 @@ impl AppState {
             workers,
             active_jobs: Arc::new(AtomicUsize::new(0)),
             queue_timeout,
+            cors_enabled,
         })
     }
 }
@@ -167,7 +178,7 @@ pub fn router_with_workers(
     cors_origins: Vec<String>,
 ) -> Router {
     let workers = effective_workers(workers, pool.workers());
-    let state = AppState::new(pool, workers);
+    let state = AppState::with_options(pool, workers, None, !cors_origins.is_empty());
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
         .route("/api/v1/file", get(v1_file))
@@ -969,6 +980,12 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, 1000);
     let offset = paged_offset(p.offset)?;
+    if !searcher.store().symbol_exists(p.symbol_id)? {
+        return Err(ApiError::not_found(format!(
+            "symbol {} does not exist in this snapshot",
+            p.symbol_id
+        )));
+    }
     // Bounded in SQL: read limit+1 rows to know whether more remain.
     let page = searcher.store().refs_for_symbol_page_with_origin(
         p.symbol_id,
@@ -1057,7 +1074,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "workspace_catalog": true,
             "snapshot_catalog": true,
             "file_outline": true,
-            "cors": false,
+            "cors": st.cors_enabled,
         },
     })))
 }
