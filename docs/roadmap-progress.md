@@ -24,18 +24,19 @@ slices.
 
 ## Delivered first slices
 
-### #32 (commit pending)
+### #32 (commit `f63d6ec`)
 
 - `tools/bench-synthetic.py` generates deterministic 1k/10k/100k/1M-scale
   corpora, runs full + no-op incremental indexing and JSON CLI queries, and
   records tool/build/index identity, bytes, timings and hit/candidate counts.
 - `docs/bench-synthetic.md` records 1k and 10k baselines with explicit
-  "synthetic, not AOSP" limits.
+  "synthetic, not AOSP" limits: 10k files full index 5.06s, no-op 0.20s,
+  29.0MB index, CLI query 0.046-0.053s.
 
 Not yet delivered: fixed real multi-repo checkouts, 100k/1M runs, mixed
 concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 
-### #46 (commit pending)
+### #46 (commit `f63d6ec`, CI green on `fc01b3d`)
 
 - `.github/workflows/ci.yml`: SHA-bound Linux/Windows/macOS rustfmt + clippy
   (`-D warnings`) + tests; Linux web build-base + Playwright; Tomcat proxy
@@ -43,6 +44,9 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 - `.github/workflows/release.yml`: tag-triggered Linux/Windows/macOS binary +
   root web bundle packages with SHA256SUMS.
 - Local Playwright config uses bundled Chromium under CI.
+- First CI run caught and fixed a Linux-only fixture bug (`files.doc_id`
+  uniqueness) and two CI geometry/flake assumptions; run `49201729409` is
+  green across ubuntu/windows/macos rust, web and proxy jobs.
 
 Not yet delivered: first real CI run, compatibility/upgrade matrix, LICENSE
 verification and published release notes.
