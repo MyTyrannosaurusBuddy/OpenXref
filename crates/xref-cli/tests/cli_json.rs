@@ -62,6 +62,75 @@ async fn cli_json_search_is_field_equal_to_http() {
     let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(cli["snapshot_id"], snapshot);
     assert_eq!(cli, http, "CLI and HTTP JSON must be field-equal");
+    assert_eq!(http["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(http["next_offset"], Value::Null);
+    assert_eq!(http["complete"], true);
+}
+
+#[tokio::test]
+async fn cli_json_pages_are_field_equal_to_http_and_do_not_repeat() {
+    let (_root, idx, snapshot) = fixture();
+    let cli = |offset: usize| {
+        let out = Command::new(env!("CARGO_BIN_EXE_xref"))
+            .args([
+                "search",
+                "needle",
+                "-i",
+                idx.path().to_str().unwrap(),
+                "--json",
+                "--limit",
+                "1",
+                "--offset",
+                &offset.to_string(),
+                "--snapshot",
+                &snapshot,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let pool = SearcherPool::open(idx.path(), 1).unwrap();
+    let app = xref_server::router(pool, None);
+    let http = |offset: usize| {
+        let app = app.clone();
+        let snapshot = snapshot.clone();
+        async move {
+            let uri =
+                format!("/api/v1/search?q=needle&limit=1&offset={offset}&snapshot_id={snapshot}");
+            let response = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+
+    let first_cli = cli(0);
+    let first_http = http(0).await;
+    assert_eq!(first_cli, first_http);
+    let first = &first_cli["hits"][0];
+    assert_eq!(first["start_line"], 1);
+    assert_eq!(first["start_character"], 6, "// + space + emoji(2) + space");
+    assert_eq!(first_cli["next_offset"], 1);
+    assert_eq!(first_cli["complete"], false);
+
+    let last_cli = cli(1);
+    let last_http = http(1).await;
+    assert_eq!(last_cli, last_http);
+    let last = &last_cli["hits"][0];
+    assert_eq!(last["start_line"], 2);
+    assert_eq!(last["start_character"], 0);
+    assert_eq!(last_cli["next_offset"], Value::Null);
+    assert_eq!(last_cli["complete"], true);
+    assert_ne!(
+        (
+            first["start_line"].clone(),
+            first["start_character"].clone()
+        ),
+        (last["start_line"].clone(), last["start_character"].clone())
+    );
 }
 
 #[test]

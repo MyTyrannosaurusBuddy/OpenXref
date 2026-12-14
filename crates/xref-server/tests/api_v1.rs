@@ -130,7 +130,10 @@ async fn snapshots_lists_the_loaded_generation_without_switching_to_it() {
 }
 
 #[tokio::test]
-async fn snapshots_catalog_handles_a_loaded_generation_and_a_newer_published_one() {
+async fn snapshots_catalog_reports_synthetic_published_generation_and_broken_manifest() {
+    // B is a synthetic catalog state (copied manifest + hand-written CURRENT),
+    // not a real second build/publish. Real multi-generation build/read is
+    // covered by the index e2e tests.
     let f = fixture(&[("a.txt", "hello\n")]);
     let idx = f._idx.path();
     let gen_a = f.snapshot.clone();
