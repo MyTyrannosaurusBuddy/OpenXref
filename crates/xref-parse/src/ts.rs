@@ -90,7 +90,10 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         }
 
         if is_def {
-            let scope = scope_path(node, source, lang);
+            let mut scope = scope_path(node, source, lang);
+            if is_type_forward_declaration(node) && in_function_prototype(node) {
+                scope.push(format!("<prototype@{}>", node.start_byte()));
+            }
             let (sym_kind, declaration) = if is_function_declaration(node, lang) {
                 (SymbolKind::Function, true)
             } else if is_type_forward_declaration(node) {
@@ -472,9 +475,24 @@ fn signature_of(node: Node, source: &[u8]) -> Option<String> {
 
 /// A C/C++ `declaration` whose declarator is a function declarator is a
 /// function *declaration* (no body), not a variable.
+fn in_function_prototype(node: Node) -> bool {
+    let mut cur = node.parent();
+    let mut saw_parameter_list = false;
+    while let Some(parent) = cur {
+        match parent.kind() {
+            "parameter_list" => saw_parameter_list = true,
+            "function_definition" => return false,
+            "translation_unit" => return saw_parameter_list,
+            _ => {}
+        }
+        cur = parent.parent();
+    }
+    false
+}
+
 fn is_type_forward_declaration(node: Node) -> bool {
     match node.kind() {
-        "struct_specifier" | "union_specifier" => node
+        "struct_specifier" | "union_specifier" | "class_specifier" => node
             .child_by_field_name("body")
             .is_none_or(|body| body.kind() != "field_declaration_list"),
         "enum_specifier" => node

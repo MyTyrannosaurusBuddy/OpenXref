@@ -2786,6 +2786,26 @@ fn attribute_like_and_dunder_project_refs_resolve_end_to_end() {
 }
 
 #[test]
+fn prototype_scope_tag_does_not_merge_into_a_file_scope_definition() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "api.h", "void inspect(struct Packet *p);\n");
+    write(
+        root.path(),
+        "impl.c",
+        "#include \"api.h\"\nstruct Packet { int n; };\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows = s.store().search_symbols("Packet", 10, None).unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "prototype-local tag and file-scope tag must stay distinct: {rows:?}"
+    );
+}
+
+#[test]
 fn forward_struct_declaration_merges_into_the_source_definition() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

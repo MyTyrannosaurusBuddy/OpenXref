@@ -1444,6 +1444,8 @@ impl Store {
             /// a unique resolution.
             ids: HashSet<i64>,
             primary_id: Option<i64>,
+            /// Status before the overlap sweep mutates display summaries.
+            orig_status: String,
             def: bool,
         }
         let mut keys: Vec<(u32, u32)> = defs.keys().chain(refs.keys()).copied().collect();
@@ -1492,6 +1494,11 @@ impl Store {
                     },
                     ids: d.symbol_ids.clone(),
                     primary_id: id,
+                    orig_status: if single {
+                        STATUS_RESOLVED.to_string()
+                    } else {
+                        STATUS_AMBIGUOUS.to_string()
+                    },
                     def: true,
                 });
             } else if let Some(r) = refs.get(&key) {
@@ -1548,6 +1555,7 @@ impl Store {
                     },
                     ids,
                     primary_id: primary.map(|p| p.id),
+                    orig_status: status.to_string(),
                     def: false,
                 });
             }
@@ -1560,11 +1568,6 @@ impl Store {
             // a true ambiguity; the point query still reads the complete DB.
             for draft in &mut drafts {
                 draft.span.incomplete = true;
-                // A truncated ref can have an omitted overlapping occurrence,
-                // so it must not keep claiming a unique resolved primary.
-                if !draft.def {
-                    mark_overlap_ambiguous(&mut draft.span);
-                }
             }
         }
 
@@ -1586,8 +1589,8 @@ impl Store {
                     (Some(a), Some(b)) => a != b,
                     _ => false,
                 };
-                let unresolved_overlap = drafts[i].span.status != STATUS_RESOLVED
-                    || drafts[j].span.status != STATUS_RESOLVED;
+                let unresolved_overlap = drafts[i].orig_status != STATUS_RESOLVED
+                    || drafts[j].orig_status != STATUS_RESOLVED;
                 if disjoint || primary_conflict || unresolved_overlap {
                     mark_overlap_ambiguous(&mut drafts[i].span);
                     mark_overlap_ambiguous(&mut drafts[j].span);
@@ -3592,6 +3595,62 @@ mod tests {
         assert_eq!(refs.len(), 2);
         assert!(refs.iter().all(|span| span.status == STATUS_AMBIGUOUS));
         assert!(refs.iter().all(|span| span.symbol_id.is_none()));
+    }
+
+    #[test]
+    fn overlap_ambiguity_does_not_propagate_through_already_downgraded_spans() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        let refs = [(0u32, 5u32, a, b), (4, 9, b, a), (8, 13, b, a)];
+        for (start, end, primary, secondary) in refs {
+            let id = s
+                .insert_ref(
+                    fid,
+                    start,
+                    end,
+                    1,
+                    start + 1,
+                    1,
+                    end + 1,
+                    "x",
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            s.apply_resolutions(&[
+                Resolution {
+                    ref_id: id,
+                    symbol_id: primary,
+                    rank: 0,
+                    status: STATUS_RESOLVED,
+                    candidate_count: Some(2),
+                    truncated: false,
+                },
+                Resolution {
+                    ref_id: id,
+                    symbol_id: secondary,
+                    rank: 1,
+                    status: STATUS_RESOLVED,
+                    candidate_count: Some(2),
+                    truncated: false,
+                },
+            ])
+            .unwrap();
+        }
+        let page = s.spans_in_file(fid, 0, 2, None, 100).unwrap();
+        let spans: Vec<_> = page
+            .spans
+            .iter()
+            .filter(|span| span.role == "reference")
+            .collect();
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].status, STATUS_AMBIGUOUS);
+        assert_eq!(spans[1].status, STATUS_AMBIGUOUS);
+        assert_eq!(spans[2].status, STATUS_RESOLVED);
+        assert_eq!(spans[2].symbol_id, Some(b));
     }
 
     #[test]
