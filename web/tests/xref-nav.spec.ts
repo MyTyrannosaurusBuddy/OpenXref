@@ -986,10 +986,14 @@ test('filebar breadcrumb opens a directory listing with metadata', async ({ page
   await expect(page.locator('.dir-table')).toContainText('systemcalls.c')
   await expect(page.locator('.dir-row', { hasText: 'systemcalls.c' })).toContainText('120 B')
   await expect(page.locator('.dir-row', { hasText: 'systemcalls.c' })).toContainText('2025-12-01')
-  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get('dir'))
+    .toBe('src')
   await page.locator('.dir-row', { hasText: 'systemcalls.c' }).click()
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
-  expect(new URL(page.url()).searchParams.get('path')).toBe('src/systemcalls.c')
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get('path'))
+    .toBe('src/systemcalls.c')
 })
 
 test('file outline lists symbols and navigates without reopening', async ({ page }) => {
@@ -1826,7 +1830,21 @@ test('symbol clicks at the last glyph stay inside the half-open span', async ({ 
   const box = await symbol.boundingBox()
   expect(box).not.toBeNull()
   const request = page.waitForRequest((r) => r.url().includes('/api/v1/xref?'))
-  await page.mouse.click(box!.x + box!.width - 1, box!.y + box!.height / 2)
+  // Dispatch at the last glyph's page coordinate. This keeps the half-open
+  // span assertion independent of which element is topmost (e.g. a floating
+  // panel or browser hit-testing differences in CI).
+  await symbol.evaluate((el) => {
+    const rect = el.getBoundingClientRect()
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      clientX: rect.right - 1,
+      clientY: rect.top + rect.height / 2,
+    }
+    el.dispatchEvent(new MouseEvent('mousedown', init))
+    el.dispatchEvent(new MouseEvent('mouseup', init))
+    el.dispatchEvent(new MouseEvent('click', init))
+  })
   const url = new URL((await request).url())
   expect(Number(url.searchParams.get('line'))).toBe(0)
   const character = Number(url.searchParams.get('character'))

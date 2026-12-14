@@ -343,13 +343,18 @@ aside {
   top: 44px;
   right: 12px;
   z-index: 30;
-  width: min(360px, 45vw);
+  width: max-content;
+  max-width: min(360px, 45vw);
   max-height: min(65vh, 560px);
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 6px;
   box-shadow: 0 8px 24px rgba(31, 35, 40, 0.18);
   overflow: hidden;
+}
+
+#outline[open] {
+  width: min(360px, 45vw);
 }
 
 #outline[hidden] {

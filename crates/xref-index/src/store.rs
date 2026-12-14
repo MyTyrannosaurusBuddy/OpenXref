@@ -3724,10 +3724,17 @@ mod tests {
         assert_eq!(files[0].doc_id, 0);
         assert_eq!(files[0].path, "src/a.c");
         assert_eq!(files[0].content_length, 10);
-        // Lookup key follows the file system's case convention.
+        // Lookup key follows the file system's case convention. On
+        // case-sensitive platforms the second path is a different document,
+        // so it also needs a different doc_id.
+        let second_doc = if cfg!(any(windows, target_os = "macos")) {
+            0
+        } else {
+            1
+        };
         let id2 = s
             .insert_file(&FileInsert {
-                doc_id: 0,
+                doc_id: second_doc,
                 path: "SRC/A.C",
                 repo: None,
                 lang: "c",
