@@ -1710,7 +1710,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         `/api/v1/refs?symbol_id=${symbolId}&limit=200&offset=${offset}` +
           (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
       )
-      if (detail !== detailEpoch) return
+      if (detail !== detailEpoch || !box.isConnected) return
       const next = res.next_offset
       if (
         (next != null && (!Number.isSafeInteger(next) || next <= offset)) ||
@@ -1758,7 +1758,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       }
       if (next != null) offset = next
     } catch (e) {
-      if (detail === detailEpoch) {
+      if (detail === detailEpoch && box.isConnected) {
         if (isSnapshotError(e)) {
           showSnapshotError(e)
           return

@@ -178,7 +178,19 @@ pub fn router_with_workers(
     cors_origins: Vec<String>,
 ) -> Router {
     let workers = effective_workers(workers, pool.workers());
-    let state = AppState::with_options(pool, workers, None, !cors_origins.is_empty());
+    let valid_origins: Vec<axum::http::HeaderValue> = cors_origins
+        .iter()
+        .filter_map(|o| {
+            let uri: axum::http::Uri = o.parse().ok()?;
+            if !matches!(uri.scheme_str(), Some("http") | Some("https"))
+                || uri.authority().is_none()
+            {
+                return None;
+            }
+            o.parse().ok()
+        })
+        .collect();
+    let state = AppState::with_options(pool, workers, None, !valid_origins.is_empty());
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
         .route("/api/v1/file", get(v1_file))
@@ -198,16 +210,12 @@ pub fn router_with_workers(
 
     let mut api = v1.with_state(state);
     // CORS is off by default; only explicitly allowlisted origins are served.
-    if !cors_origins.is_empty() {
-        let origins: Vec<axum::http::HeaderValue> =
-            cors_origins.iter().filter_map(|o| o.parse().ok()).collect();
-        if !origins.is_empty() {
-            api = api.layer(
-                CorsLayer::new()
-                    .allow_origin(AllowOrigin::list(origins))
-                    .allow_methods([axum::http::Method::GET]),
-            );
-        }
+    if !valid_origins.is_empty() {
+        api = api.layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(valid_origins))
+                .allow_methods([axum::http::Method::GET]),
+        );
     }
     match static_dir {
         Some(dir) => {

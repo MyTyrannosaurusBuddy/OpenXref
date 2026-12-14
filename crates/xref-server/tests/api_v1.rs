@@ -1034,6 +1034,8 @@ async fn cors_is_off_by_default_and_explicitly_allowlisted() {
 
     let f = fixture(&[("a.txt", "x\n")]);
     assert_eq!(origin_header(&f.app, "http://any.example").await, None);
+    let (_, caps) = get(&f.app, "/api/v1/capabilities").await;
+    assert_eq!(caps["features"]["cors"], false);
 
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
@@ -1049,6 +1051,17 @@ async fn cors_is_off_by_default_and_explicitly_allowlisted() {
         Some("http://trusted.example")
     );
     assert_eq!(origin_header(&app, "http://evil.example").await, None);
+    let (_, caps) = get(&app, "/api/v1/capabilities").await;
+    assert_eq!(caps["features"]["cors"], true);
+
+    let pool = SearcherPool::open(idx.path(), 1).unwrap();
+    let invalid = xref_server::router_with_workers(pool, None, 1, vec!["not a url".to_string()]);
+    assert_eq!(origin_header(&invalid, "http://any.example").await, None);
+    let (_, caps) = get(&invalid, "/api/v1/capabilities").await;
+    assert_eq!(
+        caps["features"]["cors"], false,
+        "invalid-only allowlist must not claim CORS"
+    );
 }
 
 #[tokio::test]

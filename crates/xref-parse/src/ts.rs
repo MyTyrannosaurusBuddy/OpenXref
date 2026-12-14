@@ -645,15 +645,13 @@ fn is_c_syntax_reference(node: Node, name: &str, kind: &str) -> bool {
                 return parent.child(0).is_some_and(|n| n.id() == node.id());
             }
             "argument_list" => {
-                // Direct identifiers in the outer attribute list are names;
-                // identifiers in a nested call's argument list are values.
+                // Direct identifiers in the outer GNU attribute list are
+                // names. Standard `[[name(args)]]` arguments live inside an
+                // `attribute` argument_list, so they must stay normal refs.
                 if parent.parent().is_some_and(|p| {
                     matches!(
                         p.kind(),
-                        "attribute_specifier"
-                            | "attribute_declaration"
-                            | "attribute"
-                            | "ms_declspec_modifier"
+                        "attribute_specifier" | "attribute_declaration" | "ms_declspec_modifier"
                     )
                 }) {
                     return true;
@@ -667,18 +665,16 @@ fn is_c_syntax_reference(node: Node, name: &str, kind: &str) -> bool {
                 if !is_callee {
                     return false;
                 }
-                // Only the outermost call directly inside the attribute list
-                // is an attribute name. A nested call such as
-                // `aligned(MAX_ALIGN(x))` has its own call_expression on the
-                // path and must stay a normal project reference.
+                // Only the outermost call directly inside the GNU attribute
+                // list is an attribute name. A standard `[[...]]` attribute
+                // has its name/prefix as fields; any call in its argument_list
+                // is a normal project expression.
                 let mut cur = parent.parent();
                 for _ in 0..6 {
                     let Some(ancestor) = cur else { return false };
                     match ancestor.kind() {
-                        "call_expression" => return false,
-                        "attribute_specifier" | "attribute_declaration" | "attribute" => {
-                            return true
-                        }
+                        "call_expression" | "attribute" => return false,
+                        "attribute_specifier" | "attribute_declaration" => return true,
                         _ => cur = ancestor.parent(),
                     }
                 }
@@ -1039,6 +1035,34 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
             .find(|r| r.name == "MAX_ALIGN")
             .expect("nested call ref");
         assert!(!nested.unsupported, "nested call is a project reference");
+    }
+
+    #[test]
+    fn cpp_standard_attribute_arguments_are_normal_references() {
+        let src = br#"
+#define ALIGNMENT 16
+#define MAX_ALIGN(x) (x)
+[[gnu::aligned(MAX_ALIGN(ALIGNMENT))]] int a;
+[[gnu::aligned(ALIGNMENT)]] int b;
+"#;
+        let pf = parse_file(Language::Cpp, src);
+        for name in ["MAX_ALIGN", "ALIGNMENT"] {
+            let reference = pf
+                .refs
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("missing standard attribute argument ref {name}"));
+            assert!(
+                !reference.unsupported,
+                "standard attribute argument must be a normal ref: {name}"
+            );
+        }
+        let attribute = pf
+            .refs
+            .iter()
+            .find(|r| r.name == "aligned")
+            .expect("attribute name ref");
+        assert!(attribute.unsupported, "aligned is an attribute name");
     }
 
     #[test]
