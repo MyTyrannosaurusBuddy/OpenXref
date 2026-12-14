@@ -1508,9 +1508,13 @@ name = "xref-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
+ "http-body-util",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tower",
  "xref-core",
  "xref-index",
  "xref-parse",

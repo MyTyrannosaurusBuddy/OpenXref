@@ -551,6 +551,7 @@ test('a non-advancing refs cursor is rejected without appending', async ({ page 
   await expect(page.locator('.xref-refs .error')).toContainText('pagination is inconsistent')
   await expect(page.locator('.xref-ref')).toHaveCount(200)
   await expect(page.locator('.xref-refs-retry')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
 })
 
 test('line numbers are clickable and symbols stay visually quiet', async ({ page }) => {

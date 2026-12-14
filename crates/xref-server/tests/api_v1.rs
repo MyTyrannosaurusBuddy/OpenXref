@@ -130,6 +130,61 @@ async fn snapshots_lists_the_loaded_generation_without_switching_to_it() {
 }
 
 #[tokio::test]
+async fn snapshots_catalog_handles_a_loaded_generation_and_a_newer_published_one() {
+    let f = fixture(&[("a.txt", "hello\n")]);
+    let idx = f._idx.path();
+    let gen_a = f.snapshot.clone();
+    let gen_b = "gen-test-newer";
+    let dir_b = idx.join("generations").join(gen_b);
+    fs::create_dir_all(&dir_b).unwrap();
+    let manifest_a: Value = serde_json::from_slice(
+        &fs::read(idx.join("generations").join(&gen_a).join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let mut manifest_b = manifest_a.clone();
+    manifest_b["generation"] = Value::String(gen_b.to_string());
+    manifest_b["created_ms"] = Value::from(manifest_a["created_ms"].as_i64().unwrap() + 1);
+    fs::write(
+        dir_b.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest_b).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(idx.join("generations").join("gen-broken")).unwrap();
+    fs::write(
+        idx.join("generations")
+            .join("gen-broken")
+            .join("manifest.json"),
+        b"{not json",
+    )
+    .unwrap();
+    fs::write(idx.join("CURRENT"), format!("{gen_b}\n")).unwrap();
+
+    let (s, v) = get(&f.app, "/api/v1/snapshots").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["loaded_generation"], gen_a);
+    assert_eq!(v["current_generation"], gen_b);
+    assert_eq!(v["current_known"], true);
+    assert_eq!(
+        v["catalog_complete"], false,
+        "broken manifest must be visible"
+    );
+    let snaps = v["snapshots"].as_array().unwrap();
+    assert!(snaps
+        .iter()
+        .any(|x| x["generation"] == gen_a && x["loaded"] == true && x["current"] == false));
+    assert!(snaps
+        .iter()
+        .any(|x| x["generation"] == gen_b && x["current"] == true && x["loaded"] == false));
+    assert!(!snaps.iter().any(|x| x["generation"] == "gen-broken"));
+
+    fs::remove_file(idx.join("CURRENT")).unwrap();
+    let (s, v) = get(&f.app, "/api/v1/snapshots").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["current_known"], false);
+    assert_eq!(v["loaded_generation"], gen_a);
+}
+
+#[tokio::test]
 async fn health_is_snapshot_scoped_and_does_not_require_pinning() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, v) = get(&f.app, "/api/v1/health").await;

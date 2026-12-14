@@ -1692,6 +1692,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         (res.complete && next != null)
       ) {
         box.querySelector('.loading')?.remove()
+        oldMore?.remove()
         showError(
           'Reference pagination is inconsistent; keeping the results already shown.',
           false,
