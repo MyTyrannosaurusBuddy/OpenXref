@@ -11,6 +11,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,10 @@ use xref_parse::ParsedFile;
 pub const FACTS_SCHEMA_VERSION: u32 = 2;
 /// Bump when extraction rules (queries, classification, scopes) change.
 pub const EXTRACTOR_VERSION: u32 = 9;
+
+/// Makes temporary names unique even when the system clock has coarse
+/// resolution and several writers share a nanosecond.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -86,12 +91,13 @@ impl FactsCache {
             facts: facts.clone(),
         };
         let tmp = dir.join(format!(
-            ".{key}.{}.{}.tmp",
+            ".{key}.{}.{}.{}.tmp",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
-                .unwrap_or(0)
+                .unwrap_or(0),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         fs::write(&tmp, serde_json::to_vec(&entry)?)?;
         fs::rename(&tmp, &path).with_context(|| format!("publish {}", path.display()))?;
