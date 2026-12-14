@@ -2786,6 +2786,34 @@ fn attribute_like_and_dunder_project_refs_resolve_end_to_end() {
 }
 
 #[test]
+fn forward_struct_declaration_merges_into_the_source_definition() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "UNDTypes.h",
+        "typedef struct UNDReply *UNDReplyRef;\n",
+    );
+    write(
+        root.path(),
+        "impl.c",
+        "#include \"UNDTypes.h\"\nstruct UNDReply { int x; };\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let header_id = s.store().file_by_path("UNDTypes.h").unwrap().unwrap().id;
+    let x = s.store().xref_at(header_id, 1, 16).unwrap();
+    assert_eq!(x.status, "resolved", "{x:?}");
+    let definition = s
+        .store()
+        .definition_for_symbol(x.targets[0].symbol_id, None)
+        .unwrap()
+        .expect("definition");
+    assert_eq!(definition.path, "impl.c");
+    assert_eq!(definition.line, 2);
+}
+
+#[test]
 fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

@@ -93,6 +93,8 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             let scope = scope_path(node, source, lang);
             let (sym_kind, declaration) = if is_function_declaration(node, lang) {
                 (SymbolKind::Function, true)
+            } else if is_type_forward_declaration(node) {
+                (symbol_kind(&kind), true)
             } else {
                 (symbol_kind(&kind), false)
             };
@@ -470,6 +472,18 @@ fn signature_of(node: Node, source: &[u8]) -> Option<String> {
 
 /// A C/C++ `declaration` whose declarator is a function declarator is a
 /// function *declaration* (no body), not a variable.
+fn is_type_forward_declaration(node: Node) -> bool {
+    match node.kind() {
+        "struct_specifier" | "union_specifier" => node
+            .child_by_field_name("body")
+            .is_none_or(|body| body.kind() != "field_declaration_list"),
+        "enum_specifier" => node
+            .child_by_field_name("body")
+            .is_none_or(|body| body.kind() != "enumerator_list"),
+        _ => false,
+    }
+}
+
 fn is_function_declaration(node: Node, lang: Language) -> bool {
     match node.kind() {
         "declaration" => {
@@ -1063,6 +1077,24 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
             .find(|r| r.name == "aligned")
             .expect("attribute name ref");
         assert!(attribute.unsupported, "aligned is an attribute name");
+    }
+
+    #[test]
+    fn c_forward_struct_declaration_is_not_a_definition() {
+        let src = b"typedef struct UNDReply *UNDReplyRef;\nstruct UNDReply { int x; };\n";
+        let pf = parse_file(Language::C, src);
+        let forward = pf
+            .symbols
+            .iter()
+            .find(|s| s.name == "UNDReply" && s.pos.line == 1)
+            .expect("forward declaration symbol");
+        assert!(forward.declaration);
+        let definition = pf
+            .symbols
+            .iter()
+            .find(|s| s.name == "UNDReply" && s.pos.line == 2)
+            .expect("definition symbol");
+        assert!(!definition.declaration);
     }
 
     #[test]

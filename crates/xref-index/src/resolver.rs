@@ -665,7 +665,12 @@ fn collect_compatible(
             if d.lang == decl.lang
                 && d.scope == decl.scope
                 && d.internal_linkage == decl.internal_linkage
-                && params_compatible(decl.params.as_deref(), d.params.as_deref())
+                && (match decl.kind.as_str() {
+                    "function" | "method" | "constructor" => {
+                        params_compatible(decl.params.as_deref(), d.params.as_deref())
+                    }
+                    _ => true,
+                })
             {
                 compatible.insert(*did);
                 if compatible.len() > 1 {
