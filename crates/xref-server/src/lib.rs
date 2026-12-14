@@ -716,8 +716,13 @@ fn v1_include_in(searcher: &Searcher, p: V1Include) -> Result<Json<Value>, ApiEr
             })));
         }
     }
-    let resolution =
-        xref_index::resolver::resolve_include_paths(searcher.store(), meta.id, &p.target, quoted)?;
+    let resolution = xref_index::resolver::resolve_include_paths(
+        searcher.store(),
+        meta.id,
+        &p.target,
+        quoted,
+        Some(&meta.lang),
+    )?;
     let targets: Vec<Value> = resolution
         .paths
         .iter()

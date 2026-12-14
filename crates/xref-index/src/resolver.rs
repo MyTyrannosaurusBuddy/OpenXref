@@ -164,7 +164,7 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             Some(p) => p,
             None => continue,
         };
-        let targets = resolve_include_target(target, *quoted, from_path, &include_index);
+        let targets = resolve_include_target(target, *quoted, from_path, &include_index, None);
         include_map.entry(*file_id).or_default().extend(targets);
     }
 
@@ -723,6 +723,7 @@ pub fn resolve_include_paths(
     file_id: i64,
     target: &str,
     quoted: bool,
+    lang: Option<&str>,
 ) -> Result<IncludeResolution> {
     let index = store.include_index()?;
     let Some(from_path) = index.path(file_id) else {
@@ -731,7 +732,7 @@ pub fn resolve_include_paths(
             truncated: false,
         });
     };
-    let ids = resolve_include_target(target, quoted, from_path, index);
+    let ids = resolve_include_target(target, quoted, from_path, index, lang);
     let mut out: Vec<String> = ids
         .into_iter()
         .filter_map(|id| index.path(id).map(str::to_string))
@@ -751,6 +752,7 @@ fn resolve_include_target(
     quoted: bool,
     from_path: &str,
     index: &IncludePathIndex,
+    lang: Option<&str>,
 ) -> Vec<i64> {
     let mut out = Vec::new();
     // Preserve case: on Linux Foo.h and foo.h are different snapshot files.
@@ -833,7 +835,7 @@ fn resolve_include_target(
     if out.is_empty()
         && target.contains('.')
         && !target.contains('/')
-        && !is_known_file_target(&target)
+        && (matches!(lang, Some("java") | Some("kotlin")) || !is_known_file_target(&target))
     {
         let as_path = target.replace('.', "/");
         let leaf = target.rsplit('.').next().unwrap_or(&target);
@@ -1239,11 +1241,11 @@ mod tests {
         // Build the shared index once, then measure warm lookups. The
         // qualified target must be bounded by the `port.h` basename bucket,
         // not a scan of all 2002 paths.
-        let first = resolve_include_paths(&s, main, "mach/port.h", false).unwrap();
+        let first = resolve_include_paths(&s, main, "mach/port.h", false, None).unwrap();
         assert_eq!(first.paths, vec!["osfmk/mach/port.h"]);
         let start = std::time::Instant::now();
         for _ in 0..100 {
-            let res = resolve_include_paths(&s, main, "mach/port.h", false).unwrap();
+            let res = resolve_include_paths(&s, main, "mach/port.h", false, None).unwrap();
             assert_eq!(res.paths, vec!["osfmk/mach/port.h"]);
         }
         let elapsed = start.elapsed();
@@ -1266,18 +1268,27 @@ mod tests {
         add_file(&mut s, "com/example/Bar.kt", 2_002);
         add_file(&mut s, "notcom/example/Foo.java", 2_003);
         add_file(&mut s, "notorg/example/Foo.java", 2_004);
+        add_file(&mut s, "com/example/json.java", 2_005);
 
-        let res = resolve_include_paths(&s, main, "com.example.Foo", false).unwrap();
+        let res = resolve_include_paths(&s, main, "com.example.Foo", false, None).unwrap();
         assert_eq!(res.paths, vec!["com/example/Foo.java"]);
-        let res = resolve_include_paths(&s, main, "com.example.Bar", false).unwrap();
+        let res = resolve_include_paths(&s, main, "com.example.Bar", false, None).unwrap();
         assert_eq!(res.paths, vec!["com/example/Bar.kt"]);
+        // Java can have a type whose simple name has a file-like extension.
+        let res = resolve_include_paths(&s, main, "com.example.json", false, None).unwrap();
+        assert!(
+            res.paths.is_empty(),
+            "unknown language keeps conservative behavior"
+        );
+        let res = resolve_include_paths(&s, main, "com.example.json", false, Some("java")).unwrap();
+        assert_eq!(res.paths, vec!["com/example/json.java"]);
         // Only the wrong-package file exists: package boundary must not match.
-        let res = resolve_include_paths(&s, main, "org.example.Foo", false).unwrap();
+        let res = resolve_include_paths(&s, main, "org.example.Foo", false, None).unwrap();
         assert!(res.paths.is_empty(), "unexpected: {:?}", res.paths);
 
         let start = std::time::Instant::now();
         for _ in 0..100 {
-            let res = resolve_include_paths(&s, main, "com.example.Foo", false).unwrap();
+            let res = resolve_include_paths(&s, main, "com.example.Foo", false, None).unwrap();
             assert_eq!(res.paths, vec!["com/example/Foo.java"]);
         }
         let elapsed = start.elapsed();
