@@ -4,8 +4,8 @@
 
 - OpenGrok：`https://competitor-opengrok.x-ringtek1.com/source/`，项目 `xnu`
 - OpenXref：`https://competitor-opengrok.x-ringtek1.com/openxref/xnu/`
-- OpenXref 部署：二进制 `5230ccc`，web `7a5075d`，索引
-  `gen-1797219327897`（由 `7a5075d` 构建，format 19，extractor 10）
+- OpenXref 部署：二进制 `a429c4b`，web `7a5075d`，索引
+  `gen-1797228452791`，format 19，extractor 11
 
 ## 1. 项目模型（已完成对齐）
 
@@ -79,14 +79,14 @@ OpenXref `q=panic` 实测：100/页，可 `Load more`，目录/文件分组和�
 
 ## 4. XNU 索引质量
 
-当前索引是 L1（tree-sitter）单一 origin，部署 `91aba8d` / extractor 9：
+当前索引是 L1（tree-sitter）单一 origin，部署 `a429c4b` / extractor 11：
 
 - refs 2,149,101
-- resolved 1,467,982
-- unsupported 300,829
-- ambiguous 214,615
+- resolved 1,468,023
+- unsupported 300,828
+- ambiguous 214,574
 - unresolved 165,676（约 7.7%）
-- symbols 435,926
+- symbols 434,711
 
 与 extractor 7 快照（`gen-1797065813771`）相比：
 
