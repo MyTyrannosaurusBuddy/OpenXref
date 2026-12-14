@@ -93,7 +93,8 @@ benchmark evidence.
 - Reference panel continues past the first 200 entries with stable offset
   paging, pending/retry state and visible `(N+)` count.
 - Hermetic Playwright covers a 200+1 reference fixture.
-- `GET /api/v1/file/symbols` + collapsible file outline; clicking a row
+- `GET /api/v1/file/symbols` + collapsible floating file outline (collapsed by
+  default, summary stays visible while the list scrolls); clicking a row
   selects the symbol in the committed window or reopens at its exact range.
 
 Not yet delivered: kind/path/origin/confidence filters, snippets, definition
