@@ -6,11 +6,11 @@ slices.
 
 | Issue | Theme | State | Next concrete slice |
 |---|---|---|---|
-| #32 | Reproducible scale/quality/latency benchmarks | Not started | Synthetic 10k/100k fixture generator + XNU baseline JSON with build/index identity |
+| #32 | Reproducible scale/quality/latency benchmarks | First slice shipped | Synthetic 10k report + identity; next fixed real corpora and 1M limit |
 | #33 | Workspace/repository/revision identity | First slice shipped | `/api/v1/workspace` exposes repo names/file counts; next: actual commit/dirty or explicit unknown per repo |
 | #34 | Retained immutable snapshots | First slice shipped | `/api/v1/snapshots` lists generations/current/loaded; next explicit retained selection + GC dry-run |
 | #35 | Resumable bounded search/refs | Partial | Refs keyset cursor with snapshot/symbol binding; then search continuation sessions |
-| #36 | Admission, budgets, latency isolation | First slice shipped | Per-query work budget, cancellation accounting, richer metrics; current health/503 deadline are in place |
+| #36 | Admission, budgets, latency isolation | First slice shipped | Per-query work budget, cancellation accounting, richer metrics; health/503 deadline are in place |
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
 | #38 | Metadata navigation and suggestions | Not started | Shared path index for children; bounded prefix suggest API |
 | #39 | Real SCIP C/C++/Java validation | Not started | Fixed public buildable fixture + real scip-clang/scip-java artifact |
@@ -20,9 +20,32 @@ slices.
 | #43 | Human reading workbench | Partial | Refs paging + file outline shipped; next keyboard/open-preview and definition filters |
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
-| #46 | CI/releases/compatibility gates | Not started | SHA-bound Linux/Windows/macOS CI, release artifacts and compatibility matrix |
+| #46 | CI/releases/compatibility gates | First slice shipped | SHA-bound matrix CI + tagged release packaging; next stability/compat matrix |
 
 ## Delivered first slices
+
+### #32 (commit pending)
+
+- `tools/bench-synthetic.py` generates deterministic 1k/10k/100k/1M-scale
+  corpora, runs full + no-op incremental indexing and JSON CLI queries, and
+  records tool/build/index identity, bytes, timings and hit/candidate counts.
+- `docs/bench-synthetic.md` records 1k and 10k baselines with explicit
+  "synthetic, not AOSP" limits.
+
+Not yet delivered: fixed real multi-repo checkouts, 100k/1M runs, mixed
+concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
+
+### #46 (commit pending)
+
+- `.github/workflows/ci.yml`: SHA-bound Linux/Windows/macOS rustfmt + clippy
+  (`-D warnings`) + tests; Linux web build-base + Playwright; Tomcat proxy
+  smoke with a downloaded servlet API.
+- `.github/workflows/release.yml`: tag-triggered Linux/Windows/macOS binary +
+  root web bundle packages with SHA256SUMS.
+- Local Playwright config uses bundled Chromium under CI.
+
+Not yet delivered: first real CI run, compatibility/upgrade matrix, LICENSE
+verification and published release notes.
 
 ### #34 (commit `4b740ea`)
 

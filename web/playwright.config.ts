@@ -15,7 +15,7 @@ export default defineConfig({
   },
   use: {
     baseURL: 'http://127.0.0.1:4173/openxref/',
-    channel: 'chrome',
+    channel: process.env.CI ? undefined : 'chrome',
     headless: true,
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',

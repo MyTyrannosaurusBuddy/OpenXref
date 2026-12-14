@@ -1,0 +1,51 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - working-directory: web
+        run: npm ci && npm run build
+      - name: Build CLI
+        run: cargo build --release -p xref-cli
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="openxref-${GITHUB_REF_NAME}-${{ matrix.os }}"
+          mkdir -p "dist/$name"
+          cp "target/release/xref" "dist/$name/" 2>/dev/null || cp "target/release/xref.exe" "dist/$name/"
+          cp -R web/dist "dist/$name/web"
+          cp README.md docs/api-v1.md "dist/$name/"
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          root = next(Path("dist").glob("openxref-*"))
+          lines = []
+          for path in sorted(root.rglob("*")):
+              if path.is_file() and path.name != "SHA256SUMS":
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  lines.append(f"{digest}  {path.relative_to(root)}")
+          (root / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          (cd dist && tar -czf "$name.tar.gz" "$name")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openxref-${{ matrix.os }}
+          path: dist/*.tar.gz
