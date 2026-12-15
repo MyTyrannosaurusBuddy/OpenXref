@@ -64,7 +64,7 @@ async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
 
 #[tokio::test]
 async fn stats_reports_the_snapshot() {
-    let f = fixture(&[("a.txt", "hello\n")]);
+    let f = fixture(&[("a.c", "int f(void) { return 0; }\n")]);
     let (s, v) = get(&f.app, "/api/v1/stats").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["snapshot_id"], f.snapshot);
@@ -73,6 +73,10 @@ async fn stats_reports_the_snapshot() {
     assert_eq!(
         v["build"]["index_format"],
         xref_index::pipeline::INDEX_FORMAT as u64
+    );
+    assert_eq!(
+        v["languages"],
+        serde_json::json!([{ "id": "c", "files": 1 }])
     );
     // No SCIP import yet: every snapshot file is uncovered, none skipped.
     assert_eq!(v["coverage"]["uncovered_snapshot_files"], 1);
@@ -217,6 +221,16 @@ async fn capabilities_publish_limits_and_snapshot_identity() {
         .iter()
         .any(|e| e == "/api/v1/refs"));
     assert_eq!(v["features"]["full_text"], true);
+    let languages = v["languages"].as_array().unwrap();
+    let kotlin = languages.iter().find(|l| l["id"] == "kotlin").unwrap();
+    assert_eq!(kotlin["l0_search"], true);
+    assert_eq!(kotlin["l1_parse"], false);
+    assert_eq!(kotlin["l1_xref"], false);
+    let c = languages.iter().find(|l| l["id"] == "c").unwrap();
+    assert_eq!(c["l1_parse"], true);
+    assert_eq!(c["l1_xref"], true);
+    let ts = languages.iter().find(|l| l["id"] == "typescript").unwrap();
+    assert!(ts["notes"].as_str().unwrap().contains("TSX"));
 }
 
 #[tokio::test]

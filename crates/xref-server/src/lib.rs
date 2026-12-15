@@ -1113,6 +1113,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "file_outline": true,
             "cors": st.cors_enabled,
         },
+        "languages": xref_index::language_capabilities(),
     })))
 }
 
@@ -1290,6 +1291,19 @@ fn v1_stats_in(searcher: &Searcher, p: V1Stats) -> Result<Json<Value>, ApiError>
         .iter()
         .map(|(o, s, c)| json!({ "origin": o, "state": s, "count": c }))
         .collect();
+    let mut lang_stmt = searcher
+        .store()
+        .conn()
+        .prepare("SELECT lang, COUNT(*) FROM files GROUP BY lang ORDER BY lang")
+        .map_err(anyhow::Error::from)?;
+    let lang_rows = lang_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .map_err(anyhow::Error::from)?;
+    let mut languages: Vec<Value> = Vec::new();
+    for row in lang_rows {
+        let (id, files) = row.map_err(anyhow::Error::from)?;
+        languages.push(json!({ "id": id, "files": files }));
+    }
     let build = xref_index::build_info();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
@@ -1304,6 +1318,7 @@ fn v1_stats_in(searcher: &Searcher, p: V1Stats) -> Result<Json<Value>, ApiError>
         "symbols": symbols,
         "refs": refs,
         "indexed_files": searcher.file_count(),
+        "languages": languages,
         // Separate meanings: files no SCIP document covered vs SCIP
         // documents that were skipped because they are not in the snapshot.
         "coverage": {

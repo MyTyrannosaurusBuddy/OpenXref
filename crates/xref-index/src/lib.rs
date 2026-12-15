@@ -14,6 +14,7 @@ pub use search::{
     byte_to_utf16_position, utf16_to_byte_col, QueryError, SearchHit, SearchOutcome, Searcher,
 };
 pub use store::Store;
+pub use xref_parse::{language_capabilities, LanguageCapability};
 
 /// Build provenance baked in by `build.rs`. `unknown` is explicit when git
 /// metadata was unavailable; it is never a fabricated SHA.

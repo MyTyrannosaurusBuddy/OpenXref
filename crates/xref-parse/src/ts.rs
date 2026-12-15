@@ -1578,6 +1578,19 @@ public class Greeter {
     }
 
     #[test]
+    fn parses_typescript_and_tsx() {
+        let ts = b"export function add(a: number, b: number): number { return a + b; }\n";
+        let pf = parse_file(Language::TypeScript, ts);
+        assert_eq!(pf.errors, 0, "plain TypeScript must parse cleanly");
+        assert!(pf.symbols.iter().any(|s| s.name == "add"));
+
+        let tsx = b"export function App(): JSX.Element { return <div>hello</div>; }\n";
+        let pf = parse_file(Language::TypeScript, tsx);
+        assert_eq!(pf.errors, 0, "TSX must use a TSX-capable grammar");
+        assert!(pf.symbols.iter().any(|s| s.name == "App"));
+    }
+
+    #[test]
     fn parses_python() {
         let src = br#"
 import os

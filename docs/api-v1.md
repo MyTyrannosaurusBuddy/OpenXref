@@ -30,10 +30,11 @@
 ## 2. `GET /api/v1/stats`
 
 返回 `snapshot_id`、`generation`、`files`、`indexed_files`、`symbols`、
-`refs`、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过的 SCIP 文档）以及
-`build`（`version`、完整 `commit`、`dirty`/`unknown`、`index_format`）。
-`build.commit` 来自构建时 git 或显式 `OPENXREF_BUILD_COMMIT`；无法取得时显式
-为 `unknown`，不会伪造 SHA。
+`refs`、`languages[]`（按文件语言计数的 `id`/`files`，单位是文件而不是
+occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过的 SCIP
+文档）以及 `build`（`version`、完整 `commit`、`dirty`/`unknown`、
+`index_format`）。`build.commit` 来自构建时 git 或显式
+`OPENXREF_BUILD_COMMIT`；无法取得时显式为 `unknown`，不会伪造 SHA。
 
 ## 2.1 `GET /api/v1/health`
 请求不要求 snapshot pin。返回进程存活、当前加载的快照与有界执行器状态：
@@ -74,10 +75,16 @@ origin 都完整；`overloaded=true` 说明当前活跃 job 已达到 worker 上
 
 返回 version/limits/feature negotiation：
 `api_version`、`snapshot_id`、`index_format`、`build`、`endpoints[]`、
-`limits`（search/offset/file lines/file symbols/refs/symbols/files/spans）和
+`limits`（search/offset/file lines/file symbols/refs/symbols/files/spans）、
 `features`（full text、definition/symbol/file search、refs、include、
-workspace/snapshot catalog、file outline）。这是编译期能力的声明，不表示
-私有部署授权或某个语料已覆盖所有语言。
+workspace/snapshot catalog、file outline）以及 `languages[]`。
+
+`languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
+`l0_search`、`l1_parse`、`l1_xref`、`l2_import`（当前只表示
+`external-scip` 或 `none`）、`render_highlight`、`notes`。检测到某语言不等于
+它有 L1 parser，例如 Kotlin 只做 L0；TypeScript 使用 TSX-capable grammar；
+Go/Make/Blueprint 等目前是 text-only。该字段是编译期能力声明，不表示某个
+语料已经覆盖所有语言。
 
 ## 3. `GET /api/v1/search`
 
