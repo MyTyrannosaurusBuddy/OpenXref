@@ -32,6 +32,18 @@ it with `snapshot_id`; a mismatch returns `409 snapshot_mismatch`.
   hard server limit was reached, not that the result set was exhausted. A
   cursor page may legitimately have `next_offset=null` while `next_cursor`
   continues the traversal; offset and cursor are mutually exclusive.
+- Success and error responses are `application/json`; typed `400` carries
+  `code=bad_request` and typed `404` carries `code=not_found`. Duplicate known
+  query fields, negative/overflow integers and missing required fields are
+  `400`, not framework plain text or `500`.
+- Unknown extension parameters are ignored for forward compatibility. Known
+  semantic filters that an endpoint cannot honor are rejected with `400`:
+  `origin` is honored by `/api/v1/xref`, `/api/v1/xref/spans` and
+  `/api/v1/refs`; explicitly rejected by `/api/v1/file/symbols`,
+  `/api/v1/symbols` and `/api/v1/include`; it is not a semantic input for
+  `/api/v1/search`, `/api/v1/file`, `/api/v1/files`, `/api/v1/tree` and the
+  loaded-process endpoints. Unknown symbol/file identity is `404`, not an
+  empty `200`.
 - `/api/v1/health`, `/api/v1/snapshots` and `/api/v1/capabilities` describe
   the loaded process state and do not accept/require a snapshot pin. Snapshot
   data endpoints validate `snapshot_id` when supplied; `stats` is the frontend
@@ -103,7 +115,9 @@ server is running: it reads the generation at startup.
 
 - The deployed XNU snapshot is L1 tree-sitter only; SCIP multi-origin behavior
   is covered by hermetic fixtures, not a real SCIP XNU corpus.
-- Refs paging still uses the v1 offset contract; opaque keyset cursors are
-  tracked in #35.
+- Refs default union view supports opaque keyset cursors and remains
+  offset-compatible. Explicit `origin=` still uses the target-posting scan
+  (correct, but not the ordered postings seek); per-origin postings are future
+  work. Other paginated endpoints still use bounded offset paging.
 - `exact` confidence is an import-audit value, not a claim that macros,
   generated inputs and compiler flags were reproduced.

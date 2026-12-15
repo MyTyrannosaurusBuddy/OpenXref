@@ -23,15 +23,18 @@
   `heuristic`，并附 `confidence_scope: "import"`；普通证据为
   `confidence_scope: "current"`。`exact` 只表示导入审计，不等于当前构建输入
   已验证。
-- 错误响应为 `{"error": "...", "code": "...", "retryable": bool}`。已知 query
-  参数类型错误（例如 `limit=abc`）由 typed extractor 归一为
-  `400 code=bad_request` 的同一 JSON envelope，不再返回框架 plain text。
+- 错误响应为 `{"error": "...", "code": "...", "retryable": bool}`。所有
+  API 响应（成功与失败）的 `Content-Type` 都是 `application/json`。缺少
+  必填参数、负数/溢出数值、重复的已知参数（例如两个 `limit`）以及已知
+  参数类型错误（例如 `limit=abc`）都由 typed extractor 归一为
+  `400 code=bad_request` 的统一 JSON envelope，不再返回框架 plain text。
+  未知文件/路径或未知 symbol 返回 `404 code=not_found`，不是空 `200`。
   `503` 表示 admission 队列超过 `OPENXREF_QUEUE_TIMEOUT_MS`（默认
   10000ms），带 `Retry-After: 1`；客户端应退避重试，而不是把 503 当成空结果。
 - 未知的额外 query 参数为向前兼容而忽略；改变检索/身份语义的已知 filter
-  仍严格校验。`/health`、`/api/v1/snapshots`、`/api/v1/capabilities` 是当前
-  loaded process state 接口，不要求 snapshot pin；其余快照数据接口支持并用
-  `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
+  仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
+  是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
+  支持并用 `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
 
 ## 2. `GET /api/v1/stats`
 
@@ -41,6 +44,9 @@ occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过�
 文档）以及 `build`（`version`、完整 `commit`、`dirty`/`unknown`、
 `index_format`）。`build.commit` 来自构建时 git 或显式
 `OPENXREF_BUILD_COMMIT`；无法取得时显式为 `unknown`，不会伪造 SHA。
+这里的 `build` 是**当前运行的 binary**，不是索引 builder。索引 builder 身份
+与 extractor 版本记录在 generation `manifest.json`（`builder`、
+`extractor_version`），不通过 `stats` 暴露。
 
 ## 2.1 `GET /api/v1/health`
 请求不要求 snapshot pin。返回进程存活、当前加载的快照与有界执行器状态：
@@ -124,11 +130,14 @@ filter 仍是精确匹配。CLI 和 HTTP 共用同一 evaluator。
 
 ## 4. `GET /api/v1/file`
 
-请求：`path`、`start_line`、`end_line`、`snapshot_id`。单次最多返回
+请求：`path`、`start_line?`、`end_line?`、`snapshot_id`。单次最多返回
 5000 行（`MAX_FILE_LINES`）。
 
 返回：`lines[]`、`start_line`、`end_line`、`total_lines`、`lang`、
 `encoding`（当前固定 `utf-8-lossy`）、`snapshot_id`。
+
+`start_line == total_lines` 是合法的空末页（返回 `lines=[]`，`200`）；
+只有 `start_line > total_lines` 或 `end_line < start_line` 才是 typed `400`。
 
 ## 4.1 `GET /api/v1/file/symbols`
 
@@ -146,6 +155,7 @@ filter 仍是精确匹配。CLI 和 HTTP 共用同一 evaluator。
 
 `start_line` 先做上界校验，再用 saturating arithmetic 计算默认/最大 end；
 `usize::MAX`、start>end 等非法范围返回 typed `400`，不会 panic 或落到 500。
+`start_line == total_lines` 合法，返回空 `spans/includes`。
 
 - `cap` 只能降低服务端硬上限 `MAX_SPANS=20000`，不能提高。
 - `spans` 是轻量摘要：每个 span 只带状态/identity 摘要，**不带完整 targets、
@@ -279,6 +289,9 @@ UI 契约：
 请求：`name`（子串匹配，按精确名优先）、`role?`（`definition` /
 `declaration`）、`limit`（默认 50，上限 500）、`offset`、`snapshot_id?`。
 
+`origin` 不是该 endpoint 的 filter：symbol 身份跨 origin 共享，显式传入
+`origin` 返回 `400 bad_request`，而不是静默忽略。
+
 返回：`symbols[]`（`symbol_id`、`name`、`kind`、`path`、`role`、0-based
 UTF-16/字节范围）、`next_offset`、`complete`。`role=definition` 用于 Definition
 搜索模式；默认 Symbol 模式同时返回声明和定义的代表位置。`complete=false`
@@ -348,6 +361,9 @@ partial，绝不返回未标注的完整结论。`untargeted_origins` 列出只�
 ## 11. `GET /api/v1/include`
 
 请求：`path`、`line?`、`target`、`quoted?`、`snapshot_id?`。
+
+`origin` 当前未实现；显式传入返回 `400 bad_request`，不会静默按所有 origin
+合并结果冒充限定结果。
 
 - `line` 是 0-based target 行。提供时必须匹配该行上真实索引的
   `target + quoted` occurrence；不匹配返回 `status=unresolved` 和

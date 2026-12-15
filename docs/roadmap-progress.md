@@ -54,6 +54,21 @@ slices.
 - Page occurrence de-duplication checks both previous pages and duplicates
   within the same page, preferring API canonical byte-range keys with the
   UTF-16 display key as an old-server fallback.
+- Hidden-covered synthetic SQL benchmark (`tools/bench-refs-keyset.py
+  --hidden-covered`): 2k/20k/200k L1 refs hidden by coverage all produce
+  `postings=0`; the default query is `SEARCH ref_occurrence_keys USING
+  PRIMARY KEY` and takes `0.009/0.009/0.011 ms`, `0` VM ticks. The old target
+  scan takes `0.377/3.506/33.692 ms` and `40k/400k/4.0M` ticks, so an empty
+  result no longer grows with hidden postings.
+- A full XNU rebuild with this binary took 134.5s wall (2:14.55), 553 MiB
+  peak RSS; generation size is byte-identical to the previous generation
+  (`877,929,897` bytes) because the postings already existed; the change adds
+  only one `meta` marker row. Regression coverage: sparse alias postings equal
+  the explicit fallback scan (identity/evidence, not just count); incremental
+  vs full DB dumps now include `ref_occurrence_keys` and the marker; 100
+  unchanged no-op builds keep the marker; SCIP import and a second
+  multi-origin SCIP import keep postings exactly equal to default-visible
+  targets.
 
 Known limitation: postings currently materialize the **default origin view**;
 explicit `origin=` requests still use the older target-posting scan. Per-origin
@@ -183,7 +198,12 @@ GC dry-run/retention policy.
   start>end and explicit-end shapes return typed 400 rather than panicking.
 - `/api/v1/file/symbols` now declares `origin` and rejects it explicitly
   (unsupported outline origin filter) instead of silently returning
-  unfiltered results; HTTP regression added.
+  unfiltered results; HTTP regression added. `/api/v1/include` does the same.
+- Negative/overflow/duplicate/missing typed query parameters, JSON
+  `Content-Type` on success and error, unknown file/symbol `404`, and the
+  legal empty last page (`start_line == total_lines`) are now HTTP
+  regressions. Compatibility docs classify every endpoint's `origin`
+  handling instead of claiming all unsupported filters are rejected.
 
 Not yet delivered: `xref xref --json`, full OpenAPI document, permanent
 per-parameter schema registry, context bundle, MCP adapter and explicit symbol
