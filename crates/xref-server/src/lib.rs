@@ -702,7 +702,6 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
     let include_page = searcher
         .store()
         .includes_in_file(meta.id, start as u32, want_end as u32)?;
-    let raw_includes_len = include_page.includes.len();
     let mut invalid_includes = 0usize;
     let index = Utf16LineIndex::new(&content);
     let mut response_bytes = 0usize;
@@ -778,7 +777,7 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         response_bytes = response_bytes.saturating_add(size);
         spans.push(value);
     }
-    let includes_truncated = include_page.truncated || includes.len() < raw_includes_len;
+    let includes_truncated = include_page.truncated || byte_budget_hit;
     let truncated = page.truncated || byte_budget_hit || spans.len() < page.spans.len();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),

@@ -1572,6 +1572,33 @@ async fn refs_row_budget_bounds_untargeted_dense_occurrences_over_http() {
 }
 
 #[tokio::test]
+async fn invalid_include_decorations_are_not_budget_truncation() {
+    let f = fixture(&[("a.c", "#include \"a.h\"\n")]);
+    {
+        let conn = rusqlite::Connection::open(index_db_path(f._idx.path())).unwrap();
+        let fid: i64 = conn
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO includes(file_id,target,quoted,kind,line,col)
+             VALUES(?1,'not-on-the-line',0,'include',1,1)",
+            rusqlite::params![fid],
+        )
+        .unwrap();
+    }
+    let (status, v) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=1&cap=10",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["includes_skipped_invalid"], 1, "{v}");
+    assert_eq!(v["includes_truncated"], false, "{v}");
+    assert_eq!(v["truncated"], false, "{v}");
+    assert_eq!(v["includes"].as_array().unwrap().len(), 1, "{v}");
+}
+
+#[tokio::test]
 async fn xref_spans_are_windowed_and_typed() {
     let f = fixture(&[(
         "a.c",
