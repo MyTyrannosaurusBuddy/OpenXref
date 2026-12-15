@@ -128,4 +128,37 @@ printf 'extra' > "$tmp/extra-root/file"
 tar -czf "$pkg.tar.gz" -C "$tmp" "$(basename "$pkg")" extra-root
 expect_fail "$pkg.tar.gz" "extra top-level directory"
 
+make_custom_tar() {
+    local tarball="$1" root_name="$2"
+    shift 2
+    py - "$tarball" "$root_name" "$@" <<'PY'
+import io
+import sys
+import tarfile
+
+tarpath, root_name, *entries = sys.argv[1:]
+with tarfile.open(tarpath, "w:gz") as tar:
+    root = tarfile.TarInfo(root_name)
+    root.type = tarfile.DIRTYPE
+    root.mode = 0o755
+    tar.addfile(root)
+    for spec in entries:
+        name, content = spec.split("=", 1)
+        data = content.encode()
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        info.mode = 0o644
+        tar.addfile(info, io.BytesIO(data))
+PY
+}
+
+make_custom_tar "$tmp/bad-dot.tar.gz" openxref-dot 'openxref-dot/./README.md=first'
+expect_fail "$tmp/bad-dot.tar.gz" "dot path component"
+make_custom_tar "$tmp/bad-slash.tar.gz" openxref-slash 'openxref-slash//README.md=first'
+expect_fail "$tmp/bad-slash.tar.gz" "repeated separator"
+make_custom_tar "$tmp/bad-case.tar.gz" openxref-case 'openxref-case/README.md=first' 'openxref-case/readme.md=second'
+expect_fail "$tmp/bad-case.tar.gz" "case-colliding paths"
+make_custom_tar "$tmp/bad-conflict.tar.gz" openxref-conflict 'openxref-conflict/web=file' 'openxref-conflict/web/index.html=second'
+expect_fail "$tmp/bad-conflict.tar.gz" "file/directory conflict"
+
 echo "archive verification ok"

@@ -13,13 +13,11 @@ os_label="$2"
 out_dir="${3:-dist}"
 
 root_dir="$(cd "$(dirname "$0")" && pwd)"
-if printf '%s' "$version" | grep -Eq '^ci-[0-9a-f]{7,40}$'; then
-    :
-elif ! bash "$root_dir/validate-version.sh" "$version" >/dev/null; then
+if ! bash "$root_dir/validate-package-version.sh" "$version" >/dev/null; then
     echo "invalid version label: $version" >&2
     exit 1
 fi
-if ! printf '%s' "$os_label" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
+if ! bash "$root_dir/validate-os-label.sh" "$os_label" >/dev/null; then
     echo "invalid os label: $os_label" >&2
     exit 1
 fi

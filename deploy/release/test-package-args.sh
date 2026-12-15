@@ -13,6 +13,10 @@ expect_fail() {
 }
 
 expect_fail "bad version" "not-a-version" linux
+expect_fail "multiline version" $'v0.1.0\ninvalid' linux
+expect_fail "multiline ci version" $'ci-abcdef0\ninvalid' linux
+expect_fail "multiline os" v0.1.0 $'linux\ninvalid'
+expect_fail "carriage return os" v0.1.0 $'linux\r'
 expect_fail "bad ci label" "ci-XYZ" linux
 expect_fail "slash os label" v0.1.0 "bad/os"
 expect_fail "empty os label" v0.1.0 ""
