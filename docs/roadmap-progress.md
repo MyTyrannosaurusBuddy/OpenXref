@@ -280,9 +280,25 @@ diagnostics, new Go/Kotlin/AIDL/Blueprint grammars and their fixtures.
   `Retry-After: 1` instead of waiting indefinitely.
 - Error payloads now have stable `code`/`retryable` fields.
 
-Not yet delivered: per-query candidate/byte/occurrence budgets, cooperative
-cancellation of blocking work, structured metrics endpoint and mixed-load
-benchmark evidence.
+- Store hard bounds: spans cap <=20000 and evidence rows <=16384 (was
+  `64*(cap+1)`, up to ~1.28M rows); refs limit <=1000, offset <=10000 and
+  aggregate evidence tuples <=4096 per page (was unbounded across up to 1000
+  occurrences, each with 1024 ref rows x 512 targets).
+- HTTP response budgets are independent: refs occurrence JSON <=2 MiB, one
+  item >256 KiB is trimmed; spans output <=2 MiB. Over budget sets
+  `complete=false`/`truncated=true` and a concrete `partial_reason`, never a
+  silent cut. Refs continuation is keyed after the last included occurrence.
+- Measured with actual HTTP fixtures: 100 occurrences x 20 evidence tuples x
+  2 KiB origins (4 MiB logical) returns 44 refs / 2,071,106 item bytes /
+  2,071,640 raw bytes in the first page, `next_cursor` continues without
+  duplicates or loss to all 100; 5000 long-named spans return 2150 spans /
+  2,096,180 item bytes / 2,098,597 raw bytes. Rust tests cover budget
+  exhaustion, continuation, small requests, dense long fields and extreme
+  cap. Not yet measured: peak RSS by request, latency p95 under mixed load,
+  cooperative cancellation, and structured metrics.
+
+Not yet delivered: cooperative cancellation of blocking work, structured
+metrics endpoint, mixed-load benchmark evidence and true readiness.
 
 ### #43 (commit `db2965e`)
 
@@ -296,6 +312,10 @@ benchmark evidence.
   `data-partial-reason`; clicking writes the concrete reason to the filebar
   instead of silently doing nothing. Complete ambiguous spans remain
   clickable; Playwright checks the style, feedback and no automatic xref.
+- `/api/v1/xref` targets now include `locations[]` (all declarations and
+  definitions for the identity). The detail panel lists the other location(s)
+  with their role, so a C header prototype and its `.c` definition are both
+  visible after a symbol click; Playwright covers switching between them.
 
 Not yet delivered: kind/path/origin/confidence filters, snippets, definition
 preview and keyboard navigation.

@@ -158,6 +158,10 @@ filter 仍是精确匹配。CLI 和 HTTP 共用同一 evaluator。
 `start_line == total_lines` 合法，返回空 `spans/includes`。
 
 - `cap` 只能降低服务端硬上限 `MAX_SPANS=20000`，不能提高。
+- Store 只扫描最多 `SPANS_PAGE_EVIDENCE_ROW_BUDGET=16384` 条 span 证据行；
+  响应序列化另有 2 MiB 预算。超预算时 `truncated=true`、`complete=false`、
+  `partial_reason` 说明原因；`includes_truncated=true` 表示 include 列表也被
+  预算截断。`response_bytes` 是已序列化的 spans/includes JSON 字节数。
 - `spans` 是轻量摘要：每个 span 只带状态/identity 摘要，**不带完整 targets、
   definitions 或 refs**。点击后必须查 `/api/v1/xref` 或 `/api/v1/refs`。
 - `includes` 是同一窗口内的 include/import 边。
@@ -273,10 +277,16 @@ target 数）、`candidate_count_raw`（截断前原始计数，诊断用）、
 - `definitions[]`：所有有效 definition，每个带 `path`、字节范围、0-based
   UTF-16 范围、`origins`、`confidence`、`confidence_scope`。origin 过滤
   先于位置去重，同一位置的多个有效 origin 聚合。
+- `locations[]`：该 identity 在有效 origins 下的**所有** declaration 和
+  definition，每项额外带 `role`（`definition`/`declaration`）。C 头文件原型
+  与 `.c` 实现共享同一个 symbol id，因此两个位置会同时返回；UI 不应只显示
+  自动选中的 definition 而隐藏声明。
 
 UI 契约：
 
 - `status=resolved` 且存在 definition：可自动跳到 definition 并加载 refs。
+- 存在多个 location（例如头文件声明 + 源文件定义）时，右侧详情必须同时列出
+  其它 location 及其 `role`，不能只显示自动选中的 definition。
 - 多个 definition：显示 `choose a definition`，不静默选第一条。
 - 只有声明位置、没有 definition：显示声明位置作为手动导航备选，不显示
   `external`。
@@ -320,7 +330,8 @@ offset 硬上限。
 `primary_is_final`、`evidence[]`、`evidence_partial`、`partial_reason`、
 `untargeted_origins`、`candidates_truncated`、`confidence`、
 `confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、`next_cursor`、
-`complete`，以及 `requested_symbol_id`。keyset cursor 是不透明字符串，绑定
+`complete`，以及 `requested_symbol_id`、`evidence_budget_reached`、
+`response_bytes`、`partial_reason`。keyset cursor 是不透明字符串，绑定
 loaded snapshot、symbol_id 和 origin；过期 snapshot 返回 409，跨
 symbol/origin 或损坏返回 400。首屏之后带 `next_cursor` 继续，不再以
 OFFSET 丢弃已扫描前缀。默认 origin 视图使用 snapshot-local
@@ -328,6 +339,15 @@ OFFSET 丢弃已扫描前缀。默认 origin 视图使用 snapshot-local
 target posting 总量线性增长；显式 `origin` 仍走旧的 posting 扫描路径，后续
 per-origin postings 再优化。既有 `next_offset` 分页保持兼容；旧 `offset`
 上限仍适用，cursor 可跨过 10k offset 上限。
+
+页级预算：aggregate ref/target evidence tuples 不超过
+`REFS_PAGE_EVIDENCE_BUDGET=4096`；响应体中的 occurrence JSON 总量不超过
+2 MiB，单项超过 256 KiB 时保留 identity/scalar 字段并裁剪 evidence，
+`evidence_partial=true`。预算阻断分页时 `complete=false`、
+`evidence_budget_reached=true`、`partial_reason` 非空，并返回基于最后一个
+已包含 occurrence 的 `next_cursor`；继续翻页不会重复或丢失后续
+occurrence。单个已部分截断的 occurrence 的 evidence 不会被后续页恢复，但
+必须保留 `evidence_partial`/`partial_reason`，不能伪称完整。
 
 一个 reference 按源码字节区间 `(file,start_byte,end_byte)` 聚合，不按原始
 symbol 字符串聚合：同一 occurrence 在多个 origin 下可能有不同的 raw symbol
