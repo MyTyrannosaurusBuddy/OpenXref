@@ -66,12 +66,34 @@ expect_fail() {
     fi
 }
 
+expect_members_ok() {
+    local tarball="$1" root_name="$2"
+    py "$root/verify-archive-members.py" "$tarball" "$root_name" >/dev/null
+}
+
+expect_members_fail() {
+    local tarball="$1" root_name="$2" why="$3"
+    local out
+    if out="$(py "$root/verify-archive-members.py" "$tarball" "$root_name" 2>&1)"; then
+        echo "expected member precheck rejection: $why" >&2
+        exit 1
+    fi
+    case "$out" in
+        *"$why"*) ;;
+        *)
+            echo "unexpected member precheck reason for $why: $out" >&2
+            exit 1
+            ;;
+    esac
+}
+
 all_files=(README.md LICENSE THIRD-PARTY.md api-v1.md compatibility.md web/index.html xref)
 
 pkg="$(make_pkg openxref-test-ok)"
 write_sums "$pkg" "${all_files[@]}"
 pack "$pkg"
 expect_ok "$pkg.tar.gz"
+expect_members_ok "$pkg.tar.gz" "$(basename "$pkg")"
 
 pkg="$(make_pkg openxref-test-empty)"
 : > "$pkg/SHA256SUMS"
@@ -144,21 +166,58 @@ with tarfile.open(tarpath, "w:gz") as tar:
     tar.addfile(root)
     for spec in entries:
         name, content = spec.split("=", 1)
-        data = content.encode()
         info = tarfile.TarInfo(name)
+        if content == "__DIR__":
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o755
+            tar.addfile(info)
+            continue
+        data = content.encode()
         info.size = len(data)
         info.mode = 0o644
         tar.addfile(info, io.BytesIO(data))
 PY
 }
 
+# A normal archive whose parent directories are implicit (no explicit
+# directory members besides the root) must pass the member precheck.
+make_custom_tar "$tmp/ok-nested.tar.gz" openxref-nested \
+    'openxref-nested/README.md=first' \
+    'openxref-nested/src/a.c=second' \
+    'openxref-nested/src/b/c.h=third'
+expect_members_ok "$tmp/ok-nested.tar.gz" openxref-nested
+
 make_custom_tar "$tmp/bad-dot.tar.gz" openxref-dot 'openxref-dot/./README.md=first'
-expect_fail "$tmp/bad-dot.tar.gz" "dot path component"
+expect_members_fail "$tmp/bad-dot.tar.gz" openxref-dot "non-canonical archive path"
 make_custom_tar "$tmp/bad-slash.tar.gz" openxref-slash 'openxref-slash//README.md=first'
-expect_fail "$tmp/bad-slash.tar.gz" "repeated separator"
+expect_members_fail "$tmp/bad-slash.tar.gz" openxref-slash "non-canonical archive path"
 make_custom_tar "$tmp/bad-case.tar.gz" openxref-case 'openxref-case/README.md=first' 'openxref-case/readme.md=second'
-expect_fail "$tmp/bad-case.tar.gz" "case-colliding paths"
-make_custom_tar "$tmp/bad-conflict.tar.gz" openxref-conflict 'openxref-conflict/web=file' 'openxref-conflict/web/index.html=second'
-expect_fail "$tmp/bad-conflict.tar.gz" "file/directory conflict"
+expect_members_fail "$tmp/bad-case.tar.gz" openxref-case "case-colliding archive paths"
+make_custom_tar "$tmp/bad-implicit-case.tar.gz" openxref-implicit-case \
+    'openxref-implicit-case/Dir/a.c=first' \
+    'openxref-implicit-case/dir/b.c=second'
+expect_members_fail "$tmp/bad-implicit-case.tar.gz" openxref-implicit-case "case-colliding archive paths"
+
+# Parent file -> child file, both orders. The precheck must reject before tar
+# extraction would fail.
+make_custom_tar "$tmp/bad-parent-first.tar.gz" openxref-parent-first \
+    'openxref-parent-first/web=file' \
+    'openxref-parent-first/web/index.html=second'
+expect_members_fail "$tmp/bad-parent-first.tar.gz" openxref-parent-first "file/directory path conflict"
+make_custom_tar "$tmp/bad-child-first.tar.gz" openxref-child-first \
+    'openxref-child-first/web/index.html=second' \
+    'openxref-child-first/web=file'
+expect_members_fail "$tmp/bad-child-first.tar.gz" openxref-child-first "file/directory path conflict"
+
+# Parent file -> child directory, both orders.
+make_custom_tar "$tmp/bad-parent-dir-first.tar.gz" openxref-parent-dir-first \
+    'openxref-parent-dir-first/web=file' \
+    'openxref-parent-dir-first/web/sub=__DIR__' \
+    'openxref-parent-dir-first/web/sub/index.html=second'
+expect_members_fail "$tmp/bad-parent-dir-first.tar.gz" openxref-parent-dir-first "file/directory path conflict"
+make_custom_tar "$tmp/bad-child-dir-first.tar.gz" openxref-child-dir-first \
+    'openxref-child-dir-first/web/sub/index.html=second' \
+    'openxref-child-dir-first/web=file'
+expect_members_fail "$tmp/bad-child-dir-first.tar.gz" openxref-child-dir-first "file/directory path conflict"
 
 echo "archive verification ok"
