@@ -109,10 +109,10 @@ bash ~/openxref/deploy/cloud/stop.sh
 
 ## Current xnu deployment
 
-Verified 2026-12-15 after deploying `44f6ddf`:
+Verified 2026-12-15 after deploying `7a9da1b`:
 
-- binary `44f6ddf`, web `44f6ddf`, dirty `false`
-- index `gen-1797304659322`, format 20, extractor 18; builder matches binary
+- binary `7a9da1b`, web `44f6ddf`, dirty `false`
+- index `gen-1797314657756`, format 20, extractor 18; builder matches binary
 - refs 2,202,696; symbols 405,273
 - `deploy/artifact-manifest.json`: `project=xnu`, `disk_live_consistent=true`,
   `artifact_bytes_verified=true`, `web_served_verified=true`
