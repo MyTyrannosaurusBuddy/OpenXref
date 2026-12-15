@@ -161,6 +161,7 @@ type RefsFixture = {
   snapshot_id: string
   references: (typeof defaultRefs)['references']
   next_offset: number | null
+  next_cursor?: string | null
   complete: boolean
 }
 
@@ -481,6 +482,50 @@ test('references can page beyond the first 200 entries', async ({ page }) => {
   await expect(page.locator('.xref-refs .xref-title')).toContainText('(201)')
   await expect(page.locator('.xref-refs-more')).toHaveCount(0)
   await expect(page.locator('.xref-ref-loc').last()).toContainText('src/ref_last.c')
+})
+
+test('references use keyset cursor beyond the 10k offset limit', async ({ page }) => {
+  const requests: string[] = []
+  await installMocks(page, {
+    refs: (url) => {
+      requests.push(url.search)
+      const cursor = url.searchParams.get('cursor')
+      if (cursor === 'c2') {
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [{ ...defaultRefs.references[0], path: 'src/ref_last.c', start_line: 10001 }],
+          next_offset: null,
+          next_cursor: null,
+          complete: true,
+        }
+      }
+      const base = cursor === 'c1' ? 200 : 0
+      const references = Array.from({ length: 200 }, (_, i) => ({
+        ...defaultRefs.references[0],
+        path: `src/ref_${base + i}.c`,
+        start_line: base + i,
+      }))
+      return {
+        snapshot_id: SNAPSHOT,
+        references,
+        next_offset: base + 200,
+        next_cursor: cursor === 'c1' ? 'c2' : 'c1',
+        complete: false,
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(200+)')
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(400+)')
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(401)')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-loc').last()).toContainText('src/ref_last.c')
+  expect(requests.some((s) => s.includes('cursor=c1'))).toBe(true)
+  expect(requests.some((s) => s.includes('cursor=c2'))).toBe(true)
+  expect(requests.every((s) => !s.includes('offset=200'))).toBe(true)
 })
 
 test('a failed initial refs page can retry without losing the panel', async ({ page }) => {

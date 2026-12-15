@@ -128,6 +128,7 @@ interface RefsResponse {
   snapshot_id: string
   references: RefLocation[]
   next_offset: number | null
+  next_cursor?: string | null
   complete: boolean
 }
 interface XrefSpan {
@@ -1705,6 +1706,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   box.append(head, el('div', 'loading', 'Loading references…'))
   xrefEl.appendChild(box)
   let offset = 0
+  let cursor: string | null = null
   let shown = 0
   let loading = false
   let errorEl: HTMLElement | null = null
@@ -1736,14 +1738,26 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       oldMore.textContent = 'Loading…'
     }
     try {
+      const pageParam =
+        cursor != null
+          ? `cursor=${qs(cursor)}`
+          : `offset=${offset}`
       const res = await api<RefsResponse>(
-        `/api/v1/refs?symbol_id=${symbolId}&limit=200&offset=${offset}` +
+        `/api/v1/refs?symbol_id=${symbolId}&limit=200&${pageParam}` +
           (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
       )
       if (detail !== detailEpoch || !box.isConnected) return
-      const next = res.next_offset
+      const nextCursor =
+        typeof res.next_cursor === 'string' && res.next_cursor.length > 0
+          ? res.next_cursor
+          : null
+      const next = nextCursor ?? res.next_offset
       if (
-        (next != null && (!Number.isSafeInteger(next) || next <= offset)) ||
+        (cursor != null && nextCursor != null && nextCursor === cursor) ||
+        (cursor == null &&
+          nextCursor == null &&
+          typeof next === 'number' &&
+          (!Number.isSafeInteger(next) || next <= offset)) ||
         (res.complete && next != null)
       ) {
         box.querySelector('.loading')?.remove()
@@ -1786,7 +1800,12 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           el('div', 'xref-empty', 'Reference limit reached; select a narrower symbol.'),
         )
       }
-      if (next != null) offset = next
+      if (nextCursor != null) {
+        cursor = nextCursor
+      } else {
+        cursor = null
+        if (typeof next === 'number') offset = next
+      }
     } catch (e) {
       if (detail === detailEpoch && box.isConnected) {
         if (isSnapshotError(e)) {

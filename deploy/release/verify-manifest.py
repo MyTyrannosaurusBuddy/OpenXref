@@ -43,7 +43,7 @@ for line in manifest.read_text(encoding="utf-8").splitlines():
 actual_files = sorted(
     path.relative_to(root).as_posix()
     for path in root.rglob("*")
-    if path.is_file() and path.name != "SHA256SUMS"
+    if path.is_file() and path != manifest
 )
 if sorted(listed) != actual_files:
     missing = sorted(set(actual_files) - set(listed))

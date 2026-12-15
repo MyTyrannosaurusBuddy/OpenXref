@@ -24,17 +24,26 @@ slices.
 
 ## Delivered first slices
 
-### #35 (commit `c033a3c`)
+### #35 (commit `c033a3c` + UI slice pending)
 
 - `/api/v1/refs` accepts an opaque `refs1:` keyset cursor bound to the loaded
   snapshot, symbol_id and origin; offset and cursor are mutually exclusive.
-- Occurrence order is path + byte range; cursor traversal does not replay the
-  prefix and is not limited by the 10k offset cap. Malformed/wrong-owner
+- Occurrence order is path + byte range; cursor traversal avoids OFFSET
+  discard and is not limited by the 10k offset cap. Malformed/wrong-owner
   cursors return 400, stale-snapshot cursors 409.
 - Response adds `next_cursor`; the legacy `next_offset` token remains for
   offset clients. A 10,005-occurrence same-file HTTP fixture traverses all
   pages with no duplicates and stable order, and separately checks cursor
   ownership.
+- The web refs panel now consumes `next_cursor` first and falls back to
+  `next_offset` for older servers; Playwright covers a >10k cursor path and
+  asserts no offset=200 request is issued after switching.
+
+Known limitation: the first query stage still scans the symbol's complete
+target postings before GROUP BY/ORDER BY. The cursor avoids returning/replaying
+the prefix, not the posting scan; fixed page size is not yet fixed SQL work.
+Seekable ordered postings and first/middle/last page VM-work benchmarks are
+the next performance slice.
 
 Not yet delivered: full-text/symbol/file keyset continuations, work-budget
 completion reasons, exact/at_least/unknown count units and cancellation
@@ -73,10 +82,12 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
   `fullmatch` (single line, no CR/newline/space/slash, 2-65 chars) and
   `test-version.sh` covers newline/CR/blank/leading/trailing/invalid/length.
 - `verify-manifest.py` requires SHA256SUMS to cover the extracted tree
-  exactly: every regular file except SHA256SUMS, no missing/extra/duplicate
-  entries, valid digests and no absolute/traversal paths. `test-verify-archive.sh`
-  builds tiny archives and covers positive, empty manifest, truncated manifest,
-  duplicate and traversal cases.
+  exactly: every regular file except the **root** `SHA256SUMS`, no
+  missing/extra/duplicate entries, valid digests and no absolute/traversal
+  paths. A nested `web/SHA256SUMS` is treated as an ordinary file.
+  `test-verify-archive.sh` builds tiny archives and covers positive, empty
+  manifest, truncated manifest, duplicate, nested-name unlisted/listed and
+  traversal cases.
 - The new `package` CI job builds the release CLI and root web bundle, checks
   every required file, verifies every `SHA256SUMS` entry, and runs the same
   Ubuntu clean-directory install smoke.

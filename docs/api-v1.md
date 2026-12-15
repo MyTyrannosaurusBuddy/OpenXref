@@ -298,9 +298,11 @@ offset 硬上限。
 `confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、`next_cursor`、
 `complete`，以及 `requested_symbol_id`。keyset cursor 是不透明字符串，绑定
 loaded snapshot、symbol_id 和 origin；过期 snapshot 返回 409，跨
-symbol/origin 或损坏返回 400。首屏之后带 `next_cursor` 继续，不再重跑前缀；
-既有 `next_offset` 分页保持兼容。旧 `offset` 上限仍适用，cursor 用于跨过
-10k offset 上限。
+symbol/origin 或损坏返回 400。首屏之后带 `next_cursor` 继续，不再以
+OFFSET 丢弃已扫描前缀；但第一阶段仍按 symbol 扫描 target postings 后再按
+path/range 分组，尚未实现可 seek 的有序 postings，固定 page size 不等于
+固定 SQL work。既有 `next_offset` 分页保持兼容；旧 `offset` 上限仍适用，
+cursor 可跨过 10k offset 上限。
 
 一个 reference 按源码字节区间 `(file,start_byte,end_byte)` 聚合，不按原始
 symbol 字符串聚合：同一 occurrence 在多个 origin 下可能有不同的 raw symbol

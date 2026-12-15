@@ -95,4 +95,18 @@ printf '%s  ../escape\n' "$(printf '0%.0s' $(seq 1 64))" >> "$pkg/SHA256SUMS"
 pack "$pkg"
 expect_fail "$pkg.tar.gz" "path escapes archive root"
 
+# Only the root manifest is excluded from coverage; a nested file with the
+# same name must be listed and hashed like any other file.
+pkg="$(make_pkg openxref-test-nested-unlisted)"
+write_sums "$pkg" "${all_files[@]}"
+printf 'nested' > "$pkg/web/SHA256SUMS"
+pack "$pkg"
+expect_fail "$pkg.tar.gz" "nested unlisted SHA256SUMS"
+
+pkg="$(make_pkg openxref-test-nested-listed)"
+printf 'nested' > "$pkg/web/SHA256SUMS"
+write_sums "$pkg" "${all_files[@]}" web/SHA256SUMS
+pack "$pkg"
+expect_ok "$pkg.tar.gz"
+
 echo "archive verification ok"
