@@ -10,9 +10,9 @@ readable by every older binary.
 |---|---|---|
 | API | `v1` | `/api/v1/capabilities` |
 | On-disk index format | `21` | `build.index_format`, generation manifest |
-| Extractor rules | `19` | generation manifest, `/api/v1/stats` build |
+| Extractor rules | `19` | generation manifest |
 | Facts schema | `2` | internal facts cache key |
-| Snapshot identity | `gen-*` | `/health`, `/api/v1/snapshots`, manifests |
+| Snapshot identity | `gen-*` | `/api/v1/health`, `/api/v1/snapshots`, manifests |
 
 `/api/v1/capabilities` also reports the loaded snapshot and the binary
 version/commit/dirty flag. A client that needs a specific generation should pin
@@ -23,10 +23,19 @@ it with `snapshot_id`; a mismatch returns `409 snapshot_mismatch`.
 - v1 response fields are additive. Existing fields keep their meaning unless a
   documented bug fix requires a truthful correction (for example a status that
   was previously over-claimed).
-- Unknown or unsupported filters return a typed `400`; they are never silently
-  ignored.
-- `complete=false` with `next_offset=null` means a hard server limit was
-  reached, not that the result set was exhausted.
+- Known semantic filters that are unsupported by an endpoint return a typed
+  `400`; they are never silently ignored (for example `origin` on
+  `/api/v1/file/symbols` until implemented). Unknown extension parameters
+  such as `future=1` remain ignored for forward compatibility; the endpoint
+  schema documents this distinction.
+- `complete=false` with both `next_offset=null` and `next_cursor=null` means a
+  hard server limit was reached, not that the result set was exhausted. A
+  cursor page may legitimately have `next_offset=null` while `next_cursor`
+  continues the traversal; offset and cursor are mutually exclusive.
+- `/api/v1/health`, `/api/v1/snapshots` and `/api/v1/capabilities` describe
+  the loaded process state and do not accept/require a snapshot pin. Snapshot
+  data endpoints validate `snapshot_id` when supplied; `stats` is the frontend
+  bootstrap exception marked in the API contract.
 - Counts are not interchangeable: file hits, symbol hits and reference
   occurrences are different units. APIs document the unit next to the count.
 

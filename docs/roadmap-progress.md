@@ -46,6 +46,14 @@ slices.
   `7.60M/7.80M/8.00M`; 200k `1.6k/1.9k/1.9k` vs `15.2M/15.6M/16.0M`.
   Rare/zero refs keep the `idx_reftargets_symbol` path; selection and
   evidence-expansion plans are both pinned by tests.
+- Postings materialization is recorded in SQLite `meta`, not inferred from a
+  per-symbol EXISTS. A covered document with many hidden L1 refs legitimately
+  has zero default-view keys and now takes the bounded empty postings path
+  instead of falling back to the old target scan. Mutable test stores without
+  the marker retain the explicit fallback.
+- Page occurrence de-duplication checks both previous pages and duplicates
+  within the same page, preferring API canonical byte-range keys with the
+  UTF-16 display key as an old-server fallback.
 
 Known limitation: postings currently materialize the **default origin view**;
 explicit `origin=` requests still use the older target-posting scan. Per-origin
@@ -115,6 +123,12 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 - `package.sh` validates version, OS label and output path when called
   directly, not only through the workflow; `test-package-args.sh` covers
   invalid labels and dangerous output paths.
+- Release/package labels are validated with Python `fullmatch`, not line-based
+  grep: multiline version/CI/OS strings and CR are rejected before any path
+  construction.
+- Archive member precheck rejects non-canonical `.`/repeated-separator paths,
+  canonical duplicates, case-colliding paths and file/directory conflicts in
+  addition to extra roots, links and special files.
 - The new `package` CI job builds the release CLI and root web bundle, checks
   every required file, verifies every `SHA256SUMS` entry, and runs the same
   Ubuntu clean-directory install smoke.
@@ -162,6 +176,12 @@ GC dry-run/retention policy.
   Unknown non-semantic extras stay ignored for forward compatibility; docs
   distinguish pinned snapshot data endpoints from loaded-process discovery
   endpoints.
+- `/api/v1/file` and `/api/v1/xref/spans` validate `start_line` before any
+  arithmetic and use saturating default/max end calculation, so `usize::MAX`,
+  start>end and explicit-end shapes return typed 400 rather than panicking.
+- `/api/v1/file/symbols` now declares `origin` and rejects it explicitly
+  (unsupported outline origin filter) instead of silently returning
+  unfiltered results; HTTP regression added.
 
 Not yet delivered: `xref xref --json`, full OpenAPI document, permanent
 per-parameter schema registry, context bundle, MCP adapter and explicit symbol
