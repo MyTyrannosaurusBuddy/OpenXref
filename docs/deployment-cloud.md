@@ -109,7 +109,7 @@ bash ~/openxref/deploy/cloud/stop.sh
 
 ## Current xnu deployment
 
-Verified 2026-12-15 after deploying `c033a3c`:
+Verified 2026-12-15 after deploying `db2965e`:
 
 - binary `db2965e`, web `db2965e`, dirty `false`
 - index `gen-1797327718827`, format 21, extractor 19; builder matches binary
