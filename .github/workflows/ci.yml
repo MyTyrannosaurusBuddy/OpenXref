@@ -50,13 +50,13 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - name: Download Tomcat servlet API
+      - name: Download servlet API
         run: |
-          curl -fsSL https://archive.apache.org/dist/tomcat/tomcat-10/v10.1.61/bin/apache-tomcat-10.1.61.tar.gz -o /tmp/tomcat.tar.gz
-          mkdir -p /tmp/tomcat
-          tar -xzf /tmp/tomcat.tar.gz -C /tmp/tomcat --strip-components=1
+          curl -fsSL --retry 5 --retry-connrefused --connect-timeout 10 \
+            https://repo1.maven.org/maven2/jakarta/servlet/jakarta.servlet-api/6.0.0/jakarta.servlet-api-6.0.0.jar \
+            -o /tmp/servlet-api.jar
       - name: Proxy routing smoke
-        run: pwsh -NoProfile -File deploy/tomcat-proxy/test.ps1 -ServletApi /tmp/tomcat/lib/servlet-api.jar
+        run: pwsh -NoProfile -File deploy/tomcat-proxy/test.ps1 -ServletApi /tmp/servlet-api.jar
 
   package:
     runs-on: ubuntu-latest
