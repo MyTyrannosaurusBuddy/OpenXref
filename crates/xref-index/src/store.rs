@@ -5554,6 +5554,93 @@ mod tests {
     }
 
     #[test]
+    fn rare_alias_postings_match_the_fallback_scan() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let l1 = add_symbol(&mut s, "c::a", "a", "function");
+        s.insert_symbol_location(l1, fid, 0, 1, 1, 1, 1, 2, "definition")
+            .unwrap();
+        let scip = s
+            .upsert_symbol(
+                "scip",
+                "scip|test|a",
+                Some("cxx . a.c/ a#"),
+                "c",
+                "a",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "scip:test",
+            )
+            .unwrap();
+        s.insert_symbol_location(scip, fid, 0, 1, 1, 1, 1, 2, "definition")
+            .unwrap();
+        let r = s
+            .insert_ref(
+                fid,
+                10,
+                11,
+                2,
+                1,
+                2,
+                2,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id: r,
+            symbol_id: l1,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+
+        let keys: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM ref_occurrence_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(keys, 1, "rare postings stay bounded");
+
+        let via_postings = s.refs_for_symbol_page(l1, 10, 0).unwrap();
+        assert_eq!(via_postings.len(), 1);
+        assert_eq!(via_postings[0].target_symbol_id, Some(scip));
+        assert_eq!(via_postings[0].relation.as_deref(), Some("alias_primary"));
+        assert_eq!(via_postings[0].start_byte, 10);
+        assert_eq!(via_postings[0].end_byte, 11);
+        assert!(via_postings[0]
+            .evidence
+            .iter()
+            .any(|e| e.via_alias && e.target_symbol_id == scip));
+
+        // The explicit fallback used by mutable stores must return the same
+        // occurrence, identity and evidence, not just the same count.
+        s.conn
+            .execute("DELETE FROM meta WHERE key='ref_occurrence_keys'", [])
+            .unwrap();
+        let fallback = s.refs_for_symbol_page(l1, 10, 0).unwrap();
+        assert_eq!(fallback.len(), via_postings.len());
+        let a = &via_postings[0];
+        let b = &fallback[0];
+        assert_eq!(a.path, b.path);
+        assert_eq!(a.start_byte, b.start_byte);
+        assert_eq!(a.end_byte, b.end_byte);
+        assert_eq!(a.target_symbol_id, b.target_symbol_id);
+        assert_eq!(a.relation, b.relation);
+        assert_eq!(a.status, b.status);
+        assert_eq!(a.evidence.len(), b.evidence.len());
+        assert_eq!(a.primary_is_final, b.primary_is_final);
+    }
+
+    #[test]
     fn covered_hidden_refs_use_empty_postings_without_fallback() {
         let (_d, mut s) = tmp_store();
         let fid = add_file(&mut s, "a.c");

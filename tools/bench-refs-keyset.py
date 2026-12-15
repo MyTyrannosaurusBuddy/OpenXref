@@ -61,7 +61,7 @@ CREATE TABLE ref_occurrence_keys(symbol_id INTEGER, file_id INTEGER,
 """
 
 
-def build(conn, count, files):
+def build(conn, count, files, hidden_covered=False):
     conn.executescript(SCHEMA)
     per = (count + files - 1) // files
     rows = []
@@ -71,6 +71,11 @@ def build(conn, count, files):
     for f in range(files):
         path = f"src/f{f:05}.c"
         conn.execute("INSERT INTO files(id,path) VALUES(?,?)", (f + 1, path))
+        if hidden_covered:
+            conn.execute(
+                "INSERT INTO document_coverage(file_id,origin,state) VALUES(?,?,?)",
+                (f + 1, "ctx-a", "covered"),
+            )
         for i in range(per):
             if made >= count:
                 break
@@ -79,7 +84,8 @@ def build(conn, count, files):
             rows.append((made + 1, f + 1, start, start + 1, line, 1, line, 2,
                          "a", "function", "resolved", "l1"))
             targets.append((made + 1, 1, 0, "l1", "heuristic"))
-            keys.append((1, f + 1, path, start, start + 1, line, 1, line, 2))
+            if not hidden_covered:
+                keys.append((1, f + 1, path, start, start + 1, line, 1, line, 2))
             made += 1
     conn.executemany("INSERT INTO refs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     conn.executemany("INSERT INTO ref_targets VALUES(?,?,?,?,?)", targets)
@@ -116,10 +122,28 @@ def main():
     ap.add_argument("--count", type=int, default=100_000)
     ap.add_argument("--files", type=int, default=1)
     ap.add_argument("--page", type=int, default=100)
+    ap.add_argument(
+        "--hidden-covered",
+        action="store_true",
+        help="all L1 refs are hidden by a covered document; postings must be empty",
+    )
     args = ap.parse_args()
 
     conn = sqlite3.connect(":memory:")
-    count = build(conn, args.count, args.files)
+    count = build(conn, args.count, args.files, hidden_covered=args.hidden_covered)
+    if args.hidden_covered:
+        postings = conn.execute("SELECT COUNT(*) FROM ref_occurrence_keys").fetchone()[0]
+        print(f"hidden_l1_refs={count} files={args.files} page={args.page} postings={postings}")
+        print("plan:", conn.execute("EXPLAIN QUERY PLAN " + NEW_SQL, (1, "", 0, 0, args.page)).fetchall())
+        new = median3(conn, NEW_SQL, (1, "", 0, 0, args.page))
+        old = median3(
+            conn, OLD_SQL, (1, 1, None, args.page, 0, None, None, None)
+        )
+        print("path\tms\tvm_ticks")
+        print(f"new_postings_empty\t{new[0]:.3f}\t{new[1]}")
+        print(f"old_target_scan_hidden\t{old[0]:.3f}\t{old[1]}")
+        return
+
     positions = {
         "first": 0,
         "middle": max(0, count // 2 - args.page),

@@ -37,6 +37,48 @@ fn hit_paths(searcher: &Searcher, q: &str) -> HashSet<String> {
         .collect()
 }
 
+/// The default-view postings must be exactly the deduplicated set of
+/// occurrence ranges with at least one default-visible target. This is the
+/// same SQL filter used by `rebuild_ref_occurrence_keys`, so an incremental,
+/// no-op or SCIP-updated generation cannot silently keep stale keys.
+fn assert_occurrence_postings_consistent(s: &Searcher, label: &str) {
+    let conn = s.store().conn();
+    let marker: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='ref_occurrence_keys'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert_eq!(
+        marker.as_deref(),
+        Some("1"),
+        "{label}: materialized postings marker"
+    );
+    let actual: i64 = conn
+        .query_row("SELECT COUNT(*) FROM ref_occurrence_keys", [], |r| r.get(0))
+        .unwrap();
+    let expected: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM (
+               SELECT t.symbol_id, f.path, r.start_byte, r.end_byte
+               FROM ref_targets t
+               JOIN refs r ON r.id=t.ref_id
+               JOIN files f ON f.id=r.file_id
+               WHERE r.origin!='l1'
+                  OR NOT EXISTS (SELECT 1 FROM document_coverage dc
+                                 WHERE dc.file_id=r.file_id)
+               GROUP BY t.symbol_id, f.path, r.start_byte, r.end_byte)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        actual, expected,
+        "{label}: postings must equal default-visible target occurrences"
+    );
+}
+
 #[test]
 fn full_text_core_rejects_symbol_and_filter_only_queries() {
     let (_root, _idx, s) = indexed(&[("a.c", "int main(void) { return 0; }\n")]);
@@ -1247,6 +1289,22 @@ fn db_dump(s: &Searcher) -> Vec<String> {
              ORDER BY 1,5,2",
             6,
         ),
+        (
+            "K",
+            "SELECT s.name, s.kind, COALESCE(s.scope,''), COALESCE(s.container,''),
+                    f.path, k.start_byte, k.end_byte, k.line, k.col,
+                    k.end_line, k.end_col
+             FROM ref_occurrence_keys k
+             JOIN symbols s ON s.id=k.symbol_id
+             JOIN files f ON f.id=k.file_id
+             ORDER BY 5,6,1,2,3,4",
+            11,
+        ),
+        (
+            "M",
+            "SELECT key, value FROM meta WHERE key='ref_occurrence_keys' ORDER BY 1",
+            2,
+        ),
     ];
     let mut out = Vec::new();
     for (tag, sql, cols) in queries {
@@ -1272,6 +1330,8 @@ fn incremental_matches_full_rebuild() {
         build_index(&IndexOptions::new(root.path(), full.path())).unwrap();
         let a = Searcher::open(root.path(), inc.path()).unwrap();
         let b = Searcher::open(root.path(), full.path()).unwrap();
+        assert_occurrence_postings_consistent(&a, &format!("{label} incremental"));
+        assert_occurrence_postings_consistent(&b, &format!("{label} full"));
         assert_eq!(
             search_dump(&a),
             search_dump(&b),
@@ -1479,8 +1539,10 @@ fn repeated_unchanged_builds_publish_nothing() {
         manifest_before,
         "the manifest must not be rewritten"
     );
-    // The untouched index still serves its content.
+    // The untouched index still serves its content and keeps its materialized
+    // postings marker (a no-op must not drop or invalidate it).
     let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_occurrence_postings_consistent(&s, "unchanged no-op build");
     assert_eq!(s.search(&parse_query("f"), 10).unwrap().hits.len(), 1);
 }
 
@@ -2058,6 +2120,7 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     assert_eq!(manifest["refs"], db_refs);
 
     let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_occurrence_postings_consistent(&s, "SCIP import");
     // b.c's L1 reference still has a target: L1 locations were kept.
     let targets_from_b: i64 = s
         .store()
@@ -2143,6 +2206,7 @@ fn scip_import_covers_documents_and_preserves_other_l1_refs() {
     assert_eq!(trusted.matched, 1);
     assert_eq!(trusted.revision.as_deref(), Some("test-rev"));
     let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_occurrence_postings_consistent(&s, "second SCIP import");
     let ref_conf: String = s
         .store()
         .conn()
