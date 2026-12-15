@@ -145,7 +145,7 @@ pair.
 Not yet delivered: explicit retained-snapshot selection, leases, rollback and
 GC dry-run/retention policy.
 
-### #42 (commit `46a01e8`)
+### #42 (commit `f2e6149`)
 
 - `xref search ... --json` emits the same JSON hit shape as
   `GET /api/v1/search` (0-based UTF-16 lines/characters, snapshot id,
@@ -156,9 +156,16 @@ GC dry-run/retention policy.
   `--offset`; `full_search_json` validates limit/offset with checked arithmetic.
 - `GET /api/v1/capabilities` publishes api version, snapshot, endpoints,
   numeric limits and feature flags for machine negotiation.
+- Malformed known query parameters (`limit=abc`, bad symbol ids, etc.) now go
+  through a typed `ApiQuery` extractor and return the same
+  `{error,code,retryable}` JSON envelope as domain errors, not axum plain text.
+  Unknown non-semantic extras stay ignored for forward compatibility; docs
+  distinguish pinned snapshot data endpoints from loaded-process discovery
+  endpoints.
 
-Not yet delivered: `xref xref --json`, OpenAPI schema, typed JSON errors,
-context bundle, MCP adapter and explicit symbol handles.
+Not yet delivered: `xref xref --json`, full OpenAPI document, permanent
+per-parameter schema registry, context bundle, MCP adapter and explicit symbol
+handles.
 
 ### #33 (commit `f4b5bc3`)
 
@@ -312,5 +319,5 @@ preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `db2965e` (binary + web); index
-  `gen-1797327718827`, extractor 19, format 21; compatible.
+- Deployment `f2e6149` (binary) + `db2965e` (web); index
+  `gen-1797333040135`, extractor 19, format 21; compatible.
