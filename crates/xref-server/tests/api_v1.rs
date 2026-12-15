@@ -221,6 +221,7 @@ async fn capabilities_publish_limits_and_snapshot_identity() {
         .iter()
         .any(|e| e == "/api/v1/refs"));
     assert_eq!(v["features"]["full_text"], true);
+    assert_eq!(v["features"]["refs_keyset_cursor"], true);
     let languages = v["languages"].as_array().unwrap();
     let kotlin = languages.iter().find(|l| l["id"] == "kotlin").unwrap();
     assert_eq!(kotlin["l0_search"], true);
@@ -261,6 +262,135 @@ async fn health_is_snapshot_scoped_and_does_not_require_pinning() {
     assert!(v["available_workers"].as_u64().unwrap() >= 1);
     assert!(v["queue_timeout_ms"].as_u64().unwrap() >= 1);
     assert!(v["build"]["commit"].is_string());
+}
+
+#[tokio::test]
+async fn refs_cursor_traverses_more_than_ten_thousand_occurrences() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "a.c",
+        "int f(void) { return 0; }\nint g(void) { return 0; }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (fid, f, g) = {
+        let conn = rusqlite::Connection::open(index_db_path(idx.path())).unwrap();
+        let fid: i64 = conn
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        let f: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='f' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let g: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='g' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<10004)
+             INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                              name,kind,resolution_status,origin)
+             SELECT ?1, 100000+x*10, 100000+x*10+1, x+1, 1, x+1, 2,
+                    'x', 'function', 'resolved', 'l1' FROM n",
+            rusqlite::params![fid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+             SELECT id, ?1, 0, 'l1', 'heuristic' FROM refs WHERE name='x'",
+            rusqlite::params![f],
+        )
+        .unwrap();
+        (fid, f, g)
+    };
+    let _ = fid;
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+
+    let first_uri = format!("/api/v1/refs?symbol_id={f}&limit=1000");
+    let (s, first) = get(&app, &first_uri).await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert_eq!(first["references"].as_array().unwrap().len(), 1000);
+    assert!(first["next_cursor"].is_string());
+    assert_eq!(
+        first["next_offset"], 1000,
+        "offset pagination stays compatible"
+    );
+
+    let mut cursor = first["next_cursor"].as_str().unwrap().to_string();
+    let sample_cursor = cursor.clone();
+    let mut starts: Vec<u64> = first["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["start_byte"].as_u64().unwrap())
+        .collect();
+    let mut pages = 1;
+    while !cursor.is_empty() && pages < 20 {
+        let uri = format!("/api/v1/refs?symbol_id={f}&limit=1000&cursor={cursor}");
+        let (s, page) = get(&app, &uri).await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+        assert!(
+            page["next_offset"].is_null(),
+            "cursor pages do not emit an offset token"
+        );
+        starts.extend(
+            page["references"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["start_byte"].as_u64().unwrap()),
+        );
+        cursor = page["next_cursor"].as_str().unwrap_or("").to_string();
+        if page["complete"] == true {
+            break;
+        }
+        pages += 1;
+    }
+    assert_eq!(starts.len(), 10_005, "all occurrences are reachable");
+    let unique: std::collections::HashSet<u64> = starts.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        starts.len(),
+        "cursor traversal has no duplicates"
+    );
+    let mut sorted = starts.clone();
+    sorted.sort_unstable();
+    assert_eq!(starts, sorted, "keyset order is stable");
+
+    // Cursor ownership: malformed, symbol mismatch, offset conflict, snapshot.
+    let (s, _) = get(&app, &format!("/api/v1/refs?symbol_id={f}&cursor=refs1:zz")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = get(
+        &app,
+        &format!("/api/v1/refs?symbol_id={g}&cursor={sample_cursor}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "cursor is symbol-bound");
+    let (s, _) = get(
+        &app,
+        &format!("/api/v1/refs?symbol_id={f}&cursor={sample_cursor}&offset=10"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "cursor and offset conflict");
+
+    let f2 = fixture(&[("a.c", "int f(void) { return 0; }\n")]);
+    assert_ne!(first["snapshot_id"], f2.snapshot, "fixtures must differ");
+    let (_, syms) = get(&f2.app, "/api/v1/symbols?name=f&role=definition").await;
+    let f2_id = syms["symbols"][0]["symbol_id"].as_i64().unwrap();
+    let (s, _) = get(
+        &f2.app,
+        &format!("/api/v1/refs?symbol_id={f2_id}&cursor={sample_cursor}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "cursor is snapshot-bound");
 }
 
 #[tokio::test]

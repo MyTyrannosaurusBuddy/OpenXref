@@ -76,8 +76,9 @@ origin 都完整；`overloaded=true` 说明当前活跃 job 已达到 worker 上
 返回 version/limits/feature negotiation：
 `api_version`、`snapshot_id`、`index_format`、`build`、`endpoints[]`、
 `limits`（search/offset/file lines/file symbols/refs/symbols/files/spans）、
-`features`（full text、definition/symbol/file search、refs、include、
-workspace/snapshot catalog、file outline）以及 `languages[]`。
+`features`（full text、definition/symbol/file search、refs、refs keyset
+cursor、include、workspace/snapshot catalog、file outline）以及
+`languages[]`。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
 `filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
@@ -287,15 +288,19 @@ offset 硬上限。
 
 ## 9. `GET /api/v1/refs`
 
-请求：`symbol_id`、`limit`（默认 **100**，服务端上限 1000）、`offset`、
-`origin?`、`snapshot_id?`。
+请求：`symbol_id`、`limit`（默认 **100**，服务端上限 1000）、`offset?`、
+`cursor?`、`origin?`、`snapshot_id?`。`offset` 与 `cursor` 互斥。
 
 返回：`references[]`（`path`、`kind`、`status`、`relation`、
 `target_symbol_id`、`target_rank`、`origins`、`primary_conflict`、
 `primary_is_final`、`evidence[]`、`evidence_partial`、`partial_reason`、
 `untargeted_origins`、`candidates_truncated`、`confidence`、
-`confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、`complete`，
-以及 `requested_symbol_id`。
+`confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、`next_cursor`、
+`complete`，以及 `requested_symbol_id`。keyset cursor 是不透明字符串，绑定
+loaded snapshot、symbol_id 和 origin；过期 snapshot 返回 409，跨
+symbol/origin 或损坏返回 400。首屏之后带 `next_cursor` 继续，不再重跑前缀；
+既有 `next_offset` 分页保持兼容。旧 `offset` 上限仍适用，cursor 用于跨过
+10k offset 上限。
 
 一个 reference 按源码字节区间 `(file,start_byte,end_byte)` 聚合，不按原始
 symbol 字符串聚合：同一 occurrence 在多个 origin 下可能有不同的 raw symbol
@@ -315,8 +320,8 @@ primary。`primary_is_final=false`（同时 `evidence_partial=true` 且
 observed 值；该 occurrence 不应自动导航。每个 occurrence 的 ref 行与 target
 tuple 分别有上限（当前 ref 行 1024、target tuple 512），任一上限命中都会显式
 partial，绝不返回未标注的完整结论。`untargeted_origins` 列出只有 ref、
-没有任何 target 的 origin。`complete=false` 时继续带 `offset` 翻页；不要假定
-第一页就是全部。
+没有任何 target 的 origin。`complete=false` 时继续带 `next_cursor`（或旧
+`offset`）翻页；不要假定第一页就是全部。
 
 ## 10. `GET /api/v1/tree`
 

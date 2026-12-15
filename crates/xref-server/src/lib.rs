@@ -23,7 +23,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -980,8 +980,77 @@ struct V1Refs {
     snapshot_id: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    /// Opaque keyset continuation. Mutually exclusive with `offset`.
+    cursor: Option<String>,
     /// Optional import context; omitted means merge all valid origins.
     origin: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RefsCursorPayload {
+    v: u32,
+    snapshot_id: String,
+    symbol_id: i64,
+    origin: Option<String>,
+    path: String,
+    start_byte: u32,
+    end_byte: u32,
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for i in (0..bytes.len()).step_by(2) {
+        out.push((nibble(bytes[i])? << 4) | nibble(bytes[i + 1])?);
+    }
+    Some(out)
+}
+
+fn encode_refs_cursor(payload: &RefsCursorPayload) -> String {
+    let body = serde_json::to_vec(payload).expect("cursor payload serializes");
+    format!("refs1:{}", hex_encode(&body))
+}
+
+fn decode_refs_cursor(raw: &str) -> Result<RefsCursorPayload, ApiError> {
+    let body = raw
+        .strip_prefix("refs1:")
+        .and_then(hex_decode)
+        .ok_or_else(|| ApiError::bad_request("invalid cursor".to_string()))?;
+    let payload: RefsCursorPayload = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::bad_request("invalid cursor payload".to_string()))?;
+    if payload.v != 1 {
+        return Err(ApiError::bad_request(
+            "unsupported cursor version".to_string(),
+        ));
+    }
+    if payload.path.is_empty() || payload.path.len() > 4096 || payload.path.contains('\0') {
+        return Err(ApiError::bad_request("invalid cursor path".to_string()));
+    }
+    if payload.start_byte > payload.end_byte {
+        return Err(ApiError::bad_request("invalid cursor range".to_string()));
+    }
+    Ok(payload)
 }
 
 async fn v1_refs(
@@ -994,7 +1063,31 @@ async fn v1_refs(
 fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, 1000);
-    let offset = paged_offset(p.offset)?;
+    if p.cursor.is_some() && p.offset.is_some() {
+        return Err(ApiError::bad_request(
+            "cursor and offset are mutually exclusive".to_string(),
+        ));
+    }
+    let cursor = p.cursor.as_deref().map(decode_refs_cursor).transpose()?;
+    let offset = if cursor.is_some() {
+        0
+    } else {
+        paged_offset(p.offset)?
+    };
+    if let Some(c) = &cursor {
+        if c.snapshot_id != searcher.snapshot_id() {
+            return Err(ApiError::conflict(format!(
+                "cursor represents snapshot {} but loaded snapshot is {}",
+                c.snapshot_id,
+                searcher.snapshot_id()
+            )));
+        }
+        if c.symbol_id != p.symbol_id || c.origin != p.origin {
+            return Err(ApiError::bad_request(
+                "cursor does not belong to this symbol/origin query".to_string(),
+            ));
+        }
+    }
     if !searcher.store().symbol_exists(p.symbol_id)? {
         return Err(ApiError::not_found(format!(
             "symbol {} does not exist in this snapshot",
@@ -1002,12 +1095,25 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
         )));
     }
     // Bounded in SQL: read limit+1 rows to know whether more remain.
-    let page = searcher.store().refs_for_symbol_page_with_origin(
-        p.symbol_id,
-        limit + 1,
-        offset,
-        p.origin.as_deref(),
-    )?;
+    let page = if let Some(c) = &cursor {
+        searcher.store().refs_for_symbol_page_after(
+            p.symbol_id,
+            limit + 1,
+            p.origin.as_deref(),
+            &xref_index::store::RefOccurrenceCursor {
+                path: c.path.clone(),
+                start_byte: c.start_byte,
+                end_byte: c.end_byte,
+            },
+        )?
+    } else {
+        searcher.store().refs_for_symbol_page_with_origin(
+            p.symbol_id,
+            limit + 1,
+            offset,
+            p.origin.as_deref(),
+        )?
+    };
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut references: Vec<Value> = Vec::new();
     for r in page.iter().take(limit) {
@@ -1044,11 +1150,30 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
         }));
     }
     let complete = page.len() <= limit;
+    let next_cursor = if complete {
+        Value::Null
+    } else {
+        let last = &page[limit - 1];
+        json!(encode_refs_cursor(&RefsCursorPayload {
+            v: 1,
+            snapshot_id: searcher.snapshot_id().to_string(),
+            symbol_id: p.symbol_id,
+            origin: p.origin.clone(),
+            path: last.path.clone(),
+            start_byte: last.start_byte,
+            end_byte: last.end_byte,
+        }))
+    };
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "requested_symbol_id": p.symbol_id,
         "references": references,
-        "next_offset": next_page(offset, references.len(), !complete),
+        "next_cursor": next_cursor,
+        "next_offset": if cursor.is_some() {
+            Value::Null
+        } else {
+            next_page(offset, references.len(), !complete)
+        },
         "complete": complete,
     })))
 }
@@ -1111,6 +1236,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "workspace_catalog": true,
             "snapshot_catalog": true,
             "file_outline": true,
+            "refs_keyset_cursor": true,
             "cors": st.cors_enabled,
         },
         "languages": xref_index::language_capabilities(),

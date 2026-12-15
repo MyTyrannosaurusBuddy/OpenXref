@@ -9,7 +9,7 @@ slices.
 | #32 | Reproducible scale/quality/latency benchmarks | First slice shipped | Synthetic 10k report + identity; next fixed real corpora and 1M limit |
 | #33 | Workspace/repository/revision identity | First slice shipped | `/api/v1/workspace` exposes repo names/file counts; next: actual commit/dirty or explicit unknown per repo |
 | #34 | Retained immutable snapshots | First slice shipped | `/api/v1/snapshots` lists generations/current/loaded; next explicit retained selection + GC dry-run |
-| #35 | Resumable bounded search/refs | Partial | Refs keyset cursor with snapshot/symbol binding; then search continuation sessions |
+| #35 | Resumable bounded search/refs | First cursor slice shipped | Refs snapshot/symbol/origin-bound keyset cursor >10k; next full-text continuation sessions and completion/count contract |
 | #36 | Admission, budgets, latency isolation | First slice shipped | Per-query work budget, cancellation accounting, richer metrics; health/503 deadline are in place |
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
 | #38 | Metadata navigation and suggestions | Not started | Shared path index for children; bounded prefix suggest API |
@@ -23,6 +23,22 @@ slices.
 | #46 | CI/releases/compatibility gates | Partial | Three-OS package/install dry-run green; next tagged GitHub Release and transitive notices |
 
 ## Delivered first slices
+
+### #35 (commit pending)
+
+- `/api/v1/refs` accepts an opaque `refs1:` keyset cursor bound to the loaded
+  snapshot, symbol_id and origin; offset and cursor are mutually exclusive.
+- Occurrence order is path + byte range; cursor traversal does not replay the
+  prefix and is not limited by the 10k offset cap. Malformed/wrong-owner
+  cursors return 400, stale-snapshot cursors 409.
+- Response adds `next_cursor`; the legacy `next_offset` token remains for
+  offset clients. A 10,005-occurrence same-file HTTP fixture traverses all
+  pages with no duplicates and stable order, and separately checks cursor
+  ownership.
+
+Not yet delivered: full-text/symbol/file keyset continuations, work-budget
+completion reasons, exact/at_least/unknown count units and cancellation
+semantics.
 
 ### #32 (commit `f63d6ec`)
 

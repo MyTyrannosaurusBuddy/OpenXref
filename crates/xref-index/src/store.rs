@@ -31,6 +31,15 @@ pub fn alias_conflict_count() -> u64 {
 /// Must remain index-driven from `ref_targets(symbol_id)`: only after a rare
 /// requested/alias target selects occurrence keys do we expand complete
 /// evidence. `tests::refs_page_selection_uses_reverse_index` pins the plan.
+/// Opaque keyset position for refs paging. The caller encodes ownership
+/// (snapshot/symbol/origin) alongside this last occurrence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefOccurrenceCursor {
+    pub path: String,
+    pub start_byte: u32,
+    pub end_byte: u32,
+}
+
 const REFS_PAGE_KEYS_SQL: &str = "SELECT r.file_id, r.start_byte, r.end_byte,
             MIN(r.line), MIN(r.col), MIN(r.end_line), MIN(r.end_col), f.path
      FROM ref_targets req
@@ -43,7 +52,12 @@ const REFS_PAGE_KEYS_SQL: &str = "SELECT r.file_id, r.start_byte, r.end_byte,
                SELECT 1 FROM document_coverage dc
                WHERE dc.file_id=r.file_id AND dc.origin=?3)))))
      GROUP BY r.file_id, r.start_byte, r.end_byte, f.path
-     ORDER BY f.path, MIN(r.line), MIN(r.col), r.start_byte, r.end_byte
+     HAVING (?6 IS NULL
+             OR f.path > ?6
+             OR (f.path = ?6
+                 AND (r.start_byte > ?7
+                      OR (r.start_byte = ?7 AND r.end_byte > ?8))))
+     ORDER BY f.path, r.start_byte, r.end_byte, MIN(r.line), MIN(r.col)
      LIMIT ?4 OFFSET ?5";
 
 /// Second stage: expand one selected byte range. The composite
@@ -2604,7 +2618,7 @@ impl Store {
     }
 
     pub fn refs_for_symbol(&self, symbol_id: i64) -> Result<Vec<XrefLocation>> {
-        self.refs_for_symbol_query(symbol_id, None, 0, None)
+        self.refs_for_symbol_query(symbol_id, None, 0, None, None)
     }
 
     /// One page of a symbol's references, bounded in SQL. Fetch
@@ -2616,6 +2630,18 @@ impl Store {
         offset: usize,
     ) -> Result<Vec<XrefLocation>> {
         self.refs_for_symbol_page_with_origin(symbol_id, limit, offset, None)
+    }
+
+    /// Keyset page after one occurrence. `offset` must be zero; the caller is
+    /// responsible for binding the cursor to snapshot/symbol/origin.
+    pub fn refs_for_symbol_page_after(
+        &self,
+        symbol_id: i64,
+        limit: usize,
+        origin: Option<&str>,
+        after: &RefOccurrenceCursor,
+    ) -> Result<Vec<XrefLocation>> {
+        self.refs_for_symbol_query(symbol_id, Some(limit), 0, origin, Some(after))
     }
 
     /// Merged reference list for one identity, optionally restricted to one
@@ -2634,7 +2660,7 @@ impl Store {
         offset: usize,
         origin: Option<&str>,
     ) -> Result<Vec<XrefLocation>> {
-        self.refs_for_symbol_query(symbol_id, Some(limit), offset, origin)
+        self.refs_for_symbol_query(symbol_id, Some(limit), offset, origin, None)
     }
 
     fn refs_for_symbol_query(
@@ -2643,6 +2669,7 @@ impl Store {
         limit: Option<usize>,
         offset: usize,
         origin: Option<&str>,
+        after: Option<&RefOccurrenceCursor>,
     ) -> Result<Vec<XrefLocation>> {
         // Bounded per occurrence; hitting either limit is explicit partial
         // evidence, never a silently complete primary.
@@ -2674,7 +2701,16 @@ impl Store {
         let keys = {
             let mut stmt = self.conn.prepare(REFS_PAGE_KEYS_SQL)?;
             let rows = stmt.query_map(
-                params![symbol_id, other, origin, limit_arg, offset as i64],
+                params![
+                    symbol_id,
+                    other,
+                    origin,
+                    limit_arg,
+                    offset as i64,
+                    after.map(|c| c.path.as_str()),
+                    after.map(|c| c.start_byte),
+                    after.map(|c| c.end_byte)
+                ],
                 |r| {
                     Ok(Key {
                         file_id: r.get(0)?,
@@ -5346,9 +5382,19 @@ mod tests {
             .conn
             .prepare(&format!("EXPLAIN QUERY PLAN {REFS_PAGE_KEYS_SQL}"))
             .unwrap()
-            .query_map(params![a, a, Option::<String>::None, 10i64, 0i64], |row| {
-                row.get::<_, String>(3)
-            })
+            .query_map(
+                params![
+                    a,
+                    a,
+                    Option::<String>::None,
+                    10i64,
+                    0i64,
+                    Option::<String>::None,
+                    Option::<u32>::None,
+                    Option::<u32>::None
+                ],
+                |row| row.get::<_, String>(3),
+            )
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
