@@ -36,7 +36,7 @@ slices.
 Not yet delivered: fixed real multi-repo checkouts, 100k/1M runs, mixed
 concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 
-### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `662dacb`)
+### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `5bea25a`)
 
 - `.github/workflows/ci.yml`: SHA-bound Linux/Windows/macOS rustfmt + clippy
   (`-D warnings`) + tests; Linux web build-base + Playwright; Tomcat proxy
@@ -56,9 +56,6 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 - The new `package` CI job builds the release CLI and root web bundle, checks
   every required file, verifies every `SHA256SUMS` entry, and runs the same
   Ubuntu clean-directory install smoke.
-- `release.yml` also supports `workflow_dispatch` with a dry-run version label;
-  publish is skipped unless the ref is a `v*` tag. Publishing uses explicit
-  `--repo "$GITHUB_REPOSITORY"`.
 - Added the standard Apache-2.0 [LICENSE](../LICENSE) matching the existing
   `Cargo.toml`/README declaration, a direct-dependency
   [THIRD-PARTY.md](../THIRD-PARTY.md) notice, and
@@ -66,10 +63,11 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
   versions, upgrade, rollback and source/index data protection.
 - Local dry-run on 2026-12-15 produced Linux and Windows tarballs; the
   extracted Linux `xref` and Windows `xref.exe` both printed `xref 0.1.0`.
-- A real `workflow_dispatch` dry-run (`49455149067`, version
-  `v0.1.0-dryrun2`) built and install-smoked the package on Ubuntu, macOS and
-  Windows; all three jobs succeeded, binary build-commit provenance matched,
-  and the conditional publish job was correctly skipped.
+- A real `workflow_dispatch` dry-run (`49477220822`, version
+  `v0.1.0-dryrun4`) extracted each platform tarball, verified required files
+  and SHA256SUMS, ran the extracted install smoke, and matched binary
+  build-commit provenance on Ubuntu, macOS and Windows. All three jobs
+  succeeded and the conditional publish job was correctly skipped.
 
 Not yet delivered: a pushed `v*` tag that publishes a GitHub Release, a
 generated transitive dependency inventory with bundled notices, and a full
@@ -119,7 +117,7 @@ nested/worktree/local-manifest support and repo/revision filters on search.
 Not yet delivered: boolean/parenthesized query AST, occurrence-level
 predicates, query capabilities and oracle differential tests.
 
-### #40 (commit `44f6ddf`)
+### #40 (commit `7a9da1b`)
 
 - `Language::is_parsed` no longer claims Kotlin; detection remains for L0 text
   search. This matches `xref_parse::langs::config_for`.
@@ -189,7 +187,7 @@ preview and keyboard navigation.
   stable paging, an EXPLAIN plan gate over 2k unrelated refs, a dense
   untargeted HTTP partial response, and index-format 20 rebuild.
 
-### #47 (commit `44f6ddf`)
+### #47 (commit `7a9da1b`)
 
 - Span selection chooses cap+1 distinct byte ranges, builds the boundary range
   too, runs the overlap sweep over all of them, then truncates to cap. A real
