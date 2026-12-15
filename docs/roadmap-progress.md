@@ -140,10 +140,14 @@ benchmark evidence.
 Not yet delivered: kind/path/origin/confidence filters, snippets, definition
 preview and keyboard navigation.
 
-### #49 (commit `fde034a`)
+### #49 (commit `4adc5f7`)
 
 - `/api/v1/refs` now selects occurrences from `idx_reftargets_symbol`, then
   expands each selected byte span to all visible refs across origins/ref ids.
+- The expansion uses the new composite `idx_refs_occurrence` index
+  (`file_id,start_byte,end_byte,origin`); an EXPLAIN gate covers both stages.
+  Dense untargeted ref rows are bounded independently of target tuples and
+  produce explicit `evidence_partial`/`primary_is_final=false`.
 - Each reference exposes lossless `origins`, `primary_conflict`,
   `primary_is_final`, `evidence_partial`/`partial_reason`, `untargeted_origins`
   and per-tuple `evidence[]` (`origin`, raw/canonical target, rank,
@@ -154,38 +158,45 @@ preview and keyboard navigation.
   one conflict group.
 - Fixtures cover two ref ids/two origins A-vs-B primaries, A rank0/rank1 mixed
   with an unrelated exact B, explicit origin, comma-containing origin, alias,
-  stable paging and an EXPLAIN plan gate over 2k unrelated refs.
+  stable paging, an EXPLAIN plan gate over 2k unrelated refs, a dense
+  untargeted HTTP partial response, and index-format 20 rebuild.
 
-### #47 (commit `fde034a`)
+### #47 (commit `4adc5f7`)
 
-- Span selection now chooses cap+1 distinct byte ranges, then reads each
-  range's complete visible evidence. Page truncation (`truncated`) no longer
-  pretends the selected spans are incomplete.
-- A separate evidence row budget marks only page spans `incomplete` with a
-  `partial_reason`; `primary_is_final=false` and the web client refuses to
-  navigate those spans even when the page itself is partial.
+- Span selection chooses cap+1 distinct byte ranges, builds the boundary range
+  too, runs the overlap sweep over all of them, then truncates to cap. A real
+  boundary overlap becomes `ambiguous`, not partial/resolved.
+- A separate evidence row budget marks only the cut range `incomplete` with a
+  `partial_reason`; unrelated complete definitions stay final.
+- Real overlap ambiguity no longer gets `partial_reason` or a fabricated
+  `candidate_count`; the observed canonical union count is kept (null when
+  unknown), and the web keeps ambiguous spans clickable.
 - Ref canonicalization is per evidence origin, including alias visibility; the
   cache key includes `(alias symbol, origin)`. Fixtures cover same-range
-  multi-origin refs at cap=1, alias only navigable in one origin, and a dense
-  row-budget cut.
+  multi-origin refs at cap=1, cap-boundary overlap, alias only navigable in one
+  origin, dense row-budget cut, and an independent complete definition.
 
-### #51 (commit `fde034a`)
+### #51 (commit `4adc5f7`)
 
 - C/C++ tag specifiers are classified in source order. Standalone forwards,
   typedef tags and prototype-local first mentions stay declarations; a
   bodyless tag that is already visible becomes a reference.
-- Function-body/field/definition-parameter tags with no local proof stay
-  references instead of inventing a local identity.
-- Block-scope tag declarations get a synthetic block scope; C++ `class C;`
-  and `class C {}` distinguish declaration/definition and merge.
+- Tag declarations and references now share the same lexical scope marker:
+  block-local tags use `<block@...>`, prototype-local tags use
+  `<prototype@...>`, and same-block forward + full definition merge.
+- References bind to the nearest visible tag declaration, so inner shadow wins
+  over the file-scope tag; sibling blocks stay distinct; leaving a block falls
+  back to the outer tag. Prototype tags are marked local.
 - Parser and index fixtures cover repeated prototype tags, file-scope use,
-  inner shadow, C++ class forward, use-after-forward, and prototype-local
-  non-merge. Extractor 15 reindexes the deployed snapshot.
+  inner shadow binding, sibling blocks, same-block forward+definition merge,
+  C++ class forward, use-after-forward, and prototype-local non-merge.
+  Extractor 16 reindexes the deployed snapshot; resolved +15,071 and
+  ambiguous -15,161 reflect the corrected bindings.
 
 ### Earlier prerequisite work
 
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `fde034a` (binary + web); index
-  `gen-1797299656472`, extractor 15, format 19; compatible.
+- Deployment `4adc5f7` (binary) + `fde034a` (web); index
+  `gen-1797301967147`, extractor 16, format 20; compatible.

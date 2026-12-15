@@ -83,10 +83,11 @@ jobs:
           out="$RUNNER_TEMP/dist"
           tarball="$(bash deploy/release/package.sh "ci-${GITHUB_SHA::7}" linux "$out")"
           name="$(basename "$tarball" .tar.gz)"
+          tar -tzf "$tarball" > "$RUNNER_TEMP/listing"
           for required in \
             xref README.md LICENSE THIRD-PARTY.md SHA256SUMS \
             api-v1.md compatibility.md web/index.html; do
-            tar -tzf "$tarball" | grep -qx "$name/$required"
+            grep -qx "$name/$required" "$RUNNER_TEMP/listing"
           done
           mkdir -p "$RUNNER_TEMP/install"
           tar -xzf "$tarball" -C "$RUNNER_TEMP/install"

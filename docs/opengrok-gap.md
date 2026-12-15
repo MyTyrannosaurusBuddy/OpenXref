@@ -4,8 +4,8 @@
 
 - OpenGrok：`https://competitor-opengrok.x-ringtek1.com/source/`，项目 `xnu`
 - OpenXref：`https://competitor-opengrok.x-ringtek1.com/openxref/xnu/`
-- OpenXref 部署：二进制 `fde034a`，web `fde034a`，索引
-  `gen-1797299656472`，format 19，extractor 15
+- OpenXref 部署：二进制 `4adc5f7`，web `fde034a`，索引
+  `gen-1797301967147`，format 20，extractor 16
 
 ## 1. 项目模型（已完成对齐）
 
@@ -79,25 +79,25 @@ OpenXref `q=panic` 实测：100/页，可 `Load more`，目录/文件分组和�
 
 ## 4. XNU 索引质量
 
-当前索引是 L1（tree-sitter）单一 origin，部署 `fde034a` / extractor 15：
+当前索引是 L1（tree-sitter）单一 origin，部署 `4adc5f7` / extractor 16：
 
 - refs 2,202,696
-- resolved 1,504,753
+- resolved 1,519,824
 - unsupported 300,828
-- ambiguous 229,792
-- unresolved 167,323（约 7.6%）
-- symbols 405,267
+- ambiguous 214,631
+- unresolved 167,413（约 7.6%）
+- symbols 405,273
 
-与上一部署（extractor 14，`gen-1797296369888`）相比：
+与上一部署（extractor 15，`gen-1797299656472`）相比：
 
-- refs +53,595；resolved +35,698、ambiguous +16,250、unresolved +1,647、
+- refs 总数不变；resolved +15,071、ambiguous -15,161、unresolved +90、
   unsupported 不变。
-- symbols -38,986。变化来自 tag use 分类：函数体、字段、函数定义参数里的
-  bodyless tag 只有在同一文件或外层作用域能证明已有 tag 时才作为 use；
-  无法证明的保留为 reference，不再伪造局部 identity。独立的 forward
-  declaration、prototype-local tag 和 typedef tag 仍是 declaration。
-- 因此更多本来存在的类型引用进入 resolver，resolved 增加；常见 tag 名在
-  多个定义之间也会诚实地变成 ambiguous，而不是靠 phantom identity 假装唯一。
+- symbols +6。变化来自 block/prototype tag binding：引用现在携带与声明
+  相同的 lexical scope（含 `<block@...>`/`<prototype@...>`），同一 block
+  内的 inner shadow 优先于外层同名 tag；同 block 的 forward + full
+  definition 共享身份，sibling block 保持独立。
+- 多出来的 resolved 主要来自此前被外层同名 tag 吸走或留作 ambiguous 的
+  局部 tag 使用；不是把未解析引用强行猜成唯一。
 
 更早的 extractor 7 对比已被本次分类变更刷新，不再复用旧 delta。
 
