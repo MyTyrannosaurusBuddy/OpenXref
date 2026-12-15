@@ -630,6 +630,44 @@ test('a failed cursor page can retry the same token before it is consumed', asyn
   expect(requests.filter((s) => s.includes('cursor=c1')).length).toBe(1)
 })
 
+test('a cursor page with duplicate occurrences is rejected before append', async ({ page }) => {
+  const requests: string[] = []
+  await installMocks(page, {
+    refs: (url) => {
+      requests.push(url.search)
+      const cursor = url.searchParams.get('cursor')
+      if (cursor === 'c1') {
+        const duplicate = {
+          ...defaultRefs.references[0],
+          path: 'src/duplicate.c',
+          start_line: 10,
+        }
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [duplicate, duplicate],
+          next_offset: null,
+          next_cursor: 'c2',
+          complete: false,
+        }
+      }
+      return {
+        snapshot_id: SNAPSHOT,
+        references: [{ ...defaultRefs.references[0], path: 'src/first.c' }],
+        next_offset: null,
+        next_cursor: 'c1',
+        complete: false,
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(1+)')
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-refs .error')).toContainText('repeated an occurrence')
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(1+)')
+  expect(requests.some((s) => s.includes('cursor=c2'))).toBe(false)
+})
+
 test('a failed initial refs page can retry without losing the panel', async ({ page }) => {
   const control = { enabled: false, remaining: 1 }
   await installMocks(page, { refsFailureControl: control })

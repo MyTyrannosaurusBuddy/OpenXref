@@ -123,6 +123,8 @@ interface RefLocation {
   start_character: number
   end_line: number
   end_character: number
+  start_byte?: number
+  end_byte?: number
 }
 interface RefsResponse {
   snapshot_id: string
@@ -1791,11 +1793,15 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         )
         return
       }
-      const newKeys = res.references.map(
-        (r) =>
-          `${r.path}\n${r.start_line}\n${r.start_character}\n${r.end_line}\n${r.end_character}`,
-      )
-      if (newKeys.some((key) => seenOccurrences.has(key))) {
+      const occurrenceKey = (r: RefLocation) =>
+        typeof r.start_byte === 'number' && typeof r.end_byte === 'number'
+          ? `${r.path}\n${r.start_byte}\n${r.end_byte}`
+          : `${r.path}\n${r.start_line}\n${r.start_character}\n${r.end_line}\n${r.end_character}`
+      const newKeys = res.references.map(occurrenceKey)
+      if (
+        new Set(newKeys).size !== newKeys.length ||
+        newKeys.some((key) => seenOccurrences.has(key))
+      ) {
         box.querySelector('.loading')?.remove()
         oldMore?.remove()
         showError(

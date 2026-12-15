@@ -2625,6 +2625,7 @@ impl Store {
             [],
         )?;
         tx.commit()?;
+        self.set_meta("ref_occurrence_keys", "1")?;
         Ok(())
     }
 
@@ -2747,11 +2748,9 @@ impl Store {
         let limit_arg = limit.map(|l| l as i64).unwrap_or(-1);
         let postings_ready = origin.is_none()
             && limit.is_some()
-            && self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM ref_occurrence_keys WHERE symbol_id IN (?1, ?2))",
-                params![symbol_id, other],
-                |r| r.get::<_, i64>(0).map(|v| v != 0),
-            )?;
+            && self
+                .get_meta("ref_occurrence_keys")?
+                .is_some_and(|v| v == "1");
         let keys = if postings_ready {
             let need = limit.unwrap_or(100).saturating_add(offset);
             let fetch = need.saturating_mul(2) as i64;
@@ -5552,6 +5551,46 @@ mod tests {
             !expansion_plan.contains("idx_refs_file"),
             "range expansion must not fall back to a whole-file scan: {expansion_plan}"
         );
+    }
+
+    #[test]
+    fn covered_hidden_refs_use_empty_postings_without_fallback() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, x*2, x*2+1, x+1, 1, x+1, 2, 'a', 'function', 'resolved', 'l1' FROM n",
+                params![fid],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT id, ?2, 0, 'l1', 'heuristic' FROM refs WHERE file_id=?1",
+                params![fid, a],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO document_coverage(file_id,origin,state) VALUES(?1,'ctx-a','covered')",
+                params![fid],
+            )
+            .unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+        assert_eq!(
+            s.get_meta("ref_occurrence_keys").unwrap().as_deref(),
+            Some("1")
+        );
+        let visible: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM ref_occurrence_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(visible, 0, "L1 refs are hidden in a covered document");
+        assert!(s.refs_for_symbol_page(a, 10, 0).unwrap().is_empty());
     }
 
     #[test]
