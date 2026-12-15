@@ -1,0 +1,1824 @@
+{
+  "corpus": {
+    "old_generation": "gen-1797343240572",
+    "new_generation": "gen-1797343398117",
+    "files": {
+      "old": 5683,
+      "new": 5683
+    },
+    "digest": {
+      "old": "a1cf8742ed148de4d1243bf65bd5816e804eff55d667705a2f7bd5814cfee0c2",
+      "new": "a1cf8742ed148de4d1243bf65bd5816e804eff55d667705a2f7bd5814cfee0c2"
+    },
+    "match": true
+  },
+  "builders": {
+    "old": {
+      "commit": "unknown",
+      "dirty": "unknown",
+      "index_format": 21,
+      "version": "0.1.0"
+    },
+    "new": {
+      "commit": "ee566412594b87deccf7760101a098f4575249a1",
+      "dirty": "false",
+      "index_format": 21,
+      "version": "0.1.0"
+    },
+    "extractor": {
+      "old": 18,
+      "new": 19
+    }
+  },
+  "counts": {
+    "symbols": {
+      "old": 405273,
+      "new": 404624
+    },
+    "locations": {
+      "old": 488059,
+      "new": 486823
+    },
+    "refs": {
+      "old": 2202696,
+      "new": 2203737
+    }
+  },
+  "symbols": {
+    "removed": 663,
+    "added": 14,
+    "common": 404610,
+    "changed_common": 14263,
+    "changed_breakdown": {
+      "local flag": 14209,
+      "locations": 54
+    },
+    "local_changes": {
+      "(False, True)": 14209
+    },
+    "old_by_kind": {
+      "variable": 231186,
+      "function": 62965,
+      "macro": 52363,
+      "field": 38677,
+      "struct": 14412,
+      "type_alias": 4894,
+      "class": 398,
+      "enum": 340,
+      "namespace": 38
+    },
+    "new_by_kind": {
+      "variable": 231186,
+      "function": 62965,
+      "macro": 52363,
+      "field": 38024,
+      "struct": 14416,
+      "type_alias": 4894,
+      "class": 398,
+      "enum": 340,
+      "namespace": 38
+    },
+    "removed_by_kind": {
+      "field": 653,
+      "struct": 10
+    },
+    "added_by_kind": {
+      "struct": 14
+    },
+    "removed_by_class": {
+      "field reclassified on the same path": 323,
+      "field changed to another kind elsewhere": 132,
+      "field name still present in source but not extracted": 119,
+      "same name/kind under another path (scope/merge)": 74,
+      "struct reclassified on the same path": 10,
+      "macro invocation field removed (phantom)": 5
+    },
+    "removed_field_reclassified_as": {
+      "struct": 184,
+      "field": 97,
+      "macro": 88,
+      "variable": 56,
+      "enum": 9,
+      "function": 6,
+      "class": 2
+    },
+    "old_by_identity": {
+      "('variable', 'c', 'tree-sitter', True)": 157568,
+      "('function', 'c', 'tree-sitter', False)": 48390,
+      "('macro', 'c', 'tree-sitter', False)": 38476,
+      "('variable', 'c', 'tree-sitter', False)": 36427,
+      "('field', 'c', 'tree-sitter', False)": 26694,
+      "('variable', 'c++', 'tree-sitter', False)": 19346,
+      "('macro', 'c++', 'tree-sitter', False)": 13350,
+      "('function', 'c++', 'tree-sitter', False)": 11473,
+      "('field', 'c++', 'tree-sitter', False)": 11393,
+      "('variable', 'python', 'tree-sitter', True)": 7263,
+      "('variable', 'c++', 'tree-sitter', True)": 6575,
+      "('struct', 'c', 'tree-sitter', True)": 6294,
+      "('struct', 'c', 'tree-sitter', False)": 5139,
+      "('variable', 'python', 'tree-sitter', False)": 4007,
+      "('type_alias', 'c', 'tree-sitter', False)": 3566,
+      "('function', 'python', 'tree-sitter', False)": 2441,
+      "('struct', 'c++', 'tree-sitter', False)": 1763,
+      "('type_alias', 'c++', 'tree-sitter', False)": 1316,
+      "('struct', 'c++', 'tree-sitter', True)": 1216,
+      "('function', 'c', 'tree-sitter', True)": 536,
+      "('macro', 'c', 'tree-sitter', True)": 521,
+      "('field', 'c', 'tree-sitter', True)": 501,
+      "('class', 'c++', 'tree-sitter', False)": 207,
+      "('enum', 'c', 'tree-sitter', False)": 192,
+      "('class', 'python', 'tree-sitter', False)": 187,
+      "('enum', 'c++', 'tree-sitter', False)": 93,
+      "('field', 'c++', 'tree-sitter', True)": 89,
+      "('function', 'c++', 'tree-sitter', True)": 80,
+      "('enum', 'c', 'tree-sitter', True)": 46,
+      "('function', 'python', 'tree-sitter', True)": 45,
+      "('namespace', 'c++', 'tree-sitter', False)": 38,
+      "('macro', 'c++', 'tree-sitter', True)": 16,
+      "('type_alias', 'c', 'tree-sitter', True)": 11,
+      "('enum', 'c++', 'tree-sitter', True)": 9,
+      "('class', 'c++', 'tree-sitter', True)": 4,
+      "('type_alias', 'c++', 'tree-sitter', True)": 1
+    },
+    "new_by_identity": {
+      "('variable', 'c', 'tree-sitter', True)": 157568,
+      "('function', 'c', 'tree-sitter', False)": 48390,
+      "('macro', 'c', 'tree-sitter', False)": 38476,
+      "('variable', 'c', 'tree-sitter', False)": 36427,
+      "('field', 'c', 'tree-sitter', False)": 26344,
+      "('variable', 'c++', 'tree-sitter', True)": 17113,
+      "('macro', 'c++', 'tree-sitter', False)": 13334,
+      "('function', 'c++', 'tree-sitter', False)": 11242,
+      "('field', 'c++', 'tree-sitter', False)": 11024,
+      "('variable', 'python', 'tree-sitter', True)": 10590,
+      "('variable', 'c++', 'tree-sitter', False)": 8808,
+      "('struct', 'c', 'tree-sitter', True)": 6290,
+      "('struct', 'c', 'tree-sitter', False)": 5145,
+      "('type_alias', 'c', 'tree-sitter', False)": 3566,
+      "('function', 'python', 'tree-sitter', False)": 2424,
+      "('struct', 'c++', 'tree-sitter', False)": 1763,
+      "('type_alias', 'c++', 'tree-sitter', False)": 1314,
+      "('struct', 'c++', 'tree-sitter', True)": 1218,
+      "('variable', 'python', 'tree-sitter', False)": 680,
+      "('function', 'c', 'tree-sitter', True)": 536,
+      "('macro', 'c', 'tree-sitter', True)": 521,
+      "('field', 'c', 'tree-sitter', True)": 500,
+      "('function', 'c++', 'tree-sitter', True)": 311,
+      "('class', 'c++', 'tree-sitter', False)": 206,
+      "('enum', 'c', 'tree-sitter', False)": 192,
+      "('class', 'python', 'tree-sitter', False)": 186,
+      "('field', 'c++', 'tree-sitter', True)": 156,
+      "('enum', 'c++', 'tree-sitter', False)": 93,
+      "('function', 'python', 'tree-sitter', True)": 62,
+      "('enum', 'c', 'tree-sitter', True)": 46,
+      "('namespace', 'c++', 'tree-sitter', False)": 38,
+      "('macro', 'c++', 'tree-sitter', True)": 32,
+      "('type_alias', 'c', 'tree-sitter', True)": 11,
+      "('enum', 'c++', 'tree-sitter', True)": 9,
+      "('class', 'c++', 'tree-sitter', True)": 5,
+      "('type_alias', 'c++', 'tree-sitter', True)": 3,
+      "('class', 'python', 'tree-sitter', True)": 1
+    },
+    "removed_samples": [
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/bpf_private.h|bpf_packet|field|bpfp_header",
+        "name": "bpfp_header",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "10:bpf_packet",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/bpf_private.h",
+            "start": 11529,
+            "end": 11540,
+            "role": "definition",
+            "origin": "l1",
+            "line": 307,
+            "col": 39,
+            "end_line": 307,
+            "end_col": 50
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/bpfdesc.h|bpf_d|field|bd_prev_fbuf",
+        "name": "bd_prev_fbuf",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "5:bpf_d",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/bpfdesc.h",
+            "start": 7473,
+            "end": 7485,
+            "role": "definition",
+            "origin": "l1",
+            "line": 165,
+            "col": 29,
+            "end_line": 165,
+            "end_col": 41
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/bpfdesc.h|bpf_d|field|bd_prev_sbuf",
+        "name": "bd_prev_sbuf",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "5:bpf_d",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/bpfdesc.h",
+            "start": 7431,
+            "end": 7443,
+            "role": "definition",
+            "origin": "l1",
+            "line": 164,
+            "col": 29,
+            "end_line": 164,
+            "end_col": 41
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/classq/classq_fq_codel.h|flowq|field|__kpktq",
+        "name": "__kpktq",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "5:flowq",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/classq/classq_fq_codel.h",
+            "start": 6262,
+            "end": 6269,
+            "role": "definition",
+            "origin": "l1",
+            "line": 142,
+            "col": 26,
+            "end_line": 142,
+            "end_col": 33
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/if_var_private.h||field|if_linkmib",
+        "name": "if_linkmib",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/if_var_private.h",
+            "start": 31067,
+            "end": 31077,
+            "role": "definition",
+            "origin": "l1",
+            "line": 746,
+            "col": 34,
+            "end_line": 746,
+            "end_col": 44
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/if_var_private.h||field|if_proto_hash",
+        "name": "if_proto_hash",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/if_var_private.h",
+            "start": 32312,
+            "end": 32325,
+            "role": "definition",
+            "origin": "l1",
+            "line": 775,
+            "col": 61,
+            "end_line": 775,
+            "end_col": 74
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/kpi_interface.h|ifnet_attach_proto_param_v2|field|demux_array",
+        "name": "demux_array",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "27:ifnet_attach_proto_param_v2",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/kpi_interface.h",
+            "start": 59385,
+            "end": 59396,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1261,
+            "col": 61,
+            "end_line": 1261,
+            "end_col": 72
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/kpi_interface.h|ifnet_attach_proto_param|field|demux_array",
+        "name": "demux_array",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "24:ifnet_attach_proto_param",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/kpi_interface.h",
+            "start": 58701,
+            "end": 58712,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1248,
+            "col": 61,
+            "end_line": 1248,
+            "end_col": 72
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/kpi_interface.h|ifnet_init_eparams|field|broadcast_addr",
+        "name": "broadcast_addr",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "18:ifnet_init_eparams",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/kpi_interface.h",
+            "start": 55743,
+            "end": 55757,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1181,
+            "col": 40,
+            "end_line": 1181,
+            "end_col": 54
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/kpi_interface.h|ifnet_init_params|field|broadcast_addr",
+        "name": "broadcast_addr",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "17:ifnet_init_params",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/kpi_interface.h",
+            "start": 35454,
+            "end": 35468,
+            "role": "definition",
+            "origin": "l1",
+            "line": 764,
+            "col": 40,
+            "end_line": 764,
+            "end_col": 54
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h|pf_anchor|field|entry_global",
+        "name": "entry_global",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "9:pf_anchor",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 41529,
+            "end": 41541,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1233,
+            "col": 27,
+            "end_line": 1233,
+            "end_col": 39
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h|pf_anchor|field|entry_node",
+        "name": "entry_node",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "9:pf_anchor",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 41569,
+            "end": 41579,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1234,
+            "col": 27,
+            "end_line": 1234,
+            "end_col": 37
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h|pf_state_key|field|entry_ext_gwy",
+        "name": "entry_ext_gwy",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "12:pf_state_key",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 34713,
+            "end": 34726,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1021,
+            "col": 27,
+            "end_line": 1021,
+            "end_col": 40
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h|pf_state_key|field|entry_lan_ext",
+        "name": "entry_lan_ext",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "12:pf_state_key",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 34672,
+            "end": 34685,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1020,
+            "col": 27,
+            "end_line": 1020,
+            "end_col": 40
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h|pf_state|field|entry_list",
+        "name": "entry_list",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "8:pf_state",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 35447,
+            "end": 35457,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1052,
+            "col": 27,
+            "end_line": 1052,
+            "end_col": 37
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h|pf_tagname|field|entries",
+        "name": "entries",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "10:pf_tagname",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 61687,
+            "end": 61694,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1798,
+            "col": 26,
+            "end_line": 1798,
+            "end_col": 33
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h|pfi_kif|field|pfik_dynaddrs",
+        "name": "pfik_dynaddrs",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "7:pfi_kif",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 47105,
+            "end": 47118,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1390,
+            "col": 35,
+            "end_line": 1390,
+            "end_col": 48
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h|pfr_kentry|field|pfrke_workq",
+        "name": "pfrke_workq",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "10:pfr_kentry",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 44796,
+            "end": 44807,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1329,
+            "col": 27,
+            "end_line": 1329,
+            "end_col": 38
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h|pfr_ktable|field|pfrkt_tree",
+        "name": "pfrkt_tree",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "10:pfr_ktable",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 45202,
+            "end": 45212,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1342,
+            "col": 27,
+            "end_line": 1342,
+            "end_col": 37
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h|pfr_ktable|field|pfrkt_workq",
+        "name": "pfrkt_workq",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "10:pfr_ktable",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 45240,
+            "end": 45251,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1343,
+            "col": 27,
+            "end_line": 1343,
+            "end_col": 38
+          }
+        ]
+      }
+    ],
+    "added_samples": [
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h||struct|ip_fw_args",
+        "name": "ip_fw_args",
+        "kind": "struct",
+        "lang": "c++",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 77729,
+            "end": 77739,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 2280,
+            "col": 8,
+            "end_line": 2280,
+            "end_col": 18
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/netinet/in_pcb.h||struct|icmp6_filter",
+        "name": "icmp6_filter",
+        "kind": "struct",
+        "lang": "c++",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/netinet/in_pcb.h",
+            "start": 18367,
+            "end": 18379,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 401,
+            "col": 8,
+            "end_line": 401,
+            "end_col": 20
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/netinet/in_pcb.h||struct|ip6_moptions",
+        "name": "ip6_moptions",
+        "kind": "struct",
+        "lang": "c++",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/netinet/in_pcb.h",
+            "start": 18346,
+            "end": 18358,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 400,
+            "col": 8,
+            "end_line": 400,
+            "end_col": 20
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/netinet/in_pcb.h||struct|ip6_pktopts",
+        "name": "ip6_pktopts",
+        "kind": "struct",
+        "lang": "c++",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/netinet/in_pcb.h",
+            "start": 18326,
+            "end": 18337,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 399,
+            "col": 8,
+            "end_line": 399,
+            "end_col": 19
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/netinet/in_pcb.h||struct|mbuf",
+        "name": "mbuf",
+        "kind": "struct",
+        "lang": "c++",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/netinet/in_pcb.h",
+            "start": 18313,
+            "end": 18317,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 398,
+            "col": 8,
+            "end_line": 398,
+            "end_col": 12
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/netinet/in_pcb.h||struct|sysctl_req",
+        "name": "sysctl_req",
+        "kind": "struct",
+        "lang": "c++",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/netinet/in_pcb.h",
+            "start": 36183,
+            "end": 36193,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 863,
+            "col": 8,
+            "end_line": 863,
+            "end_col": 18
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|iokit/IOKit/IORegistryEntry.h|IORegistryEntry|struct|ExpansionData",
+        "name": "ExpansionData",
+        "kind": "struct",
+        "lang": "c++",
+        "scope": "15:IORegistryEntry",
+        "local": false,
+        "locations": [
+          {
+            "path": "iokit/IOKit/IORegistryEntry.h",
+            "start": 3444,
+            "end": 3457,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 93,
+            "col": 9,
+            "end_line": 93,
+            "end_col": 22
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|iokit/IOKit/IOService.h|IOService|struct|IOExclaveProxyState",
+        "name": "IOExclaveProxyState",
+        "kind": "struct",
+        "lang": "c++",
+        "scope": "9:IOService",
+        "local": false,
+        "locations": [
+          {
+            "path": "iokit/IOKit/IOService.h",
+            "start": 110161,
+            "end": 110180,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 1568,
+            "col": 9,
+            "end_line": 1568,
+            "end_col": 28
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c|bsd/netinet/tcp_var.h||struct|domain",
+        "name": "domain",
+        "kind": "struct",
+        "lang": "c",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/netinet/tcp_var.h",
+            "start": 92138,
+            "end": 92144,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 1816,
+            "col": 8,
+            "end_line": 1816,
+            "end_col": 14
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c|bsd/netinet/tcp_var.h||struct|protosw",
+        "name": "protosw",
+        "kind": "struct",
+        "lang": "c",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/netinet/tcp_var.h",
+            "start": 92122,
+            "end": 92129,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 1815,
+            "col": 8,
+            "end_line": 1815,
+            "end_col": 15
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c|bsd/sys/domain.h||struct|domain_guard",
+        "name": "domain_guard",
+        "kind": "struct",
+        "lang": "c",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/sys/domain.h",
+            "start": 7193,
+            "end": 7205,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 180,
+            "col": 8,
+            "end_line": 180,
+            "end_col": 20
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c|bsd/sys/domain.h||struct|domain_unguard",
+        "name": "domain_unguard",
+        "kind": "struct",
+        "lang": "c",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/sys/domain.h",
+            "start": 7364,
+            "end": 7378,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 184,
+            "col": 8,
+            "end_line": 184,
+            "end_col": 22
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c|osfmk/kern/task.h||struct|conclave_sharedbuffer_t",
+        "name": "conclave_sharedbuffer_t",
+        "kind": "struct",
+        "lang": "c",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "osfmk/kern/task.h",
+            "start": 54376,
+            "end": 54399,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 1426,
+            "col": 8,
+            "end_line": 1426,
+            "end_col": 31
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c|osfmk/kern/task.h||struct|proc_ro",
+        "name": "proc_ro",
+        "kind": "struct",
+        "lang": "c",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "osfmk/kern/task.h",
+            "start": 35330,
+            "end": 35337,
+            "role": "declaration",
+            "origin": "l1",
+            "line": 905,
+            "col": 8,
+            "end_line": 905,
+            "end_col": 15
+          }
+        ]
+      }
+    ],
+    "removed_samples_by_class": {
+      "field reclassified on the same path": [
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/pfvar.h||field|cbq_opts",
+          "name": "cbq_opts",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/pfvar.h",
+              "start": 58369,
+              "end": 58377,
+              "role": "definition",
+              "origin": "l1",
+              "line": 1692,
+              "col": 8,
+              "end_line": 1692,
+              "end_col": 16
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/pfvar.h||field|fairq_opts",
+          "name": "fairq_opts",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/pfvar.h",
+              "start": 59471,
+              "end": 59481,
+              "role": "definition",
+              "origin": "l1",
+              "line": 1733,
+              "col": 8,
+              "end_line": 1733,
+              "end_col": 18
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/pfvar.h||field|hfsc_opts",
+          "name": "hfsc_opts",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/pfvar.h",
+              "start": 58679,
+              "end": 58688,
+              "role": "definition",
+              "origin": "l1",
+              "line": 1708,
+              "col": 8,
+              "end_line": 1708,
+              "end_col": 17
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/pfvar.h||field|ip_fw_args",
+          "name": "ip_fw_args",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/pfvar.h",
+              "start": 77729,
+              "end": 77739,
+              "role": "definition",
+              "origin": "l1",
+              "line": 2280,
+              "col": 8,
+              "end_line": 2280,
+              "end_col": 18
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/pfvar.h||field|pf_altq",
+          "name": "pf_altq",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/pfvar.h",
+              "start": 60108,
+              "end": 60115,
+              "role": "definition",
+              "origin": "l1",
+              "line": 1754,
+              "col": 8,
+              "end_line": 1754,
+              "end_col": 15
+            }
+          ]
+        }
+      ],
+      "same name/kind under another path (scope/merge)": [
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/classq/classq_fq_codel.h|flowq|field|__kpktq",
+          "name": "__kpktq",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "5:flowq",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/classq/classq_fq_codel.h",
+              "start": 6262,
+              "end": 6269,
+              "role": "definition",
+              "origin": "l1",
+              "line": 142,
+              "col": 26,
+              "end_line": 142,
+              "end_col": 33
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/pfvar.h|pf_tagname|field|entries",
+          "name": "entries",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "10:pf_tagname",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/pfvar.h",
+              "start": 61687,
+              "end": 61694,
+              "role": "definition",
+              "origin": "l1",
+              "line": 1798,
+              "col": 26,
+              "end_line": 1798,
+              "end_col": 33
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/sys/socket.h|msghdr|field|msg_control",
+          "name": "msg_control",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "6:msghdr",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/sys/socket.h",
+              "start": 25327,
+              "end": 25338,
+              "role": "definition",
+              "origin": "l1",
+              "line": 608,
+              "col": 46,
+              "end_line": 608,
+              "end_col": 57
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|iokit/IOKit/IOCPU.h|IOCPUInterruptController|field|APPLE_KEXT_OVERRIDE",
+          "name": "APPLE_KEXT_OVERRIDE",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "24:IOCPUInterruptController",
+          "local": false,
+          "locations": [
+            {
+              "path": "iokit/IOKit/IOCPU.h",
+              "start": 4396,
+              "end": 4415,
+              "role": "definition",
+              "origin": "l1",
+              "line": 131,
+              "col": 65,
+              "end_line": 131,
+              "end_col": 84
+            },
+            {
+              "path": "iokit/IOKit/IOCPU.h",
+              "start": 4552,
+              "end": 4571,
+              "role": "definition",
+              "origin": "l1",
+              "line": 135,
+              "col": 20,
+              "end_line": 135,
+              "end_col": 39
+            },
+            {
+              "path": "iokit/IOKit/IOCPU.h",
+              "start": 4662,
+              "end": 4681,
+              "role": "definition",
+              "origin": "l1",
+              "line": 138,
+              "col": 26,
+              "end_line": 138,
+              "end_col": 45
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|iokit/IOKit/IOCPU.h|IOCPU|field|APPLE_KEXT_OVERRIDE",
+          "name": "APPLE_KEXT_OVERRIDE",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "5:IOCPU",
+          "local": false,
+          "locations": [
+            {
+              "path": "iokit/IOKit/IOCPU.h",
+              "start": 2354,
+              "end": 2373,
+              "role": "definition",
+              "origin": "l1",
+              "line": 77,
+              "col": 52,
+              "end_line": 77,
+              "end_col": 71
+            },
+            {
+              "path": "iokit/IOKit/IOCPU.h",
+              "start": 2427,
+              "end": 2446,
+              "role": "definition",
+              "origin": "l1",
+              "line": 78,
+              "col": 53,
+              "end_line": 78,
+              "end_col": 72
+            },
+            {
+              "path": "iokit/IOKit/IOCPU.h",
+              "start": 2514,
+              "end": 2533,
+              "role": "definition",
+              "origin": "l1",
+              "line": 80,
+              "col": 66,
+              "end_line": 80,
+              "end_col": 85
+            }
+          ]
+        }
+      ],
+      "field name still present in source but not extracted": [
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/bpf_private.h|bpf_packet|field|bpfp_header",
+          "name": "bpfp_header",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "10:bpf_packet",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/bpf_private.h",
+              "start": 11529,
+              "end": 11540,
+              "role": "definition",
+              "origin": "l1",
+              "line": 307,
+              "col": 39,
+              "end_line": 307,
+              "end_col": 50
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/bpfdesc.h|bpf_d|field|bd_prev_fbuf",
+          "name": "bd_prev_fbuf",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "5:bpf_d",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/bpfdesc.h",
+              "start": 7473,
+              "end": 7485,
+              "role": "definition",
+              "origin": "l1",
+              "line": 165,
+              "col": 29,
+              "end_line": 165,
+              "end_col": 41
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/bpfdesc.h|bpf_d|field|bd_prev_sbuf",
+          "name": "bd_prev_sbuf",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "5:bpf_d",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/bpfdesc.h",
+              "start": 7431,
+              "end": 7443,
+              "role": "definition",
+              "origin": "l1",
+              "line": 164,
+              "col": 29,
+              "end_line": 164,
+              "end_col": 41
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/if_var_private.h||field|if_linkmib",
+          "name": "if_linkmib",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/if_var_private.h",
+              "start": 31067,
+              "end": 31077,
+              "role": "definition",
+              "origin": "l1",
+              "line": 746,
+              "col": 34,
+              "end_line": 746,
+              "end_col": 44
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/if_var_private.h||field|if_proto_hash",
+          "name": "if_proto_hash",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/if_var_private.h",
+              "start": 32312,
+              "end": 32325,
+              "role": "definition",
+              "origin": "l1",
+              "line": 775,
+              "col": 61,
+              "end_line": 775,
+              "end_col": 74
+            }
+          ]
+        }
+      ],
+      "field changed to another kind elsewhere": [
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/kpi_interface.h|ifnet_attach_proto_param_v2|field|demux_array",
+          "name": "demux_array",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "27:ifnet_attach_proto_param_v2",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/kpi_interface.h",
+              "start": 59385,
+              "end": 59396,
+              "role": "definition",
+              "origin": "l1",
+              "line": 1261,
+              "col": 61,
+              "end_line": 1261,
+              "end_col": 72
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/kpi_interface.h|ifnet_attach_proto_param|field|demux_array",
+          "name": "demux_array",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "24:ifnet_attach_proto_param",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/kpi_interface.h",
+              "start": 58701,
+              "end": 58712,
+              "role": "definition",
+              "origin": "l1",
+              "line": 1248,
+              "col": 61,
+              "end_line": 1248,
+              "end_col": 72
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/net/pfvar.h|pf_state|field|entry_list",
+          "name": "entry_list",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "8:pf_state",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/net/pfvar.h",
+              "start": 35447,
+              "end": 35457,
+              "role": "definition",
+              "origin": "l1",
+              "line": 1052,
+              "col": 27,
+              "end_line": 1052,
+              "end_col": 37
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|iokit/IOKit/IOBufferMemoryDescriptor.h|IOBufferMemoryDescriptor|field|APPLE_KEXT_WSHADOW_POP",
+          "name": "APPLE_KEXT_WSHADOW_POP",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "24:IOBufferMemoryDescriptor",
+          "local": false,
+          "locations": [
+            {
+              "path": "iokit/IOKit/IOBufferMemoryDescriptor.h",
+              "start": 3210,
+              "end": 3232,
+              "role": "definition",
+              "origin": "l1",
+              "line": 87,
+              "col": 2,
+              "end_line": 87,
+              "end_col": 24
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|iokit/IOKit/IOBufferMemoryDescriptor.h|IOBufferMemoryDescriptor|field|APPLE_KEXT_WSHADOW_PUSH",
+          "name": "APPLE_KEXT_WSHADOW_PUSH",
+          "kind": "field",
+          "lang": "c++",
+          "scope": "24:IOBufferMemoryDescriptor",
+          "local": false,
+          "locations": [
+            {
+              "path": "iokit/IOKit/IOBufferMemoryDescriptor.h",
+              "start": 2927,
+              "end": 2950,
+              "role": "definition",
+              "origin": "l1",
+              "line": 76,
+              "col": 2,
+              "end_line": 76,
+              "end_col": 25
+            }
+          ]
+        }
+      ],
+      "struct reclassified on the same path": [
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/netinet/in_pcb.h|<prototype@39433>|struct|sysctl_req",
+          "name": "sysctl_req",
+          "kind": "struct",
+          "lang": "c++",
+          "scope": "17:<prototype@39433>",
+          "local": true,
+          "locations": [
+            {
+              "path": "bsd/netinet/in_pcb.h",
+              "start": 39461,
+              "end": 39471,
+              "role": "declaration",
+              "origin": "l1",
+              "line": 937,
+              "col": 40,
+              "end_line": 937,
+              "end_col": 50
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/netinet/in_pcb.h|inpcb::<prototype@20055>|struct|mbuf",
+          "name": "mbuf",
+          "kind": "struct",
+          "lang": "c++",
+          "scope": "5:inpcb17:<prototype@20055>",
+          "local": true,
+          "locations": [
+            {
+              "path": "bsd/netinet/in_pcb.h",
+              "start": 20073,
+              "end": 20077,
+              "role": "declaration",
+              "origin": "l1",
+              "line": 447,
+              "col": 21,
+              "end_line": 447,
+              "end_col": 25
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/netinet/in_pcb.h|inpcb::<prototype@20222>|struct|mbuf",
+          "name": "mbuf",
+          "kind": "struct",
+          "lang": "c++",
+          "scope": "5:inpcb17:<prototype@20222>",
+          "local": true,
+          "locations": [
+            {
+              "path": "bsd/netinet/in_pcb.h",
+              "start": 20240,
+              "end": 20244,
+              "role": "declaration",
+              "origin": "l1",
+              "line": 454,
+              "col": 21,
+              "end_line": 454,
+              "end_col": 25
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/netinet/in_pcb.h|inpcb::<prototype@20380>|struct|ip6_pktopts",
+          "name": "ip6_pktopts",
+          "kind": "struct",
+          "lang": "c++",
+          "scope": "5:inpcb17:<prototype@20380>",
+          "local": true,
+          "locations": [
+            {
+              "path": "bsd/netinet/in_pcb.h",
+              "start": 20398,
+              "end": 20409,
+              "role": "declaration",
+              "origin": "l1",
+              "line": 459,
+              "col": 21,
+              "end_line": 459,
+              "end_col": 32
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c++|bsd/netinet/in_pcb.h|inpcb::<prototype@20461>|struct|ip6_moptions",
+          "name": "ip6_moptions",
+          "kind": "struct",
+          "lang": "c++",
+          "scope": "5:inpcb17:<prototype@20461>",
+          "local": true,
+          "locations": [
+            {
+              "path": "bsd/netinet/in_pcb.h",
+              "start": 20479,
+              "end": 20491,
+              "role": "declaration",
+              "origin": "l1",
+              "line": 461,
+              "col": 21,
+              "end_line": 461,
+              "end_col": 33
+            }
+          ]
+        }
+      ],
+      "macro invocation field removed (phantom)": [
+        {
+          "scheme": "l1",
+          "key": "c|bsd/netinet6/nd6.h|nd_ifinfo|field|LIST_HEAD",
+          "name": "LIST_HEAD",
+          "kind": "field",
+          "lang": "c",
+          "scope": "9:nd_ifinfo",
+          "local": false,
+          "locations": [
+            {
+              "path": "bsd/netinet6/nd6.h",
+              "start": 24625,
+              "end": 24634,
+              "role": "definition",
+              "origin": "l1",
+              "line": 687,
+              "col": 1,
+              "end_line": 687,
+              "end_col": 10
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c|osfmk/ipc/ipc_port.h|ipc_port|field|WAITQ_FLAGS",
+          "name": "WAITQ_FLAGS",
+          "kind": "field",
+          "lang": "c",
+          "scope": "8:ipc_port",
+          "local": false,
+          "locations": [
+            {
+              "path": "osfmk/ipc/ipc_port.h",
+              "start": 4200,
+              "end": 4211,
+              "role": "definition",
+              "origin": "l1",
+              "line": 128,
+              "col": 3,
+              "end_line": 128,
+              "end_col": 14
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c|osfmk/kern/turnstile.h|turnstile|field|WAITQ_FLAGS",
+          "name": "WAITQ_FLAGS",
+          "kind": "field",
+          "lang": "c",
+          "scope": "9:turnstile",
+          "local": false,
+          "locations": [
+            {
+              "path": "osfmk/kern/turnstile.h",
+              "start": 10875,
+              "end": 10886,
+              "role": "definition",
+              "origin": "l1",
+              "line": 343,
+              "col": 3,
+              "end_line": 343,
+              "end_col": 14
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c|osfmk/tests/kernel_tests.c|info_sleep_inheritor_test|field|kern_apfs_reflock_data",
+          "name": "kern_apfs_reflock_data",
+          "kind": "field",
+          "lang": "c",
+          "scope": "25:info_sleep_inheritor_test",
+          "local": false,
+          "locations": [
+            {
+              "path": "osfmk/tests/kernel_tests.c",
+              "start": 36751,
+              "end": 36773,
+              "role": "definition",
+              "origin": "l1",
+              "line": 1182,
+              "col": 2,
+              "end_line": 1182,
+              "end_col": 24
+            }
+          ]
+        },
+        {
+          "scheme": "l1",
+          "key": "c|tests/unit/mocks/mock_thread.c|mock_waitq|field|WAITQ_FLAGS",
+          "name": "WAITQ_FLAGS",
+          "kind": "field",
+          "lang": "c",
+          "scope": "10:mock_waitq",
+          "local": false,
+          "locations": [
+            {
+              "path": "tests/unit/mocks/mock_thread.c",
+              "start": 27080,
+              "end": 27091,
+              "role": "definition",
+              "origin": "l1",
+              "line": 962,
+              "col": 2,
+              "end_line": 962,
+              "end_col": 13
+            }
+          ]
+        }
+      ]
+    },
+    "changed_samples": [
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/if_var_private.h|__header_indexable::if_inline_lladdr|variable|dl",
+        "name": "dl",
+        "kind": "variable",
+        "lang": "c++",
+        "scope": "18:__header_indexable16:if_inline_lladdr",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/if_var_private.h",
+            "start": 67162,
+            "end": 67164,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1589,
+            "col": 22,
+            "end_line": 1589,
+            "end_col": 24
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/if_var_private.h|__header_indexable::if_inline_lladdr|variable|ifp",
+        "name": "ifp",
+        "kind": "variable",
+        "lang": "c++",
+        "scope": "18:__header_indexable16:if_inline_lladdr",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/if_var_private.h",
+            "start": 66951,
+            "end": 66954,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1583,
+            "col": 32,
+            "end_line": 1583,
+            "end_col": 35
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/if_var_private.h|__header_indexable::if_inline_lladdr|variable|s",
+        "name": "s",
+        "kind": "variable",
+        "lang": "c++",
+        "scope": "18:__header_indexable16:if_inline_lladdr",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/if_var_private.h",
+            "start": 67033,
+            "end": 67034,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1586,
+            "col": 19,
+            "end_line": 1586,
+            "end_col": 20
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/net/pfvar.h||field|pf_status",
+        "name": "pf_status",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 57790,
+            "end": 57799,
+            "role": "definition",
+            "origin": "l1",
+            "line": 1674,
+            "col": 8,
+            "end_line": 1674,
+            "end_col": 17
+          },
+          {
+            "path": "bsd/net/pfvar.h",
+            "start": 85202,
+            "end": 85211,
+            "role": "definition",
+            "origin": "l1",
+            "line": 2423,
+            "col": 25,
+            "end_line": 2423,
+            "end_col": 34
+          }
+        ]
+      },
+      {
+        "scheme": "l1",
+        "key": "c++|bsd/netinet/in_pcb.h|inp_necp_attributes|field|__null_terminated",
+        "name": "__null_terminated",
+        "kind": "field",
+        "lang": "c++",
+        "scope": "19:inp_necp_attributes",
+        "local": false,
+        "locations": [
+          {
+            "path": "bsd/netinet/in_pcb.h",
+            "start": 5766,
+            "end": 5783,
+            "role": "definition",
+            "origin": "l1",
+            "line": 148,
+            "col": 19,
+            "end_line": 148,
+            "end_col": 36
+          },
+          {
+            "path": "bsd/netinet/in_pcb.h",
+            "start": 5804,
+            "end": 5821,
+            "role": "definition",
+            "origin": "l1",
+            "line": 149,
+            "col": 20,
+            "end_line": 149,
+            "end_col": 37
+          },
+          {
+            "path": "bsd/netinet/in_pcb.h",
+            "start": 5847,
+            "end": 5864,
+            "role": "definition",
+            "origin": "l1",
+            "line": 150,
+            "col": 25,
+            "end_line": 150,
+            "end_col": 42
+          }
+        ]
+      }
+    ]
+  },
+  "locations": {
+    "old_by_role": {
+      "('definition', 'l1')": 450570,
+      "('declaration', 'l1')": 37489
+    },
+    "new_by_role": {
+      "('definition', 'l1')": 449322,
+      "('declaration', 'l1')": 37501
+    }
+  },
+  "refs": {
+    "old_by_status": {
+      "resolved": 1519821,
+      "unsupported": 300828,
+      "ambiguous": 214632,
+      "unresolved": 167415
+    },
+    "new_by_status": {
+      "resolved": 1520756,
+      "unsupported": 300828,
+      "ambiguous": 213715,
+      "unresolved": 168438
+    },
+    "only_old": 14880,
+    "only_new": 15921
+  }
+}

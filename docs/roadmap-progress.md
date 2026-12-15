@@ -6,14 +6,14 @@ slices.
 
 | Issue | Theme | State | Next concrete slice |
 |---|---|---|---|
-| #32 | Reproducible scale/quality/latency benchmarks | First slice shipped | Synthetic 10k report + identity; next fixed real corpora and 1M limit |
+| #32 | Reproducible scale/quality/latency benchmarks | Extractor delta shipped | Fixed XNU corpus extractor 18→19 diff + defect evidence; next historical extractor/early record reproduction and 1M limit |
 | #33 | Workspace/repository/revision identity | First slice shipped | `/api/v1/workspace` exposes repo names/file counts; next: actual commit/dirty or explicit unknown per repo |
 | #34 | Retained immutable snapshots | First slice shipped | `/api/v1/snapshots` lists generations/current/loaded; next explicit retained selection + GC dry-run |
 | #35 | Resumable bounded search/refs | Partial | Default-view refs keyset postings shipped; next per-origin postings, full-text/symbol/file continuation and completion/count contract |
-| #36 | Admission, budgets, latency isolation | First slice shipped | Per-query work budget, cancellation accounting, richer metrics; health/503 deadline are in place |
+| #36 | Admission, budgets, latency isolation | Second slice shipped | Refs row/target budgets, strict 2 MiB/256 KiB HTTP limits, includes budget and work counters; next cancellation and true readiness |
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
 | #38 | Metadata navigation and suggestions | Not started | Shared path index for children; bounded prefix suggest API |
-| #39 | Real SCIP C/C++/Java validation | Not started | Fixed public buildable fixture + real scip-clang/scip-java artifact |
+| #39 | Real SCIP C/C++/Java validation | C/C++ first slice shipped | Real scip-clang 0.4.3 + clang 18 fixture imported strictly; next Java/Kotlin producer and more contexts |
 | #40 | Explicit language/corpus capabilities | Partial | Capability matrix + per-snapshot language counts + TSX; next skip/parse-failure reasons and new grammars |
 | #41 | Evidence-aware relationships | Not started | Typed SCIP enclosing/call edges with origin/provenance; one-hop API |
 | #42 | Agent-native typed API/CLI/MCP | First slice shipped | `xref search --json` shares the HTTP hit shape; next `xref xref --json`, capabilities/schema and context bundle |
@@ -111,8 +111,45 @@ semantics.
   "synthetic, not AOSP" limits: 10k files full index 5.06s, no-op 0.20s,
   29.0MB index, CLI query 0.046-0.053s.
 
-Not yet delivered: fixed real multi-repo checkouts, 100k/1M runs, mixed
-concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
+- Fixed XNU extractor 18→19 diff on identical corpus
+  (`f6217f8`, 5,683 files, digest `a1cf8742…`): fresh builds, same 64-thread
+  config, 405,273→404,624 symbols, 488,059→486,823 locations,
+  2,202,696→2,203,737 refs. Full method, binary SHA-256, timing/RSS,
+  reclassification counts and samples are in `docs/extractor-symbol-delta.md`
+  and `docs/data/extractor-diff-18-19.json`.
+- The net -649 is field/struct identity churn: -653 fields, -10/+14 structs.
+  323 fields were reclassified on the same path, 132 changed kind elsewhere,
+  74 moved scope/path, 5 macro-call phantoms removed, and **119 fields with
+  the source name still present are no longer extracted** (attribute/macro
+  between type and declarator). A minimal two-version repro is recorded; the
+  parser fix is intentionally left for Review scheduling.
+- 14,209 common symbols changed only `local=false→true`; refs moved +935
+  resolved / -917 ambiguous / +1,023 unresolved. Early 434,529 is **not**
+  assumed comparable: same source/files but builder/extractor unknown (nearest
+  commit extractor 2).
+
+Not yet delivered: early 434,529 config reconstruction, 100k/1M runs, mixed
+concurrency latency/SLOs and OpenGrok task comparison.
+
+### #39 (commit `1986176`, fixture `tools/scip-fixture-cpp`)
+
+- Real C++20 fixture with shared header/3 TUs, two overloads,
+  `Calculator::add`, function-like macro and `-DENABLE_EXTRA` conditional
+  declaration/definition/reference. Staging keeps SCIP `project_root` equal to
+  the fixture root.
+- Real producer: `scip-clang 0.4.3` (LLVM `2078da43…`) + `clang++ 18.1.3`,
+  real `compile_commands.json` for 3 TUs. SCIP index 3,597 bytes
+  (sha256 `c655ff6b…`), 4-document source manifest, strict import matched 4/4,
+  `mismatched=0`, `external=0`.
+- Golden probes: both overloads, class method, conditional `extra_bonus`, and
+  `DEMO_SCALE` macro resolve to the expected definitions and refs. Stale input
+  test rebuilt the L1 snapshot after modifying the header; strict import failed
+  with fingerprint mismatch and `CURRENT` did not change.
+- Details and commands: `docs/scip-real-validation.md` and
+  `tools/scip-fixture-cpp/README.md`.
+
+Not yet delivered: scip-java/Java/Kotlin, generated sources, external symbols,
+multiple architectures/compile contexts and large-corpus coverage.
 
 ### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `fd5395c` + `6b834e1`)
 

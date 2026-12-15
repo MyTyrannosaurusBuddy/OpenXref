@@ -1,0 +1,4 @@
+.build/
+compile_commands.json
+index.scip
+index.scip.source.json

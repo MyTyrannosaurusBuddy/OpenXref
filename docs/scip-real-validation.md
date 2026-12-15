@@ -145,9 +145,66 @@ references: 3（全部为 L1；foo.ts 的 exact SCIP ref 消失）
 说明：内容 hash 变化使该文档的 SCIP 覆盖失效，未覆盖文件 `use.ts` 的 L1 ref 不再获得
 alias，符合普通 build 的 L2 继承契约。
 
+## 真实 scip-clang C/C++ 验证（2026-12-15）
+
+新增固定 fixture `tools/scip-fixture-cpp/`：共享头文件 + 3 个 TU、两个
+`demo::add` 重载、`Calculator::add`、函数式宏 `DEMO_SCALE`，以及只在
+`-DENABLE_EXTRA` 下可见的声明/定义/引用。fixture 会 staging 到源仓库外，
+保证 SCIP `project_root` 等于 fixture 根目录；命令和 golden truth 见
+`tools/scip-fixture-cpp/README.md`。
+
+环境：
+
+- WSL Ubuntu，`clang++ 18.1.3`，`scip-clang 0.4.3`（内置 LLVM commit
+  `2078da43e25a4623cab2d0d60decddf709aaea28`）。
+- OpenXref binary commit `1986176d`，index format 21。
+- fixture staging：`/home/wxj/scip-cpp-stage3`。
+- 真实 `compile_commands.json` 3 个 TU：`math_ops.cpp`、`extra.cpp` 带
+  `-DENABLE_EXTRA`；`main.cpp` 不带；统一 `-std=c++20 -Iinclude`。
+- 生成命令：`SCIP_CLANG=/home/wxj/scip-clang SCIP_CLANG_VERSION=0.4.3
+  SOURCE_REVISION=fixture-cpp-20261215 bash
+  tools/scip-fixture-cpp/stage-and-run.sh /home/wxj/scip-cpp-stage3`。
+- producer 输出：`index.scip` 3597 bytes，
+  sha256 `c655ff6b3713695a3c928cad5625ed14fd92341740dcba4f44cce425c3357e9c`；
+  `index.scip.source.json` 704 bytes，
+  sha256 `3a739b5c8f90f49cd51e4180d432d27e37bf46703854fe72ecdbd8f7135ac1a7`。
+  4 个文档全部 BLAKE3 匹配；`build_inputs` 记录 scip-clang/clang 版本、
+  compile_commands SHA256 和实际 flags。
+
+导入输出：
+
+```text
+generation: gen-1797344578963
+documents:  4 (covered 4, skipped 0)
+source:     fixture-cpp-20261215 (manifest default, matched 4, mismatched 0, unverified 0)
+external:   0
+```
+
+CLI golden（真实 SCIP，不是 synthetic protobuf）：
+
+| 查询 | 结果 |
+|---|---|
+| `src/main.cpp:4` `demo::add(1,2)` | `resolved` → `src/math_ops.cpp:5`，refs: `include/math_ops.hpp:7`、`src/main.cpp:4` |
+| `src/main.cpp:5` `demo::add(1,2,3)` | `resolved` → `src/math_ops.cpp:7`，refs: `include/math_ops.hpp:8`、`src/main.cpp:5` |
+| `src/main.cpp:7` `calculator.add` | `resolved` → `src/math_ops.cpp:9:17` (`Calculator::add`)，refs: header:12、main:7 |
+| `src/extra.cpp:3` `extra_bonus` | `resolved` → `src/math_ops.cpp:12`，refs: header:20、extra:3（条件宏上下文） |
+| header `DEMO_SCALE` | macro symbol `include/math_ops.hpp:3`，refs in main/extra |
+
+stale input：先构建包含修改后 header 的 L1 snapshot，再用原始 SCIP +
+source manifest 做 `--strict` 导入，实际返回非零：
+
+```text
+Error: source manifest fingerprint mismatch for include/math_ops.hpp:
+the SCIP index was built from different bytes
+```
+
+失败前后 `CURRENT` 均为 `gen-1797344746593`，没有发布半成品。未覆盖
+scip-java/Java/Kotlin、宏展开后的类型语义、生成源码、external symbols 和
+多 architecture；这些仍是后续切片。
+
 ## 仍未验证
 
-- scip-java / scip-clang 不可得：C/C++/Java 的真实索引、encoding/重载/宏行为未验证。
-- 本轮 fixture 仅 TypeScript 单模块；未覆盖跨包、泛型、重载。
+- scip-java / Java/Kotlin 真实索引尚未验证。
+- C++ fixture 是单包 4 文档；未覆盖生成源码、external symbols、多 architecture。
 - 多编译上下文、真实大型仓库未验证。
 - 以上结论不扩展到 AOSP 规模。
