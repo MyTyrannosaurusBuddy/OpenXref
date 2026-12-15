@@ -468,7 +468,11 @@ impl Searcher {
             if !file_res.is_empty() && !file_res.iter().all(|re| re.is_match(&meta.path)) {
                 continue;
             }
-            if !langs.is_empty() && !langs.contains(&meta.lang.to_lowercase()) {
+            if !langs.is_empty()
+                && !langs
+                    .iter()
+                    .any(|filter| lang_filter_matches(filter, &meta.lang))
+            {
                 continue;
             }
             if neg_res.iter().any(|re| re.is_match(&meta.path)) {
@@ -752,6 +756,17 @@ fn line_starts(bytes: &[u8]) -> Vec<usize> {
     v
 }
 
+/// Language filters are mostly exact, but `typescript` is a family alias kept
+/// for pre-TSX queries. `.ts` remains selectable as `plain-ts`.
+fn lang_filter_matches(filter: &str, actual: &str) -> bool {
+    let actual = actual.to_ascii_lowercase();
+    match filter.to_ascii_lowercase().as_str() {
+        "typescript" => actual == "typescript" || actual == "tsx",
+        "plain-ts" => actual == "typescript",
+        other => actual == other,
+    }
+}
+
 fn compile_filter(s: &str) -> Result<Regex> {
     RegexBuilder::new(s)
         .case_insensitive(true)
@@ -873,6 +888,17 @@ mod tests {
     fn line_starts_are_correct() {
         let ls = line_starts(b"ab\ncd\n");
         assert_eq!(ls, vec![0, 3, 6]);
+    }
+
+    #[test]
+    fn typescript_language_filter_keeps_the_tsx_family_alias() {
+        assert!(lang_filter_matches("typescript", "typescript"));
+        assert!(lang_filter_matches("typescript", "tsx"));
+        assert!(!lang_filter_matches("plain-ts", "tsx"));
+        assert!(lang_filter_matches("plain-ts", "typescript"));
+        assert!(lang_filter_matches("tsx", "tsx"));
+        assert!(!lang_filter_matches("tsx", "typescript"));
+        assert!(lang_filter_matches("c++", "c++"));
     }
 
     #[test]

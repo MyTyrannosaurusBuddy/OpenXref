@@ -45,10 +45,14 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
   cross-platform package layout (`xref`/`xref.exe`, `web/`, README, LICENSE,
   THIRD-PARTY, API and compatibility docs, SHA256SUMS) for tag-triggered
   Linux/Windows/macOS builds.
-- The tag matrix now runs `install-smoke.sh` on the actual target OS before
-  upload: extracted clean directory, checksum, `--version`, index/search,
-  serve with bundled web, health readiness, file content, root asset and
-  binary build-commit provenance.
+- The tag matrix runs `verify-archive.sh` on the actual archive: extract into a
+  clean directory, require every packaged file, verify all SHA256SUMS entries
+  portably, then run `install-smoke.sh` on that extracted root (`--version`,
+  index/search, serve bundled web, health readiness, file content, root asset,
+  binary build-commit provenance).
+- `release.yml` also supports `workflow_dispatch` with a validated dry-run
+  version label; publish requires both `event_name=push` and a `v*` tag, and
+  uses explicit `--repo "$GITHUB_REPOSITORY"`.
 - The new `package` CI job builds the release CLI and root web bundle, checks
   every required file, verifies every `SHA256SUMS` entry, and runs the same
   Ubuntu clean-directory install smoke.
@@ -129,6 +133,10 @@ predicates, query capabilities and oracle differential tests.
   use the TypeScript grammar (angle-bracket assertions work), `.tsx` uses the
   TSX grammar (JSX works). They have different facts-cache identities, and
   parser/index fixtures assert both shapes plus the wrong-grammar negative.
+- Search keeps the old `lang:typescript` family filter (matches both plain TS
+  and TSX); `lang:plain-ts` selects only `.ts/.mts/.cts`, `lang:tsx` is exact.
+  HTTP/CLI field equality, same-bytes `.ts`→`.tsx` incremental/fresh rebuilds
+  and language cache identity are covered by fixtures.
 - Extractor 18 reindexes the snapshot (XNU has no TS/TSX files, so counts are
   unchanged).
 
@@ -189,7 +197,12 @@ preview and keyboard navigation.
 - A page-boundary probe reads only the earliest omitted range start per layer.
   If it overlaps a returned span, that span gets an explicit overlap-coverage
   `partial_reason`; later omitted ranges cannot overlap because ranges are
-  sorted by start. Three-range overlap and disjoint controls cover both sides.
+  sorted by start.
+- Budget and boundary coverage are independent per layer: a cut layer uses its
+  last cut key start as a conservative coverage frontier and marks retained
+  spans ending after it, even when the other layer also hits a budget. A
+  non-cut layer still probes its own omitted boundary. Three-range overlap,
+  combined budget+omitted overlap, and disjoint controls cover both sides.
 - A separate evidence row budget marks only the cut range `incomplete`;
   unrelated complete definitions stay final.
 - Real overlap ambiguity no longer gets `partial_reason` or a fabricated

@@ -95,6 +95,10 @@ viewer 有可用 grammar（Kotlin 复用 Java fallback）。该字段是编译�
 
 请求：`q`、`limit`（服务端上限 200）、`offset`、`snapshot_id`。
 
+`lang:typescript` 保持旧的语言族语义，同时匹配 `.ts` 和 `.tsx`；
+`lang:plain-ts` 只匹配 `.ts/.mts/.cts`，`lang:tsx` 只匹配 `.tsx`。其它语言
+filter 仍是精确匹配。CLI 和 HTTP 共用同一 evaluator。
+
 返回：`hits[]`（`path`、`kind`、`text`、`start_line`、`start_character`、
 `end_line`、`end_character`、`start_byte`、`end_byte`、`highlight_start?`、
 `highlight_end?`）、`candidate_files`、`scanned_files`、`full_scan`、

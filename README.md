@@ -89,6 +89,9 @@ foo bar               implicit AND, substring
 file:\.h$             path filter (regex or substring)
 -path:test/           exclude paths
 lang:c++              language filter
+lang:typescript       family filter: .ts/.mts/.cts plus .tsx
+lang:plain-ts         exact plain TypeScript (.ts/.mts/.cts)
+lang:tsx              exact TSX
 sym:main              symbol filter; full-text search rejects it and points at the symbol endpoint
 case:yes              case-sensitive
 ```

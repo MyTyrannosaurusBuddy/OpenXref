@@ -1619,8 +1619,9 @@ impl Store {
 
         if evidence_budget_hit {
             // The row budget may have cut one selected range's evidence before
-            // the semantic merge. Mark only the cut range, not unrelated
-            // complete definitions in the same page.
+            // the semantic merge. Mark only the cut range here; spans that
+            // overlap later unread ranges are handled by the per-layer
+            // coverage frontier below.
             for draft in &mut drafts {
                 if cut_keys.contains(&(draft.span.start_byte, draft.span.end_byte)) {
                     draft.span.incomplete = true;
@@ -1675,66 +1676,75 @@ impl Store {
             active.push(i);
         }
 
-        // cap+1 selected ranges are enough to detect a boundary overlap with
-        // the next range: keys are sorted by start_byte, so only the earliest
-        // omitted range can overlap a retained span. Probe that one start per
-        // layer instead of reading all omitted evidence.
-        if !evidence_budget_hit {
-            let max_def_end = drafts
-                .iter()
-                .filter(|draft| draft.def)
-                .map(|draft| draft.span.end_byte)
-                .max();
-            let max_ref_end = drafts
-                .iter()
-                .filter(|draft| !draft.def)
-                .map(|draft| draft.span.end_byte)
-                .max();
-            let next_def = if defs.len() > cap {
-                self.conn
-                    .query_row(
-                        "SELECT start_byte FROM symbol_locations
-                         WHERE file_id=?1 AND end_line >= ?2 AND line <= ?3
-                           AND ((?4=0 AND origin='l1')
-                                OR (?4=1 AND origin=?5)
-                                OR (?4=2 AND origin!='l1'))
-                         GROUP BY start_byte, end_byte
-                         ORDER BY start_byte, end_byte
-                         LIMIT 1 OFFSET ?6",
-                        params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
-                        |r| r.get::<_, u32>(0),
-                    )
-                    .optional()?
+        // Per-layer coverage frontier. A cut layer has read rows only up to
+        // the last cut key's start, so any retained span ending after that
+        // point may overlap unread evidence. A non-cut layer probes only the
+        // earliest omitted range start; keys are sorted by start, so later
+        // omitted ranges cannot overlap. The two layers are independent.
+        let def_cut_start = if defs_cut {
+            last_def_key.map(|(start, _)| start)
+        } else {
+            None
+        };
+        let ref_cut_start = if refs_cut {
+            last_ref_key.map(|(start, _)| start)
+        } else {
+            None
+        };
+        let next_def = if !defs_cut && defs.len() > cap {
+            self.conn
+                .query_row(
+                    "SELECT start_byte FROM symbol_locations
+                     WHERE file_id=?1 AND end_line >= ?2 AND line <= ?3
+                       AND ((?4=0 AND origin='l1')
+                            OR (?4=1 AND origin=?5)
+                            OR (?4=2 AND origin!='l1'))
+                     GROUP BY start_byte, end_byte
+                     ORDER BY start_byte, end_byte
+                     LIMIT 1 OFFSET ?6",
+                    params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
+                    |r| r.get::<_, u32>(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
+        let next_ref = if !refs_cut && refs.len() > cap {
+            self.conn
+                .query_row(
+                    "SELECT start_byte FROM refs
+                     WHERE file_id=?1 AND end_line >= ?2 AND line <= ?3
+                       AND ((?4=0 AND origin='l1')
+                            OR (?4=1 AND origin=?5)
+                            OR (?4=2 AND origin!='l1'))
+                     GROUP BY start_byte, end_byte
+                     ORDER BY start_byte, end_byte
+                     LIMIT 1 OFFSET ?6",
+                    params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
+                    |r| r.get::<_, u32>(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
+        for draft in &mut drafts {
+            let (cut_start, next_start) = if draft.def {
+                (def_cut_start, next_def)
             } else {
-                None
+                (ref_cut_start, next_ref)
             };
-            let next_ref = if refs.len() > cap {
-                self.conn
-                    .query_row(
-                        "SELECT start_byte FROM refs
-                         WHERE file_id=?1 AND end_line >= ?2 AND line <= ?3
-                           AND ((?4=0 AND origin='l1')
-                                OR (?4=1 AND origin=?5)
-                                OR (?4=2 AND origin!='l1'))
-                         GROUP BY start_byte, end_byte
-                         ORDER BY start_byte, end_byte
-                         LIMIT 1 OFFSET ?6",
-                        params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
-                        |r| r.get::<_, u32>(0),
-                    )
-                    .optional()?
-            } else {
-                None
-            };
-            for draft in &mut drafts {
-                let next_start = if draft.def { next_def } else { next_ref };
-                let layer_max_end = if draft.def { max_def_end } else { max_ref_end };
-                let Some(next_start) = next_start else {
-                    continue;
-                };
-                if layer_max_end.is_some_and(|end| next_start < end)
-                    && next_start < draft.span.end_byte
-                {
+            if let Some(cut_start) = cut_start {
+                if draft.span.end_byte > cut_start {
+                    draft.span.incomplete = true;
+                    draft.span.partial_reason.get_or_insert_with(|| {
+                        "evidence budget ended before later ranges; overlap coverage is partial"
+                            .into()
+                    });
+                }
+                continue;
+            }
+            if let Some(next_start) = next_start {
+                if next_start < draft.span.end_byte {
                     draft.span.incomplete = true;
                     draft.span.partial_reason.get_or_insert_with(|| {
                         "omitted overlapping range beyond page cap; overlap coverage is partial"
@@ -4315,6 +4325,138 @@ mod tests {
         assert!(
             !page.spans[0].incomplete,
             "a disjoint omitted range cannot invalidate this span"
+        );
+        assert!(page.spans[0].partial_reason.is_none());
+    }
+
+    #[test]
+    fn spans_combine_budget_frontier_with_omitted_overlap() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let s1 = add_symbol(&mut s, "c::s1", "s1", "function");
+        let s2 = add_symbol(&mut s, "c::s2", "s2", "function");
+        let mut insert = |start: u32, end: u32, sym: i64| {
+            let r = s
+                .insert_ref(
+                    fid,
+                    start,
+                    end,
+                    1,
+                    start,
+                    1,
+                    end,
+                    "x",
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            s.apply_resolutions(&[Resolution {
+                ref_id: r,
+                symbol_id: sym,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            }])
+            .unwrap();
+        };
+        insert(0, 100, s1);
+        insert(20, 25, s2);
+        // 4097 dense rows at B exhaust the 4096-row budget before C is read.
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<4097)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, 10, 15, 1, 10, 1, 15, 'x', 'function', 'resolved', 'l1' FROM n",
+                params![fid],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT id, ?2, 0, 'l1', 'heuristic'
+                 FROM refs WHERE file_id=?1 AND start_byte=10",
+                params![fid, s1],
+            )
+            .unwrap();
+
+        let point = s.xref_at(fid, 1, 22).unwrap();
+        assert_eq!(point.status, STATUS_AMBIGUOUS, "{point:?}");
+        assert_eq!(point.targets.len(), 2);
+        let page = s.spans_in_file(fid, 0, 1, None, 1).unwrap();
+        assert_eq!(page.spans.len(), 1);
+        assert!(page.truncated);
+        assert_eq!(page.spans[0].start_byte, 0);
+        assert!(
+            page.spans[0].incomplete,
+            "A overlaps the cut/unread frontier and must be partial"
+        );
+        assert!(page.spans[0]
+            .partial_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("overlap coverage")));
+    }
+
+    #[test]
+    fn spans_budget_frontier_does_not_touch_disjoint_spans() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let s1 = add_symbol(&mut s, "c::s1", "s1", "function");
+        let s2 = add_symbol(&mut s, "c::s2", "s2", "function");
+        let mut insert = |start: u32, end: u32, sym: i64| {
+            let r = s
+                .insert_ref(
+                    fid,
+                    start,
+                    end,
+                    1,
+                    start,
+                    1,
+                    end,
+                    "x",
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            s.apply_resolutions(&[Resolution {
+                ref_id: r,
+                symbol_id: sym,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            }])
+            .unwrap();
+        };
+        insert(0, 10, s1);
+        insert(30, 40, s2);
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<4097)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, 11, 20, 1, 11, 1, 20, 'x', 'function', 'resolved', 'l1' FROM n",
+                params![fid],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT id, ?2, 0, 'l1', 'heuristic'
+                 FROM refs WHERE file_id=?1 AND start_byte=11",
+                params![fid, s1],
+            )
+            .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 1, None, 1).unwrap();
+        assert_eq!(page.spans.len(), 1);
+        assert!(page.truncated);
+        assert!(
+            !page.spans[0].incomplete,
+            "A ends before the cut frontier, so it stays complete"
         );
         assert!(page.spans[0].partial_reason.is_none());
     }

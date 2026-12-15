@@ -170,3 +170,66 @@ fn cli_json_rejects_a_symbol_filter_with_nonzero_exit() {
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("sym:"));
 }
+
+#[tokio::test]
+async fn typescript_language_family_filter_is_equal_over_cli_and_http() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.ts"), "export const a = \"needle\";\n").unwrap();
+    fs::write(root.path().join("b.tsx"), "export const b = \"needle\";\n").unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let snapshot = SearcherPool::open(idx.path(), 1)
+        .unwrap()
+        .snapshot_id()
+        .to_string();
+
+    let pool = SearcherPool::open(idx.path(), 1).unwrap();
+    let app = xref_server::router(pool, None);
+    let uri = format!("/api/v1/search?q=needle%20lang:typescript&snapshot_id={snapshot}");
+    let response = app
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let http: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(http["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(http["complete"], true);
+
+    let cli = Command::new(env!("CARGO_BIN_EXE_xref"))
+        .args([
+            "search",
+            "needle lang:typescript",
+            "-i",
+            idx.path().to_str().unwrap(),
+            "--json",
+            "--snapshot",
+            &snapshot,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), http);
+
+    for (query, want_path) in [
+        ("needle%20lang:tsx", "b.tsx"),
+        ("needle%20lang:plain-ts", "a.ts"),
+    ] {
+        let uri = format!("/api/v1/search?q={query}&snapshot_id={snapshot}");
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let hits = v["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{v}");
+        assert_eq!(hits[0]["path"], want_path);
+    }
+}

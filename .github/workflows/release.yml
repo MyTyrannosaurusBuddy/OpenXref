@@ -28,13 +28,20 @@ jobs:
           python-version: '3.x'
       - name: Version
         shell: bash
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "push" ]; then
-            echo "VERSION=${{ github.ref_name }}" >> "$GITHUB_ENV"
+            version="$GITHUB_REF_NAME"
           else
-            echo "VERSION=${{ inputs.version }}" >> "$GITHUB_ENV"
+            version="$DISPATCH_VERSION"
           fi
+          if ! printf '%s' "$version" | grep -Eq '^v[0-9A-Za-z][0-9A-Za-z._-]{0,63}$'; then
+            echo "invalid version label (expected v[0-9A-Za-z._-], max 64 chars): $version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - working-directory: web
         run: npm ci && npm run build
       - name: Build CLI
@@ -44,18 +51,24 @@ jobs:
         run: |
           set -euo pipefail
           bash deploy/release/package.sh "${VERSION}" "${{ matrix.os }}" dist
+      - name: Verify archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(bash deploy/release/verify-archive.sh "dist/openxref-${VERSION}-${{ matrix.os }}.tar.gz" "$RUNNER_TEMP/archive")"
+          echo "ARCHIVE_ROOT=$root" >> "$GITHUB_ENV"
       - name: Install smoke
         shell: bash
         run: |
           set -euo pipefail
-          bash deploy/release/install-smoke.sh "dist/openxref-${VERSION}-${{ matrix.os }}" 17890 "$GITHUB_SHA"
+          bash deploy/release/install-smoke.sh "$ARCHIVE_ROOT" 17890 "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
           name: openxref-${{ matrix.os }}
           path: dist/*.tar.gz
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: package
     runs-on: ubuntu-latest
     permissions:

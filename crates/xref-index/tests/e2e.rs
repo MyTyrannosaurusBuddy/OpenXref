@@ -2868,6 +2868,42 @@ fn cpp_class_forward_merges_into_its_definition() {
 }
 
 #[test]
+fn same_bytes_renamed_between_ts_and_tsx_reparse_incrementally_and_fresh() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let content = "export function add(a: number) { return a; }\nconst x = <Foo>bar;\n";
+    write(root.path(), "a.ts", content);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    std::fs::remove_file(root.path().join("a.ts")).unwrap();
+    write(root.path(), "a.tsx", content);
+    let report = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!report.noop, "a language-flavor rename is a real change");
+    assert!(
+        report.facts.misses >= 1,
+        "same bytes under a different grammar must be a facts miss"
+    );
+
+    let fresh_idx = tempfile::tempdir().unwrap();
+    build_index(&IndexOptions::new(root.path(), fresh_idx.path())).unwrap();
+    let inc = Searcher::open(root.path(), idx.path()).unwrap();
+    let fresh = Searcher::open(root.path(), fresh_idx.path()).unwrap();
+    assert_eq!(
+        inc.store().counts().unwrap(),
+        fresh.store().counts().unwrap()
+    );
+    let lang = |s: &Searcher| -> String {
+        s.store()
+            .conn()
+            .query_row("SELECT lang FROM files WHERE path='a.tsx'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(lang(&inc), "tsx");
+    assert_eq!(lang(&fresh), "tsx");
+}
+
+#[test]
 fn typescript_and_tsx_use_distinct_grammars_in_the_index() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
