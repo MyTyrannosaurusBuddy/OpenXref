@@ -4,8 +4,8 @@
 
 - OpenGrok：`https://competitor-opengrok.x-ringtek1.com/source/`，项目 `xnu`
 - OpenXref：`https://competitor-opengrok.x-ringtek1.com/openxref/xnu/`
-- OpenXref 部署：二进制 `a0e9a4c`，web `fde034a`，索引
-  `gen-1797302824575`，format 20，extractor 17
+- OpenXref 部署：二进制 `44f6ddf`，web `44f6ddf`，索引
+  `gen-1797304659322`，format 20，extractor 18
 
 ## 1. 项目模型（已完成对齐）
 
@@ -79,25 +79,23 @@ OpenXref `q=panic` 实测：100/页，可 `Load more`，目录/文件分组和�
 
 ## 4. XNU 索引质量
 
-当前索引是 L1（tree-sitter）单一 origin，部署 `a0e9a4c` / extractor 17：
+当前索引是 L1（tree-sitter）单一 origin，部署 `44f6ddf` / extractor 18：
 
 - refs 2,202,696
-- resolved 1,519,824
+- resolved 1,519,821
 - unsupported 300,828
-- ambiguous 214,631
-- unresolved 167,413（约 7.6%）
+- ambiguous 214,632
+- unresolved 167,415（约 7.6%）
 - symbols 405,273
 
-与上一部署（extractor 15，`gen-1797299656472`）相比：
+与上一部署（extractor 17，`gen-1797302824575`）相比：
 
-- refs 总数不变；resolved +15,071、ambiguous -15,161、unresolved +90、
-  unsupported 不变。
-- symbols +6。变化来自 block/prototype tag binding：引用现在携带与声明
-  相同的 lexical scope（含 `<block@...>`/`<prototype@...>`），同一 block
-  内的 inner shadow 优先于外层同名 tag；同 block 的 forward + full
-  definition 共享身份，sibling block 保持独立。
-- 多出来的 resolved 主要来自此前被外层同名 tag 吸走或留作 ambiguous 的
-  局部 tag 使用；不是把未解析引用强行猜成唯一。
+- refs/symbols 不变；resolved -3、ambiguous +1、unresolved +2。
+- 变化来自 C typedef namespace 修正：裸 `S` 不再被内层 `struct S` 强制
+  绑定，只有显式 `struct/union/enum/class S` 才走 tag binding。此前少量
+  typedef use 被错误吸到 tag 上。
+- TypeScript/TSX 拆成两个语言 id 和不同 grammar；XNU 没有这两类文件，
+  因此计数不受影响。
 
 更早的 extractor 7 对比已被本次分类变更刷新，不再复用旧 delta。
 

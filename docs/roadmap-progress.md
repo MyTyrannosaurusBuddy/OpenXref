@@ -36,21 +36,25 @@ slices.
 Not yet delivered: fixed real multi-repo checkouts, 100k/1M runs, mixed
 concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 
-### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `2e238bd`)
+### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `44f6ddf`)
 
 - `.github/workflows/ci.yml`: SHA-bound Linux/Windows/macOS rustfmt + clippy
   (`-D warnings`) + tests; Linux web build-base + Playwright; Tomcat proxy
   smoke with a downloaded servlet API.
 - `.github/workflows/release.yml` and `deploy/release/package.sh`: one
-  cross-platform package layout (`xref`, `web/`, README, LICENSE, API and
-  compatibility docs, SHA256SUMS) for tag-triggered Linux/Windows/macOS builds.
-- The new `package` CI job builds the release CLI and root web bundle, runs
-  the same packaging script, checks every required file (not an alternation),
-  verifies every `SHA256SUMS` entry, and runs an extracted clean-directory
-  `xref index`/`search`/`serve --static-dir web` smoke plus
-  `/api/v1/health` readiness, file content and root web asset checks.
-- The tag workflow now creates a GitHub Release with all three tarballs instead
-  of only uploading Actions artifacts.
+  cross-platform package layout (`xref`/`xref.exe`, `web/`, README, LICENSE,
+  THIRD-PARTY, API and compatibility docs, SHA256SUMS) for tag-triggered
+  Linux/Windows/macOS builds.
+- The tag matrix now runs `install-smoke.sh` on the actual target OS before
+  upload: extracted clean directory, checksum, `--version`, index/search,
+  serve with bundled web, health readiness, file content, root asset and
+  binary build-commit provenance.
+- The new `package` CI job builds the release CLI and root web bundle, checks
+  every required file, verifies every `SHA256SUMS` entry, and runs the same
+  Ubuntu clean-directory install smoke.
+- `release.yml` also supports `workflow_dispatch` with a dry-run version label;
+  publish is skipped unless the ref is a `v*` tag. Publishing uses explicit
+  `--repo "$GITHUB_REPOSITORY"`.
 - Added the standard Apache-2.0 [LICENSE](../LICENSE) matching the existing
   `Cargo.toml`/README declaration, a direct-dependency
   [THIRD-PARTY.md](../THIRD-PARTY.md) notice, and
@@ -59,10 +63,10 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 - Local dry-run on 2026-12-15 produced Linux and Windows tarballs; the
   extracted Linux `xref` and Windows `xref.exe` both printed `xref 0.1.0`.
 
-Not yet delivered: a pushed `v*` tag (the real three-OS release workflow and
-GitHub Release publication have not run), a generated transitive dependency
-inventory with bundled notices, and a full binary/API/index compatibility
-history beyond the current format/extractor pair.
+Not yet delivered: a pushed `v*` tag or dispatched three-OS dry-run (the real
+release workflow has not run), a generated transitive dependency inventory
+with bundled notices, and a full binary/API/index compatibility history beyond
+the current format/extractor pair.
 
 ### #34 (commit `4b740ea`)
 
@@ -107,19 +111,22 @@ nested/worktree/local-manifest support and repo/revision filters on search.
 Not yet delivered: boolean/parenthesized query AST, occurrence-level
 predicates, query capabilities and oracle differential tests.
 
-### #40 (commit `a0e9a4c`)
+### #40 (commit `44f6ddf`)
 
 - `Language::is_parsed` no longer claims Kotlin; detection remains for L0 text
   search. This matches `xref_parse::langs::config_for`.
 - `GET /api/v1/capabilities` now publishes `languages[]` from the parser
-  registry: extensions, L0 search, L1 parse, L1 xref, L2 import mode,
-  CodeMirror highlight and notes. Kotlin is explicitly text-only; Go/Make/
-  Blueprint/Markdown/XML/JSON are text-only; C/C++/Java/Python/JS/Rust are
-  heuristic L1.
+  registry: extensions, exact filenames, L0 search, L1 parse, L1 xref, generic
+  L2 import, `l2_verified_producer`, CodeMirror highlight and notes. Kotlin is
+  explicitly text-only; Go/Make/Blueprint/Markdown/XML/JSON are text-only;
+  C/C++/Java/Python/JS/TS/TSX/Rust are heuristic L1.
 - `GET /api/v1/stats` now publishes per-snapshot `languages[]` file counts.
-- TypeScript now uses the TSX-capable tree-sitter grammar; plain TS and TSX
-  fixtures both parse with zero errors. Extractor 17 reindexes the snapshot
-  (XNU has no TypeScript files, so its counts are unchanged).
+- TypeScript and TSX are distinct language ids and grammars: `.ts/.mts/.cts`
+  use the TypeScript grammar (angle-bracket assertions work), `.tsx` uses the
+  TSX grammar (JSX works). They have different facts-cache identities, and
+  parser/index fixtures assert both shapes plus the wrong-grammar negative.
+- Extractor 18 reindexes the snapshot (XNU has no TS/TSX files, so counts are
+  unchanged).
 
 Not yet delivered: per-reason skip/parse-failure counters, bounded corpus
 diagnostics, new Go/Kotlin/AIDL/Blueprint grammars and their fixtures.
@@ -170,42 +177,48 @@ preview and keyboard navigation.
   stable paging, an EXPLAIN plan gate over 2k unrelated refs, a dense
   untargeted HTTP partial response, and index-format 20 rebuild.
 
-### #47 (commit `4adc5f7`)
+### #47 (commit `44f6ddf`)
 
 - Span selection chooses cap+1 distinct byte ranges, builds the boundary range
   too, runs the overlap sweep over all of them, then truncates to cap. A real
   boundary overlap becomes `ambiguous`, not partial/resolved.
-- A separate evidence row budget marks only the cut range `incomplete` with a
-  `partial_reason`; unrelated complete definitions stay final.
+- A page-boundary probe reads only the earliest omitted range start per layer.
+  If it overlaps a returned span, that span gets an explicit overlap-coverage
+  `partial_reason`; later omitted ranges cannot overlap because ranges are
+  sorted by start. Three-range overlap and disjoint controls cover both sides.
+- A separate evidence row budget marks only the cut range `incomplete`;
+  unrelated complete definitions stay final.
 - Real overlap ambiguity no longer gets `partial_reason` or a fabricated
   `candidate_count`; the observed canonical union count is kept (null when
   unknown), and the web keeps ambiguous spans clickable.
 - Ref canonicalization is per evidence origin, including alias visibility; the
   cache key includes `(alias symbol, origin)`. Fixtures cover same-range
-  multi-origin refs at cap=1, cap-boundary overlap, alias only navigable in one
-  origin, dense row-budget cut, and an independent complete definition.
+  multi-origin refs at cap=1, cap-boundary overlap, omitted-range coverage,
+  alias only navigable in one origin, dense row-budget cut, and an independent
+  complete definition.
 
-### #51 (commit `4adc5f7`)
+### #51 (commit `44f6ddf`)
 
 - C/C++ tag specifiers are classified in source order. Standalone forwards,
   typedef tags and prototype-local first mentions stay declarations; a
   bodyless tag that is already visible becomes a reference.
-- Tag declarations and references now share the same lexical scope marker:
+- Tag declarations and references share the same lexical scope marker:
   block-local tags use `<block@...>`, prototype-local tags use
   `<prototype@...>`, and same-block forward + full definition merge.
 - References bind to the nearest visible tag declaration, so inner shadow wins
   over the file-scope tag; sibling blocks stay distinct; leaving a block falls
   back to the outer tag. Prototype tags are marked local.
-- Parser and index fixtures cover repeated prototype tags, file-scope use,
-  inner shadow binding, sibling blocks, same-block forward+definition merge,
-  C++ class forward, use-after-forward, and prototype-local non-merge.
-  Extractor 16 reindexes the deployed snapshot; resolved +15,071 and
-  ambiguous -15,161 reflect the corrected bindings.
+- C tag namespace is separated from the typedef namespace: only explicit
+  `struct/union/enum/class S` names get tag bindings; bare `S` stays a typedef
+  candidate. The reviewer's typedef + inner struct example has parser and
+  index/point fixtures, and the earlier shadow positives are retained.
+- Extractor 18 reindexes the deployed snapshot; resolved -3, ambiguous +1,
+  unresolved +2 reflect the typedef-namespace correction.
 
 ### Earlier prerequisite work
 
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `a0e9a4c` (binary) + `fde034a` (web); index
-  `gen-1797302824575`, extractor 17, format 20; compatible.
+- Deployment `44f6ddf` (binary + web); index
+  `gen-1797304659322`, extractor 18, format 20; compatible.
