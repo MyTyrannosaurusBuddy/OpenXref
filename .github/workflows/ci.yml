@@ -82,7 +82,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/dist"
           tarball="$(bash deploy/release/package.sh "ci-${GITHUB_SHA::7}" linux "$out")"
-          tar -tzf "$tarball" | grep -E '/(xref|README.md|LICENSE|SHA256SUMS|web/index.html)$'
+          tar -tzf "$tarball" | grep -E '/(xref|README.md|LICENSE|THIRD-PARTY.md|SHA256SUMS|web/index.html)$'
           mkdir -p "$RUNNER_TEMP/install"
           tar -xzf "$tarball" -C "$RUNNER_TEMP/install"
           (cd "$RUNNER_TEMP/install/$(basename "$tarball" .tar.gz)" && sha256sum -c --status SHA256SUMS)

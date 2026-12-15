@@ -33,7 +33,7 @@ rm -rf "$root"
 mkdir -p "$root/web"
 cp "$bin" "$root/"
 cp -R web/dist/. "$root/web/"
-cp README.md LICENSE "$root/"
+cp README.md LICENSE THIRD-PARTY.md "$root/"
 cp docs/api-v1.md docs/compatibility.md "$root/"
 
 if [ -n "${PYTHON:-}" ]; then

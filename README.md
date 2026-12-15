@@ -143,4 +143,4 @@ data in an issue. Security-sensitive reports should be sent to the repository
 owner privately instead of being filed with exploit details.
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE). Third-party dependencies
-keep their own licenses.
+keep their own licenses; see [THIRD-PARTY.md](THIRD-PARTY.md).

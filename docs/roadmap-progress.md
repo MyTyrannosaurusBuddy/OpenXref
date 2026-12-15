@@ -48,15 +48,17 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
   the same packaging script, verifies every `SHA256SUMS` entry, and executes
   `xref --version` from the extracted archive.
 - Added the standard Apache-2.0 [LICENSE](../LICENSE) matching the existing
-  `Cargo.toml`/README declaration, and
+  `Cargo.toml`/README declaration, a direct-dependency
+  [THIRD-PARTY.md](../THIRD-PARTY.md) notice, and
   [docs/compatibility.md](../docs/compatibility.md) for API/index/extractor
   versions, upgrade, rollback and source/index data protection.
 - Local dry-run on 2026-12-15 produced Linux and Windows tarballs; the
   extracted Linux `xref` and Windows `xref.exe` both printed `xref 0.1.0`.
 
 Not yet delivered: a pushed `v*` tag (the real three-OS release workflow has
-not run), third-party notice generation, and a full binary/API/index
-compatibility history beyond the current format/extractor pair.
+not run), a generated transitive dependency inventory, and a full
+binary/API/index compatibility history beyond the current format/extractor
+pair.
 
 ### #34 (commit `4b740ea`)
 
