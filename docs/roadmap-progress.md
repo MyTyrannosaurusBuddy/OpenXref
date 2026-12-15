@@ -20,7 +20,7 @@ slices.
 | #43 | Human reading workbench | Partial | Refs paging + file outline shipped; next keyboard/open-preview and definition filters |
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
-| #46 | CI/releases/compatibility gates | First slice shipped | SHA-bound matrix CI + tagged release packaging; next stability/compat matrix |
+| #46 | CI/releases/compatibility gates | Partial | SHA-bound matrix + package dry-run; next published tag dry-run, third-party notices and compatibility history |
 
 ## Delivered first slices
 
@@ -36,20 +36,27 @@ slices.
 Not yet delivered: fixed real multi-repo checkouts, 100k/1M runs, mixed
 concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 
-### #46 (commit `f63d6ec`, CI green on `fc01b3d`)
+### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `fde034a`)
 
 - `.github/workflows/ci.yml`: SHA-bound Linux/Windows/macOS rustfmt + clippy
   (`-D warnings`) + tests; Linux web build-base + Playwright; Tomcat proxy
   smoke with a downloaded servlet API.
-- `.github/workflows/release.yml`: tag-triggered Linux/Windows/macOS binary +
-  root web bundle packages with SHA256SUMS.
-- Local Playwright config uses bundled Chromium under CI.
-- First CI run caught and fixed a Linux-only fixture bug (`files.doc_id`
-  uniqueness) and two CI geometry/flake assumptions; run `49201729409` is
-  green across ubuntu/windows/macos rust, web and proxy jobs.
+- `.github/workflows/release.yml` and `deploy/release/package.sh`: one
+  cross-platform package layout (`xref`, `web/`, README, LICENSE, API and
+  compatibility docs, SHA256SUMS) for tag-triggered Linux/Windows/macOS builds.
+- The new `package` CI job builds the release CLI and root web bundle, runs
+  the same packaging script, verifies every `SHA256SUMS` entry, and executes
+  `xref --version` from the extracted archive.
+- Added the standard Apache-2.0 [LICENSE](../LICENSE) matching the existing
+  `Cargo.toml`/README declaration, and
+  [docs/compatibility.md](../docs/compatibility.md) for API/index/extractor
+  versions, upgrade, rollback and source/index data protection.
+- Local dry-run on 2026-12-15 produced Linux and Windows tarballs; the
+  extracted Linux `xref` and Windows `xref.exe` both printed `xref 0.1.0`.
 
-Not yet delivered: first real CI run, compatibility/upgrade matrix, LICENSE
-verification and published release notes.
+Not yet delivered: a pushed `v*` tag (the real three-OS release workflow has
+not run), third-party notice generation, and a full binary/API/index
+compatibility history beyond the current format/extractor pair.
 
 ### #34 (commit `4b740ea`)
 

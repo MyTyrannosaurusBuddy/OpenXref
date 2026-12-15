@@ -34,7 +34,7 @@ Semantic layers:
 |---|---|---|---|
 | L0 | trigram text index | all files | substring / regex |
 | L1 | tree-sitter | C, C++, Java, Python, JS/TS, Rust | heuristic name resolution |
-| L2 | SCIP / Kythe import (planned) | per project | compiler-grade |
+| L2 | SCIP import | imported origins when a build context provides one | compiler-grade evidence; real scip-clang/scip-java validation pending |
 
 See [docs/design.md](docs/design.md) (Chinese) for the full design and
 [docs/research.md](docs/research.md) for the survey of prior art.
@@ -114,4 +114,33 @@ cargo clippy      # lints
 cd web && npm run build
 ```
 
-Licensed under Apache-2.0.
+Release artifacts are packaged from an already-built CLI and `web/dist`:
+
+```sh
+cargo build --release -p xref-cli
+cd web && npm run build
+bash deploy/release/package.sh v0.1.0 linux dist
+```
+
+The CI `package` job runs this path and verifies `SHA256SUMS`, the bundled web
+build, and `xref --version` from the extracted archive. The tagged release
+workflow builds the same layout for Linux, Windows and macOS.
+
+## Documentation
+
+- [API v1](docs/api-v1.md)
+- [Compatibility, upgrade and rollback](docs/compatibility.md)
+- [Cloud deployment](docs/deployment-cloud.md)
+- [Design](docs/design.md)
+- [XNU/OpenGrok gap](docs/opengrok-gap.md)
+
+## Contributing and security
+
+Use GitHub issues for reproducible bugs and review items. Include the commit
+SHA, index format/extractor version, the exact command or HTTP request, and the
+expected/actual result. Do not include credentials, private source, or customer
+data in an issue. Security-sensitive reports should be sent to the repository
+owner privately instead of being filed with exploit details.
+
+Licensed under Apache-2.0; see [LICENSE](LICENSE). Third-party dependencies
+keep their own licenses.

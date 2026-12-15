@@ -1,0 +1,94 @@
+# Compatibility, upgrade and rollback
+
+This document describes the current v1 contract. It is deliberately concrete
+about what is supported today, not a promise that every future format will be
+readable by every older binary.
+
+## Current versions
+
+| Component | Current value | Where exposed |
+|---|---|---|
+| API | `v1` | `/api/v1/capabilities` |
+| On-disk index format | `19` | `build.index_format`, generation manifest |
+| Extractor rules | `15` | generation manifest, `/api/v1/stats` build |
+| Facts schema | `2` | internal facts cache key |
+| Snapshot identity | `gen-*` | `/health`, `/api/v1/snapshots`, manifests |
+
+`/api/v1/capabilities` also reports the loaded snapshot and the binary
+version/commit/dirty flag. A client that needs a specific generation should pin
+it with `snapshot_id`; a mismatch returns `409 snapshot_mismatch`.
+
+## API compatibility
+
+- v1 response fields are additive. Existing fields keep their meaning unless a
+  documented bug fix requires a truthful correction (for example a status that
+  was previously over-claimed).
+- Unknown or unsupported filters return a typed `400`; they are never silently
+  ignored.
+- `complete=false` with `next_offset=null` means a hard server limit was
+  reached, not that the result set was exhausted.
+- Counts are not interchangeable: file hits, symbol hits and reference
+  occurrences are different units. APIs document the unit next to the count.
+
+## Index format changes
+
+The loader validates the format stored in the generation manifest (and the
+SQLite `format` metadata). If it does not equal `INDEX_FORMAT`:
+
+- `xref serve` refuses to load that generation with an explicit
+  `index format N is not supported (expected M); rebuild with xref index`.
+- `xref index` does not migrate the parent in place. It builds a fresh
+  generation and leaves the previous generation directory untouched.
+
+A format change therefore requires a rebuild. Rollback across a format change
+also requires the older binary that understands the older generation.
+
+## Extractor and facts changes
+
+Extractor or facts-schema changes do not change the on-disk index format. They:
+
+- invalidate content-addressed parse facts, so changed files are re-extracted;
+- disable the no-op fast path for an unchanged tree;
+- produce a new generation rather than mutating the loaded one.
+
+The previous generation remains available until retention removes it.
+
+## Upgrade procedure
+
+1. Build or download the binary and matching web bundle.
+2. Stop the project server (or use a second port).
+3. Run `xref index <source> -o <index-dir>` with the new binary. This publishes
+   `CURRENT` only after the new generation is complete.
+4. Start the new binary, then verify `/health`, `/api/v1/capabilities` and a
+   known file/xref query.
+5. Keep the previous binary and generation until the new one has been checked.
+
+## Rollback procedure
+
+1. Stop the server.
+2. Restore the previous binary and web bundle.
+3. Point the service at a generation produced by that binary. If the format
+   did not change (for example only the extractor changed), the previous
+   generation is still directly loadable.
+4. Restart and verify the same health/capabilities checks.
+
+Do not rewrite an existing generation in place. Do not edit `CURRENT` while a
+server is running: it reads the generation at startup.
+
+## Source and user data
+
+- Indexing reads the source tree; it never writes source files.
+- File content is copied into immutable content packs; file paths, hashes and
+  mtimes are stored in the generation.
+- The SQLite index and content packs are generation-local. Publishing a new
+  generation is an atomic `CURRENT` switch, not a partial overwrite.
+- Deleting old generations is a retention decision; see #34.
+
+## Known limits
+
+- The deployed XNU snapshot is L1 tree-sitter only; SCIP multi-origin behavior
+  is covered by hermetic fixtures, not a real SCIP XNU corpus.
+- Refs paging still uses the v1 offset contract; opaque keyset cursors are
+  tracked in #35.
+- `exact` confidence is an import-audit value, not a claim that macros,
+  generated inputs and compiler flags were reproduced.

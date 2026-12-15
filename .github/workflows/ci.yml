@@ -57,3 +57,33 @@ jobs:
           tar -xzf /tmp/tomcat.tar.gz -C /tmp/tomcat --strip-components=1
       - name: Proxy routing smoke
         run: pwsh -NoProfile -File deploy/tomcat-proxy/test.ps1 -ServletApi /tmp/tomcat/lib/servlet-api.jar
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - working-directory: web
+        run: npm ci && npm run build
+      - name: Build release CLI
+        run: cargo build --release -p xref-cli
+      - name: Package dry-run
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dist"
+          tarball="$(bash deploy/release/package.sh "ci-${GITHUB_SHA::7}" linux "$out")"
+          tar -tzf "$tarball" | grep -E '/(xref|README.md|LICENSE|SHA256SUMS|web/index.html)$'
+          mkdir -p "$RUNNER_TEMP/install"
+          tar -xzf "$tarball" -C "$RUNNER_TEMP/install"
+          (cd "$RUNNER_TEMP/install/$(basename "$tarball" .tar.gz)" && sha256sum -c --status SHA256SUMS)
+          "$RUNNER_TEMP/install/$(basename "$tarball" .tar.gz)/xref" --version
