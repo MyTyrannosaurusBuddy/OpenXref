@@ -53,4 +53,4 @@ if sorted(listed) != actual_files:
         + (f"; unlisted files: {missing}" if missing else "")
         + (f"; listed but absent: {extra}" if extra else "")
     )
-print(f"verified {len(listed)} files")
+print(f"verified {len(listed)} files", file=sys.stderr)
