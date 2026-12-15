@@ -480,12 +480,16 @@ fn signature_of(node: Node, source: &[u8]) -> Option<String> {
 fn function_prototype_owner(node: Node) -> Option<usize> {
     let mut cur = node.parent();
     let mut saw_parameter_list = false;
+    let mut declarator_owner: Option<usize> = None;
     while let Some(parent) = cur {
         match parent.kind() {
             "parameter_list" => saw_parameter_list = true,
+            "function_declarator" if saw_parameter_list => {
+                declarator_owner.get_or_insert(parent.start_byte());
+            }
             "function_definition" => return None,
             "declaration" | "field_declaration" if saw_parameter_list => {
-                return Some(parent.start_byte())
+                return declarator_owner.or(Some(parent.start_byte()))
             }
             "translation_unit" => return None,
             _ => {}
@@ -1128,6 +1132,15 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
         assert_eq!(packets.len(), 2);
         assert_eq!(packets[0].scope, packets[1].scope);
         assert!(packets[0].scope[0].starts_with("<prototype@"));
+    }
+
+    #[test]
+    fn separate_prototype_declarators_have_distinct_scopes() {
+        let src = b"void f(struct Packet *p), g(struct Packet *q);\n";
+        let pf = parse_file(Language::C, src);
+        let packets: Vec<_> = pf.symbols.iter().filter(|s| s.name == "Packet").collect();
+        assert_eq!(packets.len(), 2);
+        assert_ne!(packets[0].scope, packets[1].scope);
     }
 
     #[test]

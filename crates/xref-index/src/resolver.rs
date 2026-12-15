@@ -766,6 +766,19 @@ fn resolve_include_target(
     let target = target.replace('\\', "/");
     let from_dir = from_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
 
+    // Java/Kotlin dotted imports are syntax-specific: resolve only the
+    // package-qualified source candidates before generic path/basename lookup,
+    // so unrelated resources such as `com.example.json` cannot win.
+    if matches!(lang, Some("java") | Some("kotlin"))
+        && target.contains('.')
+        && !target.contains('/')
+    {
+        let mut out = dotted_import_candidates(&target, index);
+        out.sort_unstable();
+        out.dedup();
+        return out;
+    }
+
     // 1. Relative to the including file (quoted includes, python relative).
     if quoted || target.starts_with('.') {
         let mut rel_dir = from_dir.to_string();
@@ -832,16 +845,6 @@ fn resolve_include_target(
                 out.push(*id);
             }
         }
-    }
-
-    let java_dotted = matches!(lang, Some("java") | Some("kotlin"))
-        && target.contains('.')
-        && !target.contains('/');
-    if java_dotted {
-        out.extend(dotted_import_candidates(&target, index));
-        out.sort_unstable();
-        out.dedup();
-        return out;
     }
 
     // 3. Basename match only for unqualified headers/modules.
@@ -1293,6 +1296,8 @@ mod tests {
         add_file(&mut s, "notorg/example/Foo.java", 2_004);
         add_file(&mut s, "com/example/json.java", 2_005);
         add_file(&mut s, "assets/com.example.json", 2_006);
+        add_file(&mut s, "com.example.json", 2_007);
+        add_file(&mut s, "only.example.json", 2_008);
 
         let res = resolve_include_paths(&s, main, "com.example.Foo", false, None).unwrap();
         assert_eq!(res.paths, vec!["com/example/Foo.java"]);
@@ -1302,6 +1307,12 @@ mod tests {
         // the unrelated resource basename must not win.
         let res = resolve_include_paths(&s, main, "com.example.json", false, Some("java")).unwrap();
         assert_eq!(res.paths, vec!["com/example/json.java"]);
+        let res =
+            resolve_include_paths(&s, main, "only.example.json", false, Some("java")).unwrap();
+        assert!(
+            res.paths.is_empty(),
+            "unrelated root resource must not satisfy a Java import"
+        );
         // Only the wrong-package file exists: package boundary must not match.
         let res = resolve_include_paths(&s, main, "org.example.Foo", false, None).unwrap();
         assert!(res.paths.is_empty(), "unexpected: {:?}", res.paths);
