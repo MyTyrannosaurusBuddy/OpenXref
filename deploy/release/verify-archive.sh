@@ -7,6 +7,10 @@ set -euo pipefail
 tarball="${1:?usage: $0 <tarball> <output-dir>}"
 out="${2:?usage: $0 <tarball> <output-dir>}"
 name="$(basename "$tarball" .tar.gz)"
+out="$out"
+if command -v cygpath >/dev/null 2>&1; then
+    out="$(cygpath -u "$out")"
+fi
 root="$out/$name"
 
 rm -rf "$root"
@@ -31,7 +35,11 @@ elif command -v python3 >/dev/null 2>&1; then
 else
     py=python
 fi
-"$py" - "$root" <<'PY'
+py_root="$root"
+if command -v cygpath >/dev/null 2>&1; then
+    py_root="$(cygpath -w "$root")"
+fi
+"$py" - "$py_root" <<'PY'
 import hashlib
 import sys
 from pathlib import Path
