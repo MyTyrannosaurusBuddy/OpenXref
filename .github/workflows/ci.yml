@@ -51,10 +51,7 @@ jobs:
           distribution: temurin
           java-version: 21
       - name: Download servlet API
-        run: |
-          curl -fsSL --retry 5 --retry-connrefused --connect-timeout 10 \
-            https://repo1.maven.org/maven2/jakarta/servlet/jakarta.servlet-api/6.0.0/jakarta.servlet-api-6.0.0.jar \
-            -o /tmp/servlet-api.jar
+        run: bash deploy/tomcat-proxy/download-servlet-api.sh /tmp/servlet-api.jar
       - name: Proxy routing smoke
         run: pwsh -NoProfile -File deploy/tomcat-proxy/test.ps1 -ServletApi /tmp/servlet-api.jar
 
