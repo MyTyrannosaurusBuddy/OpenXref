@@ -36,7 +36,7 @@ slices.
 Not yet delivered: fixed real multi-repo checkouts, 100k/1M runs, mixed
 concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 
-### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `fde034a`)
+### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `2e238bd`)
 
 - `.github/workflows/ci.yml`: SHA-bound Linux/Windows/macOS rustfmt + clippy
   (`-D warnings`) + tests; Linux web build-base + Playwright; Tomcat proxy
