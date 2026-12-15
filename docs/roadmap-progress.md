@@ -24,7 +24,7 @@ slices.
 
 ## Delivered first slices
 
-### #35 (commit `d7eeb7c`, deployed `db2965e`)
+### #35 (commit `d7eeb7c` + `6a1129d`, deployed `b91c7d7`)
 
 - `/api/v1/refs` accepts an opaque `refs1:` keyset cursor bound to the loaded
   snapshot, symbol_id and origin; offset and cursor are mutually exclusive.
@@ -88,11 +88,13 @@ semantics.
 Not yet delivered: fixed real multi-repo checkouts, 100k/1M runs, mixed
 concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 
-### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `fd5395c`)
+### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `fd5395c` + `6b834e1`)
 
 - `.github/workflows/ci.yml`: SHA-bound Linux/Windows/macOS rustfmt + clippy
   (`-D warnings`) + tests; Linux web build-base + Playwright; Tomcat proxy
-  smoke with a downloaded servlet API.
+  smoke with a downloaded servlet API. The servlet jar download tries the
+  canonical Maven host, the CDN host and the Google mirror, and validates the
+  zip/class contents, because shared runners intermittently get HTTP 429.
 - `.github/workflows/release.yml` and `deploy/release/package.sh`: one
   cross-platform package layout (`xref`/`xref.exe`, `web/`, README, LICENSE,
   THIRD-PARTY, API and compatibility docs, SHA256SUMS) for tag-triggered
@@ -159,7 +161,7 @@ pair.
 Not yet delivered: explicit retained-snapshot selection, leases, rollback and
 GC dry-run/retention policy.
 
-### #42 (commit `f2e6149`)
+### #42 (commit `46a01e8` + `f2e6149` + `b20827b`, deployed `b91c7d7`)
 
 - `xref search ... --json` emits the same JSON hit shape as
   `GET /api/v1/search` (0-based UTF-16 lines/characters, snapshot id,
@@ -339,5 +341,5 @@ preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `f2e6149` (binary) + `db2965e` (web); index
-  `gen-1797333040135`, extractor 19, format 21; compatible.
+- Deployment `b91c7d7` (binary + web); index
+  `gen-1797334951648`, extractor 19, format 21; compatible.
