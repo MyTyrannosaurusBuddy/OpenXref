@@ -111,8 +111,8 @@ bash ~/openxref/deploy/cloud/stop.sh
 
 Verified 2026-12-12 after deploying `f4b5bc3`:
 
-- binary `4879c0e`, web `7a5075d`, dirty `false`
-- index `gen-1797294706978`, format 19, extractor 13; builder matches binary
+- binary `9d966d7`, web `7a5075d`, dirty `false`
+- index `gen-1797296369888`, format 19, extractor 14; builder matches binary
 - refs 2,149,101; symbols 435,926
 - `deploy/artifact-manifest.json`: `project=xnu`, `disk_live_consistent=true`,
   `artifact_bytes_verified=true`, `web_served_verified=true`
