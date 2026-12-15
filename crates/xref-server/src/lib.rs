@@ -75,6 +75,37 @@ fn json_size(value: &Value) -> usize {
         .map(|bytes| bytes.len())
         .unwrap_or(usize::MAX)
 }
+
+/// Remove one JSON array field and replace it with `[]`, returning its items.
+fn take_json_array(value: &mut Value, key: &str) -> Vec<Value> {
+    let items = match value.get_mut(key) {
+        Some(slot) => slot.take(),
+        None => return Vec::new(),
+    };
+    value[key] = Value::Array(Vec::new());
+    items.as_array().cloned().unwrap_or_default()
+}
+
+/// Keep a bounded prefix of one JSON array field without repeatedly
+/// serializing the whole value. Returns true when items were dropped. The
+/// caller must expose that fact (e.g. evidence_partial/origins_truncated);
+/// this is not an identity-preserving operation for arbitrary fields.
+fn fit_json_array(value: &mut Value, key: &str, items: Vec<Value>, max_bytes: usize) -> bool {
+    let mut size = json_size(value);
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    for item in items {
+        let item_size = json_size(&item).saturating_add(1);
+        if size.saturating_add(item_size) > max_bytes {
+            truncated = true;
+            break;
+        }
+        size = size.saturating_add(item_size);
+        kept.push(item);
+    }
+    value[key] = Value::Array(kept);
+    truncated
+}
 /// Upper bound on concurrently executing blocking workers.
 const MAX_WORKERS: usize = 64;
 
@@ -668,16 +699,18 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         p.origin.as_deref(),
         span_cap,
     )?;
-    let raw_includes = searcher
+    let include_page = searcher
         .store()
         .includes_in_file(meta.id, start as u32, want_end as u32)?;
-    let raw_includes_len = raw_includes.len();
+    let raw_includes_len = include_page.includes.len();
+    let mut invalid_includes = 0usize;
     let index = Utf16LineIndex::new(&content);
     let mut response_bytes = 0usize;
     let mut byte_budget_hit = false;
     let mut includes: Vec<Value> = Vec::new();
-    for inc in raw_includes {
+    for inc in include_page.includes {
         let Some(line_text) = lines.get(inc.line.saturating_sub(1) as usize) else {
+            invalid_includes += 1;
             continue;
         };
         // Format 18 records the exact target column. If it does not point
@@ -686,7 +719,10 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         let recorded = inc.col.saturating_sub(1) as usize;
         let byte = match line_text.get(recorded..) {
             Some(rest) if rest.starts_with(&inc.target) => recorded,
-            _ => continue,
+            _ => {
+                invalid_includes += 1;
+                continue;
+            }
         };
         let sc = line_text[..byte].encode_utf16().count() as u32;
         let ec = sc + inc.target.encode_utf16().count() as u32;
@@ -699,7 +735,7 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
             "quoted": inc.quoted,
         });
         let size = json_size(&value);
-        if !includes.is_empty() && response_bytes.saturating_add(size) > MAX_SPANS_RESPONSE_BYTES {
+        if response_bytes.saturating_add(size) > MAX_SPANS_RESPONSE_BYTES {
             byte_budget_hit = true;
             break;
         }
@@ -735,14 +771,14 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
             "candidates_truncated": s.candidates_truncated,
         });
         let size = json_size(&value);
-        if !spans.is_empty() && response_bytes.saturating_add(size) > MAX_SPANS_RESPONSE_BYTES {
+        if response_bytes.saturating_add(size) > MAX_SPANS_RESPONSE_BYTES {
             byte_budget_hit = true;
             break;
         }
         response_bytes = response_bytes.saturating_add(size);
         spans.push(value);
     }
-    let includes_truncated = includes.len() < raw_includes_len;
+    let includes_truncated = include_page.truncated || includes.len() < raw_includes_len;
     let truncated = page.truncated || byte_budget_hit || spans.len() < page.spans.len();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
@@ -760,6 +796,13 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
             Value::Null
         },
         "includes_truncated": includes_truncated,
+        "includes_skipped_invalid": invalid_includes,
+        "work": {
+            "definition_rows": page.definition_rows_scanned,
+            "reference_rows": page.reference_rows_scanned,
+            "include_rows": include_page.rows_scanned,
+            "include_target_bytes": include_page.target_bytes_scanned,
+        },
         "spans": spans,
         "includes": includes,
     })))
@@ -1263,32 +1306,49 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
             "start_byte": r.start_byte, "end_byte": r.end_byte,
             "start_line": sl, "start_character": sc, "end_line": el, "end_character": ec,
         });
-        // Keep every occurrence's scalar/identity fields, but bound the
-        // evidence array itself before deciding whether the next occurrence
-        // fits in the response budget.
+        // Bound every field against the item cap. Evidence has priority,
+        // then evidence origins, then diagnostic untargeted origins. Dropped
+        // arrays are explicitly marked; identity/path is never truncated.
         if json_size(&value) > MAX_REF_ITEM_BYTES {
-            loop {
-                let size = json_size(&value);
-                if size <= MAX_REF_ITEM_BYTES {
-                    break;
-                }
-                let len = value["evidence"]
-                    .as_array()
-                    .map(|evidence| evidence.len())
-                    .unwrap_or(0);
-                if len <= 1 {
-                    break;
-                }
-                value["evidence"].as_array_mut().unwrap().pop();
+            let evidence = take_json_array(&mut value, "evidence");
+            let origins = take_json_array(&mut value, "origins");
+            let untargeted = take_json_array(&mut value, "untargeted_origins");
+            if fit_json_array(&mut value, "evidence", evidence, MAX_REF_ITEM_BYTES) {
+                value["evidence_partial"] = json!(true);
+                value["primary_is_final"] = json!(false);
+                value["partial_reason"] =
+                    json!("response item byte budget reached; evidence is a bounded prefix");
+                item_budget_hit = true;
             }
-            value["evidence_partial"] = json!(true);
-            value["primary_is_final"] = json!(false);
-            value["partial_reason"] =
-                json!("response item byte budget reached; evidence is a bounded prefix");
-            item_budget_hit = true;
+            if fit_json_array(&mut value, "origins", origins, MAX_REF_ITEM_BYTES) {
+                value["origins_truncated"] = json!(true);
+                value["primary_is_final"] = json!(false);
+                item_budget_hit = true;
+            }
+            if fit_json_array(
+                &mut value,
+                "untargeted_origins",
+                untargeted,
+                MAX_REF_ITEM_BYTES,
+            ) {
+                value["untargeted_origins_truncated"] = json!(true);
+                item_budget_hit = true;
+            }
         }
         let size = json_size(&value);
-        if !references.is_empty() && response_bytes.saturating_add(size) > MAX_REFS_RESPONSE_BYTES {
+        if size > MAX_REF_ITEM_BYTES {
+            return Err(ApiError::too_large(format!(
+                "reference occurrence at {}:{}-{} cannot be represented within {} bytes; narrow the request or split the source",
+                r.path, r.start_byte, r.end_byte, MAX_REF_ITEM_BYTES
+            )));
+        }
+        if response_bytes.saturating_add(size) > MAX_REFS_RESPONSE_BYTES {
+            if references.is_empty() {
+                return Err(ApiError::too_large(format!(
+                    "one reference occurrence exceeds the {} byte page budget",
+                    MAX_REFS_RESPONSE_BYTES
+                )));
+            }
             byte_budget_hit = true;
             break;
         }
@@ -1327,13 +1387,25 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
         },
         "complete": complete,
         "evidence_budget_reached": evidence_budget_reached,
+        "evidence_complete": !references.iter().any(|r| {
+            r["evidence_partial"] == true
+                || r["origins_truncated"] == true
+                || r["untargeted_origins_truncated"] == true
+        }),
         "response_bytes": response_bytes,
         "partial_reason": if byte_budget_hit {
             json!("response byte budget reached; continue with next_cursor")
-        } else if page.budget_reached {
-            json!("request evidence budget reached; continue with next_cursor")
+        } else if let Some(reason) = &page.budget_reason {
+            json!(reason)
+        } else if item_budget_hit {
+            json!("response item byte budget reached; some evidence or origin arrays are truncated")
         } else {
             Value::Null
+        },
+        "work": {
+            "ref_rows": page.ref_rows_scanned,
+            "target_rows": page.target_rows_scanned,
+            "evidence_rows": page.evidence_tuples_scanned,
         },
     })))
 }
@@ -1634,6 +1706,14 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             code: "not_found",
+            message,
+        }
+    }
+
+    fn too_large(message: String) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "response_too_large",
             message,
         }
     }

@@ -1372,6 +1372,206 @@ async fn spans_response_byte_budget_is_bounded() {
 }
 
 #[tokio::test]
+async fn refs_item_budget_bounds_long_origin_arrays() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let long_origin = "o".repeat(2_048);
+    let a = {
+        let conn = rusqlite::Connection::open(index_db_path(idx.path())).unwrap();
+        let fid: i64 = conn
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        let a: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='a' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<1023)
+             INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                              name,kind,resolution_status,origin)
+             SELECT ?1, 0, 1, 1, 1, 1, 2, 'a', 'function', 'resolved', ?2||x FROM n",
+            rusqlite::params![fid, long_origin],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+             SELECT id, ?1, 0, 'l1', 'heuristic'
+             FROM refs WHERE file_id=?2 AND origin=?3||'0'",
+            rusqlite::params![a, fid, long_origin],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO ref_occurrence_keys(
+                 symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col)
+             SELECT ?1, r.file_id, f.path, r.start_byte, r.end_byte,
+                    r.line, r.col, r.end_line, r.end_col
+             FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE r.file_id=?2 AND r.origin=?3||'0'",
+            rusqlite::params![a, fid, long_origin],
+        )
+        .unwrap();
+        a
+    };
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+    let uri = format!("/api/v1/refs?symbol_id={a}&limit=10");
+    let (status, bytes, _) = get_raw(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        bytes.len() <= 2 * 1024 * 1024 + 64 * 1024,
+        "item/page budget exceeded: {} bytes",
+        bytes.len()
+    );
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    let references = v["references"].as_array().unwrap();
+    assert_eq!(references.len(), 1, "{v}");
+    assert_eq!(references[0]["origins_truncated"], true, "{v}");
+    assert_eq!(
+        references[0]["untargeted_origins_truncated"], true,
+        "dense untargeted origins must be truncated explicitly: {v}"
+    );
+    assert_eq!(v["evidence_budget_reached"], true, "{v}");
+    assert_eq!(v["evidence_complete"], false, "{v}");
+    assert!(
+        v["response_bytes"].as_u64().unwrap() <= 256 * 1024 + 8 * 1024,
+        "one occurrence should fit the item budget: {v}"
+    );
+    eprintln!(
+        "refs long-origin item: item_bytes={} raw_bytes={} kept_origins={} kept_untargeted={}",
+        v["response_bytes"],
+        bytes.len(),
+        references[0]["origins"].as_array().unwrap().len(),
+        references[0]["untargeted_origins"]
+            .as_array()
+            .unwrap()
+            .len()
+    );
+}
+
+#[tokio::test]
+async fn spans_and_includes_share_one_strict_byte_budget() {
+    let target = "a".repeat(2_000);
+    let content = (0..1_024)
+        .map(|_| format!("#include \"{}\"\n", target))
+        .collect::<String>();
+    let f = fixture(&[("a.c", &content)]);
+    let (status, bytes, _) = get_raw(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=1024&cap=1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        bytes.len() <= 2 * 1024 * 1024 + 64 * 1024,
+        "spans/includes response exceeded shared budget: {} bytes",
+        bytes.len()
+    );
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["truncated"], true, "{v}");
+    assert_eq!(v["complete"], false, "{v}");
+    assert_eq!(v["includes_truncated"], true, "{v}");
+    assert_eq!(v["includes_skipped_invalid"], 0, "{v}");
+    assert!(v["includes"].as_array().unwrap().len() < 1_024, "{v}");
+    assert!(v["spans"].as_array().unwrap().is_empty(), "{v}");
+    assert!(v["partial_reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("byte budget")));
+    eprintln!(
+        "spans/includes boundary: includes={} item_bytes={} raw_bytes={} work={}",
+        v["includes"].as_array().unwrap().len(),
+        v["response_bytes"],
+        bytes.len(),
+        v["work"]
+    );
+}
+
+#[tokio::test]
+async fn refs_row_budget_bounds_untargeted_dense_occurrences_over_http() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let a = {
+        let conn = rusqlite::Connection::open(index_db_path(idx.path())).unwrap();
+        let fid: i64 = conn
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        let a: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='a' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "WITH RECURSIVE occ(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM occ WHERE x<9),
+             origin(y) AS (SELECT 0 UNION ALL SELECT y+1 FROM origin WHERE y<1023)
+             INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                              name,kind,resolution_status,origin)
+             SELECT ?1, x*100, x*100+1, x+1, 1, x+1, 2,
+                    'a', 'function', 'resolved', 'o'||y
+             FROM occ, origin",
+            rusqlite::params![fid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+             SELECT id, ?1, 0, 'l1', 'heuristic'
+             FROM refs WHERE file_id=?2 AND origin='o0'",
+            rusqlite::params![a, fid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO ref_occurrence_keys(
+                 symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col)
+             SELECT ?1, r.file_id, f.path, r.start_byte, r.end_byte,
+                    r.line, r.col, r.end_line, r.end_col
+             FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE r.file_id=?2 AND r.origin='o0'",
+            rusqlite::params![a, fid],
+        )
+        .unwrap();
+        a
+    };
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+    let (status, bytes, _) = get_raw(&app, &format!("/api/v1/refs?symbol_id={a}&limit=100")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes.len() <= 2 * 1024 * 1024 + 64 * 1024);
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["references"].as_array().unwrap().len(), 8, "{v}");
+    assert_eq!(v["complete"], false, "{v}");
+    assert_eq!(v["evidence_budget_reached"], true, "{v}");
+    assert!(v["partial_reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("ref-row")));
+    assert_eq!(v["work"]["ref_rows"], 8_192, "{v}");
+    assert_eq!(v["work"]["target_rows"], 8, "{v}");
+    let cursor = v["next_cursor"].as_str().unwrap();
+    let (status, bytes, _) = get_raw(
+        &app,
+        &format!("/api/v1/refs?symbol_id={a}&limit=100&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rest: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(rest["references"].as_array().unwrap().len(), 2, "{rest}");
+    assert_eq!(rest["complete"], true, "{rest}");
+    eprintln!(
+        "refs row budget: first_refs={} first_ref_rows={} raw_bytes={} remaining_refs={}",
+        v["references"].as_array().unwrap().len(),
+        v["work"]["ref_rows"],
+        bytes.len(),
+        rest["references"].as_array().unwrap().len()
+    );
+}
+
+#[tokio::test]
 async fn xref_spans_are_windowed_and_typed() {
     let f = fixture(&[(
         "a.c",

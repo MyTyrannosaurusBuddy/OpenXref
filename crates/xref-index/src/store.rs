@@ -39,6 +39,20 @@ pub const SPANS_PAGE_EVIDENCE_ROW_BUDGET: usize = 16_384;
 /// per-occurrence caps alone (1024 ref rows x 512 targets) could otherwise
 /// multiply by the page limit (1000).
 pub const REFS_PAGE_EVIDENCE_BUDGET: usize = 4_096;
+/// Hard aggregate ref-row budget for one refs page. Counted before rows are
+/// materialized so 1024 untargeted rows per occurrence cannot hide behind the
+/// tuple budget.
+pub const REFS_PAGE_ROW_BUDGET: usize = 8_192;
+/// Hard aggregate target-row lookup budget for one refs page.
+pub const REFS_PAGE_TARGET_ROW_BUDGET: usize = 16_384;
+/// Do not start another occurrence with less than this much work left; defer
+/// it to the next page instead of returning a tiny partial slice.
+const REFS_OCCURRENCE_MIN_ROWS: usize = 16;
+const REFS_OCCURRENCE_MIN_TARGETS: usize = 16;
+/// Hard bounds for one include page. The line window is already bounded, but
+/// a single line can declare many imports and targets can be long.
+pub const INCLUDES_PAGE_ROW_MAX: usize = 4_096;
+pub const INCLUDES_PAGE_BYTES_MAX: usize = 2 * 1024 * 1024;
 /// Store-level page bounds. The HTTP layer applies the same limits, but direct
 /// library callers must not be able to overflow a cast or request an unbounded
 /// scan.
@@ -74,6 +88,12 @@ pub struct RefOccurrenceCursor {
 pub struct RefsPage {
     pub locations: Vec<XrefLocation>,
     pub budget_reached: bool,
+    /// Human-readable reason for the first budget that stopped this page.
+    pub budget_reason: Option<String>,
+    /// Work counters: rows actually materialized/looked up during this page.
+    pub ref_rows_scanned: usize,
+    pub target_rows_scanned: usize,
+    pub evidence_tuples_scanned: usize,
 }
 
 impl std::ops::Deref for RefsPage {
@@ -1300,6 +1320,8 @@ impl Store {
             return Ok(SpanPage {
                 spans: Vec::new(),
                 truncated: false,
+                definition_rows_scanned: 0,
+                reference_rows_scanned: 0,
             });
         }
         let filter = self.origin_filter(file_id, origin)?;
@@ -1313,9 +1335,10 @@ impl Store {
         let raw_limit = cap.saturating_add(1) as i64;
         // Page selection is by distinct byte range, not by raw join row. Each
         // selected range then contributes its complete visible evidence; a
-        // separate hard row budget prevents an unbounded join and is reported
+        // per-layer hard row budget prevents an unbounded join and is reported
         // as partial evidence instead of a silent cut. The old 64*(cap+1)
-        // formula allowed ~1.28M rows for cap=20k.
+        // formula allowed ~1.28M rows for cap=20k. The definition and
+        // reference joins each use this cap; sentinels add at most two rows.
         let evidence_limit = cap
             .saturating_add(1)
             .saturating_mul(64)
@@ -1855,9 +1878,12 @@ impl Store {
         }
 
         let spans: Vec<SpanAt> = drafts.into_iter().take(cap).map(|d| d.span).collect();
+        let spans_len = spans.len();
         Ok(SpanPage {
-            truncated: keys_truncated || evidence_budget_hit || spans.len() < total_keys,
             spans,
+            truncated: keys_truncated || evidence_budget_hit || spans_len < total_keys,
+            definition_rows_scanned: defs_raw,
+            reference_rows_scanned: ref_rows_raw,
         })
     }
 
@@ -1915,17 +1941,28 @@ impl Store {
         file_id: i64,
         start_line: u32,
         end_line: u32,
-    ) -> Result<Vec<IncludeAt>> {
+    ) -> Result<IncludesPage> {
         if end_line <= start_line {
-            return Ok(Vec::new());
+            return Ok(IncludesPage {
+                includes: Vec::new(),
+                truncated: false,
+                rows_scanned: 0,
+                target_bytes_scanned: 0,
+            });
         }
         let mut stmt = self.conn.prepare(
             "SELECT target, quoted, line, col FROM includes
              WHERE file_id=?1 AND line>=?2 AND line<=?3
-             ORDER BY line, col",
+             ORDER BY line, col
+             LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![file_id, start_line.saturating_add(1), end_line],
+            params![
+                file_id,
+                start_line.saturating_add(1),
+                end_line,
+                (INCLUDES_PAGE_ROW_MAX + 1) as i64
+            ],
             |r| {
                 Ok(IncludeAt {
                     target: r.get(0)?,
@@ -1935,7 +1972,28 @@ impl Store {
                 })
             },
         )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut includes = Vec::new();
+        let mut rows_scanned = 0usize;
+        let mut target_bytes_scanned = 0usize;
+        let mut truncated = false;
+        for row in rows {
+            let include = row?;
+            rows_scanned += 1;
+            target_bytes_scanned = target_bytes_scanned.saturating_add(include.target.len());
+            if includes.len() >= INCLUDES_PAGE_ROW_MAX
+                || target_bytes_scanned > INCLUDES_PAGE_BYTES_MAX
+            {
+                truncated = true;
+                break;
+            }
+            includes.push(include);
+        }
+        Ok(IncludesPage {
+            includes,
+            truncated,
+            rows_scanned,
+            target_bytes_scanned,
+        })
     }
 
     /// References in one file with their resolution status.
@@ -2764,9 +2822,18 @@ impl Store {
     }
 
     pub fn refs_for_symbol(&self, symbol_id: i64) -> Result<Vec<XrefLocation>> {
-        Ok(self
-            .refs_for_symbol_query(symbol_id, None, 0, None, None)?
-            .locations)
+        // Legacy unbounded helper: keep it bounded and fail loudly instead of
+        // returning a silently truncated collection. Callers that need pages
+        // must use `refs_for_symbol_page*`.
+        let page =
+            self.refs_for_symbol_query(symbol_id, Some(REFS_PAGE_LIMIT_MAX + 1), 0, None, None)?;
+        if page.budget_reached || page.locations.len() > REFS_PAGE_LIMIT_MAX {
+            anyhow::bail!(
+                "reference set exceeds the bounded Store helper; use refs_for_symbol_page* (reason: {})",
+                page.budget_reason.unwrap_or_else(|| "page limit".to_string())
+            );
+        }
+        Ok(page.locations)
     }
 
     /// One page of a symbol's references, bounded in SQL. Fetch
@@ -2850,7 +2917,13 @@ impl Store {
         let limit = limit.map(|l| l.clamp(1, REFS_PAGE_LIMIT_MAX + 1));
         let offset = offset.min(REFS_PAGE_OFFSET_MAX);
         let mut evidence_budget = REFS_PAGE_EVIDENCE_BUDGET;
+        let mut ref_rows_left = REFS_PAGE_ROW_BUDGET;
+        let mut target_rows_left = REFS_PAGE_TARGET_ROW_BUDGET;
+        let mut ref_rows_scanned = 0usize;
+        let mut target_rows_scanned = 0usize;
+        let mut evidence_tuples_scanned = 0usize;
         let mut page_budget_reached = false;
+        let mut budget_reason: Option<String> = None;
         let limit_arg = limit.map(|l| l as i64).unwrap_or(-1);
         let postings_ready = self.read_only
             && origin.is_none()
@@ -2942,11 +3015,25 @@ impl Store {
         )?;
         for key in keys {
             // Stop before touching another occurrence when the page budget is
-            // already exhausted; the continuation starts at this occurrence.
-            if !out.is_empty() && evidence_budget == 0 {
-                page_budget_reached = true;
-                break;
+            // already exhausted or too little remains to make useful progress.
+            if !out.is_empty() {
+                let reason = if evidence_budget == 0 {
+                    Some("request evidence budget reached")
+                } else if ref_rows_left < REFS_OCCURRENCE_MIN_ROWS {
+                    Some("request ref-row budget reached")
+                } else if target_rows_left < REFS_OCCURRENCE_MIN_TARGETS {
+                    Some("request target-lookup budget reached")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    page_budget_reached = true;
+                    budget_reason = Some(reason.to_string());
+                    break;
+                }
             }
+            let row_query_limit = (REF_ROW_LIMIT + 1).min(ref_rows_left.max(1));
+            let row_budget_limited = row_query_limit < REF_ROW_LIMIT + 1;
             let refs = {
                 let rows = refs_stmt.query_map(
                     params![
@@ -2954,7 +3041,7 @@ impl Store {
                         key.start_byte,
                         key.end_byte,
                         origin,
-                        (REF_ROW_LIMIT + 1) as i64
+                        row_query_limit as i64
                     ],
                     |r| {
                         Ok(RefRow {
@@ -2968,9 +3055,18 @@ impl Store {
                 )?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
+            ref_rows_scanned += refs.len();
+            ref_rows_left = ref_rows_left.saturating_sub(refs.len());
             let mut partial_reason: Option<String> = if refs.len() > REF_ROW_LIMIT {
                 Some(
                     "occurrence ref-row budget reached; origins and status are observed values"
+                        .to_string(),
+                )
+            } else if row_budget_limited && refs.len() >= row_query_limit {
+                page_budget_reached = true;
+                budget_reason = Some("request ref-row budget reached".to_string());
+                Some(
+                    "request ref-row budget reached; origins and status are observed values"
                         .to_string(),
                 )
             } else {
@@ -2994,12 +3090,17 @@ impl Store {
                 status_rank = status_rank.max(exit_status_rank(&row.status));
                 candidates_truncated |= row.candidates_truncated;
 
-                let mut targets =
-                    targets_stmt.query(params![row.id, (EVIDENCE_LIMIT + 1) as i64])?;
+                let target_query_limit =
+                    (EVIDENCE_LIMIT + 1).min(target_rows_left.saturating_add(1).max(1));
+                let target_budget_limited = target_query_limit < EVIDENCE_LIMIT + 1;
+                let mut targets = targets_stmt.query(params![row.id, target_query_limit as i64])?;
                 let mut target_count = 0usize;
                 let mut any_target = false;
                 while let Some(target) = targets.next()? {
                     target_count += 1;
+                    target_rows_scanned += 1;
+                    evidence_tuples_scanned += 1;
+                    target_rows_left = target_rows_left.saturating_sub(1);
                     any_target = true;
                     if target_count > EVIDENCE_LIMIT || evidence.len() >= EVIDENCE_LIMIT {
                         partial_reason.get_or_insert_with(|| {
@@ -3014,6 +3115,7 @@ impl Store {
                                 .to_string()
                         });
                         page_budget_reached = true;
+                        budget_reason = Some("request evidence budget reached".to_string());
                         break 'refs;
                     }
                     let raw_id: i64 = target.get(0)?;
@@ -3050,6 +3152,15 @@ impl Store {
                         via_alias,
                     });
                     evidence_budget -= 1;
+                }
+                if target_budget_limited && target_count >= target_query_limit {
+                    partial_reason.get_or_insert_with(|| {
+                        "request target-lookup budget reached; status and primary are observed values"
+                            .to_string()
+                    });
+                    page_budget_reached = true;
+                    budget_reason = Some("request target-lookup budget reached".to_string());
+                    break 'refs;
                 }
                 if !any_target {
                     untargeted_origins.insert(row.origin.clone());
@@ -3115,6 +3226,10 @@ impl Store {
         Ok(RefsPage {
             locations: out,
             budget_reached: page_budget_reached,
+            budget_reason,
+            ref_rows_scanned,
+            target_rows_scanned,
+            evidence_tuples_scanned,
         })
     }
 
@@ -3428,6 +3543,16 @@ pub struct IncludeAt {
     pub col: u32,
 }
 
+#[derive(Debug)]
+pub struct IncludesPage {
+    pub includes: Vec<IncludeAt>,
+    /// True when a row/byte budget cut this page (not when a decoration was
+    /// skipped as invalid by the server).
+    pub truncated: bool,
+    pub rows_scanned: usize,
+    pub target_bytes_scanned: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct SpanAt {
     pub symbol_id: Option<i64>,
@@ -3459,6 +3584,10 @@ pub struct SpanAt {
 pub struct SpanPage {
     pub spans: Vec<SpanAt>,
     pub truncated: bool,
+    /// Rows materialized by the definition and reference joins. The two
+    /// layers share SPANS_PAGE_EVIDENCE_ROW_BUDGET per page.
+    pub definition_rows_scanned: usize,
+    pub reference_rows_scanned: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -5865,6 +5994,78 @@ mod tests {
             )));
         }
         assert_eq!(ranges.len(), 10, "continuation must not lose or repeat");
+    }
+
+    #[test]
+    fn refs_page_row_budget_defers_dense_untargeted_occurrences() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        s.conn
+            .execute(
+                "WITH RECURSIVE occ(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM occ WHERE x<9),
+                 origin(y) AS (SELECT 0 UNION ALL SELECT y+1 FROM origin WHERE y<1023)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, x*100, x*100+1, x+1, 1, x+1, 2,
+                        'a', 'function', 'resolved', 'o'||y
+                 FROM occ, origin",
+                params![fid],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT id, ?1, 0, 'l1', 'heuristic'
+                 FROM refs WHERE file_id=?2 AND origin='o0'",
+                params![a, fid],
+            )
+            .unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+
+        let page = s.refs_for_symbol_page(a, 100, 0).unwrap();
+        assert!(page.budget_reached);
+        assert!(page
+            .budget_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("ref-row")));
+        assert_eq!(
+            page.locations.len(),
+            8,
+            "1024 rows each, 8192-row page budget"
+        );
+        assert_eq!(page.ref_rows_scanned, 8_192);
+        assert_eq!(page.target_rows_scanned, 8);
+        assert_eq!(page.evidence_tuples_scanned, 8);
+        assert!(page
+            .locations
+            .iter()
+            .all(|location| location.evidence.len() == 1));
+
+        let last = page.locations.last().unwrap();
+        let rest = s
+            .refs_for_symbol_page_after(
+                a,
+                100,
+                None,
+                &RefOccurrenceCursor {
+                    path: last.path.clone(),
+                    start_byte: last.start_byte,
+                    end_byte: last.end_byte,
+                },
+            )
+            .unwrap();
+        assert!(!rest.budget_reached);
+        assert_eq!(rest.locations.len(), 2);
+        let mut ranges = HashSet::new();
+        for location in page.locations.iter().chain(rest.locations.iter()) {
+            assert!(ranges.insert((
+                location.path.clone(),
+                location.start_byte,
+                location.end_byte
+            )));
+        }
+        assert_eq!(ranges.len(), 10, "continuation must cover every occurrence");
     }
 
     #[test]

@@ -132,6 +132,10 @@ interface RefLocation {
   end_character: number
   start_byte?: number
   end_byte?: number
+  evidence_partial?: boolean
+  partial_reason?: string | null
+  origins_truncated?: boolean
+  untargeted_origins_truncated?: boolean
 }
 interface RefsResponse {
   snapshot_id: string
@@ -1888,6 +1892,19 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           el('span', 'xref-ref-loc', `${r.path}:${r.start_line + 1}:${r.start_character + 1}`),
           el('span', 'xref-ref-kind', `${r.kind}${r.status ? ` · ${r.status}` : ''}${r.confidence ? ` · ${r.confidence}` : ''}${r.confidence_scope === 'import' ? ' · import' : ''}`),
         )
+        if (
+          r.evidence_partial ||
+          r.origins_truncated ||
+          r.untargeted_origins_truncated
+        ) {
+          b.appendChild(
+            el(
+              'span',
+              'xref-ref-partial',
+              r.partial_reason ?? 'partial evidence',
+            ),
+          )
+        }
         b.onclick = () => {
           if (detail !== detailEpoch) return
           if (selectCommitted(r.path, r.start_line, r.start_character)) return

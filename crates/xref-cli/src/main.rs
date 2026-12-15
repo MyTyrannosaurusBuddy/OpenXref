@@ -267,13 +267,26 @@ fn main() -> Result<()> {
                 // target order is display order, not semantic order.
                 let page = s.store().refs_for_symbol_page(primary, 51, 0)?;
                 println!("primary: {primary}");
-                let more = page.len() > 50;
+                let more = page.len() > 50 || page.budget_reached;
+                let evidence_partial = page
+                    .locations
+                    .iter()
+                    .any(|location| location.evidence_partial);
                 let shown: Vec<_> = page.locations.into_iter().take(50).collect();
                 println!(
                     "references: {}{}",
                     shown.len(),
                     if more { " (more available)" } else { "" }
                 );
+                if page.budget_reached {
+                    println!(
+                        "  [request budget reached: {}; use the paginated API for the rest]",
+                        page.budget_reason.as_deref().unwrap_or("bounded page")
+                    );
+                }
+                if evidence_partial {
+                    println!("  [some occurrence evidence is partial; see partial_reason]");
+                }
                 for r in shown {
                     println!(
                         "  {}:{}:{} ({}{})",

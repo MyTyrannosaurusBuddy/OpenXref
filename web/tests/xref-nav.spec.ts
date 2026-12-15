@@ -450,6 +450,27 @@ test('clickable symbols navigate to definition and references', async ({ page })
   await expect(page.locator('.xref-ref').first()).toBeVisible()
 })
 
+test('a partially truncated reference is visibly marked', async ({ page }) => {
+  await installMocks(page, {
+    refs: () => ({
+      snapshot_id: SNAPSHOT,
+      references: [
+        {
+          ...defaultRefs.references[0],
+          evidence_partial: true,
+          partial_reason: 'response item byte budget reached; evidence is a bounded prefix',
+        },
+      ],
+      next_offset: null,
+      next_cursor: null,
+      complete: true,
+    }),
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-partial').first()).toContainText('byte budget')
+})
+
 test('references can page beyond the first 200 entries', async ({ page }) => {
   await installMocks(page, {
     refs: (url) => {

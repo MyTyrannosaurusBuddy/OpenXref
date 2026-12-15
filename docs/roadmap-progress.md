@@ -280,22 +280,32 @@ diagnostics, new Go/Kotlin/AIDL/Blueprint grammars and their fixtures.
   `Retry-After: 1` instead of waiting indefinitely.
 - Error payloads now have stable `code`/`retryable` fields.
 
-- Store hard bounds: spans cap <=20000 and evidence rows <=16384 (was
-  `64*(cap+1)`, up to ~1.28M rows); refs limit <=1000, offset <=10000 and
-  aggregate evidence tuples <=4096 per page (was unbounded across up to 1000
-  occurrences, each with 1024 ref rows x 512 targets).
-- HTTP response budgets are independent: refs occurrence JSON <=2 MiB, one
-  item >256 KiB is trimmed; spans output <=2 MiB. Over budget sets
-  `complete=false`/`truncated=true` and a concrete `partial_reason`, never a
-  silent cut. Refs continuation is keyed after the last included occurrence.
+- Store hard bounds: spans cap <=20000 and evidence rows <=16384 per
+  definition/reference layer (plus one sentinel each; was `64*(cap+1)`, up to
+  ~1.28M rows); refs limit <=1000, offset <=10000, aggregate evidence tuples
+  <=4096, ref rows <=8192 and target-row lookups <=16384 per page. Row and
+  lookup budgets are counted before materialization, so 1024 untargeted rows
+  per occurrence cannot hide behind the tuple budget.
+- Include pages are bounded at 4096 rows / 2 MiB target bytes in SQL, with
+  `includes_truncated`; invalid decorations are counted separately as
+  `includes_skipped_invalid`.
+- HTTP response budgets are hard: refs occurrence JSON <=2 MiB, one item
+  >256 KiB is trimmed by priority evidence -> origins -> untargeted_origins
+  with explicit flags; a still-oversized item is a non-retryable
+  `413 response_too_large`. Spans/includes share one 2 MiB budget with no
+  first-item exemption. `evidence_complete` and `work` counters separate
+  enumeration completion from evidence completeness and expose scanned
+  rows as a reproducible resource proxy.
 - Measured with actual HTTP fixtures: 100 occurrences x 20 evidence tuples x
-  2 KiB origins (4 MiB logical) returns 44 refs / 2,071,106 item bytes /
-  2,071,640 raw bytes in the first page, `next_cursor` continues without
-  duplicates or loss to all 100; 5000 long-named spans return 2150 spans /
-  2,096,180 item bytes / 2,098,597 raw bytes. Rust tests cover budget
-  exhaustion, continuation, small requests, dense long fields and extreme
-  cap. Not yet measured: peak RSS by request, latency p95 under mixed load,
-  cooperative cancellation, and structured metrics.
+  2 KiB origins returns 44 refs / 2,071,106 item bytes / 2,071,640 raw bytes,
+  continuation covers all 100; 5000 long-named spans return 2150 spans /
+  2,096,180 item bytes / 2,098,597 raw bytes; 1024 long origins on one
+  occurrence trim to 261,539 item bytes with 126 origins kept and explicit
+  truncation; 10 x 1024 untargeted rows stop at 8 occurrences / 8192 ref rows
+  / 8 target rows and the cursor covers the remaining 2; 998 long includes
+  hit the shared 2 MiB body cap. Not yet measured: peak RSS by request,
+  latency p95 under mixed load, cooperative cancellation, and structured
+  metrics.
 
 Not yet delivered: cooperative cancellation of blocking work, structured
 metrics endpoint, mixed-load benchmark evidence and true readiness.

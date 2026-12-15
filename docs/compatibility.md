@@ -124,11 +124,19 @@ server is running: it reads the generation at startup.
 ## Known limits
 
 - Request-level work is bounded independently of pagination: a refs page
-  aggregates at most 4096 evidence tuples and 2 MiB of occurrence JSON; a
-  spans page scans at most 16384 evidence rows and returns at most 2 MiB.
-  These are hard limits, not client-raisable. `partial_reason`,
-  `evidence_budget_reached`, `truncated` and `complete=false` make a cut
-  explicit; refs continuation resumes after the last included occurrence.
+  aggregates at most 4096 evidence tuples, 8192 ref rows and 16384 target
+  rows; a spans page scans at most 16384 evidence rows per definition/
+  reference layer (plus one sentinel each) and materializes at most 4096
+  include rows / 2 MiB of include targets. These are hard limits, not
+  client-raisable.
+- Response JSON is hard-capped: refs occurrence items at 2 MiB per page and
+  256 KiB per occurrence (arrays trimmed by priority with explicit flags); a
+  single occurrence that still cannot fit is a non-retryable
+  `413 response_too_large`. Spans and includes share one 2 MiB body budget
+  with no first-item exemption, so trimming is always explicit through
+  `partial_reason`, `evidence_budget_reached`, `truncated` and
+  `complete=false`. Refs continuation resumes after the last included
+  occurrence.
 - The deployed XNU snapshot is L1 tree-sitter only; SCIP multi-origin behavior
   is covered by hermetic fixtures, not a real SCIP XNU corpus.
 - Refs default union view supports opaque keyset cursors and remains
