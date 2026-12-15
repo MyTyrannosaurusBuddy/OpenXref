@@ -205,6 +205,35 @@ async fn snapshots_catalog_reports_synthetic_published_generation_and_broken_man
 }
 
 #[tokio::test]
+async fn line_ranges_reject_overflow_and_unsupported_origin_filters() {
+    let f = fixture(&[("a.txt", "hello\nworld\n")]);
+    let max = usize::MAX;
+    let mut uris = vec![
+        format!("/api/v1/file?path=a.txt&start_line={max}"),
+        format!("/api/v1/file?path=a.txt&start_line={max}&end_line=1"),
+        format!("/api/v1/xref/spans?path=a.txt&start_line={max}&end_line={max}"),
+    ];
+    uris.push("/api/v1/file?path=a.txt&start_line=1&end_line=0".to_string());
+    uris.push("/api/v1/xref/spans?path=a.txt&start_line=1&end_line=0".to_string());
+    for uri in uris {
+        let (s, v) = get(&f.app, &uri).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{uri}: {v}");
+        assert_eq!(v["code"], "bad_request");
+    }
+    let (s, v) = get(&f.app, "/api/v1/file?path=a.txt&start_line=0&end_line=0").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["lines"].as_array().unwrap().len(), 0);
+    assert_eq!(v["total_lines"], 3);
+
+    let (s, v) = get(&f.app, "/api/v1/file/symbols?path=a.txt&origin=ctx-a").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("does not support origin"));
+}
+
+#[tokio::test]
 async fn malformed_query_parameters_use_the_json_error_envelope() {
     let f = fixture(&[("a.txt", "needle\n")]);
     let (s, v) = get(&f.app, "/api/v1/search?q=needle&limit=abc").await;
@@ -339,6 +368,11 @@ async fn refs_cursor_traverses_more_than_ten_thousand_occurrences() {
              JOIN files f ON f.id=r.file_id
              WHERE r.origin!='l1'
                 OR NOT EXISTS (SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('ref_occurrence_keys','1')",
             [],
         )
         .unwrap();
@@ -992,6 +1026,24 @@ async fn refs_expose_partial_evidence_for_dense_untargeted_rows() {
                               name,kind,resolution_status,origin)
              SELECT ?1,0,1,1,1,1,2,'x','function','unresolved','l1' FROM n",
             rusqlite::params![fid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO ref_occurrence_keys(
+                 symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col)
+             SELECT t.symbol_id, r.file_id, f.path, r.start_byte, r.end_byte,
+                    r.line, r.col, r.end_line, r.end_col
+             FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id
+             JOIN files f ON f.id=r.file_id
+             WHERE r.origin!='l1'
+                OR NOT EXISTS (SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('ref_occurrence_keys','1')",
+            [],
         )
         .unwrap();
         a

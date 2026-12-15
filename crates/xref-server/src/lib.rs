@@ -418,6 +418,9 @@ struct V1FileSymbols {
     path: String,
     snapshot_id: Option<String>,
     limit: Option<usize>,
+    /// Reserved semantic filter; currently rejected instead of silently
+    /// returning unfiltered outline results.
+    origin: Option<String>,
 }
 
 async fn v1_file_symbols(
@@ -429,6 +432,12 @@ async fn v1_file_symbols(
 
 fn v1_file_symbols_in(searcher: &Searcher, p: V1FileSymbols) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    if p.origin.is_some() {
+        return Err(ApiError::bad_request(
+            "file symbols does not support origin filtering yet; use /api/v1/xref or /api/v1/refs for origin-aware evidence"
+                .to_string(),
+        ));
+    }
     let meta = searcher
         .store()
         .file_by_path(&p.path)?
@@ -490,14 +499,22 @@ fn v1_file_in(searcher: &Searcher, p: V1File) -> Result<Json<Value>, ApiError> {
     let content = String::from_utf8_lossy(&bytes);
     let all: Vec<&str> = content.split('\n').collect();
     let start = p.start_line.unwrap_or(0);
-    let end = p.end_line.unwrap_or(start + DEFAULT_FILE_LINES);
-    if start > all.len() || end < start {
+    if start > all.len() {
+        return Err(ApiError::bad_request(format!(
+            "invalid line range: start={start}, total={}",
+            all.len()
+        )));
+    }
+    let end = p
+        .end_line
+        .unwrap_or_else(|| start.saturating_add(DEFAULT_FILE_LINES));
+    if end < start {
         return Err(ApiError::bad_request(format!(
             "invalid line range: start={start}, end={end}, total={}",
             all.len()
         )));
     }
-    let want_end = end.min(start + MAX_FILE_LINES).min(all.len());
+    let want_end = end.min(start.saturating_add(MAX_FILE_LINES)).min(all.len());
     let lines: Vec<&str> = all[start..want_end].to_vec();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
@@ -610,14 +627,24 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
     let content = String::from_utf8_lossy(&searcher.read_file(&p.path)?).into_owned();
     let lines: Vec<&str> = content.split('\n').collect();
     let start = p.start_line.unwrap_or(0);
-    let end = p.end_line.unwrap_or(start + DEFAULT_FILE_LINES);
-    if start > lines.len() || end < start {
+    if start > lines.len() {
+        return Err(ApiError::bad_request(format!(
+            "invalid line range: start={start}, total={}",
+            lines.len()
+        )));
+    }
+    let end = p
+        .end_line
+        .unwrap_or_else(|| start.saturating_add(DEFAULT_FILE_LINES));
+    if end < start {
         return Err(ApiError::bad_request(format!(
             "invalid line range: start={start}, end={end}, total={}",
             lines.len()
         )));
     }
-    let want_end = end.min(start + MAX_FILE_LINES).min(lines.len());
+    let want_end = end
+        .min(start.saturating_add(MAX_FILE_LINES))
+        .min(lines.len());
     // A caller may lower the span cap to inspect evidence completeness; the
     // server hard cap is still the upper bound.
     let span_cap = p.cap.unwrap_or(MAX_SPANS).clamp(1, MAX_SPANS);
