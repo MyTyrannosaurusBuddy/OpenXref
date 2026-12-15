@@ -14,7 +14,7 @@ slices.
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
 | #38 | Metadata navigation and suggestions | Not started | Shared path index for children; bounded prefix suggest API |
 | #39 | Real SCIP C/C++/Java validation | Not started | Fixed public buildable fixture + real scip-clang/scip-java artifact |
-| #40 | Explicit language/corpus capabilities | Partial | Kotlin no longer claimed parsed; next per-language capability matrix and skip reasons |
+| #40 | Explicit language/corpus capabilities | Partial | Capability matrix + per-snapshot language counts + TSX; next skip/parse-failure reasons and new grammars |
 | #41 | Evidence-aware relationships | Not started | Typed SCIP enclosing/call edges with origin/provenance; one-hop API |
 | #42 | Agent-native typed API/CLI/MCP | First slice shipped | `xref search --json` shares the HTTP hit shape; next `xref xref --json`, capabilities/schema and context bundle |
 | #43 | Human reading workbench | Partial | Refs paging + file outline shipped; next keyboard/open-preview and definition filters |
@@ -107,13 +107,22 @@ nested/worktree/local-manifest support and repo/revision filters on search.
 Not yet delivered: boolean/parenthesized query AST, occurrence-level
 predicates, query capabilities and oracle differential tests.
 
-### #40 (commit `672b5a3`)
+### #40 (commit `a0e9a4c`)
 
 - `Language::is_parsed` no longer claims Kotlin; detection remains for L0 text
   search. This matches `xref_parse::langs::config_for`.
+- `GET /api/v1/capabilities` now publishes `languages[]` from the parser
+  registry: extensions, L0 search, L1 parse, L1 xref, L2 import mode,
+  CodeMirror highlight and notes. Kotlin is explicitly text-only; Go/Make/
+  Blueprint/Markdown/XML/JSON are text-only; C/C++/Java/Python/JS/Rust are
+  heuristic L1.
+- `GET /api/v1/stats` now publishes per-snapshot `languages[]` file counts.
+- TypeScript now uses the TSX-capable tree-sitter grammar; plain TS and TSX
+  fixtures both parse with zero errors. Extractor 17 reindexes the snapshot
+  (XNU has no TypeScript files, so its counts are unchanged).
 
-Not yet delivered: per-language capability API, skip/parse-failure reasons,
-bounded coverage counters and grammar registration.
+Not yet delivered: per-reason skip/parse-failure counters, bounded corpus
+diagnostics, new Go/Kotlin/AIDL/Blueprint grammars and their fixtures.
 
 ### #36 (commit `ed0aa30`, follow-up `7249418`)
 
@@ -198,5 +207,5 @@ preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `4adc5f7` (binary) + `fde034a` (web); index
-  `gen-1797301967147`, extractor 16, format 20; compatible.
+- Deployment `a0e9a4c` (binary) + `fde034a` (web); index
+  `gen-1797302824575`, extractor 17, format 20; compatible.
