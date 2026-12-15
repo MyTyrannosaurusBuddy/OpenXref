@@ -109,11 +109,11 @@ bash ~/openxref/deploy/cloud/stop.sh
 
 ## Current xnu deployment
 
-Verified 2026-12-12 after deploying `f4b5bc3`:
+Verified 2026-12-15 after deploying `fde034a`:
 
-- binary `d31457e`, web `7a5075d`, dirty `false`
-- index `gen-1797296369888`, format 19, extractor 14; builder matches binary
-- refs 2,149,101; symbols 435,926
+- binary `fde034a`, web `fde034a`, dirty `false`
+- index `gen-1797299656472`, format 19, extractor 15; builder matches binary
+- refs 2,202,696; symbols 405,267
 - `deploy/artifact-manifest.json`: `project=xnu`, `disk_live_consistent=true`,
   `artifact_bytes_verified=true`, `web_served_verified=true`
 - `war_verified=false` means only the WAR disk hash is recorded; the proxy

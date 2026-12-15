@@ -4,8 +4,8 @@
 
 - OpenGrok：`https://competitor-opengrok.x-ringtek1.com/source/`，项目 `xnu`
 - OpenXref：`https://competitor-opengrok.x-ringtek1.com/openxref/xnu/`
-- OpenXref 部署：二进制 `d31457e`，web `7a5075d`，索引
-  `gen-1797296369888`，format 19，extractor 14
+- OpenXref 部署：二进制 `fde034a`，web `fde034a`，索引
+  `gen-1797299656472`，format 19，extractor 15
 
 ## 1. 项目模型（已完成对齐）
 
@@ -79,24 +79,27 @@ OpenXref `q=panic` 实测：100/页，可 `Load more`，目录/文件分组和�
 
 ## 4. XNU 索引质量
 
-当前索引是 L1（tree-sitter）单一 origin，部署 `9d966d7` / extractor 14：
+当前索引是 L1（tree-sitter）单一 origin，部署 `fde034a` / extractor 15：
 
-- refs 2,149,101
-- resolved 1,469,055
+- refs 2,202,696
+- resolved 1,504,753
 - unsupported 300,828
-- ambiguous 213,542
-- unresolved 165,676（约 7.7%）
-- symbols 444,253
+- ambiguous 229,792
+- unresolved 167,323（约 7.6%）
+- symbols 405,267
 
-与 extractor 7 快照（`gen-1797065813771`）相比：
+与上一部署（extractor 14，`gen-1797296369888`）相比：
 
-- refs 总数不变；resolved +603、ambiguous +961、unresolved +2、
-  unsupported -1,566。
-- 变化来自两个修正：attribute 参数表达式不再被当作属性名；`__builtin_*`/
-  预定义名先走正常 resolver，只有仍 unresolved 且没有任何 definition 时才
-  改为 `unsupported`。有项目定义的内置式名字可以真正解析。
-- 仍有 3 个 `__builtin_*` ref 因存在 definition 证据但未能唯一解析而保留
-  unresolved，没有强行改成 unsupported。
+- refs +53,595；resolved +35,698、ambiguous +16,250、unresolved +1,647、
+  unsupported 不变。
+- symbols -38,986。变化来自 tag use 分类：函数体、字段、函数定义参数里的
+  bodyless tag 只有在同一文件或外层作用域能证明已有 tag 时才作为 use；
+  无法证明的保留为 reference，不再伪造局部 identity。独立的 forward
+  declaration、prototype-local tag 和 typedef tag 仍是 declaration。
+- 因此更多本来存在的类型引用进入 resolver，resolved 增加；常见 tag 名在
+  多个定义之间也会诚实地变成 ambiguous，而不是靠 phantom identity 假装唯一。
+
+更早的 extractor 7 对比已被本次分类变更刷新，不再复用旧 delta。
 
 已修掉的假 unresolved 来源：
 

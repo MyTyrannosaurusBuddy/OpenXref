@@ -127,10 +127,52 @@ benchmark evidence.
 Not yet delivered: kind/path/origin/confidence filters, snippets, definition
 preview and keyboard navigation.
 
+### #49 (commit `fde034a`)
+
+- `/api/v1/refs` now selects occurrences from `idx_reftargets_symbol`, then
+  expands each selected byte span to all visible refs across origins/ref ids.
+- Each reference exposes lossless `origins`, `primary_conflict`,
+  `primary_is_final`, `evidence_partial`/`partial_reason`, `untargeted_origins`
+  and per-tuple `evidence[]` (`origin`, raw/canonical target, rank,
+  confidence, status, relation, via_alias).
+- Scalar relation/rank/confidence come from the selected identity's real
+  tuples only; mixed ranks or confidences become `mixed`/null. Per-origin
+  L1→SCIP alias navigation matches the point query, and alias pairs count as
+  one conflict group.
+- Fixtures cover two ref ids/two origins A-vs-B primaries, A rank0/rank1 mixed
+  with an unrelated exact B, explicit origin, comma-containing origin, alias,
+  stable paging and an EXPLAIN plan gate over 2k unrelated refs.
+
+### #47 (commit `fde034a`)
+
+- Span selection now chooses cap+1 distinct byte ranges, then reads each
+  range's complete visible evidence. Page truncation (`truncated`) no longer
+  pretends the selected spans are incomplete.
+- A separate evidence row budget marks only page spans `incomplete` with a
+  `partial_reason`; `primary_is_final=false` and the web client refuses to
+  navigate those spans even when the page itself is partial.
+- Ref canonicalization is per evidence origin, including alias visibility; the
+  cache key includes `(alias symbol, origin)`. Fixtures cover same-range
+  multi-origin refs at cap=1, alias only navigable in one origin, and a dense
+  row-budget cut.
+
+### #51 (commit `fde034a`)
+
+- C/C++ tag specifiers are classified in source order. Standalone forwards,
+  typedef tags and prototype-local first mentions stay declarations; a
+  bodyless tag that is already visible becomes a reference.
+- Function-body/field/definition-parameter tags with no local proof stay
+  references instead of inventing a local identity.
+- Block-scope tag declarations get a synthetic block scope; C++ `class C;`
+  and `class C {}` distinguish declaration/definition and merge.
+- Parser and index fixtures cover repeated prototype tags, file-scope use,
+  inner shadow, C++ class forward, use-after-forward, and prototype-local
+  non-merge. Extractor 15 reindexes the deployed snapshot.
+
 ### Earlier prerequisite work
 
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `d31457e` (binary) + `7a5075d` (web); index
-  `gen-1797296369888`, extractor 14, format 19; compatible.
+- Deployment `fde034a` (binary + web); index
+  `gen-1797299656472`, extractor 15, format 19; compatible.
