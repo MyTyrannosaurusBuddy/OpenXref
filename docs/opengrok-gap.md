@@ -4,8 +4,8 @@
 
 - OpenGrok：`https://competitor-opengrok.x-ringtek1.com/source/`，项目 `xnu`
 - OpenXref：`https://competitor-opengrok.x-ringtek1.com/openxref/xnu/`
-- OpenXref 部署：二进制 `d7eeb7c`，web `d7eeb7c`，索引
-  `gen-1797326800776`，format 21，extractor 18
+- OpenXref 部署：二进制 `db2965e`，web `db2965e`，索引
+  `gen-1797327718827`，format 21，extractor 19
 
 ## 1. 项目模型（已完成对齐）
 
@@ -79,23 +79,24 @@ OpenXref `q=panic` 实测：100/页，可 `Load more`，目录/文件分组和�
 
 ## 4. XNU 索引质量
 
-当前索引是 L1（tree-sitter）单一 origin，部署 `d7eeb7c` / extractor 18：
+当前索引是 L1（tree-sitter）单一 origin，部署 `db2965e` / extractor 19：
 
-- refs 2,202,696
-- resolved 1,519,821
+- refs 2,203,737
+- resolved 1,520,756
 - unsupported 300,828
-- ambiguous 214,632
-- unresolved 167,415（约 7.6%）
-- symbols 405,273
+- ambiguous 213,715
+- unresolved 168,438（约 7.6%）
+- symbols 404,624
 
-与上一部署（extractor 17，`gen-1797302824575`）相比：
+与上一部署（extractor 18，`gen-1797326800776`）相比：
 
-- refs/symbols 不变；resolved -3、ambiguous +1、unresolved +2。
-- 变化来自 C typedef namespace 修正：裸 `S` 不再被内层 `struct S` 强制
-  绑定，只有显式 `struct/union/enum/class S` 才走 tag binding。此前少量
-  typedef use 被错误吸到 tag 上。
-- TypeScript/TSX 拆成两个语言 id 和不同 grammar；XNU 没有这两类文件，
-  因此计数不受影响。
+- refs +1,041、symbols -649；resolved +935、ambiguous -917、unresolved
+  +1,023、unsupported 不变。
+- 减少的 symbols 主要是 class body 里 `struct Inner;` 同时被 field query
+  生成的重复 Field symbol；现在只保留真实 tag identity。
+- scope 修正把 namespace/function 内的 nested tag 正确标记为 local，
+  不再跨 sibling function/include 借候选，因此部分引用从 ambiguous 变成
+  unresolved。classes 的 forward/definition 现在合并为同一 identity。
 
 更早的 extractor 7 对比已被本次分类变更刷新，不再复用旧 delta。
 

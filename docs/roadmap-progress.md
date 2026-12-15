@@ -24,7 +24,7 @@ slices.
 
 ## Delivered first slices
 
-### #35 (commit `c033a3c` + UI `fd5395c`)
+### #35 (commit `d7eeb7c`, deployed `db2965e`)
 
 - `/api/v1/refs` accepts an opaque `refs1:` keyset cursor bound to the loaded
   snapshot, symbol_id and origin; offset and cursor are mutually exclusive.
@@ -158,7 +158,7 @@ nested/worktree/local-manifest support and repo/revision filters on search.
 Not yet delivered: boolean/parenthesized query AST, occurrence-level
 predicates, query capabilities and oracle differential tests.
 
-### #40 (commit `7a9da1b`)
+### #40 (commit `db2965e`)
 
 - `Language::is_parsed` no longer claims Kotlin; detection remains for L0 text
   search. This matches `xref_parse::langs::config_for`.
@@ -200,7 +200,7 @@ Not yet delivered: per-query candidate/byte/occurrence budgets, cooperative
 cancellation of blocking work, structured metrics endpoint and mixed-load
 benchmark evidence.
 
-### #43 (commit `51faec9`)
+### #43 (commit `db2965e`)
 
 - Reference panel continues past the first 200 entries with stable offset
   paging, pending/retry state and visible `(N+)` count.
@@ -262,7 +262,7 @@ preview and keyboard navigation.
   alias only navigable in one origin, dense row-budget cut, and an independent
   complete definition.
 
-### #51 (commit `44f6ddf` + reopened fixes pending)
+### #51 (commit `db2965e`)
 
 - C/C++ tag specifiers are classified in source order. Standalone forwards,
   typedef tags and prototype-local first mentions stay declarations; a
@@ -291,5 +291,5 @@ preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `d7eeb7c` (binary + web); index
-  `gen-1797326800776`, extractor 18, format 21; compatible.
+- Deployment `db2965e` (binary + web); index
+  `gen-1797327718827`, extractor 19, format 21; compatible.

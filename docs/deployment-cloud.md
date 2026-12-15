@@ -111,9 +111,9 @@ bash ~/openxref/deploy/cloud/stop.sh
 
 Verified 2026-12-15 after deploying `c033a3c`:
 
-- binary `d7eeb7c`, web `d7eeb7c`, dirty `false`
-- index `gen-1797326800776`, format 21, extractor 18; builder matches binary
-- refs 2,202,696; symbols 405,273
+- binary `db2965e`, web `db2965e`, dirty `false`
+- index `gen-1797327718827`, format 21, extractor 19; builder matches binary
+- refs 2,203,737; symbols 404,624
 - `deploy/artifact-manifest.json`: `project=xnu`, `disk_live_consistent=true`,
   `artifact_bytes_verified=true`, `web_served_verified=true`
 - `war_verified=false` means only the WAR disk hash is recorded; the proxy
