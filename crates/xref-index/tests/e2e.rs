@@ -1547,6 +1547,68 @@ fn repeated_unchanged_builds_publish_nothing() {
 }
 
 #[test]
+fn legacy_generation_without_postings_marker_is_materialized_once() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int needle(void) { return 1; }\n");
+    write(
+        root.path(),
+        "b.c",
+        "int caller(void) { return needle(); }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let before = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let db = idx
+        .path()
+        .join("generations")
+        .join(&before)
+        .join("index.sqlite");
+    {
+        // Simulate a same-format generation written before the marker was
+        // introduced: the keys table may exist, but the published metadata
+        // does not prove it is current.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM meta WHERE key='ref_occurrence_keys'", [])
+            .unwrap();
+    }
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(
+        s.search(&parse_query("needle"), 10).unwrap().hits.len(),
+        2,
+        "an unmarked generation is still readable through the fallback"
+    );
+    drop(s);
+
+    // Unchanged input must not take the no-op path: one generation is
+    // published to materialize the postings marker. Pretending it was a no-op
+    // would leave the old snapshot permanently on the fallback path.
+    let report = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(
+        !report.noop,
+        "missing marker must disable the no-op fast path"
+    );
+    assert_ne!(report.generation, before);
+    let materialized = report.generation.clone();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_occurrence_postings_consistent(&s, "legacy marker materialization");
+    drop(s);
+
+    // Only after materialization can an unchanged input be a true no-op.
+    let report = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(report.noop, "a second unchanged build is a true no-op");
+    assert_eq!(report.generation, materialized);
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim(),
+        materialized
+    );
+}
+
+#[test]
 fn noop_requires_identical_inputs() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

@@ -353,6 +353,11 @@ impl IncludePathIndex {
 pub struct Store {
     conn: Connection,
     db_path: std::path::PathBuf,
+    /// True only for an immutable published snapshot opened through
+    /// `Store::open`. Mutable build/staging stores must never serve the
+    /// materialized postings table: public write paths can change refs,
+    /// targets or coverage without rebuilding it.
+    read_only: bool,
     /// Shared across SQLite workers of the same snapshot; built once per
     /// generation DB path.
     include_index: OnceLock<Arc<IncludePathIndex>>,
@@ -372,6 +377,7 @@ impl Store {
         Ok(Self {
             conn,
             db_path: path.to_path_buf(),
+            read_only: false,
             include_index: OnceLock::new(),
         })
     }
@@ -385,6 +391,7 @@ impl Store {
         Ok(Self {
             conn,
             db_path: path.to_path_buf(),
+            read_only: true,
             include_index: OnceLock::new(),
         })
     }
@@ -403,12 +410,24 @@ impl Store {
         Ok(Self {
             conn,
             db_path: path.to_path_buf(),
+            read_only: false,
             include_index: OnceLock::new(),
         })
     }
 
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Database path of this store. Used by tests and tools that need to
+    /// reopen the same generation through a different access mode.
+    pub fn database_path(&self) -> &std::path::Path {
+        &self.db_path
+    }
+
+    /// True when this store was opened as an immutable published snapshot.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn begin(&mut self) -> Result<()> {
@@ -2746,7 +2765,8 @@ impl Store {
 
         let other = self.alias_of(symbol_id)?.unwrap_or(symbol_id);
         let limit_arg = limit.map(|l| l as i64).unwrap_or(-1);
-        let postings_ready = origin.is_none()
+        let postings_ready = self.read_only
+            && origin.is_none()
             && limit.is_some()
             && self
                 .get_meta("ref_occurrence_keys")?
@@ -3526,6 +3546,12 @@ mod tests {
 
     fn add_file(s: &mut Store, path: &str) -> i64 {
         add_file_with_doc(s, path, 0)
+    }
+
+    /// Published generations are queried through a read-only store; mutable
+    /// build/test stores intentionally fall back instead of trusting postings.
+    fn reopen_read_only(s: &Store) -> Store {
+        Store::open(s.database_path()).unwrap()
     }
 
     fn add_symbol(s: &mut Store, key: &str, name: &str, kind: &str) -> i64 {
@@ -5527,7 +5553,7 @@ mod tests {
             !plan.contains("SCAN req"),
             "occurrence selection must not scan all ref targets: {plan}"
         );
-        let page = s.refs_for_symbol_page(a, 10, 0).unwrap();
+        let page = reopen_read_only(&s).refs_for_symbol_page(a, 10, 0).unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].evidence.len(), 1);
 
@@ -5610,7 +5636,11 @@ mod tests {
             .unwrap();
         assert_eq!(keys, 1, "rare postings stay bounded");
 
-        let via_postings = s.refs_for_symbol_page(l1, 10, 0).unwrap();
+        let via_postings = {
+            let ro = reopen_read_only(&s);
+            assert!(ro.is_read_only());
+            ro.refs_for_symbol_page(l1, 10, 0).unwrap()
+        };
         assert_eq!(via_postings.len(), 1);
         assert_eq!(via_postings[0].target_symbol_id, Some(scip));
         assert_eq!(via_postings[0].relation.as_deref(), Some("alias_primary"));
@@ -5621,11 +5651,10 @@ mod tests {
             .iter()
             .any(|e| e.via_alias && e.target_symbol_id == scip));
 
-        // The explicit fallback used by mutable stores must return the same
-        // occurrence, identity and evidence, not just the same count.
-        s.conn
-            .execute("DELETE FROM meta WHERE key='ref_occurrence_keys'", [])
-            .unwrap();
+        // The mutable store must use its explicit fallback even though the
+        // postings marker exists; the two paths must agree on identity and
+        // evidence, not just occurrence count.
+        assert!(!s.is_read_only());
         let fallback = s.refs_for_symbol_page(l1, 10, 0).unwrap();
         assert_eq!(fallback.len(), via_postings.len());
         let a = &via_postings[0];
@@ -5638,6 +5667,83 @@ mod tests {
         assert_eq!(a.status, b.status);
         assert_eq!(a.evidence.len(), b.evidence.len());
         assert_eq!(a.primary_is_final, b.primary_is_final);
+    }
+
+    #[test]
+    fn mutable_store_never_serves_stale_postings() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let first = s
+            .insert_ref(
+                fid,
+                10,
+                11,
+                2,
+                1,
+                2,
+                2,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id: first,
+            symbol_id: a,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+        assert_eq!(
+            s.get_meta("ref_occurrence_keys").unwrap().as_deref(),
+            Some("1")
+        );
+        {
+            let ro = reopen_read_only(&s);
+            assert_eq!(ro.refs_for_symbol_page(a, 10, 0).unwrap().len(), 1);
+        }
+
+        // A post-rebuild insertion must be visible through the mutable store's
+        // fallback; stale postings would still contain only one occurrence.
+        let second = s
+            .insert_ref(
+                fid,
+                20,
+                21,
+                3,
+                1,
+                3,
+                2,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id: second,
+            symbol_id: a,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+        let page = s.refs_for_symbol_page(a, 10, 0).unwrap();
+        assert_eq!(page.len(), 2, "mutable path must not use stale postings");
+
+        // Coverage changes after materialization must hide L1 references
+        // immediately, without a rebuild being required for correctness.
+        s.set_coverage(fid, "scip:test", "covered").unwrap();
+        assert!(
+            s.refs_for_symbol_page(a, 10, 0).unwrap().is_empty(),
+            "mutable path must apply current coverage, not stale postings"
+        );
     }
 
     #[test]
@@ -5677,6 +5783,11 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM ref_occurrence_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(visible, 0, "L1 refs are hidden in a covered document");
+        let ro = reopen_read_only(&s);
+        assert!(
+            ro.refs_for_symbol_page(a, 10, 0).unwrap().is_empty(),
+            "empty postings must be served by the immutable snapshot path"
+        );
         assert!(s.refs_for_symbol_page(a, 10, 0).unwrap().is_empty());
     }
 

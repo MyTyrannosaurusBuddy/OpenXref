@@ -152,6 +152,11 @@ struct ParentState {
     /// Semantic versions recorded by the parent build.
     extractor_version: Option<u64>,
     facts_schema_version: Option<u64>,
+    /// False for a same-format generation produced before occurrence
+    /// postings were materialized (format 21 keys without the marker).
+    /// Such a parent is not a no-op: one unchanged rebuild must materialize
+    /// the postings before unchanged builds can fast-path again.
+    postings_materialized: bool,
     segments: Vec<serde_json::Value>,
     doc_states: HashMap<u32, crate::segments::DocState>,
     /// path -> previous file facts (hash, id, content location)
@@ -1091,6 +1096,9 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
         }
     }
     let store = Store::open(&gen_dir.join("index.sqlite"))?;
+    let postings_materialized = store
+        .get_meta("ref_occurrence_keys")?
+        .is_some_and(|v| v == "1");
     let mut files: HashMap<String, ParentFile> = HashMap::new();
     let mut stmt = store.conn().prepare(
         "SELECT path, hash, doc_id, content_pack, content_offset, content_length, lang, repo FROM files",
@@ -1130,6 +1138,7 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
         facts_schema_version: manifest
             .get("facts_schema_version")
             .and_then(|v| v.as_u64()),
+        postings_materialized,
         segments,
         doc_states,
         files,
@@ -1785,6 +1794,7 @@ fn parent_ranges_valid(out_dir: &Path, parent: &ParentState) -> bool {
 fn is_noop(out_dir: &Path, parent: &ParentState, inputs: &[FileInput]) -> bool {
     if parent.extractor_version != Some(crate::facts::EXTRACTOR_VERSION as u64)
         || parent.facts_schema_version != Some(crate::facts::FACTS_SCHEMA_VERSION as u64)
+        || !parent.postings_materialized
         || parent.files.len() != inputs.len()
         || !parent_ranges_valid(out_dir, parent)
     {
