@@ -9,7 +9,7 @@ slices.
 | #32 | Reproducible scale/quality/latency benchmarks | First slice shipped | Synthetic 10k report + identity; next fixed real corpora and 1M limit |
 | #33 | Workspace/repository/revision identity | First slice shipped | `/api/v1/workspace` exposes repo names/file counts; next: actual commit/dirty or explicit unknown per repo |
 | #34 | Retained immutable snapshots | First slice shipped | `/api/v1/snapshots` lists generations/current/loaded; next explicit retained selection + GC dry-run |
-| #35 | Resumable bounded search/refs | First cursor slice shipped | Refs snapshot/symbol/origin-bound keyset cursor >10k; next full-text continuation sessions and completion/count contract |
+| #35 | Resumable bounded search/refs | Partial | Default-view refs keyset postings shipped; next per-origin postings, full-text/symbol/file continuation and completion/count contract |
 | #36 | Admission, budgets, latency isolation | First slice shipped | Per-query work budget, cancellation accounting, richer metrics; health/503 deadline are in place |
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
 | #38 | Metadata navigation and suggestions | Not started | Shared path index for children; bounded prefix suggest API |
@@ -36,14 +36,20 @@ slices.
   pages with no duplicates and stable order, and separately checks cursor
   ownership.
 - The web refs panel now consumes `next_cursor` first and falls back to
-  `next_offset` for older servers; Playwright covers a >10k cursor path and
-  asserts no offset=200 request is issued after switching.
+  `next_offset` for older servers; Playwright covers a true 10,005
+  occurrence traversal (51 cursor pages), cursor-loop/anomaly rejection,
+  no offset fallback after cursor mode, and retry-before-consume.
+- Default-view paging now seeks snapshot-local ordered
+  `ref_occurrence_keys(symbol_id,path,start_byte,end_byte)`. Synthetic SQL
+  benchmark (`tools/bench-refs-keyset.py`) first/middle/last page VM ticks:
+  10k `1.6k/1.9k/1.9k` vs old `761k/781k/801k`; 100k `1.6k/1.9k/1.9k` vs
+  `7.60M/7.80M/8.00M`; 200k `1.6k/1.9k/1.9k` vs `15.2M/15.6M/16.0M`.
+  Rare/zero refs keep the `idx_reftargets_symbol` path; selection and
+  evidence-expansion plans are both pinned by tests.
 
-Known limitation: the first query stage still scans the symbol's complete
-target postings before GROUP BY/ORDER BY. The cursor avoids returning/replaying
-the prefix, not the posting scan; fixed page size is not yet fixed SQL work.
-Seekable ordered postings and first/middle/last page VM-work benchmarks are
-the next performance slice.
+Known limitation: postings currently materialize the **default origin view**;
+explicit `origin=` requests still use the older target-posting scan. Per-origin
+seekable postings remain future work.
 
 Not yet delivered: full-text/symbol/file keyset continuations, work-budget
 completion reasons, exact/at_least/unknown count units and cancellation

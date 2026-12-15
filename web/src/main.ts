@@ -1707,6 +1707,9 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   xrefEl.appendChild(box)
   let offset = 0
   let cursor: string | null = null
+  let cursorMode = false
+  const consumedCursors = new Set<string>()
+  const seenOccurrences = new Set<string>()
   let shown = 0
   let loading = false
   let errorEl: HTMLElement | null = null
@@ -1730,6 +1733,13 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
 
   const request = async (append: boolean) => {
     if (loading || detail !== detailEpoch) return
+    if (cursor != null && consumedCursors.has(cursor)) {
+      showError(
+        'Reference cursor loop detected; keeping the results already shown.',
+        false,
+      )
+      return
+    }
     loading = true
     clearError()
     const oldMore = box.querySelector<HTMLButtonElement>('.xref-refs-more')
@@ -1752,25 +1762,45 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           ? res.next_cursor
           : null
       const next = nextCursor ?? res.next_offset
-      if (
-        (cursor != null && nextCursor != null && nextCursor === cursor) ||
-        (cursor == null &&
-          nextCursor == null &&
-          typeof next === 'number' &&
-          (!Number.isSafeInteger(next) || next <= offset)) ||
-        (res.complete && next != null)
-      ) {
+      const cursorLoop =
+        nextCursor != null &&
+        (nextCursor === cursor || consumedCursors.has(nextCursor))
+      const missingCursor =
+        cursorMode && !res.complete && nextCursor == null
+      const offsetRegression =
+        !cursorMode &&
+        nextCursor == null &&
+        typeof next === 'number' &&
+        (!Number.isSafeInteger(next) || next <= offset)
+      if (cursorLoop || missingCursor || offsetRegression || (res.complete && next != null)) {
         box.querySelector('.loading')?.remove()
         oldMore?.remove()
         showError(
-          'Reference pagination is inconsistent; keeping the results already shown.',
+          cursorLoop || missingCursor
+            ? 'Reference cursor protocol is inconsistent; keeping the results already shown.'
+            : 'Reference pagination is inconsistent; keeping the results already shown.',
           false,
         )
         return
       }
+      const newKeys = res.references.map(
+        (r) =>
+          `${r.path}\n${r.start_line}\n${r.start_character}\n${r.end_line}\n${r.end_character}`,
+      )
+      if (newKeys.some((key) => seenOccurrences.has(key))) {
+        box.querySelector('.loading')?.remove()
+        oldMore?.remove()
+        showError(
+          'Reference pagination repeated an occurrence; keeping the results already shown.',
+          false,
+        )
+        return
+      }
+      if (cursor != null) consumedCursors.add(cursor)
       oldMore?.remove()
       if (!append) box.replaceChildren()
       shown += res.references.length
+      for (const key of newKeys) seenOccurrences.add(key)
       head.textContent = `${title || 'References'} (${shown}${res.complete ? '' : '+'})`
       if (!head.isConnected) box.appendChild(head)
       for (const r of res.references) {
@@ -1801,10 +1831,12 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         )
       }
       if (nextCursor != null) {
+        cursorMode = true
         cursor = nextCursor
-      } else {
+      } else if (cursorMode) {
         cursor = null
-        if (typeof next === 'number') offset = next
+      } else if (typeof next === 'number') {
+        offset = next
       }
     } catch (e) {
       if (detail === detailEpoch && box.isConnected) {

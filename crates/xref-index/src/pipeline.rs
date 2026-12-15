@@ -47,7 +47,7 @@ macro_rules! mark {
 }
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 20;
+pub const INDEX_FORMAT: u32 = 21;
 
 fn build_info_json() -> serde_json::Value {
     let b = crate::build_info();
@@ -735,6 +735,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         None => None,
     };
     mark!("inherit_l2", t_inherit);
+    store.rebuild_ref_occurrence_keys()?;
 
     // 6. Trigram segments: append a delta for changed docs, or compact to one
     //    base holding the full current content.
@@ -2366,10 +2367,11 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     });
 
     {
-        let s = store.into_inner();
+        let mut s = store.into_inner();
         // The staged DB was copied from the parent: point it at the new
         // generation and report the real counts in the manifest.
         s.set_meta("generation", &gen_id)?;
+        s.rebuild_ref_occurrence_keys()?;
         let (files, symbols, refs) = s.counts()?;
         manifest["files"] = serde_json::json!(files);
         manifest["symbols"] = serde_json::json!(symbols);

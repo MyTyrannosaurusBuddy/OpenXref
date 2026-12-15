@@ -484,23 +484,17 @@ test('references can page beyond the first 200 entries', async ({ page }) => {
   await expect(page.locator('.xref-ref-loc').last()).toContainText('src/ref_last.c')
 })
 
-test('references use keyset cursor beyond the 10k offset limit', async ({ page }) => {
+test('references traverse 10,005 occurrences through keyset cursors', async ({ page }) => {
+  const total = 10_005
+  const pageSize = 200
   const requests: string[] = []
   await installMocks(page, {
     refs: (url) => {
       requests.push(url.search)
       const cursor = url.searchParams.get('cursor')
-      if (cursor === 'c2') {
-        return {
-          snapshot_id: SNAPSHOT,
-          references: [{ ...defaultRefs.references[0], path: 'src/ref_last.c', start_line: 10001 }],
-          next_offset: null,
-          next_cursor: null,
-          complete: true,
-        }
-      }
-      const base = cursor === 'c1' ? 200 : 0
-      const references = Array.from({ length: 200 }, (_, i) => ({
+      const base = cursor == null ? 0 : Number(cursor.slice(1))
+      const end = Math.min(base + pageSize, total)
+      const references = Array.from({ length: end - base }, (_, i) => ({
         ...defaultRefs.references[0],
         path: `src/ref_${base + i}.c`,
         start_line: base + i,
@@ -508,8 +502,82 @@ test('references use keyset cursor beyond the 10k offset limit', async ({ page }
       return {
         snapshot_id: SNAPSHOT,
         references,
-        next_offset: base + 200,
-        next_cursor: cursor === 'c1' ? 'c2' : 'c1',
+        next_offset: null,
+        next_cursor: end < total ? `c${end}` : null,
+        complete: end >= total,
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(200+)')
+  for (let i = 0; i < 60; i++) {
+    const more = page.locator('.xref-refs-more')
+    if ((await more.count()) === 0) break
+    await more.click()
+  }
+  await expect(page.locator('.xref-refs .xref-title')).toContainText(`(${total})`)
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-loc').last()).toContainText('src/ref_10004.c')
+  const firstCursor = requests.findIndex((s) => s.includes('cursor='))
+  expect(firstCursor).toBeGreaterThan(0)
+  expect(requests.slice(firstCursor).every((s) => !s.includes('offset='))).toBe(true)
+  expect(requests.some((s) => s.includes('cursor=c200'))).toBe(true)
+  expect(requests.some((s) => s.includes('cursor=c10000'))).toBe(true)
+})
+
+test('a cursor loop is rejected before appending a repeated page', async ({ page }) => {
+  const requests: string[] = []
+  await installMocks(page, {
+    refs: (url) => {
+      requests.push(url.search)
+      const cursor = url.searchParams.get('cursor')
+      const next = cursor === 'c2' ? 'c1' : cursor === 'c1' ? 'c2' : 'c1'
+      return {
+        snapshot_id: SNAPSHOT,
+        references: [
+          {
+            ...defaultRefs.references[0],
+            path: `src/ref_${cursor ?? 'first'}.c`,
+            start_line: cursor === 'c2' ? 600 : cursor === 'c1' ? 400 : 0,
+          },
+        ],
+        next_offset: null,
+        next_cursor: next,
+        complete: false,
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-refs .xref-title').last()).toContainText('(1+)')
+  await expect(page.locator('.xref-refs-more').last()).toBeEnabled()
+  await page.locator('.xref-refs-more').last().click()
+  await expect(page.locator('.xref-refs .xref-title').last()).toContainText('(2+)')
+  await expect(page.locator('.xref-refs-more').last()).toBeEnabled()
+  await page.locator('.xref-refs-more').last().click()
+  await expect(page.locator('.xref-refs .error').last()).toContainText('cursor protocol')
+  await expect(page.locator('.xref-refs .xref-title').last()).toContainText('(2+)')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  expect(requests.filter((s) => s.includes('cursor=c1')).length).toBe(1)
+})
+
+test('a cursor page without a continuation does not fall back to offset zero', async ({ page }) => {
+  const requests: string[] = []
+  await installMocks(page, {
+    refs: (url) => {
+      requests.push(url.search)
+      const cursor = url.searchParams.get('cursor')
+      const base = cursor === 'c1' ? 200 : 0
+      return {
+        snapshot_id: SNAPSHOT,
+        references: Array.from({ length: 200 }, (_, i) => ({
+          ...defaultRefs.references[0],
+          path: `src/ref_${base + i}.c`,
+          start_line: base + i,
+        })),
+        next_offset: cursor === 'c1' ? 0 : null,
+        next_cursor: cursor === 'c1' ? null : 'c1',
         complete: false,
       }
     },
@@ -518,14 +586,48 @@ test('references use keyset cursor beyond the 10k offset limit', async ({ page }
   await clickSymbol(page, 'panic')
   await expect(page.locator('.xref-refs .xref-title')).toContainText('(200+)')
   await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-refs .error')).toContainText('cursor protocol')
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(200+)')
+  const cursorRequests = requests.filter((s) => s.includes('cursor='))
+  expect(cursorRequests).toHaveLength(1)
+  expect(cursorRequests[0]).toContain('cursor=c1')
+  expect(requests.slice(requests.lastIndexOf(cursorRequests[0]) + 1)).toHaveLength(0)
+})
+
+test('a failed cursor page can retry the same token before it is consumed', async ({ page }) => {
+  const control = { enabled: false, remaining: 1 }
+  const requests: string[] = []
+  await installMocks(page, {
+    refsFailureControl: control,
+    refs: (url) => {
+      requests.push(url.search)
+      const cursor = url.searchParams.get('cursor')
+      const base = cursor === 'c2' ? 400 : cursor === 'c1' ? 200 : 0
+      const next = cursor === 'c2' ? null : cursor === 'c1' ? 'c2' : 'c1'
+      return {
+        snapshot_id: SNAPSHOT,
+        references: Array.from({ length: 200 }, (_, i) => ({
+          ...defaultRefs.references[0],
+          path: `src/ref_${base + i}.c`,
+          start_line: base + i,
+        })),
+        next_offset: null,
+        next_cursor: next,
+        complete: next == null,
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(200+)')
+  control.enabled = true
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-refs .error')).toContainText('Loading references failed')
+  await page.locator('.xref-refs-retry').click()
   await expect(page.locator('.xref-refs .xref-title')).toContainText('(400+)')
   await page.locator('.xref-refs-more').click()
-  await expect(page.locator('.xref-refs .xref-title')).toContainText('(401)')
-  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
-  await expect(page.locator('.xref-ref-loc').last()).toContainText('src/ref_last.c')
-  expect(requests.some((s) => s.includes('cursor=c1'))).toBe(true)
-  expect(requests.some((s) => s.includes('cursor=c2'))).toBe(true)
-  expect(requests.every((s) => !s.includes('offset=200'))).toBe(true)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(600)')
+  expect(requests.filter((s) => s.includes('cursor=c1')).length).toBe(1)
 })
 
 test('a failed initial refs page can retry without losing the panel', async ({ page }) => {

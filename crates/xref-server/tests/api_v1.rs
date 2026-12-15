@@ -308,6 +308,19 @@ async fn refs_cursor_traverses_more_than_ten_thousand_occurrences() {
             rusqlite::params![f],
         )
         .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO ref_occurrence_keys(
+                 symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col)
+             SELECT t.symbol_id, r.file_id, f.path, r.start_byte, r.end_byte,
+                    r.line, r.col, r.end_line, r.end_col
+             FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id
+             JOIN files f ON f.id=r.file_id
+             WHERE r.origin!='l1'
+                OR NOT EXISTS (SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)",
+            [],
+        )
+        .unwrap();
         (fid, f, g)
     };
     let _ = fid;

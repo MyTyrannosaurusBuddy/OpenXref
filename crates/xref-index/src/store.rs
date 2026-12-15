@@ -31,6 +31,16 @@ pub fn alias_conflict_count() -> u64 {
 /// Must remain index-driven from `ref_targets(symbol_id)`: only after a rare
 /// requested/alias target selects occurrence keys do we expand complete
 /// evidence. `tests::refs_page_selection_uses_reverse_index` pins the plan.
+/// Default-view keyset postings. PK `(symbol_id,path,start_byte,end_byte)`
+/// gives a direct ordered seek; no GROUP BY/ORDER BY over target postings.
+const REFS_POSTINGS_KEYS_SQL: &str = "SELECT path, file_id, start_byte, end_byte,
+            line, col, end_line, end_col
+     FROM ref_occurrence_keys
+     WHERE symbol_id=?1
+       AND (path, start_byte, end_byte) > (?2, ?3, ?4)
+     ORDER BY path, start_byte, end_byte
+     LIMIT ?5";
+
 /// Opaque keyset position for refs paging. The caller encodes ownership
 /// (snapshot/symbol/origin) alongside this last occurrence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +196,22 @@ CREATE TABLE IF NOT EXISTS ref_targets (
   PRIMARY KEY (ref_id, symbol_id)
 );
 CREATE INDEX IF NOT EXISTS idx_reftargets_symbol ON ref_targets(symbol_id);
+
+-- Ordered default-view occurrence keys. Populated after resolution/import from
+-- refs visible under the default origin rule (L1 only for uncovered files,
+-- non-L1 for covered files). PK order is the keyset seek order.
+CREATE TABLE IF NOT EXISTS ref_occurrence_keys (
+  symbol_id  INTEGER NOT NULL,
+  file_id    INTEGER NOT NULL,
+  path       TEXT NOT NULL,
+  start_byte INTEGER NOT NULL,
+  end_byte   INTEGER NOT NULL,
+  line       INTEGER NOT NULL,
+  col        INTEGER NOT NULL,
+  end_line   INTEGER NOT NULL,
+  end_col    INTEGER NOT NULL,
+  PRIMARY KEY(symbol_id, path, start_byte, end_byte)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS document_coverage (
   file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -2581,6 +2607,27 @@ impl Store {
         Ok(out)
     }
 
+    /// Rebuild ordered default-view occurrence keys after refs/targets change.
+    pub fn rebuild_ref_occurrence_keys(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM ref_occurrence_keys", [])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO ref_occurrence_keys(
+                 symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col)
+             SELECT t.symbol_id, r.file_id, f.path, r.start_byte, r.end_byte,
+                    r.line, r.col, r.end_line, r.end_col
+             FROM ref_targets t
+             JOIN refs r ON r.id=t.ref_id
+             JOIN files f ON f.id=r.file_id
+             WHERE r.origin!='l1'
+                OR NOT EXISTS (
+                    SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// A symbol with its representative location (definition first).
     pub fn symbol_by_id(&self, id: i64) -> Result<Option<XrefSymbol>> {
         Ok(self
@@ -2698,7 +2745,60 @@ impl Store {
 
         let other = self.alias_of(symbol_id)?.unwrap_or(symbol_id);
         let limit_arg = limit.map(|l| l as i64).unwrap_or(-1);
-        let keys = {
+        let postings_ready = origin.is_none()
+            && limit.is_some()
+            && self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ref_occurrence_keys WHERE symbol_id IN (?1, ?2))",
+                params![symbol_id, other],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )?;
+        let keys = if postings_ready {
+            let need = limit.unwrap_or(100).saturating_add(offset);
+            let fetch = need.saturating_mul(2) as i64;
+            let mut stmt = self.conn.prepare(REFS_POSTINGS_KEYS_SQL)?;
+            let mut fetch_for = |sym: i64| -> Result<Vec<Key>> {
+                let rows = stmt.query_map(
+                    params![
+                        sym,
+                        after.map(|c| c.path.as_str()).unwrap_or(""),
+                        after.map(|c| c.start_byte).unwrap_or(0),
+                        after.map(|c| c.end_byte).unwrap_or(0),
+                        fetch
+                    ],
+                    |r| {
+                        Ok(Key {
+                            file_id: r.get(1)?,
+                            start_byte: r.get(2)?,
+                            end_byte: r.get(3)?,
+                            line: r.get(4)?,
+                            col: r.get(5)?,
+                            end_line: r.get(6)?,
+                            end_col: r.get(7)?,
+                            path: r.get(0)?,
+                        })
+                    },
+                )?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            };
+            let mut merged = fetch_for(symbol_id)?;
+            if other != symbol_id {
+                merged.extend(fetch_for(other)?);
+            }
+            merged.sort_by(|a, b| {
+                a.path
+                    .cmp(&b.path)
+                    .then(a.start_byte.cmp(&b.start_byte))
+                    .then(a.end_byte.cmp(&b.end_byte))
+            });
+            merged.dedup_by(|a, b| {
+                a.path == b.path && a.start_byte == b.start_byte && a.end_byte == b.end_byte
+            });
+            merged
+                .into_iter()
+                .skip(offset)
+                .take(limit.unwrap_or(100))
+                .collect()
+        } else {
             let mut stmt = self.conn.prepare(REFS_PAGE_KEYS_SQL)?;
             let rows = stmt.query_map(
                 params![
@@ -5377,6 +5477,27 @@ mod tests {
             truncated: false,
         }])
         .unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+
+        let postings_plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {REFS_POSTINGS_KEYS_SQL}"))
+            .unwrap()
+            .query_map(params![a, "", 0u32, 0u32, 20i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let postings_plan = postings_plan.join("\n");
+        assert!(
+            postings_plan.contains("ref_occurrence_keys") && postings_plan.contains("PRIMARY KEY"),
+            "default-view keyset must seek the ordered postings: {postings_plan}"
+        );
+        assert!(
+            !postings_plan.contains("TEMP B-TREE"),
+            "postings seek must not sort the target posting: {postings_plan}"
+        );
 
         let plan: Vec<String> = s
             .conn

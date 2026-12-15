@@ -13,7 +13,7 @@
 - 行/字符：**0-based UTF-16 line/character**，范围是半开区间
   `[start, end)`。API 的 `line`、`character` 与 URL 的 1-based `line/char`
   不同，前端负责转换。
-- 当前索引格式：`INDEX_FORMAT=20`。旧格式在打开时明确拒绝并提示重建。
+- 当前索引格式：`INDEX_FORMAT=21`。旧格式在打开时明确拒绝并提示重建。
   文件 path identity 保留原始大小写，固定 snapshot 的文件 API 只接受 exact path；
   substring path search 是匹配策略，不是身份解析。显式 case-insensitive
   resolve/quick-open 留给后续入口。
@@ -299,10 +299,11 @@ offset 硬上限。
 `complete`，以及 `requested_symbol_id`。keyset cursor 是不透明字符串，绑定
 loaded snapshot、symbol_id 和 origin；过期 snapshot 返回 409，跨
 symbol/origin 或损坏返回 400。首屏之后带 `next_cursor` 继续，不再以
-OFFSET 丢弃已扫描前缀；但第一阶段仍按 symbol 扫描 target postings 后再按
-path/range 分组，尚未实现可 seek 的有序 postings，固定 page size 不等于
-固定 SQL work。既有 `next_offset` 分页保持兼容；旧 `offset` 上限仍适用，
-cursor 可跨过 10k offset 上限。
+OFFSET 丢弃已扫描前缀。默认 origin 视图使用 snapshot-local
+`ref_occurrence_keys(symbol_id,path,start,end)` 主键 seek，page work 不再随
+target posting 总量线性增长；显式 `origin` 仍走旧的 posting 扫描路径，后续
+per-origin postings 再优化。既有 `next_offset` 分页保持兼容；旧 `offset`
+上限仍适用，cursor 可跨过 10k offset 上限。
 
 一个 reference 按源码字节区间 `(file,start_byte,end_byte)` 聚合，不按原始
 symbol 字符串聚合：同一 occurrence 在多个 origin 下可能有不同的 raw symbol
