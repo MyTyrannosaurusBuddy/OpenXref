@@ -1565,10 +1565,10 @@ function renderLocationHead(
       }
       head.appendChild(button)
     }
-    const searchAll = el('button', 'file-link xref-search-defs', 'Search all definitions')
+    const searchAll = el('button', 'file-link xref-search-occurrences', 'Search all occurrences')
     searchAll.onclick = () => {
       searchInput.value = target.name
-      void runSearch(target.name, true, 'defs')
+      void runSearch(target.name, true, 'full')
     }
     head.appendChild(searchAll)
   }

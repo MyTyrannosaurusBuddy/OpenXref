@@ -287,7 +287,7 @@ UI 契约：
 - `status=resolved` 且存在 definition：可自动跳到 definition 并加载 refs。
 - 存在多个 location（例如头文件声明 + 源文件定义）时，右侧详情必须同时列出
   其它 location 及其 `role`，不能只显示自动选中的 definition；同时提供
-  “Search all definitions” 入口，跳到按名称的 Definition 搜索结果页。
+  “Search all occurrences” 入口，跳到按名称的全文搜索结果页。
 - 多个 definition：显示 `choose a definition`，不静默选第一条。
 - 只有声明位置、没有 definition：显示声明位置作为手动导航备选，不显示
   `external`。
