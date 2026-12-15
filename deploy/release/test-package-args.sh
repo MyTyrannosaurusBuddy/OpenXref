@@ -13,6 +13,7 @@ expect_fail() {
 }
 
 expect_fail "bad version" "not-a-version" linux
+expect_fail "bad ci label" "ci-XYZ" linux
 expect_fail "slash os label" v0.1.0 "bad/os"
 expect_fail "empty os label" v0.1.0 ""
 expect_fail "root output" v0.1.0 linux "/"

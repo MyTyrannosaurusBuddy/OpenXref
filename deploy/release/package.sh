@@ -13,7 +13,9 @@ os_label="$2"
 out_dir="${3:-dist}"
 
 root_dir="$(cd "$(dirname "$0")" && pwd)"
-if ! bash "$root_dir/validate-version.sh" "$version" >/dev/null; then
+if printf '%s' "$version" | grep -Eq '^ci-[0-9a-f]{7,40}$'; then
+    :
+elif ! bash "$root_dir/validate-version.sh" "$version" >/dev/null; then
     echo "invalid version label: $version" >&2
     exit 1
 fi
