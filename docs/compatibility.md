@@ -10,7 +10,7 @@ readable by every older binary.
 |---|---|---|
 | API | `v1` | `/api/v1/capabilities` |
 | On-disk index format | `21` | `build.index_format`, generation manifest |
-| Extractor rules | `18` | generation manifest, `/api/v1/stats` build |
+| Extractor rules | `19` | generation manifest, `/api/v1/stats` build |
 | Facts schema | `2` | internal facts cache key |
 | Snapshot identity | `gen-*` | `/health`, `/api/v1/snapshots`, manifests |
 

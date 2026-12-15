@@ -76,6 +76,16 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         if tag_info.is_some_and(|info| info.is_use) {
             continue;
         }
+        // A field_declaration whose only content is an elaborated tag (e.g.
+        // `struct Inner;` inside a class) is a tag declaration, not a field
+        // symbol. The struct_specifier capture owns it.
+        if is_def
+            && kind == "field"
+            && node.kind() == "field_declaration"
+            && node.child_by_field_name("declarator").is_none()
+        {
+            continue;
+        }
         let (name, name_node) = match name_cap {
             Some(n) => n,
             None if is_def
@@ -589,7 +599,8 @@ impl TagContext {
             let inside_function = has_ancestor_kind(node, "function_definition");
             let standalone = parent.is_some_and(|p| {
                 matches!(p.kind(), "compound_statement" | "translation_unit")
-                    || (p.kind() == "declaration" && p.child_by_field_name("declarator").is_none())
+                    || (matches!(p.kind(), "declaration" | "field_declaration")
+                        && p.child_by_field_name("declarator").is_none())
             });
             let visible = !has_body
                 && matches!(
@@ -892,10 +903,12 @@ fn params_of(node: Node, source: &[u8]) -> Option<String> {
 
 /// Whether the nearest enclosing named scope is a function/method.
 fn nearest_scope_is_function(node: Node, source: &[u8], lang: Language) -> bool {
+    // scope_chain is outermost-first and can contain namespace/class scopes;
+    // any enclosing function means the symbol is local (nested classes inside
+    // a function must not leak across files either).
     scope_chain(node, source, lang)
-        .first()
-        .map(|(_, is_fn)| *is_fn)
-        .unwrap_or(false)
+        .iter()
+        .any(|(_, is_fn)| *is_fn)
 }
 
 fn is_function_scope(kind: &str) -> bool {
@@ -1494,6 +1507,49 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
             uses[0].enclosing_key.as_deref(),
             Some(crate::parsed::encode_scope(&inner.scope).as_str()),
             "the reference must bind to the inner lexical tag"
+        );
+    }
+
+    #[test]
+    fn nested_function_class_is_local_across_namespace_scopes() {
+        let src = b"namespace n {\nvoid f() { struct S { int x; }; S s; }\nvoid g() { struct S *p; }\n}\n";
+        let pf = parse_file(Language::Cpp, src);
+        let f_tag = pf
+            .symbols
+            .iter()
+            .find(|s| s.name == "S" && s.pos.line == 2)
+            .expect("function-local tag");
+        assert!(f_tag.is_local, "a class nested in a function is local");
+        let g_use = pf
+            .refs
+            .iter()
+            .find(|r| r.name == "S" && r.pos.line == 3)
+            .expect("g parameter/body use");
+        assert_ne!(
+            g_use.enclosing_key.as_deref(),
+            Some(crate::parsed::encode_scope(&f_tag.scope).as_str()),
+            "g must not bind f's local tag"
+        );
+    }
+
+    #[test]
+    fn cpp_class_field_tag_forward_and_definition_share_scope() {
+        let src =
+            b"class C {\n  struct Inner;\n  struct Inner { int x; };\n  struct Inner *p;\n};\n";
+        let pf = parse_file(Language::Cpp, src);
+        let inners: Vec<_> = pf.symbols.iter().filter(|s| s.name == "Inner").collect();
+        assert_eq!(inners.len(), 2, "forward and definition are two locations");
+        assert!(inners[0].declaration);
+        assert!(!inners[1].declaration);
+        assert_eq!(inners[0].scope, inners[1].scope);
+        let use_ref = pf
+            .refs
+            .iter()
+            .find(|r| r.name == "Inner" && r.pos.line == 4)
+            .expect("class field tag use");
+        assert_eq!(
+            use_ref.enclosing_key.as_deref(),
+            Some(crate::parsed::encode_scope(&inners[1].scope).as_str())
         );
     }
 

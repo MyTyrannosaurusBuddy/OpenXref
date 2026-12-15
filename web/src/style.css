@@ -464,6 +464,16 @@ aside {
   text-decoration-color: var(--hit);
 }
 
+.xref-partial {
+  cursor: help;
+  text-decoration: underline dotted #b45309;
+  text-underline-offset: 2px;
+}
+
+.xref-partial:hover {
+  background: #fff7e6;
+}
+
 .xref-unresolved,
 .xref-unsupported {
   cursor: help;

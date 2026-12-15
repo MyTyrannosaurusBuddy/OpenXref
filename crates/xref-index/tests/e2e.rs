@@ -2942,6 +2942,118 @@ fn typescript_and_tsx_use_distinct_grammars_in_the_index() {
 }
 
 #[test]
+fn same_directory_evidence_is_case_sensitive() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "src/Foo/def.c",
+        "int same(void) { return 1; }\n",
+    );
+    write(
+        root.path(),
+        "src/Foo/use.c",
+        "int use(void) { return same(); }\n",
+    );
+    write(
+        root.path(),
+        "src/foo/def.c",
+        "int same(void) { return 2; }\n",
+    );
+    write(
+        root.path(),
+        "src/foo/use.c",
+        "int use2(void) { return same(); }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let dirs: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(DISTINCT substr(path, 1, length(path)-length('use.c')-1))
+             FROM files WHERE path LIKE 'src/%/use.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if dirs < 2 {
+        // Case-insensitive filesystems collapse src/Foo and src/foo; the
+        // synthetic bucket unit test still covers the resolver key rule.
+        return;
+    }
+    let (fid, line, col) = ref_pos(&s, "src/Foo/use.c", "same");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{x:?}");
+    assert_eq!(
+        x.targets[0].location.as_ref().unwrap().path,
+        "src/Foo/def.c",
+        "src/Foo must not borrow src/foo proximity evidence"
+    );
+    let (fid, line, col) = ref_pos(&s, "src/foo/use.c", "same");
+    let x = s.store().xref_at(fid, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{x:?}");
+    assert_eq!(
+        x.targets[0].location.as_ref().unwrap().path,
+        "src/foo/def.c"
+    );
+}
+
+#[test]
+fn nested_function_tag_does_not_leak_across_namespace_functions() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "a.cpp",
+        "namespace n {\nvoid f() { struct S { int x; }; S s; }\nvoid g() { struct S *p; }\n}\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let refs: Vec<(i64, u32, u32)> = s
+        .store()
+        .conn()
+        .prepare(
+            "SELECT r.file_id, r.line, r.col FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='a.cpp' AND r.name='S' ORDER BY r.line, r.col",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(refs.len(), 2, "f's S and g's S use: {refs:?}");
+    let f_use = s.store().xref_at(refs[0].0, refs[0].1, refs[0].2).unwrap();
+    assert_eq!(f_use.status, "resolved", "{f_use:?}");
+    assert_eq!(f_use.targets[0].location.as_ref().unwrap().line, 2);
+    let g_use = s.store().xref_at(refs[1].0, refs[1].1, refs[1].2).unwrap();
+    assert_eq!(
+        g_use.status, "unresolved",
+        "g must not borrow f's function-local tag: {g_use:?}"
+    );
+}
+
+#[test]
+fn cpp_class_field_tag_forward_merges_and_use_resolves() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "a.cpp",
+        "class C {\n  struct Inner;\n  struct Inner { int x; };\n  struct Inner *p;\n};\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows = s.store().search_symbols("Inner", 10, None).unwrap();
+    assert_eq!(rows.len(), 1, "forward merges into definition: {rows:?}");
+    let (file_id, line, col) = ref_pos(&s, "a.cpp", "Inner");
+    let x = s.store().xref_at(file_id, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{x:?}");
+    assert_eq!(x.targets[0].location.as_ref().unwrap().line, 3);
+    assert_eq!(x.targets[0].kind, "struct");
+}
+
+#[test]
 fn c_typedef_and_inner_tag_use_resolve_to_their_own_namespaces() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

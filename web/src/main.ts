@@ -524,6 +524,10 @@ const view = new EditorView({
           if (partialEl) {
             event.preventDefault()
             event.stopPropagation()
+            const reason =
+              partialEl.getAttribute('data-partial-reason') ??
+              'evidence is partial; retry or use point lookup'
+            appendFilebarNote(`partial evidence: ${reason}`)
             return true
           }
           // Once spans are complete, only decorated symbols are links.
@@ -1144,6 +1148,10 @@ function applySpanDecorations(
     if (!clickable) attrs.title += ' · not clickable'
     if (clickable && span.symbol_id != null) {
       attrs['data-symbol-id'] = String(span.symbol_id)
+    }
+    if (span.primary_is_final === false) {
+      attrs['data-partial-reason'] =
+        span.partial_reason ?? 'evidence is partial; use point lookup'
     }
     const cls = [
       clickable ? 'xref-symbol' : '',

@@ -131,6 +131,24 @@ macro_rules! mark {
     };
 }
 
+/// Case-sensitive directory identity. Two directories that differ only by case
+/// are different modules; lower-casing would leak same-directory evidence.
+fn directory_buckets(
+    paths: &HashMap<i64, String>,
+) -> (HashMap<i64, String>, HashMap<String, Vec<i64>>) {
+    let mut dir_of: HashMap<i64, String> = HashMap::new();
+    let mut by_dir: HashMap<String, Vec<i64>> = HashMap::new();
+    for (id, p) in paths {
+        let dir = p
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_default();
+        by_dir.entry(dir.clone()).or_default().push(*id);
+        dir_of.insert(*id, dir);
+    }
+    (dir_of, by_dir)
+}
+
 pub fn resolve(store: &mut Store) -> Result<ResolveReport> {
     resolve_with_batch(store, 100_000)
 }
@@ -146,17 +164,7 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     let languages = store.file_languages()?;
 
     let include_index = IncludePathIndex::from_paths(&paths);
-    let mut dir_of: HashMap<i64, String> = HashMap::new();
-    let mut by_dir: HashMap<String, Vec<i64>> = HashMap::new();
-    for (id, p) in &paths {
-        let key = p.to_lowercase();
-        let dir = key
-            .rsplit_once('/')
-            .map(|(d, _)| d.to_string())
-            .unwrap_or_default();
-        by_dir.entry(dir.clone()).or_default().push(*id);
-        dir_of.insert(*id, dir);
-    }
+    let (dir_of, by_dir) = directory_buckets(&paths);
 
     // Direct include edges: file -> set of included files.
     let mut include_map: HashMap<i64, HashSet<i64>> = HashMap::new();
@@ -918,6 +926,20 @@ fn is_known_file_target(target: &str) -> bool {
 mod tests {
     use super::*;
     use crate::store::{FileInsert, Store};
+
+    #[test]
+    fn directory_buckets_preserve_case() {
+        let paths = HashMap::from([
+            (1, "src/Foo/use.c".to_string()),
+            (2, "src/foo/use.c".to_string()),
+        ]);
+        let (dir_of, by_dir) = directory_buckets(&paths);
+        assert_eq!(dir_of[&1], "src/Foo");
+        assert_eq!(dir_of[&2], "src/foo");
+        assert_ne!(dir_of[&1], dir_of[&2]);
+        assert_eq!(by_dir.get("src/Foo"), Some(&vec![1]));
+        assert_eq!(by_dir.get("src/foo"), Some(&vec![2]));
+    }
 
     fn add_file(s: &mut Store, path: &str, doc_id: u32) -> i64 {
         s.insert_file(&FileInsert {

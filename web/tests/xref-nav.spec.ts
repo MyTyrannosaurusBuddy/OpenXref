@@ -842,9 +842,17 @@ test('a partial-primary span is visible but not clickable', async ({ page }) => 
   await openPanicFile(page, false)
   expect(await page.locator('.xref-symbol').count()).toBe(0)
   const before = xrefRequests
-  const partial = page.locator('.xref-resolved').first()
+  const partial = page.locator('.xref-partial').first()
   await expect(partial).toBeVisible()
+  expect(
+    await partial.evaluate(
+      (element) => getComputedStyle(element).textDecorationStyle,
+    ),
+  ).toBe('dotted')
   await partial.click()
+  await expect(page.locator('#filebar')).toContainText(
+    'partial evidence: span evidence row budget reached',
+  )
   await page.waitForTimeout(250)
   expect(xrefRequests).toBe(before)
 })

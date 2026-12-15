@@ -176,6 +176,11 @@ predicates, query capabilities and oracle differential tests.
   and TSX); `lang:plain-ts` selects only `.ts/.mts/.cts`, `lang:tsx` is exact.
   HTTP/CLI field equality, same-bytes `.ts`→`.tsx` incremental/fresh rebuilds
   and language cache identity are covered by fixtures.
+- Resolver same-directory evidence now uses a case-sensitive canonical
+  directory key. `src/Foo` and `src/foo` are distinct module neighbourhoods;
+  a real index fixture (skipped only on case-insensitive filesystems) plus a
+  synthetic bucket unit test cover both sides. This does not reopen #50 file
+  identity semantics.
 - Extractor 18 reindexes the snapshot (XNU has no TS/TSX files, so counts are
   unchanged).
 
@@ -203,6 +208,10 @@ benchmark evidence.
 - `GET /api/v1/file/symbols` + collapsible floating file outline (collapsed by
   default, summary stays visible while the list scrolls); clicking a row
   selects the symbol in the committed window or reopens at its exact range.
+- Partial-primary spans now have a dotted warning affordance and expose
+  `data-partial-reason`; clicking writes the concrete reason to the filebar
+  instead of silently doing nothing. Complete ambiguous spans remain
+  clickable; Playwright checks the style, feedback and no automatic xref.
 
 Not yet delivered: kind/path/origin/confidence filters, snippets, definition
 preview and keyboard navigation.
@@ -253,7 +262,7 @@ preview and keyboard navigation.
   alias only navigable in one origin, dense row-budget cut, and an independent
   complete definition.
 
-### #51 (commit `44f6ddf`)
+### #51 (commit `44f6ddf` + reopened fixes pending)
 
 - C/C++ tag specifiers are classified in source order. Standalone forwards,
   typedef tags and prototype-local first mentions stay declarations; a
@@ -268,13 +277,19 @@ preview and keyboard navigation.
   `struct/union/enum/class S` names get tag bindings; bare `S` stays a typedef
   candidate. The reviewer's typedef + inner struct example has parser and
   index/point fixtures, and the earlier shadow positives are retained.
-- Extractor 18 reindexes the deployed snapshot; resolved -3, ambiguous +1,
-  unresolved +2 reflect the typedef-namespace correction.
+- Reopened scope/role boundary: `nearest_scope_is_function` now checks any
+  enclosing function in the outermost-first chain, so a namespace + function
+  + nested class tag is local and cannot leak into a sibling function or an
+  includer. Fixture covers same-file point/refs.
+- C++ class-body `struct Inner;` is a standalone field tag declaration, not a
+  field symbol or a use; it merges with the full definition and the later
+  `struct Inner *p` binds the class scope. Parser/index fixtures added.
+- Extractor 19 reindexes the deployed snapshot.
 
 ### Earlier prerequisite work
 
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `c033a3c` (binary) + `fd5395c` (web); index
-  `gen-1797319010495`, extractor 18, format 20; compatible.
+- Deployment `d7eeb7c` (binary + web); index
+  `gen-1797326800776`, extractor 18, format 21; compatible.
