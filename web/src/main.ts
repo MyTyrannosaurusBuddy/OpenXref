@@ -1565,6 +1565,12 @@ function renderLocationHead(
       }
       head.appendChild(button)
     }
+    const searchAll = el('button', 'file-link xref-search-defs', 'Search all definitions')
+    searchAll.onclick = () => {
+      searchInput.value = target.name
+      void runSearch(target.name, true, 'defs')
+    }
+    head.appendChild(searchAll)
   }
   xrefEl.appendChild(head)
 }

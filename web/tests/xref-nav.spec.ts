@@ -1622,6 +1622,9 @@ test('a definition click lists header declarations and source definitions', asyn
   await expect(page.locator('#filebar')).toContainText('defs.h')
   await expect(page.locator('#xref')).toContainText('RESOLVED · declaration')
   await expect(page.locator('#xref')).toContainText('src/defs.c')
+  await page.locator('#xref .xref-search-defs').click()
+  await expect(page.locator('#search')).toHaveValue('KUNCUserNotificationDisplayAlert')
+  await expect(page.locator('.symbol-hit').first()).toContainText('definition')
 })
 
 test('filebar shows candidate-list truncation without hover', async ({ page }) => {
