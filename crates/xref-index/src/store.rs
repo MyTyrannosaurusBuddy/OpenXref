@@ -46,6 +46,21 @@ const REFS_PAGE_KEYS_SQL: &str = "SELECT r.file_id, r.start_byte, r.end_byte,
      ORDER BY f.path, MIN(r.line), MIN(r.col), r.start_byte, r.end_byte
      LIMIT ?4 OFFSET ?5";
 
+/// Second stage: expand one selected byte range. The composite
+/// `idx_refs_occurrence` makes this bounded by the range, not by all refs in
+/// the file; the row LIMIT also bounds dense untargeted evidence.
+const REFS_EXPANSION_SQL: &str = "SELECT r.id, r.kind, r.resolution_status,
+            r.candidates_truncated, r.origin
+     FROM refs r
+     WHERE r.file_id=?1 AND r.start_byte=?2 AND r.end_byte=?3
+       AND ((?4 IS NULL AND (r.origin!='l1' OR NOT EXISTS (
+               SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)))
+            OR (?4 IS NOT NULL AND (r.origin=?4 OR (r.origin='l1' AND NOT EXISTS (
+               SELECT 1 FROM document_coverage dc
+               WHERE dc.file_id=r.file_id AND dc.origin=?4)))))
+     ORDER BY r.origin, r.id
+     LIMIT ?5";
+
 /// Kind groups that may describe the same entity. Unknown SCIP kinds
 /// (`symbol`, `local`, empty) cannot prove incompatibility; exact location
 /// overlap remains the identity evidence.
@@ -144,6 +159,7 @@ CREATE TABLE IF NOT EXISTS refs (
   origin     TEXT NOT NULL DEFAULT 'l1'
 );
 CREATE INDEX IF NOT EXISTS idx_refs_file ON refs(file_id);
+CREATE INDEX IF NOT EXISTS idx_refs_occurrence ON refs(file_id, start_byte, end_byte, origin);
 CREATE INDEX IF NOT EXISTS idx_refs_origin ON refs(origin);
 CREATE INDEX IF NOT EXISTS idx_refs_enclosing ON refs(enclosing_symbol_id);
 
@@ -1208,6 +1224,7 @@ impl Store {
 
         let mut defs: BTreeMap<(u32, u32), DefAgg> = BTreeMap::new();
         let mut defs_raw = 0usize;
+        let mut last_def_key: Option<(u32, u32)> = None;
         {
             let mut stmt = self.conn.prepare(
                 "WITH keys AS (
@@ -1261,6 +1278,7 @@ impl Store {
             for row in rows {
                 let (id, name, kind, scheme, confidence, start_byte, end_byte, role, origin) = row?;
                 defs_raw += 1;
+                last_def_key = Some((start_byte, end_byte));
                 let exact = confidence == "exact";
                 let is_definition = role == "definition";
                 let e = defs
@@ -1294,6 +1312,7 @@ impl Store {
 
         let mut refs: BTreeMap<(u32, u32), RefAgg> = BTreeMap::new();
         let mut ref_rows_raw = 0usize;
+        let mut last_ref_key: Option<(u32, u32)> = None;
         {
             let mut stmt = self.conn.prepare(
                 "WITH keys AS (
@@ -1367,6 +1386,7 @@ impl Store {
                     target_confidence,
                 ) = row?;
                 ref_rows_raw += 1;
+                last_ref_key = Some((start_byte, end_byte));
                 let e = refs
                     .entry((start_byte, end_byte))
                     .or_insert_with(|| RefAgg {
@@ -1419,8 +1439,16 @@ impl Store {
                 }
             }
         }
-        let evidence_budget_hit =
-            defs_raw > evidence_limit as usize || ref_rows_raw > evidence_limit as usize;
+        let defs_cut = defs_raw > evidence_limit as usize;
+        let refs_cut = ref_rows_raw > evidence_limit as usize;
+        let evidence_budget_hit = defs_cut || refs_cut;
+        let mut cut_keys: HashSet<(u32, u32)> = HashSet::new();
+        if defs_cut {
+            cut_keys.extend(last_def_key);
+        }
+        if refs_cut {
+            cut_keys.extend(last_ref_key);
+        }
         let keys_truncated = defs.len() > cap || refs.len() > cap;
 
         // Identity normalization is shared with the point query: an exact
@@ -1466,11 +1494,11 @@ impl Store {
         keys.sort_unstable();
         keys.dedup();
         let total_keys = keys.len();
-        let mut drafts: Vec<SpanDraft> = Vec::with_capacity(keys.len().min(cap));
+        // Build up to cap+1 drafts: the extra boundary range participates in
+        // the overlap sweep, so raw evidence already read cannot be ignored
+        // just because it falls past the page cap.
+        let mut drafts: Vec<SpanDraft> = Vec::with_capacity(keys.len());
         for &key in &keys {
-            if drafts.len() >= cap {
-                break;
-            }
             if let Some(d) = defs.get(&key) {
                 // Definitions keep their own identity: the point query's
                 // target_at_symbol does not alias L1 definitions, only refs.
@@ -1591,14 +1619,16 @@ impl Store {
 
         if evidence_budget_hit {
             // The row budget may have cut one selected range's evidence before
-            // the semantic merge. Mark only this observable partial evidence;
-            // page-level key truncation is reported by `truncated` instead.
+            // the semantic merge. Mark only the cut range, not unrelated
+            // complete definitions in the same page.
             for draft in &mut drafts {
-                draft.span.incomplete = true;
-                draft.span.partial_reason.get_or_insert_with(|| {
-                    "span evidence row budget reached; status and candidate count are observed values"
-                        .into()
-                });
+                if cut_keys.contains(&(draft.span.start_byte, draft.span.end_byte)) {
+                    draft.span.incomplete = true;
+                    draft.span.partial_reason.get_or_insert_with(|| {
+                        "span evidence row budget reached; status and candidate count are observed values"
+                            .into()
+                    });
+                }
             }
         }
 
@@ -1623,14 +1653,29 @@ impl Store {
                 let unresolved_overlap = drafts[i].orig_status != STATUS_RESOLVED
                     || drafts[j].orig_status != STATUS_RESOLVED;
                 if disjoint || primary_conflict || unresolved_overlap {
-                    mark_overlap_ambiguous(&mut drafts[i].span);
-                    mark_overlap_ambiguous(&mut drafts[j].span);
+                    let mut known = drafts[i].ids.clone();
+                    known.extend(drafts[j].ids.iter().copied());
+                    let known_count = known.len() as u32;
+                    for idx in [i, j] {
+                        mark_overlap_ambiguous(&mut drafts[idx].span);
+                        if known_count >= 2 {
+                            drafts[idx].span.candidate_count = Some(
+                                drafts[idx]
+                                    .span
+                                    .candidate_count
+                                    .unwrap_or(0)
+                                    .max(known_count),
+                            );
+                        } else {
+                            drafts[idx].span.candidate_count = None;
+                        }
+                    }
                 }
             }
             active.push(i);
         }
 
-        let spans: Vec<SpanAt> = drafts.into_iter().map(|d| d.span).collect();
+        let spans: Vec<SpanAt> = drafts.into_iter().take(cap).map(|d| d.span).collect();
         Ok(SpanPage {
             truncated: keys_truncated || evidence_budget_hit || spans.len() < total_keys,
             spans,
@@ -2520,9 +2565,10 @@ impl Store {
         offset: usize,
         origin: Option<&str>,
     ) -> Result<Vec<XrefLocation>> {
-        // Bounded per occurrence; hitting it is explicit partial evidence,
-        // never a silently complete primary.
+        // Bounded per occurrence; hitting either limit is explicit partial
+        // evidence, never a silently complete primary.
         const EVIDENCE_LIMIT: usize = 512;
+        const REF_ROW_LIMIT: usize = 1024;
 
         #[derive(Debug)]
         struct Key {
@@ -2568,17 +2614,7 @@ impl Store {
 
         let mut out: Vec<XrefLocation> = Vec::with_capacity(keys.len());
         let mut canon = RefCanonCache::default();
-        let mut refs_stmt = self.conn.prepare(
-            "SELECT r.id, r.kind, r.resolution_status, r.candidates_truncated, r.origin
-             FROM refs r
-             WHERE r.file_id=?1 AND r.start_byte=?2 AND r.end_byte=?3
-               AND ((?4 IS NULL AND (r.origin!='l1' OR NOT EXISTS (
-                       SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)))
-                    OR (?4 IS NOT NULL AND (r.origin=?4 OR (r.origin='l1' AND NOT EXISTS (
-                       SELECT 1 FROM document_coverage dc
-                       WHERE dc.file_id=r.file_id AND dc.origin=?4)))))
-             ORDER BY r.origin, r.id",
-        )?;
+        let mut refs_stmt = self.conn.prepare(REFS_EXPANSION_SQL)?;
         let mut targets_stmt = self.conn.prepare(
             "SELECT symbol_id, rank, confidence FROM ref_targets
              WHERE ref_id=?1 ORDER BY rank, symbol_id LIMIT ?2",
@@ -2586,7 +2622,13 @@ impl Store {
         for key in keys {
             let refs = {
                 let rows = refs_stmt.query_map(
-                    params![key.file_id, key.start_byte, key.end_byte, origin],
+                    params![
+                        key.file_id,
+                        key.start_byte,
+                        key.end_byte,
+                        origin,
+                        (REF_ROW_LIMIT + 1) as i64
+                    ],
                     |r| {
                         Ok(RefRow {
                             id: r.get(0)?,
@@ -2599,6 +2641,15 @@ impl Store {
                 )?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let mut partial_reason: Option<String> = if refs.len() > REF_ROW_LIMIT {
+                Some(
+                    "occurrence ref-row budget reached; origins and status are observed values"
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            let refs = refs.into_iter().take(REF_ROW_LIMIT).collect::<Vec<_>>();
 
             let mut origins: BTreeSet<String> = BTreeSet::new();
             let mut untargeted_origins: BTreeSet<String> = BTreeSet::new();
@@ -2607,7 +2658,6 @@ impl Store {
             let mut status_rank = 0i64;
             let mut candidates_truncated = false;
             let mut kind: Option<String> = None;
-            let mut partial_reason: Option<String> = None;
 
             'refs: for row in &refs {
                 origins.insert(row.origin.clone());
@@ -3206,9 +3256,6 @@ fn mark_overlap_ambiguous(span: &mut SpanAt) {
     span.symbol_id = None;
     span.scheme = None;
     span.confidence = None;
-    span.candidate_count = Some(span.candidate_count.unwrap_or(0).max(2));
-    span.partial_reason
-        .get_or_insert_with(|| "overlapping evidence conflict".into());
 }
 
 fn evidence_status(
@@ -4066,10 +4113,62 @@ mod tests {
     }
 
     #[test]
+    fn spans_cap_boundary_still_sweeps_overlap_evidence() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        for (start, end, sym) in [(0u32, 10u32, a), (5, 15, b)] {
+            let r = s
+                .insert_ref(
+                    fid,
+                    start,
+                    end,
+                    1,
+                    1,
+                    1,
+                    end - start + 1,
+                    if sym == a { "a" } else { "b" },
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            s.apply_resolutions(&[Resolution {
+                ref_id: r,
+                symbol_id: sym,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            }])
+            .unwrap();
+        }
+
+        let point = s.xref_at(fid, 1, 6).unwrap();
+        assert_eq!(point.status, STATUS_AMBIGUOUS);
+        let page = s.spans_in_file(fid, 0, 2, None, 1).unwrap();
+        assert_eq!(page.spans.len(), 1);
+        assert!(page.truncated);
+        let span = &page.spans[0];
+        assert_eq!(span.status, STATUS_AMBIGUOUS);
+        assert_eq!(span.candidate_count, Some(2));
+        assert!(
+            !span.incomplete,
+            "this is real ambiguity, not partial evidence"
+        );
+        assert!(span.partial_reason.is_none());
+        assert_eq!(span.symbol_id, None);
+    }
+
+    #[test]
     fn spans_report_evidence_budget_instead_of_silent_partial_primary() {
         let (_d, mut s) = tmp_store();
         let fid = add_file(&mut s, "a.c");
         let a = add_symbol(&mut s, "c::a", "a", "function");
+        let d = add_symbol(&mut s, "c::d", "d", "function");
+        s.insert_symbol_location(d, fid, 100, 101, 1, 10, 1, 11, "definition")
+            .unwrap();
         s.conn
             .execute(
                 "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<4097)
@@ -4088,14 +4187,29 @@ mod tests {
             )
             .unwrap();
 
-        let page = s.spans_in_file(fid, 0, 1, None, 1).unwrap();
-        assert_eq!(page.spans.len(), 1);
+        let page = s.spans_in_file(fid, 0, 1, None, 2).unwrap();
+        assert_eq!(page.spans.len(), 2);
         assert!(page.truncated);
-        assert!(page.spans[0].incomplete);
-        assert!(page.spans[0]
+        let reference = page
+            .spans
+            .iter()
+            .find(|span| span.role == "reference")
+            .unwrap();
+        assert!(reference.incomplete);
+        assert!(reference
             .partial_reason
             .as_deref()
             .is_some_and(|r| r.contains("row budget")));
+        let definition = page
+            .spans
+            .iter()
+            .find(|span| span.symbol_id == Some(d))
+            .unwrap();
+        assert!(
+            !definition.incomplete,
+            "an independent complete definition must not be marked partial"
+        );
+        assert!(definition.partial_reason.is_none());
     }
 
     #[test]
@@ -4950,6 +5064,82 @@ mod tests {
         let page = s.refs_for_symbol_page(a, 10, 0).unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].evidence.len(), 1);
+
+        let expansion_plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {REFS_EXPANSION_SQL}"))
+            .unwrap()
+            .query_map(
+                params![fid, 10u32, 11u32, Option::<String>::None, 1025i64],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let expansion_plan = expansion_plan.join("\n");
+        assert!(
+            expansion_plan.contains("idx_refs_occurrence"),
+            "range expansion must use the composite occurrence index: {expansion_plan}"
+        );
+        assert!(
+            !expansion_plan.contains("idx_refs_file"),
+            "range expansion must not fall back to a whole-file scan: {expansion_plan}"
+        );
+    }
+
+    #[test]
+    fn refs_bound_dense_untargeted_origins() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let r = s
+            .insert_ref(
+                fid,
+                0,
+                1,
+                1,
+                1,
+                1,
+                2,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id: r,
+            symbol_id: a,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+        // Same range, no targets: these used to be collected without a limit.
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, 0, 1, 1, 1, 1, 2, 'x', 'function', 'unresolved', 'l1' FROM n",
+                params![fid],
+            )
+            .unwrap();
+
+        let page = s.refs_for_symbol_page(a, 10, 0).unwrap();
+        assert_eq!(page.len(), 1);
+        let occurrence = &page[0];
+        assert!(occurrence.evidence_partial);
+        assert!(!occurrence.primary_is_final);
+        assert!(occurrence
+            .partial_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("ref-row budget")));
+        assert_eq!(occurrence.origins, vec!["l1"]);
+        assert_eq!(occurrence.untargeted_origins, vec!["l1"]);
+        assert_eq!(occurrence.target_symbol_id, Some(a));
+        assert_eq!(occurrence.evidence.len(), 1);
     }
 
     #[test]

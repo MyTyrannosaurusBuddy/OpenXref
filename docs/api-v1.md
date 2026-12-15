@@ -13,7 +13,7 @@
 - 行/字符：**0-based UTF-16 line/character**，范围是半开区间
   `[start, end)`。API 的 `line`、`character` 与 URL 的 1-based `line/char`
   不同，前端负责转换。
-- 当前索引格式：`INDEX_FORMAT=19`。旧格式在打开时明确拒绝并提示重建。
+- 当前索引格式：`INDEX_FORMAT=20`。旧格式在打开时明确拒绝并提示重建。
   文件 path identity 保留原始大小写，固定 snapshot 的文件 API 只接受 exact path；
   substring path search 是匹配策略，不是身份解析。显式 case-insensitive
   resolve/quick-open 留给后续入口。
@@ -188,9 +188,14 @@ workspace/snapshot catalog、file outline）。这是编译期能力的声明，
   `partial_reason` 给出原因，`primary_is_final=false`，`symbol_id`/status
   只是 observed evidence，不是最终 primary；客户端不得据其自动导航。
 - span 选择先按 distinct `(start_byte,end_byte)` 单元取 cap+1 个，再读取
-  每个单元在有效 origins 下的完整 ref/target 行。因此同 range 的多个 origin
-  不会因为没有填满 cap 而被提前切开；page cap 与 evidence row budget 是两个
-  独立标记。
+  每个单元在有效 origins 下的完整 ref/target 行。第 cap+1 个边界单元也参与
+  overlap sweep，再截断到 cap；因此同 range 的多个 origin 不会因为没有填满
+  cap 而被提前切开，边界上的真实 overlap 也不会被 page cap 伪装成 resolved。
+  page cap 与 evidence row budget 是两个独立标记。
+- 真实的 overlap conflict 是 `ambiguous`，不是 partial：`candidate_count`
+  保留可证明的 canonical 数量（未知时为 null），`incomplete=false`，
+  `primary_is_final=true`，用户仍可通过点查选择候选。只有 evidence row
+  budget 实际切到该 span 时才给 `partial_reason`。
 - `candidates_truncated=true` 表示该 reference 在索引期就截断了候选；此时
   `candidate_count` 是**已存规范化 target 的下界**，不是精确数量；原始
   pre-truncation 计数在独立的 `candidate_count_raw` 诊断字段中。它与页面
@@ -284,7 +289,9 @@ relation, via_alias)` tuple，包括不指向请求身份的其它 primary；`ta
 `primary_conflict=true` 表示规范化并合并 alias 后存在多个 rank-0 resolved
 primary。`primary_is_final=false`（同时 `evidence_partial=true` 且
 `partial_reason` 非空）表示 occurrence 的证据预算被截断，status/conflict 只是
-observed 值；该 occurrence 不应自动导航。`untargeted_origins` 列出只有 ref、
+observed 值；该 occurrence 不应自动导航。每个 occurrence 的 ref 行与 target
+tuple 分别有上限（当前 ref 行 1024、target tuple 512），任一上限命中都会显式
+partial，绝不返回未标注的完整结论。`untargeted_origins` 列出只有 ref、
 没有任何 target 的 origin。`complete=false` 时继续带 `offset` 翻页；不要假定
 第一页就是全部。
 

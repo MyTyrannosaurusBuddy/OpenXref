@@ -54,7 +54,7 @@ lines = []
 for path in sorted(root.rglob("*")):
     if path.is_file() and path.name != "SHA256SUMS":
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        lines.append(f"{digest}  {path.relative_to(root)}")
+        lines.append(f"{digest}  {path.relative_to(root).as_posix()}")
 (root / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
 

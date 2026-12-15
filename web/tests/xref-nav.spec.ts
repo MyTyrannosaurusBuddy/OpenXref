@@ -702,6 +702,29 @@ test('a partial-primary span is visible but not clickable', async ({ page }) => 
   expect(xrefRequests).toBe(before)
 })
 
+test('a complete ambiguous span stays clickable for candidate navigation', async ({ page }) => {
+  const spans = structuredClone(defaultSpans)
+  spans.spans = [
+    {
+      ...span('panic', 0, 5, 'ambiguous', 1, 'declaration'),
+      candidate_count: 2,
+      primary_is_final: true,
+    },
+  ]
+  await installMocks(page, { spans })
+  let xrefRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/xref?')) xrefRequests++
+  })
+  await openPanicFile(page)
+  const ambiguous = page.locator('.xref-symbol.xref-ambiguous').first()
+  await expect(ambiguous).toBeVisible()
+  const before = xrefRequests
+  await ambiguous.click()
+  await page.waitForTimeout(300)
+  expect(xrefRequests).toBeGreaterThan(before)
+})
+
 test('slow spans for A cannot overwrite a faster B', async ({ page }) => {
   await installMocks(page, { spansDelayMs: 1200 })
   await openApp(page)

@@ -2868,6 +2868,83 @@ fn cpp_class_forward_merges_into_its_definition() {
 }
 
 #[test]
+fn block_tag_use_binds_to_the_inner_forward_not_the_outer_definition() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "a.c",
+        "struct S { int n; };\nvoid f(void) { struct S; struct S *p = 0; (void)p; }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (file_id, line, col) = ref_pos(&s, "a.c", "S");
+    let x = s.store().xref_at(file_id, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{x:?}");
+    let target = x.targets[0].location.as_ref().unwrap();
+    assert_eq!(target.path, "a.c");
+    assert_eq!(
+        target.line, 2,
+        "the pointer must bind to the inner forward, not the outer definition"
+    );
+}
+
+#[test]
+fn sibling_block_tags_stay_distinct_and_bind_per_block() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "a.c",
+        "void f(void) {\n  { struct S { int n; }; struct S *p = 0; (void)p; }\n  { struct S { int m; }; struct S *q = 0; (void)q; }\n}\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows: Vec<(i64, u32, u32)> = s
+        .store()
+        .conn()
+        .prepare(
+            "SELECT r.file_id, r.line, r.col FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='a.c' AND r.name='S' ORDER BY r.line, r.col",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2, "one pointer use per sibling block: {rows:?}");
+    let p = s.store().xref_at(rows[0].0, rows[0].1, rows[0].2).unwrap();
+    let q = s.store().xref_at(rows[1].0, rows[1].1, rows[1].2).unwrap();
+    assert_eq!(p.status, "resolved", "{p:?}");
+    assert_eq!(q.status, "resolved", "{q:?}");
+    assert_eq!(p.targets[0].location.as_ref().unwrap().line, 2);
+    assert_eq!(q.targets[0].location.as_ref().unwrap().line, 3);
+}
+
+#[test]
+fn same_block_forward_and_definition_merge_into_one_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "a.c",
+        "void f(void) { struct S; struct S { double n; }; struct S *p = 0; (void)p; }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows = s.store().search_symbols("S", 10, None).unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "forward and full definition share scope: {rows:?}"
+    );
+    assert_eq!(rows[0].role, "definition");
+    let (file_id, line, col) = ref_pos(&s, "a.c", "S");
+    let x = s.store().xref_at(file_id, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{x:?}");
+}
+
+#[test]
 fn forward_struct_declaration_merges_into_the_source_definition() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

@@ -47,7 +47,7 @@ macro_rules! mark {
 }
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 19;
+pub const INDEX_FORMAT: u32 = 20;
 
 fn build_info_json() -> serde_json::Value {
     let b = crate::build_info();

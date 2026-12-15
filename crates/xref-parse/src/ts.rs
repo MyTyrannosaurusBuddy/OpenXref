@@ -39,7 +39,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
     // from file-scope tags. Classify tag specifiers once in source order so a
     // use never becomes a phantom definition.
     let tag_context = if matches!(lang, Language::C | Language::Cpp) {
-        Some(TagContext::build(root, source))
+        Some(TagContext::build(root, source, lang))
     } else {
         None
     };
@@ -107,19 +107,14 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         }
 
         if is_def {
-            let mut scope = scope_path(node, source, lang);
             let forward = tag_info
                 .map(|info| info.forward)
                 .unwrap_or_else(|| is_type_forward_declaration(node));
-            if forward {
-                if let Some(owner) = function_prototype_owner(node) {
-                    scope.push(format!("<prototype@{owner}>"));
-                } else if let Some(block) = enclosing_compound_block(node) {
-                    // Block-scope tags are distinct from file-scope tags and
-                    // from same-named tags in sibling blocks.
-                    scope.push(format!("<block@{}>", block.start_byte()));
-                }
-            }
+            let scope = if tag_info.is_some() {
+                tag_symbol_scope(node, source, lang)
+            } else {
+                scope_path(node, source, lang)
+            };
             let (sym_kind, declaration) = if is_function_declaration(node, lang) {
                 (SymbolKind::Function, true)
             } else if forward {
@@ -127,6 +122,10 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             } else {
                 (symbol_kind(&kind), false)
             };
+            let is_local = nearest_scope_is_function(node, source, lang)
+                || scope
+                    .iter()
+                    .any(|segment| segment.starts_with("<prototype@"));
             def_positions.insert((pos.line, pos.col));
             out.symbols.push(ParsedSymbol {
                 name,
@@ -138,7 +137,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 params: params_of(node, source),
                 internal_linkage: matches!(lang, Language::C | Language::Cpp)
                     && cpp_internal_linkage(node, source),
-                is_local: nearest_scope_is_function(node, source, lang),
+                is_local,
                 declaration,
             });
         } else {
@@ -149,12 +148,23 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             } else {
                 ref_kind(node)
             };
+            let mut enclosing = enclosing_key(node, source, lang, &mut scope_cache);
+            if rk == RefKind::Type {
+                if let Some(binding) = tag_context
+                    .as_ref()
+                    .and_then(|context| context.binding_for(node))
+                {
+                    if !binding.is_empty() {
+                        enclosing = Some(crate::parsed::encode_scope(binding));
+                    }
+                }
+            }
             out.refs.push(ParsedRef {
                 name: name.clone(),
                 kind: rk,
                 pos,
                 scope: Vec::new(),
-                enclosing_key: enclosing_key(node, source, lang, &mut scope_cache),
+                enclosing_key: enclosing,
                 unsupported: is_dynamic_member(node)
                     || (matches!(lang, Language::C | Language::Cpp)
                         && is_c_syntax_reference(node, &name, &kind)),
@@ -540,16 +550,22 @@ struct TagInfo {
 struct TagContext {
     by_name: HashMap<String, Vec<TagDecl>>,
     infos: HashMap<(usize, usize), TagInfo>,
+    /// Type-identifier node -> lexical scope of the tag declaration it binds
+    /// to. Only non-global bindings are stored; a global tag keeps the
+    /// generic enclosing scope.
+    type_bindings: HashMap<(usize, usize), Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
 struct TagDecl {
     start: usize,
     scope: (usize, usize),
+    /// Full symbol scope path, including the synthetic block/prototype marker.
+    scope_path: Vec<String>,
 }
 
 impl TagContext {
-    fn build(root: Node, source: &[u8]) -> Self {
+    fn build(root: Node, source: &[u8], lang: Language) -> Self {
         let mut nodes: Vec<Node> = Vec::new();
         collect_tag_specifiers(root, &mut nodes);
         nodes.sort_by_key(|n| n.start_byte());
@@ -611,8 +627,30 @@ impl TagContext {
                     .push(TagDecl {
                         start: node.start_byte(),
                         scope: tag_visibility_scope(node, source),
+                        scope_path: tag_symbol_scope(node, source, lang),
                     });
             }
+        }
+
+        // Bind every type identifier to the nearest visible tag declaration.
+        // This is what lets a reference inside a block resolve the inner
+        // shadow instead of falling back to the file-scope tag.
+        let mut type_ids: Vec<Node> = Vec::new();
+        collect_nodes_of_kind(root, "type_identifier", &mut type_ids);
+        for node in type_ids {
+            let Ok(name) = node.utf8_text(source) else {
+                continue;
+            };
+            let Some(decl) = context.visible_decl(node, name) else {
+                continue;
+            };
+            if decl.scope_path.is_empty() {
+                continue;
+            }
+            context.type_bindings.insert(
+                (node.start_byte(), node.end_byte()),
+                decl.scope_path.clone(),
+            );
         }
         context
     }
@@ -623,23 +661,41 @@ impl TagContext {
             .copied()
     }
 
-    fn tag_visible_before(&self, node: Node, name: &str, _source: &[u8]) -> bool {
+    fn binding_for(&self, node: Node) -> Option<&Vec<String>> {
+        self.type_bindings
+            .get(&(node.start_byte(), node.end_byte()))
+    }
+
+    fn visible_decl<'a>(&'a self, node: Node, name: &str) -> Option<&'a TagDecl> {
         let position = node.start_byte();
-        let Some(decls) = self.by_name.get(name) else {
-            return false;
-        };
+        let decls = self.by_name.get(name)?;
         let mut cur = Some(node);
         while let Some(n) = cur {
             let key = (n.start_byte(), n.end_byte());
-            if decls
+            if let Some(decl) = decls
                 .iter()
-                .any(|decl| decl.start < position && decl.scope == key)
+                .filter(|decl| decl.start < position && decl.scope == key)
+                .max_by_key(|decl| decl.start)
             {
-                return true;
+                return Some(decl);
             }
             cur = n.parent();
         }
-        false
+        None
+    }
+
+    fn tag_visible_before(&self, node: Node, name: &str, _source: &[u8]) -> bool {
+        self.visible_decl(node, name).is_some()
+    }
+}
+
+fn collect_nodes_of_kind<'a>(node: Node<'a>, kind: &str, out: &mut Vec<Node<'a>>) {
+    if node.kind() == kind {
+        out.push(node);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_nodes_of_kind(child, kind, out);
     }
 }
 
@@ -654,6 +710,20 @@ fn collect_tag_specifiers<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
     for child in node.children(&mut cursor) {
         collect_tag_specifiers(child, out);
     }
+}
+
+/// The symbol scope path for a tag declaration. Block-local and
+/// prototype-local tags need a synthetic marker shared by the declaration and
+/// every reference bound to it; a plain function scope would let sibling
+/// blocks or prototypes collide.
+fn tag_symbol_scope(node: Node, source: &[u8], lang: Language) -> Vec<String> {
+    let mut scope = scope_path(node, source, lang);
+    if let Some(owner) = function_prototype_owner(node) {
+        scope.push(format!("<prototype@{owner}>"));
+    } else if let Some(block) = enclosing_compound_block(node) {
+        scope.push(format!("<block@{}>", block.start_byte()));
+    }
+    scope
 }
 
 /// The AST node bounding a tag declaration's visibility. Parameters of a
@@ -1356,6 +1426,11 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
         assert!(packets[0].scope[0].starts_with("<prototype@"));
         let uses: Vec<_> = pf.refs.iter().filter(|r| r.name == "Packet").collect();
         assert_eq!(uses.len(), 1, "the second Packet stays a reference");
+        assert_eq!(
+            uses[0].enclosing_key.as_deref(),
+            Some(crate::parsed::encode_scope(&packets[0].scope).as_str()),
+            "the repeated prototype tag must bind to the prototype-local tag"
+        );
     }
 
     #[test]
@@ -1393,8 +1468,50 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
         assert!(!outer.declaration);
         assert!(inner.declaration);
         assert_ne!(outer.scope, inner.scope);
+        assert!(inner.scope.iter().any(|s| s.starts_with("<block@")));
         let uses: Vec<_> = pf.refs.iter().filter(|r| r.name == "S").collect();
         assert_eq!(uses.len(), 1, "pointer use refers to the inner tag");
+        assert_eq!(
+            uses[0].enclosing_key.as_deref(),
+            Some(crate::parsed::encode_scope(&inner.scope).as_str()),
+            "the reference must bind to the inner lexical tag"
+        );
+    }
+
+    #[test]
+    fn sibling_blocks_bind_and_define_independent_tags() {
+        let src = b"void f(void) {\n  { struct S { int n; }; struct S *p = 0; }\n  { struct S { int n; }; struct S *q = 0; }\n}\n";
+        let pf = parse_file(Language::C, src);
+        let symbols: Vec<_> = pf.symbols.iter().filter(|s| s.name == "S").collect();
+        assert_eq!(symbols.len(), 2, "sibling blocks must not share identity");
+        assert_ne!(symbols[0].scope, symbols[1].scope);
+        let uses: Vec<_> = pf.refs.iter().filter(|r| r.name == "S").collect();
+        assert_eq!(uses.len(), 2);
+        assert_eq!(
+            uses[0].enclosing_key.as_deref(),
+            Some(crate::parsed::encode_scope(&symbols[0].scope).as_str())
+        );
+        assert_eq!(
+            uses[1].enclosing_key.as_deref(),
+            Some(crate::parsed::encode_scope(&symbols[1].scope).as_str())
+        );
+    }
+
+    #[test]
+    fn same_block_forward_and_definition_share_scope() {
+        let src = b"void f(void) { struct S; struct S { double n; }; struct S *p = 0; (void)p; }\n";
+        let pf = parse_file(Language::C, src);
+        let symbols: Vec<_> = pf.symbols.iter().filter(|s| s.name == "S").collect();
+        assert_eq!(symbols.len(), 2, "forward + definition are two locations");
+        assert_eq!(symbols[0].scope, symbols[1].scope);
+        assert!(symbols[0].declaration);
+        assert!(!symbols[1].declaration);
+        let uses: Vec<_> = pf.refs.iter().filter(|r| r.name == "S").collect();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(
+            uses[0].enclosing_key.as_deref(),
+            Some(crate::parsed::encode_scope(&symbols[1].scope).as_str())
+        );
     }
 
     #[test]

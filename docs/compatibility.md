@@ -9,8 +9,8 @@ readable by every older binary.
 | Component | Current value | Where exposed |
 |---|---|---|
 | API | `v1` | `/api/v1/capabilities` |
-| On-disk index format | `19` | `build.index_format`, generation manifest |
-| Extractor rules | `15` | generation manifest, `/api/v1/stats` build |
+| On-disk index format | `20` | `build.index_format`, generation manifest |
+| Extractor rules | `16` | generation manifest, `/api/v1/stats` build |
 | Facts schema | `2` | internal facts cache key |
 | Snapshot identity | `gen-*` | `/health`, `/api/v1/snapshots`, manifests |
 
@@ -59,8 +59,11 @@ The previous generation remains available until retention removes it.
 2. Stop the project server (or use a second port).
 3. Run `xref index <source> -o <index-dir>` with the new binary. This publishes
    `CURRENT` only after the new generation is complete.
-4. Start the new binary, then verify `/health`, `/api/v1/capabilities` and a
-   known file/xref query.
+4. Start the new binary, then verify `/api/v1/health` returns JSON with
+   `ready=true`, `liveness="ok"`, `readiness="loaded_snapshot"`, and the
+   expected `snapshot_id`/`build.commit`. Then check `/api/v1/capabilities`
+   and a known file/xref query. Do not treat a SPA fallback HTML 200 as a
+   health check.
 5. Keep the previous binary and generation until the new one has been checked.
 
 ## Rollback procedure
@@ -80,6 +83,9 @@ server is running: it reads the generation at startup.
 - Indexing reads the source tree; it never writes source files.
 - File content is copied into immutable content packs; file paths, hashes and
   mtimes are stored in the generation.
+- A new generation may reuse content packs/ranges from a parent generation
+  rather than copying every byte. Do not delete an old pack until no retained
+  generation references it; that is a #34 retention decision.
 - The SQLite index and content packs are generation-local. Publishing a new
   generation is an atomic `CURRENT` switch, not a partial overwrite.
 - Deleting old generations is a retention decision; see #34.

@@ -18,6 +18,13 @@ fn write(root: &Path, rel: &str, content: &str) {
     fs::write(p, content).unwrap();
 }
 
+fn index_db_path(idx: &Path) -> std::path::PathBuf {
+    let current = fs::read_to_string(idx.join("CURRENT")).unwrap();
+    idx.join("generations")
+        .join(current.trim())
+        .join("index.sqlite")
+}
+
 struct Fixture {
     _root: tempfile::TempDir,
     _idx: tempfile::TempDir,
@@ -689,6 +696,130 @@ async fn xref_spans_page_cap_reports_more_spans_without_partial_evidence() {
     assert!(spans.iter().all(|span| span["incomplete"] == false));
     assert!(spans.iter().all(|span| span["partial_reason"].is_null()));
     assert!(spans.iter().all(|span| span["primary_is_final"] == true));
+}
+
+#[tokio::test]
+async fn xref_spans_cap_boundary_keeps_real_overlap_ambiguous() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "a.c",
+        "int a(void) { return 0; }\nint b(void) { return 0; }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    {
+        let conn = rusqlite::Connection::open(index_db_path(idx.path())).unwrap();
+        let fid: i64 = conn
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        let a: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='a' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let b: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='b' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let insert = |start: u32, end: u32, sym: i64| {
+            conn.execute(
+                "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 VALUES(?1,?2,?3,1,1,1,?4,'x','function','resolved','l1')",
+                rusqlite::params![fid, start, end, end],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 VALUES(?1,?2,0,'l1','heuristic')",
+                rusqlite::params![rid, sym],
+            )
+            .unwrap();
+        };
+        insert(0, 10, a);
+        insert(5, 15, b);
+    }
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+    let (s, v) = get(
+        &app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=1&cap=1",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let spans = v["spans"].as_array().unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(v["truncated"], true);
+    assert_eq!(spans[0]["status"], "ambiguous");
+    assert_eq!(spans[0]["candidate_count"], 2);
+    assert_eq!(spans[0]["incomplete"], false);
+    assert_eq!(spans[0]["primary_is_final"], true);
+    assert!(spans[0]["partial_reason"].is_null());
+}
+
+#[tokio::test]
+async fn refs_expose_partial_evidence_for_dense_untargeted_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let a = {
+        let conn = rusqlite::Connection::open(index_db_path(idx.path())).unwrap();
+        let fid: i64 = conn
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        let a: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='a' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                              name,kind,resolution_status,origin)
+             VALUES(?1,0,1,1,1,1,2,'a','function','resolved','l1')",
+            rusqlite::params![fid],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+             VALUES(?1,?2,0,'l1','heuristic')",
+            rusqlite::params![rid, a],
+        )
+        .unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
+             INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                              name,kind,resolution_status,origin)
+             SELECT ?1,0,1,1,1,1,2,'x','function','unresolved','l1' FROM n",
+            rusqlite::params![fid],
+        )
+        .unwrap();
+        a
+    };
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+    let (s, v) = get(&app, &format!("/api/v1/refs?symbol_id={a}")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let reference = &v["references"][0];
+    assert_eq!(reference["target_symbol_id"], a);
+    assert_eq!(reference["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(reference["evidence_partial"], true);
+    assert_eq!(reference["primary_is_final"], false);
+    assert!(reference["partial_reason"]
+        .as_str()
+        .is_some_and(|r| r.contains("ref-row budget")));
+    assert_eq!(reference["origins"], serde_json::json!(["l1"]));
+    assert_eq!(reference["untargeted_origins"], serde_json::json!(["l1"]));
 }
 
 #[tokio::test]

@@ -45,8 +45,12 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
   cross-platform package layout (`xref`, `web/`, README, LICENSE, API and
   compatibility docs, SHA256SUMS) for tag-triggered Linux/Windows/macOS builds.
 - The new `package` CI job builds the release CLI and root web bundle, runs
-  the same packaging script, verifies every `SHA256SUMS` entry, and executes
-  `xref --version` from the extracted archive.
+  the same packaging script, checks every required file (not an alternation),
+  verifies every `SHA256SUMS` entry, and runs an extracted clean-directory
+  `xref index`/`search`/`serve --static-dir web` smoke plus
+  `/api/v1/health` readiness, file content and root web asset checks.
+- The tag workflow now creates a GitHub Release with all three tarballs instead
+  of only uploading Actions artifacts.
 - Added the standard Apache-2.0 [LICENSE](../LICENSE) matching the existing
   `Cargo.toml`/README declaration, a direct-dependency
   [THIRD-PARTY.md](../THIRD-PARTY.md) notice, and
@@ -55,10 +59,10 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 - Local dry-run on 2026-12-15 produced Linux and Windows tarballs; the
   extracted Linux `xref` and Windows `xref.exe` both printed `xref 0.1.0`.
 
-Not yet delivered: a pushed `v*` tag (the real three-OS release workflow has
-not run), a generated transitive dependency inventory, and a full
-binary/API/index compatibility history beyond the current format/extractor
-pair.
+Not yet delivered: a pushed `v*` tag (the real three-OS release workflow and
+GitHub Release publication have not run), a generated transitive dependency
+inventory with bundled notices, and a full binary/API/index compatibility
+history beyond the current format/extractor pair.
 
 ### #34 (commit `4b740ea`)
 
