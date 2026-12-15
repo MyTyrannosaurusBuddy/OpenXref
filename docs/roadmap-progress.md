@@ -24,7 +24,7 @@ slices.
 
 ## Delivered first slices
 
-### #35 (commit `d7eeb7c` + `6a1129d`, deployed `b91c7d7`)
+### #35 (commit `d7eeb7c` + `6a1129d` + `2e88804`, deployed `ee56641`)
 
 - `/api/v1/refs` accepts an opaque `refs1:` keyset cursor bound to the loaded
   snapshot, symbol_id and origin; offset and cursor are mutually exclusive.
@@ -395,5 +395,5 @@ preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `b91c7d7` (binary + web); index
-  `gen-1797334951648`, extractor 19, format 21; compatible.
+- Deployment `ee56641` (binary) + `930247a` (web); index
+  `gen-1797338995675`, extractor 19, format 21; compatible.
