@@ -672,7 +672,7 @@ async fn span_coordinates_are_utf16_crlf_and_multiline_safe() {
 }
 
 #[tokio::test]
-async fn xref_spans_can_expose_incomplete_evidence_with_lower_cap() {
+async fn xref_spans_page_cap_reports_more_spans_without_partial_evidence() {
     let f = fixture(&[("a.c", "void a(void) {}\nvoid b(void) {}\nvoid c(void) {}\n")]);
     let (s, v) = get(
         &f.app,
@@ -684,7 +684,11 @@ async fn xref_spans_can_expose_incomplete_evidence_with_lower_cap() {
     assert_eq!(v["complete"], false);
     let spans = v["spans"].as_array().unwrap();
     assert_eq!(spans.len(), 2);
-    assert!(spans.iter().all(|span| span["incomplete"] == true));
+    // The page cap hides later spans; it does not make these spans' evidence
+    // partial. `incomplete` is reserved for a per-span evidence budget cut.
+    assert!(spans.iter().all(|span| span["incomplete"] == false));
+    assert!(spans.iter().all(|span| span["partial_reason"].is_null()));
+    assert!(spans.iter().all(|span| span["primary_is_final"] == true));
 }
 
 #[tokio::test]
@@ -1536,12 +1540,44 @@ async fn real_scip_origins_expose_distinct_definitions_over_http() {
     let b_symbol = b["refs_for"].as_i64().unwrap();
     assert_ne!(a_symbol, b_symbol, "origins must not share a primary");
 
-    for symbol in [a_symbol, b_symbol] {
+    for (symbol, other, origin, other_origin) in [
+        (a_symbol, b_symbol, "ctx-a", "ctx-b"),
+        (b_symbol, a_symbol, "ctx-b", "ctx-a"),
+    ] {
         let (s, refs) = get(&app, &format!("/api/v1/refs?symbol_id={symbol}")).await;
-        assert_eq!(s, StatusCode::OK);
+        assert_eq!(s, StatusCode::OK, "{refs}");
         let references = refs["references"].as_array().unwrap();
-        assert_eq!(references.len(), 1, "refs must not leak across origins");
-        assert_eq!(references[0]["path"], "a.txt");
+        assert_eq!(references.len(), 1, "refs must not leak across occurrences");
+        let reference = &references[0];
+        assert_eq!(reference["path"], "a.txt");
+        assert_eq!(reference["relation"], "primary");
+        assert_eq!(reference["target_symbol_id"], symbol);
+        assert_eq!(reference["target_rank"], 0);
+        assert_eq!(reference["confidence"], "heuristic");
+        assert_eq!(
+            reference["origins"],
+            serde_json::json!(["ctx-a", "ctx-b"]),
+            "both evidence origins must be visible"
+        );
+        assert_eq!(reference["primary_conflict"], true);
+        assert_eq!(reference["primary_is_final"], true);
+        assert_eq!(reference["evidence"].as_array().unwrap().len(), 2);
+        assert!(reference["evidence"].as_array().unwrap().iter().any(|e| {
+            e["origin"] == other_origin
+                && e["target_symbol_id"] == other
+                && e["relation"] == "other"
+        }));
+
+        let (s, only) = get(
+            &app,
+            &format!("/api/v1/refs?symbol_id={symbol}&origin={origin}"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{only}");
+        let only_ref = &only["references"][0];
+        assert_eq!(only_ref["origins"], serde_json::json!([origin]));
+        assert_eq!(only_ref["primary_conflict"], false);
+        assert_eq!(only_ref["evidence"].as_array().unwrap().len(), 1);
     }
 }
 

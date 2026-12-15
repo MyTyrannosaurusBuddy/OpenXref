@@ -148,6 +148,10 @@ interface XrefSpan {
   confidence_scope?: string | null
   /** Raw-row cap may have cut this span's evidence before merging. */
   incomplete?: boolean
+  /** Why evidence is partial; primary_is_final is false when set. */
+  partial_reason?: string | null
+  /** False when status/symbol_id are only observed partial evidence. */
+  primary_is_final?: boolean
   /** This reference's own candidate list hit the index-time limit. */
   candidates_truncated?: boolean
 }
@@ -506,6 +510,17 @@ const view = new EditorView({
               void openInclude(target, includeLine, quoted)
               return true
             }
+          }
+          // Partial evidence is deliberately inert: even a truncated page
+          // must not fall back to point navigation from an unverified span.
+          const partialEl =
+            event.target instanceof Element
+              ? event.target.closest('.xref-partial')
+              : null
+          if (partialEl) {
+            event.preventDefault()
+            event.stopPropagation()
+            return true
           }
           // Once spans are complete, only decorated symbols are links.
           // Partial/failed spans keep the old fallback.
@@ -1113,20 +1128,32 @@ function applySpanDecorations(
       span.confidence ?? '',
       span.confidence_scope === 'import' ? 'import evidence' : '',
       span.incomplete ? 'incomplete evidence' : '',
+      span.primary_is_final === false ? 'partial primary' : '',
       span.candidates_truncated ? 'candidate list truncated' : '',
     ]
       .filter(Boolean)
       .join(' · ')
     const attrs: Record<string, string> = { title }
-    const clickable = span.status === 'resolved' || span.status === 'ambiguous'
+    const clickable =
+      (span.status === 'resolved' || span.status === 'ambiguous') &&
+      span.primary_is_final !== false
     if (!clickable) attrs.title += ' · not clickable'
-    if (span.symbol_id != null) attrs['data-symbol-id'] = String(span.symbol_id)
+    if (clickable && span.symbol_id != null) {
+      attrs['data-symbol-id'] = String(span.symbol_id)
+    }
+    const cls = [
+      clickable ? 'xref-symbol' : '',
+      `xref-${span.status}`,
+      span.primary_is_final === false ? 'xref-partial' : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
     addRange(
       span.start_line,
       span.start_character,
       span.end_line,
       span.end_character,
-      clickable ? `xref-symbol xref-${span.status}` : `xref-${span.status}`,
+      cls,
       attrs,
     )
   }

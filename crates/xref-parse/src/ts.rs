@@ -34,6 +34,16 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         return out;
     };
 
+    // C/C++ tags are not ordinary declarations: `struct S *p;` may introduce
+    // S or merely use an earlier tag, and prototype-local tags are distinct
+    // from file-scope tags. Classify tag specifiers once in source order so a
+    // use never becomes a phantom definition.
+    let tag_context = if matches!(lang, Language::C | Language::Cpp) {
+        Some(TagContext::build(root, source))
+    } else {
+        None
+    };
+
     let mut def_positions: HashSet<(u32, u32)> = HashSet::new();
     let mut seen: HashSet<(u32, u32, String, String)> = HashSet::new();
     // Enclosing scope paths are computed once per scope node.
@@ -59,6 +69,13 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         let Some((node, is_def, kind)) = main else {
             continue;
         };
+        // A bodyless tag specifier that refers to an existing tag is a use,
+        // not a declaration. Leave the type_identifier reference query in
+        // place; do not create a symbol or a def position.
+        let tag_info = tag_context.as_ref().and_then(|context| context.info(node));
+        if tag_info.is_some_and(|info| info.is_use) {
+            continue;
+        }
         let (name, name_node) = match name_cap {
             Some(n) => n,
             None if is_def
@@ -91,14 +108,21 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
 
         if is_def {
             let mut scope = scope_path(node, source, lang);
-            if is_type_forward_declaration(node) {
+            let forward = tag_info
+                .map(|info| info.forward)
+                .unwrap_or_else(|| is_type_forward_declaration(node));
+            if forward {
                 if let Some(owner) = function_prototype_owner(node) {
                     scope.push(format!("<prototype@{owner}>"));
+                } else if let Some(block) = enclosing_compound_block(node) {
+                    // Block-scope tags are distinct from file-scope tags and
+                    // from same-named tags in sibling blocks.
+                    scope.push(format!("<block@{}>", block.start_byte()));
                 }
             }
             let (sym_kind, declaration) = if is_function_declaration(node, lang) {
                 (SymbolKind::Function, true)
-            } else if is_type_forward_declaration(node) {
+            } else if forward {
                 (symbol_kind(&kind), true)
             } else {
                 (symbol_kind(&kind), false)
@@ -495,6 +519,205 @@ fn function_prototype_owner(node: Node) -> Option<usize> {
             _ => {}
         }
         cur = parent.parent();
+    }
+    None
+}
+
+/// One C/C++ tag specifier classified as declaration or use.
+#[derive(Debug, Clone, Copy)]
+struct TagInfo {
+    /// The specifier introduces a tag (a bodyless forward declaration or a
+    /// complete definition).
+    forward: bool,
+    /// The specifier is only a use of an already visible tag.
+    is_use: bool,
+}
+
+/// Tag declarations visible at a byte position. A tag declaration's scope is
+/// the AST node that bounds its visibility: translation unit, compound block,
+/// class/struct body, or a particular function (prototype or definition).
+#[derive(Debug, Default)]
+struct TagContext {
+    by_name: HashMap<String, Vec<TagDecl>>,
+    infos: HashMap<(usize, usize), TagInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct TagDecl {
+    start: usize,
+    scope: (usize, usize),
+}
+
+impl TagContext {
+    fn build(root: Node, source: &[u8]) -> Self {
+        let mut nodes: Vec<Node> = Vec::new();
+        collect_tag_specifiers(root, &mut nodes);
+        nodes.sort_by_key(|n| n.start_byte());
+        let mut context = TagContext::default();
+        for node in nodes {
+            let Some(name_node) = node.child_by_field_name("name") else {
+                continue;
+            };
+            let Ok(name) = name_node.utf8_text(source) else {
+                continue;
+            };
+            if name.is_empty() || name.len() > 256 {
+                continue;
+            }
+            let has_body = node.child_by_field_name("body").is_some_and(|body| {
+                matches!(body.kind(), "field_declaration_list" | "enumerator_list")
+            });
+            let parent = node.parent();
+            let parent_kind = parent.map(|p| p.kind()).unwrap_or("");
+            let inside_function = has_ancestor_kind(node, "function_definition");
+            let standalone = parent.is_some_and(|p| {
+                matches!(p.kind(), "compound_statement" | "translation_unit")
+                    || (p.kind() == "declaration" && p.child_by_field_name("declarator").is_none())
+            });
+            let visible = !has_body
+                && matches!(
+                    parent_kind,
+                    "declaration"
+                        | "field_declaration"
+                        | "parameter_declaration"
+                        | "type_definition"
+                )
+                && context.tag_visible_before(node, name, source);
+            // A bodyless tag inside a function body, field, or definition
+            // parameter is usually a use of a type brought in by an include.
+            // L1 cannot see that include, so keep it as an unresolved
+            // reference instead of inventing a local identity. Standalone
+            // declarations and prototypes are real declarations.
+            let declares = has_body
+                || standalone
+                || match parent_kind {
+                    "parameter_declaration" => !inside_function && !visible,
+                    "declaration" => !inside_function && !visible,
+                    "type_definition" => !visible,
+                    _ => false,
+                };
+            let info = TagInfo {
+                forward: declares && !has_body,
+                is_use: !declares,
+            };
+            context
+                .infos
+                .insert((node.start_byte(), node.end_byte()), info);
+            if declares {
+                context
+                    .by_name
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(TagDecl {
+                        start: node.start_byte(),
+                        scope: tag_visibility_scope(node, source),
+                    });
+            }
+        }
+        context
+    }
+
+    fn info(&self, node: Node) -> Option<TagInfo> {
+        self.infos
+            .get(&(node.start_byte(), node.end_byte()))
+            .copied()
+    }
+
+    fn tag_visible_before(&self, node: Node, name: &str, _source: &[u8]) -> bool {
+        let position = node.start_byte();
+        let Some(decls) = self.by_name.get(name) else {
+            return false;
+        };
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            let key = (n.start_byte(), n.end_byte());
+            if decls
+                .iter()
+                .any(|decl| decl.start < position && decl.scope == key)
+            {
+                return true;
+            }
+            cur = n.parent();
+        }
+        false
+    }
+}
+
+fn collect_tag_specifiers<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
+    if matches!(
+        node.kind(),
+        "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
+    ) {
+        out.push(node);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_tag_specifiers(child, out);
+    }
+}
+
+/// The AST node bounding a tag declaration's visibility. Parameters of a
+/// function definition are visible in its body; parameters of a prototype are
+/// only visible in that prototype.
+fn tag_visibility_scope(node: Node, _source: &[u8]) -> (usize, usize) {
+    let mut cur = node.parent();
+    let mut in_parameters = false;
+    while let Some(n) = cur {
+        match n.kind() {
+            "parameter_list" => in_parameters = true,
+            "function_declarator" if in_parameters => {
+                let mut up = n.parent();
+                while let Some(p) = up {
+                    if p.kind() == "function_definition" {
+                        return (p.start_byte(), p.end_byte());
+                    }
+                    if matches!(
+                        p.kind(),
+                        "declaration" | "field_declaration" | "translation_unit"
+                    ) {
+                        return (n.start_byte(), n.end_byte());
+                    }
+                    up = p.parent();
+                }
+                return (n.start_byte(), n.end_byte());
+            }
+            "function_definition" if in_parameters => {
+                return (n.start_byte(), n.end_byte());
+            }
+            "compound_statement"
+            | "translation_unit"
+            | "field_declaration_list"
+            | "for_statement" => {
+                return (n.start_byte(), n.end_byte());
+            }
+            _ => {}
+        }
+        cur = n.parent();
+    }
+    (node.start_byte(), node.end_byte())
+}
+
+fn has_ancestor_kind(node: Node, kind: &str) -> bool {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if n.kind() == kind {
+            return true;
+        }
+        cur = n.parent();
+    }
+    false
+}
+
+fn enclosing_compound_block(node: Node) -> Option<Node> {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if n.kind() == "compound_statement" {
+            return Some(n);
+        }
+        if n.kind() == "translation_unit" {
+            return None;
+        }
+        cur = n.parent();
     }
     None
 }
@@ -1125,13 +1348,74 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
     }
 
     #[test]
-    fn prototype_tags_share_the_owner_scope() {
+    fn repeated_prototype_tag_is_a_use_of_the_first_declaration() {
         let src = b"void inspect(struct Packet *p, struct Packet *q);\n";
         let pf = parse_file(Language::C, src);
         let packets: Vec<_> = pf.symbols.iter().filter(|s| s.name == "Packet").collect();
-        assert_eq!(packets.len(), 2);
-        assert_eq!(packets[0].scope, packets[1].scope);
+        assert_eq!(packets.len(), 1, "the second Packet is a use");
         assert!(packets[0].scope[0].starts_with("<prototype@"));
+        let uses: Vec<_> = pf.refs.iter().filter(|r| r.name == "Packet").collect();
+        assert_eq!(uses.len(), 1, "the second Packet stays a reference");
+    }
+
+    #[test]
+    fn tag_use_after_file_scope_definition_is_a_reference() {
+        let src = b"struct S { int n; };\nvoid f(void) { struct S *p = 0; }\n";
+        let pf = parse_file(Language::C, src);
+        let symbols: Vec<_> = pf.symbols.iter().filter(|s| s.name == "S").collect();
+        assert_eq!(symbols.len(), 1, "the body use must not become a symbol");
+        assert!(!symbols[0].declaration);
+        let uses: Vec<_> = pf.refs.iter().filter(|r| r.name == "S").collect();
+        assert_eq!(uses.len(), 1, "the body use stays a reference");
+        assert_eq!(uses[0].pos.line, 2);
+    }
+
+    #[test]
+    fn function_definition_tag_without_local_evidence_is_a_reference() {
+        let src = b"void f(struct Unknown *p) { (void)p; }\n";
+        let pf = parse_file(Language::C, src);
+        assert!(
+            pf.symbols.iter().all(|s| s.name != "Unknown"),
+            "an include-provided tag must not become a phantom local declaration"
+        );
+        let uses: Vec<_> = pf.refs.iter().filter(|r| r.name == "Unknown").collect();
+        assert_eq!(uses.len(), 1);
+    }
+
+    #[test]
+    fn inner_forward_tag_shadows_file_scope_tag() {
+        let src = b"struct S { int n; };\nvoid f(void) { struct S; struct S *p = 0; }\n";
+        let pf = parse_file(Language::C, src);
+        let symbols: Vec<_> = pf.symbols.iter().filter(|s| s.name == "S").collect();
+        assert_eq!(symbols.len(), 2, "inner forward declaration stays distinct");
+        let outer = symbols.iter().find(|s| s.pos.line == 1).unwrap();
+        let inner = symbols.iter().find(|s| s.pos.line == 2).unwrap();
+        assert!(!outer.declaration);
+        assert!(inner.declaration);
+        assert_ne!(outer.scope, inner.scope);
+        let uses: Vec<_> = pf.refs.iter().filter(|r| r.name == "S").collect();
+        assert_eq!(uses.len(), 1, "pointer use refers to the inner tag");
+    }
+
+    #[test]
+    fn standalone_forward_tag_then_parameter_is_a_use() {
+        let src = b"struct Packet;\nvoid inspect(struct Packet *p);\n";
+        let pf = parse_file(Language::C, src);
+        let packets: Vec<_> = pf.symbols.iter().filter(|s| s.name == "Packet").collect();
+        assert_eq!(packets.len(), 1, "the parameter only uses Packet");
+        assert!(packets[0].declaration);
+        let uses: Vec<_> = pf.refs.iter().filter(|r| r.name == "Packet").collect();
+        assert_eq!(uses.len(), 1);
+    }
+
+    #[test]
+    fn cpp_class_forward_is_a_declaration() {
+        let src = b"class C;\nclass C { int n; };\n";
+        let pf = parse_file(Language::Cpp, src);
+        let classes: Vec<_> = pf.symbols.iter().filter(|s| s.name == "C").collect();
+        assert_eq!(classes.len(), 2);
+        assert!(classes[0].declaration, "class C; is a declaration");
+        assert!(!classes[1].declaration, "class body is a definition");
     }
 
     #[test]

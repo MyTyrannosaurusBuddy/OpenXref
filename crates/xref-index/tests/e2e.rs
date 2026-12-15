@@ -2806,6 +2806,68 @@ fn prototype_scope_tag_does_not_merge_into_a_file_scope_definition() {
 }
 
 #[test]
+fn body_tag_use_resolves_to_the_file_scope_definition() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "a.c",
+        "struct S { int n; };\nvoid f(void) { struct S *p = 0; }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (file_id, line, col) = ref_pos(&s, "a.c", "S");
+    let x = s.store().xref_at(file_id, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{x:?}");
+    let definition = x.targets[0].location.as_ref().expect("definition");
+    assert_eq!(definition.path, "a.c");
+    assert_eq!(definition.line, 1);
+}
+
+#[test]
+fn prototype_tag_after_a_file_scope_forward_is_a_use() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "api.h",
+        "struct Packet;\nvoid inspect(struct Packet *p);\n",
+    );
+    write(
+        root.path(),
+        "impl.c",
+        "#include \"api.h\"\nstruct Packet { int n; };\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows = s.store().search_symbols("Packet", 10, None).unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "forward merges into the definition: {rows:?}"
+    );
+    let (file_id, line, col) = ref_pos(&s, "api.h", "Packet");
+    let x = s.store().xref_at(file_id, line, col).unwrap();
+    assert_eq!(x.status, "resolved", "{x:?}");
+    assert_eq!(x.targets[0].location.as_ref().unwrap().path, "impl.c");
+}
+
+#[test]
+fn cpp_class_forward_merges_into_its_definition() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.cpp", "class C;\nclass C { int n; };\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows = s.store().search_symbols("C", 10, None).unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "forward class and definition merge: {rows:?}"
+    );
+}
+
+#[test]
 fn forward_struct_declaration_merges_into_the_source_definition() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

@@ -152,6 +152,8 @@ workspace/snapshot catalog、file outline）。这是编译期能力的声明，
       "confidence": "heuristic",
       "confidence_scope": "current",
       "incomplete": false,
+      "partial_reason": null,
+      "primary_is_final": true,
       "candidates_truncated": false
     }
   ],
@@ -179,9 +181,16 @@ workspace/snapshot catalog、file outline）。这是编译期能力的声明，
 
 截断语义：
 
-- `truncated=true` 表示页面之外还有 span，或 raw-row cap 可能切掉了证据。
-- `incomplete=true` 只表示**当前 span 自身**的 raw-row 证据可能被切掉；它
-  不是真实歧义，也不应被 UI 当成 resolved 的唯一目标。
+- `truncated=true` 表示页面之外还有 span，或 span evidence row budget 被
+  耗尽；它本身不说明**当前返回的某个 span** 的证据不完整。
+- `incomplete=true` 只表示**当前 span 自身**的 evidence row budget 被切掉；
+  它不是真实歧义，也不应被 UI 当成 resolved 的唯一目标。此时
+  `partial_reason` 给出原因，`primary_is_final=false`，`symbol_id`/status
+  只是 observed evidence，不是最终 primary；客户端不得据其自动导航。
+- span 选择先按 distinct `(start_byte,end_byte)` 单元取 cap+1 个，再读取
+  每个单元在有效 origins 下的完整 ref/target 行。因此同 range 的多个 origin
+  不会因为没有填满 cap 而被提前切开；page cap 与 evidence row budget 是两个
+  独立标记。
 - `candidates_truncated=true` 表示该 reference 在索引期就截断了候选；此时
   `candidate_count` 是**已存规范化 target 的下界**，不是精确数量；原始
   pre-truncation 计数在独立的 `candidate_count_raw` 诊断字段中。它与页面
@@ -255,13 +264,29 @@ offset 硬上限。
 
 返回：`references[]`（`path`、`kind`、`status`、`relation`、
 `target_symbol_id`、`target_rank`、`origins`、`primary_conflict`、
-`confidence`、`confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、
-`complete`，以及 `requested_symbol_id`。`relation` 是该 occurrence 相对请求
-身份的已验证关系：`primary`/`candidate`/`alias_primary`/`other`；
-`origins` 是合并后的证据来源，`primary_conflict=true` 表示 join 到多个
-rank-0 resolved primary，不能把单一 scalar 当最终目标。`target_symbol_id` 与
-`target_rank` 只在可证明时给出，其余为 null。`complete=false` 时继续带
-`offset` 翻页；不要假定第一页就是全部。
+`primary_is_final`、`evidence[]`、`evidence_partial`、`partial_reason`、
+`untargeted_origins`、`candidates_truncated`、`confidence`、
+`confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、`complete`，
+以及 `requested_symbol_id`。
+
+一个 reference 按源码字节区间 `(file,start_byte,end_byte)` 聚合，不按原始
+symbol 字符串聚合：同一 occurrence 在多个 origin 下可能有不同的 raw symbol
+拼写，但仍应作为同一处代码展示。`origins` 是无损、排序后的证据 origin 列表，
+origin 字符串本身可以包含逗号。`evidence[]` 保留每个真实
+`(origin, raw_target_symbol_id, target_symbol_id, rank, confidence, status,
+relation, via_alias)` tuple，包括不指向请求身份的其它 primary；`target_symbol_id`
+是应用与点查相同的 per-origin L1→SCIP alias 规则后的身份。
+
+`status` 是该 occurrence 的摘要。scalar `relation` 是
+`primary`/`candidate`/`mixed`/`alias_primary`/`alias_candidate`/`alias_mixed`/
+`other`；`target_rank` 和 `confidence` 只在选中身份的同一组真实 tuple 一致时
+给出，否则为 null，绝不从另一个 target/origin 借用 `exact`。
+`primary_conflict=true` 表示规范化并合并 alias 后存在多个 rank-0 resolved
+primary。`primary_is_final=false`（同时 `evidence_partial=true` 且
+`partial_reason` 非空）表示 occurrence 的证据预算被截断，status/conflict 只是
+observed 值；该 occurrence 不应自动导航。`untargeted_origins` 列出只有 ref、
+没有任何 target 的 origin。`complete=false` 时继续带 `offset` 翻页；不要假定
+第一页就是全部。
 
 ## 10. `GET /api/v1/tree`
 
@@ -292,8 +317,9 @@ Linux 上 `Foo.h` 与 `foo.h` 是不同文件；目录限定只匹配完整 `/{t
 
 - 当前云端 XNU 快照只有 L1（`origins=["l1"]`）；SCIP 多 origin 行为由
   hermetic Rust/HTTP fixture 覆盖，尚未在云端真实 SCIP 语料验证。
-- `spans` 的 `incomplete` 在真实 XNU 窗口通过 `cap=1000` 验证；默认
-  `MAX_SPANS=20000` 不会在单个 5000 行 XNU 窗口自然触发。
+- `spans` 的 page cap 在真实 XNU 窗口通过 `cap=1000` 触发 `truncated`，
+  不再把被选中的完整 span 伪造成 `incomplete`；`incomplete` 由 dense
+  synthetic fixture 的 evidence row budget 覆盖。
 - `exact` 仍是导入审计值；没有完整的当前宏/生成输入/编译参数验证。
 - 分页/候选截断和 `incomplete` 是三种不同语义，不能互相替代。
 - 全文搜索的分页范围是有限枚举：`limit<=200`、`offset<=10000`，每个

@@ -676,6 +676,32 @@ test('truncated spans keep the point-query fallback', async ({ page }) => {
   expect(xrefRequests).toBeGreaterThan(before)
 })
 
+test('a partial-primary span is visible but not clickable', async ({ page }) => {
+  const spans = structuredClone(defaultSpans)
+  spans.truncated = true
+  spans.spans = [
+    {
+      ...span('panic', 0, 5, 'resolved', 1, 'declaration'),
+      incomplete: true,
+      partial_reason: 'span evidence row budget reached',
+      primary_is_final: false,
+    },
+  ]
+  await installMocks(page, { spans })
+  let xrefRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/xref?')) xrefRequests++
+  })
+  await openPanicFile(page, false)
+  expect(await page.locator('.xref-symbol').count()).toBe(0)
+  const before = xrefRequests
+  const partial = page.locator('.xref-resolved').first()
+  await expect(partial).toBeVisible()
+  await partial.click()
+  await page.waitForTimeout(250)
+  expect(xrefRequests).toBe(before)
+})
+
 test('slow spans for A cannot overwrite a faster B', async ({ page }) => {
   await installMocks(page, { spansDelayMs: 1200 })
   await openApp(page)

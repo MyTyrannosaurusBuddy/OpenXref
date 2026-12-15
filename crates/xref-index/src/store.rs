@@ -9,7 +9,7 @@
 //! - `ref_targets` holds 0..N candidate targets per reference with rank and
 //!   confidence (`heuristic` / `exact`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -27,6 +27,24 @@ static ALIAS_CONFLICTS: AtomicU64 = AtomicU64::new(0);
 pub fn alias_conflict_count() -> u64 {
     ALIAS_CONFLICTS.load(Ordering::Relaxed)
 }
+
+/// Must remain index-driven from `ref_targets(symbol_id)`: only after a rare
+/// requested/alias target selects occurrence keys do we expand complete
+/// evidence. `tests::refs_page_selection_uses_reverse_index` pins the plan.
+const REFS_PAGE_KEYS_SQL: &str = "SELECT r.file_id, r.start_byte, r.end_byte,
+            MIN(r.line), MIN(r.col), MIN(r.end_line), MIN(r.end_col), f.path
+     FROM ref_targets req
+     JOIN refs r ON r.id=req.ref_id
+     JOIN files f ON f.id=r.file_id
+     WHERE req.symbol_id IN (?1, ?2)
+       AND ((?3 IS NULL AND (r.origin!='l1' OR NOT EXISTS (
+               SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)))
+            OR (?3 IS NOT NULL AND (r.origin=?3 OR (r.origin='l1' AND NOT EXISTS (
+               SELECT 1 FROM document_coverage dc
+               WHERE dc.file_id=r.file_id AND dc.origin=?3)))))
+     GROUP BY r.file_id, r.start_byte, r.end_byte, f.path
+     ORDER BY f.path, MIN(r.line), MIN(r.col), r.start_byte, r.end_byte
+     LIMIT ?4 OFFSET ?5";
 
 /// Kind groups that may describe the same entity. Unknown SCIP kinds
 /// (`symbol`, `local`, empty) cannot prove incompatibility; exact location
@@ -1181,24 +1199,51 @@ impl Store {
         let start_db = start_line.saturating_add(1);
         let end_db = end_line;
         let raw_limit = cap.saturating_add(1) as i64;
+        // Page selection is by distinct byte range, not by raw join row. Each
+        // selected range then contributes its complete visible evidence; a
+        // separate generous row budget prevents an unbounded join and is
+        // reported as partial evidence instead of a silent cut.
+        let evidence_limit = cap.saturating_add(1).saturating_mul(64).max(4096) as i64;
+        let evidence_query_limit = evidence_limit.saturating_add(1);
 
         let mut defs: BTreeMap<(u32, u32), DefAgg> = BTreeMap::new();
         let mut defs_raw = 0usize;
         {
             let mut stmt = self.conn.prepare(
-                "SELECT s.id, s.name, s.kind, s.scheme, l.confidence,
+                "WITH keys AS (
+                     SELECT start_byte, end_byte
+                     FROM symbol_locations
+                     WHERE file_id=?1
+                       AND end_line >= ?2 AND line <= ?3
+                       AND ((?4=0 AND origin='l1')
+                            OR (?4=1 AND origin=?5)
+                            OR (?4=2 AND origin!='l1'))
+                     GROUP BY start_byte, end_byte
+                     ORDER BY start_byte, end_byte
+                     LIMIT ?6
+                 )
+                 SELECT s.id, s.name, s.kind, s.scheme, l.confidence,
                         l.start_byte, l.end_byte, l.role, l.origin
-                 FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
+                 FROM symbol_locations l
+                 JOIN keys k ON k.start_byte=l.start_byte AND k.end_byte=l.end_byte
+                 JOIN symbols s ON s.id=l.symbol_id
                  WHERE l.file_id=?1
-                   AND l.end_line >= ?2 AND l.line <= ?3
                    AND ((?4=0 AND l.origin='l1')
                         OR (?4=1 AND l.origin=?5)
                         OR (?4=2 AND l.origin!='l1'))
                  ORDER BY l.start_byte, l.end_byte, l.id
-                 LIMIT ?6",
+                 LIMIT ?7",
             )?;
             let rows = stmt.query_map(
-                params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
+                params![
+                    file_id,
+                    start_db,
+                    end_db,
+                    mode,
+                    origin_arg,
+                    raw_limit,
+                    evidence_query_limit
+                ],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -1248,32 +1293,45 @@ impl Store {
         }
 
         let mut refs: BTreeMap<(u32, u32), RefAgg> = BTreeMap::new();
-        let mut refs_raw = 0usize;
-        let mut ref_ids_seen: HashSet<i64> = HashSet::new();
+        let mut ref_rows_raw = 0usize;
         {
             let mut stmt = self.conn.prepare(
-                "SELECT r.id, r.name, r.kind, r.start_byte, r.end_byte,
-                        r.resolution_status, r.candidate_count, r.candidates_truncated,
-                        r.origin, t.symbol_id, t.rank, s.scheme, t.confidence
-                 FROM (
-                     SELECT id, name, kind, start_byte, end_byte,
-                            resolution_status, candidate_count, candidates_truncated,
-                            origin
+                "WITH keys AS (
+                     SELECT start_byte, end_byte
                      FROM refs
                      WHERE file_id=?1
                        AND end_line >= ?2 AND line <= ?3
                        AND ((?4=0 AND origin='l1')
                             OR (?4=1 AND origin=?5)
                             OR (?4=2 AND origin!='l1'))
-                     ORDER BY start_byte, end_byte, id
+                     GROUP BY start_byte, end_byte
+                     ORDER BY start_byte, end_byte
                      LIMIT ?6
-                 ) r
+                 )
+                 SELECT r.id, r.name, r.kind, r.start_byte, r.end_byte,
+                        r.resolution_status, r.candidate_count, r.candidates_truncated,
+                        r.origin, t.symbol_id, t.rank, s.scheme, t.confidence
+                 FROM refs r
+                 JOIN keys k ON k.start_byte=r.start_byte AND k.end_byte=r.end_byte
                  LEFT JOIN ref_targets t ON t.ref_id=r.id
                  LEFT JOIN symbols s ON s.id=t.symbol_id
-                 ORDER BY r.start_byte, r.end_byte, r.id, t.rank",
+                 WHERE r.file_id=?1
+                   AND ((?4=0 AND r.origin='l1')
+                        OR (?4=1 AND r.origin=?5)
+                        OR (?4=2 AND r.origin!='l1'))
+                 ORDER BY r.start_byte, r.end_byte, r.id, t.rank
+                 LIMIT ?7",
             )?;
             let rows = stmt.query_map(
-                params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
+                params![
+                    file_id,
+                    start_db,
+                    end_db,
+                    mode,
+                    origin_arg,
+                    raw_limit,
+                    evidence_query_limit
+                ],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -1294,7 +1352,7 @@ impl Store {
             )?;
             for row in rows {
                 let (
-                    ref_id,
+                    _ref_id,
                     name,
                     kind,
                     start_byte,
@@ -1308,9 +1366,7 @@ impl Store {
                     _target_scheme,
                     target_confidence,
                 ) = row?;
-                if ref_ids_seen.insert(ref_id) {
-                    refs_raw += 1;
-                }
+                ref_rows_raw += 1;
                 let e = refs
                     .entry((start_byte, end_byte))
                     .or_insert_with(|| RefAgg {
@@ -1320,12 +1376,13 @@ impl Store {
                         any_ambiguous: false,
                         any_unsupported: false,
                         target_ids: HashSet::new(),
-                        resolved_primaries: HashSet::new(),
+                        target_origins: HashMap::new(),
+                        resolved_primaries: HashMap::new(),
                         candidate_count: None,
                         candidates_truncated: false,
                         evidence: HashMap::new(),
                     });
-                e.origins.insert(origin);
+                e.origins.insert(origin.clone());
                 e.candidates_truncated |= candidates_truncated != 0;
                 match status.as_str() {
                     STATUS_AMBIGUOUS => e.any_ambiguous = true,
@@ -1338,13 +1395,20 @@ impl Store {
                 }
                 if let Some(id) = target_id {
                     e.target_ids.insert(id);
+                    e.target_origins
+                        .entry(id)
+                        .or_default()
+                        .insert(origin.clone());
                     if status == STATUS_RESOLVED && target_rank == Some(0) {
-                        e.resolved_primaries.insert(id);
+                        e.resolved_primaries
+                            .entry(id)
+                            .or_default()
+                            .insert(origin.clone());
                     }
                     if let Some(c) = target_confidence {
                         let exact = c == "exact";
                         e.evidence
-                            .entry(id)
+                            .entry((id, origin))
                             .and_modify(|old| {
                                 if exact {
                                     *old = "exact".to_string();
@@ -1355,78 +1419,34 @@ impl Store {
                 }
             }
         }
+        let evidence_budget_hit =
+            defs_raw > evidence_limit as usize || ref_rows_raw > evidence_limit as usize;
+        let keys_truncated = defs.len() > cap || refs.len() > cap;
 
         // Identity normalization is shared with the point query: an exact
         // bidirectional L1→SCIP alias keeps the SCIP identity but the L1
-        // evidence confidence. Cache both lookups so this stays O(symbols),
-        // not one point query per span.
-        let view_origin: Option<String> = match &filter {
-            OriginFilter::L1 => Some("l1".to_string()),
-            OriginFilter::Only(o) => Some(o.clone()),
-            OriginFilter::L2 => None,
-        };
-        let mut alias_cache: HashMap<i64, Option<i64>> = HashMap::new();
+        // evidence confidence. The navigable check is per evidence origin, and
+        // the cache key includes that origin so one view cannot poison another.
+        let mut canon = RefCanonCache::default();
         let mut meta_cache: HashMap<i64, (String, String, String)> = HashMap::new();
-        let mut canonical = |id: i64, confidence: Option<&String>| -> Result<CanonicalTarget> {
-            let meta = match meta_cache.get(&id) {
+        let mut canonical = |id: i64,
+                             confidence: Option<&String>,
+                             evidence_origin: &str|
+         -> Result<CanonicalTarget> {
+            let (canonical_id, _) = self.canonical_ref_target(id, evidence_origin, &mut canon)?;
+            let meta = match meta_cache.get(&canonical_id) {
                 Some(m) => m.clone(),
                 None => {
-                    let m = self.symbol_identity(id)?;
-                    meta_cache.insert(id, m.clone());
+                    let m = self.symbol_identity(canonical_id)?;
+                    meta_cache.insert(canonical_id, m.clone());
                     m
                 }
             };
-            let (scheme, name, kind) = meta;
-            if scheme == "l1" {
-                let alias = match alias_cache.get(&id) {
-                    Some(a) => *a,
-                    None => {
-                        let a = self.alias_of(id)?;
-                        alias_cache.insert(id, a);
-                        a
-                    }
-                };
-                if let Some(alias_id) = alias {
-                    // Same rule as the point query: only replace L1 when the
-                    // alias has a location visible in this origin.
-                    let navigable = match view_origin.as_deref() {
-                        Some(o) => self.conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM symbol_locations
-                                          WHERE symbol_id=?1 AND origin=?2)",
-                            params![alias_id, o],
-                            |r| r.get::<_, i64>(0).map(|v| v != 0),
-                        )?,
-                        None => self.conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM symbol_locations
-                                          WHERE symbol_id=?1)",
-                            params![alias_id],
-                            |r| r.get::<_, i64>(0).map(|v| v != 0),
-                        )?,
-                    };
-                    if navigable {
-                        let meta = match meta_cache.get(&alias_id) {
-                            Some(m) => m.clone(),
-                            None => {
-                                let m = self.symbol_identity(alias_id)?;
-                                meta_cache.insert(alias_id, m.clone());
-                                m
-                            }
-                        };
-                        return Ok(CanonicalTarget {
-                            id: alias_id,
-                            scheme: meta.0,
-                            name: meta.1,
-                            kind: meta.2,
-                            confidence: confidence.cloned(),
-                        });
-                    }
-                }
-            }
             Ok(CanonicalTarget {
-                id,
-                scheme,
-                name,
-                kind,
+                id: canonical_id,
+                scheme: meta.0,
+                name: meta.1,
+                kind: meta.2,
                 confidence: confidence.cloned(),
             })
         };
@@ -1484,6 +1504,7 @@ impl Store {
                         // Ambiguous spans have no single confidence.
                         confidence: id.and_then(|i| d.evidence.get(&i).cloned()),
                         incomplete: false,
+                        partial_reason: None,
                         candidates_truncated: false,
                     },
                     ids: d.symbol_ids.clone(),
@@ -1498,14 +1519,26 @@ impl Store {
             } else if let Some(r) = refs.get(&key) {
                 let mut all: Vec<CanonicalTarget> = Vec::new();
                 for id in &r.target_ids {
-                    let c = canonical(*id, r.evidence.get(id))?;
-                    if !all.iter().any(|seen| seen.id == c.id) {
-                        all.push(c);
+                    let Some(origins) = r.target_origins.get(id) else {
+                        continue;
+                    };
+                    for evidence_origin in origins {
+                        let confidence = r.evidence.get(&(*id, evidence_origin.clone()));
+                        let c = canonical(*id, confidence, evidence_origin)?;
+                        if let Some(existing) = all.iter_mut().find(|seen| seen.id == c.id) {
+                            if c.confidence.as_deref() == Some("exact") {
+                                existing.confidence = Some("exact".to_string());
+                            }
+                        } else {
+                            all.push(c);
+                        }
                     }
                 }
                 let mut primary_ids: HashSet<i64> = HashSet::new();
-                for id in &r.resolved_primaries {
-                    primary_ids.insert(canonical(*id, r.evidence.get(id))?.id);
+                for (id, origins) in &r.resolved_primaries {
+                    for evidence_origin in origins {
+                        primary_ids.insert(canonical(*id, None, evidence_origin)?.id);
+                    }
                 }
                 let (status, primary_id) = evidence_status(
                     &primary_ids,
@@ -1545,6 +1578,7 @@ impl Store {
                         scheme: primary.map(|p| p.scheme.clone()),
                         confidence: primary.and_then(|p| p.confidence.clone()),
                         incomplete: false,
+                        partial_reason: None,
                         candidates_truncated: r.candidates_truncated,
                     },
                     ids,
@@ -1555,13 +1589,16 @@ impl Store {
             }
         }
 
-        let evidence_incomplete = defs_raw > cap || refs_raw > cap;
-        if evidence_incomplete {
-            // The raw-row cap may have cut some origins before the semantic
-            // merge. Mark the evidence incomplete instead of pretending it is
-            // a true ambiguity; the point query still reads the complete DB.
+        if evidence_budget_hit {
+            // The row budget may have cut one selected range's evidence before
+            // the semantic merge. Mark only this observable partial evidence;
+            // page-level key truncation is reported by `truncated` instead.
             for draft in &mut drafts {
                 draft.span.incomplete = true;
+                draft.span.partial_reason.get_or_insert_with(|| {
+                    "span evidence row budget reached; status and candidate count are observed values"
+                        .into()
+                });
             }
         }
 
@@ -1595,7 +1632,7 @@ impl Store {
 
         let spans: Vec<SpanAt> = drafts.into_iter().map(|d| d.span).collect();
         Ok(SpanPage {
-            truncated: evidence_incomplete || spans.len() < total_keys,
+            truncated: keys_truncated || evidence_budget_hit || spans.len() < total_keys,
             spans,
         })
     }
@@ -2443,37 +2480,7 @@ impl Store {
     }
 
     pub fn refs_for_symbol(&self, symbol_id: i64) -> Result<Vec<XrefLocation>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT t.symbol_id, r.line, r.col, r.end_line, r.end_col,
-                    r.start_byte, r.end_byte, f.path,
-                    r.kind, r.resolution_status, t.confidence
-             FROM ref_targets t
-             JOIN refs r ON r.id=t.ref_id
-             JOIN files f ON f.id=r.file_id
-             WHERE t.symbol_id=?1
-             ORDER BY f.path, r.line, r.col, r.id",
-        )?;
-        let rows = stmt.query_map(params![symbol_id], |r| {
-            Ok(XrefLocation {
-                symbol_id: r.get(0)?,
-                line: r.get(1)?,
-                col: r.get(2)?,
-                end_line: r.get(3)?,
-                end_col: r.get(4)?,
-                start_byte: r.get(5)?,
-                end_byte: r.get(6)?,
-                path: r.get(7)?,
-                kind: r.get(8)?,
-                status: r.get(9)?,
-                confidence: r.get(10)?,
-                relation: None,
-                target_symbol_id: Some(symbol_id),
-                target_rank: Some(0),
-                origins: Vec::new(),
-                primary_conflict: false,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        self.refs_for_symbol_query(symbol_id, None, 0, None)
     }
 
     /// One page of a symbol's references, bounded in SQL. Fetch
@@ -2488,9 +2495,14 @@ impl Store {
     }
 
     /// Merged reference list for one identity, optionally restricted to one
-    /// origin. Occurrences from several origins are grouped by
-    /// `(file, start, end, name)`; ordering and paging are applied after the
-    /// merge, so pages are stable and never duplicate an occurrence.
+    /// origin. References are grouped by occurrence `(file, start, end, name)`
+    /// across origins and ref ids. Occurrence selection is driven by
+    /// `idx_reftargets_symbol`; each selected occurrence then reads its
+    /// complete visible evidence, including refs that do not themselves
+    /// target the requested identity. Scalar relation/rank/confidence are
+    /// only emitted when they come from one real target tuple; mixed evidence
+    /// is reported as `mixed`/null instead of borrowing another origin's
+    /// strongest value.
     pub fn refs_for_symbol_page_with_origin(
         &self,
         symbol_id: i64,
@@ -2498,101 +2510,220 @@ impl Store {
         offset: usize,
         origin: Option<&str>,
     ) -> Result<Vec<XrefLocation>> {
-        // Merge the requested identity with its proven alias: references
-        // resolved against either layer stay visible.
+        self.refs_for_symbol_query(symbol_id, Some(limit), offset, origin)
+    }
+
+    fn refs_for_symbol_query(
+        &self,
+        symbol_id: i64,
+        limit: Option<usize>,
+        offset: usize,
+        origin: Option<&str>,
+    ) -> Result<Vec<XrefLocation>> {
+        // Bounded per occurrence; hitting it is explicit partial evidence,
+        // never a silently complete primary.
+        const EVIDENCE_LIMIT: usize = 512;
+
+        #[derive(Debug)]
+        struct Key {
+            file_id: i64,
+            start_byte: u32,
+            end_byte: u32,
+            line: u32,
+            col: u32,
+            end_line: u32,
+            end_col: u32,
+            path: String,
+        }
+        #[derive(Debug)]
+        struct RefRow {
+            id: i64,
+            kind: String,
+            status: String,
+            candidates_truncated: bool,
+            origin: String,
+        }
+
         let other = self.alias_of(symbol_id)?.unwrap_or(symbol_id);
-        let mut stmt = self.conn.prepare(
-            "SELECT ?1, MIN(r.line), MIN(r.col), MIN(r.end_line), MIN(r.end_col),
-                    MIN(r.start_byte), MIN(r.end_byte), f.path, MIN(r.kind),
-                    MAX(CASE r.resolution_status
-                        WHEN 'resolved' THEN 4 WHEN 'ambiguous' THEN 3
-                        WHEN 'unsupported' THEN 2 ELSE 1 END),
-                    MAX(CASE t.confidence WHEN 'exact' THEN 1 ELSE 0 END),
-                    MAX(CASE WHEN t.symbol_id=?1 AND t.rank=0
-                              AND r.resolution_status='resolved' THEN 1 ELSE 0 END),
-                    MAX(CASE WHEN t.symbol_id=?1 THEN t.rank ELSE NULL END),
-                    MAX(CASE WHEN t.symbol_id=?2 AND t.rank=0
-                              AND r.resolution_status='resolved' THEN 1 ELSE 0 END),
-                    GROUP_CONCAT(DISTINCT r.origin),
-                    COUNT(DISTINCT CASE WHEN t.rank=0
-                              AND r.resolution_status='resolved'
-                              THEN t.symbol_id END)
+        let limit_arg = limit.map(|l| l as i64).unwrap_or(-1);
+        let keys = {
+            let mut stmt = self.conn.prepare(REFS_PAGE_KEYS_SQL)?;
+            let rows = stmt.query_map(
+                params![symbol_id, other, origin, limit_arg, offset as i64],
+                |r| {
+                    Ok(Key {
+                        file_id: r.get(0)?,
+                        start_byte: r.get(1)?,
+                        end_byte: r.get(2)?,
+                        line: r.get(3)?,
+                        col: r.get(4)?,
+                        end_line: r.get(5)?,
+                        end_col: r.get(6)?,
+                        path: r.get(7)?,
+                    })
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let mut out: Vec<XrefLocation> = Vec::with_capacity(keys.len());
+        let mut canon = RefCanonCache::default();
+        let mut refs_stmt = self.conn.prepare(
+            "SELECT r.id, r.kind, r.resolution_status, r.candidates_truncated, r.origin
              FROM refs r
-             JOIN files f ON f.id=r.file_id
-             JOIN ref_targets t ON t.ref_id=r.id
-             WHERE EXISTS (
-                     SELECT 1 FROM ref_targets req
-                     WHERE req.ref_id=r.id AND req.symbol_id IN (?1, ?2))
-               AND ((?3 IS NULL AND (r.origin!='l1' OR NOT EXISTS (
+             WHERE r.file_id=?1 AND r.start_byte=?2 AND r.end_byte=?3
+               AND ((?4 IS NULL AND (r.origin!='l1' OR NOT EXISTS (
                        SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)))
-                    OR (?3 IS NOT NULL AND (r.origin=?3 OR (r.origin='l1' AND NOT EXISTS (
+                    OR (?4 IS NOT NULL AND (r.origin=?4 OR (r.origin='l1' AND NOT EXISTS (
                        SELECT 1 FROM document_coverage dc
-                       WHERE dc.file_id=r.file_id AND dc.origin=?3)))))
-             GROUP BY r.file_id, r.start_byte, r.end_byte, r.name
-             ORDER BY f.path, MIN(r.line), MIN(r.col), MIN(r.id)
-             LIMIT ?4 OFFSET ?5",
+                       WHERE dc.file_id=r.file_id AND dc.origin=?4)))))
+             ORDER BY r.origin, r.id",
         )?;
-        let rows = stmt.query_map(
-            params![symbol_id, other, origin, limit as i64, offset as i64],
-            |r| {
-                let status_rank: i64 = r.get(9)?;
-                let status = match status_rank {
-                    4 => "resolved",
-                    3 => "ambiguous",
-                    2 => "unsupported",
-                    _ => "unresolved",
-                };
-                let exact: i64 = r.get(10)?;
-                let requested_primary: i64 = r.get(11)?;
-                let requested_rank: Option<i64> = r.get(12)?;
-                let alias_primary: i64 = r.get(13)?;
-                let origins_text: Option<String> = r.get(14)?;
-                let primary_count: i64 = r.get(15)?;
-                let (relation, target_symbol_id, target_rank) = if requested_rank.is_some() {
-                    (
-                        if requested_primary != 0 {
+        let mut targets_stmt = self.conn.prepare(
+            "SELECT symbol_id, rank, confidence FROM ref_targets
+             WHERE ref_id=?1 ORDER BY rank, symbol_id LIMIT ?2",
+        )?;
+        for key in keys {
+            let refs = {
+                let rows = refs_stmt.query_map(
+                    params![key.file_id, key.start_byte, key.end_byte, origin],
+                    |r| {
+                        Ok(RefRow {
+                            id: r.get(0)?,
+                            kind: r.get(1)?,
+                            status: r.get(2)?,
+                            candidates_truncated: r.get::<_, i64>(3)? != 0,
+                            origin: r.get(4)?,
+                        })
+                    },
+                )?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            let mut origins: BTreeSet<String> = BTreeSet::new();
+            let mut untargeted_origins: BTreeSet<String> = BTreeSet::new();
+            let mut evidence: Vec<RefTargetEvidence> = Vec::new();
+            let mut primary_groups: HashSet<(i64, i64)> = HashSet::new();
+            let mut status_rank = 0i64;
+            let mut candidates_truncated = false;
+            let mut kind: Option<String> = None;
+            let mut partial_reason: Option<String> = None;
+
+            'refs: for row in &refs {
+                origins.insert(row.origin.clone());
+                if kind.is_none() {
+                    kind = Some(row.kind.clone());
+                }
+                status_rank = status_rank.max(exit_status_rank(&row.status));
+                candidates_truncated |= row.candidates_truncated;
+
+                let mut targets =
+                    targets_stmt.query(params![row.id, (EVIDENCE_LIMIT + 1) as i64])?;
+                let mut target_count = 0usize;
+                let mut any_target = false;
+                while let Some(target) = targets.next()? {
+                    target_count += 1;
+                    any_target = true;
+                    if target_count > EVIDENCE_LIMIT || evidence.len() >= EVIDENCE_LIMIT {
+                        partial_reason.get_or_insert_with(|| {
+                            "occurrence evidence budget reached; status and primary are observed values"
+                                .to_string()
+                        });
+                        break 'refs;
+                    }
+                    let raw_id: i64 = target.get(0)?;
+                    let rank: i64 = target.get(1)?;
+                    let confidence: String = target.get(2)?;
+                    let (canonical_id, via_alias) =
+                        self.canonical_ref_target(raw_id, &row.origin, &mut canon)?;
+                    let relation = if canonical_id == symbol_id {
+                        if row.status == STATUS_RESOLVED && rank == 0 {
                             "primary"
                         } else {
                             "candidate"
-                        },
-                        Some(symbol_id),
-                        requested_rank,
-                    )
-                } else if alias_primary != 0 {
-                    ("alias_primary", Some(other), Some(0))
-                } else {
-                    ("other", None, None)
-                };
-                Ok(XrefLocation {
-                    symbol_id: Some(r.get(0)?),
-                    line: r.get(1)?,
-                    col: r.get(2)?,
-                    end_line: r.get(3)?,
-                    end_col: r.get(4)?,
-                    start_byte: r.get(5)?,
-                    end_byte: r.get(6)?,
-                    path: r.get(7)?,
-                    kind: r.get(8)?,
-                    status: Some(status.to_string()),
-                    confidence: Some(if exact != 0 {
-                        "exact".to_string()
+                        }
+                    } else if canonical_id == other && other != symbol_id {
+                        if row.status == STATUS_RESOLVED && rank == 0 {
+                            "alias_primary"
+                        } else {
+                            "alias_candidate"
+                        }
                     } else {
-                        "heuristic".to_string()
-                    }),
-                    relation: Some(relation.to_string()),
-                    target_symbol_id,
-                    target_rank,
-                    origins: origins_text
-                        .unwrap_or_default()
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect(),
-                    primary_conflict: primary_count > 1,
-                })
-            },
-        )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                        "other"
+                    };
+                    if row.status == STATUS_RESOLVED && rank == 0 {
+                        primary_groups.insert(self.ref_identity_group(canonical_id, &mut canon)?);
+                    }
+                    evidence.push(RefTargetEvidence {
+                        origin: row.origin.clone(),
+                        target_symbol_id: canonical_id,
+                        raw_target_symbol_id: raw_id,
+                        rank,
+                        confidence,
+                        status: row.status.clone(),
+                        relation: relation.to_string(),
+                        via_alias,
+                    });
+                }
+                if !any_target {
+                    untargeted_origins.insert(row.origin.clone());
+                }
+            }
+
+            evidence.sort_by(|a, b| {
+                a.origin
+                    .cmp(&b.origin)
+                    .then(a.relation.cmp(&b.relation))
+                    .then(a.rank.cmp(&b.rank))
+                    .then(a.target_symbol_id.cmp(&b.target_symbol_id))
+            });
+            let requested: Vec<&RefTargetEvidence> = evidence
+                .iter()
+                .filter(|e| e.target_symbol_id == symbol_id)
+                .collect();
+            let alias: Vec<&RefTargetEvidence> = if other != symbol_id {
+                evidence
+                    .iter()
+                    .filter(|e| e.target_symbol_id == other)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let use_alias = requested.is_empty() && !alias.is_empty();
+            let chosen = if requested.is_empty() {
+                &alias
+            } else {
+                &requested
+            };
+            let (relation, target_symbol_id, target_rank, confidence) =
+                summarize_ref_evidence(chosen, use_alias);
+            let partial = partial_reason.is_some();
+            out.push(XrefLocation {
+                symbol_id: Some(symbol_id),
+                line: key.line,
+                col: key.col,
+                end_line: key.end_line,
+                end_col: key.end_col,
+                start_byte: key.start_byte,
+                end_byte: key.end_byte,
+                path: key.path,
+                kind: kind.unwrap_or_default(),
+                status: Some(exit_status_name(status_rank).to_string()),
+                confidence,
+                relation: Some(relation),
+                target_symbol_id,
+                target_rank,
+                origins: origins.into_iter().collect(),
+                primary_conflict: primary_groups.len() > 1,
+                primary_is_final: !partial,
+                evidence,
+                evidence_partial: partial,
+                partial_reason,
+                untargeted_origins: untargeted_origins.into_iter().collect(),
+                candidates_truncated,
+            });
+        }
+        Ok(out)
     }
 
     /// Search symbols by name. Each row is one symbol with a single
@@ -2638,6 +2769,144 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+
+    /// Canonical identity for one raw ref target in the evidence context that
+    /// supplied it. This is the same L1→SCIP rule as the point query: an alias
+    /// only replaces the stored target when it has a navigable location in
+    /// that origin. Cached by (symbol, origin) so a page never mixes views.
+    fn canonical_ref_target(
+        &self,
+        symbol_id: i64,
+        origin: &str,
+        cache: &mut RefCanonCache,
+    ) -> Result<(i64, bool)> {
+        let scheme = match cache.scheme.get(&symbol_id) {
+            Some(s) => s.clone(),
+            None => {
+                let s = self.symbol_identity(symbol_id)?.0;
+                cache.scheme.insert(symbol_id, s.clone());
+                s
+            }
+        };
+        if scheme != "l1" {
+            return Ok((symbol_id, false));
+        }
+        let alias = match cache.alias.get(&symbol_id) {
+            Some(a) => *a,
+            None => {
+                let a = self.alias_of(symbol_id)?;
+                cache.alias.insert(symbol_id, a);
+                a
+            }
+        };
+        let Some(alias_id) = alias else {
+            return Ok((symbol_id, false));
+        };
+        let key = (alias_id, origin.to_string());
+        let navigable = match cache.navigable.get(&key) {
+            Some(v) => *v,
+            None => {
+                let v = self
+                    .target_for_symbol(alias_id, None, Some(origin))?
+                    .is_some_and(|t| t.location.is_some());
+                cache.navigable.insert(key, v);
+                v
+            }
+        };
+        Ok(if navigable {
+            (alias_id, true)
+        } else {
+            (symbol_id, false)
+        })
+    }
+
+    /// Logical identity group used for primary-conflict detection. An L1/SCIP
+    /// alias pair is one group even when their canonical display ids differ by
+    /// evidence context.
+    fn ref_identity_group(&self, symbol_id: i64, cache: &mut RefCanonCache) -> Result<(i64, i64)> {
+        let alias = match cache.alias.get(&symbol_id) {
+            Some(a) => *a,
+            None => {
+                let a = self.alias_of(symbol_id)?;
+                cache.alias.insert(symbol_id, a);
+                a
+            }
+        };
+        Ok(match alias {
+            Some(other) => (symbol_id.min(other), symbol_id.max(other)),
+            None => (symbol_id, symbol_id),
+        })
+    }
+}
+
+/// Caches canonical identity lookups for one refs page. The navigable key is
+/// `(alias symbol, evidence origin)`: an alias location in another origin must
+/// never justify replacing this origin's target.
+#[derive(Default)]
+struct RefCanonCache {
+    scheme: HashMap<i64, String>,
+    alias: HashMap<i64, Option<i64>>,
+    navigable: HashMap<(i64, String), bool>,
+}
+
+fn exit_status_rank(status: &str) -> i64 {
+    match status {
+        STATUS_RESOLVED => 4,
+        STATUS_AMBIGUOUS => 3,
+        STATUS_UNSUPPORTED => 2,
+        _ => 1,
+    }
+}
+
+fn exit_status_name(rank: i64) -> &'static str {
+    match rank {
+        4 => STATUS_RESOLVED,
+        3 => STATUS_AMBIGUOUS,
+        2 => STATUS_UNSUPPORTED,
+        _ => STATUS_UNRESOLVED,
+    }
+}
+
+/// Summarize only evidence tuples for one real target identity. If origins
+/// disagree about rank/confidence the scalar is null; `mixed` says why.
+fn summarize_ref_evidence(
+    chosen: &[&RefTargetEvidence],
+    alias: bool,
+) -> (String, Option<i64>, Option<i64>, Option<String>) {
+    let Some(first) = chosen.first() else {
+        return ("other".to_string(), None, None, None);
+    };
+    let primary_name = if alias { "alias_primary" } else { "primary" };
+    let candidate_name = if alias {
+        "alias_candidate"
+    } else {
+        "candidate"
+    };
+    let all_primary = chosen.iter().all(|e| e.relation == primary_name);
+    let all_candidate = chosen.iter().all(|e| e.relation == candidate_name);
+    let relation = if all_primary {
+        primary_name
+    } else if all_candidate {
+        candidate_name
+    } else if alias {
+        "alias_mixed"
+    } else {
+        "mixed"
+    };
+    let rank = chosen
+        .iter()
+        .all(|e| e.rank == first.rank)
+        .then_some(first.rank);
+    let confidence = chosen
+        .iter()
+        .all(|e| e.confidence == first.confidence)
+        .then(|| first.confidence.clone());
+    (
+        relation.to_string(),
+        Some(first.target_symbol_id),
+        rank,
+        confidence,
+    )
 }
 
 fn escape_like(s: &str) -> String {
@@ -2684,6 +2953,34 @@ pub struct XrefLocation {
     pub origins: Vec<String>,
     /// More than one resolved rank-0 primary exists across the joined evidence.
     pub primary_conflict: bool,
+    /// False when the evidence budget cut this occurrence; status and conflict
+    /// are then observed values, not a final primary.
+    pub primary_is_final: bool,
+    /// Complete visible target tuples for this occurrence, including targets
+    /// that do not belong to the requested identity.
+    pub evidence: Vec<RefTargetEvidence>,
+    /// True when `evidence` is a bounded prefix of the occurrence evidence.
+    pub evidence_partial: bool,
+    pub partial_reason: Option<String>,
+    /// Origins that contributed a ref row with no target at all.
+    pub untargeted_origins: Vec<String>,
+    /// Any contributing ref hit its index-time candidate cap.
+    pub candidates_truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefTargetEvidence {
+    pub origin: String,
+    /// Canonical identity after the point-query L1→SCIP alias rule.
+    pub target_symbol_id: i64,
+    /// Identity actually stored in `ref_targets`.
+    pub raw_target_symbol_id: i64,
+    pub rank: i64,
+    pub confidence: String,
+    pub status: String,
+    /// primary/candidate/alias_primary/alias_candidate/other.
+    pub relation: String,
+    pub via_alias: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2756,6 +3053,9 @@ pub struct SpanAt {
     /// semantic merge. Unlike `truncated`, this is about this span's own
     /// evidence, not about more spans existing beyond the page.
     pub incomplete: bool,
+    /// Explicit reason when the displayed status/count is only observed
+    /// evidence and must not be treated as a final primary.
+    pub partial_reason: Option<String>,
     /// A reference's own candidate list hit its index-time limit. This is
     /// different from page truncation and from `incomplete`.
     pub candidates_truncated: bool,
@@ -2793,13 +3093,16 @@ struct RefAgg {
     any_ambiguous: bool,
     any_unsupported: bool,
     target_ids: HashSet<i64>,
-    resolved_primaries: HashSet<i64>,
+    /// Evidence origins in which this raw target was observed.
+    target_origins: HashMap<i64, HashSet<String>>,
+    /// Rank-0 target origins, kept separate so canonicalization uses the
+    /// origin that actually proved the primary.
+    resolved_primaries: HashMap<i64, HashSet<String>>,
     candidate_count: Option<u32>,
     candidates_truncated: bool,
-    /// Rank-0 target confidence per symbol id. Never take the max across
-    /// different identities: that would attach ambiguous X's exact evidence
-    /// to resolved Y.
-    evidence: HashMap<i64, String>,
+    /// Rank-0 target confidence per `(symbol id, evidence origin)`. Never take
+    /// the max across origins or identities.
+    evidence: HashMap<(i64, String), String>,
 }
 
 /// One identity after applying the same L1→SCIP alias rule as the point
@@ -2904,6 +3207,8 @@ fn mark_overlap_ambiguous(span: &mut SpanAt) {
     span.scheme = None;
     span.confidence = None;
     span.candidate_count = Some(span.candidate_count.unwrap_or(0).max(2));
+    span.partial_reason
+        .get_or_insert_with(|| "overlapping evidence conflict".into());
 }
 
 fn evidence_status(
@@ -3494,10 +3799,10 @@ mod tests {
         let page = s.spans_in_file(fid, 0, 10, None, 2).unwrap();
         assert_eq!(page.spans.len(), 2);
         assert!(page.truncated);
-        // A raw-row cut may have cut another origin of these spans. Keep the
-        // evidence seen so far, but mark it incomplete instead of pretending
-        // it is a real ambiguity.
-        assert!(page.spans.iter().all(|span| span.incomplete));
+        // Page truncation only means another span exists; the selected
+        // ranges carry complete evidence, so they are not partial.
+        assert!(page.spans.iter().all(|span| !span.incomplete));
+        assert!(page.spans.iter().all(|span| span.partial_reason.is_none()));
         assert!(page
             .spans
             .iter()
@@ -3558,6 +3863,239 @@ mod tests {
             );
             assert!(!span.candidates_truncated);
         }
+    }
+
+    #[test]
+    fn spans_canonicalize_alias_per_evidence_origin() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let l1 = add_symbol(&mut s, "c::foo", "foo", "function");
+        let scip = s
+            .upsert_symbol(
+                "scip",
+                "cxx foo",
+                Some("cxx foo"),
+                "c",
+                "foo",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "ctx-a",
+            )
+            .unwrap();
+        s.insert_symbol_location(l1, fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.insert_symbol_location(scip, fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE symbol_locations SET origin='ctx-a' WHERE symbol_id=?1",
+                params![scip],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO document_coverage(file_id,origin,state)
+                 VALUES(?1,'ctx-a','covered'),(?1,'ctx-b','covered')",
+                params![fid],
+            )
+            .unwrap();
+        let ra = s
+            .insert_ref(
+                fid,
+                10,
+                13,
+                2,
+                1,
+                2,
+                4,
+                "foo",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        let rb = s
+            .insert_ref(
+                fid,
+                10,
+                13,
+                2,
+                1,
+                2,
+                4,
+                "foo",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-a' WHERE id=?1", params![ra])
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-b' WHERE id=?1", params![rb])
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: ra,
+                symbol_id: l1,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: rb,
+                symbol_id: l1,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            },
+        ])
+        .unwrap();
+
+        // ctx-a resolves the alias to SCIP; ctx-b has no alias location and
+        // must keep L1. The merged span matches the point query's ambiguity.
+        let point = s.xref_at(fid, 2, 1).unwrap();
+        assert_eq!(point.status, STATUS_AMBIGUOUS);
+        assert_eq!(point.targets.len(), 2);
+        let page = s.spans_in_file(fid, 0, 10, None, 10).unwrap();
+        let span = page
+            .spans
+            .iter()
+            .find(|span| span.role == "reference")
+            .unwrap();
+        assert_eq!(span.status, STATUS_AMBIGUOUS);
+        assert_eq!(span.candidate_count, Some(2));
+        assert_eq!(span.origins, vec!["ctx-a", "ctx-b"]);
+        assert!(!span.incomplete);
+
+        let only_a = s.spans_in_file(fid, 0, 10, Some("ctx-a"), 10).unwrap();
+        let span_a = only_a
+            .spans
+            .iter()
+            .find(|span| span.role == "reference")
+            .unwrap();
+        assert_eq!(span_a.status, STATUS_RESOLVED);
+        assert_eq!(span_a.symbol_id, Some(scip));
+        assert_eq!(span_a.origins, vec!["ctx-a"]);
+    }
+
+    #[test]
+    fn spans_same_range_keeps_all_origin_evidence_at_small_cap() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        s.conn
+            .execute(
+                "INSERT INTO document_coverage(file_id,origin,state)
+                 VALUES(?1,'ctx-a','covered'),(?1,'ctx-b','covered')",
+                params![fid],
+            )
+            .unwrap();
+        let ra = s
+            .insert_ref(
+                fid,
+                0,
+                1,
+                1,
+                1,
+                1,
+                2,
+                "x",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        let rb = s
+            .insert_ref(
+                fid,
+                0,
+                1,
+                1,
+                1,
+                1,
+                2,
+                "x",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-a' WHERE id=?1", params![ra])
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-b' WHERE id=?1", params![rb])
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: ra,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: rb,
+                symbol_id: b,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            },
+        ])
+        .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 1, None, 1).unwrap();
+        assert_eq!(page.spans.len(), 1);
+        assert!(!page.truncated, "one selected range is complete");
+        let span = &page.spans[0];
+        assert_eq!(span.status, STATUS_AMBIGUOUS);
+        assert_eq!(span.candidate_count, Some(2));
+        assert_eq!(span.origins, vec!["ctx-a", "ctx-b"]);
+        assert!(!span.incomplete);
+    }
+
+    #[test]
+    fn spans_report_evidence_budget_instead_of_silent_partial_primary() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<4097)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, 0, 1, 1, 1, 1, 2, 'x', 'function', 'resolved', 'l1' FROM n",
+                params![fid],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT id, ?2, 0, 'l1', 'heuristic'
+                 FROM refs WHERE file_id=?1 AND start_byte=0",
+                params![fid, a],
+            )
+            .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 1, None, 1).unwrap();
+        assert_eq!(page.spans.len(), 1);
+        assert!(page.truncated);
+        assert!(page.spans[0].incomplete);
+        assert!(page.spans[0]
+            .partial_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("row budget")));
     }
 
     #[test]
@@ -4051,7 +4589,14 @@ mod tests {
         let fid = add_file(&mut s, "a.c");
         let a = add_symbol(&mut s, "c::a", "a", "function");
         let b = add_symbol(&mut s, "c::b", "b", "function");
-        let r = s
+        s.conn
+            .execute(
+                "INSERT INTO document_coverage(file_id,origin,state)
+                 VALUES(?1,'ctx-a','covered'),(?1,'ctx-b','covered')",
+                params![fid],
+            )
+            .unwrap();
+        let ra = s
             .insert_ref(
                 fid,
                 0,
@@ -4066,33 +4611,387 @@ mod tests {
                 STATUS_RESOLVED,
             )
             .unwrap();
+        let rb = s
+            .insert_ref(
+                fid,
+                0,
+                10,
+                1,
+                1,
+                1,
+                11,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-a' WHERE id=?1", params![ra])
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-b' WHERE id=?1", params![rb])
+            .unwrap();
         s.apply_resolutions(&[
             Resolution {
-                ref_id: r,
+                ref_id: ra,
                 symbol_id: a,
                 rank: 0,
                 status: STATUS_RESOLVED,
-                candidate_count: Some(2),
+                candidate_count: Some(1),
                 truncated: false,
             },
             Resolution {
-                ref_id: r,
+                ref_id: rb,
                 symbol_id: b,
                 rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            },
+        ])
+        .unwrap();
+
+        let page = s.refs_for_symbol_page(a, 10, 0).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].relation.as_deref(), Some("primary"));
+        assert_eq!(page[0].target_symbol_id, Some(a));
+        assert_eq!(page[0].target_rank, Some(0));
+        assert_eq!(page[0].confidence.as_deref(), Some("heuristic"));
+        assert_eq!(page[0].origins, vec!["ctx-a", "ctx-b"]);
+        assert!(
+            page[0].primary_conflict,
+            "two rank-0 primaries must conflict"
+        );
+        assert!(page[0].primary_is_final);
+        assert_eq!(page[0].evidence.len(), 2, "both origins' tuples");
+        assert!(page[0]
+            .evidence
+            .iter()
+            .any(|e| { e.origin == "ctx-b" && e.target_symbol_id == b && e.relation == "other" }));
+
+        // An explicit origin must not borrow the other context's primary.
+        let only_a = s
+            .refs_for_symbol_page_with_origin(a, 10, 0, Some("ctx-a"))
+            .unwrap();
+        assert_eq!(only_a.len(), 1);
+        assert_eq!(only_a[0].origins, vec!["ctx-a"]);
+        assert_eq!(only_a[0].evidence.len(), 1);
+        assert!(!only_a[0].primary_conflict);
+        assert_eq!(only_a[0].relation.as_deref(), Some("primary"));
+    }
+
+    #[test]
+    fn refs_mixed_rank_does_not_borrow_another_targets_confidence() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        s.conn
+            .execute(
+                "INSERT INTO document_coverage(file_id,origin,state)
+                 VALUES(?1,'ctx-a','covered'),(?1,'ctx-b','covered')",
+                params![fid],
+            )
+            .unwrap();
+        let ra = s
+            .insert_ref(
+                fid,
+                0,
+                10,
+                1,
+                1,
+                1,
+                11,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        let rb = s
+            .insert_ref(
+                fid,
+                0,
+                10,
+                1,
+                1,
+                1,
+                11,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-a' WHERE id=?1", params![ra])
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-b' WHERE id=?1", params![rb])
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: ra,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: rb,
+                symbol_id: b,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: rb,
+                symbol_id: a,
+                rank: 1,
                 status: STATUS_RESOLVED,
                 candidate_count: Some(2),
                 truncated: false,
             },
         ])
         .unwrap();
+        // The exact proof belongs to B, not to the retained A candidate.
+        s.conn
+            .execute(
+                "UPDATE ref_targets SET confidence='exact'
+                 WHERE ref_id=?1 AND symbol_id=?2",
+                params![rb, b],
+            )
+            .unwrap();
+
         let page = s.refs_for_symbol_page(a, 10, 0).unwrap();
         assert_eq!(page.len(), 1);
+        assert_eq!(page[0].relation.as_deref(), Some("mixed"));
+        assert_eq!(page[0].target_rank, None, "rank 0 and rank 1 disagree");
+        assert_eq!(page[0].confidence.as_deref(), Some("heuristic"));
+        assert!(page[0].primary_conflict);
+        assert!(page[0].evidence.iter().any(|e| {
+            e.origin == "ctx-b"
+                && e.target_symbol_id == b
+                && e.rank == 0
+                && e.confidence == "exact"
+                && e.relation == "other"
+        }));
+
+        // In ctx-b, A is only a rank-1 candidate and B is the primary.
+        let only_b = s
+            .refs_for_symbol_page_with_origin(a, 10, 0, Some("ctx-b"))
+            .unwrap();
+        assert_eq!(only_b.len(), 1);
+        assert_eq!(only_b[0].relation.as_deref(), Some("candidate"));
+        assert_eq!(only_b[0].target_rank, Some(1));
+        assert_eq!(only_b[0].confidence.as_deref(), Some("heuristic"));
+        assert_eq!(only_b[0].origins, vec!["ctx-b"]);
+    }
+
+    #[test]
+    fn refs_keep_lossless_origin_strings_and_alias_evidence() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let l1 = add_symbol(&mut s, "c::foo", "foo", "function");
+        let scip = s
+            .upsert_symbol(
+                "scip",
+                "cxx foo",
+                Some("cxx foo"),
+                "c",
+                "foo",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "ctx",
+            )
+            .unwrap();
+        s.insert_symbol_location(l1, fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.insert_symbol_location(scip, fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO document_coverage(file_id,origin,state)
+                 VALUES(?1,'ctx,a','covered')",
+                params![fid],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE symbol_locations SET origin='ctx,a' WHERE symbol_id=?1",
+                params![scip],
+            )
+            .unwrap();
+        let r = s
+            .insert_ref(
+                fid,
+                10,
+                13,
+                2,
+                1,
+                2,
+                4,
+                "foo",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx,a' WHERE id=?1", params![r])
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id: r,
+            symbol_id: l1,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+
+        let page = s.refs_for_symbol_page(scip, 10, 0).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].origins, vec!["ctx,a"], "origin is not comma-split");
         assert_eq!(page[0].relation.as_deref(), Some("primary"));
-        assert_eq!(page[0].target_symbol_id, Some(a));
+        assert_eq!(page[0].target_symbol_id, Some(scip));
+        assert_eq!(page[0].evidence.len(), 1);
+        let e = &page[0].evidence[0];
+        assert_eq!(e.origin, "ctx,a");
+        assert_eq!(e.raw_target_symbol_id, l1);
+        assert_eq!(e.target_symbol_id, scip);
+        assert!(e.via_alias);
+    }
+
+    #[test]
+    fn refs_page_selection_uses_reverse_index() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        // Unrelated dense evidence: a rare requested symbol must not scan it.
+        s.conn
+            .execute_batch(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
+                 INSERT INTO symbols(scheme,key,lang,name,kind,origin)
+                 SELECT 'l1','noise'||x,'c','noise'||x,'function','l1' FROM n;",
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, 100000+x*2, 100001+x*2, 10000+x, 1, 10000+x, 2,
+                        'noise'||x, 'function', 'resolved', 'l1' FROM n",
+                params![fid],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT r.id, s.id, 0, 'l1', 'heuristic'
+                 FROM refs r JOIN symbols s ON s.scheme='l1' AND s.name=r.name
+                 WHERE r.name LIKE 'noise%'",
+                [],
+            )
+            .unwrap();
+
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let r = s
+            .insert_ref(
+                fid,
+                10,
+                11,
+                2,
+                1,
+                2,
+                2,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id: r,
+            symbol_id: a,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {REFS_PAGE_KEYS_SQL}"))
+            .unwrap()
+            .query_map(params![a, a, Option::<String>::None, 10i64, 0i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let plan = plan.join("\n");
         assert!(
-            page[0].primary_conflict,
-            "two rank-0 primaries must conflict"
+            plan.contains("idx_reftargets_symbol"),
+            "occurrence selection must start from the target index: {plan}"
         );
+        assert!(
+            !plan.contains("SCAN req"),
+            "occurrence selection must not scan all ref targets: {plan}"
+        );
+        let page = s.refs_for_symbol_page(a, 10, 0).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].evidence.len(), 1);
+    }
+
+    #[test]
+    fn refs_paging_is_stable_over_merged_occurrences() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        for i in 0..3u32 {
+            let r = s
+                .insert_ref(
+                    fid,
+                    10 + i * 10,
+                    11 + i * 10,
+                    2 + i,
+                    1,
+                    2 + i,
+                    2,
+                    "a",
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            s.apply_resolutions(&[Resolution {
+                ref_id: r,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            }])
+            .unwrap();
+        }
+        let mut seen = Vec::new();
+        for offset in 0..3 {
+            let page = s.refs_for_symbol_page(a, 1, offset as usize).unwrap();
+            assert_eq!(page.len(), 1);
+            seen.push((page[0].start_byte, page[0].line));
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 3, "pages do not duplicate an occurrence");
     }
 
     #[test]
