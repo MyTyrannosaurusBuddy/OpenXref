@@ -107,6 +107,9 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
   `test-verify-archive.sh` builds tiny archives and covers positive, empty
   manifest, truncated manifest, duplicate, nested-name unlisted/listed,
   traversal, symlink/hardlink and extra-top-level cases.
+- Added `rust-toolchain.toml` pinned to `1.99.1`; CI and release both use
+  `dtolnay/rust-toolchain@1.99.1`, and clippy/test/release builds use
+  `--locked` so Cargo.lock is not silently rewritten.
 - `verify-archive-members.py` rejects absolute/traversal/duplicate members,
   extra top-level entries, links and special files before extraction.
 - `package.sh` validates version, OS label and output path when called

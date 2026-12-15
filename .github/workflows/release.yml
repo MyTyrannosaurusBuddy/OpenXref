@@ -19,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -42,7 +42,7 @@ jobs:
       - working-directory: web
         run: npm ci && npm run build
       - name: Build CLI
-        run: cargo build --release -p xref-cli
+        run: cargo build --release --locked -p xref-cli
       - name: Package
         shell: bash
         run: |
