@@ -229,8 +229,20 @@ async fn capabilities_publish_limits_and_snapshot_identity() {
     let c = languages.iter().find(|l| l["id"] == "c").unwrap();
     assert_eq!(c["l1_parse"], true);
     assert_eq!(c["l1_xref"], true);
+    assert_eq!(c["l2_import"], "external-scip");
+    assert_eq!(c["l2_verified_producer"], false);
     let ts = languages.iter().find(|l| l["id"] == "typescript").unwrap();
-    assert!(ts["notes"].as_str().unwrap().contains("TSX"));
+    assert!(ts["notes"].as_str().unwrap().contains("angle-bracket"));
+    let tsx = languages.iter().find(|l| l["id"] == "tsx").unwrap();
+    assert!(tsx["notes"].as_str().unwrap().contains("JSX"));
+    let other = languages.iter().find(|l| l["id"] == "other").unwrap();
+    assert_eq!(other["l0_search"], true);
+    let make = languages.iter().find(|l| l["id"] == "make").unwrap();
+    assert!(make["filenames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "Android.mk"));
 }
 
 #[tokio::test]

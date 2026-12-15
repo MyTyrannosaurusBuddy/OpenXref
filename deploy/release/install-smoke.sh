@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
 # Smoke an extracted release bundle from a clean temp directory.
-# Usage: install-smoke.sh <install-root> [port]
+# Usage: install-smoke.sh <install-root> [port] [expected-commit]
 set -euo pipefail
 
-root="${1:?usage: $0 <install-root> [port]}"
+root="${1:?usage: $0 <install-root> [port] [expected-commit]}"
 port="${2:-17890}"
+expected_commit="${3:-}"
+bin="$root/xref"
+if [ ! -x "$bin" ]; then
+    bin="$root/xref.exe"
+fi
+if [ ! -f "$bin" ]; then
+    echo "missing executable in $root" >&2
+    exit 1
+fi
 tmp="$(mktemp -d)"
 pid=""
 cleanup() {
@@ -15,13 +24,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$root/xref" --version
+"$bin" --version
 mkdir -p "$tmp/src"
 printf 'int f(void) { return 0; }\nint use(void) { return f(); }\n' > "$tmp/src/a.c"
-"$root/xref" index "$tmp/src" -o "$tmp/idx" >/dev/null
-"$root/xref" search f -i "$tmp/idx" --json >/dev/null
+"$bin" index "$tmp/src" -o "$tmp/idx" >/dev/null
+"$bin" search f -i "$tmp/idx" --json >/dev/null
 
-"$root/xref" serve -i "$tmp/idx" --static-dir "$root/web" --port "$port" >"$tmp/serve.log" 2>&1 &
+"$bin" serve -i "$tmp/idx" --static-dir "$root/web" --port "$port" >"$tmp/serve.log" 2>&1 &
 pid=$!
 ready=""
 for _ in $(seq 1 100); do
@@ -37,4 +46,12 @@ if ! printf '%s' "$ready" | grep -q '"ready":true'; then
 fi
 curl -fsS "http://127.0.0.1:$port/api/v1/file?path=a.c" >/dev/null
 curl -fsS "http://127.0.0.1:$port/" | grep -q 'assets/'
+
+if [ -n "$expected_commit" ]; then
+    caps="$(curl -fsS "http://127.0.0.1:$port/api/v1/capabilities")"
+    if ! printf '%s' "$caps" | grep -q "\"commit\":\"$expected_commit\""; then
+        echo "capabilities does not report expected build commit $expected_commit" >&2
+        exit 1
+    fi
+fi
 echo "install smoke ok: $root"

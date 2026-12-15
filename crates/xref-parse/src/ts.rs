@@ -212,6 +212,7 @@ fn query_for(lang: Language) -> Option<&'static Query> {
             Language::Python,
             Language::JavaScript,
             Language::TypeScript,
+            Language::Tsx,
             Language::Rust,
         ] {
             if let Some(cfg) = config_for(l) {
@@ -638,6 +639,13 @@ impl TagContext {
         let mut type_ids: Vec<Node> = Vec::new();
         collect_nodes_of_kind(root, "type_identifier", &mut type_ids);
         for node in type_ids {
+            // In C, a bare type_identifier can only name a typedef (the tag
+            // namespace requires `struct S`). Binding it to an inner tag
+            // would hijack a valid typedef use. C++ class names do share the
+            // ordinary type namespace, so its bare names keep tag binding.
+            if lang == Language::C && !is_explicit_tag_name(node) {
+                continue;
+            }
             let Ok(name) = node.utf8_text(source) else {
                 continue;
             };
@@ -697,6 +705,15 @@ fn collect_nodes_of_kind<'a>(node: Node<'a>, kind: &str, out: &mut Vec<Node<'a>>
     for child in node.children(&mut cursor) {
         collect_nodes_of_kind(child, kind, out);
     }
+}
+
+fn is_explicit_tag_name(node: Node) -> bool {
+    node.parent().is_some_and(|parent| {
+        matches!(
+            parent.kind(),
+            "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
+        )
+    })
 }
 
 fn collect_tag_specifiers<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
@@ -1046,7 +1063,9 @@ fn extract_includes(lang: Language, root: Node, source: &[u8]) -> Vec<Include> {
             Language::C | Language::Cpp => kind == "preproc_include",
             Language::Java => kind == "import_declaration",
             Language::Python => kind == "import_statement" || kind == "import_from_statement",
-            Language::JavaScript | Language::TypeScript => kind == "import_statement",
+            Language::JavaScript | Language::TypeScript | Language::Tsx => {
+                kind == "import_statement"
+            }
             Language::Rust => kind == "use_declaration",
             _ => false,
         };
@@ -1171,7 +1190,7 @@ fn parse_include_text(lang: Language, input: &str) -> Vec<(String, bool, usize)>
                 Vec::new()
             }
         }
-        Language::JavaScript | Language::TypeScript => {
+        Language::JavaScript | Language::TypeScript | Language::Tsx => {
             // import x from "spec" | import "spec"
             let mut out = Vec::new();
             let bytes = raw.as_bytes();
@@ -1479,6 +1498,42 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
     }
 
     #[test]
+    fn c_typedef_use_is_not_bound_to_an_inner_tag() {
+        let src = b"typedef int S;\nvoid f(void) {\n  struct S { double n; };\n  S x = 1;\n  struct S y = {2.0};\n  (void)x; (void)y;\n}\n";
+        let pf = parse_file(Language::C, src);
+        let typedef = pf
+            .symbols
+            .iter()
+            .find(|s| s.name == "S" && s.pos.line == 1)
+            .expect("typedef symbol");
+        let tag = pf
+            .symbols
+            .iter()
+            .find(|s| s.name == "S" && s.pos.line == 3)
+            .expect("inner tag symbol");
+        let bare = pf
+            .refs
+            .iter()
+            .find(|r| r.name == "S" && r.pos.line == 4)
+            .expect("bare typedef use");
+        assert_ne!(
+            bare.enclosing_key.as_deref(),
+            Some(crate::parsed::encode_scope(&tag.scope).as_str()),
+            "bare S is a typedef use, not the inner tag"
+        );
+        let explicit = pf
+            .refs
+            .iter()
+            .find(|r| r.name == "S" && r.pos.line == 5)
+            .expect("explicit struct S use");
+        assert_eq!(
+            explicit.enclosing_key.as_deref(),
+            Some(crate::parsed::encode_scope(&tag.scope).as_str())
+        );
+        assert!(!typedef.scope.iter().any(|s| s.starts_with("<block@")));
+    }
+
+    #[test]
     fn sibling_blocks_bind_and_define_independent_tags() {
         let src = b"void f(void) {\n  { struct S { int n; }; struct S *p = 0; }\n  { struct S { int n; }; struct S *q = 0; }\n}\n";
         let pf = parse_file(Language::C, src);
@@ -1578,16 +1633,23 @@ public class Greeter {
     }
 
     #[test]
-    fn parses_typescript_and_tsx() {
-        let ts = b"export function add(a: number, b: number): number { return a + b; }\n";
+    fn parses_typescript_and_tsx_with_distinct_grammars() {
+        // `.ts` allows angle-bracket type assertions, which the TSX grammar
+        // cannot disambiguate from JSX.
+        let ts = b"interface Foo { n: number }\nconst x = <Foo>bar;\nexport function add(a: number): number { return a; }\n";
         let pf = parse_file(Language::TypeScript, ts);
-        assert_eq!(pf.errors, 0, "plain TypeScript must parse cleanly");
+        assert_eq!(pf.errors, 0, "plain TypeScript must use the TS grammar");
         assert!(pf.symbols.iter().any(|s| s.name == "add"));
 
         let tsx = b"export function App(): JSX.Element { return <div>hello</div>; }\n";
-        let pf = parse_file(Language::TypeScript, tsx);
-        assert_eq!(pf.errors, 0, "TSX must use a TSX-capable grammar");
+        let pf = parse_file(Language::Tsx, tsx);
+        assert_eq!(pf.errors, 0, "TSX must use the TSX grammar");
         assert!(pf.symbols.iter().any(|s| s.name == "App"));
+
+        // The same JSX text is not valid plain TypeScript: the two flavors
+        // must not share one cache identity.
+        let wrong = parse_file(Language::TypeScript, tsx);
+        assert!(wrong.errors > 0, "plain TS must not silently accept JSX");
     }
 
     #[test]

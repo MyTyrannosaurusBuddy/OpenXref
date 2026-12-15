@@ -2868,6 +2868,82 @@ fn cpp_class_forward_merges_into_its_definition() {
 }
 
 #[test]
+fn typescript_and_tsx_use_distinct_grammars_in_the_index() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "a.ts",
+        "interface Foo { n: number }\nconst x = <Foo>bar;\nexport function add(a: number) { return a; }\n",
+    );
+    write(
+        root.path(),
+        "a.tsx",
+        "export function App() { return <div>hello</div>; }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert!(!s
+        .store()
+        .search_symbols("add", 10, None)
+        .unwrap()
+        .is_empty());
+    assert!(!s
+        .store()
+        .search_symbols("App", 10, None)
+        .unwrap()
+        .is_empty());
+    let langs: Vec<String> = s
+        .store()
+        .conn()
+        .prepare("SELECT lang FROM files ORDER BY path")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(langs, vec!["typescript", "tsx"]);
+}
+
+#[test]
+fn c_typedef_and_inner_tag_use_resolve_to_their_own_namespaces() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "a.c",
+        "typedef int S;\nvoid f(void) {\n  struct S { double n; };\n  S x = 1;\n  struct S y = {2.0};\n  (void)x; (void)y;\n}\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows: Vec<(i64, u32, u32)> = s
+        .store()
+        .conn()
+        .prepare(
+            "SELECT r.file_id, r.line, r.col FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE f.path='a.c' AND r.name='S' ORDER BY r.line, r.col",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "bare typedef use and explicit tag use: {rows:?}"
+    );
+    let bare = s.store().xref_at(rows[0].0, rows[0].1, rows[0].2).unwrap();
+    assert_eq!(bare.status, "resolved", "{bare:?}");
+    assert_eq!(bare.targets[0].location.as_ref().unwrap().line, 1);
+    assert_eq!(bare.targets[0].kind, "type_alias");
+    let explicit = s.store().xref_at(rows[1].0, rows[1].1, rows[1].2).unwrap();
+    assert_eq!(explicit.status, "resolved", "{explicit:?}");
+    assert_eq!(explicit.targets[0].location.as_ref().unwrap().line, 3);
+    assert_eq!(explicit.targets[0].kind, "struct");
+}
+
+#[test]
 fn block_tag_use_binds_to_the_inner_forward_not_the_outer_definition() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

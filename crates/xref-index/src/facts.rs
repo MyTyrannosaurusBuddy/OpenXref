@@ -21,7 +21,7 @@ use xref_parse::ParsedFile;
 /// Bump when the serialized shape of `ParsedFile` changes.
 pub const FACTS_SCHEMA_VERSION: u32 = 2;
 /// Bump when extraction rules (queries, classification, scopes) change.
-pub const EXTRACTOR_VERSION: u32 = 17;
+pub const EXTRACTOR_VERSION: u32 = 18;
 
 /// Makes temporary names unique even when the system clock has coarse
 /// resolution and several writers share a nanosecond.
@@ -204,6 +204,15 @@ mod tests {
         // The stale entry is still readable under its own key (not deleted,
         // just unreachable from the new key).
         assert_eq!(c.get(&old_key).unwrap().symbols[0].name, "stale");
+    }
+
+    #[test]
+    fn grammar_flavor_changes_facts_key() {
+        assert_ne!(
+            FactsCache::key(Language::TypeScript, "abc"),
+            FactsCache::key(Language::Tsx, "abc"),
+            ".ts and .tsx must never share facts"
+        );
     }
 
     #[test]

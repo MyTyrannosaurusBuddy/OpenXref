@@ -15,6 +15,7 @@ pub enum Language {
     Python,
     JavaScript,
     TypeScript,
+    Tsx,
     Rust,
     Go,
     Shell,
@@ -37,6 +38,7 @@ impl Language {
             Language::Python => "python",
             Language::JavaScript => "javascript",
             Language::TypeScript => "typescript",
+            Language::Tsx => "tsx",
             Language::Rust => "rust",
             Language::Go => "go",
             Language::Shell => "shell",
@@ -58,6 +60,7 @@ impl Language {
             "python" | "py" => Language::Python,
             "javascript" | "js" => Language::JavaScript,
             "typescript" | "ts" => Language::TypeScript,
+            "tsx" => Language::Tsx,
             "rust" | "rs" => Language::Rust,
             "go" => Language::Go,
             "shell" | "sh" | "bash" => Language::Shell,
@@ -83,6 +86,7 @@ impl Language {
                 | Language::Python
                 | Language::JavaScript
                 | Language::TypeScript
+                | Language::Tsx
                 | Language::Rust
         )
     }
@@ -128,7 +132,8 @@ pub fn detect(path: &Path) -> Language {
         "kt" | "kts" => Language::Kotlin,
         "py" | "pyi" | "pyw" => Language::Python,
         "js" | "mjs" | "cjs" | "jsx" => Language::JavaScript,
-        "ts" | "mts" | "cts" | "tsx" => Language::TypeScript,
+        "ts" | "mts" | "cts" => Language::TypeScript,
+        "tsx" => Language::Tsx,
         "rs" => Language::Rust,
         "go" => Language::Go,
         "sh" | "bash" | "zsh" | "fish" => Language::Shell,
@@ -194,6 +199,7 @@ mod tests {
             ("src/Foo.kt", Language::Kotlin),
             ("tools/x.py", Language::Python),
             ("web/app.ts", Language::TypeScript),
+            ("web/app.tsx", Language::Tsx),
             ("web/app.js", Language::JavaScript),
             ("kernel/lib.rs", Language::Rust),
             ("Android.bp", Language::Blueprint),

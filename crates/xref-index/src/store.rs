@@ -1675,6 +1675,75 @@ impl Store {
             active.push(i);
         }
 
+        // cap+1 selected ranges are enough to detect a boundary overlap with
+        // the next range: keys are sorted by start_byte, so only the earliest
+        // omitted range can overlap a retained span. Probe that one start per
+        // layer instead of reading all omitted evidence.
+        if !evidence_budget_hit {
+            let max_def_end = drafts
+                .iter()
+                .filter(|draft| draft.def)
+                .map(|draft| draft.span.end_byte)
+                .max();
+            let max_ref_end = drafts
+                .iter()
+                .filter(|draft| !draft.def)
+                .map(|draft| draft.span.end_byte)
+                .max();
+            let next_def = if defs.len() > cap {
+                self.conn
+                    .query_row(
+                        "SELECT start_byte FROM symbol_locations
+                         WHERE file_id=?1 AND end_line >= ?2 AND line <= ?3
+                           AND ((?4=0 AND origin='l1')
+                                OR (?4=1 AND origin=?5)
+                                OR (?4=2 AND origin!='l1'))
+                         GROUP BY start_byte, end_byte
+                         ORDER BY start_byte, end_byte
+                         LIMIT 1 OFFSET ?6",
+                        params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
+                        |r| r.get::<_, u32>(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+            let next_ref = if refs.len() > cap {
+                self.conn
+                    .query_row(
+                        "SELECT start_byte FROM refs
+                         WHERE file_id=?1 AND end_line >= ?2 AND line <= ?3
+                           AND ((?4=0 AND origin='l1')
+                                OR (?4=1 AND origin=?5)
+                                OR (?4=2 AND origin!='l1'))
+                         GROUP BY start_byte, end_byte
+                         ORDER BY start_byte, end_byte
+                         LIMIT 1 OFFSET ?6",
+                        params![file_id, start_db, end_db, mode, origin_arg, raw_limit],
+                        |r| r.get::<_, u32>(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+            for draft in &mut drafts {
+                let next_start = if draft.def { next_def } else { next_ref };
+                let layer_max_end = if draft.def { max_def_end } else { max_ref_end };
+                let Some(next_start) = next_start else {
+                    continue;
+                };
+                if layer_max_end.is_some_and(|end| next_start < end)
+                    && next_start < draft.span.end_byte
+                {
+                    draft.span.incomplete = true;
+                    draft.span.partial_reason.get_or_insert_with(|| {
+                        "omitted overlapping range beyond page cap; overlap coverage is partial"
+                            .into()
+                    });
+                }
+            }
+        }
+
         let spans: Vec<SpanAt> = drafts.into_iter().take(cap).map(|d| d.span).collect();
         Ok(SpanPage {
             truncated: keys_truncated || evidence_budget_hit || spans.len() < total_keys,
@@ -4159,6 +4228,95 @@ mod tests {
         );
         assert!(span.partial_reason.is_none());
         assert_eq!(span.symbol_id, None);
+    }
+
+    #[test]
+    fn spans_mark_omitted_overlap_coverage_as_partial() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let s1 = add_symbol(&mut s, "c::s1", "s1", "function");
+        let s2 = add_symbol(&mut s, "c::s2", "s2", "function");
+        for (start, end, sym) in [(0u32, 100u32, s1), (10, 15, s1), (20, 25, s2)] {
+            let r = s
+                .insert_ref(
+                    fid,
+                    start,
+                    end,
+                    1,
+                    1,
+                    1,
+                    end,
+                    "x",
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            s.apply_resolutions(&[Resolution {
+                ref_id: r,
+                symbol_id: sym,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            }])
+            .unwrap();
+        }
+        let page = s.spans_in_file(fid, 0, 1, None, 1).unwrap();
+        assert_eq!(page.spans.len(), 1);
+        assert!(page.truncated);
+        let span = &page.spans[0];
+        assert_eq!(span.start_byte, 0);
+        assert!(
+            span.incomplete,
+            "the omitted third range overlaps the returned long span"
+        );
+        assert!(span
+            .partial_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("overlap coverage")));
+    }
+
+    #[test]
+    fn spans_do_not_mark_disjoint_omitted_ranges_as_partial() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let s1 = add_symbol(&mut s, "c::s1", "s1", "function");
+        let s2 = add_symbol(&mut s, "c::s2", "s2", "function");
+        for (start, end, sym) in [(0u32, 10u32, s1), (11, 20, s1), (21, 30, s2)] {
+            let r = s
+                .insert_ref(
+                    fid,
+                    start,
+                    end,
+                    1,
+                    1,
+                    1,
+                    end,
+                    "x",
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            s.apply_resolutions(&[Resolution {
+                ref_id: r,
+                symbol_id: sym,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            }])
+            .unwrap();
+        }
+        let page = s.spans_in_file(fid, 0, 1, None, 1).unwrap();
+        assert_eq!(page.spans.len(), 1);
+        assert!(page.truncated);
+        assert!(
+            !page.spans[0].incomplete,
+            "a disjoint omitted range cannot invalidate this span"
+        );
+        assert!(page.spans[0].partial_reason.is_none());
     }
 
     #[test]

@@ -80,11 +80,16 @@ origin 都完整；`overloaded=true` 说明当前活跃 job 已达到 worker 上
 workspace/snapshot catalog、file outline）以及 `languages[]`。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
-`l0_search`、`l1_parse`、`l1_xref`、`l2_import`（当前只表示
-`external-scip` 或 `none`）、`render_highlight`、`notes`。检测到某语言不等于
-它有 L1 parser，例如 Kotlin 只做 L0；TypeScript 使用 TSX-capable grammar；
-Go/Make/Blueprint 等目前是 text-only。该字段是编译期能力声明，不表示某个
-语料已经覆盖所有语言。
+`filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
+`l1_xref`、`l2_import`、`l2_verified_producer`、`render_highlight`、`notes`。
+
+`l2_import="external-scip"` 表示通用 SCIP importer 可以接受该语言的
+document，不表示项目内置 producer；`l2_verified_producer` 当前对所有语言都是
+false，真实 scip-clang/scip-java 验证仍在 #39。检测到某语言不等于它有 L1
+parser：Kotlin 只做 L0；Go/Shell/Make/Blueprint 等目前 text-only；
+TypeScript 与 TSX 使用不同 grammar 和不同语言 id。`render_highlight` 表示
+viewer 有可用 grammar（Kotlin 复用 Java fallback）。该字段是编译期能力声明，
+不表示某个语料已经覆盖所有语言。
 
 ## 3. `GET /api/v1/search`
 
@@ -190,10 +195,12 @@ Go/Make/Blueprint 等目前是 text-only。该字段是编译期能力声明，�
 
 - `truncated=true` 表示页面之外还有 span，或 span evidence row budget 被
   耗尽；它本身不说明**当前返回的某个 span** 的证据不完整。
-- `incomplete=true` 只表示**当前 span 自身**的 evidence row budget 被切掉；
-  它不是真实歧义，也不应被 UI 当成 resolved 的唯一目标。此时
-  `partial_reason` 给出原因，`primary_is_final=false`，`symbol_id`/status
-  只是 observed evidence，不是最终 primary；客户端不得据其自动导航。
+- `incomplete=true` 只表示**当前 span 自身**的 evidence 不完全；它不是真实
+  歧义，也不应被 UI 当成 resolved 的唯一目标。`partial_reason` 目前有两种：
+  该 span 的 evidence row budget 被切，或 page cap 之外还有 earliest omitted
+  range 与该 span 相交（overlap coverage 无法证明完整）。此时
+  `primary_is_final=false`，`symbol_id`/status 只是 observed evidence；客户端
+  不得据其自动导航。
 - span 选择先按 distinct `(start_byte,end_byte)` 单元取 cap+1 个，再读取
   每个单元在有效 origins 下的完整 ref/target 行。第 cap+1 个边界单元也参与
   overlap sweep，再截断到 cap；因此同 range 的多个 origin 不会因为没有填满
@@ -202,7 +209,12 @@ Go/Make/Blueprint 等目前是 text-only。该字段是编译期能力声明，�
 - 真实的 overlap conflict 是 `ambiguous`，不是 partial：`candidate_count`
   保留可证明的 canonical 数量（未知时为 null），`incomplete=false`，
   `primary_is_final=true`，用户仍可通过点查选择候选。只有 evidence row
-  budget 实际切到该 span 时才给 `partial_reason`。
+  budget 实际切到该 span 或 overlap coverage 无法证明时才给
+  `partial_reason`。
+- 对 page cap 之外的 range，先 probe 每层最早的 omitted `start_byte`。若它
+  小于该层已返回 span 的最大 `end_byte`，只把与它相交的 span 标为
+  overlap-coverage partial；由于 range 按 start 排序，更后面的 range 不可能
+  再相交。这样不会把普通 page cap 全页标 partial。
 - `candidates_truncated=true` 表示该 reference 在索引期就截断了候选；此时
   `candidate_count` 是**已存规范化 target 的下界**，不是精确数量；原始
   pre-truncation 计数在独立的 `candidate_count_raw` 诊断字段中。它与页面

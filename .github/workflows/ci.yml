@@ -93,4 +93,4 @@ jobs:
           tar -xzf "$tarball" -C "$RUNNER_TEMP/install"
           root="$RUNNER_TEMP/install/$name"
           (cd "$root" && sha256sum -c --status SHA256SUMS)
-          bash deploy/release/install-smoke.sh "$root" 17890
+          bash deploy/release/install-smoke.sh "$root" 17890 "$GITHUB_SHA"

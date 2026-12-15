@@ -35,6 +35,10 @@ pub fn config_for(lang: Language) -> Option<LangConfig> {
             query: JS_QUERY,
         },
         Language::TypeScript => LangConfig {
+            ts: tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            query: TS_QUERY,
+        },
+        Language::Tsx => LangConfig {
             ts: tree_sitter_typescript::LANGUAGE_TSX.into(),
             query: TS_QUERY,
         },

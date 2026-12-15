@@ -1,8 +1,8 @@
 //! Authoritative per-language capabilities exposed by the API.
 //!
 //! This list is intentionally explicit: detection is not the same as parsing,
-//! parsing is not compiler-grade xref, and SCIP import is an external-origin
-//! protocol rather than a bundled per-language producer.
+//! parsing is not compiler-grade xref, and SCIP import is a generic
+//! external-origin importer rather than a verified bundled producer.
 
 use serde::Serialize;
 use xref_core::Language;
@@ -11,16 +11,22 @@ use xref_core::Language;
 pub struct LanguageCapability {
     pub id: &'static str,
     pub name: &'static str,
+    /// Lower-case extensions, without the dot.
     pub extensions: &'static [&'static str],
-    /// Detected by file name/extension and available to L0 text search.
+    /// Exact file names that override the extension (Make/Blueprint).
+    pub filenames: &'static [&'static str],
+    /// Detected and eligible for L0 text indexing/search.
     pub l0_search: bool,
     /// Parsed by the tree-sitter L1 layer.
     pub l1_parse: bool,
     /// Heuristic symbol/reference extraction from the L1 parse.
     pub l1_xref: bool,
-    /// How L2 evidence can enter: currently only external SCIP imports.
+    /// Generic external SCIP import is accepted for this detected file.
     pub l2_import: &'static str,
-    /// CodeMirror has a dedicated grammar for the viewer.
+    /// A real per-language SCIP producer has passed validation. False today
+    /// for every language; scip-clang/scip-java remain #39 work.
+    pub l2_verified_producer: bool,
+    /// CodeMirror has a grammar for the viewer.
     pub render_highlight: bool,
     pub notes: &'static str,
 }
@@ -51,12 +57,14 @@ pub fn language_capabilities() -> Vec<LanguageCapability> {
             id: "kotlin",
             name: "kotlin",
             extensions: &["kt", "kts"],
+            filenames: &[],
             l0_search: true,
             l1_parse: false,
             l1_xref: false,
             l2_import: "external-scip",
-            render_highlight: false,
-            notes: "detected for L0 only; no Kotlin grammar is registered",
+            l2_verified_producer: false,
+            render_highlight: true,
+            notes: "detected for L0 only; no Kotlin grammar; viewer uses Java grammar fallback",
         },
         cap(
             Language::Python,
@@ -70,55 +78,72 @@ pub fn language_capabilities() -> Vec<LanguageCapability> {
             true,
             "tree-sitter JavaScript; JSX is accepted by the grammar",
         ),
-        LanguageCapability {
-            id: "typescript",
-            name: "typescript",
-            extensions: &["ts", "mts", "cts", "tsx"],
-            l0_search: true,
-            l1_parse: true,
-            l1_xref: true,
-            l2_import: "external-scip",
-            render_highlight: true,
-            notes: "tree-sitter TSX grammar; .ts and .tsx share this parser",
-        },
+        cap(
+            Language::TypeScript,
+            &["ts", "mts", "cts"],
+            true,
+            "tree-sitter TypeScript grammar; angle-bracket type assertions are valid",
+        ),
+        cap(
+            Language::Tsx,
+            &["tsx"],
+            true,
+            "tree-sitter TSX grammar; JSX is valid, angle-bracket type assertions are not",
+        ),
         cap(Language::Rust, &["rs"], true, "tree-sitter Rust"),
-        text_only(Language::Go, &["go"], true, "detected for L0 only"),
+        text_only(Language::Go, &["go"], "detected for L0 only; no Go grammar"),
         text_only(
             Language::Shell,
             &["sh", "bash", "zsh", "fish"],
-            false,
             "detected for L0 only; no shell grammar",
         ),
-        text_only(
-            Language::Make,
-            &["mk", "Makefile", "Android.mk", "CMakeLists.txt"],
-            false,
-            "build files are text-only in L1",
-        ),
-        text_only(
-            Language::Blueprint,
-            &["bp", "Android.bp", "Blueprints"],
-            false,
-            "Android.bp is text-only in L1",
-        ),
-        text_only(
-            Language::Markdown,
-            &["md", "markdown"],
-            false,
-            "L0 text only",
-        ),
-        text_only(Language::Xml, &["xml", "xsd", "xsl"], false, "L0 text only"),
-        text_only(Language::Json, &["json", "jsonc"], false, "L0 text only"),
+        LanguageCapability {
+            id: "make",
+            name: "make",
+            extensions: &["mk"],
+            filenames: &[
+                "Makefile",
+                "makefile",
+                "GNUmakefile",
+                "Android.mk",
+                "CMakeLists.txt",
+            ],
+            l0_search: true,
+            l1_parse: false,
+            l1_xref: false,
+            l2_import: "external-scip",
+            l2_verified_producer: false,
+            render_highlight: false,
+            notes: "build files are text-only in L1",
+        },
+        LanguageCapability {
+            id: "blueprint",
+            name: "blueprint",
+            extensions: &["bp"],
+            filenames: &["Android.bp", "Blueprints"],
+            l0_search: true,
+            l1_parse: false,
+            l1_xref: false,
+            l2_import: "external-scip",
+            l2_verified_producer: false,
+            render_highlight: false,
+            notes: "Android.bp is text-only in L1",
+        },
+        text_only(Language::Markdown, &["md", "markdown"], "L0 text only"),
+        text_only(Language::Xml, &["xml", "xsd", "xsl"], "L0 text only"),
+        text_only(Language::Json, &["json", "jsonc"], "L0 text only"),
         LanguageCapability {
             id: "other",
             name: "other",
             extensions: &[],
-            l0_search: false,
+            filenames: &[],
+            l0_search: true,
             l1_parse: false,
             l1_xref: false,
-            l2_import: "none",
+            l2_import: "external-scip",
+            l2_verified_producer: false,
             render_highlight: false,
-            notes: "unknown extension; text search still depends on the file being indexed",
+            notes: "unknown extension; indexing still depends on size/encoding/exclude policy",
         },
     ]
 }
@@ -133,10 +158,12 @@ fn cap(
         id: lang.name(),
         name: lang.name(),
         extensions,
+        filenames: &[],
         l0_search: true,
         l1_parse: lang.is_parsed(),
         l1_xref: lang.is_parsed(),
         l2_import: "external-scip",
+        l2_verified_producer: false,
         render_highlight: highlight,
         notes,
     }
@@ -145,18 +172,19 @@ fn cap(
 fn text_only(
     lang: Language,
     extensions: &'static [&'static str],
-    highlight: bool,
     notes: &'static str,
 ) -> LanguageCapability {
     LanguageCapability {
         id: lang.name(),
         name: lang.name(),
         extensions,
+        filenames: &[],
         l0_search: true,
         l1_parse: false,
         l1_xref: false,
-        l2_import: "none",
-        render_highlight: highlight,
+        l2_import: "external-scip",
+        l2_verified_producer: false,
+        render_highlight: false,
         notes,
     }
 }
@@ -178,6 +206,30 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_match_the_actual_registry() {
+        let caps = language_capabilities();
+        for cap in &caps {
+            if cap.id == "other" || cap.id == "tsx" {
+                continue;
+            }
+            let lang = Language::from_name(cap.id).unwrap();
+            assert_eq!(cap.l1_parse, lang.is_parsed(), "{}", cap.id);
+        }
+        let ts = caps.iter().find(|c| c.id == "typescript").unwrap();
+        let tsx = caps.iter().find(|c| c.id == "tsx").unwrap();
+        assert!(ts.l1_parse && tsx.l1_parse);
+        assert!(ts.extensions.contains(&"ts") && !ts.extensions.contains(&"tsx"));
+        assert_eq!(tsx.extensions, &["tsx"]);
+        assert!(!caps.iter().any(|c| c.l2_verified_producer));
+        let other = caps.iter().find(|c| c.id == "other").unwrap();
+        assert!(other.l0_search);
+        let go = caps.iter().find(|c| c.id == "go").unwrap();
+        assert!(!go.render_highlight);
+        let make = caps.iter().find(|c| c.id == "make").unwrap();
+        assert!(make.filenames.contains(&"Android.mk"));
+    }
+
+    #[test]
     fn every_language_has_one_capability_row() {
         let caps = language_capabilities();
         for id in [
@@ -188,6 +240,7 @@ mod tests {
             "python",
             "javascript",
             "typescript",
+            "tsx",
             "rust",
             "go",
             "shell",

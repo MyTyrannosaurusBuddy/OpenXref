@@ -452,8 +452,11 @@ function langExt(lang: string | null): Extension {
     case 'python':
       return python()
     case 'javascript':
+      return javascript()
     case 'typescript':
-      return javascript({ typescript: lang === 'typescript' })
+      return javascript({ typescript: true })
+    case 'tsx':
+      return javascript({ typescript: true, jsx: true })
     case 'rust':
       return rust()
     default:
