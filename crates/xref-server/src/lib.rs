@@ -734,6 +734,9 @@ struct V1Include {
     target: String,
     quoted: Option<bool>,
     snapshot_id: Option<String>,
+    /// Not supported for this endpoint: include resolution currently merges
+    /// all evidence origins. Rejecting beats silently ignoring the filter.
+    origin: Option<String>,
 }
 
 async fn v1_include(
@@ -745,6 +748,12 @@ async fn v1_include(
 
 fn v1_include_in(searcher: &Searcher, p: V1Include) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    if p.origin.is_some() {
+        return Err(ApiError::bad_request(
+            "origin filtering is not supported for /api/v1/include: include resolution currently merges evidence origins"
+                .to_string(),
+        ));
+    }
     let meta = searcher
         .store()
         .file_by_path(&p.path)?

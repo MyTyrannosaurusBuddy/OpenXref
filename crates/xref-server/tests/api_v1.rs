@@ -51,15 +51,28 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
 }
 
 async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
+    let (status, _content_type, v) = get_with_content_type(app, uri).await;
+    (status, v)
+}
+
+async fn get_with_content_type(
+    app: &axum::Router,
+    uri: &str,
+) -> (StatusCode, Option<String>, Value) {
     let res = app
         .clone()
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = res.status();
+    let content_type = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (status, v)
+    (status, content_type, v)
 }
 
 #[tokio::test]
@@ -252,6 +265,103 @@ async fn malformed_query_parameters_use_the_json_error_envelope() {
     // Unknown non-semantic parameters stay forward-compatible.
     let (s, _) = get(&f.app, "/api/v1/search?q=needle&future=1").await;
     assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn query_parameter_contract_negatives_and_empty_last_pages() {
+    let f = fixture(&[("a.txt", "hello\nworld\n")]);
+
+    // Missing required fields, bad numeric syntax, overflow, negative values
+    // and duplicate known fields all use the typed JSON envelope.
+    for uri in [
+        "/api/v1/search?limit=1",
+        "/api/v1/search?q=x&limit=-1",
+        "/api/v1/search?q=x&offset=18446744073709551616",
+        "/api/v1/search?q=x&limit=1&limit=2",
+        "/api/v1/search?q=x&offset=1&offset=2",
+        "/api/v1/file?path=a.txt&start_line=-1",
+        "/api/v1/file?path=a.txt&end_line=18446744073709551616",
+        "/api/v1/file/symbols?limit=1",
+        "/api/v1/xref?path=a.txt&line=0&character=0&character=1",
+        "/api/v1/refs?symbol_id=abc",
+    ] {
+        let (s, content_type, v) = get_with_content_type(&f.app, uri).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{uri}: {v}");
+        assert_eq!(v["code"], "bad_request", "{uri}: {v}");
+        assert_eq!(v["retryable"], false, "{uri}: {v}");
+        assert!(
+            content_type
+                .as_deref()
+                .is_some_and(|t| t.starts_with("application/json")),
+            "{uri}: missing JSON content type {content_type:?}"
+        );
+    }
+
+    // Unknown files/symbols are explicit 404, not an empty 200.
+    for uri in [
+        "/api/v1/file?path=missing.txt",
+        "/api/v1/refs?symbol_id=987654321",
+    ] {
+        let (s, content_type, v) = get_with_content_type(&f.app, uri).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{uri}: {v}");
+        assert_eq!(v["code"], "not_found", "{uri}: {v}");
+        assert_eq!(v["retryable"], false, "{uri}: {v}");
+        assert!(
+            content_type
+                .as_deref()
+                .is_some_and(|t| t.starts_with("application/json")),
+            "{uri}: missing JSON content type {content_type:?}"
+        );
+    }
+
+    // start_line may equal the line count: that is a legal empty last page,
+    // not an error. Only start_line beyond EOF or end < start is rejected.
+    for uri in [
+        "/api/v1/file?path=a.txt&start_line=3",
+        "/api/v1/file?path=a.txt&start_line=3&end_line=3",
+    ] {
+        let (s, v) = get(&f.app, uri).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        assert_eq!(v["lines"].as_array().unwrap().len(), 0);
+        assert_eq!(v["total_lines"], 3);
+    }
+    let (s, v) = get(&f.app, "/api/v1/file?path=a.txt&start_line=30").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = get(&f.app, "/api/v1/file?path=a.txt&start_line=3&end_line=2").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.txt&start_line=3&end_line=3",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spans"].as_array().unwrap().len(), 0);
+    assert_eq!(v["includes"].as_array().unwrap().len(), 0);
+
+    // Known semantic filters that an endpoint does not implement are rejected
+    // even when the parameter type itself is valid.
+    for uri in [
+        "/api/v1/file/symbols?path=a.txt&origin=ctx-a",
+        "/api/v1/include?path=a.txt&target=x&origin=ctx-a",
+    ] {
+        let (s, v) = get(&f.app, uri).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{uri}: {v}");
+        assert!(
+            v["error"].as_str().unwrap().contains("origin"),
+            "{uri}: {v}"
+        );
+    }
+
+    // Unknown extension params remain ignored, and a success is JSON too.
+    let (s, content_type, v) =
+        get_with_content_type(&f.app, "/api/v1/search?q=hello&future=1&future=2").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        content_type
+            .as_deref()
+            .is_some_and(|t| t.starts_with("application/json")),
+        "missing JSON content type {content_type:?}"
+    );
 }
 
 #[tokio::test]
