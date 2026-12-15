@@ -62,6 +62,19 @@ const MAX_FILE_LINES: usize = 5_000;
 const DEFAULT_FILE_LINES: usize = 2_000;
 const MAX_SPANS: usize = 20_000;
 const MAX_TREE_DEPTH: usize = 3;
+/// Independent response-body budget. Store row/tuple budgets bound query
+/// work, but long paths/origins and JSON field names still require a byte cap.
+/// The first item is always returned (with its evidence trimmed to fit), so a
+/// pathological single occurrence cannot make the endpoint unusable.
+const MAX_REFS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REF_ITEM_BYTES: usize = 256 * 1024;
+const MAX_SPANS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+fn json_size(value: &Value) -> usize {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX)
+}
 /// Upper bound on concurrently executing blocking workers.
 const MAX_WORKERS: usize = 64;
 
@@ -655,69 +668,98 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         p.origin.as_deref(),
         span_cap,
     )?;
-    let includes: Vec<Value> = searcher
+    let raw_includes = searcher
         .store()
-        .includes_in_file(meta.id, start as u32, want_end as u32)?
-        .into_iter()
-        .filter_map(|inc| {
-            let line_text = lines.get(inc.line.saturating_sub(1) as usize)?;
-            // Format 18 records the exact target column. If it does not point
-            // at the target, skip the decoration instead of `find`-ing the
-            // first arbitrary textual match.
-            let recorded = inc.col.saturating_sub(1) as usize;
-            let byte = match line_text.get(recorded..) {
-                Some(rest) if rest.starts_with(&inc.target) => recorded,
-                _ => return None,
-            };
-            let sc = line_text[..byte].encode_utf16().count() as u32;
-            let ec = sc + inc.target.encode_utf16().count() as u32;
-            Some(json!({
-                "start_line": inc.line.saturating_sub(1),
-                "start_character": sc,
-                "end_line": inc.line.saturating_sub(1),
-                "end_character": ec,
-                "target": inc.target,
-                "quoted": inc.quoted,
-            }))
-        })
-        .collect();
+        .includes_in_file(meta.id, start as u32, want_end as u32)?;
+    let raw_includes_len = raw_includes.len();
     let index = Utf16LineIndex::new(&content);
-    let spans: Vec<Value> = page
-        .spans
-        .iter()
-        .map(|s| {
-            let (sl, sc) = index.position(s.start_byte as usize);
-            let (el, ec) = index.position(s.end_byte as usize);
-            json!({
-                "start_line": sl,
-                "start_character": sc,
-                "end_line": el,
-                "end_character": ec,
-                "name": s.name,
-                "kind": s.kind,
-                "role": s.role,
-                "status": s.status,
-                "symbol_id": s.symbol_id,
-                "candidate_count": s.candidate_count,
-                "candidate_count_raw": s.candidate_count_raw,
-                "origins": s.origins,
-                "scheme": s.scheme,
-                "confidence": s.confidence.as_deref().map(current_confidence),
-                "confidence_scope": s.confidence.as_deref().map(confidence_scope),
-                "incomplete": s.incomplete,
-                "partial_reason": s.partial_reason,
-                "primary_is_final": s.partial_reason.is_none(),
-                "candidates_truncated": s.candidates_truncated,
-            })
-        })
-        .collect();
+    let mut response_bytes = 0usize;
+    let mut byte_budget_hit = false;
+    let mut includes: Vec<Value> = Vec::new();
+    for inc in raw_includes {
+        let Some(line_text) = lines.get(inc.line.saturating_sub(1) as usize) else {
+            continue;
+        };
+        // Format 18 records the exact target column. If it does not point
+        // at the target, skip the decoration instead of `find`-ing the
+        // first arbitrary textual match.
+        let recorded = inc.col.saturating_sub(1) as usize;
+        let byte = match line_text.get(recorded..) {
+            Some(rest) if rest.starts_with(&inc.target) => recorded,
+            _ => continue,
+        };
+        let sc = line_text[..byte].encode_utf16().count() as u32;
+        let ec = sc + inc.target.encode_utf16().count() as u32;
+        let value = json!({
+            "start_line": inc.line.saturating_sub(1),
+            "start_character": sc,
+            "end_line": inc.line.saturating_sub(1),
+            "end_character": ec,
+            "target": inc.target,
+            "quoted": inc.quoted,
+        });
+        let size = json_size(&value);
+        if !includes.is_empty() && response_bytes.saturating_add(size) > MAX_SPANS_RESPONSE_BYTES {
+            byte_budget_hit = true;
+            break;
+        }
+        response_bytes = response_bytes.saturating_add(size);
+        includes.push(value);
+    }
+    let mut spans: Vec<Value> = Vec::new();
+    for s in &page.spans {
+        if byte_budget_hit {
+            break;
+        }
+        let (sl, sc) = index.position(s.start_byte as usize);
+        let (el, ec) = index.position(s.end_byte as usize);
+        let value = json!({
+            "start_line": sl,
+            "start_character": sc,
+            "end_line": el,
+            "end_character": ec,
+            "name": s.name,
+            "kind": s.kind,
+            "role": s.role,
+            "status": s.status,
+            "symbol_id": s.symbol_id,
+            "candidate_count": s.candidate_count,
+            "candidate_count_raw": s.candidate_count_raw,
+            "origins": s.origins,
+            "scheme": s.scheme,
+            "confidence": s.confidence.as_deref().map(current_confidence),
+            "confidence_scope": s.confidence.as_deref().map(confidence_scope),
+            "incomplete": s.incomplete,
+            "partial_reason": s.partial_reason,
+            "primary_is_final": s.partial_reason.is_none(),
+            "candidates_truncated": s.candidates_truncated,
+        });
+        let size = json_size(&value);
+        if !spans.is_empty() && response_bytes.saturating_add(size) > MAX_SPANS_RESPONSE_BYTES {
+            byte_budget_hit = true;
+            break;
+        }
+        response_bytes = response_bytes.saturating_add(size);
+        spans.push(value);
+    }
+    let includes_truncated = includes.len() < raw_includes_len;
+    let truncated = page.truncated || byte_budget_hit || spans.len() < page.spans.len();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "path": p.path,
         "start_line": start,
         "end_line": want_end,
-        "complete": !page.truncated,
-        "truncated": page.truncated,
+        "complete": !truncated,
+        "truncated": truncated,
+        "response_bytes": response_bytes,
+        "partial_reason": if byte_budget_hit {
+            json!("response byte budget reached; reduce the line range or cap")
+        } else if page.truncated {
+            json!("span cap or evidence row budget reached; narrow the range or cap")
+        } else {
+            Value::Null
+        },
+        "includes_truncated": includes_truncated,
         "spans": spans,
         "includes": includes,
     })))
@@ -872,23 +914,29 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
         // target's evidence origins: never gate them on t.location.
         let evidence_origins: HashSet<String> = t.origins.iter().cloned().collect();
         let mut definitions: Vec<Value> = Vec::new();
+        let mut locations: Vec<Value> = Vec::new();
         if !evidence_origins.is_empty() {
-            for d in searcher
+            for l in searcher
                 .store()
-                .definitions_for_symbol_in_origins(t.symbol_id, Some(&evidence_origins))?
+                .locations_for_symbol_in_origins(t.symbol_id, Some(&evidence_origins))?
             {
-                let text = file_text(searcher, &mut cache, &d.path)?;
-                let (sl, sc) = byte_to_utf16_position(text, d.start_byte as usize);
-                let (el, ec) = byte_to_utf16_position(text, d.end_byte as usize);
-                definitions.push(json!({
-                    "path": d.path,
-                    "start_byte": d.start_byte, "end_byte": d.end_byte,
+                let text = file_text(searcher, &mut cache, &l.path)?;
+                let (sl, sc) = byte_to_utf16_position(text, l.start_byte as usize);
+                let (el, ec) = byte_to_utf16_position(text, l.end_byte as usize);
+                let value = json!({
+                    "path": l.path,
+                    "start_byte": l.start_byte, "end_byte": l.end_byte,
                     "start_line": sl, "start_character": sc,
                     "end_line": el, "end_character": ec,
-                    "origins": d.origins,
-                    "confidence": current_confidence(&d.confidence),
-                    "confidence_scope": confidence_scope(&d.confidence),
-                }));
+                    "role": l.role,
+                    "origins": l.origins,
+                    "confidence": current_confidence(&l.confidence),
+                    "confidence_scope": confidence_scope(&l.confidence),
+                });
+                locations.push(value.clone());
+                if l.role == "definition" {
+                    definitions.push(value);
+                }
             }
         }
         let definition = if definitions.len() == 1 {
@@ -905,6 +953,7 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
             "location": location,
             "definition": definition,
             "definitions": definitions,
+            "locations": locations,
             "via": t.via,
             "origins": t.origins,
         }));
@@ -1179,11 +1228,14 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
     };
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut references: Vec<Value> = Vec::new();
-    for r in page.iter().take(limit) {
+    let mut response_bytes = 0usize;
+    let mut byte_budget_hit = false;
+    let mut item_budget_hit = false;
+    for r in page.locations.iter().take(limit) {
         let text = file_text(searcher, &mut cache, &r.path)?;
         let (sl, sc) = byte_to_utf16_position(text, r.start_byte as usize);
         let (el, ec) = byte_to_utf16_position(text, r.end_byte as usize);
-        references.push(json!({
+        let mut value = json!({
             "path": r.path, "kind": r.kind, "status": r.status,
             "relation": r.relation,
             "target_symbol_id": r.target_symbol_id,
@@ -1210,13 +1262,43 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
             "confidence_scope": r.confidence.as_deref().map(confidence_scope),
             "start_byte": r.start_byte, "end_byte": r.end_byte,
             "start_line": sl, "start_character": sc, "end_line": el, "end_character": ec,
-        }));
+        });
+        // Keep every occurrence's scalar/identity fields, but bound the
+        // evidence array itself before deciding whether the next occurrence
+        // fits in the response budget.
+        if json_size(&value) > MAX_REF_ITEM_BYTES {
+            loop {
+                let size = json_size(&value);
+                if size <= MAX_REF_ITEM_BYTES {
+                    break;
+                }
+                let len = value["evidence"]
+                    .as_array()
+                    .map(|evidence| evidence.len())
+                    .unwrap_or(0);
+                if len <= 1 {
+                    break;
+                }
+                value["evidence"].as_array_mut().unwrap().pop();
+            }
+            value["evidence_partial"] = json!(true);
+            value["primary_is_final"] = json!(false);
+            value["partial_reason"] =
+                json!("response item byte budget reached; evidence is a bounded prefix");
+            item_budget_hit = true;
+        }
+        let size = json_size(&value);
+        if !references.is_empty() && response_bytes.saturating_add(size) > MAX_REFS_RESPONSE_BYTES {
+            byte_budget_hit = true;
+            break;
+        }
+        response_bytes = response_bytes.saturating_add(size);
+        references.push(value);
     }
-    let complete = page.len() <= limit;
-    let next_cursor = if complete {
-        Value::Null
-    } else {
-        let last = &page[limit - 1];
+    let pagination_complete = page.locations.len() <= limit && !page.budget_reached;
+    let complete = pagination_complete && !byte_budget_hit;
+    let next_cursor = if !complete && !references.is_empty() {
+        let last = &page.locations[references.len() - 1];
         json!(encode_refs_cursor(&RefsCursorPayload {
             v: 1,
             snapshot_id: searcher.snapshot_id().to_string(),
@@ -1226,7 +1308,13 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
             start_byte: last.start_byte,
             end_byte: last.end_byte,
         }))
+    } else {
+        Value::Null
     };
+    let evidence_budget_reached = page.budget_reached
+        || byte_budget_hit
+        || item_budget_hit
+        || references.iter().any(|r| r["evidence_partial"] == true);
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "requested_symbol_id": p.symbol_id,
@@ -1238,6 +1326,15 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
             next_page(offset, references.len(), !complete)
         },
         "complete": complete,
+        "evidence_budget_reached": evidence_budget_reached,
+        "response_bytes": response_bytes,
+        "partial_reason": if byte_budget_hit {
+            json!("response byte budget reached; continue with next_cursor")
+        } else if page.budget_reached {
+            json!("request evidence budget reached; continue with next_cursor")
+        } else {
+            Value::Null
+        },
     })))
 }
 

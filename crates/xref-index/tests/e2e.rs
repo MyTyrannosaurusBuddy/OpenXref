@@ -4138,7 +4138,7 @@ fn uncovered_origin_refs_keep_navigable_l1_identity() {
         "one L2 ref in a.c, one L1 ref in b.c"
     );
     assert_eq!(refs_from_scip.len(), refs_from_l1.len());
-    for r in &refs_from_scip {
+    for r in refs_from_scip.iter() {
         match r.path.as_str() {
             "a.c" => assert_eq!(r.confidence.as_deref(), Some("exact")),
             "b.c" => assert_eq!(r.confidence.as_deref(), Some("heuristic")),

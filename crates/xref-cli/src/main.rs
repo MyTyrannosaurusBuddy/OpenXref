@@ -268,7 +268,7 @@ fn main() -> Result<()> {
                 let page = s.store().refs_for_symbol_page(primary, 51, 0)?;
                 println!("primary: {primary}");
                 let more = page.len() > 50;
-                let shown: Vec<_> = page.into_iter().take(50).collect();
+                let shown: Vec<_> = page.locations.into_iter().take(50).collect();
                 println!(
                     "references: {}{}",
                     shown.len(),

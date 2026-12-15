@@ -59,6 +59,12 @@ async fn get_with_content_type(
     app: &axum::Router,
     uri: &str,
 ) -> (StatusCode, Option<String>, Value) {
+    let (status, bytes, content_type) = get_raw(app, uri).await;
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, content_type, v)
+}
+
+async fn get_raw(app: &axum::Router, uri: &str) -> (StatusCode, Vec<u8>, Option<String>) {
     let res = app
         .clone()
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -70,9 +76,8 @@ async fn get_with_content_type(
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (status, content_type, v)
+    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, bytes, content_type)
 }
 
 #[tokio::test]
@@ -1175,6 +1180,198 @@ async fn refs_expose_partial_evidence_for_dense_untargeted_rows() {
 }
 
 #[tokio::test]
+async fn refs_response_byte_budget_preserves_continuation() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let long_origin = "o".repeat(2048);
+    let a = {
+        let conn = rusqlite::Connection::open(index_db_path(idx.path())).unwrap();
+        let fid: i64 = conn
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        let a: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='a' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<1900)
+             INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence)
+             SELECT 'scip','ev-'||x,NULL,'c','ev'||x,'function','scip:test','heuristic' FROM n",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<99)
+             INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                              name,kind,resolution_status,origin)
+             SELECT ?1, x*10, x*10+1, x+1, 1, x+1, 2,
+                    'a', 'function', 'resolved', ?2 FROM n",
+            rusqlite::params![fid, long_origin],
+        )
+        .unwrap();
+        // Every occurrence has 20 evidence tuples: the requested symbol plus
+        // 19 unrelated targets. With a 2 KiB origin each occurrence is about
+        // 44 KiB of JSON, so the page byte budget must split the 100 rows.
+        conn.execute(
+            "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+             SELECT r.id, ?1, 0, 'l1', 'heuristic'
+             FROM refs r WHERE r.name='a' AND r.origin=?2",
+            rusqlite::params![a, long_origin],
+        )
+        .unwrap();
+        conn.execute(
+            "WITH t AS (
+               SELECT r.id AS rid, s.id AS sid,
+                      ROW_NUMBER() OVER (PARTITION BY r.id ORDER BY s.id) AS rn
+               FROM refs r
+               JOIN symbols s ON s.scheme='scip' AND s.key LIKE 'ev-%'
+               WHERE r.name='a' AND r.origin=?1
+             )
+             INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+             SELECT rid, sid, 1, 'l1', 'heuristic' FROM t WHERE rn<=19",
+            rusqlite::params![long_origin],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO ref_occurrence_keys(
+                 symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col)
+             SELECT ?1, r.file_id, f.path, r.start_byte, r.end_byte,
+                    r.line, r.col, r.end_line, r.end_col
+             FROM refs r JOIN files f ON f.id=r.file_id
+             WHERE r.name='a' AND r.origin=?2",
+            rusqlite::params![a, long_origin],
+        )
+        .unwrap();
+        a
+    };
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+
+    let mut cursor: Option<String> = None;
+    let mut seen: std::collections::HashSet<(String, i64, i64)> = Default::default();
+    let mut pages = 0usize;
+    let mut first_page = true;
+    loop {
+        let uri = match &cursor {
+            Some(c) => format!("/api/v1/refs?symbol_id={a}&limit=100&cursor={c}"),
+            None => format!("/api/v1/refs?symbol_id={a}&limit=100"),
+        };
+        let (status, bytes, _) = get_raw(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            bytes.len() <= 2 * 1024 * 1024 + 64 * 1024,
+            "response body exceeded budget: {} bytes",
+            bytes.len()
+        );
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            v["response_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024,
+            "serialized item budget: {v}"
+        );
+        let references = v["references"].as_array().unwrap();
+        assert!(!references.is_empty(), "page must make progress: {v}");
+        for reference in references {
+            assert_eq!(reference["evidence"].as_array().unwrap().len(), 20);
+            let key = (
+                reference["path"].as_str().unwrap().to_string(),
+                reference["start_byte"].as_i64().unwrap(),
+                reference["end_byte"].as_i64().unwrap(),
+            );
+            assert!(seen.insert(key), "duplicate occurrence across pages: {v}");
+        }
+        pages += 1;
+        if first_page {
+            assert_eq!(v["complete"], false, "{v}");
+            assert_eq!(v["evidence_budget_reached"], true, "{v}");
+            assert!(v["next_cursor"].is_string(), "{v}");
+            assert!(v["partial_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("response byte budget")));
+            eprintln!(
+                "refs byte budget first page: refs={} item_bytes={} raw_bytes={}",
+                references.len(),
+                v["response_bytes"],
+                bytes.len()
+            );
+            first_page = false;
+        }
+        if v["complete"] == true {
+            break;
+        }
+        cursor = v["next_cursor"].as_str().map(str::to_owned);
+        assert!(
+            cursor.is_some(),
+            "incomplete page without continuation: {v}"
+        );
+    }
+    assert_eq!(seen.len(), 100, "continuation must not lose occurrences");
+    assert!(pages >= 2, "byte budget should require more than one page");
+    eprintln!(
+        "refs byte budget traversal: pages={pages} occurrences={}",
+        seen.len()
+    );
+}
+
+#[tokio::test]
+async fn spans_response_byte_budget_is_bounded() {
+    // The line window is capped at 5000. Insert one long-named reference per
+    // line so the response body must be trimmed even though the span count is
+    // below MAX_SPANS.
+    let content = ";\n".repeat(5_000);
+    let f = fixture(&[("a.c", &content)]);
+    let long_name = "n".repeat(600);
+    {
+        let conn = rusqlite::Connection::open(index_db_path(f._idx.path())).unwrap();
+        let fid: i64 = conn
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<4999)
+             INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                              name,kind,resolution_status,origin)
+             SELECT ?1, x*2, x*2+1, x+1, 1, x+1, 2,
+                    ?2, 'function', 'unresolved', 'l1' FROM n",
+            rusqlite::params![fid, long_name],
+        )
+        .unwrap();
+    }
+    let (status, bytes, content_type) = get_raw(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=5000&cap=20000",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(content_type
+        .as_deref()
+        .is_some_and(|t| t.starts_with("application/json")));
+    assert!(
+        bytes.len() <= 2 * 1024 * 1024 + 64 * 1024,
+        "spans response exceeded budget: {} bytes",
+        bytes.len()
+    );
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["complete"], false, "{v}");
+    assert_eq!(v["truncated"], true, "{v}");
+    assert!(
+        v["response_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024,
+        "{v}"
+    );
+    assert!(v["spans"].as_array().unwrap().len() < 5_000, "{v}");
+    assert!(v["partial_reason"].is_string(), "{v}");
+    eprintln!(
+        "spans byte budget: spans={} item_bytes={} raw_bytes={}",
+        v["spans"].as_array().unwrap().len(),
+        v["response_bytes"],
+        bytes.len()
+    );
+}
+
+#[tokio::test]
 async fn xref_spans_are_windowed_and_typed() {
     let f = fixture(&[(
         "a.c",
@@ -1456,6 +1653,16 @@ async fn click_declaration_exposes_the_real_definition() {
     assert_eq!(v["primary_symbol_id"], v["refs_for"]);
     assert_eq!(v["targets"][0]["definition"]["path"], "a.c");
     assert_eq!(v["targets"][0]["definition"]["start_line"], 1);
+    // A C prototype and its source definition share one symbol id; both must
+    // be visible instead of only the primary navigation target.
+    let locations = v["targets"][0]["locations"].as_array().unwrap();
+    assert_eq!(locations.len(), 2, "body: {v}");
+    assert!(locations
+        .iter()
+        .any(|l| l["path"] == "a.h" && l["role"] == "declaration"));
+    assert!(locations
+        .iter()
+        .any(|l| l["path"] == "a.c" && l["role"] == "definition"));
 }
 
 #[tokio::test]

@@ -80,6 +80,11 @@ interface TargetLocation {
   start_character: number
   end_line: number
   end_character: number
+  /** definition / declaration / location when returned by /api/v1/xref. */
+  role?: string
+  origins?: string[]
+  confidence?: string
+  confidence_scope?: string
 }
 interface Target {
   symbol_id: number
@@ -95,6 +100,8 @@ interface Target {
   definition: TargetLocation | null
   /** All definitions compatible with the target's evidence origins. */
   definitions?: TargetLocation[]
+  /** All declarations and definitions for this identity, from the API. */
+  locations?: TargetLocation[]
   /** Set when an L1 target was promoted to its proven SCIP alias. */
   via?: string | null
   /** Contexts supporting this target (ref origins / definition origins). */
@@ -1471,27 +1478,128 @@ async function showXref(
   }
 }
 
-function renderDefinitionHead(target: Target, title: string, detail: number) {
+/** All known locations for one target, including declarations. Older mocks
+ * only provide `definition`/`definitions`; fall back to those without
+ * duplicating the current location. */
+function targetLocations(target: Target): TargetLocation[] {
+  const out: TargetLocation[] = []
+  const seen = new Set<string>()
+  const add = (loc: TargetLocation | null | undefined, role: string) => {
+    if (!loc) return
+    const key = [
+      loc.path,
+      loc.start_line,
+      loc.start_character,
+      loc.end_line,
+      loc.end_character,
+    ].join('\n')
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push({ ...loc, role: loc.role ?? role })
+  }
+  for (const loc of target.locations ?? []) add(loc, 'location')
+  for (const loc of target.definitions ?? []) add(loc, 'definition')
+  add(target.definition, 'definition')
+  add(target.location, target.role)
+  return out
+}
+
+function locationKey(loc: TargetLocation): string {
+  return [
+    loc.path,
+    loc.start_line,
+    loc.start_character,
+    loc.end_line,
+    loc.end_character,
+  ].join('\n')
+}
+
+function renderLocationHead(
+  target: Target,
+  loc: TargetLocation,
+  title: string,
+  detail: number,
+) {
   xrefEl.replaceChildren()
   xrefEl.scrollTop = 0
   const head = el('div', 'xref-def')
   const status = el('div', 'xref-status status-resolved')
   status.textContent =
-    `RESOLVED · ${target.role}` +
+    `RESOLVED · ${loc.role ?? target.role}` +
     (target.confidence === 'exact' ? ' · exact' : ' · heuristic')
   head.appendChild(status)
   head.appendChild(el('div', 'xref-name', title || `${target.kind} ${target.name}`))
-  const location = target.definition
-  if (location) {
-    const loc = el(
-      'button',
-      'xref-loc',
-      `${location.path}:${location.start_line + 1}:${location.start_character + 1}`,
+  const current = el(
+    'button',
+    'xref-loc',
+    `${loc.path}:${loc.start_line + 1}:${loc.start_character + 1}`,
+  )
+  current.onclick = () => void navigateToLocation(target, loc, title, detail)
+  head.appendChild(current)
+
+  const currentKey = locationKey(loc)
+  const others = targetLocations(target).filter(
+    (candidate) => locationKey(candidate) !== currentKey,
+  )
+  if (others.length > 0) {
+    head.appendChild(
+      el('div', 'xref-target-loc', `All locations (${others.length + 1})`),
     )
-    loc.onclick = () => void navigateToTarget(target, title, detail)
-    head.appendChild(loc)
+    for (const other of others) {
+      const button = el('button', 'xref-target xref-location')
+      button.append(
+        el('span', 'xref-name', other.path),
+        el(
+          'span',
+          'xref-target-loc',
+          `${other.start_line + 1}:${other.start_character + 1} · ${other.role ?? 'location'}`,
+        ),
+      )
+      button.onclick = () => {
+        void navigateToLocation(
+          { ...target, role: other.role ?? target.role },
+          other,
+          title,
+          detail,
+        )
+      }
+      head.appendChild(button)
+    }
   }
   xrefEl.appendChild(head)
+}
+
+async function navigateToLocation(
+  target: Target,
+  loc: TargetLocation,
+  title: string,
+  detail: number,
+) {
+  if (detail !== detailEpoch) return
+  if (currentPath === loc.path && inCommittedWindow(loc.path, loc.start_line)) {
+    if (!selectCommitted(loc.path, loc.start_line, loc.start_character)) return
+    clearXref()
+    renderLocationHead(target, loc, title, detail)
+    void loadRefs(target.symbol_id, title, detail)
+    return
+  }
+  const opened = await openFile(loc.path, loc.start_line, undefined, {
+    recordChar: loc.start_character,
+  })
+  if (opened.status !== 'committed') return
+  if (
+    currentPath !== loc.path ||
+    opened.fileEpoch !== viewEpoch ||
+    opened.detailEpoch !== detailEpoch
+  ) {
+    return
+  }
+  renderLocationHead(target, loc, title, opened.detailEpoch)
+  void loadRefs(target.symbol_id, title, opened.detailEpoch)
+}
+
+function renderDefinitionHead(target: Target, title: string, detail: number) {
+  if (target.definition) renderLocationHead(target, target.definition, title, detail)
 }
 
 function renderDefinitionChoices(target: Target, title: string, detail: number) {
@@ -1514,7 +1622,7 @@ function renderDefinitionChoices(target: Target, title: string, detail: number) 
       ),
     )
     button.onclick = () => {
-      void navigateToTarget({ ...target, definition }, title, detail)
+      void navigateToLocation(target, definition, title, detail)
     }
     head.appendChild(button)
   }
@@ -1522,47 +1630,18 @@ function renderDefinitionChoices(target: Target, title: string, detail: number) 
 }
 
 function renderDeclarationHead(target: Target, title: string, detail: number) {
-  xrefEl.replaceChildren()
-  xrefEl.scrollTop = 0
-  const head = el('div', 'xref-def')
-  const status = el('div', 'xref-status status-resolved')
-  status.textContent = 'RESOLVED · declaration'
-  head.appendChild(status)
-  head.appendChild(el('div', 'xref-name', title || `${target.kind} ${target.name}`))
-  const location = target.location
-  if (location) {
-    const loc = el(
-      'button',
-      'xref-loc',
-      `${location.path}:${location.start_line + 1}:${location.start_character + 1}`,
-    )
-    loc.onclick = () => void navigateToDeclaration(target, title, detail)
-    head.appendChild(loc)
-  }
-  xrefEl.appendChild(head)
+  if (target.location) renderLocationHead(target, target.location, title, detail)
 }
 
 async function navigateToDeclaration(target: Target, title: string, detail: number) {
   const loc = target.location
   if (detail !== detailEpoch || !loc) return
-  if (selectCommitted(loc.path, loc.start_line, loc.start_character)) {
-    renderDeclarationHead(target, title, detail)
-    void loadRefs(target.symbol_id, title, detail)
-    return
-  }
-  const opened = await openFile(loc.path, loc.start_line, undefined, {
-    recordChar: loc.start_character,
-  })
-  if (opened.status !== 'committed') return
-  if (
-    currentPath !== loc.path ||
-    opened.fileEpoch !== viewEpoch ||
-    opened.detailEpoch !== detailEpoch
-  ) {
-    return
-  }
-  renderDeclarationHead(target, title, opened.detailEpoch)
-  void loadRefs(target.symbol_id, title, opened.detailEpoch)
+  await navigateToLocation(
+    { ...target, role: 'declaration' },
+    { ...loc, role: loc.role ?? 'declaration' },
+    title,
+    detail,
+  )
 }
 
 function inCommittedWindow(path: string, line0: number): boolean {
@@ -1593,27 +1672,7 @@ async function navigateToTarget(target: Target, title: string, detail: number) {
     }
     return
   }
-  const loc = target.definition
-  if (currentPath === loc.path && inCommittedWindow(loc.path, loc.start_line)) {
-    if (!selectCommitted(loc.path, loc.start_line, loc.start_character)) return
-    clearXref()
-    renderDefinitionHead(target, title, detail)
-    void loadRefs(target.symbol_id, title, detail)
-    return
-  }
-  const opened = await openFile(loc.path, loc.start_line, undefined, {
-    recordChar: loc.start_character,
-  })
-  if (opened.status !== 'committed') return
-  if (
-    currentPath !== loc.path ||
-    opened.fileEpoch !== viewEpoch ||
-    opened.detailEpoch !== detailEpoch
-  ) {
-    return
-  }
-  renderDefinitionHead(target, title, opened.detailEpoch)
-  void loadRefs(target.symbol_id, title, opened.detailEpoch)
+  await navigateToLocation(target, target.definition, title, detail)
 }
 
 function renderXref(res: XrefResponse, detail: number) {

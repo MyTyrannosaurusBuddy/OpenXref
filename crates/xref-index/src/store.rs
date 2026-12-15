@@ -28,6 +28,23 @@ pub fn alias_conflict_count() -> u64 {
     ALIAS_CONFLICTS.load(Ordering::Relaxed)
 }
 
+/// Hard page cap independent of the HTTP clamp. Store callers cannot ask for
+/// an unbounded span window.
+pub const SPANS_PAGE_CAP_MAX: usize = 20_000;
+/// Hard row budget for span evidence in one page. This bounds the join before
+/// response serialization; individual spans beyond the budget are marked
+/// incomplete with a reason instead of silently dropping ranges.
+pub const SPANS_PAGE_EVIDENCE_ROW_BUDGET: usize = 16_384;
+/// Hard aggregate ref/target evidence tuple budget for one refs page. The
+/// per-occurrence caps alone (1024 ref rows x 512 targets) could otherwise
+/// multiply by the page limit (1000).
+pub const REFS_PAGE_EVIDENCE_BUDGET: usize = 4_096;
+/// Store-level page bounds. The HTTP layer applies the same limits, but direct
+/// library callers must not be able to overflow a cast or request an unbounded
+/// scan.
+pub const REFS_PAGE_LIMIT_MAX: usize = 1_000;
+pub const REFS_PAGE_OFFSET_MAX: usize = 10_000;
+
 /// Must remain index-driven from `ref_targets(symbol_id)`: only after a rare
 /// requested/alias target selects occurrence keys do we expand complete
 /// evidence. `tests::refs_page_selection_uses_reverse_index` pins the plan.
@@ -48,6 +65,23 @@ pub struct RefOccurrenceCursor {
     pub path: String,
     pub start_byte: u32,
     pub end_byte: u32,
+}
+
+/// One bounded page of reference occurrences. `budget_reached` is true when
+/// the aggregate evidence budget stopped occurrence enumeration before the
+/// page limit; callers must not report that page as complete.
+#[derive(Debug)]
+pub struct RefsPage {
+    pub locations: Vec<XrefLocation>,
+    pub budget_reached: bool,
+}
+
+impl std::ops::Deref for RefsPage {
+    type Target = Vec<XrefLocation>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.locations
+    }
 }
 
 const REFS_PAGE_KEYS_SQL: &str = "SELECT r.file_id, r.start_byte, r.end_byte,
@@ -1259,6 +1293,9 @@ impl Store {
         origin: Option<&str>,
         cap: usize,
     ) -> Result<SpanPage> {
+        // Direct Store callers get the same hard window as HTTP: cap is not
+        // allowed to overflow the SQL LIMIT cast or remove the row budget.
+        let cap = cap.min(SPANS_PAGE_CAP_MAX);
         if end_line <= start_line || cap == 0 {
             return Ok(SpanPage {
                 spans: Vec::new(),
@@ -1276,9 +1313,13 @@ impl Store {
         let raw_limit = cap.saturating_add(1) as i64;
         // Page selection is by distinct byte range, not by raw join row. Each
         // selected range then contributes its complete visible evidence; a
-        // separate generous row budget prevents an unbounded join and is
-        // reported as partial evidence instead of a silent cut.
-        let evidence_limit = cap.saturating_add(1).saturating_mul(64).max(4096) as i64;
+        // separate hard row budget prevents an unbounded join and is reported
+        // as partial evidence instead of a silent cut. The old 64*(cap+1)
+        // formula allowed ~1.28M rows for cap=20k.
+        let evidence_limit = cap
+            .saturating_add(1)
+            .saturating_mul(64)
+            .clamp(4_096, SPANS_PAGE_EVIDENCE_ROW_BUDGET) as i64;
         let evidence_query_limit = evidence_limit.saturating_add(1);
 
         let mut defs: BTreeMap<(u32, u32), DefAgg> = BTreeMap::new();
@@ -1970,19 +2011,45 @@ impl Store {
     /// restricted to an effective evidence-origin set. Origin filtering is
     /// applied BEFORE location dedup so an origin-specific query cannot lose
     /// a valid definition to another origin's earlier row.
+    /// All real definition locations for one logical identity. The API must
+    /// not silently choose the first location when multiple origins disagree.
+    /// Origin filtering is applied BEFORE location dedup so an
+    /// origin-specific query cannot lose a valid definition to another
+    /// origin's earlier row.
     pub fn definitions_for_symbol_in_origins(
         &self,
         symbol_id: i64,
         origins: Option<&HashSet<String>>,
     ) -> Result<Vec<DefinitionLoc>> {
+        self.symbol_locations_in_origins(symbol_id, origins, Some("definition"))
+    }
+
+    /// Every declaration/definition location for one logical identity under
+    /// the effective evidence origins. A C header prototype and its `.c`
+    /// definition share one symbol id, so callers must be able to show both.
+    pub fn locations_for_symbol_in_origins(
+        &self,
+        symbol_id: i64,
+        origins: Option<&HashSet<String>>,
+    ) -> Result<Vec<DefinitionLoc>> {
+        self.symbol_locations_in_origins(symbol_id, origins, None)
+    }
+
+    fn symbol_locations_in_origins(
+        &self,
+        symbol_id: i64,
+        origins: Option<&HashSet<String>>,
+        role: Option<&str>,
+    ) -> Result<Vec<DefinitionLoc>> {
         let mut stmt = self.conn.prepare(
             "SELECT f.path, l.line, l.col, l.end_line, l.end_col,
-                    l.start_byte, l.end_byte, l.origin, l.confidence
+                    l.start_byte, l.end_byte, l.origin, l.confidence, l.role
              FROM symbol_locations l JOIN files f ON f.id=l.file_id
-             WHERE l.symbol_id=?1 AND l.role='definition'
-             ORDER BY l.start_byte, l.id",
+             WHERE l.symbol_id=?1 AND (?2 IS NULL OR l.role=?2)
+             ORDER BY CASE l.role WHEN 'definition' THEN 0 ELSE 1 END,
+                      f.path, l.start_byte, l.end_byte, l.id",
         )?;
-        let rows = stmt.query_map(params![symbol_id], |r| {
+        let rows = stmt.query_map(params![symbol_id, role], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, u32>(1)?,
@@ -1993,19 +2060,30 @@ impl Store {
                 r.get::<_, u32>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
             ))
         })?;
         let mut out: Vec<DefinitionLoc> = Vec::new();
-        let mut by_key: HashMap<(String, u32, u32), usize> = HashMap::new();
+        let mut by_key: HashMap<(String, String, u32, u32), usize> = HashMap::new();
         for row in rows {
-            let (path, line, col, end_line, end_col, start_byte, end_byte, origin, confidence) =
-                row?;
+            let (
+                path,
+                line,
+                col,
+                end_line,
+                end_col,
+                start_byte,
+                end_byte,
+                origin,
+                confidence,
+                role,
+            ) = row?;
             if let Some(allowed) = origins {
                 if !allowed.contains(&origin) {
                     continue;
                 }
             }
-            let key = (path.clone(), start_byte, end_byte);
+            let key = (path.clone(), role.clone(), start_byte, end_byte);
             if let Some(&i) = by_key.get(&key) {
                 if !out[i].origins.contains(&origin) {
                     out[i].origins.push(origin);
@@ -2026,6 +2104,7 @@ impl Store {
                 end_byte,
                 origins: vec![origin],
                 confidence,
+                role,
             });
         }
         for loc in &mut out {
@@ -2685,7 +2764,9 @@ impl Store {
     }
 
     pub fn refs_for_symbol(&self, symbol_id: i64) -> Result<Vec<XrefLocation>> {
-        self.refs_for_symbol_query(symbol_id, None, 0, None, None)
+        Ok(self
+            .refs_for_symbol_query(symbol_id, None, 0, None, None)?
+            .locations)
     }
 
     /// One page of a symbol's references, bounded in SQL. Fetch
@@ -2695,7 +2776,7 @@ impl Store {
         symbol_id: i64,
         limit: usize,
         offset: usize,
-    ) -> Result<Vec<XrefLocation>> {
+    ) -> Result<RefsPage> {
         self.refs_for_symbol_page_with_origin(symbol_id, limit, offset, None)
     }
 
@@ -2707,7 +2788,7 @@ impl Store {
         limit: usize,
         origin: Option<&str>,
         after: &RefOccurrenceCursor,
-    ) -> Result<Vec<XrefLocation>> {
+    ) -> Result<RefsPage> {
         self.refs_for_symbol_query(symbol_id, Some(limit), 0, origin, Some(after))
     }
 
@@ -2726,7 +2807,7 @@ impl Store {
         limit: usize,
         offset: usize,
         origin: Option<&str>,
-    ) -> Result<Vec<XrefLocation>> {
+    ) -> Result<RefsPage> {
         self.refs_for_symbol_query(symbol_id, Some(limit), offset, origin, None)
     }
 
@@ -2737,7 +2818,7 @@ impl Store {
         offset: usize,
         origin: Option<&str>,
         after: Option<&RefOccurrenceCursor>,
-    ) -> Result<Vec<XrefLocation>> {
+    ) -> Result<RefsPage> {
         // Bounded per occurrence; hitting either limit is explicit partial
         // evidence, never a silently complete primary.
         const EVIDENCE_LIMIT: usize = 512;
@@ -2764,6 +2845,12 @@ impl Store {
         }
 
         let other = self.alias_of(symbol_id)?.unwrap_or(symbol_id);
+        // Hard store-level bounds: a direct caller cannot request an unbounded
+        // page or overflow the i64 LIMIT/OFFSET casts.
+        let limit = limit.map(|l| l.clamp(1, REFS_PAGE_LIMIT_MAX + 1));
+        let offset = offset.min(REFS_PAGE_OFFSET_MAX);
+        let mut evidence_budget = REFS_PAGE_EVIDENCE_BUDGET;
+        let mut page_budget_reached = false;
         let limit_arg = limit.map(|l| l as i64).unwrap_or(-1);
         let postings_ready = self.read_only
             && origin.is_none()
@@ -2773,7 +2860,7 @@ impl Store {
                 .is_some_and(|v| v == "1");
         let keys = if postings_ready {
             let need = limit.unwrap_or(100).saturating_add(offset);
-            let fetch = need.saturating_mul(2) as i64;
+            let fetch = need.saturating_mul(2).min(i64::MAX as usize) as i64;
             let mut stmt = self.conn.prepare(REFS_POSTINGS_KEYS_SQL)?;
             let mut fetch_for = |sym: i64| -> Result<Vec<Key>> {
                 let rows = stmt.query_map(
@@ -2854,6 +2941,12 @@ impl Store {
              WHERE ref_id=?1 ORDER BY rank, symbol_id LIMIT ?2",
         )?;
         for key in keys {
+            // Stop before touching another occurrence when the page budget is
+            // already exhausted; the continuation starts at this occurrence.
+            if !out.is_empty() && evidence_budget == 0 {
+                page_budget_reached = true;
+                break;
+            }
             let refs = {
                 let rows = refs_stmt.query_map(
                     params![
@@ -2915,6 +3008,14 @@ impl Store {
                         });
                         break 'refs;
                     }
+                    if evidence_budget == 0 {
+                        partial_reason.get_or_insert_with(|| {
+                            "request evidence budget reached; status, primary and later occurrences are observed values"
+                                .to_string()
+                        });
+                        page_budget_reached = true;
+                        break 'refs;
+                    }
                     let raw_id: i64 = target.get(0)?;
                     let rank: i64 = target.get(1)?;
                     let confidence: String = target.get(2)?;
@@ -2948,6 +3049,7 @@ impl Store {
                         relation: relation.to_string(),
                         via_alias,
                     });
+                    evidence_budget -= 1;
                 }
                 if !any_target {
                     untargeted_origins.insert(row.origin.clone());
@@ -3006,8 +3108,14 @@ impl Store {
                 untargeted_origins: untargeted_origins.into_iter().collect(),
                 candidates_truncated,
             });
+            if page_budget_reached {
+                break;
+            }
         }
-        Ok(out)
+        Ok(RefsPage {
+            locations: out,
+            budget_reached: page_budget_reached,
+        })
     }
 
     /// Search symbols by name. Each row is one symbol with a single
@@ -3307,6 +3415,8 @@ pub struct DefinitionLoc {
     /// Every valid evidence origin at this exact location.
     pub origins: Vec<String>,
     pub confidence: String,
+    /// `definition` or `declaration`.
+    pub role: String,
 }
 
 #[derive(Debug, Clone)]
@@ -5667,6 +5777,94 @@ mod tests {
         assert_eq!(a.status, b.status);
         assert_eq!(a.evidence.len(), b.evidence.len());
         assert_eq!(a.primary_is_final, b.primary_is_final);
+    }
+
+    #[test]
+    fn refs_page_evidence_budget_stops_between_occurrences() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<6000)
+                 INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence)
+                 SELECT 'scip','ev-'||x,NULL,'c','ev'||x,'function','scip:test','heuristic'
+                 FROM n",
+                [],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<9)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, x*10, x*10+1, x+1, 1, x+1, 2,
+                        'a', 'function', 'resolved', 'ctx-a' FROM n",
+                params![fid],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT r.id, ?1, 0, 'l1', 'heuristic'
+                 FROM refs r WHERE r.name='a'",
+                params![a],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "WITH t AS (
+                   SELECT r.id AS rid, s.id AS sid,
+                          ROW_NUMBER() OVER (PARTITION BY r.id ORDER BY s.id) AS rn
+                   FROM refs r
+                   JOIN symbols s ON s.scheme='scip' AND s.key LIKE 'ev-%'
+                   WHERE r.name='a'
+                 )
+                 INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT rid, sid, 1, 'l1', 'heuristic' FROM t WHERE rn<=511",
+                [],
+            )
+            .unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+
+        let page = s.refs_for_symbol_page(a, 10, 0).unwrap();
+        assert!(page.budget_reached, "must stop before the 9th occurrence");
+        assert_eq!(page.locations.len(), 8);
+        assert!(page
+            .locations
+            .iter()
+            .all(|location| location.evidence.len() == 512));
+        assert_eq!(
+            page.locations
+                .iter()
+                .map(|location| location.evidence.len())
+                .sum::<usize>(),
+            4_096
+        );
+        let last = page.locations.last().unwrap();
+        let rest = s
+            .refs_for_symbol_page_after(
+                a,
+                10,
+                None,
+                &RefOccurrenceCursor {
+                    path: last.path.clone(),
+                    start_byte: last.start_byte,
+                    end_byte: last.end_byte,
+                },
+            )
+            .unwrap();
+        assert!(!rest.budget_reached, "the remaining two rows fit");
+        assert_eq!(rest.locations.len(), 2);
+        let mut ranges: HashSet<(String, u32, u32)> = HashSet::new();
+        for location in page.locations.iter().chain(rest.locations.iter()) {
+            assert!(ranges.insert((
+                location.path.clone(),
+                location.start_byte,
+                location.end_byte
+            )));
+        }
+        assert_eq!(ranges.len(), 10, "continuation must not lose or repeat");
     }
 
     #[test]

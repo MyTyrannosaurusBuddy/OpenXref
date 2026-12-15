@@ -1593,6 +1593,37 @@ test('multiple definitions are an explicit choice, not an arbitrary jump', async
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
 })
 
+test('a definition click lists header declarations and source definitions', async ({ page }) => {
+  const xref = structuredClone(defaultXref)
+  xref.primary_symbol_id = 1
+  xref.refs_for = 1
+  xref.targets = [
+    {
+      ...target(
+        1,
+        'KUNCUserNotificationDisplayAlert',
+        location('src/defs.h', 59, 0),
+        location('src/defs.c', 255, 0),
+      ),
+      locations: [
+        { ...location('src/defs.c', 255, 0), role: 'definition' },
+        { ...location('src/defs.h', 59, 0), role: 'declaration' },
+      ],
+    },
+  ] as never
+  await installMocks(page, { xref })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await expect(page.locator('#xref')).toContainText('All locations (2)')
+  await expect(page.locator('#xref')).toContainText('src/defs.h')
+  await expect(page.locator('#xref')).toContainText('src/defs.c')
+  await page.locator('#xref .xref-location', { hasText: 'src/defs.h' }).click()
+  await expect(page.locator('#filebar')).toContainText('defs.h')
+  await expect(page.locator('#xref')).toContainText('RESOLVED · declaration')
+  await expect(page.locator('#xref')).toContainText('src/defs.c')
+})
+
 test('filebar shows candidate-list truncation without hover', async ({ page }) => {
   const spans = structuredClone(defaultSpans) as typeof defaultSpans & {
     spans: Array<(typeof defaultSpans.spans)[number] & { candidates_truncated?: boolean }>
