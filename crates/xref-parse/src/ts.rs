@@ -91,8 +91,10 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
 
         if is_def {
             let mut scope = scope_path(node, source, lang);
-            if is_type_forward_declaration(node) && in_function_prototype(node) {
-                scope.push(format!("<prototype@{}>", node.start_byte()));
+            if is_type_forward_declaration(node) {
+                if let Some(owner) = function_prototype_owner(node) {
+                    scope.push(format!("<prototype@{owner}>"));
+                }
             }
             let (sym_kind, declaration) = if is_function_declaration(node, lang) {
                 (SymbolKind::Function, true)
@@ -475,19 +477,22 @@ fn signature_of(node: Node, source: &[u8]) -> Option<String> {
 
 /// A C/C++ `declaration` whose declarator is a function declarator is a
 /// function *declaration* (no body), not a variable.
-fn in_function_prototype(node: Node) -> bool {
+fn function_prototype_owner(node: Node) -> Option<usize> {
     let mut cur = node.parent();
     let mut saw_parameter_list = false;
     while let Some(parent) = cur {
         match parent.kind() {
             "parameter_list" => saw_parameter_list = true,
-            "function_definition" => return false,
-            "translation_unit" => return saw_parameter_list,
+            "function_definition" => return None,
+            "declaration" | "field_declaration" if saw_parameter_list => {
+                return Some(parent.start_byte())
+            }
+            "translation_unit" => return None,
             _ => {}
         }
         cur = parent.parent();
     }
-    false
+    None
 }
 
 fn is_type_forward_declaration(node: Node) -> bool {
@@ -1113,6 +1118,16 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
             .find(|s| s.name == "UNDReply" && s.pos.line == 2)
             .expect("definition symbol");
         assert!(!definition.declaration);
+    }
+
+    #[test]
+    fn prototype_tags_share_the_owner_scope() {
+        let src = b"void inspect(struct Packet *p, struct Packet *q);\n";
+        let pf = parse_file(Language::C, src);
+        let packets: Vec<_> = pf.symbols.iter().filter(|s| s.name == "Packet").collect();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].scope, packets[1].scope);
+        assert!(packets[0].scope[0].starts_with("<prototype@"));
     }
 
     #[test]

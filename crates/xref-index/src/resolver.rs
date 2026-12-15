@@ -143,6 +143,7 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
     let ref_batch = ref_batch.max(1);
     let includes = store.all_includes()?;
     let paths = store.file_paths()?;
+    let languages = store.file_languages()?;
 
     let include_index = IncludePathIndex::from_paths(&paths);
     let mut dir_of: HashMap<i64, String> = HashMap::new();
@@ -164,7 +165,13 @@ pub fn resolve_with_batch(store: &mut Store, ref_batch: usize) -> Result<Resolve
             Some(p) => p,
             None => continue,
         };
-        let targets = resolve_include_target(target, *quoted, from_path, &include_index, None);
+        let targets = resolve_include_target(
+            target,
+            *quoted,
+            from_path,
+            &include_index,
+            languages.get(file_id).map(String::as_str),
+        );
         include_map.entry(*file_id).or_default().extend(targets);
     }
 
@@ -827,6 +834,16 @@ fn resolve_include_target(
         }
     }
 
+    let java_dotted = matches!(lang, Some("java") | Some("kotlin"))
+        && target.contains('.')
+        && !target.contains('/');
+    if java_dotted {
+        out.extend(dotted_import_candidates(&target, index));
+        out.sort_unstable();
+        out.dedup();
+        return out;
+    }
+
     // 3. Basename match only for unqualified headers/modules.
     out.extend_from_slice(index.basename(base));
     // Java dotted imports: match by trailing path components. Use the
@@ -835,28 +852,34 @@ fn resolve_include_target(
     if out.is_empty()
         && target.contains('.')
         && !target.contains('/')
-        && (matches!(lang, Some("java") | Some("kotlin")) || !is_known_file_target(&target))
+        && !is_known_file_target(&target)
     {
-        let as_path = target.replace('.', "/");
-        let leaf = target.rsplit('.').next().unwrap_or(&target);
-        for ext in [".java", ".kt"] {
-            let base = format!("{leaf}{ext}");
-            let suffix = format!("{as_path}{ext}");
-            let bounded_suffix = format!("/{suffix}");
-            for id in index.basename(&base) {
-                if index
-                    .path(*id)
-                    .map(|path| path == suffix || path.ends_with(&bounded_suffix))
-                    .unwrap_or(false)
-                {
-                    out.push(*id);
-                }
-            }
-        }
+        out.extend(dotted_import_candidates(&target, index));
     }
 
     out.sort_unstable();
     out.dedup();
+    out
+}
+
+fn dotted_import_candidates(target: &str, index: &IncludePathIndex) -> Vec<i64> {
+    let mut out = Vec::new();
+    let as_path = target.replace('.', "/");
+    let leaf = target.rsplit('.').next().unwrap_or(target);
+    for ext in [".java", ".kt"] {
+        let base = format!("{leaf}{ext}");
+        let suffix = format!("{as_path}{ext}");
+        let bounded_suffix = format!("/{suffix}");
+        for id in index.basename(&base) {
+            if index
+                .path(*id)
+                .map(|path| path == suffix || path.ends_with(&bounded_suffix))
+                .unwrap_or(false)
+            {
+                out.push(*id);
+            }
+        }
+    }
     out
 }
 
@@ -1269,17 +1292,14 @@ mod tests {
         add_file(&mut s, "notcom/example/Foo.java", 2_003);
         add_file(&mut s, "notorg/example/Foo.java", 2_004);
         add_file(&mut s, "com/example/json.java", 2_005);
+        add_file(&mut s, "assets/com.example.json", 2_006);
 
         let res = resolve_include_paths(&s, main, "com.example.Foo", false, None).unwrap();
         assert_eq!(res.paths, vec!["com/example/Foo.java"]);
         let res = resolve_include_paths(&s, main, "com.example.Bar", false, None).unwrap();
         assert_eq!(res.paths, vec!["com/example/Bar.kt"]);
-        // Java can have a type whose simple name has a file-like extension.
-        let res = resolve_include_paths(&s, main, "com.example.json", false, None).unwrap();
-        assert!(
-            res.paths.is_empty(),
-            "unknown language keeps conservative behavior"
-        );
+        // Java can have a type whose simple name has a file-like extension;
+        // the unrelated resource basename must not win.
         let res = resolve_include_paths(&s, main, "com.example.json", false, Some("java")).unwrap();
         assert_eq!(res.paths, vec!["com/example/json.java"]);
         // Only the wrong-package file exists: package boundary must not match.

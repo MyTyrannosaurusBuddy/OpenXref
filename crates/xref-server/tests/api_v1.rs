@@ -861,6 +861,21 @@ async fn standalone_static_and_api_share_the_root_mount() {
 }
 
 #[tokio::test]
+async fn file_identity_is_exact_case_sensitive() {
+    let f = fixture(&[("src/a.c", "int a(void) { return 0; }\n")]);
+    let (s, exact) = get(&f.app, "/api/v1/file?path=src/a.c").await;
+    assert_eq!(s, StatusCode::OK, "{exact}");
+    assert_eq!(exact["path"], "src/a.c");
+    for uri in [
+        "/api/v1/file?path=SRC/A.C",
+        "/api/v1/file/symbols?path=SRC/A.C",
+    ] {
+        let (s, v) = get(&f.app, uri).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{uri}: {v}");
+    }
+}
+
+#[tokio::test]
 async fn file_symbols_gives_a_bounded_outline_with_utf16_ranges() {
     let f = fixture(&[(
         "a.c",

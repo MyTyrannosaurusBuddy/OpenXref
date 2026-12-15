@@ -14,7 +14,9 @@
   `[start, end)`。API 的 `line`、`character` 与 URL 的 1-based `line/char`
   不同，前端负责转换。
 - 当前索引格式：`INDEX_FORMAT=19`。旧格式在打开时明确拒绝并提示重建。
-  文件 path identity 保留原始大小写；case-insensitive 查询只在唯一匹配时生效。
+  文件 path identity 保留原始大小写，固定 snapshot 的文件 API 只接受 exact path；
+  substring path search 是匹配策略，不是身份解析。显式 case-insensitive
+  resolve/quick-open 留给后续入口。
 - `origin` 是 SCIP 导入上下文。缺省时按 coverage 合并所有有效 origin；
   未覆盖文件回退 L1。`origins` 字段列出该目标的有效证据来源。
 - `confidence` 是当前语义，不是原始导入值。导入时的 `exact` 统一输出为

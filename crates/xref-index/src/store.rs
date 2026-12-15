@@ -1075,6 +1075,13 @@ impl Store {
             .as_ref())
     }
 
+    /// File id -> language for include/import resolution.
+    pub fn file_languages(&self) -> Result<HashMap<i64, String>> {
+        let mut stmt = self.conn.prepare("SELECT id, lang FROM files")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<HashMap<i64, String>>>()?)
+    }
+
     /// Path search for the file-picker UI. Substring match, ordered by path.
     pub fn search_files(&self, pattern: &str, limit: usize) -> Result<Vec<FileSearchRow>> {
         let mut stmt = self.conn.prepare(
@@ -4001,13 +4008,13 @@ mod tests {
                 path: "SRC/A.C",
                 repo: None,
                 lang: "c",
-                size: 10,
-                mtime: 1,
-                hash: "abc",
+                size: 3,
+                mtime: 2,
+                hash: "def",
                 is_ascii: true,
                 content_pack: "content.bin",
-                content_offset: 0,
-                content_length: 10,
+                content_offset: 10,
+                content_length: 3,
             })
             .unwrap();
         assert_ne!(id, id2);
