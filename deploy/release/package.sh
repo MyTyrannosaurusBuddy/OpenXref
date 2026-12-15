@@ -11,6 +11,22 @@ fi
 version="$1"
 os_label="$2"
 out_dir="${3:-dist}"
+
+root_dir="$(cd "$(dirname "$0")" && pwd)"
+if ! bash "$root_dir/validate-version.sh" "$version" >/dev/null; then
+    echo "invalid version label: $version" >&2
+    exit 1
+fi
+if ! printf '%s' "$os_label" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
+    echo "invalid os label: $os_label" >&2
+    exit 1
+fi
+case "$out_dir" in
+    "" | "/" | "." | ".." | *".."*)
+        echo "invalid output directory: $out_dir" >&2
+        exit 1
+        ;;
+esac
 name="openxref-${version}-${os_label}"
 root="${out_dir}/${name}"
 

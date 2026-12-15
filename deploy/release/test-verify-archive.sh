@@ -109,4 +109,23 @@ write_sums "$pkg" "${all_files[@]}" web/SHA256SUMS
 pack "$pkg"
 expect_ok "$pkg.tar.gz"
 
+pkg="$(make_pkg openxref-test-symlink)"
+write_sums "$pkg" "${all_files[@]}"
+ln -s /etc/passwd "$pkg/link"
+pack "$pkg"
+expect_fail "$pkg.tar.gz" "symlink member"
+
+pkg="$(make_pkg openxref-test-hardlink)"
+write_sums "$pkg" "${all_files[@]}"
+ln "$pkg/README.md" "$pkg/hard"
+pack "$pkg"
+expect_fail "$pkg.tar.gz" "hardlink member"
+
+pkg="$(make_pkg openxref-test-extra-root)"
+write_sums "$pkg" "${all_files[@]}"
+mkdir -p "$tmp/extra-root"
+printf 'extra' > "$tmp/extra-root/file"
+tar -czf "$pkg.tar.gz" -C "$tmp" "$(basename "$pkg")" extra-root
+expect_fail "$pkg.tar.gz" "extra top-level directory"
+
 echo "archive verification ok"

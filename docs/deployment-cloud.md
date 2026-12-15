@@ -118,6 +118,13 @@ Verified 2026-12-15 after deploying `c033a3c`:
   `artifact_bytes_verified=true`, `web_served_verified=true`
 - `war_verified=false` means only the WAR disk hash is recorded; the proxy
   routing was validated separately with two loopback mock backends
+- `deploy/SOURCE_COMMIT` is the **expected backend source commit**, not a
+  latest-web marker. `source_metadata` reports expected vs observed binary/live
+  commits and clean flags; it matches only when the expected value is a known
+  hex prefix (at least 7 chars) of both observed commits and both artifacts
+  are clean. Unknown or mixed expected identities are reported, never counted
+  as a match. `disk_live_consistent` additionally requires artifact bytes and
+  served web to match.
 - Tomcat `setenv.sh` sets
   `-Dopenxref.projects=xnu=http://127.0.0.1:7891 -Dopenxref.legacyProject=xnu`
 

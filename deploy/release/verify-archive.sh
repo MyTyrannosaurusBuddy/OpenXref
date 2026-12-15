@@ -13,6 +13,15 @@ if command -v cygpath >/dev/null 2>&1; then
 fi
 root="$out/$name"
 
+if [ -n "${PYTHON:-}" ]; then
+    py="$PYTHON"
+elif command -v python3 >/dev/null 2>&1; then
+    py=python3
+else
+    py=python
+fi
+"$py" "$(dirname "$0")/verify-archive-members.py" "$tarball" "$name"
+
 rm -rf "$root"
 mkdir -p "$out"
 tar -xzf "$tarball" -C "$out"
@@ -28,13 +37,6 @@ if [ ! -f "$root/xref" ] && [ ! -f "$root/xref.exe" ]; then
     exit 1
 fi
 
-if [ -n "${PYTHON:-}" ]; then
-    py="$PYTHON"
-elif command -v python3 >/dev/null 2>&1; then
-    py=python3
-else
-    py=python
-fi
 py_root="$root"
 if command -v cygpath >/dev/null 2>&1; then
     py_root="$(cygpath -w "$root")"

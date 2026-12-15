@@ -55,6 +55,19 @@ Not yet delivered: full-text/symbol/file keyset continuations, work-budget
 completion reasons, exact/at_least/unknown count units and cancellation
 semantics.
 
+### #24 (source binding, commit `db2965e`)
+
+- `deploy/SOURCE_COMMIT` is now the expected backend source commit, not a
+  latest-web marker. `source-match.sh` requires a known 7+ hex prefix of both
+  observed binary and live commits and clean flags; unknown/mixed identities
+  never match.
+- The manifest exposes `source_metadata` with expected/binary/live commits,
+  per-side match, clean flags and final match. `disk_live_consistent` keeps
+  its separate artifact/web checks.
+- `test-source-match.sh` covers equal, short-prefix, different, unknown and
+  dirty cases; the real run-manifest after deployment reports all three
+  commits equal and `disk_live_consistent=true`.
+
 ### #32 (commit `f63d6ec`)
 
 - `tools/bench-synthetic.py` generates deterministic 1k/10k/100k/1M-scale
@@ -92,8 +105,13 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
   missing/extra/duplicate entries, valid digests and no absolute/traversal
   paths. A nested `web/SHA256SUMS` is treated as an ordinary file.
   `test-verify-archive.sh` builds tiny archives and covers positive, empty
-  manifest, truncated manifest, duplicate, nested-name unlisted/listed and
-  traversal cases.
+  manifest, truncated manifest, duplicate, nested-name unlisted/listed,
+  traversal, symlink/hardlink and extra-top-level cases.
+- `verify-archive-members.py` rejects absolute/traversal/duplicate members,
+  extra top-level entries, links and special files before extraction.
+- `package.sh` validates version, OS label and output path when called
+  directly, not only through the workflow; `test-package-args.sh` covers
+  invalid labels and dangerous output paths.
 - The new `package` CI job builds the release CLI and root web bundle, checks
   every required file, verifies every `SHA256SUMS` entry, and runs the same
   Ubuntu clean-directory install smoke.

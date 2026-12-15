@@ -82,6 +82,8 @@ jobs:
           set -euo pipefail
           bash deploy/release/test-version.sh
           bash deploy/release/test-verify-archive.sh
+          bash deploy/release/test-package-args.sh
+          bash deploy/cloud/test-source-match.sh
       - name: Package dry-run
         shell: bash
         run: |

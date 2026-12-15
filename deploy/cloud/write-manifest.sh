@@ -44,7 +44,8 @@ set -- $BUILDER
 BUILDER_COMMIT="$1"
 BUILDER_VERSION="$2"
 BUILDER_DIRTY="$3"
-SOURCE="$(cat "$SOURCE_FILE" 2>/dev/null || echo unknown)"
+SOURCE="$(cat "$SOURCE_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+[ -n "$SOURCE" ] || SOURCE=unknown
 WAR_SHA=""
 if [ -f "$WAR" ]; then
   WAR_SHA="$(sha256sum "$WAR" | awk '{print $1}')"
@@ -149,10 +150,8 @@ if curl -fsS -o "$TMP_WEB/index.html" "http://127.0.0.1:$PORT/index.html" 2>/dev
   fi
 fi
 
-SOURCE_MATCH=false
-if [ "$BIN_COMMIT" != "unknown" ] && [ "$BIN_DIRTY" = "false" ] && [ "$BIN_DIRTY" = "$LIVE_DIRTY" ]; then
-  SOURCE_MATCH=true
-fi
+SOURCE_MATCH="$(bash "$(dirname "$0")/source-match.sh" \
+  "$SOURCE" "$BIN_COMMIT" "$LIVE_COMMIT" "$BIN_DIRTY" "$LIVE_DIRTY")"
 # Compatibility is the already-checked index format, not builder commit.
 INDEX_FORMAT_COMPATIBLE=true
 if [ "$BUILDER_COMMIT" = "unknown" ]; then
@@ -184,10 +183,28 @@ to_bool = lambda s: s == "true"
 artifact_verified = to_bool(artifact_match)
 web_served_verified = to_bool(served_match)
 source_metadata_match = to_bool(source_match)
+
+def source_matches(expected, observed):
+    return (
+        expected != "unknown"
+        and len(expected) >= 7
+        and all(c in "0123456789abcdef" for c in expected)
+        and observed.startswith(expected)
+    )
 with open(a, "w", encoding="utf-8") as f:
     json.dump({
         "project": project,
         "source_commit": source,
+        "source_metadata": {
+            "expected_source_commit": source,
+            "observed_binary_commit": bin_commit,
+            "observed_live_commit": live_commit,
+            "expected_matches_binary": source_matches(source, bin_commit),
+            "expected_matches_live": source_matches(source, live_commit),
+            "binary_clean": bin_dirty == "false",
+            "live_clean": live_dirty == "false",
+            "match": source_metadata_match,
+        },
         "binary": {
             "commit": bin_commit, "version": bin_version, "dirty": bin_dirty,
             "sha256": bin_sha,
