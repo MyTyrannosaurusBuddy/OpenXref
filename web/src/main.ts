@@ -1898,7 +1898,13 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         box.appendChild(b)
       }
       if (res.references.length === 0 && shown === 0) {
-        box.appendChild(el('div', 'xref-empty', 'No references found.'))
+        box.appendChild(
+          el(
+            'div',
+            'xref-empty',
+            'No semantic references found. Text mentions are not counted as references.',
+          ),
+        )
       }
       if (next != null) {
         const more = el('button', 'file-link xref-refs-more', 'Load more references')
