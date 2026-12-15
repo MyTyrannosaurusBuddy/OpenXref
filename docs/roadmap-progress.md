@@ -20,7 +20,7 @@ slices.
 | #43 | Human reading workbench | Partial | Refs paging + file outline shipped; next keyboard/open-preview and definition filters |
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
-| #46 | CI/releases/compatibility gates | Partial | SHA-bound matrix + package dry-run; next published tag dry-run, third-party notices and compatibility history |
+| #46 | CI/releases/compatibility gates | Partial | Three-OS package/install dry-run green; next tagged GitHub Release and transitive notices |
 
 ## Delivered first slices
 
@@ -36,7 +36,7 @@ slices.
 Not yet delivered: fixed real multi-repo checkouts, 100k/1M runs, mixed
 concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
 
-### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `44f6ddf`)
+### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `662dacb`)
 
 - `.github/workflows/ci.yml`: SHA-bound Linux/Windows/macOS rustfmt + clippy
   (`-D warnings`) + tests; Linux web build-base + Playwright; Tomcat proxy
@@ -62,11 +62,15 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
   versions, upgrade, rollback and source/index data protection.
 - Local dry-run on 2026-12-15 produced Linux and Windows tarballs; the
   extracted Linux `xref` and Windows `xref.exe` both printed `xref 0.1.0`.
+- A real `workflow_dispatch` dry-run (`49455149067`, version
+  `v0.1.0-dryrun2`) built and install-smoked the package on Ubuntu, macOS and
+  Windows; all three jobs succeeded, binary build-commit provenance matched,
+  and the conditional publish job was correctly skipped.
 
-Not yet delivered: a pushed `v*` tag or dispatched three-OS dry-run (the real
-release workflow has not run), a generated transitive dependency inventory
-with bundled notices, and a full binary/API/index compatibility history beyond
-the current format/extractor pair.
+Not yet delivered: a pushed `v*` tag that publishes a GitHub Release, a
+generated transitive dependency inventory with bundled notices, and a full
+binary/API/index compatibility history beyond the current format/extractor
+pair.
 
 ### #34 (commit `4b740ea`)
 
