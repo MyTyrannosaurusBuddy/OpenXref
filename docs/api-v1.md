@@ -23,9 +23,15 @@
   `heuristic`，并附 `confidence_scope: "import"`；普通证据为
   `confidence_scope: "current"`。`exact` 只表示导入审计，不等于当前构建输入
   已验证。
-- 错误响应为 `{"error": "...", "code": "...", "retryable": bool}`。`503`
-  表示 admission 队列超过 `OPENXREF_QUEUE_TIMEOUT_MS`（默认 10000ms），带
-  `Retry-After: 1`；客户端应退避重试，而不是把 503 当成空结果。
+- 错误响应为 `{"error": "...", "code": "...", "retryable": bool}`。已知 query
+  参数类型错误（例如 `limit=abc`）由 typed extractor 归一为
+  `400 code=bad_request` 的同一 JSON envelope，不再返回框架 plain text。
+  `503` 表示 admission 队列超过 `OPENXREF_QUEUE_TIMEOUT_MS`（默认
+  10000ms），带 `Retry-After: 1`；客户端应退避重试，而不是把 503 当成空结果。
+- 未知的额外 query 参数为向前兼容而忽略；改变检索/身份语义的已知 filter
+  仍严格校验。`/health`、`/api/v1/snapshots`、`/api/v1/capabilities` 是当前
+  loaded process state 接口，不要求 snapshot pin；其余快照数据接口支持并用
+  `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
 
 ## 2. `GET /api/v1/stats`
 

@@ -205,6 +205,27 @@ async fn snapshots_catalog_reports_synthetic_published_generation_and_broken_man
 }
 
 #[tokio::test]
+async fn malformed_query_parameters_use_the_json_error_envelope() {
+    let f = fixture(&[("a.txt", "needle\n")]);
+    let (s, v) = get(&f.app, "/api/v1/search?q=needle&limit=abc").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["code"], "bad_request");
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("invalid query parameters"));
+    assert!(v["retryable"].is_boolean());
+
+    let (s, v) = get(&f.app, "/api/v1/refs?symbol_id=abc").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["code"], "bad_request");
+
+    // Unknown non-semantic parameters stay forward-compatible.
+    let (s, _) = get(&f.app, "/api/v1/search?q=needle&future=1").await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn capabilities_publish_limits_and_snapshot_identity() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, v) = get(&f.app, "/api/v1/capabilities").await;

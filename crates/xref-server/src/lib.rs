@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use axum::{
-    extract::{Query, State},
+    extract::{FromRequestParts, Query, State},
+    http::request::Parts,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
@@ -310,6 +311,32 @@ fn next_page(offset: usize, returned: usize, has_more: bool) -> Value {
     }
 }
 
+/// Typed query extractor: malformed known parameters become the stable JSON
+/// ApiError envelope instead of axum's plain-text QueryRejection response.
+/// Unknown extra parameters remain ignored for forward compatibility.
+struct ApiQuery<T>(T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Query(value) =
+            Query::<T>::from_request_parts(parts, state)
+                .await
+                .map_err(|rejection| {
+                    ApiError::bad_request(format!(
+                        "invalid query parameters: {}",
+                        rejection.body_text()
+                    ))
+                })?;
+        Ok(ApiQuery(value))
+    }
+}
+
 #[derive(Deserialize)]
 struct V1Search {
     q: String,
@@ -320,7 +347,7 @@ struct V1Search {
 
 async fn v1_search(
     State(st): State<Shared>,
-    Query(p): Query<V1Search>,
+    ApiQuery(p): ApiQuery<V1Search>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_search_in(s, p)).await
 }
@@ -395,7 +422,7 @@ struct V1FileSymbols {
 
 async fn v1_file_symbols(
     State(st): State<Shared>,
-    Query(p): Query<V1FileSymbols>,
+    ApiQuery(p): ApiQuery<V1FileSymbols>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_file_symbols_in(s, p)).await
 }
@@ -448,7 +475,7 @@ struct V1File {
 
 async fn v1_file(
     State(st): State<Shared>,
-    Query(p): Query<V1File>,
+    ApiQuery(p): ApiQuery<V1File>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_file_in(s, p)).await
 }
@@ -493,7 +520,7 @@ struct V1Tree {
 
 async fn v1_tree(
     State(st): State<Shared>,
-    Query(p): Query<V1Tree>,
+    ApiQuery(p): ApiQuery<V1Tree>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_tree_in(s, p)).await
 }
@@ -569,7 +596,7 @@ struct V1XrefSpans {
 
 async fn v1_xref_spans(
     State(st): State<Shared>,
-    Query(p): Query<V1XrefSpans>,
+    ApiQuery(p): ApiQuery<V1XrefSpans>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_xref_spans_in(s, p)).await
 }
@@ -684,7 +711,7 @@ struct V1Include {
 
 async fn v1_include(
     State(st): State<Shared>,
-    Query(p): Query<V1Include>,
+    ApiQuery(p): ApiQuery<V1Include>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_include_in(s, p)).await
 }
@@ -759,7 +786,7 @@ struct V1Xref {
 
 async fn v1_xref(
     State(st): State<Shared>,
-    Query(p): Query<V1Xref>,
+    ApiQuery(p): ApiQuery<V1Xref>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_xref_in(s, p)).await
 }
@@ -877,7 +904,7 @@ struct V1Symbols {
 
 async fn v1_symbols(
     State(st): State<Shared>,
-    Query(p): Query<V1Symbols>,
+    ApiQuery(p): ApiQuery<V1Symbols>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_symbols_in(s, p)).await
 }
@@ -941,7 +968,7 @@ struct V1Files {
 
 async fn v1_files(
     State(st): State<Shared>,
-    Query(p): Query<V1Files>,
+    ApiQuery(p): ApiQuery<V1Files>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_files_in(s, p)).await
 }
@@ -1055,7 +1082,7 @@ fn decode_refs_cursor(raw: &str) -> Result<RefsCursorPayload, ApiError> {
 
 async fn v1_refs(
     State(st): State<Shared>,
-    Query(p): Query<V1Refs>,
+    ApiQuery(p): ApiQuery<V1Refs>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_refs_in(s, p)).await
 }
@@ -1245,7 +1272,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
 
 async fn v1_workspace(
     State(st): State<Shared>,
-    Query(p): Query<V1Workspace>,
+    ApiQuery(p): ApiQuery<V1Workspace>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_workspace_in(s, p)).await
 }
@@ -1390,7 +1417,7 @@ async fn v1_health(State(st): State<Shared>) -> Json<Value> {
 
 async fn v1_stats(
     State(st): State<Shared>,
-    Query(p): Query<V1Stats>,
+    ApiQuery(p): ApiQuery<V1Stats>,
 ) -> Result<Json<Value>, ApiError> {
     run(&st, move |s| v1_stats_in(s, p)).await
 }
