@@ -17,10 +17,14 @@ fi
 tmp="$(mktemp -d)"
 pid=""
 cleanup() {
+    status=$?
+    set +e
     if [ -n "$pid" ]; then
-        kill "$pid" 2>/dev/null || true
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
     fi
     rm -rf "$tmp"
+    exit "$status"
 }
 trap cleanup EXIT
 
