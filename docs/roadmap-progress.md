@@ -49,8 +49,19 @@ slices.
 - Postings materialization is recorded in SQLite `meta`, not inferred from a
   per-symbol EXISTS. A covered document with many hidden L1 refs legitimately
   has zero default-view keys and now takes the bounded empty postings path
-  instead of falling back to the old target scan. Mutable test stores without
-  the marker retain the explicit fallback.
+  instead of falling back to the old target scan.
+- Only immutable published snapshots (`Store::open`, read-only) may serve the
+  postings table. Mutable build/staging/test stores always use the explicit
+  target-scan fallback, because public writes (refs, resolutions, coverage)
+  do not rebuild postings in place. Regression: after `rebuild`, inserting and
+  resolving a ref returns both occurrences through the mutable fallback;
+  setting coverage afterward hides L1 immediately, while the read-only
+  snapshot remains the published view.
+- A same-format generation written before the marker existed is not treated as
+  a no-op. `load_parent` records `postings_materialized`; one unchanged rebuild
+  publishes a new generation that materializes the postings, and only the next
+  unchanged build fast-paths. Fixture covers unmarked format21 -> one rebuild
+  with marker -> true no-op, without changing `INDEX_FORMAT`.
 - Page occurrence de-duplication checks both previous pages and duplicates
   within the same page, preferring API canonical byte-range keys with the
   UTF-16 display key as an old-server fallback.
@@ -145,7 +156,10 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
   construction.
 - Archive member precheck rejects non-canonical `.`/repeated-separator paths,
   canonical duplicates, case-colliding paths and file/directory conflicts in
-  addition to extra roots, links and special files.
+  addition to extra roots, links and special files. Conflict detection is now
+  order-independent over a complete member type map with implicit parent
+  directories; tests call the member verifier directly and assert the failure
+  reason instead of relying on a later tar/extraction failure.
 - The new `package` CI job builds the release CLI and root web bundle, checks
   every required file, verifies every `SHA256SUMS` entry, and runs the same
   Ubuntu clean-directory install smoke.
