@@ -76,6 +76,12 @@ jobs:
         run: npm ci && npm run build
       - name: Build release CLI
         run: cargo build --release -p xref-cli
+      - name: Release gate unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash deploy/release/test-version.sh
+          bash deploy/release/test-verify-archive.sh
       - name: Package dry-run
         shell: bash
         run: |

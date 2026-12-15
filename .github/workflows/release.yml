@@ -37,10 +37,7 @@ jobs:
           else
             version="$DISPATCH_VERSION"
           fi
-          if ! printf '%s' "$version" | grep -Eq '^v[0-9A-Za-z][0-9A-Za-z._-]{0,63}$'; then
-            echo "invalid version label (expected v[0-9A-Za-z._-], max 64 chars): $version" >&2
-            exit 1
-          fi
+          version="$(bash deploy/release/validate-version.sh "$version")"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - working-directory: web
         run: npm ci && npm run build

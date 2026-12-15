@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Positive/negative cases for verify-archive.sh using tiny fake packages.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")" && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+py() {
+    if [ -n "${PYTHON:-}" ]; then
+        "$PYTHON" "$@"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 "$@"
+    else
+        python "$@"
+    fi
+}
+
+make_pkg() {
+    local dir="$tmp/$1"
+    rm -rf "$dir"
+    mkdir -p "$dir/web"
+    printf 'bin' > "$dir/xref"
+    printf 'readme' > "$dir/README.md"
+    printf 'license' > "$dir/LICENSE"
+    printf 'notice' > "$dir/THIRD-PARTY.md"
+    printf 'api' > "$dir/api-v1.md"
+    printf 'compat' > "$dir/compatibility.md"
+    printf 'html' > "$dir/web/index.html"
+    echo "$dir"
+}
+
+write_sums() {
+    local dir="$1"
+    shift
+    local -a files=("$@")
+    py - "$dir" "${files[@]}" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+lines = []
+for rel in sys.argv[2:]:
+    path = root / rel
+    lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {rel}")
+(root / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+}
+
+pack() {
+    local dir="$1"
+    tar -czf "$dir.tar.gz" -C "$tmp" "$(basename "$dir")"
+}
+
+expect_ok() {
+    local tarball="$1"
+    bash "$root/verify-archive.sh" "$tarball" "$tmp/out" >/dev/null
+}
+
+expect_fail() {
+    local tarball="$1" why="$2"
+    if bash "$root/verify-archive.sh" "$tarball" "$tmp/out" >/dev/null 2>&1; then
+        echo "expected archive rejection: $why" >&2
+        exit 1
+    fi
+}
+
+all_files=(README.md LICENSE THIRD-PARTY.md api-v1.md compatibility.md web/index.html xref)
+
+pkg="$(make_pkg openxref-test-ok)"
+write_sums "$pkg" "${all_files[@]}"
+pack "$pkg"
+expect_ok "$pkg.tar.gz"
+
+pkg="$(make_pkg openxref-test-empty)"
+: > "$pkg/SHA256SUMS"
+pack "$pkg"
+expect_fail "$pkg.tar.gz" "empty SHA256SUMS"
+
+pkg="$(make_pkg openxref-test-truncated)"
+write_sums "$pkg" README.md
+pack "$pkg"
+expect_fail "$pkg.tar.gz" "manifest lists only README.md"
+
+pkg="$(make_pkg openxref-test-duplicate)"
+write_sums "$pkg" "${all_files[@]}"
+head -n 1 "$pkg/SHA256SUMS" >> "$pkg/SHA256SUMS"
+pack "$pkg"
+expect_fail "$pkg.tar.gz" "duplicate manifest path"
+
+pkg="$(make_pkg openxref-test-traversal)"
+write_sums "$pkg" "${all_files[@]}"
+printf '%s  ../escape\n' "$(printf '0%.0s' $(seq 1 64))" >> "$pkg/SHA256SUMS"
+pack "$pkg"
+expect_fail "$pkg.tar.gz" "path escapes archive root"
+
+echo "archive verification ok"

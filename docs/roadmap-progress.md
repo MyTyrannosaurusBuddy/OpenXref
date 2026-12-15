@@ -50,9 +50,17 @@ concurrency latency/SLOs, OpenGrok task comparison and semantic golden truth.
   portably, then run `install-smoke.sh` on that extracted root (`--version`,
   index/search, serve bundled web, health readiness, file content, root asset,
   binary build-commit provenance).
-- `release.yml` also supports `workflow_dispatch` with a validated dry-run
-  version label; publish requires both `event_name=push` and a `v*` tag, and
-  uses explicit `--repo "$GITHUB_REPOSITORY"`.
+- `release.yml` also supports `workflow_dispatch` with a dry-run version
+  label; publish requires both `event_name=push` and a `v*` tag, and uses
+  explicit `--repo "$GITHUB_REPOSITORY"`.
+- Release version labels are validated by `validate-version.sh` with Python
+  `fullmatch` (single line, no CR/newline/space/slash, 2-65 chars) and
+  `test-version.sh` covers newline/CR/blank/leading/trailing/invalid/length.
+- `verify-manifest.py` requires SHA256SUMS to cover the extracted tree
+  exactly: every regular file except SHA256SUMS, no missing/extra/duplicate
+  entries, valid digests and no absolute/traversal paths. `test-verify-archive.sh`
+  builds tiny archives and covers positive, empty manifest, truncated manifest,
+  duplicate and traversal cases.
 - The new `package` CI job builds the release CLI and root web bundle, checks
   every required file, verifies every `SHA256SUMS` entry, and runs the same
   Ubuntu clean-directory install smoke.
