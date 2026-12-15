@@ -2469,6 +2469,8 @@ impl Store {
                 relation: None,
                 target_symbol_id: Some(symbol_id),
                 target_rank: Some(0),
+                origins: Vec::new(),
+                primary_conflict: false,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2510,11 +2512,17 @@ impl Store {
                               AND r.resolution_status='resolved' THEN 1 ELSE 0 END),
                     MAX(CASE WHEN t.symbol_id=?1 THEN t.rank ELSE NULL END),
                     MAX(CASE WHEN t.symbol_id=?2 AND t.rank=0
-                              AND r.resolution_status='resolved' THEN 1 ELSE 0 END)
+                              AND r.resolution_status='resolved' THEN 1 ELSE 0 END),
+                    GROUP_CONCAT(DISTINCT r.origin),
+                    COUNT(DISTINCT CASE WHEN t.rank=0
+                              AND r.resolution_status='resolved'
+                              THEN t.symbol_id END)
              FROM refs r
              JOIN files f ON f.id=r.file_id
              JOIN ref_targets t ON t.ref_id=r.id
-             WHERE t.symbol_id IN (?1, ?2)
+             WHERE EXISTS (
+                     SELECT 1 FROM ref_targets req
+                     WHERE req.ref_id=r.id AND req.symbol_id IN (?1, ?2))
                AND ((?3 IS NULL AND (r.origin!='l1' OR NOT EXISTS (
                        SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)))
                     OR (?3 IS NOT NULL AND (r.origin=?3 OR (r.origin='l1' AND NOT EXISTS (
@@ -2538,6 +2546,8 @@ impl Store {
                 let requested_primary: i64 = r.get(11)?;
                 let requested_rank: Option<i64> = r.get(12)?;
                 let alias_primary: i64 = r.get(13)?;
+                let origins_text: Option<String> = r.get(14)?;
+                let primary_count: i64 = r.get(15)?;
                 let (relation, target_symbol_id, target_rank) = if requested_rank.is_some() {
                     (
                         if requested_primary != 0 {
@@ -2572,6 +2582,13 @@ impl Store {
                     relation: Some(relation.to_string()),
                     target_symbol_id,
                     target_rank,
+                    origins: origins_text
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    primary_conflict: primary_count > 1,
                 })
             },
         )?;
@@ -2663,6 +2680,10 @@ pub struct XrefLocation {
     pub relation: Option<String>,
     pub target_symbol_id: Option<i64>,
     pub target_rank: Option<i64>,
+    /// Evidence origins merged into this occurrence.
+    pub origins: Vec<String>,
+    /// More than one resolved rank-0 primary exists across the joined evidence.
+    pub primary_conflict: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4022,6 +4043,56 @@ mod tests {
         assert_eq!(s.file_by_path("SRC/A.C").unwrap().unwrap().path, "SRC/A.C");
         // A mixed-case spelling matches two distinct paths: refuse to guess.
         assert!(s.file_by_path("Src/a.c").unwrap().is_none());
+    }
+
+    #[test]
+    fn refs_report_multi_origin_primary_conflict() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        let r = s
+            .insert_ref(
+                fid,
+                0,
+                10,
+                1,
+                1,
+                1,
+                11,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: r,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r,
+                symbol_id: b,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+        ])
+        .unwrap();
+        let page = s.refs_for_symbol_page(a, 10, 0).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].relation.as_deref(), Some("primary"));
+        assert_eq!(page[0].target_symbol_id, Some(a));
+        assert!(
+            page[0].primary_conflict,
+            "two rank-0 primaries must conflict"
+        );
     }
 
     #[test]

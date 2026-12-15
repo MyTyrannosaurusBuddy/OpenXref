@@ -1017,6 +1017,8 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
             "relation": r.relation,
             "target_symbol_id": r.target_symbol_id,
             "target_rank": r.target_rank,
+            "origins": r.origins,
+            "primary_conflict": r.primary_conflict,
             "confidence": r.confidence.as_deref().map(current_confidence),
             "confidence_scope": r.confidence.as_deref().map(confidence_scope),
             "start_byte": r.start_byte, "end_byte": r.end_byte,

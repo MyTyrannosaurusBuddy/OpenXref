@@ -254,10 +254,12 @@ offset 硬上限。
 `origin?`、`snapshot_id?`。
 
 返回：`references[]`（`path`、`kind`、`status`、`relation`、
-`target_symbol_id`、`target_rank`、`confidence`、`confidence_scope`、0-based
-UTF-16/字节范围）、`next_offset`、`complete`，以及 `requested_symbol_id`。
-`relation` 是该 occurrence 相对请求身份的已验证关系：
-`primary`/`candidate`/`alias_primary`/`other`；`target_symbol_id` 与
+`target_symbol_id`、`target_rank`、`origins`、`primary_conflict`、
+`confidence`、`confidence_scope`、0-based UTF-16/字节范围）、`next_offset`、
+`complete`，以及 `requested_symbol_id`。`relation` 是该 occurrence 相对请求
+身份的已验证关系：`primary`/`candidate`/`alias_primary`/`other`；
+`origins` 是合并后的证据来源，`primary_conflict=true` 表示 join 到多个
+rank-0 resolved primary，不能把单一 scalar 当最终目标。`target_symbol_id` 与
 `target_rank` 只在可证明时给出，其余为 null。`complete=false` 时继续带
 `offset` 翻页；不要假定第一页就是全部。
 
