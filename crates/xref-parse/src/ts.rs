@@ -929,7 +929,7 @@ fn parameters_are_function_signature(function_declarator: Node, source: &[u8]) -
     for child in params.named_children(&mut cursor) {
         match child.kind() {
             "variadic_parameter" => {}
-            "parameter_declaration" => {
+            "parameter_declaration" | "optional_parameter_declaration" => {
                 if child.child_by_field_name("declarator").is_none() {
                     let is_void = child
                         .child_by_field_name("type")
