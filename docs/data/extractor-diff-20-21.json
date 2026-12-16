@@ -1,0 +1,641 @@
+{
+  "builders": {
+    "extractor": {
+      "new": 21,
+      "old": 20
+    },
+    "new": {
+      "commit": "0771352ed347f87908e5d3a850f24751e98d070e",
+      "dirty": "false",
+      "index_format": 21,
+      "version": "0.1.0"
+    },
+    "old": {
+      "commit": "a21df9d506b9f596f7196116a96526a327273d12",
+      "dirty": "false",
+      "index_format": 21,
+      "version": "0.1.0"
+    }
+  },
+  "corpus": {
+    "digest": {
+      "new": "8009fc469fec4bd3b04cb1f4d21ddd3149c2a04efe5fea3b7fe8da12fd412936",
+      "old": "8009fc469fec4bd3b04cb1f4d21ddd3149c2a04efe5fea3b7fe8da12fd412936"
+    },
+    "files": {
+      "new": 5683,
+      "old": 5683
+    },
+    "locations_measure": "final symbol_locations rows, not raw parser symbol/def positions",
+    "match": true,
+    "new_generation": "gen-1797388305216",
+    "old_generation": "gen-1797386391569",
+    "raw_parse_counts": "not retained in the published index",
+    "warning": null
+  },
+  "counts": {
+    "locations": {
+      "new": 488316,
+      "old": 488212
+    },
+    "refs": {
+      "new": 2202698,
+      "old": 2202798
+    },
+    "symbols": {
+      "new": 405479,
+      "old": 405375
+    }
+  },
+  "locations": {
+    "new_by_role": {
+      "('declaration', 'l1')": 37501,
+      "('definition', 'l1')": 450815
+    },
+    "old_by_role": {
+      "('declaration', 'l1')": 37501,
+      "('definition', 'l1')": 450711
+    }
+  },
+  "refs": {
+    "new_by_status": {
+      "ambiguous": 213866,
+      "resolved": 1519949,
+      "unresolved": 168055,
+      "unsupported": 300828
+    },
+    "old_by_status": {
+      "ambiguous": 213864,
+      "resolved": 1519936,
+      "unresolved": 168170,
+      "unsupported": 300828
+    },
+    "only_new": 153,
+    "only_old": 253
+  },
+  "symbols": {
+    "added": 104,
+    "added_by_kind": {
+      "field": 104
+    },
+    "added_samples": [
+      {
+        "key": "c++|bsd/net/classq/if_classq.h|ifclassq|field|ifcq_disc_slots",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 4,
+            "end": 6244,
+            "end_col": 19,
+            "end_line": 158,
+            "line": 158,
+            "origin": "l1",
+            "path": "bsd/net/classq/if_classq.h",
+            "role": "definition",
+            "start": 6229
+          }
+        ],
+        "name": "ifcq_disc_slots",
+        "scheme": "l1",
+        "scope": "8:ifclassq"
+      },
+      {
+        "key": "c++|bsd/net/pfvar.h|pfioc_trans|field|array",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 5,
+            "end": 67638,
+            "end_col": 10,
+            "end_line": 2033,
+            "line": 2033,
+            "origin": "l1",
+            "path": "bsd/net/pfvar.h",
+            "role": "definition",
+            "start": 67633
+          }
+        ],
+        "name": "array",
+        "scheme": "l1",
+        "scope": "11:pfioc_trans"
+      },
+      {
+        "key": "c++|bsd/netinet/ip.h|ip_timestamp::ipt_timestamp|field|ipt_ta",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 5,
+            "end": 8920,
+            "end_col": 11,
+            "end_line": 225,
+            "line": 225,
+            "origin": "l1",
+            "path": "bsd/netinet/ip.h",
+            "role": "definition",
+            "start": 8914
+          }
+        ],
+        "name": "ipt_ta",
+        "scheme": "l1",
+        "scope": "12:ip_timestamp13:ipt_timestamp"
+      },
+      {
+        "key": "c++|bsd/netinet/ip.h|ip_timestamp|field|ipt_timestamp",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 4,
+            "end": 8941,
+            "end_col": 17,
+            "end_line": 226,
+            "line": 226,
+            "origin": "l1",
+            "path": "bsd/netinet/ip.h",
+            "role": "definition",
+            "start": 8928
+          }
+        ],
+        "name": "ipt_timestamp",
+        "scheme": "l1",
+        "scope": "12:ip_timestamp"
+      },
+      {
+        "key": "c++|bsd/netinet/ip6.h|ip6_hdr|field|ip6_un1",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 5,
+            "end": 5375,
+            "end_col": 12,
+            "end_line": 117,
+            "line": 117,
+            "origin": "l1",
+            "path": "bsd/netinet/ip6.h",
+            "role": "definition",
+            "start": 5368
+          }
+        ],
+        "name": "ip6_un1",
+        "scheme": "l1",
+        "scope": "7:ip6_hdr"
+      },
+      {
+        "key": "c++|bsd/skywalk/nexus/nexus_var.h|kern_nexus_domain_provider|field|nxdom_prov_cb",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 4,
+            "end": 12167,
+            "end_col": 17,
+            "end_line": 327,
+            "line": 327,
+            "origin": "l1",
+            "path": "bsd/skywalk/nexus/nexus_var.h",
+            "role": "definition",
+            "start": 12154
+          }
+        ],
+        "name": "nxdom_prov_cb",
+        "scheme": "l1",
+        "scope": "26:kern_nexus_domain_provider"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow::__flow_init::__flow_l3|field|_l3_ipv4",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 8,
+            "end": 2893,
+            "end_col": 16,
+            "end_line": 76,
+            "line": 76,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 2885
+          }
+        ],
+        "name": "_l3_ipv4",
+        "scheme": "l1",
+        "scope": "6:__flow11:__flow_init9:__flow_l3"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow::__flow_init::__flow_l3|field|_l3_ipv6",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 8,
+            "end": 3001,
+            "end_col": 16,
+            "end_line": 80,
+            "line": 80,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 2993
+          }
+        ],
+        "name": "_l3_ipv6",
+        "scheme": "l1",
+        "scope": "6:__flow11:__flow_init9:__flow_l3"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow::__flow_init|field|__classq",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 6,
+            "end": 3420,
+            "end_col": 14,
+            "end_line": 97,
+            "line": 97,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 3412
+          }
+        ],
+        "name": "__classq",
+        "scheme": "l1",
+        "scope": "6:__flow11:__flow_init"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow::__flow_init|field|__l3",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 6,
+            "end": 3251,
+            "end_col": 10,
+            "end_line": 90,
+            "line": 90,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 3247
+          }
+        ],
+        "name": "__l3",
+        "scheme": "l1",
+        "scope": "6:__flow11:__flow_init"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow::__flow_init|field|__policy",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 6,
+            "end": 4337,
+            "end_col": 14,
+            "end_line": 131,
+            "line": 131,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 4329
+          }
+        ],
+        "name": "__policy",
+        "scheme": "l1",
+        "scope": "6:__flow11:__flow_init"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow::__flow_init|field|__source",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 6,
+            "end": 3973,
+            "end_col": 14,
+            "end_line": 118,
+            "line": 118,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 3965
+          }
+        ],
+        "name": "__source",
+        "scheme": "l1",
+        "scope": "6:__flow11:__flow_init"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow::__flow_l4|field|_l4_esp",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 7,
+            "end": 6561,
+            "end_col": 14,
+            "end_line": 201,
+            "line": 201,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 6554
+          }
+        ],
+        "name": "_l4_esp",
+        "scheme": "l1",
+        "scope": "6:__flow9:__flow_l4"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow::__flow_l4|field|_l4_tcp",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 7,
+            "end": 6396,
+            "end_col": 14,
+            "end_line": 193,
+            "line": 193,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 6389
+          }
+        ],
+        "name": "_l4_tcp",
+        "scheme": "l1",
+        "scope": "6:__flow9:__flow_l4"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow::__flow_l4|field|_l4_udp",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 7,
+            "end": 6499,
+            "end_col": 14,
+            "end_line": 198,
+            "line": 198,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 6492
+          }
+        ],
+        "name": "_l4_udp",
+        "scheme": "l1",
+        "scope": "6:__flow9:__flow_l4"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow|field|flow_init",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 5,
+            "end": 4352,
+            "end_col": 14,
+            "end_line": 132,
+            "line": 132,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 4343
+          }
+        ],
+        "name": "flow_init",
+        "scheme": "l1",
+        "scope": "6:__flow"
+      },
+      {
+        "key": "c++|bsd/skywalk/packet/os_packet_private.h|__flow|field|flow_l4",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 5,
+            "end": 6679,
+            "end_col": 12,
+            "end_line": 207,
+            "line": 207,
+            "origin": "l1",
+            "path": "bsd/skywalk/packet/os_packet_private.h",
+            "role": "definition",
+            "start": 6672
+          }
+        ],
+        "name": "flow_l4",
+        "scheme": "l1",
+        "scope": "6:__flow"
+      },
+      {
+        "key": "c++|bsd/sys/event_private.h|knote|field|kn_kevent",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 4,
+            "end": 23202,
+            "end_col": 13,
+            "end_line": 501,
+            "line": 501,
+            "origin": "l1",
+            "path": "bsd/sys/event_private.h",
+            "role": "definition",
+            "start": 23193
+          }
+        ],
+        "name": "kn_kevent",
+        "scheme": "l1",
+        "scope": "5:knote"
+      },
+      {
+        "key": "c++|bsd/sys/mbuf.h|m_ext|field|ext_refflags",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 5,
+            "end": 26011,
+            "end_col": 17,
+            "end_line": 618,
+            "line": 618,
+            "origin": "l1",
+            "path": "bsd/sys/mbuf.h",
+            "role": "definition",
+            "start": 25999
+          }
+        ],
+        "name": "ext_refflags",
+        "scheme": "l1",
+        "scope": "5:m_ext"
+      },
+      {
+        "key": "c++|bsd/sys/reason.h|_exception_info|field|kt_info",
+        "kind": "field",
+        "lang": "c++",
+        "local": false,
+        "locations": [
+          {
+            "col": 4,
+            "end": 2778,
+            "end_col": 11,
+            "end_line": 78,
+            "line": 78,
+            "origin": "l1",
+            "path": "bsd/sys/reason.h",
+            "role": "definition",
+            "start": 2771
+          }
+        ],
+        "name": "kt_info",
+        "scheme": "l1",
+        "scope": "15:_exception_info"
+      }
+    ],
+    "changed_breakdown": {},
+    "changed_common": 0,
+    "changed_samples": [],
+    "common": 405375,
+    "confirmed_by_class": {},
+    "local_changes": {},
+    "missing_field_candidates": [],
+    "new_by_identity": {
+      "('class', 'c++', 'tree-sitter', False)": 206,
+      "('class', 'c++', 'tree-sitter', True)": 5,
+      "('class', 'python', 'tree-sitter', False)": 186,
+      "('class', 'python', 'tree-sitter', True)": 1,
+      "('enum', 'c', 'tree-sitter', False)": 192,
+      "('enum', 'c', 'tree-sitter', True)": 46,
+      "('enum', 'c++', 'tree-sitter', False)": 93,
+      "('enum', 'c++', 'tree-sitter', True)": 9,
+      "('field', 'c', 'tree-sitter', False)": 26635,
+      "('field', 'c', 'tree-sitter', True)": 501,
+      "('field', 'c++', 'tree-sitter', False)": 11193,
+      "('field', 'c++', 'tree-sitter', True)": 157,
+      "('function', 'c', 'tree-sitter', False)": 48390,
+      "('function', 'c', 'tree-sitter', True)": 536,
+      "('function', 'c++', 'tree-sitter', False)": 11242,
+      "('function', 'c++', 'tree-sitter', True)": 311,
+      "('function', 'mig', 'tree-sitter', False)": 393,
+      "('function', 'python', 'tree-sitter', False)": 2424,
+      "('function', 'python', 'tree-sitter', True)": 62,
+      "('macro', 'c', 'tree-sitter', False)": 38476,
+      "('macro', 'c', 'tree-sitter', True)": 521,
+      "('macro', 'c++', 'tree-sitter', False)": 13334,
+      "('macro', 'c++', 'tree-sitter', True)": 32,
+      "('namespace', 'c++', 'tree-sitter', False)": 38,
+      "('struct', 'c', 'tree-sitter', False)": 5145,
+      "('struct', 'c', 'tree-sitter', True)": 6290,
+      "('struct', 'c++', 'tree-sitter', False)": 1763,
+      "('struct', 'c++', 'tree-sitter', True)": 1218,
+      "('type_alias', 'c', 'tree-sitter', False)": 3566,
+      "('type_alias', 'c', 'tree-sitter', True)": 11,
+      "('type_alias', 'c++', 'tree-sitter', False)": 1314,
+      "('type_alias', 'c++', 'tree-sitter', True)": 3,
+      "('variable', 'c', 'tree-sitter', False)": 36427,
+      "('variable', 'c', 'tree-sitter', True)": 157568,
+      "('variable', 'c++', 'tree-sitter', False)": 8808,
+      "('variable', 'c++', 'tree-sitter', True)": 17113,
+      "('variable', 'python', 'tree-sitter', False)": 680,
+      "('variable', 'python', 'tree-sitter', True)": 10590
+    },
+    "new_by_kind": {
+      "class": 398,
+      "enum": 340,
+      "field": 38486,
+      "function": 63358,
+      "macro": 52363,
+      "namespace": 38,
+      "struct": 14416,
+      "type_alias": 4894,
+      "variable": 231186
+    },
+    "old_by_identity": {
+      "('class', 'c++', 'tree-sitter', False)": 206,
+      "('class', 'c++', 'tree-sitter', True)": 5,
+      "('class', 'python', 'tree-sitter', False)": 186,
+      "('class', 'python', 'tree-sitter', True)": 1,
+      "('enum', 'c', 'tree-sitter', False)": 192,
+      "('enum', 'c', 'tree-sitter', True)": 46,
+      "('enum', 'c++', 'tree-sitter', False)": 93,
+      "('enum', 'c++', 'tree-sitter', True)": 9,
+      "('field', 'c', 'tree-sitter', False)": 26559,
+      "('field', 'c', 'tree-sitter', True)": 499,
+      "('field', 'c++', 'tree-sitter', False)": 11167,
+      "('field', 'c++', 'tree-sitter', True)": 157,
+      "('function', 'c', 'tree-sitter', False)": 48390,
+      "('function', 'c', 'tree-sitter', True)": 536,
+      "('function', 'c++', 'tree-sitter', False)": 11242,
+      "('function', 'c++', 'tree-sitter', True)": 311,
+      "('function', 'mig', 'tree-sitter', False)": 393,
+      "('function', 'python', 'tree-sitter', False)": 2424,
+      "('function', 'python', 'tree-sitter', True)": 62,
+      "('macro', 'c', 'tree-sitter', False)": 38476,
+      "('macro', 'c', 'tree-sitter', True)": 521,
+      "('macro', 'c++', 'tree-sitter', False)": 13334,
+      "('macro', 'c++', 'tree-sitter', True)": 32,
+      "('namespace', 'c++', 'tree-sitter', False)": 38,
+      "('struct', 'c', 'tree-sitter', False)": 5145,
+      "('struct', 'c', 'tree-sitter', True)": 6290,
+      "('struct', 'c++', 'tree-sitter', False)": 1763,
+      "('struct', 'c++', 'tree-sitter', True)": 1218,
+      "('type_alias', 'c', 'tree-sitter', False)": 3566,
+      "('type_alias', 'c', 'tree-sitter', True)": 11,
+      "('type_alias', 'c++', 'tree-sitter', False)": 1314,
+      "('type_alias', 'c++', 'tree-sitter', True)": 3,
+      "('variable', 'c', 'tree-sitter', False)": 36427,
+      "('variable', 'c', 'tree-sitter', True)": 157568,
+      "('variable', 'c++', 'tree-sitter', False)": 8808,
+      "('variable', 'c++', 'tree-sitter', True)": 17113,
+      "('variable', 'python', 'tree-sitter', False)": 680,
+      "('variable', 'python', 'tree-sitter', True)": 10590
+    },
+    "old_by_kind": {
+      "class": 398,
+      "enum": 340,
+      "field": 38382,
+      "function": 63358,
+      "macro": 52363,
+      "namespace": 38,
+      "struct": 14416,
+      "type_alias": 4894,
+      "variable": 231186
+    },
+    "removed": 0,
+    "removed_by_class": {},
+    "removed_by_kind": {},
+    "removed_field_by_class": {},
+    "removed_field_reclassified_as": {},
+    "removed_samples": [],
+    "removed_samples_by_class": {},
+    "removed_struct_by_class": {}
+  }
+}

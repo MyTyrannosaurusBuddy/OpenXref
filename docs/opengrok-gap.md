@@ -4,8 +4,8 @@
 
 - OpenGrok：`https://competitor-opengrok.x-ringtek1.com/source/`，项目 `xnu`
 - OpenXref：`https://competitor-opengrok.x-ringtek1.com/openxref/xnu/`
-- OpenXref 部署：二进制 `f3becf1`，web `f3becf1`，索引
-  `gen-1797345548326`，format 21，extractor 19
+- OpenXref 部署：二进制 `0771352`，web `0771352`，索引
+  `gen-1797388305216`，format 21，extractor 21
 
 ## 1. 项目模型（已完成对齐）
 
@@ -79,16 +79,22 @@ OpenXref `q=panic` 实测：100/页，可 `Load more`，目录/文件分组和�
 
 ## 4. XNU 索引质量
 
-当前索引是 L1（tree-sitter）单一 origin，部署 `f3becf1` / extractor 19：
+当前索引是 L1（tree-sitter）单一 origin，部署 `0771352` / extractor 21：
 
-- refs 2,203,737
-- resolved 1,520,756
+- refs 2,202,698
+- resolved 1,519,949
 - unsupported 300,828
-- ambiguous 213,715
-- unresolved 168,438（约 7.6%）
-- symbols 404,624
+- ambiguous 213,866
+- unresolved 168,055（约 7.6%）
+- symbols 405,479
 
-与上一部署（extractor 18，`gen-1797326800776`）相比：
+最近一轮 extractor 20→21（同语料、MIG 不变）只增加、不删除 identity：
+symbols +104（全部是之前漏掉的真实 field，如 `ifcq_disc_slots`、`ip6_un1`、
+`itk_settable_self`、`bpfp_header`），locations +104；refs -100、
+resolved +13、unresolved -115。详见
+`docs/data/extractor-diff-20-21.json`。
+
+历史对照：extractor 18（`gen-1797326800776`）→19：
 
 - refs +1,041、symbols -649；resolved +935、ambiguous -917、unresolved
   +1,023、unsupported 不变。

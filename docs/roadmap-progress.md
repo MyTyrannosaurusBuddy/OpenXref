@@ -118,11 +118,12 @@ semantics.
   reclassification counts and samples are in `docs/extractor-symbol-delta.md`
   and `docs/data/extractor-diff-18-19.json`.
 - The net -649 is field/struct identity churn: -653 fields, -10/+14 structs.
-  323 fields were reclassified on the same path, 132 changed kind elsewhere,
-  74 moved scope/path, 5 macro-call phantoms removed, and **119 fields with
-  the source name still present are no longer extracted** (attribute/macro
-  between type and declarator). A minimal two-version repro is recorded; the
-  parser fix is intentionally left for Review scheduling.
+  Confirmed only 178 fields at the same path/name/byte-range/role; the rest
+  are candidates: 128 same path different range, 17 same range different role,
+  132 same name other kind, 74 same name/kind elsewhere, 5 macro phantoms,
+  and **119 candidates whose source name is present but no extracted identity
+  remains**. Cross-file/same-name is not treated as proof of merge/no-loss.
+  The locatable 119 list is in the JSON; #52 owns the parser fix.
 - 14,209 common symbols changed only `local=false→true`; refs moved +935
   resolved / -917 ambiguous / +1,023 unresolved. Early 434,529 is **not**
   assumed comparable: same source/files but builder/extractor unknown (nearest
@@ -456,28 +457,34 @@ preview and keyboard navigation.
   `struct Inner *p` binds the class scope. Parser/index fixtures added.
 - Extractor 19 reindexes the deployed snapshot.
 
-### #52 (commit `a8f31d4` parser fix + `a21df9d` MIG/extractor20)
+### #52 (commit `0142364` + `b4d0467`, deployed `0771352`)
 
 - The extractor-19 field guard skipped every `field_declaration` without a
   tree-sitter `declarator`. Decorated real fields produce a nested
   declarator-less `field_declaration` (`itk_settable_self;`), so
   `XNU_PTRAUTH_SIGNED_PTR`, `__sized_by`, `__counted_by` and
   `STAILQ_ENTRY` members disappeared.
-- The guard now skips only elaborated tag declarations/definitions
-  (`struct Inner;`, `struct Inner { ... };`, `class Foo : ...`). Parser
-  fixtures cover decorated C and C++ fields, and index fixtures assert
-  `itk_settable_self`, `bpfp_header` and a second decorated member survive
-  both incremental and fresh builds.
-- Extractor bumped 19→20 so facts/no-op correctly invalidate. Same-corpus
-  production rebuild: 404,624→404,982 symbols, 486,823→487,762 locations.
-  Candidate-only diff is in `docs/data` workflow; examples
-  (`itk_settable_self`, `bpfp_header`, `bd_prev_fbuf`) were verified through
-  the deployed API, not by restoring an old total.
+- The guard now skips only tag-only declarations/definitions (`struct Inner;`,
+  `struct Inner { ... };`, `class Foo : ...`), including tab/comment-separated
+  keywords, while keeping a tag body followed by a real declarator
+  (`struct Inner { ... } value;`, `union { ... } member;`). Tests cover exact
+  byte ranges, containers, role, no tag-name Field, and no decorated-macro
+  Field.
+- Extractor bumped 20→21 because extractor-20 facts had already been
+  published and reused a stale cache when rules changed. Index fixtures now
+  compare an incremental v2 build against a first build in an empty
+  directory.
+- Same-corpus production `20→21` diff (`gen-1797386391569` →
+  `gen-1797388305216`, MIG unchanged): 405,375→405,479 symbols,
+  488,212→488,316 locations, 2,202,798→2,202,698 refs. **No identities were
+  removed; +104 fields were restored**, including `ifcq_disc_slots`,
+  `ip6_un1`, `itk_settable_self`, `bpfp_header`. Data:
+  `docs/data/extractor-diff-20-21.json`. No old total was targeted.
 
 ### Earlier prerequisite work
 
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `f3becf1` (binary + web); index
-  `gen-1797345548326`, extractor 19, format 21; compatible.
+- Deployment `0771352` (binary + web); index
+  `gen-1797388305216`, extractor 21, format 21; compatible.
