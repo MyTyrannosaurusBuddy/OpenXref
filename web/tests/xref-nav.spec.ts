@@ -817,6 +817,39 @@ test('light theme keeps selection and symbols visible', async ({ page }) => {
   ).toBe('#b6d7ff')
 })
 
+test('intra-line drag and double-click keep selection visible', async ({ page }) => {
+  await installMocks(page)
+  await openPanicFile(page)
+  const line = page.locator('.cm-line').filter({ hasText: 'void caller(void) {' }).first()
+  await line.scrollIntoViewIfNeeded()
+  const box = (await line.boundingBox())!
+  await page.mouse.move(box.x + 4, box.y + box.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 70, box.y + box.height / 2, { steps: 8 })
+  await page.mouse.up()
+  await expect
+    .poll(async () => page.evaluate(() => window.getSelection()?.toString() ?? ''))
+    .not.toBe('')
+  // The selection layer sits behind line backgrounds. An opaque active-line
+  // background hides intra-line selection even though the selection exists.
+  expect(
+    await page
+      .locator('.cm-activeLine')
+      .evaluate((element) => getComputedStyle(element).backgroundColor),
+  ).toBe('rgba(0, 0, 0, 0)')
+  expect(
+    await page
+      .locator('.cm-selectionBackground')
+      .first()
+      .evaluate((element) => getComputedStyle(element).backgroundColor),
+  ).toBe('rgb(182, 215, 255)')
+
+  await page.mouse.dblclick(box.x + 12, box.y + box.height / 2)
+  expect(
+    (await page.evaluate(() => window.getSelection()?.toString() ?? '')).length,
+  ).toBeGreaterThan(0)
+})
+
 test('source viewer is read-only but remains selectable', async ({ page }) => {
   await installMocks(page)
   await openPanicFile(page)

@@ -611,7 +611,10 @@ const view = new EditorView({
           color: '#6e7781',
           borderRight: '1px solid #d0d7de',
         },
-        '.cm-activeLine': { backgroundColor: '#f0f3f6' },
+        // CodeMirror paints selection in a negative-z layer below line
+        // backgrounds. An opaque active-line background would hide
+        // intra-line/double-click selection; keep the gutter as the marker.
+        '.cm-activeLine': { backgroundColor: 'transparent' },
         '.cm-activeLineGutter': { backgroundColor: '#e6ebf0' },
         '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection':
           { backgroundColor: '#b6d7ff !important', color: '#1f2328 !important' },
