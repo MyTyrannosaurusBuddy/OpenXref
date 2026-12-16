@@ -3740,6 +3740,74 @@ fn class_word_in_comment_does_not_make_header_cpp() {
 }
 
 #[test]
+fn macro_identifier_condition_incremental_matches_fresh() {
+    let root = tempfile::tempdir().unwrap();
+    let inc = tempfile::tempdir().unwrap();
+    let full = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let v1 = "#define CONST const\n#define U 1\n#define DEC(T)\n#define f(...) 0\n#if 0\n#undef DEC\n#endif\n#if U\n#undef f\n#endif\nstruct S { int *DEC(int) data; void f(int) CONST; };\n";
+    let v2 = "#define CONST const\n#define U 1\n#define DEC(T)\n#define g(...) 0\n#if 0\n#undef DEC\n#endif\n#if 0\n#elif U\n#undef g\n#endif\nstruct S { int *DEC(int) data; void f(int) CONST; void g(int) CONST; };\n";
+    write(root.path(), "macro.cpp", v1);
+    build_index(&IndexOptions::new(root.path(), inc.path())).unwrap();
+    build_index(&IndexOptions::new(root.path(), full.path())).unwrap();
+    let dump = |index: &Path| {
+        type Row = (String, String, Option<String>, String, u32, u32, String);
+        let s = Searcher::open(root.path(), index).unwrap();
+        let conn = s.store().conn();
+        let rows: Vec<Row> = conn
+            .prepare(
+                "SELECT s.name, s.kind, s.params, COALESCE(s.scope,''), l.start_byte, l.end_byte, l.role
+                 FROM symbols s
+                 JOIN symbol_locations l ON l.symbol_id=s.id
+                 JOIN files f ON f.id=l.file_id
+                 WHERE f.path='macro.cpp' AND s.kind IN ('field','function')
+                 ORDER BY l.start_byte, l.end_byte, s.name, s.kind, l.role",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        rows
+    };
+    assert_eq!(dump(inc.path()), dump(full.path()));
+    write(root.path(), "macro.cpp", v2);
+    build_index(&IndexOptions::new(root.path(), inc.path())).unwrap();
+    build_index(&IndexOptions::new(root.path(), fresh.path())).unwrap();
+    let rows = dump(inc.path());
+    assert_eq!(
+        rows,
+        dump(fresh.path()),
+        "incremental v2 must match fresh v2"
+    );
+    let find = |name: &str| {
+        rows.iter()
+            .find(|(row, ..)| row == name)
+            .unwrap_or_else(|| panic!("missing {name}: {rows:?}"))
+    };
+    let data = find("data");
+    assert_eq!(data.1, "field");
+    assert_eq!(data.2, None);
+    assert_eq!(data.6, "definition");
+    assert_eq!(&v2[data.4 as usize..data.5 as usize], "data");
+    for name in ["f", "g"] {
+        let method = find(name);
+        assert_eq!(method.1, "function", "{name}: {method:?}");
+        assert_eq!(method.2.as_deref(), Some("(int)"), "{name}");
+        assert_eq!(method.6, "declaration", "{name}");
+        assert_eq!(&v2[method.4 as usize..method.5 as usize], name);
+    }
+    assert!(
+        !rows.iter().any(|(name, kind, ..)| {
+            (name == "CONST" || name == "DEC") && (kind == "field" || kind == "function")
+        }),
+        "identifier condition produced phantom: {rows:?}"
+    );
+}
+
+#[test]
 fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

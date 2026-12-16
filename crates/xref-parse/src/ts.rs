@@ -1222,6 +1222,9 @@ fn is_macro_identifier(name: &str) -> bool {
 /// Evaluate a simple literal `#if` condition. Returns None for expressions we
 /// do not evaluate (identifiers, macros, defined(), etc).
 fn literal_condition_value(node: Node, source: &[u8]) -> Option<bool> {
+    if node.kind() != "number_literal" {
+        return None;
+    }
     let text = node.utf8_text(source).ok()?.trim();
     let cleaned = text.trim_end_matches(['u', 'U', 'l', 'L']);
     let (digits, radix) = if let Some(rest) = cleaned
@@ -1240,7 +1243,7 @@ fn literal_condition_value(node: Node, source: &[u8]) -> Option<bool> {
         (cleaned, 10)
     };
     if digits.is_empty() {
-        return Some(false);
+        return None;
     }
     u128::from_str_radix(digits, radix)
         .ok()
@@ -2456,6 +2459,36 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
                     .any(|symbol| symbol.kind == SymbolKind::Function && symbol.name == "DEC"),
                 "phantom DEC: {:?}",
                 pf.symbols
+            );
+        }
+    }
+
+    #[test]
+    fn macro_identifier_condition_is_not_literal_zero() {
+        let cases: &[&[u8]] = &[
+            b"#define CONST const\n#define U 1\n#define f(...) 0\n#if U\n#undef f\n#endif\nstruct S { void f(int) CONST; };\n",
+            b"#define CONST const\n#define U 1\n#define f(...) 0\n#if 0\n#elif U\n#undef f\n#endif\nstruct S { void f(int) CONST; };\n",
+        ];
+        for src in cases {
+            let pf = parse_file(Language::Cpp, src);
+            let method = pf
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == "f" && symbol.kind == SymbolKind::Function)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing method f: {:?}\\nsource={}",
+                        pf.symbols,
+                        String::from_utf8_lossy(src)
+                    )
+                });
+            assert!(method.declaration);
+            assert_eq!(method.params.as_deref(), Some("(int)"));
+            assert!(
+                !pf.symbols
+                    .iter()
+                    .any(|symbol| symbol.kind == SymbolKind::Field && symbol.name == "CONST"),
+                "identifier condition must not be treated as literal zero"
             );
         }
     }
