@@ -79,9 +79,18 @@ jobs:
       - name: Verify committed fixture cleanup on failure
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-java/test-verify-cleanup.sh
+      - name: Verify committed scip-kotlin fixture
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-kotlin/verify-committed.sh
+      - name: Verify committed scip-kotlin fixture cleanup on failure
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-kotlin/test-verify-cleanup.sh
       - name: Benchmark harness tests and 50-file smoke
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_scale.py -v
+      - name: Mixed workload harness tests and smoke
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_mixed_workload.py -v
       - name: API v1 schema contract tests
         shell: bash
         run: |
