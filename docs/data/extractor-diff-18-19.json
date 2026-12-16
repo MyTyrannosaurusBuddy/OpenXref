@@ -388,6 +388,15 @@
         "scope": ""
       }
     ],
+    "candidate_field_kind_distribution": {
+      "class": 2,
+      "enum": 9,
+      "field": 97,
+      "function": 6,
+      "macro": 88,
+      "struct": 184,
+      "variable": 56
+    },
     "changed_breakdown": {
       "local flag": 14209,
       "locations": 54
@@ -543,6 +552,11 @@
       "confirmed: same path/name/range and role (1 of 1 old locations)": 168,
       "confirmed: same path/name/range and role (1 of 2 old locations)": 5,
       "confirmed: same path/name/range and role (2 of 2 old locations)": 5
+    },
+    "confirmed_field_kind_distribution": {
+      "class": 2,
+      "enum": 9,
+      "struct": 167
     },
     "local_changes": {
       "(False, True)": 14209
@@ -3054,15 +3068,6 @@
       "confirmed: same path/name/range and role (1 of 1 old locations)": 168,
       "confirmed: same path/name/range and role (1 of 2 old locations)": 5,
       "confirmed: same path/name/range and role (2 of 2 old locations)": 5
-    },
-    "removed_field_reclassified_as": {
-      "class": 2,
-      "enum": 9,
-      "field": 97,
-      "function": 6,
-      "macro": 88,
-      "struct": 184,
-      "variable": 56
     },
     "removed_samples": [
       {

@@ -39,6 +39,13 @@ The extractor-18 builder embedded `commit=unknown`; it was built from worktree
 21 and facts schema 2. The full machine-readable diff is
 `docs/data/extractor-diff-18-19.json`.
 
+`candidate_*` classes only match path+name (optionally a different range or
+role); `confirmed_*` requires same path+start_byte+end_byte+role. The JSON
+keeps `candidate_field_kind_distribution` and
+`confirmed_field_kind_distribution` separately. There is no
+"removed_field_reclassified_as" key: that older counter dropped range/role
+and was withdrawn (#32).
+
 Disk usage measured with `du -sb`: extractor 18 generation 877,897,073 bytes,
 extractor 19 generation 877,872,553 bytes (both retained on the compute host).
 `symbol_locations` is the final index table, not raw parser output; raw
@@ -85,11 +92,19 @@ candidate pending #52/source review:
 | **candidate: field name present in source, no extracted identity** | **119** |
 | candidate: macro-invocation field (phantom) | 5 |
 
-The confirmed 178 become: struct 184, field 97, macro 88, variable 56,
-enum 9, function 6, class 2 (`removed_field_reclassified_as` counts kinds, so
-one old field can map to multiple new kinds). The label is still
-"confirmed location overlap + role", not a proof that every old location was
-preserved: 5 confirmations match only 1 of 2 old locations and 5 match 2 of 2.
+Kind reclassification is **not** claimed here. The confirmed classifier requires
+same path/name/byte range and role; an earlier draft's
+`removed_field_reclassified_as` counter ignored range/role and produced a
+misleading "178 become struct" distribution, so that counter is withdrawn
+(#32). A field that moved ranges or changed role stays a candidate. Even a
+confirmation is location overlap, not proof every old location survived:
+5 confirmations match only 1 of 2 old locations and 5 match 2 of 2.
+
+The replacement `candidate_field_kind_distribution` (same path+name, any
+range/role) is: struct 184, field 97, macro 88, variable 56, enum 9, function
+6, class 2. It is explicitly a **candidate** signal and must not be read as
+"178 confirmed fields became structs".
+
 Examples:
 
 - `struct ExpansionData { ... }` nested in a class was an old `field`
@@ -163,5 +178,6 @@ not 18. Therefore:
 
 - L1 only; no SCIP/compiler context, so this says nothing about L2 accuracy.
 - One corpus (XNU), one host; not extrapolated to AOSP.
-- The 119 missing-field defect is measured but intentionally left for Review
-  to schedule a parser fix. No old symbol total was restored artificially.
+- The 119 "missing-field" identities are historical heuristic candidates from
+  the extractor 18 → 19 snapshot. #52 later restored decorated fields and
+  bumped the extractor; 119 is not a current defect count.

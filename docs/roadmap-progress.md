@@ -6,7 +6,7 @@ slices.
 
 | Issue | Theme | State | Next concrete slice |
 |---|---|---|---|
-| #32 | Reproducible scale/quality/latency benchmarks | Extractor delta shipped | Fixed XNU extractor 18→19 diff + heuristic candidates + deterministic tool; next historical baseline/1M and broader benchmark matrix |
+| #32 | Reproducible scale/quality/latency benchmarks | Extractor delta shipped | Fixed XNU extractor 18→19 diff + candidate/confirmed split + deterministic tool; next historical baseline/1M and broader benchmark matrix |
 | #33 | Workspace/repository/revision identity | First slice shipped | `/api/v1/workspace` exposes repo names/file counts; next: actual commit/dirty or explicit unknown per repo |
 | #34 | Retained immutable snapshots | First slice shipped | `/api/v1/snapshots` lists generations/current/loaded; next explicit retained selection + GC dry-run |
 | #35 | Resumable bounded search/refs | Partial | Default-view refs keyset postings shipped; next per-origin postings, full-text/symbol/file continuation and completion/count contract |
@@ -21,7 +21,7 @@ slices.
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
 | #46 | CI/releases/compatibility gates | Partial | Three-OS package/install dry-run green; next tagged GitHub Release and transitive notices |
-| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 21 restores 104 fields with no removals; next Review acceptance and targeted parser limitations |
+| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 27 keeps explicit declarators, decorated fields and real methods; next Review acceptance and parser-limit notes |
 
 ## Delivered first slices
 
@@ -485,6 +485,51 @@ preview and keyboard navigation.
   removed; +104 fields were restored**, including `ifcq_disc_slots`,
   `ip6_un1`, `itk_settable_self`, `bpfp_header`. Data:
   `docs/data/extractor-diff-20-21.json`. No old total was targeted.
+
+### #52 extractor 21→27 correction (binary `cd04cba`)
+
+Review found that the extractor-21 guard still dropped legal members:
+
+```cpp
+struct T { struct Foo f{}; struct ns::Foo other; struct Foo *p{}; };
+virtual LIBKERN_RETURNS_NOT_RETAINED IOService * probe(...);
+uint8_t * __counted_by(len) data;
+```
+
+- The guard is now declarator-first: a `field_declaration` with an explicit
+  declarator is never dropped (`f{}`, `ns::Foo other`, `*p{}`). Only a
+  declarator-less tag-specifier type is treated as a tag-only declaration.
+- Truncated decorators (`... MACRO("x")`) are skipped only when the chain is
+  not a real signature. Real methods hidden behind return-type/override
+  macros are classified as functions again (`probe`, `matchLocation`,
+  `getBytesNoCopy`, `tellChangeDown`, `initWithSpecification`).
+- A trailing `ERROR` identifier after a macro declarator is recovered as the
+  real field (`__counted_by(len) data` keeps `data`, not the macro name).
+  The field does not inherit the macro argument list as `params`.
+- Extractor bumped 21→27 while iterating. Intermediate extractor 23/25
+  snapshots were superseded and are not claimed as correct.
+- Final same-corpus `21→27` diff (`gen-1797388305216` →
+  `gen-1797394265473`, MIG unchanged): symbols 405,479→405,201, locations
+  488,316→488,177, refs 2,202,698→2,202,833. Removed identities: 570 fields,
+  6 functions (all six names still exist with a changed params key); added:
+  146 fields, 152 functions (field→function classification of header
+  methods). Confirmed same path/name/range+role removals are 4, all tag
+  duplicates (`in6_nbrinfo_64`, `in6_defrouter_64`, `in6_route_info`,
+  `in6_route_info_64`): the old build emitted both `struct` and a phantom
+  `field` at the tag range; the new build emits only the struct. Everything
+  else is a candidate range/role/scope change, not claimed as lossless.
+- Online verification after restarting the pinned server: `pf_state_expires`
+  (declaration+definition function), `matchLocation`/`probe`/`getBytesNoCopy`
+  as functions, `itk_settable_self`, `bpfp_header`, `ifcq_disc_slots`,
+  `ip6_un1` as fields with byte ranges on the real identifiers.
+- Known remaining limitation: standalone decorator tokens that tree-sitter
+  parses as a separate bare `field_declaration` (for example
+  `APPLE_KEXT_OVERRIDE`) may still appear as fields; they are not a
+  declarator owned by the member. `XNU_PTRAUTH_SIGNED_PTR` no longer does.
+- Deployed: binary `cd04cba`, web `0a1c51a`, index
+  `gen-1797394265473`, extractor 27, format 21. The long-running server had
+  to be restarted; before that it served the pinned
+  `gen-1797388305216` snapshot.
 
 ### Earlier prerequisite work
 

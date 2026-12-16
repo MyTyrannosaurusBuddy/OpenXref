@@ -520,11 +520,13 @@
         "scope": "15:_exception_info"
       }
     ],
+    "candidate_field_kind_distribution": {},
     "changed_breakdown": {},
     "changed_common": 0,
     "changed_samples": [],
     "common": 405375,
     "confirmed_by_class": {},
+    "confirmed_field_kind_distribution": {},
     "local_changes": {},
     "missing_field_candidates": [],
     "new_by_identity": {
@@ -633,7 +635,6 @@
     "removed_by_class": {},
     "removed_by_kind": {},
     "removed_field_by_class": {},
-    "removed_field_reclassified_as": {},
     "removed_samples": [],
     "removed_samples_by_class": {},
     "removed_struct_by_class": {}
