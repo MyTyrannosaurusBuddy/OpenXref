@@ -529,7 +529,9 @@ uint8_t * __counted_by(len) data;
 - Deployed: binary `cd04cba`, web `0a1c51a`, index
   `gen-1797394265473`, extractor 27, format 21. The long-running server had
   to be restarted; before that it served the pinned
-  `gen-1797388305216` snapshot.
+  `gen-1797388305216` snapshot. `deploy/artifact-manifest.json` was
+  regenerated with `SOURCE_COMMIT=cd04cba` and reports binary/index/live
+  generation, served web hashes and source metadata all consistent.
 
 ### Earlier prerequisite work
 
