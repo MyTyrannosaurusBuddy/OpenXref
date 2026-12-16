@@ -3549,6 +3549,16 @@ struct S {
     void c(int /* arg */) CONST;
 };
 struct P { int (*cb)(int); struct P *next; void (*hooks[2])(void); };
+#define mf(...) 0
+#undef mf
+struct F { void mf(int) CONST; };
+struct G { void mg(int) CONST; };
+#define mg(...) 0
+#ifdef STUBS
+#define mh(...) 0
+#else
+struct H { void mh(int) CONST; };
+#endif
 "#;
     let (_root, _idx, s) = indexed(&[("a.cpp", source)]);
     let conn = s.store().conn();
@@ -3604,6 +3614,12 @@ struct P { int (*cb)(int); struct P *next; void (*hooks[2])(void); };
     }
     for name in ["cb", "next", "hooks"] {
         assert_eq!(by_name(name).1, "field", "{name} must stay a field");
+    }
+    for name in ["mf", "mg", "mh"] {
+        let method = by_name(name);
+        assert_eq!(method.1, "function", "{name}: {method:?}");
+        assert_eq!(method.2.as_deref(), Some("(int)"), "{name}");
+        assert_eq!(method.5, "declaration", "{name}");
     }
     assert!(
         !rows.iter().any(|(name, kind, ..)| {

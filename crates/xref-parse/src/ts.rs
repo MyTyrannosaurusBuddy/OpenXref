@@ -49,7 +49,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
     let function_macros = if matches!(lang, Language::C | Language::Cpp) {
         function_like_macros(root, source)
     } else {
-        HashSet::new()
+        FunctionMacros::default()
     };
 
     let mut def_positions: HashSet<(u32, u32)> = HashSet::new();
@@ -1023,7 +1023,7 @@ struct MemberDecl<'a> {
 fn member_declaration<'a>(
     node: Node<'a>,
     source: &[u8],
-    function_macros: &HashSet<String>,
+    function_macros: &FunctionMacros,
 ) -> Option<MemberDecl<'a>> {
     // A function-like macro used as a declarator is a decorator when the real
     // field follows as a trailing ERROR identifier:
@@ -1063,7 +1063,7 @@ fn member_declaration<'a>(
 fn has_function_macro_declarator(
     node: Node,
     source: &[u8],
-    function_macros: &HashSet<String>,
+    function_macros: &FunctionMacros,
 ) -> bool {
     let mut declarator = node.child_by_field_name("declarator");
     while let Some(current) = declarator {
@@ -1071,7 +1071,7 @@ fn has_function_macro_declarator(
             if let Some(name) = current.child_by_field_name("declarator") {
                 if name
                     .utf8_text(source)
-                    .is_ok_and(|name| function_macros.contains(name))
+                    .is_ok_and(|name| function_macros.is_visible(name, node))
                 {
                     return true;
                 }
@@ -1117,26 +1117,119 @@ fn collect_function_declarators<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
     }
 }
 
-/// Names of function-like preprocessor macros defined in this file. They are
-/// decorators when tree-sitter uses them as a field's function declarator
-/// (`int *DECORATE() a;`), not real methods.
-fn function_like_macros(root: Node, source: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
+/// Function-like macro definitions with their source position and conditional
+/// branch ancestry. A name being defined somewhere in the file is not enough:
+/// an `#undef` or a definition in a mutually exclusive `#if` branch must not
+/// hide a real method that happens to share the name.
+#[derive(Default)]
+struct FunctionMacros {
+    events: Vec<MacroEvent>,
+}
+
+struct MacroEvent {
+    name: String,
+    start: usize,
+    /// Conditional branch ancestry of the definition/undef as
+    /// `(conditional node id, branch key)`. An event is only usable at a
+    /// declaration when the declaration is inside the same branch; the
+    /// `#else`/`#elif` child gets its own key because tree-sitter keeps both
+    /// branches under one `preproc_ifdef` node.
+    branches: Vec<(usize, usize)>,
+    define: bool,
+}
+
+impl FunctionMacros {
+    fn is_visible(&self, name: &str, node: Node) -> bool {
+        let declaration_branches = conditional_ancestors(node);
+        let mut visible = false;
+        for event in &self.events {
+            if event.start >= node.start_byte() {
+                break;
+            }
+            if event.name != name {
+                continue;
+            }
+            if !event
+                .branches
+                .iter()
+                .all(|branch| declaration_branches.contains(branch))
+            {
+                continue;
+            }
+            visible = event.define;
+        }
+        visible
+    }
+}
+
+fn is_conditional_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" | "preproc_elifdef"
+    )
+}
+
+fn conditional_ancestors(node: Node) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if is_conditional_kind(parent.kind()) {
+            let branch = if matches!(
+                current.kind(),
+                "preproc_else" | "preproc_elif" | "preproc_elifdef"
+            ) {
+                current.id()
+            } else {
+                0
+            };
+            out.push((parent.id(), branch));
+        }
+        current = parent;
+    }
+    out
+}
+
+fn function_like_macros(root: Node, source: &[u8]) -> FunctionMacros {
+    let mut events = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if node.kind() == "preproc_function_def" {
-            if let Some(name) = node.child_by_field_name("name") {
-                if let Ok(text) = name.utf8_text(source) {
-                    out.insert(text.to_string());
+        match node.kind() {
+            "preproc_function_def" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    if let Ok(name) = name.utf8_text(source) {
+                        events.push(MacroEvent {
+                            name: name.to_string(),
+                            start: node.start_byte(),
+                            branches: conditional_ancestors(node),
+                            define: true,
+                        });
+                    }
                 }
             }
+            "preproc_call" => {
+                if let Ok(text) = node.utf8_text(source) {
+                    let text = text.trim_start();
+                    if let Some(rest) = text.strip_prefix("#undef") {
+                        if let Some(name) = rest.split_whitespace().next() {
+                            events.push(MacroEvent {
+                                name: name.to_string(),
+                                start: node.start_byte(),
+                                branches: conditional_ancestors(node),
+                                define: false,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             stack.push(child);
         }
     }
-    out
+    events.sort_by_key(|event| event.start);
+    FunctionMacros { events }
 }
 
 /// A decorator macro parsed as a function declarator with argument-list-like
@@ -1145,7 +1238,7 @@ fn function_like_macros(root: Node, source: &[u8]) -> HashSet<String> {
 fn has_macro_shaped_declarator(
     node: Node,
     source: &[u8],
-    function_macros: &HashSet<String>,
+    function_macros: &FunctionMacros,
 ) -> bool {
     let mut declarator = node.child_by_field_name("declarator");
     while let Some(current) = declarator {
@@ -1157,7 +1250,7 @@ fn has_macro_shaped_declarator(
             let is_function_macro = current
                 .child_by_field_name("declarator")
                 .and_then(|name| name.utf8_text(source).ok())
-                .is_some_and(|name| function_macros.contains(name));
+                .is_some_and(|name| function_macros.is_visible(name, node));
             if name_ok && (is_function_macro || !parameters_are_function_signature(current)) {
                 return true;
             }
@@ -2145,6 +2238,46 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn macro_visibility_respects_undef_and_source_order() {
+        let src = b"#define CONST const\n#define f(...) 0\n#undef f\nstruct S { void f(int) CONST; };\nstruct T { void g(int) CONST; };\n#define g(...) 0\n";
+        let pf = parse_file(Language::Cpp, src);
+        for expected in ["f", "g"] {
+            let method = pf
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == expected && symbol.kind == SymbolKind::Function)
+                .unwrap_or_else(|| panic!("missing method {expected}"));
+            assert!(method.declaration);
+            assert_eq!(method.params.as_deref(), Some("(int)"));
+        }
+        assert!(
+            !pf.symbols
+                .iter()
+                .any(|symbol| symbol.kind == SymbolKind::Field && symbol.name == "CONST"),
+            "trailing CONST must not become a Field"
+        );
+    }
+
+    #[test]
+    fn macro_visibility_respects_conditional_branches() {
+        let src = b"#define CONST const\n#ifdef STUBS\n#define f(...) 0\n#else\nstruct S { void f(int) CONST; };\n#endif\n";
+        let pf = parse_file(Language::Cpp, src);
+        let method = pf
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "f" && symbol.kind == SymbolKind::Function)
+            .expect("method f in the non-STUBS branch");
+        assert!(method.declaration);
+        assert_eq!(method.params.as_deref(), Some("(int)"));
+        assert!(
+            !pf.symbols
+                .iter()
+                .any(|symbol| symbol.kind == SymbolKind::Field && symbol.name == "CONST"),
+            "mutually exclusive macro stub must not hide f"
+        );
     }
 
     #[test]
