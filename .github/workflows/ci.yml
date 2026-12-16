@@ -107,6 +107,7 @@ jobs:
           bash deploy/release/test-version.sh
           bash deploy/release/test-verify-archive.sh
           bash deploy/release/test-package-args.sh
+          python3 deploy/release/test-external-manifest.py -v
           bash deploy/cloud/test-source-match.sh
           python3 tools/test_compare_extractor_snapshots.py
       - name: Package dry-run
@@ -115,5 +116,16 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/dist"
           tarball="$(bash deploy/release/package.sh "ci-${GITHUB_SHA::7}" linux "$out")"
+          manifest="$out/openxref-ci-${GITHUB_SHA::7}-external-sha256.json"
+          python3 deploy/release/external-manifest.py create \
+            --version "ci-${GITHUB_SHA::7}" \
+            --build-sha "$GITHUB_SHA" \
+            --out "$manifest" \
+            "$tarball"
+          python3 deploy/release/external-manifest.py verify \
+            --manifest "$manifest" \
+            --artifacts-dir "$out" \
+            --expect-version "ci-${GITHUB_SHA::7}" \
+            --expect-build-sha "$GITHUB_SHA"
           root="$(bash deploy/release/verify-archive.sh "$tarball" "$RUNNER_TEMP/archive")"
           bash deploy/release/install-smoke.sh "$root" 17890 "$GITHUB_SHA"
