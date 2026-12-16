@@ -21,7 +21,7 @@ slices.
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
 | #46 | CI/releases/compatibility gates | Partial | Three-OS package/install dry-run green; next tagged GitHub Release and transitive notices |
-| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 27 keeps explicit declarators, decorated fields and real methods; next Review acceptance and parser-limit notes |
+| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 28 keeps explicit declarators, decorated fields, real methods and function-pointer member names; next Review acceptance and parser-limit notes |
 
 ## Delivered first slices
 
@@ -486,7 +486,7 @@ preview and keyboard navigation.
   `ip6_un1`, `itk_settable_self`, `bpfp_header`. Data:
   `docs/data/extractor-diff-20-21.json`. No old total was targeted.
 
-### #52 extractor 21→27 correction (binary `cd04cba`)
+### #52 extractor 21→28 correction (binary `aa809a4`)
 
 Review found that the extractor-21 guard still dropped legal members:
 
@@ -506,31 +506,40 @@ uint8_t * __counted_by(len) data;
 - A trailing `ERROR` identifier after a macro declarator is recovered as the
   real field (`__counted_by(len) data` keeps `data`, not the macro name).
   The field does not inherit the macro argument list as `params`.
-- Extractor bumped 21→27 while iterating. Intermediate extractor 23/25
+- Extractor bumped 21→28 while iterating. Intermediate extractor 23/25
   snapshots were superseded and are not claimed as correct.
-- Final same-corpus `21→27` diff (`gen-1797388305216` →
-  `gen-1797394265473`, MIG unchanged): symbols 405,479→405,201, locations
-  488,316→488,177, refs 2,202,698→2,202,833. Removed identities: 570 fields,
-  6 functions (all six names still exist with a changed params key); added:
-  146 fields, 152 functions (field→function classification of header
-  methods). Confirmed same path/name/range+role removals are 4, all tag
-  duplicates (`in6_nbrinfo_64`, `in6_defrouter_64`, `in6_route_info`,
+- Extractor 28 also follows parenthesized declarators, so function-pointer
+  members and aliases get their real name instead of the return type:
+  `void (*ifc_create)(...)` was previously a field named `errno_t`;
+  `typedef errno_t (*image4_cs_trap_handler_t)(...)` was an alias named
+  `errno_t`. These are name corrections, not new code.
+- Final same-corpus `21→28` diff (`gen-1797388305216` →
+  `gen-1797395336484`, MIG unchanged): symbols 405,479→406,764, locations
+  488,316→489,728, refs 2,202,698→2,201,280. Removed identities: 705 fields,
+  36 functions, 217 aliases, 54 variables; added: 963 fields, 370 functions,
+  607 aliases, 357 variables. Most churn is the wrong-name correction above;
+  for example old `errno_t#(...)` identities disappear in favour of
+  `ifc_create`, `ni_dequeue`, `image4_cs_trap_handler_t`. Confirmed same
+  path/name/range+role removals are still only 4, all tag duplicates
+  (`in6_nbrinfo_64`, `in6_defrouter_64`, `in6_route_info`,
   `in6_route_info_64`): the old build emitted both `struct` and a phantom
   `field` at the tag range; the new build emits only the struct. Everything
   else is a candidate range/role/scope change, not claimed as lossless.
 - Online verification after restarting the pinned server: `pf_state_expires`
   (declaration+definition function), `matchLocation`/`probe`/`getBytesNoCopy`
   as functions, `itk_settable_self`, `bpfp_header`, `ifcq_disc_slots`,
-  `ip6_un1` as fields with byte ranges on the real identifiers.
+  `ip6_un1` as fields with byte ranges on the real identifiers;
+  `ifc_create`/`ni_dequeue` fields and `image4_cs_trap_handler_t` alias have
+  their real names and ranges.
 - Known remaining limitation: standalone decorator tokens that tree-sitter
   parses as a separate bare `field_declaration` (for example
   `APPLE_KEXT_OVERRIDE`) may still appear as fields; they are not a
   declarator owned by the member. `XNU_PTRAUTH_SIGNED_PTR` no longer does.
-- Deployed: binary `cd04cba`, web `0a1c51a`, index
-  `gen-1797394265473`, extractor 27, format 21. The long-running server had
-  to be restarted; before that it served the pinned
-  `gen-1797388305216` snapshot. `deploy/artifact-manifest.json` was
-  regenerated with `SOURCE_COMMIT=cd04cba` and reports binary/index/live
+- Deployed: binary `aa809a4`, web `0a1c51a`, index
+  `gen-1797395336484`, extractor 28, format 21. The long-running server had
+  to be restarted after every reindex; before that it served the pinned
+  previous snapshot. `deploy/artifact-manifest.json` was regenerated with
+  `SOURCE_COMMIT=aa809a4` and reports binary/index/live
   generation, served web hashes and source metadata all consistent.
 
 ### Earlier prerequisite work
