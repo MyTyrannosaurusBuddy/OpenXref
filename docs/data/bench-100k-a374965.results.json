@@ -1,0 +1,255 @@
+{
+  "comparison": {
+    "clean_logical_digest": {
+      "combined": "cd02dcf45c407f781382cc00e3933ae694fe9f5743d76c768d8bf8a9f8d006c0",
+      "rows": {
+        "files": 100000,
+        "ref_targets": 604000,
+        "refs": 424000,
+        "symbol_locations": 561703,
+        "symbols": 561703
+      },
+      "tables": {
+        "files": "608531d5e8a640db9e30e94b20563b58bc14e4c567bb7abfbea518a1c15c70d1",
+        "ref_targets": "f62b0eb77c4882eeaf4f62692e60a2d44e0861352b5e5d1372c782873ea508a0",
+        "refs": "7d371bf23e5411119b174d5e4c45ae870f0fccd6a0ef315330336ff15f550699",
+        "symbol_locations": "4b915cc509270eff4d3e9c6bfc283b0b669a7ca4f1777436ae0fdba6123312fa",
+        "symbols": "367aaf3e58995138c29151eb2f6f7de3ef779519f69a456f317cf41d53475b26"
+      }
+    },
+    "incremental_logical_digest": {
+      "combined": "cd02dcf45c407f781382cc00e3933ae694fe9f5743d76c768d8bf8a9f8d006c0",
+      "rows": {
+        "files": 100000,
+        "ref_targets": 604000,
+        "refs": 424000,
+        "symbol_locations": 561703,
+        "symbols": 561703
+      },
+      "tables": {
+        "files": "608531d5e8a640db9e30e94b20563b58bc14e4c567bb7abfbea518a1c15c70d1",
+        "ref_targets": "f62b0eb77c4882eeaf4f62692e60a2d44e0861352b5e5d1372c782873ea508a0",
+        "refs": "7d371bf23e5411119b174d5e4c45ae870f0fccd6a0ef315330336ff15f550699",
+        "symbol_locations": "4b915cc509270eff4d3e9c6bfc283b0b669a7ca4f1777436ae0fdba6123312fa",
+        "symbols": "367aaf3e58995138c29151eb2f6f7de3ef779519f69a456f317cf41d53475b26"
+      }
+    },
+    "incremental_vs_clean_logical_digest_equal": true,
+    "incremental_vs_clean_manifest_equal": true,
+    "query_mismatches": [],
+    "query_payload_normalization": "snapshot_id and generation removed; all hit/count/evidence fields compared",
+    "representative_queries_compared": 6
+  },
+  "corpus": {
+    "bytes": 26299501,
+    "digest_sha256": "699b45685da7883844d0fabb8e27797ae53c3ed08f75cd3b2acb20ec2d07cf28",
+    "duplicate_definitions": 10000,
+    "files": 100000,
+    "hotspot_files": 100000,
+    "large_files": 200,
+    "unicode_files": 2703
+  },
+  "corpus_after_change": {
+    "changed_files": 1000,
+    "digest_sha256": "dce3c3b63a51afefb4aab48736fb19f38bd5976b203fc200a80b61dab710eb7e",
+    "fraction": 0.01
+  },
+  "index_after_change_1pct": {
+    "builder": {
+      "commit": "a374965e7393c0721e0e9fbb4825e5aea1a73e58",
+      "dirty": "false",
+      "index_format": 21,
+      "version": "0.1.0"
+    },
+    "bytes": 324677178,
+    "extractor_version": 36,
+    "files": 100000,
+    "format": 21,
+    "generation": "gen-1797408491665",
+    "index_dir_bytes": 967075417,
+    "languages": null,
+    "refs": 424000,
+    "symbols": 561703
+  },
+  "index_after_clean_rebuild": {
+    "builder": {
+      "commit": "a374965e7393c0721e0e9fbb4825e5aea1a73e58",
+      "dirty": "false",
+      "index_format": 21,
+      "version": "0.1.0"
+    },
+    "bytes": 365556075,
+    "extractor_version": 36,
+    "files": 100000,
+    "format": 21,
+    "generation": "gen-1797408560091",
+    "index_dir_bytes": 622051458,
+    "languages": null,
+    "refs": 424000,
+    "symbols": 561703
+  },
+  "index_after_full": {
+    "builder": {
+      "commit": "a374965e7393c0721e0e9fbb4825e5aea1a73e58",
+      "dirty": "false",
+      "index_format": 21,
+      "version": "0.1.0"
+    },
+    "bytes": 365146393,
+    "extractor_version": 36,
+    "files": 100000,
+    "format": 21,
+    "generation": "gen-1797408367824",
+    "index_dir_bytes": 621371969,
+    "languages": null,
+    "refs": 424000,
+    "symbols": 560703
+  },
+  "index_after_noop": {
+    "builder": {
+      "commit": "a374965e7393c0721e0e9fbb4825e5aea1a73e58",
+      "dirty": "false",
+      "index_format": 21,
+      "version": "0.1.0"
+    },
+    "bytes": 365179161,
+    "extractor_version": 36,
+    "files": 100000,
+    "format": 21,
+    "generation": "gen-1797408367824",
+    "generation_unchanged": true,
+    "index_dir_bytes": 621404737,
+    "languages": null,
+    "refs": 424000,
+    "symbols": 560703
+  },
+  "limitations": [
+    "synthetic corpus, not AOSP/OpenGrok equivalence evidence",
+    "CLI process startup is included in query timings; this is not a warm-server SLO",
+    "1M run is opt-in and not executed by default"
+  ],
+  "phases": {
+    "index_change_1pct": {
+      "cmd": [
+        "/mnt/c/Users/wxj/AppData/Local/Temp/opencode/wt-a374965/target/x86_64-unknown-linux-musl/release/xref",
+        "index",
+        "/home/wxj/openxref-bench/bench-100k-a374965/corpus",
+        "-o",
+        "/home/wxj/openxref-bench/bench-100k-a374965/index-incremental"
+      ],
+      "exit": 0,
+      "facts_line": "facts:      99000 hits, 1000 misses",
+      "peak_rss_kb": 868708,
+      "wall_s": 68.1811
+    },
+    "index_clean_rebuild": {
+      "cmd": [
+        "/mnt/c/Users/wxj/AppData/Local/Temp/opencode/wt-a374965/target/x86_64-unknown-linux-musl/release/xref",
+        "index",
+        "/home/wxj/openxref-bench/bench-100k-a374965/corpus",
+        "-o",
+        "/home/wxj/openxref-bench/bench-100k-a374965/index-clean"
+      ],
+      "exit": 0,
+      "facts_line": "facts:      0 hits, 100000 misses",
+      "peak_rss_kb": 857356,
+      "wall_s": 88.3905
+    },
+    "index_full": {
+      "cmd": [
+        "/mnt/c/Users/wxj/AppData/Local/Temp/opencode/wt-a374965/target/x86_64-unknown-linux-musl/release/xref",
+        "index",
+        "/home/wxj/openxref-bench/bench-100k-a374965/corpus",
+        "-o",
+        "/home/wxj/openxref-bench/bench-100k-a374965/index-incremental"
+      ],
+      "exit": 0,
+      "facts_line": "facts:      0 hits, 100000 misses",
+      "peak_rss_kb": 856084,
+      "wall_s": 118.066
+    },
+    "index_noop": {
+      "cmd": [
+        "/mnt/c/Users/wxj/AppData/Local/Temp/opencode/wt-a374965/target/x86_64-unknown-linux-musl/release/xref",
+        "index",
+        "/home/wxj/openxref-bench/bench-100k-a374965/corpus",
+        "-o",
+        "/home/wxj/openxref-bench/bench-100k-a374965/index-incremental"
+      ],
+      "exit": 0,
+      "facts_line": null,
+      "peak_rss_kb": 86036,
+      "wall_s": 2.4907
+    }
+  },
+  "queries": [
+    {
+      "candidate_files": 2809,
+      "complete": true,
+      "exit": 0,
+      "hits": 2,
+      "name": "rare_symbol",
+      "query": "impl_99999",
+      "scanned_files": 2809,
+      "truncated": false,
+      "wall_s": 0.2036
+    },
+    {
+      "candidate_files": 100000,
+      "complete": false,
+      "exit": 0,
+      "hits": 100,
+      "name": "duplicate_symbol",
+      "query": "shared_handler",
+      "scanned_files": 92,
+      "truncated": true,
+      "wall_s": 0.315
+    },
+    {
+      "candidate_files": 100000,
+      "complete": false,
+      "exit": 0,
+      "hits": 100,
+      "name": "high_frequency",
+      "query": "hotspot_token",
+      "scanned_files": 51,
+      "truncated": true,
+      "wall_s": 0.3004
+    },
+    {
+      "candidate_files": 100000,
+      "complete": false,
+      "exit": 0,
+      "hits": 100,
+      "name": "unicode",
+      "query": "\u4e2d\u6587\u6807\u8bb0",
+      "scanned_files": 3738,
+      "truncated": true,
+      "wall_s": 0.2623
+    },
+    {
+      "candidate_files": 100000,
+      "complete": false,
+      "exit": 0,
+      "hits": 100,
+      "name": "path_filter",
+      "query": "shared_handler file:d0000",
+      "scanned_files": 92,
+      "truncated": true,
+      "wall_s": 0.2781
+    },
+    {
+      "candidate_files": 2703,
+      "complete": true,
+      "exit": 0,
+      "hits": 0,
+      "name": "no_hit",
+      "query": "definitely_absent_token_xyz",
+      "scanned_files": 2703,
+      "truncated": false,
+      "wall_s": 0.1863
+    }
+  ],
+  "schema_version": 1,
+  "status": "success"
+}

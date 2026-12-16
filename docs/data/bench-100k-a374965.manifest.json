@@ -1,0 +1,57 @@
+{
+  "cache_clause": "full builds use a fresh output directory; no-op and 1% change reuse index/facts content-addressed parse facts; clean rebuild uses an empty output directory on the same changed corpus",
+  "corpus": {
+    "bytes": 26299501,
+    "digest_sha256": "699b45685da7883844d0fabb8e27797ae53c3ed08f75cd3b2acb20ec2d07cf28",
+    "duplicate_definitions": 10000,
+    "files": 100000,
+    "hotspot_files": 100000,
+    "large_files": 200,
+    "unicode_files": 2703
+  },
+  "corpus_after_change": {
+    "changed_files": 1000,
+    "digest_sha256": "dce3c3b63a51afefb4aab48736fb19f38bd5976b203fc200a80b61dab710eb7e",
+    "fraction": 0.01
+  },
+  "environment": {
+    "cpu_count": 16,
+    "cpu_model": "Intel(R) Core(TM) Ultra 7 255H",
+    "disk_free_bytes": 957872250880,
+    "disk_total_bytes": 1081101176832,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "ram_total_kb": 8132480,
+    "threads_requested_rayon": 8
+  },
+  "extractor_version": 36,
+  "generator": {
+    "features": [
+      "ordinary files",
+      "duplicate function name shared_handler (every 10th file)",
+      "hotspot_token in every file",
+      "large files with 120 functions (every 500th file)",
+      "UTF-8 Unicode identifiers/comments (every 37th file)",
+      "deterministic 1% changed files for incremental run"
+    ],
+    "files_requested": 100000,
+    "name": "tools/bench-scale.py",
+    "seed": 20261216,
+    "version": 2
+  },
+  "kind": "openxref-scale-benchmark",
+  "measurement": {
+    "peak_rss": "/usr/bin/time -v Maximum resident set size (kbytes)",
+    "time_bin": "/usr/bin/time",
+    "wall": "Python time.perf_counter around each child process"
+  },
+  "schema_version": 1,
+  "tool": {
+    "binary_sha256": "93fccd95f45e28bc44bd2758a59aa5edd9438dd2c70c5f11862aeb03dc0ccb5b",
+    "commit": "a374965e7393c0721e0e9fbb4825e5aea1a73e58",
+    "dirty": "false",
+    "index_format": "21",
+    "version": "0.1.0"
+  }
+}
