@@ -96,52 +96,47 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             if declarator.is_none() && tag_type {
                 continue;
             }
-            if text.ends_with(')') && !is_function_declaration(node, lang) {
+            // Truncated macro decorators end at the closing parenthesis. The
+            // nested/next node owns the real declarator; publishing the macro
+            // name as a Field would be noise. Real member functions with a
+            // typed parameter list are kept by `is_function_declaration` even
+            // when they end at `)` (e.g. a trailing APPLE_KEXT_OVERRIDE).
+            if text.ends_with(')') && !is_function_declaration(node, source, lang) {
                 continue;
             }
-            if let Some(declarator) = declarator {
-                let declaration_text = declarator.utf8_text(source).unwrap_or("");
-                let mut cursor = node.walk();
-                let error_identifier = node.children(&mut cursor).any(|child| {
-                    child.kind() == "ERROR"
-                        && child.utf8_text(source).is_ok_and(|value| {
-                            value
-                                .chars()
-                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                        })
-                });
-                if declaration_text.contains('(')
-                    && error_identifier
-                    && !is_function_declaration(node, lang)
-                {
-                    // Pre-existing C++ AST shape: `MACRO("x") p;` exposes the
-                    // macro as declarator and the real `p` as an ERROR child.
-                    // Do not publish the macro name as a Field.
-                    continue;
-                }
-            }
         }
-        let (name, name_node) = match name_cap {
-            Some(n) => n,
-            None if is_def
-                && matches!(lang, Language::C | Language::Cpp)
-                && node.kind() == "function_definition" =>
-            {
-                // Macro-decorated definitions are not guessed: the strict
-                // chain must prove the name.
-                match function_name_strict(node, source) {
+        let trailing_name =
+            if is_def && kind == "field" && matches!(lang, Language::C | Language::Cpp) {
+                trailing_member_name(node, source)
+            } else {
+                None
+            };
+        let decorated_field = trailing_name.is_some();
+        let (name, name_node) = if let Some(found) = trailing_name {
+            found
+        } else {
+            match name_cap {
+                Some(n) => n,
+                None if is_def
+                    && matches!(lang, Language::C | Language::Cpp)
+                    && node.kind() == "function_definition" =>
+                {
+                    // Macro-decorated definitions are not guessed: the strict
+                    // chain must prove the name.
+                    match function_name_strict(node, source) {
+                        Some(n) => n,
+                        None => continue,
+                    }
+                }
+                None if is_def => match ident_node(node, source) {
                     Some(n) => n,
                     None => continue,
-                }
+                },
+                None => match node.utf8_text(source) {
+                    Ok(t) => (t.to_string(), node),
+                    Err(_) => continue,
+                },
             }
-            None if is_def => match ident_node(node, source) {
-                Some(n) => n,
-                None => continue,
-            },
-            None => match node.utf8_text(source) {
-                Ok(t) => (t.to_string(), node),
-                Err(_) => continue,
-            },
         };
         if name.is_empty() || name.len() > 256 {
             continue;
@@ -160,7 +155,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             } else {
                 scope_path(node, source, lang)
             };
-            let (sym_kind, declaration) = if is_function_declaration(node, lang) {
+            let (sym_kind, declaration) = if is_function_declaration(node, source, lang) {
                 (SymbolKind::Function, true)
             } else if forward {
                 (symbol_kind(&kind), true)
@@ -179,7 +174,11 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 container: scope.last().cloned(),
                 scope,
                 signature: signature_of(node, source),
-                params: params_of(node, source),
+                params: if decorated_field {
+                    None
+                } else {
+                    params_of(node, source)
+                },
                 internal_linkage: matches!(lang, Language::C | Language::Cpp)
                     && cpp_internal_linkage(node, source),
                 is_local,
@@ -867,7 +866,7 @@ fn is_type_forward_declaration(node: Node) -> bool {
     }
 }
 
-fn is_function_declaration(node: Node, lang: Language) -> bool {
+fn is_function_declaration(node: Node, source: &[u8], lang: Language) -> bool {
     match node.kind() {
         "declaration" => {
             let mut d = node.child_by_field_name("declarator");
@@ -881,28 +880,99 @@ fn is_function_declaration(node: Node, lang: Language) -> bool {
         }
         // C++ in-class method declaration: `void f(int);`. Function-pointer
         // fields (`void (*cb)(int);`) must stay fields, so the declarator chain
-        // right below the function declarator has to be a plain name.
+        // below the function declarator has to be a plain name, and its
+        // parameter list must look like a real signature rather than a macro
+        // argument list (`__counted_by(n)`).
         "field_declaration" if lang == Language::Cpp => {
-            let Some(d) = node.child_by_field_name("declarator") else {
+            let Some(mut d) = node.child_by_field_name("declarator") else {
                 return false;
             };
-            if d.kind() != "function_declarator" {
-                return false;
+            loop {
+                match d.kind() {
+                    "pointer_declarator" | "reference_declarator" | "parenthesized_declarator" => {
+                        match d.child_by_field_name("declarator") {
+                            Some(inner) => d = inner,
+                            None => return false,
+                        }
+                    }
+                    "function_declarator" => {
+                        let name_ok = matches!(
+                            d.child_by_field_name("declarator").map(|n| n.kind()),
+                            Some(
+                                "identifier"
+                                    | "field_identifier"
+                                    | "qualified_identifier"
+                                    | "destructor_name"
+                                    | "operator_name"
+                                    | "operator_cast"
+                            )
+                        );
+                        return name_ok && parameters_are_function_signature(d, source);
+                    }
+                    _ => return false,
+                }
             }
-            matches!(
-                d.child_by_field_name("declarator").map(|n| n.kind()),
-                Some(
-                    "identifier"
-                        | "field_identifier"
-                        | "qualified_identifier"
-                        | "destructor_name"
-                        | "operator_name"
-                        | "operator_cast"
-                )
-            )
         }
         _ => false,
     }
+}
+
+/// Distinguish a real parameter list from a decorator argument list.
+/// tree-sitter parses `__counted_by(n)` arguments as parameters, but they
+/// lack a declarator while real parameters (`IOService *client`, `int x`)
+/// have one. `void` is the conventional empty parameter list in C.
+fn parameters_are_function_signature(function_declarator: Node, source: &[u8]) -> bool {
+    let Some(params) = function_declarator.child_by_field_name("parameters") else {
+        return false;
+    };
+    let mut cursor = params.walk();
+    for child in params.named_children(&mut cursor) {
+        match child.kind() {
+            "variadic_parameter" => {}
+            "parameter_declaration" => {
+                if child.child_by_field_name("declarator").is_none() {
+                    let is_void = child
+                        .child_by_field_name("type")
+                        .and_then(|ty| ty.utf8_text(source).ok())
+                        .is_some_and(|ty| ty.trim() == "void");
+                    if !is_void {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// A decorated field whose macro invocation was parsed as the declarator keeps
+/// its real member as a trailing `ERROR` identifier, e.g.
+/// `uint8_t *__counted_by(len) data;`. The macro itself must not become a
+/// Field, and the real `data` must survive.
+fn trailing_member_name<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, Node<'a>)> {
+    let declarator = node.child_by_field_name("declarator")?;
+    let mut cursor = node.walk();
+    let found = node
+        .children(&mut cursor)
+        .find(|child| {
+            child.kind() == "ERROR"
+                && child.start_byte() >= declarator.end_byte()
+                && child.utf8_text(source).is_ok_and(|value| {
+                    let value = value.trim();
+                    !value.is_empty()
+                        && value
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                })
+        })
+        .and_then(|child| {
+            child
+                .utf8_text(source)
+                .ok()
+                .map(|text| (text.trim().to_string(), child))
+        });
+    found
 }
 
 /// Normalized parameter list plus trailing cv/ref qualifiers, following the
@@ -1291,6 +1361,54 @@ fn walk(node: Node, f: &mut impl FnMut(Node)) {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn trailing_macro_members_keep_real_symbols() {
+        let cpp = b"class A { virtual LIBKERN_RETURNS_NOT_RETAINED IOService * probe(IOService *provider, SInt32 *score); };\nclass B { __xnu_returns_data_pointer virtual void *getBytesNoCopy(); };\nclass C { virtual IOService * matchLocation(IOService *client) APPLE_KEXT_OVERRIDE; };\n";
+        let pf = parse_file(Language::Cpp, cpp);
+        let function_names: Vec<(&str, Option<&str>)> = pf
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == SymbolKind::Function)
+            .map(|symbol| (symbol.name.as_str(), symbol.params.as_deref()))
+            .collect();
+        for (expected, params) in [
+            ("probe", "(IOService *provider, SInt32 *score)"),
+            ("getBytesNoCopy", "()"),
+            ("matchLocation", "(IOService *client)"),
+        ] {
+            let found = function_names
+                .iter()
+                .find(|(name, _)| *name == expected)
+                .unwrap_or_else(|| panic!("missing {expected}: {function_names:?}"));
+            assert_eq!(found.1, Some(params));
+        }
+
+        let fields = b"struct T { struct Foo f{}; struct ns::Foo other; struct Foo *p{}; };\nstruct S { struct inpcbhead *__counted_by(n) ipi_hashbase; };\nstruct D { uint8_t * __counted_by(len) data; };\n";
+        let pf = parse_file(Language::C, fields);
+        let names: Vec<(&str, Option<&str>)> = pf
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == SymbolKind::Field)
+            .map(|symbol| (symbol.name.as_str(), symbol.params.as_deref()))
+            .collect();
+        for expected in ["f", "other", "p", "ipi_hashbase", "data"] {
+            assert!(
+                names.iter().any(|(name, _)| *name == expected),
+                "missing {expected}: {names:?}"
+            );
+        }
+        assert!(
+            !names.iter().any(|(name, _)| *name == "__counted_by"),
+            "macro name must not be a Field: {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|(name, params)| *name == "data" && params.is_none()),
+            "decorated field must not inherit the macro argument list: {names:?}"
+        );
+    }
 
     #[test]
     fn parses_c_definitions_and_refs() {
