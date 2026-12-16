@@ -515,7 +515,7 @@ fn collect_from_file(
 fn kind_bonus(ref_kind: &str, sym_kind: &str) -> i32 {
     match ref_kind {
         "type" => match sym_kind {
-            "class" | "struct" | "interface" | "enum" | "trait" | "type_alias" => 30,
+            "class" | "struct" | "union" | "interface" | "enum" | "trait" | "type_alias" => 30,
             "constructor" => -30,
             "variable" | "field" => -10,
             _ => 0,

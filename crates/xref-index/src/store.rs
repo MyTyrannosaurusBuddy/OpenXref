@@ -147,7 +147,7 @@ fn kinds_compatible(a: &str, b: &str) -> bool {
         Some(match k {
             "function" | "method" | "constructor" => 1,
             "variable" | "field" | "parameter" => 2,
-            "class" | "struct" | "interface" | "enum" | "trait" | "type_alias" => 3,
+            "class" | "struct" | "union" | "interface" | "enum" | "trait" | "type_alias" => 3,
             _ => return None,
         })
     }
@@ -7116,5 +7116,81 @@ mod tests {
         assert!(x.via_ref);
         assert_eq!(s.refs_for_symbol(sym).unwrap().len(), 1);
         assert!(s.unresolved_refs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn union_kind_compatibility_group() {
+        for incompatible in ["function", "variable", "field"] {
+            assert!(
+                !kinds_compatible("union", incompatible),
+                "union vs {incompatible}"
+            );
+            assert!(
+                !kinds_compatible(incompatible, "union"),
+                "{incompatible} vs union"
+            );
+        }
+        for compatible in ["struct", "class", "type_alias", "union"] {
+            assert!(
+                kinds_compatible("union", compatible),
+                "union vs {compatible}"
+            );
+            assert!(
+                kinds_compatible(compatible, "union"),
+                "{compatible} vs union"
+            );
+        }
+        // Unknown kinds keep the existing conservative behavior.
+        assert!(kinds_compatible("symbol", "function"));
+    }
+
+    #[test]
+    fn alias_exact_overlap_checks_union_kind_group() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let l1 = add_symbol(&mut s, "c|a.c||union|U", "U", "union");
+        let scip = s
+            .upsert_symbol(
+                "scip",
+                "scip|U",
+                None,
+                "c",
+                "U",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "scip:test",
+            )
+            .unwrap();
+        s.insert_symbol_location(l1, fid, 0, 1, 1, 1, 1, 2, "definition")
+            .unwrap();
+        s.insert_symbol_location(scip, fid, 0, 1, 1, 1, 1, 2, "definition")
+            .unwrap();
+        assert_eq!(
+            s.alias_of(l1).unwrap(),
+            None,
+            "union vs function exact overlap must not alias"
+        );
+        assert_eq!(
+            s.alias_of(scip).unwrap(),
+            None,
+            "function vs union exact overlap must not alias"
+        );
+
+        s.conn
+            .execute(
+                "UPDATE symbols SET kind='struct' WHERE id=?1",
+                params![scip],
+            )
+            .unwrap();
+        assert_eq!(
+            s.alias_of(l1).unwrap(),
+            Some(scip),
+            "union and struct in the type group may alias"
+        );
+        assert_eq!(s.alias_of(scip).unwrap(), Some(l1));
     }
 }
