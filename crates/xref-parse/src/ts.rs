@@ -1007,10 +1007,11 @@ fn member_declaration<'a>(node: Node<'a>, source: &[u8]) -> Option<MemberDecl<'a
     // trailing ERROR identifier (`__counted_by(len) data`). A normal field
     // followed by an attribute macro (`int a[2] CONST;`) has no macro-shaped
     // declarator and must keep its own name.
-    if !has_macro_shaped_declarator(node) {
+    let declarator = node.child_by_field_name("declarator")?;
+    let plain_declarator = matches!(declarator.kind(), "identifier" | "field_identifier");
+    if !plain_declarator && !has_macro_shaped_declarator(node) {
         return None;
     }
-    let declarator = node.child_by_field_name("declarator")?;
     let mut cursor = node.walk();
     let found = node
         .children(&mut cursor)
@@ -1962,7 +1963,7 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
 
     #[test]
     fn review_52_decorated_cpp_field_and_real_methods() {
-        let src = b"#define __counted_by(x)\n#define CONST const\n#define OVERRIDE\nstruct S {\n    unsigned char * __counted_by(len) data;\n    int len;\n    void f(int) CONST;\n    void g(int) OVERRIDE;\n};\n";
+        let src = b"#define __counted_by(x)\n#define CONST const\n#define OVERRIDE\n#define ACPI_TABLE_HEADER_DEF\n#define ACPI_GENERIC_ADDRESS\nstruct S {\n    unsigned char * __counted_by(len) data;\n    int len;\n    void f(int) CONST;\n    void g(int) OVERRIDE;\n};\nstruct E { ACPI_TABLE_HEADER_DEF\n  ACPI_GENERIC_ADDRESS EcControl; };\n";
         let pf = parse_file(Language::Cpp, src);
         let members: Vec<_> = pf
             .symbols
