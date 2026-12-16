@@ -8,16 +8,22 @@ root="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$root/../.." && pwd)"
 xref="${XREF_BIN:-$repo/target/release/xref}"
 stage="/tmp/scip-java-stage"
+work=""
+stage_created=0
+cleanup() {
+  if [ -n "$work" ]; then
+    rm -rf "$work"
+  fi
+  if [ "$stage_created" = "1" ]; then
+    rm -rf "$stage"
+  fi
+}
+trap cleanup EXIT
 
 if [ ! -x "$xref" ]; then
   echo "missing xref binary: $xref (set XREF_BIN)" >&2
   exit 1
 fi
-if [ -e "$stage" ]; then
-  echo "stage path already exists: $stage; remove it before rerun" >&2
-  exit 1
-fi
-
 expected_scip_sha="e201986ea8e1a2738b5ecdd02209b8a1c49c62203904f0e84615fd7603e86f5f"
 actual_scip_sha="$(sha256sum "$root/index.scip" | awk '{print $1}')"
 if [ "$actual_scip_sha" != "$expected_scip_sha" ]; then
@@ -25,8 +31,13 @@ if [ "$actual_scip_sha" != "$expected_scip_sha" ]; then
   exit 1
 fi
 
+# Exclusive creation: never take over, overwrite or remove a pre-existing path.
+if ! mkdir "$stage" 2>/dev/null; then
+  echo "stage path already exists: $stage; refusing to reuse or delete it" >&2
+  exit 1
+fi
+stage_created=1
 work="$(mktemp -d)"
-mkdir -p "$stage"
 cp -a "$root/src" "$stage/"
 
 "$xref" index "$stage" -o "$work/index" >/dev/null
@@ -70,4 +81,3 @@ if [ "$before" != "$after" ]; then
 fi
 
 echo "committed scip-java fixture verified: strict import 5/5, golden probes, stale negative"
-rm -rf "$work" "$stage"

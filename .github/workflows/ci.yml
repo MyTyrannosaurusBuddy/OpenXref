@@ -76,6 +76,9 @@ jobs:
       - name: Verify committed scip-java fixture
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-java/verify-committed.sh
+      - name: Verify committed fixture cleanup on failure
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-java/test-verify-cleanup.sh
       - name: Benchmark harness tests and 50-file smoke
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_scale.py -v

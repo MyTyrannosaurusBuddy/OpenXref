@@ -85,4 +85,12 @@ XREF_BIN=$PWD/target/release/xref bash tools/scip-fixture-java/verify-committed.
 The script stages the committed source at `/tmp/scip-java-stage` (matching the
 committed SCIP `project_root`), checks the committed `index.scip` SHA-256,
 performs strict import, runs golden probes, and verifies the stale negative.
+It registers EXIT cleanup for its work/stage, creates the fixed stage
+exclusively, and never removes a pre-existing path. Fault injection (first
+`xref index` exits 42) followed by a successful rerun is covered by:
+
+```bash
+XREF_BIN=$PWD/target/release/xref bash tools/scip-fixture-java/test-verify-cleanup.sh
+```
+
 CI package job runs this script against the built release binary.
