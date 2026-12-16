@@ -57,6 +57,46 @@
       "items": { "$ref": "#/$defs/include" }
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "truncated": { "const": false },
+          "includes_truncated": { "const": false },
+          "spans_truncated": { "const": false },
+          "partial_reason": { "type": "null" }
+        }
+      },
+      "else": {
+        "properties": {
+          "truncated": { "const": true },
+          "partial_reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "truncated": { "const": false } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": {
+          "includes_truncated": { "const": false },
+          "spans_truncated": { "const": false }
+        }
+      },
+      "else": {
+        "anyOf": [
+          { "properties": { "includes_truncated": { "const": true } } },
+          { "properties": { "spans_truncated": { "const": true } } }
+        ]
+      }
+    }
+  ],
   "$defs": {
     "span": {
       "type": "object",

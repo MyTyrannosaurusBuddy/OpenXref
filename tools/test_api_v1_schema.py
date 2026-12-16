@@ -71,6 +71,12 @@ class ApiSchemaTest(unittest.TestCase):
             "int caller(void) { return helper() + missing_name; }\n",
             encoding="utf-8",
         )
+        # 205 one-hit lines let the tests observe search limit clamping:
+        # limit=0 -> effective 1 hit; limit=201 -> effective 200 hits.
+        (cls.corpus / "many.c").write_text(
+            "".join(f"int m{i}(void) {{ return needle; }}\n" for i in range(205)),
+            encoding="utf-8",
+        )
         cls.index = root / "index"
         subprocess.run(
             [str(BINARY), "index", str(cls.corpus), "-o", str(cls.index)],
@@ -168,6 +174,31 @@ class ApiSchemaTest(unittest.TestCase):
 
         walk(spec)
 
+        # Request bounds are legal-input bounds; effective server limits are
+        # separate (the handler clamps 0 and over-max instead of returning 400).
+        search_params = {
+            p["name"]: p for p in spec["paths"]["/api/v1/search"]["get"]["parameters"]
+        }
+        limit = search_params["limit"]
+        self.assertEqual(limit["schema"]["minimum"], 0)
+        self.assertNotIn("maximum", limit["schema"])
+        self.assertEqual(limit["x-effective-minimum"], 1)
+        self.assertEqual(limit["x-effective-maximum"], 200)
+        self.assertIn("clamp", limit["description"])
+
+        spans_op = spec["paths"]["/api/v1/xref/spans"]["get"]
+        spans_params = {p["name"]: p for p in spans_op["parameters"]}
+        cap = spans_params["cap"]
+        self.assertEqual(cap["schema"]["minimum"], 0)
+        self.assertNotIn("maximum", cap["schema"])
+        self.assertEqual(cap["x-effective-minimum"], 1)
+        self.assertEqual(cap["x-effective-maximum"], 20000)
+        self.assertIn("clamp", cap["description"])
+        # The spans handler truncates with a 200 JSON response; 413 belongs to
+        # other endpoints (e.g. refs) and must not be documented on this path.
+        self.assertNotIn("413", spans_op["responses"])
+        self.assertNotIn("ResponseTooLarge", spec["components"]["responses"])
+
     def test_search_success_snapshot_and_typed_errors(self) -> None:
         status, _headers, payload = self.get("/api/v1/search?q=helper")
         self.assertEqual(status, 200)
@@ -194,6 +225,21 @@ class ApiSchemaTest(unittest.TestCase):
         validate("error", bad_limit)
         self.assertEqual(bad_limit["code"], "bad_request")
         self.assertFalse(bad_limit["retryable"])
+
+        # Search limit is a clamp, not a validation error: 0 -> 1, 201 -> 200.
+        status, _headers, zero = self.get("/api/v1/search?q=needle&limit=0")
+        self.assertEqual(status, 200)
+        validate("search", zero)
+        self.assertEqual(len(zero["hits"]), 1)
+        self.assertEqual(zero["next_offset"], 1)
+        self.assertFalse(zero["complete"])
+
+        status, _headers, over = self.get("/api/v1/search?q=needle&limit=201")
+        self.assertEqual(status, 200)
+        validate("search", over)
+        self.assertEqual(len(over["hits"]), 200)
+        self.assertEqual(over["next_offset"], 200)
+        self.assertFalse(over["complete"])
 
     def test_file_success_empty_tail_and_typed_errors(self) -> None:
         status, _headers, payload = self.get(
@@ -248,6 +294,28 @@ class ApiSchemaTest(unittest.TestCase):
         self.assertIsInstance(partial["partial_reason"], str)
         self.assertLessEqual(len(partial["spans"]), 1)
 
+        # Spans cap is also a clamp: cap=0 behaves as effective cap 1 and
+        # still returns 200 truncated JSON, never 400/413.
+        status, _headers, zero_cap = self.get(
+            "/api/v1/xref/spans?path=a.c&start_line=0&end_line=5&cap=0"
+        )
+        self.assertEqual(status, 200)
+        validate("spans", zero_cap)
+        self.assertFalse(zero_cap["complete"])
+        self.assertTrue(zero_cap["truncated"])
+        self.assertTrue(zero_cap["spans_truncated"])
+        self.assertIsInstance(zero_cap["partial_reason"], str)
+        self.assertLessEqual(len(zero_cap["spans"]), 1)
+
+        # Values above the hard cap clamp to 20000 rather than returning 400.
+        status, _headers, over_cap = self.get(
+            "/api/v1/xref/spans?path=a.c&start_line=0&end_line=5&cap=20001"
+        )
+        self.assertEqual(status, 200)
+        validate("spans", over_cap)
+        self.assertTrue(over_cap["complete"])
+        self.assertFalse(over_cap["truncated"])
+
         status, _headers, bad_range = self.get(
             "/api/v1/xref/spans?path=a.c&start_line=9999"
         )
@@ -278,6 +346,90 @@ class ApiSchemaTest(unittest.TestCase):
         spans["spans"][0]["status"] = "made-up-status"
         with self.assertRaises(ValidationError):
             VALIDATORS["spans"].validate(spans)
+
+    def test_spans_invariants_reject_contradictory_completeness_flags(self) -> None:
+        status, _headers, partial = self.get(
+            "/api/v1/xref/spans?path=a.c&start_line=0&end_line=5&cap=1"
+        )
+        self.assertEqual(status, 200)
+        validate("spans", partial)
+
+        # Reviewer case: claim complete while truncated/spans_truncated remain
+        # true. The schema must reject losing evidence as "complete".
+        contradiction = json.loads(json.dumps(partial))
+        contradiction["complete"] = True
+        contradiction["partial_reason"] = None
+        self.assertTrue(contradiction["truncated"])
+        self.assertTrue(contradiction["spans_truncated"])
+        with self.assertRaises(ValidationError):
+            VALIDATORS["spans"].validate(contradiction)
+
+        contradiction = json.loads(json.dumps(partial))
+        contradiction["truncated"] = False
+        contradiction["spans_truncated"] = False
+        contradiction["includes_truncated"] = False
+        with self.assertRaises(ValidationError):
+            VALIDATORS["spans"].validate(contradiction)
+
+        contradiction = json.loads(json.dumps(partial))
+        contradiction["includes_truncated"] = False
+        contradiction["spans_truncated"] = False
+        with self.assertRaises(ValidationError):
+            VALIDATORS["spans"].validate(contradiction)
+
+        contradiction = json.loads(json.dumps(partial))
+        contradiction["partial_reason"] = None
+        with self.assertRaises(ValidationError):
+            VALIDATORS["spans"].validate(contradiction)
+
+        status, _headers, complete = self.get(
+            "/api/v1/xref/spans?path=a.c&start_line=0&end_line=5"
+        )
+        self.assertEqual(status, 200)
+        contradiction = json.loads(json.dumps(complete))
+        contradiction["partial_reason"] = "unexpected"
+        with self.assertRaises(ValidationError):
+            VALIDATORS["spans"].validate(contradiction)
+
+    def test_search_invariants_keep_legal_null_continuation_incomplete(self) -> None:
+        status, _headers, payload = self.get("/api/v1/search?q=helper")
+        self.assertEqual(status, 200)
+        validate("search", payload)
+
+        # Legal incomplete result with no continuation (hard cap / max offset).
+        legal = json.loads(json.dumps(payload))
+        legal.update(
+            next_offset=None,
+            complete=False,
+            truncated=True,
+        )
+        VALIDATORS["search"].validate(legal)
+        legal_no_truncation = json.loads(json.dumps(payload))
+        legal_no_truncation.update(
+            next_offset=None,
+            complete=False,
+            truncated=False,
+        )
+        VALIDATORS["search"].validate(legal_no_truncation)
+
+        # Legal page continuation with more hits.
+        legal_page = json.loads(json.dumps(payload))
+        legal_page.update(
+            next_offset=5,
+            complete=False,
+            truncated=False,
+        )
+        VALIDATORS["search"].validate(legal_page)
+
+        for update in (
+            {"complete": True, "truncated": True, "next_offset": None},
+            {"complete": True, "truncated": False, "next_offset": 5},
+            {"complete": True, "truncated": True, "next_offset": 5},
+        ):
+            bad = json.loads(json.dumps(payload))
+            bad.update(update)
+            with self.assertRaises(ValidationError):
+                VALIDATORS["search"].validate(bad)
 
 
 if __name__ == "__main__":

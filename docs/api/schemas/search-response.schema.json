@@ -30,6 +30,38 @@
     "scanned_files": { "type": "integer", "minimum": 0 },
     "full_scan": { "type": "boolean" }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "truncated": { "const": false },
+          "next_offset": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "truncated": { "const": true } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": { "complete": { "const": false } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "next_offset": { "type": "integer" } },
+        "required": ["next_offset"]
+      },
+      "then": {
+        "properties": { "complete": { "const": false } }
+      }
+    }
+  ],
   "$defs": {
     "searchHit": {
       "type": "object",

@@ -8,7 +8,10 @@ info:
     and typed error envelope. It does not add endpoints or change compatible
     v1 responses. Other v1 endpoints (symbols, files, refs, xref, include,
     outline, tree, stats, capabilities, workspace, snapshots, health) are
-    intentionally outside this slice.
+    intentionally outside this slice. Request bounds are separated from
+    effective server clamps: search limit and spans cap accept any non-negative
+    integer and clamp it; spans byte budgets return 200 with truncated flags
+    (no 413 response is emitted by these three paths).
 servers:
   - url: /
 paths:
@@ -25,11 +28,17 @@ paths:
         - name: limit
           in: query
           required: false
+          description: >-
+            Legal input is any non-negative integer; the effective page size is
+            clamp(value, 1, 200), so 0 returns at most 1 hit and values above
+            200 return at most 200. Negative, malformed or overflowing values
+            are rejected with 400 bad_request. Default 100.
           schema:
             type: integer
-            minimum: 1
-            maximum: 200
+            minimum: 0
             default: 100
+          x-effective-minimum: 1
+          x-effective-maximum: 200
         - name: offset
           in: query
           required: false
@@ -137,11 +146,17 @@ paths:
         - name: cap
           in: query
           required: false
+          description: >-
+            Legal input is any non-negative integer; the effective span cap is
+            clamp(value, 1, 20000), so 0 yields 1 and values above 20000 yield
+            20000. Default 20000. Capping returns HTTP 200 JSON with
+            truncated=true/spans_truncated=true and complete=false; this path
+            has no 413 response.
           schema:
             type: integer
-            minimum: 1
-            maximum: 20000
-            description: May only lower the server hard cap.
+            minimum: 0
+          x-effective-minimum: 1
+          x-effective-maximum: 20000
       responses:
         "200":
           description: Span summary page with separate partial/truncation flags.
@@ -155,8 +170,6 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/SnapshotMismatch"
-        "413":
-          $ref: "#/components/responses/ResponseTooLarge"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 components:
@@ -175,12 +188,6 @@ components:
             $ref: "./schemas/error.schema.json"
     SnapshotMismatch:
       description: Pinned snapshot_id does not match the loaded snapshot.
-      content:
-        application/json:
-          schema:
-            $ref: "./schemas/error.schema.json"
-    ResponseTooLarge:
-      description: A single serialized span item exceeds the response byte budget.
       content:
         application/json:
           schema:
