@@ -103,7 +103,10 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             // macro-shaped declaration (`... XNU_PTRAUTH_SIGNED_PTR(...)
             // itk_settable_self;`) is the real field and stays.
             if declarator.is_none() && matches!(lang, Language::C | Language::Cpp) {
-                let previous = node.prev_sibling();
+                let mut previous = node.prev_sibling();
+                while previous.is_some_and(|node| node.kind() == "comment") {
+                    previous = previous.unwrap().prev_sibling();
+                }
                 if previous.is_some_and(|previous| {
                     previous.kind() == "field_declaration"
                         && declared_method(previous, source).is_some()
@@ -2027,12 +2030,14 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
 
     #[test]
     fn standalone_override_macro_is_not_a_field() {
-        let src = b"#define APPLE_KEXT_OVERRIDE\nclass S {\n  virtual int matchLocation(int client) APPLE_KEXT_OVERRIDE;\n};\n";
+        let src = b"#define APPLE_KEXT_OVERRIDE\nclass S {\n  virtual int matchLocation(int client) APPLE_KEXT_OVERRIDE;\n  /* doc */\n  virtual int matchPathLocation(int client) APPLE_KEXT_OVERRIDE;\n};\n";
         let pf = parse_file(Language::Cpp, src);
-        assert!(pf
-            .symbols
-            .iter()
-            .any(|symbol| symbol.kind == SymbolKind::Function && symbol.name == "matchLocation"));
+        for expected in ["matchLocation", "matchPathLocation"] {
+            assert!(pf
+                .symbols
+                .iter()
+                .any(|symbol| symbol.kind == SymbolKind::Function && symbol.name == expected));
+        }
         assert!(
             !pf.symbols
                 .iter()
