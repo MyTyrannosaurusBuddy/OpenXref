@@ -21,7 +21,7 @@ use xref_parse::ParsedFile;
 /// Bump when the serialized shape of `ParsedFile` changes.
 pub const FACTS_SCHEMA_VERSION: u32 = 2;
 /// Bump when extraction rules (queries, classification, scopes) change.
-pub const EXTRACTOR_VERSION: u32 = 38;
+pub const EXTRACTOR_VERSION: u32 = 39;
 
 /// Makes temporary names unique even when the system clock has coarse
 /// resolution and several writers share a nanosecond.

@@ -1136,6 +1136,9 @@ struct MacroEvent {
     /// branches under one `preproc_ifdef` node.
     branches: Vec<(usize, usize)>,
     define: bool,
+    /// True when the event is inside a conditional branch that is provably
+    /// not compiled (e.g. `#if 0`), so it must not revoke/define evidence.
+    dead: bool,
 }
 
 impl FunctionMacros {
@@ -1146,7 +1149,7 @@ impl FunctionMacros {
             if event.start >= node.start_byte() {
                 break;
             }
-            if event.name != name {
+            if event.name != name || event.dead {
                 continue;
             }
             // Different branches of the same conditional are mutually
@@ -1216,6 +1219,106 @@ fn is_macro_identifier(name: &str) -> bool {
         && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
+/// Evaluate a simple literal `#if` condition. Returns None for expressions we
+/// do not evaluate (identifiers, macros, defined(), etc).
+fn literal_condition_value(node: Node, source: &[u8]) -> Option<bool> {
+    let text = node.utf8_text(source).ok()?.trim();
+    let cleaned = text.trim_end_matches(['u', 'U', 'l', 'L']);
+    let (digits, radix) = if let Some(rest) = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+    {
+        (rest, 16)
+    } else if let Some(rest) = cleaned
+        .strip_prefix("0b")
+        .or_else(|| cleaned.strip_prefix("0B"))
+    {
+        (rest, 2)
+    } else if cleaned.len() > 1 && cleaned.starts_with('0') {
+        (&cleaned[1..], 8)
+    } else {
+        (cleaned, 10)
+    };
+    if digits.is_empty() {
+        return Some(false);
+    }
+    u128::from_str_radix(digits, radix)
+        .ok()
+        .map(|value| value != 0)
+}
+
+fn conditional_condition(node: Node, source: &[u8]) -> Option<bool> {
+    if !matches!(node.kind(), "preproc_if" | "preproc_elif") {
+        return None;
+    }
+    let condition = node.child_by_field_name("condition")?;
+    literal_condition_value(condition, source)
+}
+
+/// Whether `node` is inside a conditional branch that is provably dead from
+/// literal `#if`/`#elif` conditions. Unknown conditions return false.
+fn node_in_dead_conditional_branch(node: Node, source: &[u8]) -> bool {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if matches!(
+            parent.kind(),
+            "preproc_if" | "preproc_ifdef" | "preproc_ifndef"
+        ) {
+            // Direct child of the group root on the path from node.
+            let mut child = current;
+            while child.parent().is_some_and(|p| p.id() != parent.id()) {
+                child = child.parent().unwrap();
+            }
+            let branch_dead = if matches!(child.kind(), "preproc_elif" | "preproc_else") {
+                // Walk the alternative chain to find which branch contains node.
+                let mut alt = parent.child_by_field_name("alternative");
+                let mut conditions = vec![conditional_condition(parent, source)];
+                let mut found = None;
+                while let Some(branch) = alt {
+                    if branch.kind() == "preproc_elif" {
+                        conditions.push(conditional_condition(branch, source));
+                    }
+                    let next = branch.child_by_field_name("alternative");
+                    let in_next = next.is_some_and(|next| {
+                        node.start_byte() >= next.start_byte() && node.end_byte() <= next.end_byte()
+                    });
+                    if in_next {
+                        alt = next;
+                        continue;
+                    }
+                    if branch.kind() == "preproc_else" {
+                        found = Some((conditions.len(), true));
+                    } else {
+                        found = Some((conditions.len().saturating_sub(1), false));
+                    }
+                    break;
+                }
+                match found {
+                    Some((branch_index, is_else)) => {
+                        if is_else {
+                            conditions.contains(&Some(true))
+                        } else {
+                            conditions[..branch_index].contains(&Some(true))
+                                || conditions
+                                    .get(branch_index)
+                                    .is_some_and(|cond| *cond == Some(false))
+                        }
+                    }
+                    None => false,
+                }
+            } else {
+                // Consequence branch of the root conditional.
+                conditional_condition(parent, source) == Some(false)
+            };
+            if branch_dead {
+                return true;
+            }
+        }
+        current = parent;
+    }
+    false
+}
+
 fn function_like_macros(root: Node, source: &[u8]) -> FunctionMacros {
     let mut events = Vec::new();
     let mut stack = vec![root];
@@ -1229,6 +1332,7 @@ fn function_like_macros(root: Node, source: &[u8]) -> FunctionMacros {
                             start: node.start_byte(),
                             branches: conditional_ancestors(node),
                             define: true,
+                            dead: node_in_dead_conditional_branch(node, source),
                         });
                     }
                 }
@@ -1249,6 +1353,7 @@ fn function_like_macros(root: Node, source: &[u8]) -> FunctionMacros {
                             start: node.start_byte(),
                             branches: conditional_ancestors(node),
                             define: false,
+                            dead: node_in_dead_conditional_branch(node, source),
                         });
                     }
                 }
@@ -2293,6 +2398,66 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
                 .any(|symbol| symbol.kind == SymbolKind::Field && symbol.name == "CONST"),
             "conditional #undef must cancel definite macro visibility"
         );
+    }
+
+    #[test]
+    fn dead_conditional_undef_does_not_hide_macro_field() {
+        let src = b"#define DEC(T)\n#if 0\n#undef DEC\n#endif\nstruct S { int *DEC(int) data; };\n";
+        for language in [Language::C, Language::Cpp] {
+            let pf = parse_file(language, src);
+            let field = pf
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == "data" && symbol.kind == SymbolKind::Field)
+                .unwrap_or_else(|| panic!("{language:?} missing data field: {:?}", pf.symbols));
+            assert!(!field.declaration);
+            assert_eq!(field.params, None);
+            assert_eq!(
+                &src[field.pos.start_byte as usize..field.pos.end_byte as usize],
+                b"data"
+            );
+            assert!(
+                !pf.symbols
+                    .iter()
+                    .any(|symbol| symbol.kind == SymbolKind::Function && symbol.name == "DEC"),
+                "{language:?} phantom DEC function: {:?}",
+                pf.symbols
+            );
+            assert!(
+                pf.symbols
+                    .iter()
+                    .any(|symbol| symbol.kind == SymbolKind::Macro && symbol.name == "DEC"),
+                "{language:?} real DEC macro symbol must remain"
+            );
+        }
+    }
+
+    #[test]
+    fn dead_conditional_branches_do_not_revoke_macro_definition() {
+        let cases: &[&[u8]] = &[
+            b"#define DEC(T)\n#if 1\n#else\n#undef DEC\n#endif\nstruct S { int *DEC(int) data; };\n",
+            b"#define DEC(T)\n#if 0\n#if 1\n#undef DEC\n#endif\n#endif\nstruct S { int *DEC(int) data; };\n",
+            b"#define DEC(T)\n#if 0\n#elif 0\n#undef DEC\n#else\n#endif\nstruct S { int *DEC(int) data; };\n",
+            b"#define DEC(T)\n#if 0\n#undef DEC\n#elif 1\n#endif\nstruct S { int *DEC(int) data; };\n",
+        ];
+        for src in cases {
+            let pf = parse_file(Language::Cpp, src);
+            assert!(
+                pf.symbols
+                    .iter()
+                    .any(|symbol| symbol.name == "data" && symbol.kind == SymbolKind::Field),
+                "dead branch undef hid data: {:?}\nsource={}",
+                pf.symbols,
+                String::from_utf8_lossy(src)
+            );
+            assert!(
+                !pf.symbols
+                    .iter()
+                    .any(|symbol| symbol.kind == SymbolKind::Function && symbol.name == "DEC"),
+                "phantom DEC: {:?}",
+                pf.symbols
+            );
+        }
     }
 
     #[test]

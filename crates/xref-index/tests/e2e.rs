@@ -3573,6 +3573,16 @@ struct NH { void nh(int) CONST; };
 #undef fc
 #endif
 struct FC { void fc(int) CONST; };
+#define DEC(T)
+#if 0
+#undef DEC
+#endif
+struct Dead { int *DEC(int) dead_data; };
+#if 1
+#else
+#undef DEC
+#endif
+struct DeadElse { int *DEC(int) dead_else; };
 "#;
     let (_root, _idx, s) = indexed(&[("a.cpp", source)]);
     let conn = s.store().conn();
@@ -3635,6 +3645,19 @@ struct FC { void fc(int) CONST; };
         assert_eq!(method.2.as_deref(), Some("(int)"), "{name}");
         assert_eq!(method.5, "declaration", "{name}");
     }
+    for name in ["dead_data", "dead_else"] {
+        let field = by_name(name);
+        assert_eq!(field.1, "field", "{name}: {field:?}");
+        assert_eq!(field.2, None, "{name}");
+        assert_eq!(field.5, "definition", "{name}");
+        assert_eq!(&source[field.3 as usize..field.4 as usize], name);
+    }
+    assert!(
+        !rows
+            .iter()
+            .any(|(name, kind, ..)| name == "DEC" && kind == "function"),
+        "dead-branch #undef must not turn DEC into a function: {rows:?}"
+    );
     assert!(
         !rows.iter().any(|(name, kind, ..)| {
             (name == "CONST" || name == "OVERRIDE") && (kind == "field" || kind == "function")
