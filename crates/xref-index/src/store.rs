@@ -3014,6 +3014,7 @@ impl Store {
              WHERE ref_id=?1 ORDER BY rank, symbol_id LIMIT ?2",
         )?;
         for key in keys {
+            let mut occurrence_page_cut = false;
             // Stop before touching another occurrence when the page budget is
             // already exhausted or too little remains to make useful progress.
             if !out.is_empty() {
@@ -3032,8 +3033,7 @@ impl Store {
                     break;
                 }
             }
-            let row_query_limit = (REF_ROW_LIMIT + 1).min(ref_rows_left.max(1));
-            let row_budget_limited = row_query_limit < REF_ROW_LIMIT + 1;
+            let row_query_limit = (REF_ROW_LIMIT + 1).min(ref_rows_left.saturating_add(1).max(1));
             let refs = {
                 let rows = refs_stmt.query_map(
                     params![
@@ -3055,6 +3055,10 @@ impl Store {
                 )?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
+            // One sentinel row above the remaining budget distinguishes a
+            // complete occurrence that exactly consumes the page from one
+            // that needs another row on a fresh page.
+            let row_budget_cut = refs.len() > ref_rows_left;
             ref_rows_scanned += refs.len();
             ref_rows_left = ref_rows_left.saturating_sub(refs.len());
             let mut partial_reason: Option<String> = if refs.len() > REF_ROW_LIMIT {
@@ -3062,8 +3066,9 @@ impl Store {
                     "occurrence ref-row budget reached; origins and status are observed values"
                         .to_string(),
                 )
-            } else if row_budget_limited && refs.len() >= row_query_limit {
+            } else if row_budget_cut {
                 page_budget_reached = true;
+                occurrence_page_cut = true;
                 budget_reason = Some("request ref-row budget reached".to_string());
                 Some(
                     "request ref-row budget reached; origins and status are observed values"
@@ -3115,6 +3120,7 @@ impl Store {
                                 .to_string()
                         });
                         page_budget_reached = true;
+                        occurrence_page_cut = true;
                         budget_reason = Some("request evidence budget reached".to_string());
                         break 'refs;
                     }
@@ -3159,6 +3165,7 @@ impl Store {
                             .to_string()
                     });
                     page_budget_reached = true;
+                    occurrence_page_cut = true;
                     budget_reason = Some("request target-lookup budget reached".to_string());
                     break 'refs;
                 }
@@ -3195,6 +3202,13 @@ impl Store {
             let (relation, target_symbol_id, target_rank, confidence) =
                 summarize_ref_evidence(chosen, use_alias);
             let partial = partial_reason.is_some();
+            // If the page remainder would cut an occurrence that a fresh page
+            // can read completely, defer it instead of publishing a partial
+            // one. The first occurrence of a page is still returned (partial
+            // if intrinsically too large) so continuation always progresses.
+            if occurrence_page_cut && !out.is_empty() {
+                break;
+            }
             out.push(XrefLocation {
                 symbol_id: Some(symbol_id),
                 line: key.line,
@@ -6066,6 +6080,109 @@ mod tests {
             )));
         }
         assert_eq!(ranges.len(), 10, "continuation must cover every occurrence");
+    }
+
+    #[test]
+    fn refs_defer_occurrence_that_would_be_partial_only_by_page_remainder() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<5000)
+                 INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence)
+                 SELECT 'scip','ev-'||x,NULL,'c','ev'||x,'function','scip:test','heuristic'
+                 FROM n",
+                [],
+            )
+            .unwrap();
+        // Seven full occurrences (512 tuples), one 500-tuple occurrence:
+        // 4084 tuples, leaving 12 of the 4096 page budget. The ninth
+        // occurrence needs 20 and must be deferred, not published partial.
+        let counts = [512, 512, 512, 512, 512, 512, 512, 500, 20];
+        for (index, count) in counts.iter().enumerate() {
+            let start = (index as u32) * 10;
+            let rid = s
+                .insert_ref(
+                    fid,
+                    start,
+                    start + 1,
+                    index as u32 + 1,
+                    1,
+                    index as u32 + 1,
+                    2,
+                    "a",
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            s.conn
+                .execute(
+                    "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                     VALUES(?1,?2,0,'l1','heuristic')",
+                    params![rid, a],
+                )
+                .unwrap();
+            if *count > 1 {
+                s.conn
+                    .execute(
+                        "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                         SELECT ?1, id, 1, 'l1', 'heuristic' FROM symbols
+                         WHERE scheme='scip' AND key LIKE 'ev-%' ORDER BY id LIMIT ?2",
+                        params![rid, count - 1],
+                    )
+                    .unwrap();
+            }
+            s.conn
+                .execute(
+                    "INSERT INTO ref_occurrence_keys(
+                         symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col)
+                     VALUES(?1,?2,'a.c',?3,?4,?5,1,?5,2)",
+                    params![a, fid, start, start + 1, index as u32 + 1],
+                )
+                .unwrap();
+        }
+        s.set_meta("ref_occurrence_keys", "1").unwrap();
+
+        let page = s.refs_for_symbol_page(a, 20, 0).unwrap();
+        assert_eq!(page.locations.len(), 8, "ninth occurrence is deferred");
+        assert!(page.budget_reached);
+        assert!(page
+            .budget_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("evidence")));
+        assert!(
+            page.locations
+                .iter()
+                .all(|location| !location.evidence_partial),
+            "no occurrence may be permanently partial at the page boundary"
+        );
+        assert_eq!(
+            page.locations
+                .iter()
+                .map(|location| location.evidence.len())
+                .sum::<usize>(),
+            4_084
+        );
+
+        let last = page.locations.last().unwrap();
+        let rest = s
+            .refs_for_symbol_page_after(
+                a,
+                20,
+                None,
+                &RefOccurrenceCursor {
+                    path: last.path.clone(),
+                    start_byte: last.start_byte,
+                    end_byte: last.end_byte,
+                },
+            )
+            .unwrap();
+        assert!(!rest.budget_reached);
+        assert_eq!(rest.locations.len(), 1);
+        assert_eq!(rest.locations[0].evidence.len(), 20);
+        assert!(!rest.locations[0].evidence_partial);
     }
 
     #[test]

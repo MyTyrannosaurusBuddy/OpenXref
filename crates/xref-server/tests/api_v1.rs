@@ -1362,6 +1362,8 @@ async fn spans_response_byte_budget_is_bounded() {
         "{v}"
     );
     assert!(v["spans"].as_array().unwrap().len() < 5_000, "{v}");
+    assert_eq!(v["includes_truncated"], false, "{v}");
+    assert_eq!(v["spans_truncated"], true, "{v}");
     assert!(v["partial_reason"].is_string(), "{v}");
     eprintln!(
         "spans byte budget: spans={} item_bytes={} raw_bytes={}",
@@ -1377,7 +1379,7 @@ async fn refs_item_budget_bounds_long_origin_arrays() {
     let idx = tempfile::tempdir().unwrap();
     write(root.path(), "a.c", "int a(void) { return 0; }\n");
     build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
-    let long_origin = "o".repeat(2_048);
+    let long_origin = "o".repeat(1_813);
     let a = {
         let conn = rusqlite::Connection::open(index_db_path(idx.path())).unwrap();
         let fid: i64 = conn
@@ -1438,8 +1440,12 @@ async fn refs_item_budget_bounds_long_origin_arrays() {
     assert_eq!(v["evidence_budget_reached"], true, "{v}");
     assert_eq!(v["evidence_complete"], false, "{v}");
     assert!(
-        v["response_bytes"].as_u64().unwrap() <= 256 * 1024 + 8 * 1024,
+        v["response_bytes"].as_u64().unwrap() <= 256 * 1024,
         "one occurrence should fit the item budget: {v}"
+    );
+    assert!(
+        v["response_bytes"].as_u64().unwrap() > 250 * 1024,
+        "fixture should exercise the near-cap boundary: {v}"
     );
     eprintln!(
         "refs long-origin item: item_bytes={} raw_bytes={} kept_origins={} kept_untargeted={}",
@@ -1594,8 +1600,133 @@ async fn invalid_include_decorations_are_not_budget_truncation() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["includes_skipped_invalid"], 1, "{v}");
     assert_eq!(v["includes_truncated"], false, "{v}");
+    assert_eq!(v["spans_truncated"], false, "{v}");
     assert_eq!(v["truncated"], false, "{v}");
     assert_eq!(v["includes"].as_array().unwrap().len(), 1, "{v}");
+}
+
+#[tokio::test]
+async fn include_only_row_cutoff_reports_incomplete_but_not_span_cutoff() {
+    let content = (0..4_100)
+        .map(|index| format!("#include \"h{index}.h\"\n"))
+        .collect::<String>();
+    let f = fixture(&[("a.c", &content)]);
+    let (status, v) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=4100&cap=10",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["includes_truncated"], true, "{v}");
+    assert_eq!(v["spans_truncated"], false, "{v}");
+    assert_eq!(v["truncated"], true, "{v}");
+    assert_eq!(v["complete"], false, "{v}");
+    assert!(v["partial_reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("include row/byte budget")));
+    assert_eq!(v["includes"].as_array().unwrap().len(), 4_096, "{v}");
+}
+
+#[tokio::test]
+async fn refs_http_defers_page_boundary_partial_occurrence() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let a = {
+        let conn = rusqlite::Connection::open(index_db_path(idx.path())).unwrap();
+        let fid: i64 = conn
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        let a: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='a' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<5000)
+             INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence)
+             SELECT 'scip','ev-'||x,NULL,'c','ev'||x,'function','scip:test','heuristic'
+             FROM n",
+            [],
+        )
+        .unwrap();
+        let counts = [512, 512, 512, 512, 512, 512, 512, 500, 20];
+        for (index, count) in counts.iter().enumerate() {
+            let start = (index as u32) * 10;
+            conn.execute(
+                "INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 VALUES(?1,?2,?3,?4,1,?4,2,'a','function','resolved','l1')",
+                rusqlite::params![fid, start, start + 1, index as u32 + 1],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 VALUES(?1,?2,0,'l1','heuristic')",
+                rusqlite::params![rid, a],
+            )
+            .unwrap();
+            if *count > 1 {
+                conn.execute(
+                    "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                     SELECT ?1, id, 1, 'l1', 'heuristic' FROM symbols
+                     WHERE scheme='scip' AND key LIKE 'ev-%' ORDER BY id LIMIT ?2",
+                    rusqlite::params![rid, count - 1],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO ref_occurrence_keys(
+                     symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col)
+                 VALUES(?1,?2,'a.c',?3,?4,?5,1,?5,2)",
+                rusqlite::params![a, fid, start, start + 1, index as u32 + 1],
+            )
+            .unwrap();
+        }
+        a
+    };
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+    let (status, v) = get(&app, &format!("/api/v1/refs?symbol_id={a}&limit=20")).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let first = v["references"].as_array().unwrap();
+    assert_eq!(first.len(), 8, "{v}");
+    assert!(first
+        .iter()
+        .all(|reference| reference["evidence_partial"] == false));
+    assert_eq!(
+        first
+            .iter()
+            .map(|reference| reference["evidence"].as_array().unwrap().len())
+            .sum::<usize>(),
+        4_084
+    );
+    assert_eq!(v["complete"], false, "{v}");
+    assert!(v["partial_reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("evidence")));
+    let cursor = v["next_cursor"].as_str().unwrap();
+    let (status, rest) = get(
+        &app,
+        &format!("/api/v1/refs?symbol_id={a}&limit=20&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rest["references"].as_array().unwrap().len(), 1, "{rest}");
+    assert_eq!(
+        rest["references"][0]["evidence"].as_array().unwrap().len(),
+        20,
+        "{rest}"
+    );
+    assert_eq!(rest["complete"], true, "{rest}");
+    eprintln!(
+        "refs uneven budget: first_refs={} first_tuples=4084 remaining_refs=1 remaining_tuples=20",
+        first.len()
+    );
 }
 
 #[tokio::test]

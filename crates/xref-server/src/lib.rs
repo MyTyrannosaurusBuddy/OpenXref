@@ -68,6 +68,10 @@ const MAX_TREE_DEPTH: usize = 3;
 /// pathological single occurrence cannot make the endpoint unusable.
 const MAX_REFS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REF_ITEM_BYTES: usize = 256 * 1024;
+/// Reserve room for the flags/reason added after array fitting so a value
+/// that is representable near the cap is not rejected by the final size
+/// check. Only identity/path larger than this can still require 413.
+const MAX_REF_ITEM_CONTENT_BYTES: usize = MAX_REF_ITEM_BYTES - 4 * 1024;
 const MAX_SPANS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 fn json_size(value: &Value) -> usize {
@@ -705,7 +709,8 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
     let mut invalid_includes = 0usize;
     let index = Utf16LineIndex::new(&content);
     let mut response_bytes = 0usize;
-    let mut byte_budget_hit = false;
+    let mut include_byte_budget_hit = false;
+    let mut span_byte_budget_hit = false;
     let mut includes: Vec<Value> = Vec::new();
     for inc in include_page.includes {
         let Some(line_text) = lines.get(inc.line.saturating_sub(1) as usize) else {
@@ -735,7 +740,7 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         });
         let size = json_size(&value);
         if response_bytes.saturating_add(size) > MAX_SPANS_RESPONSE_BYTES {
-            byte_budget_hit = true;
+            include_byte_budget_hit = true;
             break;
         }
         response_bytes = response_bytes.saturating_add(size);
@@ -743,7 +748,7 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
     }
     let mut spans: Vec<Value> = Vec::new();
     for s in &page.spans {
-        if byte_budget_hit {
+        if include_byte_budget_hit {
             break;
         }
         let (sl, sc) = index.position(s.start_byte as usize);
@@ -771,14 +776,30 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         });
         let size = json_size(&value);
         if response_bytes.saturating_add(size) > MAX_SPANS_RESPONSE_BYTES {
-            byte_budget_hit = true;
+            span_byte_budget_hit = true;
             break;
         }
         response_bytes = response_bytes.saturating_add(size);
         spans.push(value);
     }
-    let includes_truncated = include_page.truncated || byte_budget_hit;
-    let truncated = page.truncated || byte_budget_hit || spans.len() < page.spans.len();
+    let includes_truncated = include_page.truncated || include_byte_budget_hit;
+    let spans_truncated = page.truncated
+        || span_byte_budget_hit
+        || (!page.spans.is_empty() && include_byte_budget_hit);
+    let truncated = includes_truncated || spans_truncated;
+    let mut reasons: Vec<&str> = Vec::new();
+    if include_page.truncated {
+        reasons.push("include row/byte budget reached");
+    }
+    if include_byte_budget_hit {
+        reasons.push("response byte budget reached while serializing includes");
+    }
+    if page.truncated {
+        reasons.push("span cap or evidence row budget reached");
+    }
+    if span_byte_budget_hit {
+        reasons.push("response byte budget reached while serializing spans");
+    }
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "path": p.path,
@@ -787,14 +808,13 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         "complete": !truncated,
         "truncated": truncated,
         "response_bytes": response_bytes,
-        "partial_reason": if byte_budget_hit {
-            json!("response byte budget reached; reduce the line range or cap")
-        } else if page.truncated {
-            json!("span cap or evidence row budget reached; narrow the range or cap")
-        } else {
+        "partial_reason": if reasons.is_empty() {
             Value::Null
+        } else {
+            json!(reasons.join("; "))
         },
         "includes_truncated": includes_truncated,
+        "spans_truncated": spans_truncated,
         "includes_skipped_invalid": invalid_includes,
         "work": {
             "definition_rows": page.definition_rows_scanned,
@@ -1312,14 +1332,14 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
             let evidence = take_json_array(&mut value, "evidence");
             let origins = take_json_array(&mut value, "origins");
             let untargeted = take_json_array(&mut value, "untargeted_origins");
-            if fit_json_array(&mut value, "evidence", evidence, MAX_REF_ITEM_BYTES) {
+            if fit_json_array(&mut value, "evidence", evidence, MAX_REF_ITEM_CONTENT_BYTES) {
                 value["evidence_partial"] = json!(true);
                 value["primary_is_final"] = json!(false);
                 value["partial_reason"] =
                     json!("response item byte budget reached; evidence is a bounded prefix");
                 item_budget_hit = true;
             }
-            if fit_json_array(&mut value, "origins", origins, MAX_REF_ITEM_BYTES) {
+            if fit_json_array(&mut value, "origins", origins, MAX_REF_ITEM_CONTENT_BYTES) {
                 value["origins_truncated"] = json!(true);
                 value["primary_is_final"] = json!(false);
                 item_budget_hit = true;
@@ -1328,7 +1348,7 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
                 &mut value,
                 "untargeted_origins",
                 untargeted,
-                MAX_REF_ITEM_BYTES,
+                MAX_REF_ITEM_CONTENT_BYTES,
             ) {
                 value["untargeted_origins_truncated"] = json!(true);
                 item_budget_hit = true;
