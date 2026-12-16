@@ -107,7 +107,7 @@ const C_QUERY: &str = r#"
 ; ---- definitions ----
 (function_definition) @definition.function
 (struct_specifier name: (type_identifier) @name) @definition.struct
-(union_specifier name: (type_identifier) @name) @definition.struct
+(union_specifier name: (type_identifier) @name) @definition.union
 (enum_specifier name: (type_identifier) @name) @definition.enum
 (type_definition) @definition.type_alias
 (preproc_def name: (identifier) @name) @definition.macro
@@ -127,7 +127,7 @@ const CPP_QUERY: &str = r#"
 (function_definition) @definition.function
 (class_specifier name: (type_identifier) @name) @definition.class
 (struct_specifier name: (type_identifier) @name) @definition.struct
-(union_specifier name: (type_identifier) @name) @definition.struct
+(union_specifier name: (type_identifier) @name) @definition.union
 (enum_specifier name: (type_identifier) @name) @definition.enum
 (namespace_definition name: (namespace_identifier) @name) @definition.namespace
 (type_definition) @definition.type_alias

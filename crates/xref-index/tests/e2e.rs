@@ -3559,6 +3559,20 @@ struct G { void mg(int) CONST; };
 #else
 struct H { void mh(int) CONST; };
 #endif
+#define nf(...) 0
+# undef nf
+struct NF { void nf(int) CONST; };
+#define ng(...) 0
+#undef ng/**/
+struct NG { void ng(int) CONST; };
+#define nh(...) 0
+#  undef nh
+struct NH { void nh(int) CONST; };
+#define fc(...) 0
+#if 1
+#undef fc
+#endif
+struct FC { void fc(int) CONST; };
 "#;
     let (_root, _idx, s) = indexed(&[("a.cpp", source)]);
     let conn = s.store().conn();
@@ -3615,7 +3629,7 @@ struct H { void mh(int) CONST; };
     for name in ["cb", "next", "hooks"] {
         assert_eq!(by_name(name).1, "field", "{name} must stay a field");
     }
-    for name in ["mf", "mg", "mh"] {
+    for name in ["mf", "mg", "mh", "nf", "ng", "nh", "fc"] {
         let method = by_name(name);
         assert_eq!(method.1, "function", "{name}: {method:?}");
         assert_eq!(method.2.as_deref(), Some("(int)"), "{name}");

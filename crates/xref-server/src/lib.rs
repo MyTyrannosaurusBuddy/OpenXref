@@ -480,6 +480,8 @@ struct V1FileSymbols {
     /// Outline is for navigation. Variables are hidden by default and can be
     /// requested explicitly for data-oriented clients.
     include_variables: Option<bool>,
+    /// Fields are excluded from the navigation outline by default too.
+    include_fields: Option<bool>,
     /// Reserved semantic filter; currently rejected instead of silently
     /// returning unfiltered outline results.
     origin: Option<String>,
@@ -509,6 +511,7 @@ fn v1_file_symbols_in(searcher: &Searcher, p: V1FileSymbols) -> Result<Json<Valu
         meta.id,
         limit + 1,
         p.include_variables.unwrap_or(false),
+        p.include_fields.unwrap_or(false),
     )?;
     let truncated = rows.len() > limit;
     rows.truncate(limit);

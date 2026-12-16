@@ -1949,8 +1949,11 @@ async fn file_symbols_gives_a_bounded_outline_with_utf16_ranges() {
 }
 
 #[tokio::test]
-async fn file_symbols_outline_hides_variables_by_default() {
-    let f = fixture(&[("a.c", "int global_x;\nint alpha(void) { return 0; }\n")]);
+async fn file_symbols_outline_hides_variables_and_fields_by_default() {
+    let f = fixture(&[(
+        "a.c",
+        "int global_x;\nstruct box { int member_y; };\nint alpha(void) { return 0; }\n",
+    )]);
     let (s, outline) = get(&f.app, "/api/v1/file/symbols?path=a.c").await;
     assert_eq!(s, StatusCode::OK, "{outline}");
     let names: Vec<&str> = outline["symbols"]
@@ -1961,20 +1964,22 @@ async fn file_symbols_outline_hides_variables_by_default() {
         .collect();
     assert!(names.contains(&"alpha"), "{names:?}");
     assert!(!names.contains(&"global_x"), "{names:?}");
+    assert!(!names.contains(&"member_y"), "{names:?}");
 
-    let (s, with_variables) = get(
+    let (s, with_all) = get(
         &f.app,
-        "/api/v1/file/symbols?path=a.c&include_variables=true",
+        "/api/v1/file/symbols?path=a.c&include_variables=true&include_fields=true",
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "{with_variables}");
-    let names: Vec<&str> = with_variables["symbols"]
+    assert_eq!(s, StatusCode::OK, "{with_all}");
+    let names: Vec<&str> = with_all["symbols"]
         .as_array()
         .unwrap()
         .iter()
         .map(|symbol| symbol["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"global_x"), "{names:?}");
+    assert!(names.contains(&"member_y"), "{names:?}");
 }
 
 #[tokio::test]

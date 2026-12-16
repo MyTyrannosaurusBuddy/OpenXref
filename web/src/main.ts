@@ -706,7 +706,7 @@ view.dom.addEventListener('click', (event) => {
   if (!Number.isInteger(line1) || line1 <= 0) return
   event.preventDefault()
   event.stopPropagation()
-  scrollToAbsolute(line1 - 1)
+  scrollToAbsolute(line1 - 1, true)
   recordState({ path: currentPath, line: line1 }, 'push')
 })
 
@@ -1145,13 +1145,15 @@ async function loadOutline(path: string, epoch: number) {
   outlineListEl.replaceChildren(el('div', 'loading', 'Loading outline…'))
   try {
     const res = await api<{ snapshot_id: string; symbols: FileSymbol[]; truncated: boolean }>(
-      `/api/v1/file/symbols?path=${qs(path)}&limit=2000&include_variables=false`,
+      `/api/v1/file/symbols?path=${qs(path)}&limit=2000&include_variables=false&include_fields=false`,
       { path },
     )
     if (epoch !== viewEpoch || currentPath !== path) return
-    // Defensive: an older server may still return variables. Outline is for
-    // navigation; local variables would bury functions and types.
-    const symbols = res.symbols.filter((symbol) => symbol.kind !== 'variable')
+    // Defensive: an older server may still return variables or fields.
+    // Outline is for navigation; members would bury functions and types.
+    const symbols = res.symbols.filter(
+      (symbol) => symbol.kind !== 'variable' && symbol.kind !== 'field',
+    )
     outlineListEl.replaceChildren()
     if (symbols.length === 0) {
       outlineListEl.appendChild(el('div', 'outline-empty', 'No symbols in this file.'))
@@ -1537,7 +1539,7 @@ async function openFile(
 }
 
 /** Scroll to an absolute 0-based source line, reopening the window if needed. */
-function scrollToAbsolute(line0: number) {
+function scrollToAbsolute(line0: number, smooth = false) {
   if (line0 < 0 || line0 >= currentTotalLines) return
   const rel1 = line0 - currentStartLine + 1
   if (rel1 < 1 || rel1 > view.state.doc.lines) {
@@ -1546,6 +1548,20 @@ function scrollToAbsolute(line0: number) {
     return
   }
   const l = view.state.doc.line(rel1)
+  if (smooth) {
+    const coords = view.coordsAtPos(l.from)
+    if (coords) {
+      view.dispatch({ selection: { anchor: l.from } })
+      const scroller = view.scrollDOM
+      const rect = scroller.getBoundingClientRect()
+      const delta = (coords.top + coords.bottom) / 2 - (rect.top + rect.height / 2)
+      scroller.scrollTo({
+        top: Math.max(0, scroller.scrollTop + delta),
+        behavior: 'smooth',
+      })
+      return
+    }
+  }
   view.dispatch({
     selection: { anchor: l.from },
     effects: EditorView.scrollIntoView(l.from, { y: 'center' }),

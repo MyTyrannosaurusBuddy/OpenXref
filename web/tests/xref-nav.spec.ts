@@ -246,6 +246,15 @@ async function installMocks(page: Page, options: MockOptions = {}) {
                 end_character: 13,
               },
               {
+                symbol_id: 5,
+                name: 'member_tmp',
+                kind: 'field',
+                start_line: 1,
+                start_character: 1,
+                end_line: 1,
+                end_character: 10,
+              },
+              {
                 symbol_id: 2,
                 name: 'caller',
                 kind: 'function',
@@ -804,6 +813,14 @@ test('line numbers are clickable and symbols stay visually quiet', async ({ page
     .locator('.cm-lineNumbers .cm-gutterElement')
     .filter({ hasText: /^2$/ })
     .first()
+  await page.evaluate(() => {
+    const original = Element.prototype.scrollTo
+    ;(window as unknown as { __smoothScrolls: unknown[] }).__smoothScrolls = []
+    Element.prototype.scrollTo = function (this: Element, ...args: unknown[]) {
+      ;(window as unknown as { __smoothScrolls: unknown[] }).__smoothScrolls.push(args[0])
+      return (original as (...all: unknown[]) => void).apply(this, args)
+    }
+  })
   await line.click()
   const url = new URL(page.url())
   expect(url.searchParams.get('path')).toBe('src/systemcalls.c')
@@ -822,6 +839,14 @@ test('line numbers are clickable and symbols stay visually quiet', async ({ page
       .first()
       .evaluate((element) => getComputedStyle(element).fontWeight),
   ).toBe('700')
+  expect(
+    await page.evaluate(() => {
+      const calls = (
+        window as unknown as { __smoothScrolls: Array<{ behavior?: string }> }
+      ).__smoothScrolls
+      return calls.some((call) => call?.behavior === 'smooth')
+    }),
+  ).toBe(true)
 })
 
 test('light theme keeps selection and symbols visible', async ({ page }) => {
@@ -1338,6 +1363,7 @@ test('file outline lists symbols and navigates without reopening', async ({ page
   await page.locator('#outline summary').click()
   await expect(page.locator('.outline-name', { hasText: 'caller' })).toBeVisible()
   await expect(page.locator('.outline-name', { hasText: 'local_tmp' })).toHaveCount(0)
+  await expect(page.locator('.outline-name', { hasText: 'member_tmp' })).toHaveCount(0)
   await page.locator('#outline summary').click()
   await expect(page.locator('#outline-list')).toBeHidden()
   await page.locator('#outline summary').click()

@@ -1149,14 +1149,33 @@ impl FunctionMacros {
             if event.name != name {
                 continue;
             }
-            if !event
-                .branches
-                .iter()
-                .all(|branch| declaration_branches.contains(branch))
-            {
+            // Different branches of the same conditional are mutually
+            // exclusive: a define or undef there cannot affect this point.
+            let mutually_exclusive = event.branches.iter().any(|(id, event_branch)| {
+                declaration_branches
+                    .iter()
+                    .find(|(decl_id, _)| decl_id == id)
+                    .is_some_and(|(_, decl_branch)| decl_branch != event_branch)
+            });
+            if mutually_exclusive {
                 continue;
             }
-            visible = event.define;
+            if event.define {
+                // A define inside an unproven conditional is not definite
+                // evidence for a point outside it.
+                if !event
+                    .branches
+                    .iter()
+                    .all(|branch| declaration_branches.contains(branch))
+                {
+                    continue;
+                }
+                visible = true;
+            } else {
+                // An undef that may execute (including inside a conditional
+                // that ends before this point) cancels "definitely visible".
+                visible = false;
+            }
         }
         visible
     }
@@ -1189,6 +1208,14 @@ fn conditional_ancestors(node: Node) -> Vec<(usize, usize)> {
     out
 }
 
+fn is_macro_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
 fn function_like_macros(root: Node, source: &[u8]) -> FunctionMacros {
     let mut events = Vec::new();
     let mut stack = vec![root];
@@ -1207,17 +1234,22 @@ fn function_like_macros(root: Node, source: &[u8]) -> FunctionMacros {
                 }
             }
             "preproc_call" => {
-                if let Ok(text) = node.utf8_text(source) {
-                    let text = text.trim_start();
-                    if let Some(rest) = text.strip_prefix("#undef") {
-                        if let Some(name) = rest.split_whitespace().next() {
-                            events.push(MacroEvent {
-                                name: name.to_string(),
-                                start: node.start_byte(),
-                                branches: conditional_ancestors(node),
-                                define: false,
-                            });
-                        }
+                let directive = node
+                    .child_by_field_name("directive")
+                    .and_then(|directive| directive.utf8_text(source).ok())
+                    .map(|directive| directive.trim().trim_start_matches('#').trim());
+                let argument = node
+                    .child_by_field_name("argument")
+                    .and_then(|argument| argument.utf8_text(source).ok())
+                    .map(str::trim);
+                if directive == Some("undef") {
+                    if let Some(name) = argument.filter(|name| is_macro_identifier(name)) {
+                        events.push(MacroEvent {
+                            name: name.to_string(),
+                            start: node.start_byte(),
+                            branches: conditional_ancestors(node),
+                            define: false,
+                        });
                     }
                 }
             }
@@ -1410,6 +1442,7 @@ fn symbol_kind(kind: &str) -> SymbolKind {
         "method" => SymbolKind::Method,
         "class" => SymbolKind::Class,
         "struct" => SymbolKind::Struct,
+        "union" => SymbolKind::Union,
         "interface" => SymbolKind::Interface,
         "enum" => SymbolKind::Enum,
         "trait" => SymbolKind::Trait,
@@ -2111,6 +2144,23 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
     }
 
     #[test]
+    fn union_specifier_has_union_kind() {
+        let pf = parse_file(Language::C, b"union U { int a; };\nstruct S { int b; };\n");
+        let union = pf
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "U")
+            .expect("union U");
+        assert_eq!(union.kind, SymbolKind::Union);
+        let structure = pf
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "S")
+            .expect("struct S");
+        assert_eq!(structure.kind, SymbolKind::Struct);
+    }
+
+    #[test]
     fn tag_only_field_shapes_do_not_emit_fields() {
         let src = b"class C {\n  struct\tFwd;\n  struct/*comment*/Other;\n  struct Foo final {};\n  struct Real { int x; } member;\n};\n";
         let pf = parse_file(Language::Cpp, src);
@@ -2198,6 +2248,50 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
                 .iter()
                 .map(|symbol| &symbol.name)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn undef_directives_use_ast_boundaries() {
+        let src = b"#define CONST const\n#define f(...) 0\n# undef f\nstruct S { void f(int) CONST; };\n#define g(...) 0\n#undef g/**/\nstruct T { void g(int) CONST; };\n#define h(...) 0\n#  undef h\nstruct U { void h(int) CONST; };\n";
+        let pf = parse_file(Language::Cpp, src);
+        for expected in ["f", "g", "h"] {
+            let method = pf
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == expected && symbol.kind == SymbolKind::Function)
+                .unwrap_or_else(|| panic!("missing method {expected}: {:?}", pf.symbols));
+            assert!(method.declaration);
+            assert_eq!(method.params.as_deref(), Some("(int)"));
+            assert_eq!(
+                &src[method.pos.start_byte as usize..method.pos.end_byte as usize],
+                expected.as_bytes()
+            );
+        }
+        assert!(
+            !pf.symbols
+                .iter()
+                .any(|symbol| symbol.kind == SymbolKind::Field && symbol.name == "CONST"),
+            "trailing CONST must not become a Field"
+        );
+    }
+
+    #[test]
+    fn conditional_undef_cancels_macro_visibility() {
+        let src = b"#define CONST const\n#define f(...) 0\n#if 1\n#undef f\n#endif\nstruct S { void f(int) CONST; };\n";
+        let pf = parse_file(Language::Cpp, src);
+        let method = pf
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "f" && symbol.kind == SymbolKind::Function)
+            .unwrap_or_else(|| panic!("missing method f: {:?}", pf.symbols));
+        assert!(method.declaration);
+        assert_eq!(method.params.as_deref(), Some("(int)"));
+        assert!(
+            !pf.symbols
+                .iter()
+                .any(|symbol| symbol.kind == SymbolKind::Field && symbol.name == "CONST"),
+            "conditional #undef must cancel definite macro visibility"
         );
     }
 

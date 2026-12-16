@@ -1276,23 +1276,26 @@ impl Store {
 
     /// Symbols defined in one file (for the code viewer).
     pub fn symbols_in_file(&self, file_id: i64, limit: usize) -> Result<Vec<SymbolAt>> {
-        self.outline_symbols_in_file(file_id, limit, true)
+        self.outline_symbols_in_file(file_id, limit, true, true)
     }
 
-    /// File outline symbols. Variables are excluded by default because local
-    /// variables dominate large function bodies and hide the navigation targets
-    /// (functions, types, macros); callers can include them explicitly.
+    /// File outline symbols. Variables and fields are excluded by default:
+    /// local variables and struct fields dominate large files and bury the
+    /// navigation targets (functions, types, macros); callers can opt in.
     pub fn outline_symbols_in_file(
         &self,
         file_id: i64,
         limit: usize,
         include_variables: bool,
+        include_fields: bool,
     ) -> Result<Vec<SymbolAt>> {
-        let filter = if include_variables {
-            ""
-        } else {
-            " AND s.kind != 'variable'"
-        };
+        let mut filter = String::new();
+        if !include_variables {
+            filter.push_str(" AND s.kind != 'variable'");
+        }
+        if !include_fields {
+            filter.push_str(" AND s.kind != 'field'");
+        }
         let sql = format!(
             "SELECT s.id, s.name, s.kind, l.line, l.col, l.end_line, l.end_col,
                     l.start_byte, l.end_byte
