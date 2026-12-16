@@ -110,7 +110,10 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                         })
                 });
-                if declaration_text.contains('(') && error_identifier {
+                if declaration_text.contains('(')
+                    && error_identifier
+                    && !is_function_declaration(node, lang)
+                {
                     // Pre-existing C++ AST shape: `MACRO("x") p;` exposes the
                     // macro as declarator and the real `p` as an ERROR child.
                     // Do not publish the macro name as a Field.
@@ -1593,10 +1596,13 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
 
     #[test]
     fn member_function_declaration_with_trailing_macro_is_a_function() {
-        let src =
-            b"class O { static OSPtr<O> withBoolean(bool value) __returns_nonnull_osptr; };\n";
+        let src = b"class O { static OSPtr<O> withBoolean(bool value) __returns_nonnull_osptr; };\n__private_extern__ u_int64_t pf_state_expires(const struct pf_state *);\n";
         let pf = parse_file(Language::Cpp, src);
+        for symbol in &pf.symbols {
+            eprintln!("SYM {:?} {} {}", symbol.kind, symbol.name, symbol.pos.line);
+        }
         assert!(pf.symbols.iter().any(|s| s.name == "withBoolean"));
+        assert!(pf.symbols.iter().any(|s| s.name == "pf_state_expires"));
     }
 
     #[test]
