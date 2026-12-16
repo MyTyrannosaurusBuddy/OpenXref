@@ -69,6 +69,21 @@ pub struct SearcherPool {
 impl SearcherPool {
     pub fn open(index_dir: &Path, workers: usize) -> Result<Arc<Self>> {
         let snapshot = load_snapshot(index_dir)?;
+        Self::from_snapshot(snapshot, workers)
+    }
+
+    /// Open one explicitly selected retained generation read-only. Never reads
+    /// or writes CURRENT; missing/incompatible generations fail here.
+    pub fn open_generation(
+        index_dir: &Path,
+        generation: &str,
+        workers: usize,
+    ) -> Result<Arc<Self>> {
+        let snapshot = load_generation(index_dir, generation)?;
+        Self::from_snapshot(snapshot, workers)
+    }
+
+    fn from_snapshot(snapshot: Arc<SnapshotData>, workers: usize) -> Result<Arc<Self>> {
         let mut idle = Vec::with_capacity(workers.max(1));
         for _ in 0..workers.max(1) {
             idle.push(Store::open(&snapshot.sqlite_path)?);
@@ -189,6 +204,14 @@ impl Searcher {
         Ok(Self { snapshot, store })
     }
 
+    /// Single-connection searcher over an explicitly selected retained
+    /// generation. Never consults or changes CURRENT.
+    pub fn open_generation(_root: &Path, index_dir: &Path, generation: &str) -> Result<Self> {
+        let snapshot = load_generation(index_dir, generation)?;
+        let store = Store::open(&snapshot.sqlite_path)?;
+        Ok(Self { snapshot, store })
+    }
+
     pub fn from_snapshot(snapshot: Arc<SnapshotData>, store: Store) -> Self {
         Self { snapshot, store }
     }
@@ -198,15 +221,62 @@ impl Searcher {
     }
 }
 
-/// Load and validate a snapshot (segments, manifest, content ranges, format).
+/// Validate a requested generation id as one safe relative path component.
+pub fn validate_generation_id(generation: &str) -> Result<()> {
+    anyhow::ensure!(
+        crate::segments::is_safe_component(generation),
+        "invalid generation id {generation:?}: expected a single safe component"
+    );
+    Ok(())
+}
+
+/// Load and validate the generation named by CURRENT.
 pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
     let current = fs::read_to_string(index_dir.join("CURRENT"))
         .context("read CURRENT (is the index built?)")?;
-    let gen_dir = index_dir.join("generations").join(current.trim());
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(gen_dir.join("manifest.json"))?)?;
+    let generation = current.trim().to_string();
+    if generation.is_empty() {
+        anyhow::bail!("CURRENT is empty; rebuild with `xref index`");
+    }
+    load_generation(index_dir, &generation)
+        .map_err(|error| anyhow::anyhow!("load CURRENT generation '{generation}': {error:#}"))
+}
+
+/// Load and validate one explicit retained generation. Never reads or writes
+/// CURRENT; missing, corrupt or incompatible generations fail explicitly so a
+/// caller can never silently fall back to another generation.
+pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<SnapshotData>> {
+    validate_generation_id(generation)?;
+    let gen_dir = index_dir.join("generations").join(generation);
+    let manifest_path = gen_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        anyhow::bail!(
+            "requested generation '{generation}' is not available (missing generations/{generation}/manifest.json)"
+        );
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(&manifest_path)
+            .with_context(|| format!("read generation '{generation}' manifest"))?,
+    )
+    .with_context(|| format!("parse generation '{generation}' manifest"))?;
+    let manifest_generation = manifest["generation"].as_str();
+    if manifest_generation != Some(generation) {
+        anyhow::bail!(
+            "generation '{generation}' manifest mismatch: manifest declares {:?}",
+            manifest_generation
+        );
+    }
+    let manifest_format = manifest["format"].as_u64().ok_or_else(|| {
+        anyhow::anyhow!("generation '{generation}' manifest is missing numeric format")
+    })?;
+    if manifest_format != crate::pipeline::INDEX_FORMAT as u64 {
+        anyhow::bail!(
+            "generation '{generation}' has incompatible index format {manifest_format} (expected {}); rebuild with `xref index`",
+            crate::pipeline::INDEX_FORMAT
+        );
+    }
     let mut segments: Vec<LoadedSegment> = Vec::new();
-    for seg in crate::segments::segment_refs(&manifest, current.trim())? {
+    for seg in crate::segments::segment_refs(&manifest, generation)? {
         let seg_dir = index_dir.join("generations").join(&seg.generation);
         let f = fs::File::open(seg_dir.join(&seg.name))
             .with_context(|| format!("segment {}/{}", seg.generation, seg.name))?;
@@ -236,7 +306,7 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
         for p in packs {
             let id = p["id"].as_str().context("content pack id")?;
             let file = p["file"].as_str().context("content pack file")?;
-            let pack_gen = p["generation"].as_str().unwrap_or(current.trim());
+            let pack_gen = p["generation"].as_str().unwrap_or(generation);
             anyhow::ensure!(
                 crate::segments::is_safe_component(pack_gen)
                     && crate::segments::is_safe_component(file),
@@ -307,7 +377,7 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
         content,
         files,
         doc_to_file,
-        generation: current.trim().to_string(),
+        generation: generation.to_string(),
         sqlite_path: gen_dir.join("index.sqlite"),
         import: manifest.get("import").cloned().filter(|v| !v.is_null()),
         source_revision: manifest

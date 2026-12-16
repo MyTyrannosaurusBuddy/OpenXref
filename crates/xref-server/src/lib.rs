@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{
     extract::{FromRequestParts, Query, State},
     http::header::{HeaderValue, CACHE_CONTROL},
@@ -211,6 +211,9 @@ pub struct ServerOptions {
     pub port: u16,
     pub bind: String,
     pub workers: usize,
+    /// Explicit retained generation to load read-only instead of CURRENT.
+    /// Missing/incompatible generations fail startup; CURRENT is never edited.
+    pub snapshot: Option<String>,
     /// Exact origins allowed for cross-origin requests. Empty = CORS off.
     pub cors_origins: Vec<String>,
 }
@@ -291,7 +294,11 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
     // Clamp before the pool opens any connection: a huge worker setting must
     // not create thousands of SQLite connections at startup.
     let workers = opts.workers.clamp(1, MAX_WORKERS);
-    let pool = SearcherPool::open(&opts.index_dir, workers)?;
+    let pool = match opts.snapshot.as_deref() {
+        Some(generation) => SearcherPool::open_generation(&opts.index_dir, generation, workers)
+            .with_context(|| format!("open requested retained generation '{generation}'"))?,
+        None => SearcherPool::open(&opts.index_dir, workers)?,
+    };
     let workers = effective_workers(workers, pool.workers());
     let app = router_with_workers(
         pool,
@@ -1856,8 +1863,27 @@ impl IntoResponse for ApiError {
 
 /// Convenience for the CLI: resolve the index root from a manifest.
 pub fn manifest_root(index_dir: &Path) -> Option<PathBuf> {
-    let current = std::fs::read_to_string(index_dir.join("CURRENT")).ok()?;
-    let gen_dir = index_dir.join("generations").join(current.trim());
+    manifest_root_for(index_dir, None)
+}
+
+/// Resolve the source root recorded by CURRENT or by one explicitly selected
+/// retained generation. Read-only; never modifies CURRENT.
+pub fn manifest_root_for(index_dir: &Path, snapshot: Option<&str>) -> Option<PathBuf> {
+    let generation = match snapshot {
+        Some(generation) => generation.to_string(),
+        None => {
+            let current = std::fs::read_to_string(index_dir.join("CURRENT")).ok()?;
+            let generation = current.trim().to_string();
+            if generation.is_empty() {
+                return None;
+            }
+            generation
+        }
+    };
+    if !xref_index::segments::is_safe_component(&generation) {
+        return None;
+    }
+    let gen_dir = index_dir.join("generations").join(generation);
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(gen_dir.join("manifest.json")).ok()?).ok()?;
     manifest["root"].as_str().map(PathBuf::from)

@@ -8,7 +8,7 @@ slices.
 |---|---|---|---|
 | #32 | Reproducible scale/quality/latency benchmarks | Extractor delta shipped | Fixed XNU extractor 18→19 diff + candidate/confirmed split + deterministic tool; next historical baseline/1M and broader benchmark matrix |
 | #33 | Workspace/repository/revision identity | Single-repo provenance slice shipped | `/api/v1/workspace` shows capture-time immutable Git clean/dirty/unknown provenance (legacy manifests degrade to unknown); next: AOSP multi-repo/mount, repo filters and history |
-| #34 | Retained immutable snapshots | First slice shipped | `/api/v1/snapshots` lists generations/current/loaded; next explicit retained selection + GC dry-run |
+| #34 | Retained immutable snapshots | Explicit read-only generation serving shipped | `/api/v1/snapshots` lists generations/current/loaded and `xref serve --snapshot <gen>` loads one retained generation read-only without touching CURRENT; next GC/retention dry-run, dependency graph and managed rollback |
 | #35 | Resumable bounded search/refs | Partial | Default-view refs keyset postings shipped; next per-origin postings, full-text/symbol/file continuation and completion/count contract |
 | #36 | Admission, budgets, latency isolation | Second slice shipped | Refs row/target/byte budgets, strict HTTP limits, include/span separate cuts and page-boundary defer; next cancellation and true readiness |
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |

@@ -106,7 +106,11 @@ provenance**：
 （`discovered`/`invalid`）和 `builder`。`catalog_complete=false` 表示某些
 目录/manifest 读取失败；`current_known=false` 表示 CURRENT 不可读。该 API
 只读，不会切换当前服务 generation；`discovered` 不等于已经通过完整 loader
-验证或可安全选择。选择/加载 retained snapshot 仍是后续工作。
+验证或可安全选择。`xref serve --snapshot <generation>` 可显式只读加载一个
+retained generation（不修改 CURRENT，失败不静默回退；`loaded_generation` 与
+`current_generation` 可不同），详见 `docs/retained-generation-serving.md`。
+选择/加载 retained snapshot 的后续管理能力（多实例 registry、GC/retention
+dry-run、自动 rollback）仍是后续工作。
 
 ## 2.4 `GET /api/v1/capabilities`
 

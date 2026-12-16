@@ -123,6 +123,10 @@ enum Cmd {
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
+        /// Load this retained generation read-only instead of CURRENT.
+        /// Fails if it is missing or incompatible; CURRENT is never modified.
+        #[arg(long)]
+        snapshot: Option<String>,
         /// Directory with the built web UI (index.html).
         #[arg(long)]
         static_dir: Option<PathBuf>,
@@ -340,10 +344,11 @@ fn main() -> Result<()> {
             root,
             port,
             bind,
+            snapshot,
             static_dir,
             cors_origin,
         } => {
-            let root = resolve_root(root, &index);
+            let root = resolve_root_for(root, &index, snapshot.as_deref());
             xref_server::serve(&xref_server::ServerOptions {
                 root,
                 index_dir: index,
@@ -353,6 +358,7 @@ fn main() -> Result<()> {
                 workers: std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(4),
+                snapshot,
                 cors_origins: cors_origin,
             })?;
         }
@@ -362,6 +368,11 @@ fn main() -> Result<()> {
 
 fn resolve_root(root: Option<PathBuf>, index: &Path) -> PathBuf {
     root.or_else(|| xref_server::manifest_root(index))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn resolve_root_for(root: Option<PathBuf>, index: &Path, snapshot: Option<&str>) -> PathBuf {
+    root.or_else(|| xref_server::manifest_root_for(index, snapshot))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
