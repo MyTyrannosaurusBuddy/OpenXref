@@ -1,0 +1,378 @@
+{
+  "corpus": {
+    "bytes": 1264293,
+    "digest_sha256": "bdadccd764f78d007e1181ec224b6dd60f1acfc63a20e401a96ed34d05c993d1",
+    "files": 320,
+    "lines_per_file": 60,
+    "seed": 20261216
+  },
+  "failed_reasons": [],
+  "kind": "openxref-mixed-workload-baseline",
+  "limitations": [
+    "Local isolated WSL instance only; not an online deployment test.",
+    "Small generated corpus; not AOSP/XNU or 10k/100k scale.",
+    "No scheduler/cancellation/worker-default changes in this baseline.",
+    "Absolute latency numbers are environment-specific and not a CI pass/fail gate."
+  ],
+  "openxref": {
+    "active_jobs_sampled_max": 16,
+    "available_workers_sampled_min": 0,
+    "binary_sha256": "d71db4f371076e6d4784526418358e1c0fad8bee2d9eeff7d29a37e3639485f6",
+    "build_info": {
+      "commit": "033084d65dd536282b446e1ffd3240298f5ada1f",
+      "dirty": "false",
+      "index_format": "21",
+      "raw": "version: 0.1.0\ncommit: 033084d65dd536282b446e1ffd3240298f5ada1f\ndirty: false\nindex_format: 21",
+      "version": "0.1.0"
+    },
+    "health_after_light_alone": {
+      "active_jobs": 0,
+      "available_workers": 16,
+      "build": {
+        "commit": "033084d65dd536282b446e1ffd3240298f5ada1f",
+        "dirty": "false",
+        "index_format": 21,
+        "version": "0.1.0"
+      },
+      "liveness": "ok",
+      "loaded_generation": "gen-1797418198581",
+      "overloaded": false,
+      "queue_timeout_ms": 10000,
+      "readiness": "loaded_snapshot",
+      "ready": true,
+      "snapshot_id": "gen-1797418198581",
+      "status": "ok",
+      "workers": 16
+    },
+    "health_after_mixed": {
+      "active_jobs": 0,
+      "available_workers": 16,
+      "build": {
+        "commit": "033084d65dd536282b446e1ffd3240298f5ada1f",
+        "dirty": "false",
+        "index_format": 21,
+        "version": "0.1.0"
+      },
+      "liveness": "ok",
+      "loaded_generation": "gen-1797418198581",
+      "overloaded": false,
+      "queue_timeout_ms": 10000,
+      "readiness": "loaded_snapshot",
+      "ready": true,
+      "snapshot_id": "gen-1797418198581",
+      "status": "ok",
+      "workers": 16
+    },
+    "health_after_recovery": {
+      "active_jobs": 0,
+      "available_workers": 16,
+      "build": {
+        "commit": "033084d65dd536282b446e1ffd3240298f5ada1f",
+        "dirty": "false",
+        "index_format": 21,
+        "version": "0.1.0"
+      },
+      "liveness": "ok",
+      "loaded_generation": "gen-1797418198581",
+      "overloaded": false,
+      "queue_timeout_ms": 10000,
+      "readiness": "loaded_snapshot",
+      "ready": true,
+      "snapshot_id": "gen-1797418198581",
+      "status": "ok",
+      "workers": 16
+    },
+    "health_initial": {
+      "active_jobs": 0,
+      "available_workers": 16,
+      "build": {
+        "commit": "033084d65dd536282b446e1ffd3240298f5ada1f",
+        "dirty": "false",
+        "index_format": 21,
+        "version": "0.1.0"
+      },
+      "liveness": "ok",
+      "loaded_generation": "gen-1797418198581",
+      "overloaded": false,
+      "queue_timeout_ms": 10000,
+      "readiness": "loaded_snapshot",
+      "ready": true,
+      "snapshot_id": "gen-1797418198581",
+      "status": "ok",
+      "workers": 16
+    },
+    "health_samples_during_mixed": 29,
+    "index_metrics": {
+      "facts_hits": 0,
+      "facts_misses": 320,
+      "files": 320,
+      "files_parsed": 320,
+      "files_skipped": 0,
+      "generation": "gen-1797418198581",
+      "refs": 19200,
+      "refs_ambiguous": 0,
+      "refs_resolved": 19200,
+      "refs_unresolved": 0,
+      "symbols": 37760
+    },
+    "overloaded_samples": 20,
+    "queue_timeout_ms": 10000,
+    "snapshot_id": "gen-1797418198581",
+    "workers": 16
+  },
+  "phases": {
+    "light_alone": {
+      "light": {
+        "by_endpoint": {
+          "file": {
+            "counts": {
+              "success": 120
+            },
+            "latency_ms": {
+              "count": 120,
+              "max_ms": 3.816,
+              "min_ms": 0.446,
+              "p50_ms": 0.95,
+              "p95_ms": 1.677,
+              "p99_ms": 1.949
+            },
+            "requests": 120
+          },
+          "xref": {
+            "counts": {
+              "success": 120
+            },
+            "latency_ms": {
+              "count": 120,
+              "max_ms": 4.171,
+              "min_ms": 0.718,
+              "p50_ms": 1.629,
+              "p95_ms": 3.178,
+              "p99_ms": 4.033
+            },
+            "requests": 120
+          }
+        },
+        "counts": {
+          "busy": 0,
+          "error": 0,
+          "partial": 0,
+          "success": 240
+        },
+        "error_kinds": {},
+        "error_samples": [],
+        "latency_ms": {
+          "count": 240,
+          "max_ms": 4.171,
+          "min_ms": 0.446,
+          "p50_ms": 1.221,
+          "p95_ms": 2.761,
+          "p99_ms": 3.816
+        },
+        "requests": 240,
+        "xref_resolution_statuses": {
+          "resolved": 120
+        }
+      }
+    },
+    "mixed": {
+      "health_sampler": {
+        "max_active_jobs": 16,
+        "min_available_workers": 0,
+        "overloaded_samples": 20,
+        "samples": 29
+      },
+      "heavy": {
+        "approx_requests_per_s": 992.39,
+        "by_endpoint": {
+          "search": {
+            "counts": {
+              "partial": 724
+            },
+            "latency_ms": {
+              "count": 724,
+              "max_ms": 61.557,
+              "min_ms": 6.558,
+              "p50_ms": 24.014,
+              "p95_ms": 38.807,
+              "p99_ms": 52.349
+            },
+            "requests": 724
+          }
+        },
+        "counts": {
+          "busy": 0,
+          "error": 0,
+          "partial": 724,
+          "success": 0
+        },
+        "duration_s": 0.73,
+        "error_kinds": {},
+        "error_samples": [],
+        "latency_ms": {
+          "count": 724,
+          "max_ms": 61.557,
+          "min_ms": 6.558,
+          "p50_ms": 24.014,
+          "p95_ms": 38.807,
+          "p99_ms": 52.349
+        },
+        "requests": 724
+      },
+      "light": {
+        "by_endpoint": {
+          "file": {
+            "counts": {
+              "success": 120
+            },
+            "latency_ms": {
+              "count": 120,
+              "max_ms": 29.082,
+              "min_ms": 1.806,
+              "p50_ms": 10.329,
+              "p95_ms": 19.016,
+              "p99_ms": 24.558
+            },
+            "requests": 120
+          },
+          "xref": {
+            "counts": {
+              "success": 120
+            },
+            "latency_ms": {
+              "count": 120,
+              "max_ms": 36.942,
+              "min_ms": 4.511,
+              "p50_ms": 11.836,
+              "p95_ms": 20.944,
+              "p99_ms": 33.338
+            },
+            "requests": 120
+          }
+        },
+        "counts": {
+          "busy": 0,
+          "error": 0,
+          "partial": 0,
+          "success": 240
+        },
+        "error_kinds": {},
+        "error_samples": [],
+        "latency_ms": {
+          "count": 240,
+          "max_ms": 36.942,
+          "min_ms": 1.806,
+          "p50_ms": 11.118,
+          "p95_ms": 20.944,
+          "p99_ms": 30.104
+        },
+        "requests": 240,
+        "xref_resolution_statuses": {
+          "resolved": 120
+        }
+      }
+    },
+    "recovery": {
+      "drain": {
+        "drained": true,
+        "drained_after_ms": 0.329,
+        "health": {
+          "active_jobs": 0,
+          "available_workers": 16,
+          "build": {
+            "commit": "033084d65dd536282b446e1ffd3240298f5ada1f",
+            "dirty": "false",
+            "index_format": 21,
+            "version": "0.1.0"
+          },
+          "liveness": "ok",
+          "loaded_generation": "gen-1797418198581",
+          "overloaded": false,
+          "queue_timeout_ms": 10000,
+          "readiness": "loaded_snapshot",
+          "ready": true,
+          "snapshot_id": "gen-1797418198581",
+          "status": "ok",
+          "workers": 16
+        }
+      },
+      "light": {
+        "by_endpoint": {
+          "file": {
+            "counts": {
+              "success": 120
+            },
+            "latency_ms": {
+              "count": 120,
+              "max_ms": 2.477,
+              "min_ms": 0.422,
+              "p50_ms": 0.872,
+              "p95_ms": 1.814,
+              "p99_ms": 2.44
+            },
+            "requests": 120
+          },
+          "xref": {
+            "counts": {
+              "success": 120
+            },
+            "latency_ms": {
+              "count": 120,
+              "max_ms": 2.704,
+              "min_ms": 0.627,
+              "p50_ms": 1.311,
+              "p95_ms": 2.407,
+              "p99_ms": 2.601
+            },
+            "requests": 120
+          }
+        },
+        "counts": {
+          "busy": 0,
+          "error": 0,
+          "partial": 0,
+          "success": 240
+        },
+        "error_kinds": {},
+        "error_samples": [],
+        "latency_ms": {
+          "count": 240,
+          "max_ms": 2.704,
+          "min_ms": 0.422,
+          "p50_ms": 1.131,
+          "p95_ms": 2.259,
+          "p99_ms": 2.553
+        },
+        "requests": 240,
+        "xref_resolution_statuses": {
+          "resolved": 120
+        }
+      }
+    }
+  },
+  "schema_version": 1,
+  "status": "success",
+  "summary": {
+    "drained": true,
+    "drained_after_ms": 0.329,
+    "latency_note": "absolute latency is recorded as a baseline, not used as a pass/fail threshold",
+    "light_alone_busy": 0,
+    "light_alone_error": 0,
+    "light_alone_partial": 0,
+    "light_alone_success": 240,
+    "mixed_heavy_busy": 0,
+    "mixed_heavy_error": 0,
+    "mixed_heavy_partial": 724,
+    "mixed_heavy_success": 0,
+    "mixed_light_busy": 0,
+    "mixed_light_error": 0,
+    "mixed_light_partial": 0,
+    "mixed_light_success": 240,
+    "recovered": true,
+    "recovery_light_busy": 0,
+    "recovery_light_error": 0,
+    "recovery_light_partial": 0,
+    "recovery_light_success": 240
+  },
+  "tool": "tools/mixed-workload.py"
+}
