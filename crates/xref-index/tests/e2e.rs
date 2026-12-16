@@ -3813,8 +3813,8 @@ fn digit_separator_header_detected_cpp_incremental_matches_fresh() {
     let inc = tempfile::tempdir().unwrap();
     let full = tempfile::tempdir().unwrap();
     let fresh = tempfile::tempdir().unwrap();
-    let v1 = "constexpr auto count = 1'000;\nnamespace demo { int f(); }\n";
-    let v2 = "constexpr auto count = 0xFF'FF;\nnamespace demo { int f(); int g(); }\n";
+    let v1 = "constexpr auto count = 0xAB'CD'EF;\nnamespace demo { int f(); }\n";
+    let v2 = "constexpr auto count = 0x12'34'AF;\nnamespace demo { int f(); int g(); }\n";
     write(root.path(), "digit.h", v1);
     build_index(&IndexOptions::new(root.path(), inc.path())).unwrap();
     build_index(&IndexOptions::new(root.path(), full.path())).unwrap();

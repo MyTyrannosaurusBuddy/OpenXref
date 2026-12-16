@@ -189,51 +189,21 @@ pub fn detect_with_content(path: &Path, bytes: &[u8]) -> Language {
     lang
 }
 
-/// True when the single quote at `i` is a C++14 numeric digit separator such
-/// as `1'000`, `0xFF'FF`, `0b1010'0101` or `1.5'0` rather than the opening
-/// quote of a character literal.
-fn is_digit_separator(bytes: &[u8], i: usize) -> bool {
-    if i == 0 || i + 1 >= bytes.len() {
-        return false;
+fn digit_allowed(radix: u8, byte: u8) -> bool {
+    match radix {
+        16 => byte.is_ascii_hexdigit(),
+        2 => byte == b'0' || byte == b'1',
+        _ => byte.is_ascii_digit(),
     }
-    let previous = bytes[i - 1];
-    let next = bytes[i + 1];
-    if !previous.is_ascii_alphanumeric() || !next.is_ascii_alphanumeric() {
-        return false;
-    }
-    let mut start = i - 1;
-    while start > 0
-        && (bytes[start - 1].is_ascii_alphanumeric()
-            || bytes[start - 1] == b'_'
-            || bytes[start - 1] == b'.')
-    {
-        start -= 1;
-    }
-    let numeric_token = bytes[start].is_ascii_digit()
-        || (bytes[start] == b'.'
-            && bytes
-                .get(start + 1)
-                .is_some_and(|byte| byte.is_ascii_digit()));
-    if !numeric_token {
-        return false;
-    }
-    let token = &bytes[start..i];
-    let hex = token.len() > 2 && token[0] == b'0' && (token[1] == b'x' || token[1] == b'X');
-    let binary = token.len() > 2 && token[0] == b'0' && (token[1] == b'b' || token[1] == b'B');
-    let allowed = |byte: u8| {
-        if hex {
-            byte.is_ascii_hexdigit()
-        } else if binary {
-            byte == b'0' || byte == b'1'
-        } else {
-            byte.is_ascii_digit()
-        }
-    };
-    allowed(previous) && allowed(next)
 }
 
 /// Blank `//`, `/* ... */`, string and character literals while preserving
 /// byte length and newlines, for C/C++ header sniffing only.
+///
+/// C++14 numeric digit separators (`1'000`, `0xAB'CD'EF`) are not character
+/// literals. The scanner tracks the current numeric token and its radix in a
+/// single forward pass so every separator in one token uses the original radix
+/// without rescanning the token.
 fn strip_cpp_noise(bytes: &[u8]) -> Vec<u8> {
     #[derive(Clone, Copy)]
     enum State {
@@ -245,6 +215,7 @@ fn strip_cpp_noise(bytes: &[u8]) -> Vec<u8> {
     let mut out = bytes.to_vec();
     let mut state = State::Code;
     let mut escaped = false;
+    let mut numeric_radix: Option<u8> = None;
     let mut i = 0;
     while i < bytes.len() {
         let byte = bytes[i];
@@ -253,6 +224,7 @@ fn strip_cpp_noise(bytes: &[u8]) -> Vec<u8> {
             State::Code => {
                 if byte == b'/' && next == Some(b'/') {
                     state = State::LineComment;
+                    numeric_radix = None;
                     out[i] = b' ';
                     out[i + 1] = b' ';
                     i += 2;
@@ -260,14 +232,53 @@ fn strip_cpp_noise(bytes: &[u8]) -> Vec<u8> {
                 }
                 if byte == b'/' && next == Some(b'*') {
                     state = State::BlockComment;
+                    numeric_radix = None;
                     out[i] = b' ';
                     out[i + 1] = b' ';
                     i += 2;
                     continue;
                 }
-                if byte == b'"' || (byte == b'\'' && !is_digit_separator(bytes, i)) {
+                if byte == b'"' {
                     state = State::String { quote: byte };
+                    numeric_radix = None;
                     out[i] = b' ';
+                } else if byte == b'\'' {
+                    let separator = numeric_radix.is_some_and(|radix| {
+                        i > 0
+                            && i + 1 < bytes.len()
+                            && digit_allowed(radix, bytes[i - 1])
+                            && digit_allowed(radix, bytes[i + 1])
+                    });
+                    if !separator {
+                        state = State::String { quote: byte };
+                        numeric_radix = None;
+                        out[i] = b' ';
+                    }
+                } else if numeric_radix.is_some() {
+                    let continues = byte.is_ascii_alphanumeric()
+                        || byte == b'_'
+                        || byte == b'.'
+                        || ((byte == b'+' || byte == b'-')
+                            && i > 0
+                            && matches!(bytes[i - 1], b'e' | b'E' | b'p' | b'P'));
+                    if !continues {
+                        numeric_radix = None;
+                    }
+                } else if byte.is_ascii_digit()
+                    && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+                {
+                    numeric_radix = Some(if byte == b'0' && matches!(next, Some(b'x' | b'X')) {
+                        16
+                    } else if byte == b'0' && matches!(next, Some(b'b' | b'B')) {
+                        2
+                    } else {
+                        10
+                    });
+                } else if byte == b'.'
+                    && next.is_some_and(|byte| byte.is_ascii_digit())
+                    && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+                {
+                    numeric_radix = Some(10);
                 }
             }
             State::LineComment => {
@@ -383,6 +394,8 @@ mod tests {
             &b"constexpr auto bin = 0b1010'0101;\nnamespace n { int g(); }\n"[..],
             &b"constexpr auto many = 1'000'000;\ntemplate<int N> struct X {};\n"[..],
             &b"constexpr auto real = 1.5'0;\nnamespace demo {}\n"[..],
+            &b"constexpr auto count = 0xAB'CD'EF;\nnamespace demo { int f(); }\n"[..],
+            &b"constexpr auto count = 0x12'34'AF;\nnamespace demo { int f(); }\n"[..],
             &b"const char c = u8'a';\nnamespace demo { int f(); }\n"[..],
             &b"const wchar_t c = L'a';\nclass Demo {};\n"[..],
         ] {
