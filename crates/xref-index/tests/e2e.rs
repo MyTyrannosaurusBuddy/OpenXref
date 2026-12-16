@@ -3456,14 +3456,22 @@ struct task {
             "missing {expected}: {incremental:?}"
         );
     }
-    for (name, kind, _scope, path, start, end, role) in &incremental {
-        if kind != "field" || name == "task" {
+    let mut task_fields = 0;
+    for (name, kind, scope, path, start, end, role) in &incremental {
+        if kind != "field" || !scope.ends_with(":task") {
             continue;
         }
+        task_fields += 1;
         assert_eq!(path, "task.c");
         assert!(start < end, "invalid field range: {incremental:?}");
         assert_eq!(role, "definition");
+        assert_eq!(
+            &source_v2[*start as usize..*end as usize],
+            name,
+            "field range must hit the identifier: {incremental:?}"
+        );
     }
+    assert_eq!(task_fields, 3, "itk_settable_self, itk_second, exc_actions");
     assert!(
         !incremental
             .iter()
