@@ -515,7 +515,7 @@ fn collect_from_file(
 fn kind_bonus(ref_kind: &str, sym_kind: &str) -> i32 {
     match ref_kind {
         "type" => match sym_kind {
-            "class" | "struct" | "union" | "interface" | "enum" | "trait" | "type_alias" => 30,
+            "class" | "struct" | "interface" | "enum" | "trait" | "type_alias" => 30,
             "constructor" => -30,
             "variable" | "field" => -10,
             _ => 0,
@@ -1350,5 +1350,14 @@ mod tests {
             elapsed < std::time::Duration::from_millis(500),
             "dotted import must use the basename bucket: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn union_keeps_legacy_kind_bonus_for_in_place_upgrade() {
+        // #54: keep the pre-union ranking bonus so an index upgraded in place
+        // resolves candidates the same way as a fresh build of the same binary.
+        assert_eq!(kind_bonus("type", "struct"), 30);
+        assert_eq!(kind_bonus("type", "union"), 0);
+        assert_eq!(kind_bonus("call", "union"), 0);
     }
 }
