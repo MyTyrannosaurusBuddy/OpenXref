@@ -3546,6 +3546,7 @@ struct S {
     int len;
     void f(int) CONST;
     void g(int) OVERRIDE;
+    void c(int /* arg */) CONST;
 };
 struct P { int (*cb)(int); struct P *next; void (*hooks[2])(void); };
 "#;
@@ -3590,10 +3591,10 @@ struct P { int (*cb)(int); struct P *next; void (*hooks[2])(void); };
         "field range must hit data"
     );
 
-    for name in ["f", "g"] {
+    for (name, params) in [("f", "(int)"), ("g", "(int)"), ("c", "(int /* arg */)")] {
         let method = by_name(name);
         assert_eq!(method.1, "function", "{name}: {method:?}");
-        assert_eq!(method.2.as_deref(), Some("(int)"), "{name}");
+        assert_eq!(method.2.as_deref(), Some(params), "{name}");
         assert_eq!(method.5, "declaration", "{name}");
         assert_eq!(
             &source[method.3 as usize..method.4 as usize],
@@ -3609,6 +3610,63 @@ struct P { int (*cb)(int); struct P *next; void (*hooks[2])(void); };
             (name == "CONST" || name == "OVERRIDE") && (kind == "field" || kind == "function")
         }),
         "decorator macro impersonated a Field/Function: {rows:?}"
+    );
+
+    let c_source = r#"
+#define DECORATE()
+#define DECORATOR(T)
+struct Q { int val; };
+struct C {
+    int *DECORATE() a;
+    struct Q *DECORATE() b;
+    int *DECORATOR(int) c;
+    struct Q *DECORATOR(int) d;
+};
+"#;
+    let (_c_root, _c_idx, c_searcher) = indexed(&[("decorate.c", c_source)]);
+    let c_conn = c_searcher.store().conn();
+    let c_rows: Vec<(String, String, Option<String>, u32, u32, String)> = c_conn
+        .prepare(
+            "SELECT s.name, s.kind, s.params, l.start_byte, l.end_byte, l.role
+             FROM symbols s
+             JOIN symbol_locations l ON l.symbol_id=s.id
+             JOIN files f ON f.id=l.file_id
+             WHERE f.path='decorate.c' AND s.kind IN ('field','function')
+             ORDER BY l.start_byte, s.name",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for expected in ["a", "b", "c", "d"] {
+        let field = c_rows
+            .iter()
+            .find(|(name, ..)| name == expected)
+            .unwrap_or_else(|| panic!("missing C field {expected}: {c_rows:?}"));
+        assert_eq!(field.1, "field", "{expected}: {field:?}");
+        assert_eq!(field.2, None, "{expected} macro args must not be params");
+        assert_eq!(field.5, "definition", "{expected}");
+        assert_eq!(
+            &c_source[field.3 as usize..field.4 as usize],
+            expected,
+            "C field range must hit {expected}"
+        );
+    }
+    assert!(
+        !c_rows
+            .iter()
+            .any(|(name, ..)| name == "DECORATE" || name == "DECORATOR"),
+        "C decorator macro impersonated Field/Function: {c_rows:?}"
     );
 }
 

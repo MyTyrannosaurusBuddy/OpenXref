@@ -46,6 +46,11 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
     } else {
         None
     };
+    let function_macros = if matches!(lang, Language::C | Language::Cpp) {
+        function_like_macros(root, source)
+    } else {
+        HashSet::new()
+    };
 
     let mut def_positions: HashSet<(u32, u32)> = HashSet::new();
     let mut seen: HashSet<(u32, u32, String, String)> = HashSet::new();
@@ -109,7 +114,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 }
                 if previous.is_some_and(|previous| {
                     previous.kind() == "field_declaration"
-                        && declared_method(previous, source).is_some()
+                        && declared_method(previous, source, &function_macros).is_some()
                 }) {
                     continue;
                 }
@@ -125,7 +130,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 continue;
             }
             if matches!(lang, Language::C | Language::Cpp) {
-                member_decl = member_declaration(node, source);
+                member_decl = member_declaration(node, source, &function_macros);
             }
         }
         let (name, name_node) = if let Some(decl) = &member_decl {
@@ -986,6 +991,7 @@ fn parameters_are_function_signature(function_declarator: Node) -> bool {
     let mut cursor = params.walk();
     for child in params.named_children(&mut cursor) {
         match child.kind() {
+            "comment" => {}
             "variadic_parameter" => {}
             "parameter_declaration" | "optional_parameter_declaration" => {
                 if child.child_by_field_name("declarator").is_none() {
@@ -1014,10 +1020,14 @@ struct MemberDecl<'a> {
     function: bool,
 }
 
-fn member_declaration<'a>(node: Node<'a>, source: &[u8]) -> Option<MemberDecl<'a>> {
+fn member_declaration<'a>(
+    node: Node<'a>,
+    source: &[u8],
+    function_macros: &HashSet<String>,
+) -> Option<MemberDecl<'a>> {
     // A real typed method signature wins: `void f(int) CONST;` is `f`, not
     // the trailing decorator `CONST`.
-    if let Some(decl) = declared_method(node, source) {
+    if let Some(decl) = declared_method(node, source, function_macros) {
         return Some(decl);
     }
     // A macro invocation parsed as the declarator keeps the real field as a
@@ -1026,7 +1036,7 @@ fn member_declaration<'a>(node: Node<'a>, source: &[u8]) -> Option<MemberDecl<'a
     // declarator and must keep its own name.
     let declarator = node.child_by_field_name("declarator")?;
     let plain_declarator = matches!(declarator.kind(), "identifier" | "field_identifier");
-    if !plain_declarator && !has_macro_shaped_declarator(node) {
+    if !plain_declarator && !has_macro_shaped_declarator(node, source, function_macros) {
         return None;
     }
     let mut cursor = node.walk();
@@ -1067,10 +1077,36 @@ fn collect_function_declarators<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
     }
 }
 
+/// Names of function-like preprocessor macros defined in this file. They are
+/// decorators when tree-sitter uses them as a field's function declarator
+/// (`int *DECORATE() a;`), not real methods.
+fn function_like_macros(root: Node, source: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "preproc_function_def" {
+            if let Some(name) = node.child_by_field_name("name") {
+                if let Ok(text) = name.utf8_text(source) {
+                    out.insert(text.to_string());
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    out
+}
+
 /// A decorator macro parsed as a function declarator with argument-list-like
 /// parameters, e.g. `*__counted_by(len) data`. A real method signature does
 /// not qualify.
-fn has_macro_shaped_declarator(node: Node) -> bool {
+fn has_macro_shaped_declarator(
+    node: Node,
+    source: &[u8],
+    function_macros: &HashSet<String>,
+) -> bool {
     let mut declarator = node.child_by_field_name("declarator");
     while let Some(current) = declarator {
         if current.kind() == "function_declarator" {
@@ -1078,7 +1114,11 @@ fn has_macro_shaped_declarator(node: Node) -> bool {
                 current.child_by_field_name("declarator").map(|n| n.kind()),
                 Some("identifier" | "field_identifier")
             );
-            if name_ok && !parameters_are_function_signature(current) {
+            let is_function_macro = current
+                .child_by_field_name("declarator")
+                .and_then(|name| name.utf8_text(source).ok())
+                .is_some_and(|name| function_macros.contains(name));
+            if name_ok && (is_function_macro || !parameters_are_function_signature(current)) {
                 return true;
             }
         }
@@ -1091,7 +1131,11 @@ fn has_macro_shaped_declarator(node: Node) -> bool {
 /// chain (`void f(int) CONST;`) or inside an ERROR child
 /// (`void g(int) OVERRIDE;`). Macro argument lists and function-pointer
 /// fields (`void (*cb)(int);`) are deliberately not methods.
-fn declared_method<'a>(node: Node<'a>, source: &[u8]) -> Option<MemberDecl<'a>> {
+fn declared_method<'a>(
+    node: Node<'a>,
+    source: &[u8],
+    function_macros: &HashSet<String>,
+) -> Option<MemberDecl<'a>> {
     let mut candidates: Vec<Node<'a>> = Vec::new();
     let mut declarator = node.child_by_field_name("declarator");
     while let Some(current) = declarator {
@@ -1127,6 +1171,9 @@ fn declared_method<'a>(node: Node<'a>, source: &[u8]) -> Option<MemberDecl<'a>> 
         let Ok(name) = name_node.utf8_text(source) else {
             continue;
         };
+        if function_macros.contains(name) {
+            continue;
+        }
         return Some(MemberDecl {
             name: name.to_string(),
             name_node,
@@ -2025,6 +2072,69 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
                 .iter()
                 .map(|symbol| &symbol.name)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn function_macro_decorated_fields_keep_real_names() {
+        let src = b"#define DECORATE()\n#define DECORATOR(T)\nstruct P { int val; };\nstruct S {\n    int *DECORATE() a;\n    struct P *DECORATE() b;\n    int *DECORATOR(int) c;\n    struct P *DECORATOR(int) d;\n};\n";
+        for language in [Language::C, Language::Cpp] {
+            let pf = parse_file(language, src);
+            let members: Vec<_> = pf
+                .symbols
+                .iter()
+                .filter(|symbol| {
+                    symbol.kind == SymbolKind::Field || symbol.kind == SymbolKind::Function
+                })
+                .collect();
+            for expected in ["a", "b", "c", "d"] {
+                let field = members
+                    .iter()
+                    .find(|symbol| symbol.name == expected)
+                    .unwrap_or_else(|| panic!("{language:?} missing {expected}: {members:?}"));
+                assert_eq!(field.kind, SymbolKind::Field, "{language:?} {expected}");
+                assert!(!field.declaration, "{language:?} {expected}");
+                assert_eq!(field.params, None, "{language:?} {expected}");
+                assert_eq!(
+                    &src[field.pos.start_byte as usize..field.pos.end_byte as usize],
+                    expected.as_bytes(),
+                    "{language:?} range of {expected}"
+                );
+            }
+            assert!(
+                !members
+                    .iter()
+                    .any(|symbol| matches!(symbol.name.as_str(), "DECORATE" | "DECORATOR")),
+                "{language:?} macro impersonated Field/Function: {:?}",
+                members
+                    .iter()
+                    .map(|symbol| (&symbol.kind, &symbol.name))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn comment_inside_method_params_keeps_method() {
+        let src = b"#define CONST const\nstruct S { void f(int /* arg */) CONST; };\n";
+        let pf = parse_file(Language::Cpp, src);
+        let method = pf
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "f")
+            .expect("method f");
+        assert_eq!(method.kind, SymbolKind::Function);
+        assert!(method.declaration);
+        assert_eq!(method.params.as_deref(), Some("(int /* arg */)"));
+        assert_eq!(
+            &src[method.pos.start_byte as usize..method.pos.end_byte as usize],
+            b"f"
+        );
+        assert!(
+            !pf.symbols
+                .iter()
+                .any(|symbol| symbol.kind == SymbolKind::Field && symbol.name == "CONST"),
+            "trailing CONST must not become a Field"
         );
     }
 
