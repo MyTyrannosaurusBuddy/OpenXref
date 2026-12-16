@@ -84,6 +84,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         // declaration has no declarator and a tag-specifier type. Truncated
         // macro captures (`... MACRO("x")`) end with `)`; the nested real
         // field capture owns the member name.
+        let mut member_decl = None;
         if is_def && kind == "field" && node.kind() == "field_declaration" {
             let declarator = node.child_by_field_name("declarator");
             let tag_type = node.child_by_field_name("type").is_some_and(|type_node| {
@@ -106,16 +107,12 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             {
                 continue;
             }
+            if matches!(lang, Language::C | Language::Cpp) {
+                member_decl = member_declaration(node, source);
+            }
         }
-        let trailing_name =
-            if is_def && kind == "field" && matches!(lang, Language::C | Language::Cpp) {
-                trailing_member_name(node, source)
-            } else {
-                None
-            };
-        let decorated_field = trailing_name.is_some();
-        let (name, name_node) = if let Some(found) = trailing_name {
-            found
+        let (name, name_node) = if let Some(decl) = &member_decl {
+            (decl.name.clone(), decl.name_node)
         } else {
             match name_cap {
                 Some(n) => n,
@@ -157,7 +154,13 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             } else {
                 scope_path(node, source, lang)
             };
-            let (sym_kind, declaration) = if is_function_declaration(node, lang) {
+            let (sym_kind, declaration) = if let Some(decl) = &member_decl {
+                if decl.function {
+                    (SymbolKind::Function, true)
+                } else {
+                    (SymbolKind::Field, false)
+                }
+            } else if is_function_declaration(node, lang) {
                 (SymbolKind::Function, true)
             } else if forward {
                 (symbol_kind(&kind), true)
@@ -176,8 +179,8 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 container: scope.last().cloned(),
                 scope,
                 signature: signature_of(node, source),
-                params: if decorated_field {
-                    None
+                params: if let Some(decl) = &member_decl {
+                    decl.params.clone()
                 } else {
                     params_of(node, source)
                 },
@@ -983,11 +986,25 @@ fn parameters_are_function_signature(function_declarator: Node) -> bool {
     true
 }
 
-/// A decorated field whose macro invocation was parsed as the declarator keeps
-/// its real member as a trailing `ERROR` identifier, e.g.
-/// `uint8_t *__counted_by(len) data;`. The macro itself must not become a
-/// Field, and the real `data` must survive.
-fn trailing_member_name<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, Node<'a>)> {
+/// One decision for a C/C++ member's name, role, params and kind. Name
+/// recovery and classification must come from the same declarator analysis;
+/// otherwise `__counted_by(len) data` is named `data` but classified from the
+/// macro's `function_declarator`.
+struct MemberDecl<'a> {
+    name: String,
+    name_node: Node<'a>,
+    params: Option<String>,
+    function: bool,
+}
+
+fn member_declaration<'a>(node: Node<'a>, source: &[u8]) -> Option<MemberDecl<'a>> {
+    // A real typed method signature wins: `void f(int) CONST;` is `f`, not
+    // the trailing decorator `CONST`.
+    if let Some(decl) = declared_method(node, source) {
+        return Some(decl);
+    }
+    // A macro invocation parsed as the declarator keeps the real field as a
+    // trailing ERROR identifier (`__counted_by(len) data`).
     let declarator = node.child_by_field_name("declarator")?;
     let mut cursor = node.walk();
     let found = node
@@ -1009,7 +1026,72 @@ fn trailing_member_name<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, No
                 .ok()
                 .map(|text| (text.trim().to_string(), child))
         });
-    found
+    found.map(|(name, name_node)| MemberDecl {
+        name,
+        name_node,
+        params: None,
+        function: false,
+    })
+}
+
+fn collect_function_declarators<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
+    if node.kind() == "function_declarator" {
+        out.push(node);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_function_declarators(child, out);
+    }
+}
+
+/// Find a provable real method declarator, either in the named declarator
+/// chain (`void f(int) CONST;`) or inside an ERROR child
+/// (`void g(int) OVERRIDE;`). Macro argument lists and function-pointer
+/// fields (`void (*cb)(int);`) are deliberately not methods.
+fn declared_method<'a>(node: Node<'a>, source: &[u8]) -> Option<MemberDecl<'a>> {
+    let mut candidates: Vec<Node<'a>> = Vec::new();
+    let mut declarator = node.child_by_field_name("declarator");
+    while let Some(current) = declarator {
+        if current.kind() == "function_declarator" {
+            candidates.push(current);
+        }
+        declarator = current.child_by_field_name("declarator");
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "ERROR" {
+            collect_function_declarators(child, &mut candidates);
+        }
+    }
+    for function in candidates {
+        let Some(name_node) = function.child_by_field_name("declarator") else {
+            continue;
+        };
+        if !matches!(
+            name_node.kind(),
+            "identifier"
+                | "field_identifier"
+                | "qualified_identifier"
+                | "destructor_name"
+                | "operator_name"
+                | "operator_cast"
+        ) {
+            continue;
+        }
+        if !parameters_are_function_signature(function) {
+            continue;
+        }
+        let Ok(name) = name_node.utf8_text(source) else {
+            continue;
+        };
+        return Some(MemberDecl {
+            name: name.to_string(),
+            name_node,
+            params: params_of(function, source),
+            function: true,
+        });
+    }
+    None
 }
 
 /// Normalized parameter list plus trailing cv/ref qualifiers, following the
@@ -1850,6 +1932,56 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
         assert!(
             tags.contains(&"Outer") && tags.contains(&"Inner"),
             "{tags:?}"
+        );
+    }
+
+    #[test]
+    fn review_52_decorated_cpp_field_and_real_methods() {
+        let src = b"#define __counted_by(x)\n#define CONST const\n#define OVERRIDE\nstruct S {\n    unsigned char * __counted_by(len) data;\n    int len;\n    void f(int) CONST;\n    void g(int) OVERRIDE;\n};\n";
+        let pf = parse_file(Language::Cpp, src);
+        let members: Vec<_> = pf
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                symbol.kind == SymbolKind::Field || symbol.kind == SymbolKind::Function
+            })
+            .collect();
+
+        let data = members
+            .iter()
+            .find(|symbol| symbol.name == "data")
+            .expect("decorated field data");
+        assert_eq!(data.kind, SymbolKind::Field);
+        assert!(!data.declaration, "decorated field is a definition");
+        assert_eq!(data.params, None, "macro argument list is not params");
+        assert_eq!(
+            &src[data.pos.start_byte as usize..data.pos.end_byte as usize],
+            b"data"
+        );
+
+        for (name, params) in [("f", "(int)"), ("g", "(int)")] {
+            let method = members
+                .iter()
+                .find(|symbol| symbol.name == name)
+                .unwrap_or_else(|| panic!("missing method {name}: {:?}", members));
+            assert_eq!(method.kind, SymbolKind::Function);
+            assert!(method.declaration, "class member method is a declaration");
+            assert_eq!(method.params.as_deref(), Some(params));
+            assert_eq!(
+                &src[method.pos.start_byte as usize..method.pos.end_byte as usize],
+                name.as_bytes()
+            );
+        }
+
+        assert!(
+            !members
+                .iter()
+                .any(|symbol| symbol.name == "CONST" || symbol.name == "OVERRIDE"),
+            "decorator macros must not impersonate a Field/Function: {:?}",
+            members
+                .iter()
+                .map(|symbol| &symbol.name)
+                .collect::<Vec<_>>()
         );
     }
 

@@ -3536,6 +3536,83 @@ struct T { struct Foo f{}; struct ns::Foo other; struct Foo *p{}; };
 }
 
 #[test]
+fn review_52_decorated_cpp_members_survive_index() {
+    let source = r#"
+#define __counted_by(x)
+#define CONST const
+#define OVERRIDE
+struct S {
+    unsigned char * __counted_by(len) data;
+    int len;
+    void f(int) CONST;
+    void g(int) OVERRIDE;
+};
+struct P { int (*cb)(int); struct P *next; void (*hooks[2])(void); };
+"#;
+    let (_root, _idx, s) = indexed(&[("a.cpp", source)]);
+    let conn = s.store().conn();
+    let rows: Vec<(String, String, Option<String>, u32, u32, String)> = conn
+        .prepare(
+            "SELECT s.name, s.kind, s.params, l.start_byte, l.end_byte, l.role
+             FROM symbols s
+             JOIN symbol_locations l ON l.symbol_id=s.id
+             JOIN files f ON f.id=l.file_id
+             WHERE f.path='a.cpp' AND s.kind IN ('field','function')
+             ORDER BY l.start_byte, s.name",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let by_name = |name: &str| {
+        rows.iter()
+            .find(|(symbol, ..)| symbol == name)
+            .unwrap_or_else(|| panic!("missing {name}: {rows:?}"))
+    };
+
+    let data = by_name("data");
+    assert_eq!(data.1, "field");
+    assert_eq!(data.2, None, "macro args must not become params");
+    assert_eq!(data.5, "definition");
+    assert_eq!(
+        &source[data.3 as usize..data.4 as usize],
+        "data",
+        "field range must hit data"
+    );
+
+    for name in ["f", "g"] {
+        let method = by_name(name);
+        assert_eq!(method.1, "function", "{name}: {method:?}");
+        assert_eq!(method.2.as_deref(), Some("(int)"), "{name}");
+        assert_eq!(method.5, "declaration", "{name}");
+        assert_eq!(
+            &source[method.3 as usize..method.4 as usize],
+            name,
+            "method range must hit {name}"
+        );
+    }
+    for name in ["cb", "next", "hooks"] {
+        assert_eq!(by_name(name).1, "field", "{name} must stay a field");
+    }
+    assert!(
+        !rows.iter().any(|(name, kind, ..)| {
+            (name == "CONST" || name == "OVERRIDE") && (kind == "field" || kind == "function")
+        }),
+        "decorator macro impersonated a Field/Function: {rows:?}"
+    );
+}
+
+#[test]
 fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
