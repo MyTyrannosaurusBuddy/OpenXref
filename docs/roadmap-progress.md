@@ -21,7 +21,7 @@ slices.
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
 | #46 | CI/releases/compatibility gates | Partial | Three-OS package/install dry-run green; next tagged GitHub Release and transitive notices |
-| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 31 keeps explicit declarators, decorated fields, real methods, method decorators, function-pointer and leading-type-macro members; next Review acceptance and parser-limit notes |
+| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 33 keeps explicit declarators, decorated fields, real methods, method decorators, function-pointer and leading-type-macro members; next Review acceptance and seven-attribute-field parser limit |
 
 ## Delivered first slices
 
@@ -486,7 +486,7 @@ preview and keyboard navigation.
   `ip6_un1`, `itk_settable_self`, `bpfp_header`. Data:
   `docs/data/extractor-diff-20-21.json`. No old total was targeted.
 
-### #52 extractor 21→31 correction (binary `7921712`)
+### #52 extractor 21→33 correction (binary `32513e0`)
 
 Review found that the extractor-21 guard still dropped legal members:
 
@@ -506,7 +506,7 @@ uint8_t * __counted_by(len) data;
 - A trailing `ERROR` identifier after a macro declarator is recovered as the
   real field (`__counted_by(len) data` keeps `data`, not the macro name).
   The field does not inherit the macro argument list as `params`.
-- Extractor bumped 21→31 while iterating. Intermediate extractor 23/25
+- Extractor bumped 21→33 while iterating. Intermediate extractor 23/25
   snapshots were superseded and are not claimed as correct.
 - Extractor 28 also follows parenthesized declarators, so function-pointer
   members and aliases get their real name instead of the return type:
@@ -536,9 +536,17 @@ uint8_t * __counted_by(len) data;
   406,524→406,517, locations 489,732 unchanged, refs 2,201,280 unchanged.
   Removed 62 fields, added 55; confirmed 0. Remaining churn is macro/name
   cleanup; 30 was superseded by 31.
-- Final same-corpus `21→31` diff (`gen-1797388305216` →
-  `gen-1797397704358`, MIG unchanged): symbols 405,479→406,517, locations
-  488,316→489,732, refs 2,202,698→2,201,280. Removed identities: 1,137
+- Extractor 32 drops standalone override decorators parsed as a separate
+  bare `field_declaration` after a complete method: 117
+  `APPLE_KEXT_OVERRIDE`/`APPLE_KEXT_DEPRECATED` phantom fields removed, no
+  symbols added, locations 489,732→489,298, refs +434 now resolve to the
+  real methods. Extractor 33 also skips intervening comments and removes one
+  more such field. Seven attribute fields remain where the previous method
+  has only unnamed class-type parameters and the AST cannot prove it is a
+  signature; this is documented as a limit instead of guessing.
+- Final same-corpus `21→33` diff (`gen-1797388305216` →
+  `gen-1797398622437`, MIG unchanged): symbols 405,479→406,399, locations
+  488,316→489,297, refs 2,202,698→2,201,715. Removed identities: 1,255
   fields, 36 functions, 217 aliases, 54 variables; added: 937 fields, 581
   functions, 607 aliases, 357 variables. Most churn is the wrong-name
   correction and function/field role correction above; for example old
@@ -556,14 +564,15 @@ uint8_t * __counted_by(len) data;
   `ifc_create`/`ni_dequeue` fields and `image4_cs_trap_handler_t` alias have
   their real names and ranges.
 - Known remaining limitation: standalone decorator tokens that tree-sitter
-  parses as a separate bare `field_declaration` (for example
-  `APPLE_KEXT_OVERRIDE`) may still appear as fields; they are not a
-  declarator owned by the member. `XNU_PTRAUTH_SIGNED_PTR` no longer does.
-- Deployed: binary `7921712`, web `0a1c51a`, index
-  `gen-1797397704358`, extractor 31, format 21. The long-running server had
+  parses as a separate bare `field_declaration` may still appear as a
+  field. Extractor 32/33 removed 118 such method decorators; 7 remain where
+  the previous method has only unnamed class-type parameters and the AST
+  cannot prove it is a signature. `XNU_PTRAUTH_SIGNED_PTR` no longer does.
+- Deployed: binary `32513e0`, web `0a1c51a`, index
+  `gen-1797398622437`, extractor 33, format 21. The long-running server had
   to be restarted after every reindex; before that it served the pinned
   previous snapshot. `deploy/artifact-manifest.json` was regenerated with
-  `SOURCE_COMMIT=7921712` and reports binary/index/live
+  `SOURCE_COMMIT=32513e0` and reports binary/index/live
   generation, served web hashes and source metadata all consistent.
 
 ### Earlier prerequisite work
