@@ -79,17 +79,44 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         if tag_info.is_some_and(|info| info.is_use) {
             continue;
         }
-        // A field_declaration that is itself an elaborated tag (e.g.
-        // `struct Inner;` or `struct Inner { ... };` inside a class) is owned
-        // by the struct/class capture, not a field. Decorated real fields can
-        // produce a nested `field_declaration` with no declarator; those must
-        // still be processed and keep their fallback identifier.
-        if is_def
-            && kind == "field"
-            && node.kind() == "field_declaration"
-            && is_elaborated_tag_declaration(node, source)
-        {
-            continue;
+        // Respect an explicit member declarator (`struct Foo f{};`,
+        // `struct ns::Foo other;`, `struct Foo *p{};`). A tag-only
+        // declaration has no declarator and a tag-specifier type. Truncated
+        // macro captures (`... MACRO("x")`) end with `)`; the nested real
+        // field capture owns the member name.
+        if is_def && kind == "field" && node.kind() == "field_declaration" {
+            let declarator = node.child_by_field_name("declarator");
+            let tag_type = node.child_by_field_name("type").is_some_and(|type_node| {
+                matches!(
+                    type_node.kind(),
+                    "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
+                )
+            });
+            let text = node.utf8_text(source).unwrap_or("").trim_end();
+            if declarator.is_none() && tag_type {
+                continue;
+            }
+            if text.ends_with(')') {
+                continue;
+            }
+            if let Some(declarator) = declarator {
+                let declaration_text = declarator.utf8_text(source).unwrap_or("");
+                let mut cursor = node.walk();
+                let error_identifier = node.children(&mut cursor).any(|child| {
+                    child.kind() == "ERROR"
+                        && child.utf8_text(source).is_ok_and(|value| {
+                            value
+                                .chars()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        })
+                });
+                if declaration_text.contains('(') && error_identifier {
+                    // Pre-existing C++ AST shape: `MACRO("x") p;` exposes the
+                    // macro as declarator and the real `p` as an ERROR child.
+                    // Do not publish the macro name as a Field.
+                    continue;
+                }
+            }
         }
         let (name, name_node) = match name_cap {
             Some(n) => n,
@@ -883,80 +910,6 @@ fn is_function_declaration(node: Node, lang: Language) -> bool {
 /// field. Decorated real fields can have a nested declarator-less
 /// `field_declaration` whose text is just `name;`; those do not match and must
 /// be processed.
-fn is_elaborated_tag_declaration(node: Node, source: &[u8]) -> bool {
-    let Ok(text) = node.utf8_text(source) else {
-        return false;
-    };
-    let trimmed = text.trim();
-    let Some(rest) = strip_tag_keyword(trimmed) else {
-        return false;
-    };
-    let mut rest = strip_leading_noise(rest);
-    // `enum class Foo` / nested `struct`.
-    if let Some(after) = strip_tag_keyword(rest) {
-        if after
-            .chars()
-            .next()
-            .map(|ch| ch.is_whitespace())
-            .unwrap_or(false)
-            || after.trim_start().starts_with('{')
-        {
-            rest = strip_leading_noise(after);
-        }
-    }
-    // A tag body followed by a declarator (`struct X { ... } field;`,
-    // `union { ... } member;`) is a real member field. Only a body with no
-    // declarator after the closing brace is owned solely by the tag capture.
-    if rest.contains('{') {
-        if let Some(close) = rest.rfind('}') {
-            let tail = strip_leading_noise(&rest[close + 1..]);
-            return tail.is_empty() || tail.starts_with(';');
-        }
-        return true;
-    }
-    let end = rest
-        .find(|ch: char| ch.is_whitespace() || ch == '{' || ch == ';' || ch == ':')
-        .unwrap_or(rest.len());
-    let name = &rest[..end];
-    let tail = strip_leading_noise(&rest[end..]);
-    !name.is_empty()
-        && !name.contains('*')
-        && (tail.is_empty() || tail.starts_with(';') || tail.starts_with(':'))
-}
-
-fn strip_tag_keyword(text: &str) -> Option<&str> {
-    for keyword in ["struct", "union", "enum", "class"] {
-        if let Some(rest) = text.strip_prefix(keyword) {
-            if rest
-                .chars()
-                .next()
-                .map(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
-                .unwrap_or(true)
-            {
-                return Some(rest);
-            }
-        }
-    }
-    None
-}
-
-fn strip_leading_noise(text: &str) -> &str {
-    let mut rest = text.trim_start();
-    loop {
-        if let Some(after) = rest.strip_prefix("/*") {
-            if let Some(end) = after.find("*/") {
-                rest = after[end + 2..].trim_start();
-                continue;
-            }
-            return "";
-        }
-        if let Some(after) = rest.strip_prefix("//") {
-            return after.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
-        }
-        return rest;
-    }
-}
-
 fn params_of(node: Node, source: &[u8]) -> Option<String> {
     if let Some(p) = node.child_by_field_name("parameters") {
         let mut s = p
@@ -1639,6 +1592,25 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
     }
 
     #[test]
+    fn inline_tag_initializers_keep_fields() {
+        let src = b"namespace ns { struct Foo { int a; }; }\nstruct Foo { int n; };\nstruct T { struct Foo f{}; struct ns::Foo other; struct Foo *p{}; };\nint get(T &t) { return t.f.n + t.other.a + t.p->n; }\n";
+        let pf = parse_file(Language::Cpp, src);
+        let names: Vec<_> = pf
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Field)
+            .map(|s| s.name.as_str())
+            .collect();
+        for expected in ["f", "other", "p", "n", "a"] {
+            assert!(names.contains(&expected), "missing {expected}: {names:?}");
+        }
+        assert!(
+            !names.contains(&"Foo"),
+            "tag names must not be fields: {names:?}"
+        );
+    }
+
+    #[test]
     fn inline_tag_definition_keeps_real_member_declarator() {
         let src = b"struct T { struct Inner { int n; } value; };\nint f(struct T *t) { return t->value.n; }\n";
         let pf = parse_file(Language::C, src);
@@ -1715,6 +1687,12 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
             .symbols
             .iter()
             .any(|s| s.kind == SymbolKind::Field && s.name == "itk_settable_self"));
+        assert!(
+            !pf.symbols
+                .iter()
+                .any(|s| s.kind == SymbolKind::Field && s.name == "XNU_PTRAUTH_SIGNED_PTR"),
+            "macro name must not be a separate Field"
+        );
     }
 
     #[test]
@@ -1730,6 +1708,10 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
         assert!(
             names.contains(&"bpfp_header"),
             "attribute-decorated field: {names:?}"
+        );
+        assert!(
+            !names.contains(&"__sized_by") && !names.contains(&"XNU_PTRAUTH_SIGNED_PTR"),
+            "macro capture must not be a Field: {names:?}"
         );
         // A macro invocation before the declarator is a pre-existing C++ AST
         // shape where the real declarator name is not exposed; this fix is

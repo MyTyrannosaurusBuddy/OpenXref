@@ -3412,12 +3412,28 @@ struct task {
     let dump = |index: &Path| {
         let s = Searcher::open(root.path(), index).unwrap();
         let conn = s.store().conn();
-        let rows: Vec<(String, String)> = conn
+        let rows: Vec<(String, String, String, String, u32, u32, String)> = conn
             .prepare(
-                "SELECT name, kind FROM symbols WHERE kind IN ('field','struct') ORDER BY name, kind",
+                "SELECT s.name, s.kind, COALESCE(s.scope,''), f.path,
+                        l.start_byte, l.end_byte, l.role
+                 FROM symbols s
+                 JOIN symbol_locations l ON l.symbol_id=s.id
+                 JOIN files f ON f.id=l.file_id
+                 WHERE s.kind IN ('field','struct')
+                 ORDER BY f.path, l.start_byte, l.end_byte, s.name, s.kind, l.role",
             )
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
@@ -3436,10 +3452,24 @@ struct task {
     );
     for expected in ["itk_settable_self", "itk_second", "exc_actions", "task"] {
         assert!(
-            incremental.iter().any(|(name, _)| name == expected),
+            incremental.iter().any(|(name, ..)| name == expected),
             "missing {expected}: {incremental:?}"
         );
     }
+    for (name, kind, _scope, path, start, end, role) in &incremental {
+        if kind != "field" || name == "task" {
+            continue;
+        }
+        assert_eq!(path, "task.c");
+        assert!(start < end, "invalid field range: {incremental:?}");
+        assert_eq!(role, "definition");
+    }
+    assert!(
+        !incremental
+            .iter()
+            .any(|(name, ..)| name == "XNU_PTRAUTH_SIGNED_PTR"),
+        "decorated macro name must not be an extra field: {incremental:?}"
+    );
 }
 
 #[test]
@@ -3474,6 +3504,27 @@ fn mig_defs_routine_resolves_c_callers() {
     let target = x.targets[0].location.as_ref().unwrap();
     assert_eq!(target.path, "UNDReply.defs");
     assert_eq!(x.targets[0].kind, "function");
+}
+
+#[test]
+fn cpp_inline_tag_initializers_survive_the_index_pipeline() {
+    let source = r#"
+namespace ns { struct Foo { int a; }; }
+struct Foo { int n; };
+struct T { struct Foo f{}; struct ns::Foo other; struct Foo *p{}; };
+"#;
+    let (_root, _idx, s) = indexed(&[("a.cpp", source)]);
+    let meta = s.store().file_by_path("a.cpp").unwrap().unwrap();
+    let symbols = s.store().symbols_in_file(meta.id, 100).unwrap();
+    let names: HashSet<&str> = symbols
+        .iter()
+        .filter(|symbol| symbol.kind == "field")
+        .map(|symbol| symbol.name.as_str())
+        .collect();
+    for expected in ["f", "other", "p", "n", "a"] {
+        assert!(names.contains(expected), "missing {expected}: {names:?}");
+    }
+    assert!(!names.contains("Foo"), "tag names must not be fields");
 }
 
 #[test]
