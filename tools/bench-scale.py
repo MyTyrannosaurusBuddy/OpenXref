@@ -187,16 +187,7 @@ def run_measured(cmd: list[str], time_bin: str | None, env: dict | None = None) 
 
 
 def manifest_fields(index: Path) -> dict:
-    generation = (index / "CURRENT").read_text(encoding="utf-8").strip()
-    path = index / "generations" / generation / "manifest.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
-    wanted = ("format", "extractor_version", "files", "symbols", "refs", "languages", "builder")
-    out = {key: data.get(key) for key in wanted}
-    out["generation"] = generation
-    current = index / "generations" / generation
-    out["bytes"] = dir_bytes(current)
-    out["index_dir_bytes"] = dir_bytes(index)
-    return out
+    return load_index_fields(index)
 
 
 def dir_bytes(path: Path) -> int:
@@ -257,6 +248,45 @@ def logical_digest(index: Path) -> dict:
         "\n".join(f"{name}:{digests[name]}" for name in sorted(digests)).encode("utf-8")
     ).hexdigest()
     return {"combined": combined, "tables": digests, "rows": counts}
+
+
+class ArtifactError(RuntimeError):
+    pass
+
+
+def parse_facts(line: str | None) -> dict | None:
+    if not line:
+        return None
+    match = re.search(r"facts:\s+(\d+) hits, (\d+) misses", line)
+    if not match:
+        return None
+    return {"hits": int(match.group(1)), "misses": int(match.group(2))}
+
+
+def load_index_fields(index: Path) -> dict:
+    current = index / "CURRENT"
+    if not current.is_file():
+        raise ArtifactError(f"missing CURRENT under {index}")
+    generation = current.read_text(encoding="utf-8").strip()
+    if not generation:
+        raise ArtifactError(f"empty CURRENT under {index}")
+    path = index / "generations" / generation / "manifest.json"
+    if not path.is_file():
+        raise ArtifactError(f"missing manifest for {generation} under {index}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ArtifactError(f"invalid manifest for {generation}: {exc}") from exc
+    for key in ("files", "symbols", "refs"):
+        if not isinstance(data.get(key), int):
+            raise ArtifactError(f"manifest for {generation} missing integer {key}")
+    wanted = ("format", "extractor_version", "files", "symbols", "refs", "languages", "builder")
+    out = {key: data.get(key) for key in wanted}
+    out["generation"] = generation
+    generation_dir = index / "generations" / generation
+    out["bytes"] = dir_bytes(generation_dir)
+    out["index_dir_bytes"] = dir_bytes(index)
+    return out
 
 
 def queries_for(files: int) -> list[dict]:
@@ -388,14 +418,21 @@ def main() -> int:
         [binary, "index", str(corpus), "-o", str(index_inc)], time_bin, env
     )
     results["phases"]["index_full"] = {k: v for k, v in full.items() if k not in ("stdout", "stderr")}
-    results["phases"]["index_full"]["facts_line"] = next(
+    full_facts_line = next(
         (line.strip() for line in full["stdout"].splitlines() if line.strip().startswith("facts:")), None
     )
+    results["phases"]["index_full"]["facts_line"] = full_facts_line
+    results["phases"]["index_full"]["facts"] = parse_facts(full_facts_line)
     if full["exit"] != 0:
-        results["error"] = "full index failed"
+        results["error"] = f"full index failed with exit code {full['exit']}"
         write_files(results)
         return 1
-    full_index = manifest_fields(index_inc)
+    try:
+        full_index = load_index_fields(index_inc)
+    except ArtifactError as exc:
+        results["error"] = f"full index did not publish usable artifacts: {exc}"
+        write_files(results)
+        return 1
     manifest["extractor_version"] = full_index.get("extractor_version")
     results["index_after_full"] = full_index
     generation_full = full_index["generation"]
@@ -405,14 +442,28 @@ def main() -> int:
         [binary, "index", str(corpus), "-o", str(index_inc)], time_bin, env
     )
     results["phases"]["index_noop"] = {k: v for k, v in noop.items() if k not in ("stdout", "stderr")}
-    results["phases"]["index_noop"]["facts_line"] = next(
+    noop_facts_line = next(
         (line.strip() for line in noop["stdout"].splitlines() if line.strip().startswith("facts:")), None
     )
-    generation_noop = (index_inc / "CURRENT").read_text(encoding="utf-8").strip()
-    results["index_after_noop"] = manifest_fields(index_inc)
-    results["index_after_noop"]["generation_unchanged"] = generation_noop == generation_full
+    results["phases"]["index_noop"]["facts_line"] = noop_facts_line
+    results["phases"]["index_noop"]["facts"] = parse_facts(noop_facts_line)
     if noop["exit"] != 0:
-        results["error"] = "no-op index failed"
+        results["error"] = f"no-op index failed with exit code {noop['exit']}"
+        write_files(results)
+        return 1
+    try:
+        noop_index = load_index_fields(index_inc)
+    except ArtifactError as exc:
+        results["error"] = f"no-op index produced unusable artifacts: {exc}"
+        write_files(results)
+        return 1
+    results["index_after_noop"] = noop_index
+    results["index_after_noop"]["generation_unchanged"] = noop_index["generation"] == generation_full
+    if not results["index_after_noop"]["generation_unchanged"]:
+        results["error"] = (
+            f"no-op index published a new generation {noop_index['generation']} "
+            f"(expected unchanged {generation_full})"
+        )
         write_files(results)
         return 1
 
@@ -428,15 +479,38 @@ def main() -> int:
     results["phases"]["index_change_1pct"] = {
         k: v for k, v in changed.items() if k not in ("stdout", "stderr")
     }
-    results["phases"]["index_change_1pct"]["facts_line"] = next(
+    change_facts_line = next(
         (line.strip() for line in changed["stdout"].splitlines() if line.strip().startswith("facts:")), None
     )
+    results["phases"]["index_change_1pct"]["facts_line"] = change_facts_line
+    results["phases"]["index_change_1pct"]["facts"] = parse_facts(change_facts_line)
     if changed["exit"] != 0:
-        results["error"] = "incremental index failed"
+        results["error"] = f"incremental index failed with exit code {changed['exit']}"
         write_files(results)
         return 1
-    incremental_index = manifest_fields(index_inc)
+    try:
+        incremental_index = load_index_fields(index_inc)
+    except ArtifactError as exc:
+        results["error"] = f"incremental index produced unusable artifacts: {exc}"
+        write_files(results)
+        return 1
     results["index_after_change_1pct"] = incremental_index
+    results["index_after_change_1pct"]["generation_changed"] = (
+        incremental_index["generation"] != generation_full
+    )
+    if not results["index_after_change_1pct"]["generation_changed"]:
+        results["error"] = (
+            f"1% change index kept generation {generation_full} instead of publishing a new one"
+        )
+        write_files(results)
+        return 1
+    if incremental_index["files"] != args.files:
+        results["error"] = (
+            f"1% change index manifest files={incremental_index['files']} "
+            f"expected {args.files}"
+        )
+        write_files(results)
+        return 1
 
     print("clean rebuild on changed corpus...", flush=True)
     clean = run_measured(
@@ -445,15 +519,28 @@ def main() -> int:
     results["phases"]["index_clean_rebuild"] = {
         k: v for k, v in clean.items() if k not in ("stdout", "stderr")
     }
-    results["phases"]["index_clean_rebuild"]["facts_line"] = next(
+    clean_facts_line = next(
         (line.strip() for line in clean["stdout"].splitlines() if line.strip().startswith("facts:")), None
     )
+    results["phases"]["index_clean_rebuild"]["facts_line"] = clean_facts_line
+    results["phases"]["index_clean_rebuild"]["facts"] = parse_facts(clean_facts_line)
     if clean["exit"] != 0:
-        results["error"] = "clean rebuild failed"
+        results["error"] = f"clean rebuild failed with exit code {clean['exit']}"
         write_files(results)
         return 1
-    clean_index = manifest_fields(index_clean)
+    try:
+        clean_index = load_index_fields(index_clean)
+    except ArtifactError as exc:
+        results["error"] = f"clean rebuild produced unusable artifacts: {exc}"
+        write_files(results)
+        return 1
     results["index_after_clean_rebuild"] = clean_index
+    if clean_index["files"] != args.files:
+        results["error"] = (
+            f"clean rebuild manifest files={clean_index['files']} expected {args.files}"
+        )
+        write_files(results)
+        return 1
 
     normalized = lambda m: {k: m.get(k) for k in ("format", "extractor_version", "files", "symbols", "refs", "languages")}
     manifest_equal = normalized(incremental_index) == normalized(clean_index)

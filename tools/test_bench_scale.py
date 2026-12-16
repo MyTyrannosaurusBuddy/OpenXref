@@ -2,10 +2,12 @@
 """Regression tests for tools/bench-scale.py."""
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -78,6 +80,148 @@ class GeneratorTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             self.assertTrue((out / "manifest.json").is_file())
             self.assertTrue((out / "results.json").is_file())
+
+
+@unittest.skipIf(os.name == "nt", "fake binary uses a POSIX shebang")
+class HarnessGateTest(unittest.TestCase):
+    def make_fake_binary(self, root: Path, mode: str) -> Path:
+        script = root / "fake-xref"
+        script.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import json
+                import os
+                import sys
+                from pathlib import Path
+
+                args = sys.argv[1:]
+                mode = os.environ.get("FAKE_XREF_MODE", "")
+                if args and args[0] == "build-info":
+                    print("version: fake")
+                    print("commit: fake")
+                    print("dirty: false")
+                    print("index_format: 21")
+                    raise SystemExit(0)
+                if args and args[0] == "index":
+                    if mode == "fail_index":
+                        print("simulated index failure", file=sys.stderr)
+                        raise SystemExit(1)
+                    if mode == "missing_artifacts":
+                        raise SystemExit(0)
+                    out = Path(args[args.index("-o") + 1])
+                    counter_file = out / "fake_counter"
+                    count = int(counter_file.read_text()) if counter_file.exists() else 0
+                    count += 1
+                    out.mkdir(parents=True, exist_ok=True)
+                    counter_file.parent.mkdir(parents=True, exist_ok=True)
+                    counter_file.write_text(str(count))
+                    generation = (
+                        f"gen-fake-{count}"
+                        if mode == "noop_new_gen"
+                        else "gen-fake-1"
+                    )
+                    gen_dir = out / "generations" / generation
+                    gen_dir.mkdir(parents=True, exist_ok=True)
+                    (gen_dir / "manifest.json").write_text(
+                        json.dumps(
+                            {
+                                "format": 21,
+                                "extractor_version": 36,
+                                "files": 50,
+                                "symbols": 100,
+                                "refs": 10,
+                                "builder": {"commit": "fake"},
+                            }
+                        )
+                    )
+                    (out / "CURRENT").write_text(generation)
+                    print("facts:      0 hits, 50 misses")
+                    raise SystemExit(0)
+                if args and args[0] == "search":
+                    query = args[1] if len(args) > 1 else ""
+                    hits = [] if "definitely_absent" in query else [{"text": "hit"}]
+                    print(
+                        json.dumps(
+                            {
+                                "snapshot_id": "fake",
+                                "hits": hits,
+                                "candidate_files": 1,
+                                "scanned_files": 1,
+                                "truncated": False,
+                                "complete": True,
+                            }
+                        )
+                    )
+                    raise SystemExit(0)
+                raise SystemExit(2)
+                """
+            ).lstrip(),
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return script
+
+    def run_harness(self, tmp: Path, mode: str) -> tuple[int, dict]:
+        out = tmp / f"out-{mode}"
+        env = dict(os.environ, FAKE_XREF_MODE=mode)
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(path),
+                "--files",
+                "50",
+                "--out",
+                str(out),
+                "--binary",
+                str(tmp / "fake-xref"),
+                "--force",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        results = json.loads((out / "results.json").read_text(encoding="utf-8"))
+        return result.returncode, results
+
+    def test_noop_publishing_new_generation_is_failed_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_fake_binary(root, "noop_new_gen")
+            code, results = self.run_harness(root, "noop_new_gen")
+            self.assertNotEqual(code, 0)
+            self.assertEqual(results["status"], "failed")
+            self.assertIn("no-op index published a new generation", results["error"])
+            self.assertFalse(results["index_after_noop"]["generation_unchanged"])
+
+    def test_change_without_new_generation_is_failed_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_fake_binary(root, "change_same_gen")
+            code, results = self.run_harness(root, "change_same_gen")
+            self.assertNotEqual(code, 0)
+            self.assertEqual(results["status"], "failed")
+            self.assertIn("1% change index kept generation", results["error"])
+            self.assertFalse(results["index_after_change_1pct"]["generation_changed"])
+
+    def test_index_failure_is_reported_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_fake_binary(root, "fail_index")
+            code, results = self.run_harness(root, "fail_index")
+            self.assertNotEqual(code, 0)
+            self.assertEqual(results["status"], "failed")
+            self.assertIn("full index failed with exit code 1", results["error"])
+
+    def test_missing_index_artifacts_are_reported_readably(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_fake_binary(root, "missing_artifacts")
+            code, results = self.run_harness(root, "missing_artifacts")
+            self.assertNotEqual(code, 0)
+            self.assertEqual(results["status"], "failed")
+            self.assertIn("did not publish usable artifacts", results["error"])
 
 
 if __name__ == "__main__":
