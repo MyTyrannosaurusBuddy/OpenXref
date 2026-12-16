@@ -20,7 +20,7 @@ slices.
 | #43 | Human reading workbench | Partial | Refs paging + file outline + resizable detail panel shipped; next keyboard/open-preview and definition filters |
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
-| #46 | CI/releases/compatibility gates | Partial | Three-OS package/install dry-run green; next tagged GitHub Release and transitive notices |
+| #46 | CI/releases/compatibility gates | External SHA-256 manifest slice shipped | Three-OS package/install dry-run plus external manifest create/verify (filename/platform/version/build SHA binding); next tagged GitHub Release, provenance attestation and transitive notices |
 | #52 | Decorated C/C++ member fields | Fix deployed | Extractor 36 keeps explicit declarators, function-like macro fields, macro-stub functions, comment-bearing methods and all prior slices; next Review acceptance and seven-attribute-field parser limit |
 
 ## Delivered first slices

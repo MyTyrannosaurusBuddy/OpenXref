@@ -127,7 +127,19 @@ bash deploy/release/package.sh v0.1.0 linux dist
 
 The CI `package` job runs this path and verifies `SHA256SUMS`, the bundled web
 build, and `xref --version` from the extracted archive. The tagged release
-workflow builds the same layout for Linux, Windows and macOS.
+workflow builds the same layout for Linux, Windows and macOS. To create and
+verify an external SHA-256 manifest for release archives:
+
+```sh
+python3 deploy/release/external-manifest.py create \
+  --version ci-abc1234 --build-sha <full-git-sha> \
+  --out dist/external-sha256.json dist/openxref-ci-abc1234-linux.tar.gz
+python3 deploy/release/external-manifest.py verify \
+  --manifest dist/external-sha256.json --artifacts-dir dist \
+  --expect-version ci-abc1234 --expect-build-sha <full-git-sha>
+```
+
+See [docs/release-external-checksums.md](docs/release-external-checksums.md).
 
 ## Documentation
 
