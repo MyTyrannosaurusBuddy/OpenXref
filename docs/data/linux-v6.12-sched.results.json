@@ -1,0 +1,3829 @@
+{
+  "corpus": {
+    "boundary": "Only seven files from kernel/sched are included. This is not a buildable kernel tree: headers outside the slice are absent, so include/type information is partial. No AOSP, full-corpus, or 10k/100k benchmark is claimed; index resolved/unresolved counts are diagnostics, not accuracy.",
+    "commit": "adc218676eef25575469234709c2d87185ca223a",
+    "digest_sha256": "fdcaa89fe26e298babbce094a596b5930b7d0e2f63c63848bfab6e87cc974d06",
+    "file_count": 7,
+    "repository": "torvalds/linux",
+    "tag": "v6.12",
+    "total_bytes": 801013
+  },
+  "gaps": [
+    {
+      "evidence": {
+        "declaration_ref_count": 1,
+        "definition_ref_count": 0,
+        "measurement_id": "pelt.__update_load_avg_se.call_in_update_load_avg",
+        "symbols": [
+          {
+            "end_byte": 8683,
+            "kind": "function",
+            "name": "__update_load_avg_se",
+            "path": "kernel/sched/pelt.c",
+            "role": "definition",
+            "start_byte": 8663,
+            "start_character": 4,
+            "start_line": 305,
+            "symbol_id": 3727
+          },
+          {
+            "end_byte": 135,
+            "kind": "function",
+            "name": "__update_load_avg_se",
+            "path": "kernel/sched/pelt.h",
+            "role": "declaration",
+            "start_byte": 115,
+            "start_character": 4,
+            "start_line": 4,
+            "symbol_id": 3759
+          }
+        ]
+      },
+      "id": "declaration_definition_not_linked",
+      "kind": "incomplete_navigation",
+      "summary": "fair.c:4834 __update_load_avg_se call resolves to the pelt.h:5 declaration identity (3759), not the pelt.c:306 definition identity (3727); the xref target has no definition and the definition identity has no incoming references."
+    },
+    {
+      "evidence": {
+        "candidate_count": 2,
+        "expected_present_ranks": [
+          1
+        ],
+        "measurement_id": "pelt.update_load_avg.call_in_enqueue_entity",
+        "ref_counts": {
+          "2498": 16,
+          "2564": 16
+        }
+      },
+      "id": "conditional_duplicate_definitions",
+      "kind": "uncertain",
+      "summary": "fair.c has two update_load_avg definitions under #ifdef CONFIG_SMP and its #else branch; both are indexed as separate identities and the call at fair.c:5404 is ambiguous with 2 candidates (non-SMP definition ranks first, expected CONFIG_SMP definition is rank 1). Conditional branch visibility/pruning is not available for this pattern."
+    },
+    {
+      "evidence": {
+        "coverage": {
+          "active_origin": null,
+          "by_origin": [],
+          "skipped_scip_documents": 0,
+          "uncovered_snapshot_files": 7
+        },
+        "golden_points": 23,
+        "index_ref_counts_diagnostic_only": {
+          "ambiguous": 337,
+          "facts_hits": 0,
+          "facts_misses": 7,
+          "refs": 26305,
+          "resolved": 15821,
+          "unresolved": 5815
+        }
+      },
+      "id": "l1_only_partial_corpus",
+      "kind": "incomplete_coverage",
+      "summary": "This slice has no SCIP/semantic origin (all files are uncovered by import origins) and many kernel headers are outside the corpus boundary; index resolved counts are not an accuracy metric and cross-file definition linking is incomplete."
+    }
+  ],
+  "golden": [
+    {
+      "branch": "CONFIG_SMP #ifdef branch; a non-SMP duplicate definition exists at line 5235",
+      "enclosing": "update_load_avg",
+      "end_byte": 133804,
+      "end_character": 34,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.update_load_avg.def.smp",
+      "line": 4824,
+      "line0": 4823,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 133789,
+      "start_character": 19,
+      "symbol": "update_load_avg"
+    },
+    {
+      "branch": "if (se->avg.last_update_time && !(flags & SKIP_AGE_LOAD))",
+      "enclosing": "update_load_avg",
+      "end_byte": 134167,
+      "end_character": 22,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 306,
+        "path": "kernel/sched/pelt.c",
+        "symbol": "__update_load_avg_se"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.__update_load_avg_se.call_in_update_load_avg",
+      "line": 4834,
+      "line0": 4833,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 134147,
+      "start_character": 2,
+      "symbol": "__update_load_avg_se"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "__update_load_avg_se",
+      "end_byte": 8683,
+      "end_character": 24,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.__update_load_avg_se.def",
+      "line": 306,
+      "line0": 305,
+      "path": "kernel/sched/pelt.c",
+      "start_byte": 8663,
+      "start_character": 4,
+      "symbol": "__update_load_avg_se"
+    },
+    {
+      "branch": "#ifdef CONFIG_SMP block in header",
+      "enclosing": "pelt.h prototype",
+      "end_byte": 135,
+      "end_character": 24,
+      "expected_role": "declaration",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.__update_load_avg_se.decl",
+      "line": 5,
+      "line0": 4,
+      "path": "kernel/sched/pelt.h",
+      "start_byte": 115,
+      "start_character": 4,
+      "symbol": "__update_load_avg_se"
+    },
+    {
+      "branch": "#else /* !CONFIG_SMP */ branch",
+      "enclosing": "update_load_avg",
+      "end_byte": 146153,
+      "end_character": 34,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.update_load_avg.def.nonsmp",
+      "line": 5235,
+      "line0": 5234,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 146138,
+      "start_character": 19,
+      "symbol": "update_load_avg"
+    },
+    {
+      "branch": "unconditional call with UPDATE_TG | DO_ATTACH",
+      "enclosing": "enqueue_entity",
+      "end_byte": 150966,
+      "end_character": 16,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 4824,
+        "path": "kernel/sched/fair.c",
+        "symbol": "update_load_avg"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.update_load_avg.call_in_enqueue_entity",
+      "line": 5404,
+      "line0": 5403,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 150951,
+      "start_character": 1,
+      "symbol": "update_load_avg"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "detach_task",
+      "end_byte": 261289,
+      "end_character": 23,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_task.def",
+      "line": 9456,
+      "line0": 9455,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 261278,
+      "start_character": 12,
+      "symbol": "detach_task"
+    },
+    {
+      "branch": "active balance single-task loop after can_migrate_task",
+      "enclosing": "detach_one_task",
+      "end_byte": 261923,
+      "end_character": 13,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9456,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_task.call_in_detach_one_task",
+      "line": 9481,
+      "line0": 9480,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 261912,
+      "start_character": 2,
+      "symbol": "detach_task"
+    },
+    {
+      "branch": "after switch (env->migration_type): migrate_load/migrate_util/migrate_task/migrate_misfit",
+      "enclosing": "detach_tasks",
+      "end_byte": 264699,
+      "end_character": 13,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9456,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_task.call_in_detach_tasks",
+      "line": 9596,
+      "line0": 9595,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 264688,
+      "start_character": 2,
+      "symbol": "detach_task"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "detach_one_task",
+      "end_byte": 261699,
+      "end_character": 42,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_one_task.def",
+      "line": 9470,
+      "line0": 9469,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 261684,
+      "start_character": 27,
+      "symbol": "detach_one_task"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "detach_tasks",
+      "end_byte": 262461,
+      "end_character": 23,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_tasks.def",
+      "line": 9501,
+      "line0": 9500,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 262449,
+      "start_character": 11,
+      "symbol": "detach_tasks"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "attach_task",
+      "end_byte": 265567,
+      "end_character": 23,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_task.def",
+      "line": 9636,
+      "line0": 9635,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 265556,
+      "start_character": 12,
+      "symbol": "attach_task"
+    },
+    {
+      "branch": "active balance single-task path after rq_lock/update_rq_clock",
+      "enclosing": "attach_one_task",
+      "end_byte": 265983,
+      "end_character": 12,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9636,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_task.call_in_attach_one_task",
+      "line": 9655,
+      "line0": 9654,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 265972,
+      "start_character": 1,
+      "symbol": "attach_task"
+    },
+    {
+      "branch": "while (!list_empty(tasks)) loop",
+      "enclosing": "attach_tasks",
+      "end_byte": 266449,
+      "end_character": 13,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9636,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_task.call_in_attach_tasks",
+      "line": 9676,
+      "line0": 9675,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 266438,
+      "start_character": 2,
+      "symbol": "attach_task"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "attach_one_task",
+      "end_byte": 265867,
+      "end_character": 27,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_one_task.def",
+      "line": 9649,
+      "line0": 9648,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 265852,
+      "start_character": 12,
+      "symbol": "attach_one_task"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "attach_tasks",
+      "end_byte": 266134,
+      "end_character": 24,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_tasks.def",
+      "line": 9663,
+      "line0": 9662,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 266122,
+      "start_character": 12,
+      "symbol": "attach_tasks"
+    },
+    {
+      "branch": "more_balance loop when busiest->nr_running > 1",
+      "enclosing": "sched_balance_rq",
+      "end_byte": 324088,
+      "end_character": 29,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9501,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_tasks"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_tasks.call_in_sched_balance_rq",
+      "line": 11740,
+      "line0": 11739,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 324076,
+      "start_character": 17,
+      "symbol": "detach_tasks"
+    },
+    {
+      "branch": "if (cur_ld_moved) after detach_tasks",
+      "enclosing": "sched_balance_rq",
+      "end_byte": 324446,
+      "end_character": 15,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9663,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_tasks"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_tasks.call_in_sched_balance_rq",
+      "line": 11753,
+      "line0": 11752,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 324434,
+      "start_character": 3,
+      "symbol": "attach_tasks"
+    },
+    {
+      "branch": "if (likely(sd)) active balance path",
+      "enclosing": "active_load_balance_cpu_stop",
+      "end_byte": 332681,
+      "end_character": 21,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9470,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_one_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_one_task.call_in_active_load_balance",
+      "line": 12043,
+      "line0": 12042,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 332666,
+      "start_character": 6,
+      "symbol": "detach_one_task"
+    },
+    {
+      "branch": "if (p) after active balance helper",
+      "enclosing": "active_load_balance_cpu_stop",
+      "end_byte": 332995,
+      "end_character": 17,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9649,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_one_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_one_task.call_in_active_load_balance",
+      "line": 12058,
+      "line0": 12057,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 332980,
+      "start_character": 2,
+      "symbol": "attach_one_task"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "sugov_update_single_freq",
+      "end_byte": 11463,
+      "end_character": 36,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "schedutil_update_util",
+      "id": "schedutil.sugov_update_single_freq.def",
+      "line": 391,
+      "line0": 390,
+      "path": "kernel/sched/cpufreq_schedutil.c",
+      "start_byte": 11439,
+      "start_character": 12,
+      "symbol": "sugov_update_single_freq"
+    },
+    {
+      "branch": "if (!arch_scale_freq_invariant()) fallback path",
+      "enclosing": "sugov_update_single_perf",
+      "end_byte": 13241,
+      "end_character": 26,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 391,
+        "path": "kernel/sched/cpufreq_schedutil.c",
+        "symbol": "sugov_update_single_freq"
+      },
+      "group": "schedutil_update_util",
+      "id": "schedutil.sugov_update_single_freq.direct_call",
+      "line": 445,
+      "line0": 444,
+      "path": "kernel/sched/cpufreq_schedutil.c",
+      "start_byte": 13217,
+      "start_character": 2,
+      "symbol": "sugov_update_single_freq"
+    },
+    {
+      "branch": "final else branch (not shared; not fast_switch && adjust_perf), assigned to uu then passed to cpufreq_add_update_util_hook at line 861",
+      "enclosing": "sugov_start",
+      "end_byte": 23853,
+      "end_character": 31,
+      "expected_role": "function_pointer_assignment",
+      "expected_target": {
+        "kind": "definition",
+        "line": 391,
+        "path": "kernel/sched/cpufreq_schedutil.c",
+        "symbol": "sugov_update_single_freq"
+      },
+      "group": "schedutil_update_util",
+      "id": "schedutil.sugov_update_single_freq.function_pointer_assignment",
+      "line": 853,
+      "line0": 852,
+      "path": "kernel/sched/cpufreq_schedutil.c",
+      "start_byte": 23829,
+      "start_character": 7,
+      "symbol": "sugov_update_single_freq"
+    }
+  ],
+  "kind": "openxref-linux-sched-navigation-baseline",
+  "measurements": [
+    {
+      "branch": "CONFIG_SMP #ifdef branch; a non-SMP duplicate definition exists at line 5235",
+      "enclosing": "update_load_avg",
+      "end_byte": 133804,
+      "end_character": 34,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.update_load_avg.def.smp",
+      "line": 4824,
+      "line0": 4823,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "definition",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "definition",
+        "verdict": "definition"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "definition",
+        "status": "resolved",
+        "symbol_id": 2498
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 4,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 2
+        }
+      },
+      "start_byte": 133789,
+      "start_character": 19,
+      "symbol": "update_load_avg",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 2498,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 19,
+              "start_line": 4823
+            },
+            "kind": "function",
+            "name": "update_load_avg",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 2498
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "if (se->avg.last_update_time && !(flags & SKIP_AGE_LOAD))",
+      "enclosing": "update_load_avg",
+      "end_byte": 134167,
+      "end_character": 22,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 306,
+        "path": "kernel/sched/pelt.c",
+        "symbol": "__update_load_avg_se"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.__update_load_avg_se.call_in_update_load_avg",
+      "line": 4834,
+      "line0": 4833,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 3759,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 3759
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 4
+        }
+      },
+      "start_byte": 134147,
+      "start_character": 2,
+      "symbol": "__update_load_avg_se",
+      "verdict": "incomplete_declaration_only",
+      "verdict_reason": "call resolved to a declaration identity whose target has no definition; expected definition is not linked",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3759,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": null,
+            "kind": "function",
+            "name": "__update_load_avg_se",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "declaration",
+            "symbol_id": 3759
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "__update_load_avg_se",
+      "end_byte": 8683,
+      "end_character": 24,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.__update_load_avg_se.def",
+      "line": 306,
+      "line0": 305,
+      "path": "kernel/sched/pelt.c",
+      "role_contract": {
+        "expected_role": "definition",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "definition",
+        "verdict": "definition"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "definition",
+        "status": "resolved",
+        "symbol_id": 3727
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 4,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 5
+        }
+      },
+      "start_byte": 8663,
+      "start_character": 4,
+      "symbol": "__update_load_avg_se",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3727,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/pelt.c",
+              "start_character": 4,
+              "start_line": 305
+            },
+            "kind": "function",
+            "name": "__update_load_avg_se",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3727
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "#ifdef CONFIG_SMP block in header",
+      "enclosing": "pelt.h prototype",
+      "end_byte": 135,
+      "end_character": 24,
+      "expected_role": "declaration",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.__update_load_avg_se.decl",
+      "line": 5,
+      "line0": 4,
+      "path": "kernel/sched/pelt.h",
+      "role_contract": {
+        "expected_role": "declaration",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "declaration",
+        "verdict": "declaration"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "declaration",
+        "status": "resolved",
+        "symbol_id": 3759
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 6,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 1
+        }
+      },
+      "start_byte": 115,
+      "start_character": 4,
+      "symbol": "__update_load_avg_se",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3759,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": null,
+            "kind": "function",
+            "name": "__update_load_avg_se",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "declaration",
+            "symbol_id": 3759
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "#else /* !CONFIG_SMP */ branch",
+      "enclosing": "update_load_avg",
+      "end_byte": 146153,
+      "end_character": 34,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.update_load_avg.def.nonsmp",
+      "line": 5235,
+      "line0": 5234,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "definition",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "definition",
+        "verdict": "definition"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "definition",
+        "status": "resolved",
+        "symbol_id": 2564
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 4,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 2
+        }
+      },
+      "start_byte": 146138,
+      "start_character": 19,
+      "symbol": "update_load_avg",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 2564,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 19,
+              "start_line": 5234
+            },
+            "kind": "function",
+            "name": "update_load_avg",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 2564
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "unconditional call with UPDATE_TG | DO_ATTACH",
+      "enclosing": "enqueue_entity",
+      "end_byte": 150966,
+      "end_character": 16,
+      "expected_present_ranks": [
+        1
+      ],
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 4824,
+        "path": "kernel/sched/fair.c",
+        "symbol": "update_load_avg"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.update_load_avg.call_in_enqueue_entity",
+      "line": 5404,
+      "line0": 5403,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "candidate",
+          "status": "ambiguous",
+          "symbol_id": 2564,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "call",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 2,
+        "candidate_count_raw": 2,
+        "candidates_truncated": false,
+        "confidence": null,
+        "confidence_scope": null,
+        "incomplete": false,
+        "kind": "call",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "ambiguous",
+        "symbol_id": null
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 6
+        }
+      },
+      "start_byte": 150951,
+      "start_character": 1,
+      "symbol": "update_load_avg",
+      "verdict": "ambiguous",
+      "xref": {
+        "candidate_count": 2,
+        "candidate_count_raw": 2,
+        "candidates_truncated": false,
+        "primary_symbol_id": null,
+        "status": "ambiguous",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 19,
+              "start_line": 5234
+            },
+            "kind": "function",
+            "name": "update_load_avg",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 2564
+          },
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 19,
+              "start_line": 4823
+            },
+            "kind": "function",
+            "name": "update_load_avg",
+            "origins": [
+              "l1"
+            ],
+            "rank": 1,
+            "role": "definition",
+            "symbol_id": 2498
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "detach_task",
+      "end_byte": 261289,
+      "end_character": 23,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_task.def",
+      "line": 9456,
+      "line0": 9455,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "definition",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "definition",
+        "verdict": "definition"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "definition",
+        "status": "resolved",
+        "symbol_id": 3179
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 3,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 3
+        }
+      },
+      "start_byte": 261278,
+      "start_character": 12,
+      "symbol": "detach_task",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3179,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 12,
+              "start_line": 9455
+            },
+            "kind": "function",
+            "name": "detach_task",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3179
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "active balance single-task loop after can_migrate_task",
+      "enclosing": "detach_one_task",
+      "end_byte": 261923,
+      "end_character": 13,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9456,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_task.call_in_detach_one_task",
+      "line": 9481,
+      "line0": 9480,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 3179,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 3179
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 3
+        }
+      },
+      "start_byte": 261912,
+      "start_character": 2,
+      "symbol": "detach_task",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3179,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 12,
+              "start_line": 9455
+            },
+            "kind": "function",
+            "name": "detach_task",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3179
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "after switch (env->migration_type): migrate_load/migrate_util/migrate_task/migrate_misfit",
+      "enclosing": "detach_tasks",
+      "end_byte": 264699,
+      "end_character": 13,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9456,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_task.call_in_detach_tasks",
+      "line": 9596,
+      "line0": 9595,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 3179,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 3179
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 3
+        }
+      },
+      "start_byte": 264688,
+      "start_character": 2,
+      "symbol": "detach_task",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3179,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 12,
+              "start_line": 9455
+            },
+            "kind": "function",
+            "name": "detach_task",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3179
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "detach_one_task",
+      "end_byte": 261699,
+      "end_character": 42,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_one_task.def",
+      "line": 9470,
+      "line0": 9469,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "definition",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "definition",
+        "verdict": "definition"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "definition",
+        "status": "resolved",
+        "symbol_id": 3182
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 2,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 3
+        }
+      },
+      "start_byte": 261684,
+      "start_character": 27,
+      "symbol": "detach_one_task",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3182,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 27,
+              "start_line": 9469
+            },
+            "kind": "function",
+            "name": "detach_one_task",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3182
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "detach_tasks",
+      "end_byte": 262461,
+      "end_character": 23,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_tasks.def",
+      "line": 9501,
+      "line0": 9500,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "definition",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "definition",
+        "verdict": "definition"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "definition",
+        "status": "resolved",
+        "symbol_id": 3185
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 2,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 1
+        }
+      },
+      "start_byte": 262449,
+      "start_character": 11,
+      "symbol": "detach_tasks",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3185,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 11,
+              "start_line": 9500
+            },
+            "kind": "function",
+            "name": "detach_tasks",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3185
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "attach_task",
+      "end_byte": 265567,
+      "end_character": 23,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_task.def",
+      "line": 9636,
+      "line0": 9635,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "definition",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "definition",
+        "verdict": "definition"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "definition",
+        "status": "resolved",
+        "symbol_id": 3191
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 3,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 3
+        }
+      },
+      "start_byte": 265556,
+      "start_character": 12,
+      "symbol": "attach_task",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3191,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 12,
+              "start_line": 9635
+            },
+            "kind": "function",
+            "name": "attach_task",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3191
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "active balance single-task path after rq_lock/update_rq_clock",
+      "enclosing": "attach_one_task",
+      "end_byte": 265983,
+      "end_character": 12,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9636,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_task.call_in_attach_one_task",
+      "line": 9655,
+      "line0": 9654,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 3191,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 3191
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 3
+        }
+      },
+      "start_byte": 265972,
+      "start_character": 1,
+      "symbol": "attach_task",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3191,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 12,
+              "start_line": 9635
+            },
+            "kind": "function",
+            "name": "attach_task",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3191
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "while (!list_empty(tasks)) loop",
+      "enclosing": "attach_tasks",
+      "end_byte": 266449,
+      "end_character": 13,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9636,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_task.call_in_attach_tasks",
+      "line": 9676,
+      "line0": 9675,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 3191,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 3191
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 4
+        }
+      },
+      "start_byte": 266438,
+      "start_character": 2,
+      "symbol": "attach_task",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3191,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 12,
+              "start_line": 9635
+            },
+            "kind": "function",
+            "name": "attach_task",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3191
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "attach_one_task",
+      "end_byte": 265867,
+      "end_character": 27,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_one_task.def",
+      "line": 9649,
+      "line0": 9648,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "definition",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "definition",
+        "verdict": "definition"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "definition",
+        "status": "resolved",
+        "symbol_id": 3194
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 3,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 3
+        }
+      },
+      "start_byte": 265852,
+      "start_character": 12,
+      "symbol": "attach_one_task",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3194,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 12,
+              "start_line": 9648
+            },
+            "kind": "function",
+            "name": "attach_one_task",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3194
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "attach_tasks",
+      "end_byte": 266134,
+      "end_character": 24,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_tasks.def",
+      "line": 9663,
+      "line0": 9662,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "definition",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "definition",
+        "verdict": "definition"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "definition",
+        "status": "resolved",
+        "symbol_id": 3198
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 2,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 1
+        }
+      },
+      "start_byte": 266122,
+      "start_character": 12,
+      "symbol": "attach_tasks",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3198,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 12,
+              "start_line": 9662
+            },
+            "kind": "function",
+            "name": "attach_tasks",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3198
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "more_balance loop when busiest->nr_running > 1",
+      "enclosing": "sched_balance_rq",
+      "end_byte": 324088,
+      "end_character": 29,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9501,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_tasks"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_tasks.call_in_sched_balance_rq",
+      "line": 11740,
+      "line0": 11739,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 3185,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 3185
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 3
+        }
+      },
+      "start_byte": 324076,
+      "start_character": 17,
+      "symbol": "detach_tasks",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3185,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 11,
+              "start_line": 9500
+            },
+            "kind": "function",
+            "name": "detach_tasks",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3185
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "if (cur_ld_moved) after detach_tasks",
+      "enclosing": "sched_balance_rq",
+      "end_byte": 324446,
+      "end_character": 15,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9663,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_tasks"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_tasks.call_in_sched_balance_rq",
+      "line": 11753,
+      "line0": 11752,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 3198,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 3198
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 2
+        }
+      },
+      "start_byte": 324434,
+      "start_character": 3,
+      "symbol": "attach_tasks",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3198,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 12,
+              "start_line": 9662
+            },
+            "kind": "function",
+            "name": "attach_tasks",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3198
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "if (likely(sd)) active balance path",
+      "enclosing": "active_load_balance_cpu_stop",
+      "end_byte": 332681,
+      "end_character": 21,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9470,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_one_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_one_task.call_in_active_load_balance",
+      "line": 12043,
+      "line0": 12042,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 3182,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 3182
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 3
+        }
+      },
+      "start_byte": 332666,
+      "start_character": 6,
+      "symbol": "detach_one_task",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3182,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 27,
+              "start_line": 9469
+            },
+            "kind": "function",
+            "name": "detach_one_task",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3182
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "if (p) after active balance helper",
+      "enclosing": "active_load_balance_cpu_stop",
+      "end_byte": 332995,
+      "end_character": 17,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9649,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_one_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_one_task.call_in_active_load_balance",
+      "line": 12058,
+      "line0": 12057,
+      "path": "kernel/sched/fair.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 3194,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 3194
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 3
+        }
+      },
+      "start_byte": 332980,
+      "start_character": 2,
+      "symbol": "attach_one_task",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 3194,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/fair.c",
+              "start_character": 12,
+              "start_line": 9648
+            },
+            "kind": "function",
+            "name": "attach_one_task",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 3194
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "sugov_update_single_freq",
+      "end_byte": 11463,
+      "end_character": 36,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "schedutil_update_util",
+      "id": "schedutil.sugov_update_single_freq.def",
+      "line": 391,
+      "line0": 390,
+      "path": "kernel/sched/cpufreq_schedutil.c",
+      "role_contract": {
+        "expected_role": "definition",
+        "matched_ref": null,
+        "ref_kind": null,
+        "span_kind": "function",
+        "span_role": "definition",
+        "verdict": "definition"
+      },
+      "span": {
+        "candidate_count": null,
+        "candidate_count_raw": null,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "definition",
+        "status": "resolved",
+        "symbol_id": 1627
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 3,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 2
+        }
+      },
+      "start_byte": 11439,
+      "start_character": 12,
+      "symbol": "sugov_update_single_freq",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 1627,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/cpufreq_schedutil.c",
+              "start_character": 12,
+              "start_line": 390
+            },
+            "kind": "function",
+            "name": "sugov_update_single_freq",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 1627
+          }
+        ],
+        "via_reference": false
+      }
+    },
+    {
+      "branch": "if (!arch_scale_freq_invariant()) fallback path",
+      "enclosing": "sugov_update_single_perf",
+      "end_byte": 13241,
+      "end_character": 26,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 391,
+        "path": "kernel/sched/cpufreq_schedutil.c",
+        "symbol": "sugov_update_single_freq"
+      },
+      "group": "schedutil_update_util",
+      "id": "schedutil.sugov_update_single_freq.direct_call",
+      "line": 445,
+      "line0": 444,
+      "path": "kernel/sched/cpufreq_schedutil.c",
+      "role_contract": {
+        "expected_role": "direct_call",
+        "matched_ref": {
+          "kind": "call",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 1627,
+          "target_rank": 0
+        },
+        "ref_kind": "call",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "call_labeled"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 1627
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 4
+        }
+      },
+      "start_byte": 13217,
+      "start_character": 2,
+      "symbol": "sugov_update_single_freq",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 1627,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/cpufreq_schedutil.c",
+              "start_character": 12,
+              "start_line": 390
+            },
+            "kind": "function",
+            "name": "sugov_update_single_freq",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 1627
+          }
+        ],
+        "via_reference": true
+      }
+    },
+    {
+      "branch": "final else branch (not shared; not fast_switch && adjust_perf), assigned to uu then passed to cpufreq_add_update_util_hook at line 861",
+      "enclosing": "sugov_start",
+      "end_byte": 23853,
+      "end_character": 31,
+      "expected_role": "function_pointer_assignment",
+      "expected_target": {
+        "kind": "definition",
+        "line": 391,
+        "path": "kernel/sched/cpufreq_schedutil.c",
+        "symbol": "sugov_update_single_freq"
+      },
+      "group": "schedutil_update_util",
+      "id": "schedutil.sugov_update_single_freq.function_pointer_assignment",
+      "line": 853,
+      "line0": 852,
+      "path": "kernel/sched/cpufreq_schedutil.c",
+      "role_contract": {
+        "expected_role": "function_pointer_assignment",
+        "matched_ref": {
+          "kind": "reference",
+          "relation": "primary",
+          "status": "resolved",
+          "symbol_id": 1627,
+          "target_rank": 0
+        },
+        "ref_kind": "reference",
+        "span_kind": "function",
+        "span_role": "reference",
+        "verdict": "reference_labeled_not_call"
+      },
+      "span": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+        "incomplete": false,
+        "kind": "function",
+        "origins": [
+          "l1"
+        ],
+        "partial_reason": null,
+        "primary_is_final": true,
+        "role": "reference",
+        "status": "resolved",
+        "symbol_id": 1627
+      },
+      "span_match_count": 1,
+      "spans_window": {
+        "complete": true,
+        "includes_truncated": false,
+        "partial_reason": null,
+        "spans_truncated": false,
+        "truncated": false,
+        "work": {
+          "definition_rows": 0,
+          "include_rows": 0,
+          "include_target_bytes": 0,
+          "reference_rows": 2
+        }
+      },
+      "start_byte": 23829,
+      "start_character": 7,
+      "symbol": "sugov_update_single_freq",
+      "verdict": "hit",
+      "xref": {
+        "candidate_count": 1,
+        "candidate_count_raw": 1,
+        "candidates_truncated": false,
+        "primary_symbol_id": 1627,
+        "status": "resolved",
+        "targets": [
+          {
+            "definition": {
+              "path": "kernel/sched/cpufreq_schedutil.c",
+              "start_character": 12,
+              "start_line": 390
+            },
+            "kind": "function",
+            "name": "sugov_update_single_freq",
+            "origins": [
+              "l1"
+            ],
+            "rank": 0,
+            "role": "definition",
+            "symbol_id": 1627
+          }
+        ],
+        "via_reference": true
+      }
+    }
+  ],
+  "openxref": {
+    "binary_sha256": "729640d8f62eeae4c65ae71ef326175f69622cf3d875fbba0730ccfc5798d33f",
+    "build_info": {
+      "commit": "a7c4c419642ba269cea89cf2ae4aa0c219fc2698",
+      "dirty": "false",
+      "index_format": "21",
+      "raw": "version: 0.1.0\ncommit: a7c4c419642ba269cea89cf2ae4aa0c219fc2698\ndirty: false\nindex_format: 21",
+      "version": "0.1.0"
+    },
+    "capabilities": {
+      "api_version": "v1",
+      "endpoints": [
+        "/api/v1/capabilities",
+        "/api/v1/health",
+        "/api/v1/stats",
+        "/api/v1/search",
+        "/api/v1/file",
+        "/api/v1/file/symbols",
+        "/api/v1/tree",
+        "/api/v1/include",
+        "/api/v1/xref",
+        "/api/v1/xref/spans",
+        "/api/v1/symbols",
+        "/api/v1/files",
+        "/api/v1/refs",
+        "/api/v1/workspace",
+        "/api/v1/snapshots"
+      ],
+      "features": {
+        "cors": false,
+        "definition_search": true,
+        "file_outline": true,
+        "file_path_search": true,
+        "full_text": true,
+        "include_resolution": true,
+        "references": true,
+        "refs_keyset_cursor": true,
+        "snapshot_catalog": true,
+        "symbol_search": true,
+        "workspace_catalog": true
+      },
+      "index_format": 21
+    },
+    "endpoints_used": [
+      "/api/v1/health",
+      "/api/v1/stats",
+      "/api/v1/capabilities",
+      "/api/v1/xref/spans",
+      "/api/v1/xref",
+      "/api/v1/symbols",
+      "/api/v1/refs"
+    ],
+    "health": {
+      "active_jobs": 0,
+      "available_workers": 16,
+      "build": {
+        "commit": "a7c4c419642ba269cea89cf2ae4aa0c219fc2698",
+        "dirty": "false",
+        "index_format": 21,
+        "version": "0.1.0"
+      },
+      "liveness": "ok",
+      "loaded_generation": "gen-1797415443409",
+      "overloaded": false,
+      "queue_timeout_ms": 10000,
+      "readiness": "loaded_snapshot",
+      "ready": true,
+      "snapshot_id": "gen-1797415443409",
+      "status": "ok",
+      "workers": 16
+    },
+    "index_metrics": {
+      "elapsed_ms": 1082,
+      "facts_hits": 0,
+      "facts_misses": 7,
+      "files": 7,
+      "files_parsed": 7,
+      "files_skipped": 0,
+      "generation": "gen-1797415443409",
+      "includes": 184,
+      "refs": 26305,
+      "refs_ambiguous": 337,
+      "refs_resolved": 15821,
+      "refs_unresolved": 5815,
+      "symbols": 5162
+    },
+    "snapshot_id_pinned": "gen-1797415443409",
+    "stats": {
+      "build": {
+        "commit": "a7c4c419642ba269cea89cf2ae4aa0c219fc2698",
+        "dirty": "false",
+        "index_format": 21,
+        "version": "0.1.0"
+      },
+      "coverage": {
+        "active_origin": null,
+        "by_origin": [],
+        "skipped_scip_documents": 0,
+        "uncovered_snapshot_files": 7
+      },
+      "files": 7,
+      "generation": "gen-1797415443409",
+      "indexed_files": 7,
+      "languages": [
+        {
+          "files": 6,
+          "id": "c"
+        },
+        {
+          "files": 1,
+          "id": "c++"
+        }
+      ],
+      "refs": 26305,
+      "snapshot_id": "gen-1797415443409",
+      "symbols": 5162
+    }
+  },
+  "refs_by_symbol": {
+    "1627": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {
+        "call": 1,
+        "reference": 1
+      },
+      "name": "sugov_update_single_freq",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 2,
+      "references": [
+        {
+          "candidates_truncated": false,
+          "end_character": 26,
+          "end_line": 444,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/cpufreq_schedutil.c",
+          "relation": "primary",
+          "start_character": 2,
+          "start_line": 444,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 1627
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 31,
+          "end_line": 852,
+          "evidence_partial": false,
+          "kind": "reference",
+          "partial_reason": null,
+          "path": "kernel/sched/cpufreq_schedutil.c",
+          "relation": "primary",
+          "start_character": 7,
+          "start_line": 852,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 1627
+        }
+      ],
+      "response_bytes": 1341,
+      "status_counts": {
+        "resolved": 2
+      },
+      "symbol_id": 1627,
+      "work": {
+        "evidence_rows": 2,
+        "ref_rows": 2,
+        "target_rows": 2
+      }
+    },
+    "2498": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {
+        "call": 16
+      },
+      "name": "update_load_avg",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 16,
+      "references": [
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 5403,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 5403,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 18,
+          "end_line": 5498,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 3,
+          "start_line": 5498,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 5517,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 5517,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 5572,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 5572,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 5654,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 5654,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 5671,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 5671,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 5989,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 5989,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 6084,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 6084,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 6944,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 6944,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 7021,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 7021,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 7145,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 7145,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 18,
+          "end_line": 9771,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 3,
+          "start_line": 9771,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 13123,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 13123,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 13152,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 13152,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 13163,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 13163,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 18,
+          "end_line": 13452,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 3,
+          "start_line": 13452,
+          "status": "ambiguous",
+          "target_rank": 1,
+          "target_symbol_id": 2498
+        }
+      ],
+      "response_bytes": 13672,
+      "status_counts": {
+        "ambiguous": 16
+      },
+      "symbol_id": 2498,
+      "work": {
+        "evidence_rows": 32,
+        "ref_rows": 16,
+        "target_rows": 32
+      }
+    },
+    "2564": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {
+        "call": 16
+      },
+      "name": "update_load_avg",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 16,
+      "references": [
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 5403,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 5403,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 18,
+          "end_line": 5498,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 3,
+          "start_line": 5498,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 5517,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 5517,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 5572,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 5572,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 5654,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 5654,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 5671,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 5671,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 5989,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 5989,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 6084,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 6084,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 6944,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 6944,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 7021,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 7021,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 7145,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 7145,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 18,
+          "end_line": 9771,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 3,
+          "start_line": 9771,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 13123,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 2,
+          "start_line": 13123,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 13152,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 13152,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 16,
+          "end_line": 13163,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 1,
+          "start_line": 13163,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 18,
+          "end_line": 13452,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "candidate",
+          "start_character": 3,
+          "start_line": 13452,
+          "status": "ambiguous",
+          "target_rank": 0,
+          "target_symbol_id": 2564
+        }
+      ],
+      "response_bytes": 13672,
+      "status_counts": {
+        "ambiguous": 16
+      },
+      "symbol_id": 2564,
+      "work": {
+        "evidence_rows": 32,
+        "ref_rows": 16,
+        "target_rows": 32
+      }
+    },
+    "3179": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {
+        "call": 2
+      },
+      "name": "detach_task",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 2,
+      "references": [
+        {
+          "candidates_truncated": false,
+          "end_character": 13,
+          "end_line": 9480,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "primary",
+          "start_character": 2,
+          "start_line": 9480,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 3179
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 13,
+          "end_line": 9595,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "primary",
+          "start_character": 2,
+          "start_line": 9595,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 3179
+        }
+      ],
+      "response_bytes": 1318,
+      "status_counts": {
+        "resolved": 2
+      },
+      "symbol_id": 3179,
+      "work": {
+        "evidence_rows": 2,
+        "ref_rows": 2,
+        "target_rows": 2
+      }
+    },
+    "3182": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {
+        "call": 1
+      },
+      "name": "detach_one_task",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 1,
+      "references": [
+        {
+          "candidates_truncated": false,
+          "end_character": 21,
+          "end_line": 12042,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "primary",
+          "start_character": 6,
+          "start_line": 12042,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 3182
+        }
+      ],
+      "response_bytes": 661,
+      "status_counts": {
+        "resolved": 1
+      },
+      "symbol_id": 3182,
+      "work": {
+        "evidence_rows": 1,
+        "ref_rows": 1,
+        "target_rows": 1
+      }
+    },
+    "3185": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {
+        "call": 1
+      },
+      "name": "detach_tasks",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 1,
+      "references": [
+        {
+          "candidates_truncated": false,
+          "end_character": 29,
+          "end_line": 11739,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "primary",
+          "start_character": 17,
+          "start_line": 11739,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 3185
+        }
+      ],
+      "response_bytes": 662,
+      "status_counts": {
+        "resolved": 1
+      },
+      "symbol_id": 3185,
+      "work": {
+        "evidence_rows": 1,
+        "ref_rows": 1,
+        "target_rows": 1
+      }
+    },
+    "3191": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {
+        "call": 2
+      },
+      "name": "attach_task",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 2,
+      "references": [
+        {
+          "candidates_truncated": false,
+          "end_character": 12,
+          "end_line": 9654,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "primary",
+          "start_character": 1,
+          "start_line": 9654,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 3191
+        },
+        {
+          "candidates_truncated": false,
+          "end_character": 13,
+          "end_line": 9675,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "primary",
+          "start_character": 2,
+          "start_line": 9675,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 3191
+        }
+      ],
+      "response_bytes": 1318,
+      "status_counts": {
+        "resolved": 2
+      },
+      "symbol_id": 3191,
+      "work": {
+        "evidence_rows": 2,
+        "ref_rows": 2,
+        "target_rows": 2
+      }
+    },
+    "3194": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {
+        "call": 1
+      },
+      "name": "attach_one_task",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 1,
+      "references": [
+        {
+          "candidates_truncated": false,
+          "end_character": 17,
+          "end_line": 12057,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "primary",
+          "start_character": 2,
+          "start_line": 12057,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 3194
+        }
+      ],
+      "response_bytes": 661,
+      "status_counts": {
+        "resolved": 1
+      },
+      "symbol_id": 3194,
+      "work": {
+        "evidence_rows": 1,
+        "ref_rows": 1,
+        "target_rows": 1
+      }
+    },
+    "3198": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {
+        "call": 1
+      },
+      "name": "attach_tasks",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 1,
+      "references": [
+        {
+          "candidates_truncated": false,
+          "end_character": 15,
+          "end_line": 11752,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "primary",
+          "start_character": 3,
+          "start_line": 11752,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 3198
+        }
+      ],
+      "response_bytes": 661,
+      "status_counts": {
+        "resolved": 1
+      },
+      "symbol_id": 3198,
+      "work": {
+        "evidence_rows": 1,
+        "ref_rows": 1,
+        "target_rows": 1
+      }
+    },
+    "3727": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {},
+      "name": "__update_load_avg_se",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 0,
+      "references": [],
+      "response_bytes": 0,
+      "status_counts": {},
+      "symbol_id": 3727,
+      "work": {
+        "evidence_rows": 0,
+        "ref_rows": 0,
+        "target_rows": 0
+      }
+    },
+    "3759": {
+      "complete": true,
+      "evidence_budget_reached": false,
+      "evidence_complete": true,
+      "kind_counts": {
+        "call": 1
+      },
+      "name": "__update_load_avg_se",
+      "next_cursor": null,
+      "next_offset": null,
+      "partial_reason": null,
+      "ref_count": 1,
+      "references": [
+        {
+          "candidates_truncated": false,
+          "end_character": 22,
+          "end_line": 4833,
+          "evidence_partial": false,
+          "kind": "call",
+          "partial_reason": null,
+          "path": "kernel/sched/fair.c",
+          "relation": "primary",
+          "start_character": 2,
+          "start_line": 4833,
+          "status": "resolved",
+          "target_rank": 0,
+          "target_symbol_id": 3759
+        }
+      ],
+      "response_bytes": 659,
+      "status_counts": {
+        "resolved": 1
+      },
+      "symbol_id": 3759,
+      "work": {
+        "evidence_rows": 1,
+        "ref_rows": 1,
+        "target_rows": 1
+      }
+    }
+  },
+  "schema_version": 1,
+  "status": "success",
+  "summary": {
+    "call_vs_function_pointer_assignment_distinguishable": true,
+    "golden_points": 23,
+    "note": "Counts are over the 23 manually verified golden points in this small slice, not an accuracy rate. Index ref counts and resolved ratios are diagnostics only.",
+    "refs_complete_all": true,
+    "role_contract_counts": {
+      "call_labeled": 11,
+      "declaration": 1,
+      "definition": 10,
+      "reference_labeled_not_call": 1
+    },
+    "role_evidence_note": "spans/xref expose role=reference for both reference forms; /api/v1/refs kind distinguishes the direct call (call) from the function pointer assignment (reference). Assignment itself has no finer public role label than reference.",
+    "span_incomplete_any": false,
+    "span_status_counts": {
+      "ambiguous": 1,
+      "resolved": 22
+    },
+    "span_window_complete_all": true,
+    "span_window_truncated_any": false,
+    "verdict_counts": {
+      "ambiguous": 1,
+      "hit": 21,
+      "incomplete_declaration_only": 1
+    }
+  },
+  "symbols_by_name": {
+    "__update_load_avg_se": [
+      {
+        "end_byte": 8683,
+        "kind": "function",
+        "name": "__update_load_avg_se",
+        "path": "kernel/sched/pelt.c",
+        "role": "definition",
+        "start_byte": 8663,
+        "start_character": 4,
+        "start_line": 305,
+        "symbol_id": 3727
+      },
+      {
+        "end_byte": 135,
+        "kind": "function",
+        "name": "__update_load_avg_se",
+        "path": "kernel/sched/pelt.h",
+        "role": "declaration",
+        "start_byte": 115,
+        "start_character": 4,
+        "start_line": 4,
+        "symbol_id": 3759
+      }
+    ],
+    "attach_one_task": [
+      {
+        "end_byte": 265867,
+        "kind": "function",
+        "name": "attach_one_task",
+        "path": "kernel/sched/fair.c",
+        "role": "definition",
+        "start_byte": 265852,
+        "start_character": 12,
+        "start_line": 9648,
+        "symbol_id": 3194
+      }
+    ],
+    "attach_task": [
+      {
+        "end_byte": 265567,
+        "kind": "function",
+        "name": "attach_task",
+        "path": "kernel/sched/fair.c",
+        "role": "definition",
+        "start_byte": 265556,
+        "start_character": 12,
+        "start_line": 9635,
+        "symbol_id": 3191
+      }
+    ],
+    "attach_tasks": [
+      {
+        "end_byte": 266134,
+        "kind": "function",
+        "name": "attach_tasks",
+        "path": "kernel/sched/fair.c",
+        "role": "definition",
+        "start_byte": 266122,
+        "start_character": 12,
+        "start_line": 9662,
+        "symbol_id": 3198
+      }
+    ],
+    "detach_one_task": [
+      {
+        "end_byte": 261699,
+        "kind": "function",
+        "name": "detach_one_task",
+        "path": "kernel/sched/fair.c",
+        "role": "definition",
+        "start_byte": 261684,
+        "start_character": 27,
+        "start_line": 9469,
+        "symbol_id": 3182
+      }
+    ],
+    "detach_task": [
+      {
+        "end_byte": 261289,
+        "kind": "function",
+        "name": "detach_task",
+        "path": "kernel/sched/fair.c",
+        "role": "definition",
+        "start_byte": 261278,
+        "start_character": 12,
+        "start_line": 9455,
+        "symbol_id": 3179
+      }
+    ],
+    "detach_tasks": [
+      {
+        "end_byte": 262461,
+        "kind": "function",
+        "name": "detach_tasks",
+        "path": "kernel/sched/fair.c",
+        "role": "definition",
+        "start_byte": 262449,
+        "start_character": 11,
+        "start_line": 9500,
+        "symbol_id": 3185
+      }
+    ],
+    "sugov_update_single_freq": [
+      {
+        "end_byte": 11463,
+        "kind": "function",
+        "name": "sugov_update_single_freq",
+        "path": "kernel/sched/cpufreq_schedutil.c",
+        "role": "definition",
+        "start_byte": 11439,
+        "start_character": 12,
+        "start_line": 390,
+        "symbol_id": 1627
+      }
+    ],
+    "update_load_avg": [
+      {
+        "end_byte": 133804,
+        "kind": "function",
+        "name": "update_load_avg",
+        "path": "kernel/sched/fair.c",
+        "role": "definition",
+        "start_byte": 133789,
+        "start_character": 19,
+        "start_line": 4823,
+        "symbol_id": 2498
+      },
+      {
+        "end_byte": 146153,
+        "kind": "function",
+        "name": "update_load_avg",
+        "path": "kernel/sched/fair.c",
+        "role": "definition",
+        "start_byte": 146138,
+        "start_character": 19,
+        "start_line": 5234,
+        "symbol_id": 2564
+      }
+    ]
+  },
+  "symbols_lookup_meta": {
+    "__update_load_avg_se": {
+      "complete": true,
+      "exact_name_count": 2,
+      "next_offset": null,
+      "returned_count": 2
+    },
+    "attach_one_task": {
+      "complete": true,
+      "exact_name_count": 1,
+      "next_offset": null,
+      "returned_count": 1
+    },
+    "attach_task": {
+      "complete": true,
+      "exact_name_count": 1,
+      "next_offset": null,
+      "returned_count": 3
+    },
+    "attach_tasks": {
+      "complete": true,
+      "exact_name_count": 1,
+      "next_offset": null,
+      "returned_count": 1
+    },
+    "detach_one_task": {
+      "complete": true,
+      "exact_name_count": 1,
+      "next_offset": null,
+      "returned_count": 1
+    },
+    "detach_task": {
+      "complete": true,
+      "exact_name_count": 1,
+      "next_offset": null,
+      "returned_count": 3
+    },
+    "detach_tasks": {
+      "complete": true,
+      "exact_name_count": 1,
+      "next_offset": null,
+      "returned_count": 1
+    },
+    "sugov_update_single_freq": {
+      "complete": true,
+      "exact_name_count": 1,
+      "next_offset": null,
+      "returned_count": 1
+    },
+    "update_load_avg": {
+      "complete": true,
+      "exact_name_count": 2,
+      "next_offset": null,
+      "returned_count": 9
+    }
+  },
+  "tool": "tools/bench-linux-sched.py"
+}

@@ -1,0 +1,543 @@
+{
+  "corpus": {
+    "boundary": "Only seven files from kernel/sched are included. This is not a buildable kernel tree: headers outside the slice are absent, so include/type information is partial. No AOSP, full-corpus, or 10k/100k benchmark is claimed; index resolved/unresolved counts are diagnostics, not accuracy.",
+    "commit": "adc218676eef25575469234709c2d87185ca223a",
+    "digest_sha256": "fdcaa89fe26e298babbce094a596b5930b7d0e2f63c63848bfab6e87cc974d06",
+    "file_count": 7,
+    "files": [
+      {
+        "bytes": 278224,
+        "git_blob_sha1": "a1c353a62c5684e3e773dd100afbddb818c480be",
+        "path": "kernel/sched/core.c",
+        "sha256": "4b9bdb7831e1d2b747a9bcbf3e1c7bef187dd1c0555e6cc959fd2118046345bd"
+      },
+      {
+        "bytes": 25219,
+        "git_blob_sha1": "c6ba15388ea70649f8da18d2a3fe31f7a98203da",
+        "path": "kernel/sched/cpufreq_schedutil.c",
+        "sha256": "e50dd85b9f3605d1e8474d2684b148c3d7129ac5d248f971106f90d41f039a44"
+      },
+      {
+        "bytes": 373040,
+        "git_blob_sha1": "2d16c8545c71ed129f58e6c05820183a644fa741",
+        "path": "kernel/sched/fair.c",
+        "sha256": "48c485811e4d20cca0204ea75a24da71777e42a66b6ce158f8ece09132635d7d"
+      },
+      {
+        "bytes": 13254,
+        "git_blob_sha1": "a9c65d97b3cac61c6203b345ae47a791dc3dddc3",
+        "path": "kernel/sched/pelt.c",
+        "sha256": "bd0ab6b131074d215ca8d60a500815e3d294c873d424532831ddc3a5810c1683"
+      },
+      {
+        "bytes": 6163,
+        "git_blob_sha1": "f4f6a0875c66fb7a9d74ead3fc0b6226253b7fc4",
+        "path": "kernel/sched/pelt.h",
+        "sha256": "73192f840d5974640a6d51090500b9f2b003d896211c3e764cea9409b6780767"
+      },
+      {
+        "bytes": 616,
+        "git_blob_sha1": "c529706bed11531eea6e4301f126a0aaadefce15",
+        "path": "kernel/sched/sched-pelt.h",
+        "sha256": "1b5af2bcb2f5e1066790fa164f511638d2da08b5a3e00d90ad7b4c07d938cf45"
+      },
+      {
+        "bytes": 104497,
+        "git_blob_sha1": "c03b3d7b320e9c4c87f68f7eeb53c9e2c5f419d4",
+        "path": "kernel/sched/sched.h",
+        "sha256": "a34153b995cc32242235e5ed42fca15f2fe0ac6b03fbdc060120c5f87e615e68"
+      }
+    ],
+    "repository": "torvalds/linux",
+    "source_template": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/{path}",
+    "tag": "v6.12",
+    "total_bytes": 801013
+  },
+  "environment": {
+    "cpu_count": 16,
+    "machine": "x86_64",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python": "3.12.3"
+  },
+  "golden": [
+    {
+      "branch": "CONFIG_SMP #ifdef branch; a non-SMP duplicate definition exists at line 5235",
+      "enclosing": "update_load_avg",
+      "end_byte": 133804,
+      "end_character": 34,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.update_load_avg.def.smp",
+      "line": 4824,
+      "line0": 4823,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 133789,
+      "start_character": 19,
+      "symbol": "update_load_avg"
+    },
+    {
+      "branch": "if (se->avg.last_update_time && !(flags & SKIP_AGE_LOAD))",
+      "enclosing": "update_load_avg",
+      "end_byte": 134167,
+      "end_character": 22,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 306,
+        "path": "kernel/sched/pelt.c",
+        "symbol": "__update_load_avg_se"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.__update_load_avg_se.call_in_update_load_avg",
+      "line": 4834,
+      "line0": 4833,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 134147,
+      "start_character": 2,
+      "symbol": "__update_load_avg_se"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "__update_load_avg_se",
+      "end_byte": 8683,
+      "end_character": 24,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.__update_load_avg_se.def",
+      "line": 306,
+      "line0": 305,
+      "path": "kernel/sched/pelt.c",
+      "start_byte": 8663,
+      "start_character": 4,
+      "symbol": "__update_load_avg_se"
+    },
+    {
+      "branch": "#ifdef CONFIG_SMP block in header",
+      "enclosing": "pelt.h prototype",
+      "end_byte": 135,
+      "end_character": 24,
+      "expected_role": "declaration",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.__update_load_avg_se.decl",
+      "line": 5,
+      "line0": 4,
+      "path": "kernel/sched/pelt.h",
+      "start_byte": 115,
+      "start_character": 4,
+      "symbol": "__update_load_avg_se"
+    },
+    {
+      "branch": "#else /* !CONFIG_SMP */ branch",
+      "enclosing": "update_load_avg",
+      "end_byte": 146153,
+      "end_character": 34,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.update_load_avg.def.nonsmp",
+      "line": 5235,
+      "line0": 5234,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 146138,
+      "start_character": 19,
+      "symbol": "update_load_avg"
+    },
+    {
+      "branch": "unconditional call with UPDATE_TG | DO_ATTACH",
+      "enclosing": "enqueue_entity",
+      "end_byte": 150966,
+      "end_character": 16,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 4824,
+        "path": "kernel/sched/fair.c",
+        "symbol": "update_load_avg"
+      },
+      "group": "update_load_avg_to___update_load_avg_se",
+      "id": "pelt.update_load_avg.call_in_enqueue_entity",
+      "line": 5404,
+      "line0": 5403,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 150951,
+      "start_character": 1,
+      "symbol": "update_load_avg"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "detach_task",
+      "end_byte": 261289,
+      "end_character": 23,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_task.def",
+      "line": 9456,
+      "line0": 9455,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 261278,
+      "start_character": 12,
+      "symbol": "detach_task"
+    },
+    {
+      "branch": "active balance single-task loop after can_migrate_task",
+      "enclosing": "detach_one_task",
+      "end_byte": 261923,
+      "end_character": 13,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9456,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_task.call_in_detach_one_task",
+      "line": 9481,
+      "line0": 9480,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 261912,
+      "start_character": 2,
+      "symbol": "detach_task"
+    },
+    {
+      "branch": "after switch (env->migration_type): migrate_load/migrate_util/migrate_task/migrate_misfit",
+      "enclosing": "detach_tasks",
+      "end_byte": 264699,
+      "end_character": 13,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9456,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_task.call_in_detach_tasks",
+      "line": 9596,
+      "line0": 9595,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 264688,
+      "start_character": 2,
+      "symbol": "detach_task"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "detach_one_task",
+      "end_byte": 261699,
+      "end_character": 42,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_one_task.def",
+      "line": 9470,
+      "line0": 9469,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 261684,
+      "start_character": 27,
+      "symbol": "detach_one_task"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "detach_tasks",
+      "end_byte": 262461,
+      "end_character": 23,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_tasks.def",
+      "line": 9501,
+      "line0": 9500,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 262449,
+      "start_character": 11,
+      "symbol": "detach_tasks"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "attach_task",
+      "end_byte": 265567,
+      "end_character": 23,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_task.def",
+      "line": 9636,
+      "line0": 9635,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 265556,
+      "start_character": 12,
+      "symbol": "attach_task"
+    },
+    {
+      "branch": "active balance single-task path after rq_lock/update_rq_clock",
+      "enclosing": "attach_one_task",
+      "end_byte": 265983,
+      "end_character": 12,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9636,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_task.call_in_attach_one_task",
+      "line": 9655,
+      "line0": 9654,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 265972,
+      "start_character": 1,
+      "symbol": "attach_task"
+    },
+    {
+      "branch": "while (!list_empty(tasks)) loop",
+      "enclosing": "attach_tasks",
+      "end_byte": 266449,
+      "end_character": 13,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9636,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_task.call_in_attach_tasks",
+      "line": 9676,
+      "line0": 9675,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 266438,
+      "start_character": 2,
+      "symbol": "attach_task"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "attach_one_task",
+      "end_byte": 265867,
+      "end_character": 27,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_one_task.def",
+      "line": 9649,
+      "line0": 9648,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 265852,
+      "start_character": 12,
+      "symbol": "attach_one_task"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "attach_tasks",
+      "end_byte": 266134,
+      "end_character": 24,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_tasks.def",
+      "line": 9663,
+      "line0": 9662,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 266122,
+      "start_character": 12,
+      "symbol": "attach_tasks"
+    },
+    {
+      "branch": "more_balance loop when busiest->nr_running > 1",
+      "enclosing": "sched_balance_rq",
+      "end_byte": 324088,
+      "end_character": 29,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9501,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_tasks"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_tasks.call_in_sched_balance_rq",
+      "line": 11740,
+      "line0": 11739,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 324076,
+      "start_character": 17,
+      "symbol": "detach_tasks"
+    },
+    {
+      "branch": "if (cur_ld_moved) after detach_tasks",
+      "enclosing": "sched_balance_rq",
+      "end_byte": 324446,
+      "end_character": 15,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9663,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_tasks"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_tasks.call_in_sched_balance_rq",
+      "line": 11753,
+      "line0": 11752,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 324434,
+      "start_character": 3,
+      "symbol": "attach_tasks"
+    },
+    {
+      "branch": "if (likely(sd)) active balance path",
+      "enclosing": "active_load_balance_cpu_stop",
+      "end_byte": 332681,
+      "end_character": 21,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9470,
+        "path": "kernel/sched/fair.c",
+        "symbol": "detach_one_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.detach_one_task.call_in_active_load_balance",
+      "line": 12043,
+      "line0": 12042,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 332666,
+      "start_character": 6,
+      "symbol": "detach_one_task"
+    },
+    {
+      "branch": "if (p) after active balance helper",
+      "enclosing": "active_load_balance_cpu_stop",
+      "end_byte": 332995,
+      "end_character": 17,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 9649,
+        "path": "kernel/sched/fair.c",
+        "symbol": "attach_one_task"
+      },
+      "group": "migration_attach_detach",
+      "id": "migration.attach_one_task.call_in_active_load_balance",
+      "line": 12058,
+      "line0": 12057,
+      "path": "kernel/sched/fair.c",
+      "start_byte": 332980,
+      "start_character": 2,
+      "symbol": "attach_one_task"
+    },
+    {
+      "branch": "unconditional definition",
+      "enclosing": "sugov_update_single_freq",
+      "end_byte": 11463,
+      "end_character": 36,
+      "expected_role": "definition",
+      "expected_target": {
+        "kind": "self"
+      },
+      "group": "schedutil_update_util",
+      "id": "schedutil.sugov_update_single_freq.def",
+      "line": 391,
+      "line0": 390,
+      "path": "kernel/sched/cpufreq_schedutil.c",
+      "start_byte": 11439,
+      "start_character": 12,
+      "symbol": "sugov_update_single_freq"
+    },
+    {
+      "branch": "if (!arch_scale_freq_invariant()) fallback path",
+      "enclosing": "sugov_update_single_perf",
+      "end_byte": 13241,
+      "end_character": 26,
+      "expected_role": "direct_call",
+      "expected_target": {
+        "kind": "definition",
+        "line": 391,
+        "path": "kernel/sched/cpufreq_schedutil.c",
+        "symbol": "sugov_update_single_freq"
+      },
+      "group": "schedutil_update_util",
+      "id": "schedutil.sugov_update_single_freq.direct_call",
+      "line": 445,
+      "line0": 444,
+      "path": "kernel/sched/cpufreq_schedutil.c",
+      "start_byte": 13217,
+      "start_character": 2,
+      "symbol": "sugov_update_single_freq"
+    },
+    {
+      "branch": "final else branch (not shared; not fast_switch && adjust_perf), assigned to uu then passed to cpufreq_add_update_util_hook at line 861",
+      "enclosing": "sugov_start",
+      "end_byte": 23853,
+      "end_character": 31,
+      "expected_role": "function_pointer_assignment",
+      "expected_target": {
+        "kind": "definition",
+        "line": 391,
+        "path": "kernel/sched/cpufreq_schedutil.c",
+        "symbol": "sugov_update_single_freq"
+      },
+      "group": "schedutil_update_util",
+      "id": "schedutil.sugov_update_single_freq.function_pointer_assignment",
+      "line": 853,
+      "line0": 852,
+      "path": "kernel/sched/cpufreq_schedutil.c",
+      "start_byte": 23829,
+      "start_character": 7,
+      "symbol": "sugov_update_single_freq"
+    }
+  ],
+  "kind": "openxref-linux-sched-navigation-baseline",
+  "openxref": {
+    "binary_path": "/mnt/c/Users/wxj/Desktop/AI_NATIVE/aosp_xref/target/x86_64-unknown-linux-musl/release/xref",
+    "binary_sha256": "729640d8f62eeae4c65ae71ef326175f69622cf3d875fbba0730ccfc5798d33f",
+    "build_info": {
+      "commit": "a7c4c419642ba269cea89cf2ae4aa0c219fc2698",
+      "dirty": "false",
+      "index_format": "21",
+      "raw": "version: 0.1.0\ncommit: a7c4c419642ba269cea89cf2ae4aa0c219fc2698\ndirty: false\nindex_format: 21",
+      "version": "0.1.0"
+    },
+    "index_metrics": {
+      "elapsed_ms": 1082,
+      "facts_hits": 0,
+      "facts_misses": 7,
+      "files": 7,
+      "files_parsed": 7,
+      "files_skipped": 0,
+      "generation": "gen-1797415443409",
+      "includes": 184,
+      "refs": 26305,
+      "refs_ambiguous": 337,
+      "refs_resolved": 15821,
+      "refs_unresolved": 5815,
+      "symbols": 5162
+    }
+  },
+  "schema_version": 1,
+  "tool": "tools/bench-linux-sched.py"
+}
