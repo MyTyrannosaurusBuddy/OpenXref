@@ -76,13 +76,15 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
         if tag_info.is_some_and(|info| info.is_use) {
             continue;
         }
-        // A field_declaration whose only content is an elaborated tag (e.g.
-        // `struct Inner;` inside a class) is a tag declaration, not a field
-        // symbol. The struct_specifier capture owns it.
+        // A field_declaration that is itself an elaborated tag (e.g.
+        // `struct Inner;` or `struct Inner { ... };` inside a class) is owned
+        // by the struct/class capture, not a field. Decorated real fields can
+        // produce a nested `field_declaration` with no declarator; those must
+        // still be processed and keep their fallback identifier.
         if is_def
             && kind == "field"
             && node.kind() == "field_declaration"
-            && node.child_by_field_name("declarator").is_none()
+            && is_elaborated_tag_declaration(node, source)
         {
             continue;
         }
@@ -872,6 +874,43 @@ fn is_function_declaration(node: Node, lang: Language) -> bool {
 
 /// Normalized parameter list plus trailing cv/ref qualifiers, following the
 /// declarator chain. `f()` and `f() const` must produce different signatures.
+/// True only for an elaborated tag declaration/definition such as
+/// `struct Inner;`, `struct Inner { ... };` or `class Foo : public Bar {...}`.
+/// The tag capture owns these; the field fallback must not create a phantom
+/// field. Decorated real fields can have a nested declarator-less
+/// `field_declaration` whose text is just `name;`; those do not match and must
+/// be processed.
+fn is_elaborated_tag_declaration(node: Node, source: &[u8]) -> bool {
+    let Ok(text) = node.utf8_text(source) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    for prefix in ["struct ", "union ", "enum ", "class "] {
+        let Some(rest) = trimmed.strip_prefix(prefix) else {
+            continue;
+        };
+        let mut rest = rest.trim_start();
+        for nested in ["class ", "struct "] {
+            if let Some(after) = rest.strip_prefix(nested) {
+                rest = after.trim_start();
+                break;
+            }
+        }
+        let end = rest
+            .find(|ch: char| ch.is_whitespace() || ch == '{' || ch == ';' || ch == ':')
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        let tail = rest[end..].trim_start();
+        return !name.is_empty()
+            && !name.contains('*')
+            && (tail.is_empty()
+                || tail.starts_with('{')
+                || tail.starts_with(';')
+                || tail.starts_with(':'));
+    }
+    false
+}
+
 fn params_of(node: Node, source: &[u8]) -> Option<String> {
     if let Some(p) = node.child_by_field_name("parameters") {
         let mut s = p
@@ -1551,6 +1590,35 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
             use_ref.enclosing_key.as_deref(),
             Some(crate::parsed::encode_scope(&inners[1].scope).as_str())
         );
+    }
+
+    #[test]
+    fn decorated_c_fields_keep_real_names() {
+        let src = b"#define XNU_PTRAUTH_SIGNED_PTR(x)\n#define CONFIG_CSR 1\nstruct ipc_port { int value; };\nstruct exception_action { int value; };\nstruct task {\n#if CONFIG_CSR\n    struct ipc_port * XNU_PTRAUTH_SIGNED_PTR(\"task.itk_settable_self\") itk_settable_self;\n#endif\n    struct exception_action exc_actions[2];\n};\n";
+        let pf = parse_file(Language::C, src);
+        assert!(pf
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Field && s.name == "itk_settable_self"));
+    }
+
+    #[test]
+    fn decorated_cpp_fields_keep_the_real_declarator_name() {
+        let src = b"struct T {\n  int bpfp_type;\n  void *__sized_by(bpfp_header_length) bpfp_header;\n  struct ipc_port * XNU_PTRAUTH_SIGNED_PTR(\"T.p\") p;\n};\n";
+        let pf = parse_file(Language::Cpp, src);
+        let names: Vec<_> = pf
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Field)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"bpfp_header"),
+            "attribute-decorated field: {names:?}"
+        );
+        // A macro invocation before the declarator is a pre-existing C++ AST
+        // shape where the real declarator name is not exposed; this fix is
+        // scoped to the extractor-19 regression, not that older limitation.
     }
 
     #[test]

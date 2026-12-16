@@ -3323,6 +3323,59 @@ fn forward_struct_declaration_merges_into_the_source_definition() {
 }
 
 #[test]
+fn decorated_member_fields_survive_the_index_pipeline() {
+    let source = r#"
+#define XNU_PTRAUTH_SIGNED_PTR(x)
+#define CONFIG_CSR 1
+struct ipc_port { int value; };
+struct exception_action { int value; };
+struct task {
+#if CONFIG_CSR
+    struct ipc_port * XNU_PTRAUTH_SIGNED_PTR("task.itk_settable_self") itk_settable_self;
+#endif
+    struct exception_action exc_actions[2];
+};
+struct ipc_port *probe(struct task *t) { return t->itk_settable_self; }
+"#;
+    let (_root, _idx, s) = indexed(&[("a.c", source)]);
+    let meta = s.store().file_by_path("a.c").unwrap().unwrap();
+    let symbols = s.store().symbols_in_file(meta.id, 100).unwrap();
+    let names: HashSet<&str> = symbols
+        .iter()
+        .filter(|symbol| symbol.kind == "field")
+        .map(|symbol| symbol.name.as_str())
+        .collect();
+    assert!(
+        names.contains("itk_settable_self"),
+        "decorated field must survive extraction: {names:?}"
+    );
+    assert!(names.contains("exc_actions"));
+    // The tag forward/definition is still owned by the struct identity and
+    // does not become a phantom field.
+    let task_fields: Vec<_> = symbols
+        .iter()
+        .filter(|symbol| symbol.kind == "field" && symbol.name == "task")
+        .collect();
+    assert!(task_fields.is_empty(), "{task_fields:?}");
+}
+
+#[test]
+fn cpp_attribute_decorated_field_survives_the_index_pipeline() {
+    let source = r#"
+struct T {
+  int bpfp_type;
+  void *__sized_by(bpfp_header_length) bpfp_header;
+};
+"#;
+    let (_root, _idx, s) = indexed(&[("a.cpp", source)]);
+    let meta = s.store().file_by_path("a.cpp").unwrap().unwrap();
+    let symbols = s.store().symbols_in_file(meta.id, 100).unwrap();
+    assert!(symbols
+        .iter()
+        .any(|symbol| symbol.kind == "field" && symbol.name == "bpfp_header"));
+}
+
+#[test]
 fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
