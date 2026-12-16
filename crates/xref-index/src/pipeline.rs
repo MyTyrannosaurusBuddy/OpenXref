@@ -167,6 +167,9 @@ struct ParentState {
     files: HashMap<String, ParentFile>,
     /// Raw content pack entries of the previous manifest.
     content_packs: Vec<serde_json::Value>,
+    /// Capture-time source provenance recorded by the previous manifest.
+    /// `None` for legacy generations that pre-date the block.
+    source_revision: Option<serde_json::Value>,
 }
 
 /// A file as recorded by the previous generation.
@@ -342,7 +345,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     // removed before any file in it is opened. L2 facts stay valid because
     // CURRENT does not move.
     if let Some(p) = &parent {
-        if is_noop(&out_dir, p, &inputs) {
+        if is_noop(&out_dir, p, &inputs, &source_revision) {
             let _ = fs::remove_dir_all(&gen_dir);
             return Ok(IndexReport {
                 noop: true,
@@ -1183,6 +1186,10 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
         doc_states,
         files,
         content_packs,
+        source_revision: manifest
+            .get("source_revision")
+            .cloned()
+            .filter(|v| !v.is_null()),
     }))
 }
 
@@ -1831,13 +1838,25 @@ fn parent_ranges_valid(out_dir: &Path, parent: &ParentState) -> bool {
 /// language and repo), the semantic versions agree, and the parent's content
 /// ranges are structurally sound. DocID consistency is validated earlier in
 /// capture.
-fn is_noop(out_dir: &Path, parent: &ParentState, inputs: &[FileInput]) -> bool {
+fn is_noop(
+    out_dir: &Path,
+    parent: &ParentState,
+    inputs: &[FileInput],
+    source_revision: &serde_json::Value,
+) -> bool {
     if parent.extractor_version != Some(crate::facts::EXTRACTOR_VERSION as u64)
         || parent.facts_schema_version != Some(crate::facts::FACTS_SCHEMA_VERSION as u64)
         || !parent.postings_materialized
         || parent.files.len() != inputs.len()
         || !parent_ranges_valid(out_dir, parent)
     {
+        return false;
+    }
+    // Same source bytes but a changed effective provenance (different HEAD,
+    // dirty state, or legacy missing block -> captured block) must publish a
+    // new generation instead of keeping the old manifest. Identical inputs
+    // and provenance still fast-path to no-op.
+    if parent.source_revision.as_ref() != Some(source_revision) {
         return false;
     }
     inputs.iter().all(|i| {

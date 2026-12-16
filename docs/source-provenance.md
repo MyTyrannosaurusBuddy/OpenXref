@@ -16,7 +16,7 @@
   `repositories[].revision` 保持 `"unknown"`；普通单仓 provenance 在顶层
   `source_revision` 展示。
 
-## 捕获与证明规则
+## 捕获与 no-op 判定
 
 捕获流程在读取/哈希文件前后各观测一次 Git 状态（`GIT_OPTIONAL_LOCKS=0`）：
 
@@ -51,6 +51,17 @@
 缺少 `source_revision` 时返回 `kind=unknown, status=unknown` 并说明 legacy，
 不重写旧 generation，也不影响加载/查询。
 
+`is_noop` 同时比较内容输入、语义版本和 `source_revision`：
+
+- 内容字节相同但有效 provenance 改变（例如 `git commit --allow-empty` 后
+  HEAD A→B、dirty/unknown 状态改变，或 legacy 缺字段→新捕获块）时，原地
+  `xref index` **必须发布新 generation**，保留旧 generation 不可变；内容与
+  facts 仍复用父代的缓存/内容包（新 generation 的 `facts.hits` 可复用）。
+- 完全相同的内容与 provenance 的第三次构建仍走 no-op（不新建 generation、
+  `CURRENT` 不变）。
+- legacy generation 原地索引会补发带 `source_revision` 的新 generation；
+  旧 manifest 不被改写。
+
 ## 限制
 
 - 只验证**进入索引的捕获文件**与 HEAD blob 一致；二进制、非 UTF-8、超过
@@ -76,10 +87,15 @@
   - dirty 含 tracked 修改 + 进入索引的未跟踪文件：`commit=null`，列出来源；
   - 非 Git 目录：`unknown`，不冒充 commit；
   - `.xref` 索引输出在仓库内不会污染 provenance；
-  - 旧 manifest 删除 `source_revision` 后仍可加载和查询。
+  - 旧 manifest 删除 `source_revision` 后仍可加载和查询；
+  - 同字节不同 HEAD `A→空提交 B→B 重复 build`：A 建库、空提交后原地重建发布
+    B generation（复用 facts）、旧 A generation 保持不可变、第三次 B build
+    no-op；legacy 缺字段原地 build 发布补全 provenance 的新 generation 且
+    再构建 no-op。
 - `crates/xref-server/tests/api_v1.rs`：pinned workspace 返回干净/脏 provenance、
   pin 校验、HEAD 切换后旧 snapshot 不变、legacy/unsupported manifest 降级为
-  unknown 且 `commit=null`。
+  unknown 且 `commit=null`；额外覆盖同字节换 HEAD 后新 generation pinned
+  workspace 为 B、旧进程/回滚旧 generation 为 A，以及 legacy 原地补全发布。
 - 手工复现命令（在任意本地 Git 仓库或非 Git 目录）：
 
 ```bash

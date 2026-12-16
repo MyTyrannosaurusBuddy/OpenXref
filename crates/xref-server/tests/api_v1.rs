@@ -311,6 +311,107 @@ async fn workspace_reports_dirty_git_provenance_with_untracked_capture() {
 }
 
 #[tokio::test]
+async fn workspace_publishes_changed_provenance_and_legacy_completion_with_pins() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 1; }\n");
+    let commit_a = init_git_repo(root.path());
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (old_app, old_snapshot) = app_for(idx.path());
+    let (s, old_ws) = get(&old_app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{old_ws}");
+    assert_eq!(old_ws["source_revision"]["commit"], commit_a.as_str());
+    assert_eq!(old_ws["snapshot_id"], old_snapshot);
+
+    // Same captured bytes, different HEAD (empty commit). An explicit
+    // in-place index must publish B; the old loaded snapshot stays A.
+    git_in(
+        root.path(),
+        &["commit", "-q", "--allow-empty", "-m", "empty"],
+    );
+    let commit_b = git_in(root.path(), &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+    let report_b = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!report_b.noop);
+    let (new_app, new_snapshot) = app_for(idx.path());
+    assert_ne!(old_snapshot, new_snapshot);
+    let (s, new_ws) = get(&new_app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{new_ws}");
+    assert_eq!(new_ws["snapshot_id"], new_snapshot);
+    assert_eq!(new_ws["source_revision"]["status"], "clean");
+    assert_eq!(new_ws["source_revision"]["commit"], commit_b.as_str());
+    let (s, pinned_new) = get(
+        &new_app,
+        &format!("/api/v1/workspace?snapshot_id={new_snapshot}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{pinned_new}");
+    assert_eq!(pinned_new["source_revision"]["commit"], commit_b.as_str());
+    // A new process pinned to the old id is a typed mismatch (loaded state is
+    // the new generation), while the already loaded old app keeps A.
+    let (s, mismatch) = get(
+        &new_app,
+        &format!("/api/v1/workspace?snapshot_id={old_snapshot}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{mismatch}");
+    assert_eq!(mismatch["code"], "snapshot_mismatch");
+    let (s, still_old) = get(&old_app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{still_old}");
+    assert_eq!(still_old["source_revision"]["commit"], commit_a.as_str());
+
+    // Old generation remains readable with pinned workspace after switching
+    // CURRENT back to it (rollback path).
+    fs::write(idx.path().join("CURRENT"), &old_snapshot).unwrap();
+    let (rollback_app, rollback_snapshot) = app_for(idx.path());
+    assert_eq!(rollback_snapshot, old_snapshot);
+    let (s, rollback) = get(
+        &rollback_app,
+        &format!("/api/v1/workspace?snapshot_id={old_snapshot}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{rollback}");
+    assert_eq!(rollback["source_revision"]["commit"], commit_a.as_str());
+
+    // Legacy manifest without provenance: in-place index must publish the
+    // captured block instead of no-op; the old generation stays legacy.
+    let old_manifest_path = idx
+        .path()
+        .join("generations")
+        .join(&old_snapshot)
+        .join("manifest.json");
+    let mut legacy_manifest: Value =
+        serde_json::from_slice(&fs::read(&old_manifest_path).unwrap()).unwrap();
+    legacy_manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("source_revision");
+    fs::write(
+        &old_manifest_path,
+        serde_json::to_vec_pretty(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    let report_upgrade = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(
+        !report_upgrade.noop,
+        "legacy manifest must publish captured provenance on in-place index"
+    );
+    let (upgraded_app, upgraded_snapshot) = app_for(idx.path());
+    assert_ne!(upgraded_snapshot, old_snapshot);
+    let (s, upgraded) = get(
+        &upgraded_app,
+        &format!("/api/v1/workspace?snapshot_id={upgraded_snapshot}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{upgraded}");
+    assert_eq!(upgraded["source_revision"]["status"], "clean");
+    assert_eq!(upgraded["source_revision"]["commit"], commit_b.as_str());
+    let legacy_on_disk: Value =
+        serde_json::from_slice(&fs::read(&old_manifest_path).unwrap()).unwrap();
+    assert!(legacy_on_disk.get("source_revision").is_none());
+}
+
+#[tokio::test]
 async fn snapshots_lists_the_loaded_generation_without_switching_to_it() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, v) = get(&f.app, "/api/v1/snapshots").await;

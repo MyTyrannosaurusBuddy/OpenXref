@@ -285,3 +285,141 @@ fn legacy_manifest_without_source_revision_stays_readable() {
         1
     );
 }
+
+#[test]
+fn unchanged_bytes_new_head_publishes_b_then_noop() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 1; }\n");
+    let commit_a = init_repo(root.path());
+    let report_a = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (gen_a, manifest_a) = manifest_for(idx.path());
+    assert_eq!(report_a.generation, gen_a);
+    assert_eq!(manifest_a["source_revision"]["status"], "clean");
+    assert_eq!(manifest_a["source_revision"]["commit"], commit_a.as_str());
+
+    // Empty commit: captured bytes are identical, but HEAD (provenance)
+    // changed. The explicit rebuild must publish B instead of keeping A.
+    git(
+        root.path(),
+        &["commit", "-q", "--allow-empty", "-m", "empty"],
+    );
+    let commit_b = git(root.path(), &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+    let report_b = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!report_b.noop, "same bytes with new HEAD must publish");
+    let (gen_b, manifest_b) = manifest_for(idx.path());
+    assert_ne!(gen_a, gen_b);
+    assert_eq!(manifest_b["source_revision"]["status"], "clean");
+    assert_eq!(manifest_b["source_revision"]["commit"], commit_b.as_str());
+    assert_eq!(
+        manifest_b["source_revision"]["observed_head"],
+        commit_b.as_str()
+    );
+    assert_eq!(
+        manifest_b["source_revision"]["capture"]["matched_head_blobs"],
+        1
+    );
+    assert_eq!(
+        report_b.facts.hits, 1,
+        "unchanged bytes should reuse parse facts when only provenance changed"
+    );
+    // Old generation remains immutable with A provenance.
+    let old_manifest: Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(&gen_a)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(old_manifest["source_revision"]["commit"], commit_a.as_str());
+
+    // Same bytes and same provenance again: fast-path no-op.
+    let current_before = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let report_c = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(
+        report_c.noop,
+        "third build with identical provenance must no-op"
+    );
+    assert_eq!(report_c.generation, gen_b);
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        current_before
+    );
+    let (gen_c, manifest_c) = manifest_for(idx.path());
+    assert_eq!(gen_c, gen_b);
+    assert_eq!(manifest_c["source_revision"]["commit"], commit_b.as_str());
+}
+
+#[test]
+fn legacy_manifest_in_place_build_publishes_provenance_then_noop() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 1; }\n");
+    let commit = init_repo(root.path());
+    let report_first = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (gen_legacy, mut manifest) = manifest_for(idx.path());
+    assert_eq!(report_first.generation, gen_legacy);
+    manifest.as_object_mut().unwrap().remove("source_revision");
+    fs::write(
+        idx.path()
+            .join("generations")
+            .join(&gen_legacy)
+            .join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let legacy_reader = Searcher::open(root.path(), idx.path()).unwrap();
+    assert!(legacy_reader.source_revision_metadata().is_none());
+
+    // In-place index over the legacy generation must not no-op: it has to
+    // publish a new generation carrying the captured provenance.
+    let report_upgrade = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(
+        !report_upgrade.noop,
+        "legacy missing provenance must publish a captured block"
+    );
+    let (gen_upgraded, manifest_upgraded) = manifest_for(idx.path());
+    assert_ne!(gen_legacy, gen_upgraded);
+    assert_eq!(manifest_upgraded["source_revision"]["status"], "clean");
+    assert_eq!(
+        manifest_upgraded["source_revision"]["commit"],
+        commit.as_str()
+    );
+    assert_eq!(
+        manifest_upgraded["source_revision"]["capture"]["matched_head_blobs"],
+        1
+    );
+    assert_eq!(
+        report_upgrade.facts.hits, 1,
+        "legacy completion should keep reusable facts"
+    );
+    // Legacy generation stays untouched/readable.
+    let legacy_on_disk: Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(&gen_legacy)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(legacy_on_disk.get("source_revision").is_none());
+    fs::write(idx.path().join("CURRENT"), &gen_legacy).unwrap();
+    let old_reader = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(old_reader.generation(), gen_legacy.as_str());
+    assert!(old_reader.source_revision_metadata().is_none());
+    fs::write(idx.path().join("CURRENT"), &gen_upgraded).unwrap();
+
+    // Once provenance exists and is unchanged, the next build is a no-op.
+    let report_again = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(report_again.noop);
+    assert_eq!(report_again.generation, gen_upgraded);
+    let (gen_again, manifest_again) = manifest_for(idx.path());
+    assert_eq!(gen_again, gen_upgraded);
+    assert_eq!(manifest_again["source_revision"]["commit"], commit.as_str());
+}

@@ -93,7 +93,11 @@ unknown JSON key, and new binaries still load old generations whose manifest
 lacks the field. `/api/v1/workspace` reports a legacy/unknown block for those
 old generations instead of failing or fabricating a commit. Existing
 generations are never rewritten in place; switching git HEAD after indexing
-does not change a loaded or retained generation's provenance.
+does not change a loaded or retained generation's provenance. A later explicit
+in-place `xref index` publishes a new generation when the effective provenance
+changes even if captured bytes are identical (or when a legacy manifest lacks
+the block); identical bytes and provenance still no-op. Facts/parent content
+packs remain reusable across that provenance-only generation.
 
 ## Upgrade procedure
 
