@@ -615,7 +615,13 @@ const view = new EditorView({
         // backgrounds. An opaque active-line background would hide
         // intra-line/double-click selection; keep the gutter as the marker.
         '.cm-activeLine': { backgroundColor: 'transparent' },
-        '.cm-activeLineGutter': { backgroundColor: '#e6ebf0' },
+        // The clicked/cursor line number must be unmistakable even in a long gutter.
+        '.cm-activeLineGutter': {
+          backgroundColor: '#b6d7ff',
+          color: '#0550ae',
+          fontWeight: '700',
+          boxShadow: 'inset 3px 0 0 #0969da',
+        },
         '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection':
           { backgroundColor: '#b6d7ff !important', color: '#1f2328 !important' },
         '.cm-cursor': { borderLeftColor: '#1f2328' },
@@ -1139,16 +1145,19 @@ async function loadOutline(path: string, epoch: number) {
   outlineListEl.replaceChildren(el('div', 'loading', 'Loading outline…'))
   try {
     const res = await api<{ snapshot_id: string; symbols: FileSymbol[]; truncated: boolean }>(
-      `/api/v1/file/symbols?path=${qs(path)}&limit=2000`,
+      `/api/v1/file/symbols?path=${qs(path)}&limit=2000&include_variables=false`,
       { path },
     )
     if (epoch !== viewEpoch || currentPath !== path) return
+    // Defensive: an older server may still return variables. Outline is for
+    // navigation; local variables would bury functions and types.
+    const symbols = res.symbols.filter((symbol) => symbol.kind !== 'variable')
     outlineListEl.replaceChildren()
-    if (res.symbols.length === 0) {
+    if (symbols.length === 0) {
       outlineListEl.appendChild(el('div', 'outline-empty', 'No symbols in this file.'))
       return
     }
-    for (const symbol of res.symbols) {
+    for (const symbol of symbols) {
       const row = el('button', 'outline-row')
       row.append(
         el('span', 'outline-line', String(symbol.start_line + 1)),

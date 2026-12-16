@@ -1276,12 +1276,30 @@ impl Store {
 
     /// Symbols defined in one file (for the code viewer).
     pub fn symbols_in_file(&self, file_id: i64, limit: usize) -> Result<Vec<SymbolAt>> {
-        let mut stmt = self.conn.prepare(
+        self.outline_symbols_in_file(file_id, limit, true)
+    }
+
+    /// File outline symbols. Variables are excluded by default because local
+    /// variables dominate large function bodies and hide the navigation targets
+    /// (functions, types, macros); callers can include them explicitly.
+    pub fn outline_symbols_in_file(
+        &self,
+        file_id: i64,
+        limit: usize,
+        include_variables: bool,
+    ) -> Result<Vec<SymbolAt>> {
+        let filter = if include_variables {
+            ""
+        } else {
+            " AND s.kind != 'variable'"
+        };
+        let sql = format!(
             "SELECT s.id, s.name, s.kind, l.line, l.col, l.end_line, l.end_col,
                     l.start_byte, l.end_byte
              FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
-             WHERE l.file_id=?1 ORDER BY l.line, l.col, l.id LIMIT ?2",
-        )?;
+             WHERE l.file_id=?1{filter} ORDER BY l.line, l.col, l.id LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![file_id, limit as i64], |r| {
             Ok(SymbolAt {
                 id: r.get(0)?,

@@ -1887,6 +1887,19 @@ async fn standalone_static_and_api_share_the_root_mount() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(std::str::from_utf8(&body).unwrap(), "console.log('root')\n");
 
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        res.headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache"),
+        "static HTML must revalidate instead of heuristic caching"
+    );
+
     let (s, body) = get_raw("/api/v1/stats").await;
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_slice(&body).unwrap();
@@ -1933,6 +1946,35 @@ async fn file_symbols_gives_a_bounded_outline_with_utf16_ranges() {
     assert_eq!(symbols[0]["start_character"], 4);
     let (s, _) = get(&f.app, "/api/v1/file/symbols?path=missing.c").await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn file_symbols_outline_hides_variables_by_default() {
+    let f = fixture(&[("a.c", "int global_x;\nint alpha(void) { return 0; }\n")]);
+    let (s, outline) = get(&f.app, "/api/v1/file/symbols?path=a.c").await;
+    assert_eq!(s, StatusCode::OK, "{outline}");
+    let names: Vec<&str> = outline["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|symbol| symbol["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"alpha"), "{names:?}");
+    assert!(!names.contains(&"global_x"), "{names:?}");
+
+    let (s, with_variables) = get(
+        &f.app,
+        "/api/v1/file/symbols?path=a.c&include_variables=true",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{with_variables}");
+    let names: Vec<&str> = with_variables["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|symbol| symbol["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"global_x"), "{names:?}");
 }
 
 #[tokio::test]

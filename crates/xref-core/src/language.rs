@@ -164,25 +164,104 @@ pub fn detect_with_content(path: &Path, bytes: &[u8]) -> Language {
         .unwrap_or(false);
     if lang == Language::C && is_dot_h {
         // Truncate raw bytes first: slicing a str at an offset inside a
-        // multi-byte character would panic.
+        // multi-byte character would panic. Comments and string literals are
+        // blanked before sniffing: XNU C headers often mention "class " in a
+        // comment, which used to misclassify the whole file as C++.
         let raw = &bytes[..bytes.len().min(64 * 1024)];
-        let text = String::from_utf8_lossy(raw);
-        let sample: &str = text.as_ref();
-        const CPP_MARKERS: &[&str] = &[
-            "class ",
-            "namespace ",
-            "template<",
-            "template <",
-            "public:",
-            "private:",
-            "protected:",
-            "::",
+        let sample = strip_cpp_noise(raw);
+        const CPP_MARKERS: &[&[u8]] = &[
+            b"class ",
+            b"namespace ",
+            b"template<",
+            b"template <",
+            b"public:",
+            b"private:",
+            b"protected:",
+            b"::",
         ];
-        if CPP_MARKERS.iter().any(|m| sample.contains(m)) {
+        if CPP_MARKERS
+            .iter()
+            .any(|marker| sample.windows(marker.len()).any(|window| window == *marker))
+        {
             return Language::Cpp;
         }
     }
     lang
+}
+
+/// Blank `//`, `/* ... */`, string and character literals while preserving
+/// byte length and newlines, for C/C++ header sniffing only.
+fn strip_cpp_noise(bytes: &[u8]) -> Vec<u8> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Code,
+        LineComment,
+        BlockComment,
+        String { quote: u8 },
+    }
+    let mut out = bytes.to_vec();
+    let mut state = State::Code;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        match state {
+            State::Code => {
+                if byte == b'/' && next == Some(b'/') {
+                    state = State::LineComment;
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                    continue;
+                }
+                if byte == b'/' && next == Some(b'*') {
+                    state = State::BlockComment;
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                    continue;
+                }
+                if byte == b'"' || byte == b'\'' {
+                    state = State::String { quote: byte };
+                    out[i] = b' ';
+                }
+            }
+            State::LineComment => {
+                if byte == b'\n' {
+                    state = State::Code;
+                } else {
+                    out[i] = b' ';
+                }
+            }
+            State::BlockComment => {
+                if byte == b'*' && next == Some(b'/') {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                    state = State::Code;
+                    continue;
+                }
+                if byte != b'\n' {
+                    out[i] = b' ';
+                }
+            }
+            State::String { quote } => {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == quote {
+                    state = State::Code;
+                }
+                if byte != b'\n' {
+                    out[i] = b' ';
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Languages whose source text is always UTF-8-ish and worth parsing.
@@ -228,6 +307,21 @@ mod tests {
         assert_eq!(
             detect_with_content(&h, b"namespace n { int x; }\n"),
             Language::Cpp
+        );
+        assert_eq!(
+            detect_with_content(
+                &h,
+                b"/* sfi_class (XXX) and class words in comments */\nint f(void);\n",
+            ),
+            Language::C
+        );
+        assert_eq!(
+            detect_with_content(&h, b"const char *s = \"class X::y\";\n"),
+            Language::C
+        );
+        assert_eq!(
+            detect_with_content(&h, b"// namespace n\nint f(void);\n"),
+            Language::C
         );
         // Non-header paths are unaffected.
         assert_eq!(

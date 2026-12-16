@@ -141,13 +141,18 @@ filter 仍是精确匹配。CLI 和 HTTP 共用同一 evaluator。
 
 ## 4.1 `GET /api/v1/file/symbols`
 
-请求：`path`、`limit?`（默认 500，上限 2000）、`snapshot_id`。`origin` 是
-保留的语义 filter；当前未实现 outline 的 origin 限定，显式传入会返回
-`400 bad_request`，不会静默返回未限定结果。其它未知扩展参数按全局约定忽略。
+请求：`path`、`limit?`（默认 500，上限 2000）、`include_variables?`（默认
+`false`）、`snapshot_id`。`origin` 是保留的语义 filter；当前未实现 outline 的
+origin 限定，显式传入会返回 `400 bad_request`，不会静默返回未限定结果。其它
+未知扩展参数按全局约定忽略。
 
 返回该文件已索引符号的 outline：`symbols[]`（`symbol_id`、`name`、`kind`、
 0-based UTF-16/byte 范围）、`truncated`。按行/列稳定排序；`truncated=true`
 表示超过 limit，不是文件没有更多符号。
+
+outline 面向导航，默认不返回 `kind=variable`：函数体内临时变量会淹没
+函数、类型和宏。需要变量的数据型客户端显式传
+`include_variables=true`；`truncated` 按过滤后的结果计算。
 
 ## 5. `GET /api/v1/xref/spans`
 

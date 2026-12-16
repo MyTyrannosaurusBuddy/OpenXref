@@ -18,6 +18,7 @@ use std::time::Duration;
 use anyhow::Result;
 use axum::{
     extract::{FromRequestParts, Query, State},
+    http::header::{HeaderValue, CACHE_CONTROL},
     http::request::Parts,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -27,8 +28,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
+use tower::ServiceBuilder;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
 
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher, SearcherPool,
@@ -269,7 +272,15 @@ pub fn router_with_workers(
     match static_dir {
         Some(dir) => {
             let index = dir.join("index.html");
-            api.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+            // Hashed assets and index.html must not be served from stale
+            // heuristic browser cache after a deployment.
+            let static_files = ServiceBuilder::new()
+                .layer(SetResponseHeaderLayer::if_not_present(
+                    CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache"),
+                ))
+                .service(ServeDir::new(dir).fallback(ServeFile::new(index)));
+            api.fallback_service(static_files)
         }
         None => api,
     }
@@ -466,6 +477,9 @@ struct V1FileSymbols {
     path: String,
     snapshot_id: Option<String>,
     limit: Option<usize>,
+    /// Outline is for navigation. Variables are hidden by default and can be
+    /// requested explicitly for data-oriented clients.
+    include_variables: Option<bool>,
     /// Reserved semantic filter; currently rejected instead of silently
     /// returning unfiltered outline results.
     origin: Option<String>,
@@ -491,7 +505,11 @@ fn v1_file_symbols_in(searcher: &Searcher, p: V1FileSymbols) -> Result<Json<Valu
         .file_by_path(&p.path)?
         .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
     let limit = p.limit.unwrap_or(500).clamp(1, 2_000);
-    let mut rows = searcher.store().symbols_in_file(meta.id, limit + 1)?;
+    let mut rows = searcher.store().outline_symbols_in_file(
+        meta.id,
+        limit + 1,
+        p.include_variables.unwrap_or(false),
+    )?;
     let truncated = rows.len() > limit;
     rows.truncate(limit);
     let text = String::from_utf8_lossy(&searcher.read_file(&p.path)?).into_owned();

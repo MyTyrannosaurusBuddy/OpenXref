@@ -3687,6 +3687,22 @@ struct C {
 }
 
 #[test]
+fn class_word_in_comment_does_not_make_header_cpp() {
+    let header = "/* sfi_class (XXX) comment mentioning class words */\nstruct thread {\n    struct queue *sched_inheritor_queue;\n};\n";
+    let use_c = "#include \"thread.h\"\nint f(struct thread *t) { return t->sched_inheritor_queue != 0; }\n";
+    let (_root, _idx, s) = indexed(&[("thread.h", header), ("use.c", use_c)]);
+    let meta = s.store().file_by_path("thread.h").unwrap().unwrap();
+    assert_eq!(meta.lang, "c", "comment keyword must not select C++");
+    let symbols = s.store().symbols_in_file(meta.id, 100).unwrap();
+    let field = symbols
+        .iter()
+        .find(|symbol| symbol.name == "sched_inheritor_queue" && symbol.kind == "field")
+        .unwrap_or_else(|| panic!("missing field: {symbols:?}"));
+    let x = s.store().xref_at(meta.id, field.line, field.col).unwrap();
+    assert_eq!(x.status, "resolved", "{x:?}");
+}
+
+#[test]
 fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
