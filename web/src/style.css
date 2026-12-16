@@ -165,9 +165,13 @@ mark {
   min-width: 64px;
 }
 
+:root {
+  --xref-width: 330px;
+}
+
 main {
   display: grid;
-  grid-template-columns: 250px minmax(0, 1fr) 330px;
+  grid-template-columns: 250px minmax(0, 1fr) var(--xref-width);
   min-height: 0;
   height: calc(100vh - 48px);
   overflow: hidden;
@@ -187,11 +191,12 @@ aside {
 
 #xref {
   /* Keep the cross-reference panel in the viewport while the code scroller
-     moves independently. The grid still reserves the same right column. */
+     moves independently. The grid reserves the same variable width, so a
+     resize moves the viewer and its floating outline together. */
   position: fixed;
   top: 48px;
   right: 0;
-  width: 330px;
+  width: var(--xref-width);
   height: calc(100vh - 48px);
   overflow: auto;
   z-index: 20;
@@ -199,6 +204,38 @@ aside {
   padding: 10px;
   background: var(--panel);
   box-shadow: -8px 0 20px rgba(0, 0, 0, 0.18);
+}
+
+#xref-resizer {
+  position: fixed;
+  top: 48px;
+  bottom: 0;
+  right: var(--xref-width);
+  width: 7px;
+  z-index: 21;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+}
+
+#xref-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 1px;
+  background: transparent;
+}
+
+#xref-resizer:hover::after,
+#xref-resizer.dragging::after {
+  background: var(--accent);
+}
+
+body.xref-resizing {
+  cursor: col-resize;
+  user-select: none;
 }
 
 #viewer {

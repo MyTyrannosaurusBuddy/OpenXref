@@ -1648,6 +1648,34 @@ test('a definition click lists header declarations and source definitions', asyn
   await expect(page.locator('.hit').first()).toBeVisible()
 })
 
+test('the cross-reference panel can be widened and the outline follows', async ({ page }) => {
+  await installMocks(page)
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#xref')).toContainText('RESOLVED')
+  await expect(page.locator('#outline')).toBeVisible()
+  const panelBefore = await page.locator('#xref').boundingBox()
+  const outlineBefore = await page.locator('#outline').boundingBox()
+  const handle = await page.locator('#xref-resizer').boundingBox()
+  if (!panelBefore || !outlineBefore || !handle) throw new Error('missing layout boxes')
+  await page.mouse.move(handle.x + 3, handle.y + 120)
+  await page.mouse.down()
+  await page.mouse.move(handle.x - 160, handle.y + 120, { steps: 6 })
+  await page.mouse.up()
+  await expect
+    .poll(async () => (await page.locator('#xref').boundingBox())?.width ?? 0)
+    .toBeGreaterThan(panelBefore.width + 120)
+  const panelAfter = await page.locator('#xref').boundingBox()
+  const outlineAfter = await page.locator('#outline').boundingBox()
+  if (!panelAfter || !outlineAfter) throw new Error('missing resized layout boxes')
+  expect(outlineAfter.x).toBeLessThan(outlineBefore.x - 100)
+  expect(panelAfter.width).toBeLessThanOrEqual(761)
+  await page.locator('#xref-resizer').dblclick()
+  await expect
+    .poll(async () => (await page.locator('#xref').boundingBox())?.width ?? 0)
+    .toBeLessThan(360)
+})
+
 test('filebar shows candidate-list truncation without hover', async ({ page }) => {
   const spans = structuredClone(defaultSpans) as typeof defaultSpans & {
     spans: Array<(typeof defaultSpans.spans)[number] & { candidates_truncated?: boolean }>

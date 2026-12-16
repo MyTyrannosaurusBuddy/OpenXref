@@ -417,6 +417,88 @@ const outlineEl = document.getElementById('outline') as HTMLDetailsElement
 const outlineListEl = document.getElementById('outline-list') as HTMLDivElement
 const welcomeEl = document.getElementById('welcome') as HTMLDivElement
 const xrefEl = document.getElementById('xref') as HTMLElement
+const xrefResizerEl = document.getElementById('xref-resizer') as HTMLElement | null
+
+const XREF_WIDTH_DEFAULT = 330
+const XREF_WIDTH_MIN = 280
+const xrefWidthKey = 'openxref.xrefWidth'
+
+function clampXrefWidth(width: number): number {
+  // Leave room for the file tree and a usable editor. The maximum is capped
+  // rather than based on the current viewer width so persistence and window
+  // resizes remain predictable.
+  return Math.round(
+    Math.max(XREF_WIDTH_MIN, Math.min(760, window.innerWidth - 520, width)),
+  )
+}
+
+function applyXrefWidth(width: number, persist: boolean) {
+  const clamped = clampXrefWidth(width)
+  document.documentElement.style.setProperty('--xref-width', `${clamped}px`)
+  if (persist) {
+    try {
+      localStorage.setItem(xrefWidthKey, String(clamped))
+    } catch {
+      // Storage can be unavailable in hardened/private contexts.
+    }
+  }
+}
+
+const storedXrefWidth = Number.parseInt(
+  (() => {
+    try {
+      return localStorage.getItem(xrefWidthKey) ?? ''
+    } catch {
+      return ''
+    }
+  })(),
+  10,
+)
+if (Number.isFinite(storedXrefWidth) && storedXrefWidth > 0) {
+  applyXrefWidth(storedXrefWidth, false)
+}
+
+if (xrefResizerEl) {
+  let dragging = false
+  let startX = 0
+  let startWidth = 0
+
+  const finish = () => {
+    if (!dragging) return
+    dragging = false
+    xrefResizerEl.classList.remove('dragging')
+    document.body.classList.remove('xref-resizing')
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', finish)
+    window.removeEventListener('pointercancel', finish)
+    applyXrefWidth(xrefEl.getBoundingClientRect().width, true)
+  }
+  const move = (event: PointerEvent) => {
+    if (!dragging) return
+    // The handle is on the left edge: dragging left widens the panel.
+    applyXrefWidth(startWidth + startX - event.clientX, false)
+  }
+
+  xrefResizerEl.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return
+    event.preventDefault()
+    dragging = true
+    startX = event.clientX
+    startWidth = xrefEl.getBoundingClientRect().width
+    xrefResizerEl.setPointerCapture(event.pointerId)
+    xrefResizerEl.classList.add('dragging')
+    document.body.classList.add('xref-resizing')
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', finish)
+    window.addEventListener('pointercancel', finish)
+  })
+  xrefResizerEl.addEventListener('dblclick', () => {
+    applyXrefWidth(XREF_WIDTH_DEFAULT, true)
+  })
+  window.addEventListener('resize', () => {
+    applyXrefWidth(xrefEl.getBoundingClientRect().width, false)
+  })
+}
 
 let snapshotId = ''
 let currentPath: string | null = null
