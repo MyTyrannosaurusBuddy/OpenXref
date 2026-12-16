@@ -97,6 +97,20 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             if declarator.is_none() && tag_type {
                 continue;
             }
+            // A standalone decorator after a complete method
+            // (`virtual int f(int) APPLE_KEXT_OVERRIDE;`) is parsed as a bare
+            // field_declaration. It is not a member type. A bare name after a
+            // macro-shaped declaration (`... XNU_PTRAUTH_SIGNED_PTR(...)
+            // itk_settable_self;`) is the real field and stays.
+            if declarator.is_none() && matches!(lang, Language::C | Language::Cpp) {
+                let previous = node.prev_sibling();
+                if previous.is_some_and(|previous| {
+                    previous.kind() == "field_declaration"
+                        && declared_method(previous, source).is_some()
+                }) {
+                    continue;
+                }
+            }
             // Truncated macro decorators end at the closing parenthesis. The
             // nested/next node owns the real declarator; publishing the macro
             // name as a Field would be noise. Real member functions with a
@@ -2007,6 +2021,27 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
             members
                 .iter()
                 .map(|symbol| &symbol.name)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn standalone_override_macro_is_not_a_field() {
+        let src = b"#define APPLE_KEXT_OVERRIDE\nclass S {\n  virtual int matchLocation(int client) APPLE_KEXT_OVERRIDE;\n};\n";
+        let pf = parse_file(Language::Cpp, src);
+        assert!(pf
+            .symbols
+            .iter()
+            .any(|symbol| symbol.kind == SymbolKind::Function && symbol.name == "matchLocation"));
+        assert!(
+            !pf.symbols
+                .iter()
+                .any(|symbol| symbol.kind == SymbolKind::Field
+                    && symbol.name == "APPLE_KEXT_OVERRIDE"),
+            "standalone override macro must not be a Field: {:?}",
+            pf.symbols
+                .iter()
+                .map(|symbol| (&symbol.kind, &symbol.name))
                 .collect::<Vec<_>>()
         );
     }
