@@ -12,6 +12,9 @@ use crate::parsed::{Include, ParsedFile, ParsedRef, ParsedSymbol, Pos};
 
 /// Parse one file. Returns an empty result for unsupported languages.
 pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
+    if lang == Language::Mig {
+        return crate::mig::parse(source);
+    }
     let mut out = ParsedFile {
         lang: Some(lang),
         ..Default::default()

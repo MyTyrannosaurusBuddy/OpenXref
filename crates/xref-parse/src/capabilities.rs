@@ -91,6 +91,12 @@ pub fn language_capabilities() -> Vec<LanguageCapability> {
             "tree-sitter TSX grammar; JSX is valid, angle-bracket type assertions are not; `lang:tsx` is exact",
         ),
         cap(Language::Rust, &["rs"], true, "tree-sitter Rust"),
+        cap(
+            Language::Mig,
+            &["defs"],
+            false,
+            "MIG interface definitions; routine/simpleroutine entry points are indexed",
+        ),
         text_only(Language::Go, &["go"], "detected for L0 only; no Go grammar"),
         text_only(
             Language::Shell,
@@ -242,6 +248,7 @@ mod tests {
             "typescript",
             "tsx",
             "rust",
+            "mig",
             "go",
             "shell",
             "make",

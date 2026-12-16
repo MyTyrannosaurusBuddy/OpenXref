@@ -3,6 +3,7 @@
 
 pub mod capabilities;
 pub mod langs;
+pub mod mig;
 pub mod parsed;
 pub mod ts;
 

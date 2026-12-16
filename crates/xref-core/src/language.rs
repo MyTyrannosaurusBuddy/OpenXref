@@ -18,6 +18,7 @@ pub enum Language {
     Tsx,
     Rust,
     Go,
+    Mig,
     Shell,
     Make,
     Blueprint,
@@ -41,6 +42,7 @@ impl Language {
             Language::Tsx => "tsx",
             Language::Rust => "rust",
             Language::Go => "go",
+            Language::Mig => "mig",
             Language::Shell => "shell",
             Language::Make => "make",
             Language::Blueprint => "blueprint",
@@ -63,6 +65,7 @@ impl Language {
             "tsx" => Language::Tsx,
             "rust" | "rs" => Language::Rust,
             "go" => Language::Go,
+            "mig" | "defs" => Language::Mig,
             "shell" | "sh" | "bash" => Language::Shell,
             "make" => Language::Make,
             "blueprint" | "bp" => Language::Blueprint,
@@ -88,6 +91,7 @@ impl Language {
                 | Language::TypeScript
                 | Language::Tsx
                 | Language::Rust
+                | Language::Mig
         )
     }
 }
@@ -136,6 +140,7 @@ pub fn detect(path: &Path) -> Language {
         "tsx" => Language::Tsx,
         "rs" => Language::Rust,
         "go" => Language::Go,
+        "defs" => Language::Mig,
         "sh" | "bash" | "zsh" | "fish" => Language::Shell,
         "mk" => Language::Make,
         "bp" => Language::Blueprint,
@@ -252,6 +257,16 @@ mod tests {
     }
 
     #[test]
+    fn mig_defs_is_detected_and_parsed() {
+        assert_eq!(
+            detect(Path::new("osfmk/UserNotification/UNDReply.defs")),
+            Language::Mig
+        );
+        assert!(Language::Mig.is_parsed());
+        assert_eq!(Language::from_name("mig"), Some(Language::Mig));
+    }
+
+    #[test]
     fn roundtrips_names() {
         for lang in [
             Language::C,
@@ -259,6 +274,7 @@ mod tests {
             Language::Java,
             Language::Kotlin,
             Language::Python,
+            Language::Mig,
         ] {
             assert_eq!(Language::from_name(lang.name()), Some(lang));
         }

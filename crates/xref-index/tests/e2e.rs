@@ -3376,6 +3376,102 @@ struct T {
 }
 
 #[test]
+fn decorated_member_fields_incremental_matches_fresh() {
+    let root = tempfile::tempdir().unwrap();
+    let inc = tempfile::tempdir().unwrap();
+    let full = tempfile::tempdir().unwrap();
+    let source_v1 = r#"
+#define XNU_PTRAUTH_SIGNED_PTR(x)
+#define CONFIG_CSR 1
+struct ipc_port { int value; };
+struct exception_action { int value; };
+struct task {
+#if CONFIG_CSR
+    struct ipc_port * XNU_PTRAUTH_SIGNED_PTR("task.itk_settable_self") itk_settable_self;
+#endif
+    struct exception_action exc_actions[2];
+};
+"#;
+    let source_v2 = r#"
+#define XNU_PTRAUTH_SIGNED_PTR(x)
+#define CONFIG_CSR 1
+struct ipc_port { int value; };
+struct exception_action { int value; };
+struct task {
+#if CONFIG_CSR
+    struct ipc_port * XNU_PTRAUTH_SIGNED_PTR("task.itk_settable_self") itk_settable_self;
+    struct ipc_port * XNU_PTRAUTH_SIGNED_PTR("task.itk_second") itk_second;
+#endif
+    struct exception_action exc_actions[2];
+};
+"#;
+    write(root.path(), "task.c", source_v1);
+    build_index(&IndexOptions::new(root.path(), inc.path())).unwrap();
+    build_index(&IndexOptions::new(root.path(), full.path())).unwrap();
+    let dump = |index: &Path| {
+        let s = Searcher::open(root.path(), index).unwrap();
+        let conn = s.store().conn();
+        let rows: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT name, kind FROM symbols WHERE kind IN ('field','struct') ORDER BY name, kind",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        rows
+    };
+    assert_eq!(dump(inc.path()), dump(full.path()));
+
+    write(root.path(), "task.c", source_v2);
+    build_index(&IndexOptions::new(root.path(), inc.path())).unwrap();
+    build_index(&IndexOptions::new(root.path(), full.path())).unwrap();
+    let incremental = dump(inc.path());
+    assert_eq!(incremental, dump(full.path()));
+    for expected in ["itk_settable_self", "itk_second", "exc_actions", "task"] {
+        assert!(
+            incremental.iter().any(|(name, _)| name == expected),
+            "missing {expected}: {incremental:?}"
+        );
+    }
+}
+
+#[test]
+fn mig_defs_routine_resolves_c_callers() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "UNDReply.defs",
+        "subsystem UNDReply 6200;\nsimpleroutine UNDAlertCompletedWithResult_rpc(\n    reply: UNDReplyRef;\n    in result: int);\n",
+    );
+    write(
+        root.path(),
+        "caller.c",
+        "int call(void) { return UNDAlertCompletedWithResult_rpc(); }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let defs_meta = s.store().file_by_path("UNDReply.defs").unwrap().unwrap();
+    assert_eq!(defs_meta.lang, "mig");
+    let defs_symbols = s.store().symbols_in_file(defs_meta.id, 100).unwrap();
+    let routine = defs_symbols
+        .iter()
+        .find(|symbol| symbol.name == "UNDAlertCompletedWithResult_rpc")
+        .expect("MIG routine symbol");
+    assert_eq!(routine.kind, "function");
+    assert_eq!(routine.line, 2);
+
+    let (caller_id, line, col) = ref_pos(&s, "caller.c", "UNDAlertCompletedWithResult_rpc");
+    let x = s.store().xref_at(caller_id, line, col).unwrap();
+    assert_eq!(x.status, "resolved");
+    let target = x.targets[0].location.as_ref().unwrap();
+    assert_eq!(target.path, "UNDReply.defs");
+    assert_eq!(x.targets[0].kind, "function");
+}
+
+#[test]
 fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
