@@ -1536,6 +1536,33 @@ fn v1_workspace_in(searcher: &Searcher, p: V1Workspace) -> Result<Json<Value>, A
             })
         })
         .collect();
+    let source_revision = match searcher.source_revision_metadata() {
+        Some(v)
+            if v.get("schema_version").and_then(Value::as_u64) == Some(1)
+                && v.get("kind").and_then(Value::as_str).is_some()
+                && v.get("status").and_then(Value::as_str).is_some() =>
+        {
+            v.clone()
+        }
+        Some(_) => json!({
+            "schema_version": 1,
+            "kind": "unknown",
+            "status": "unknown",
+            "commit": null,
+            "observed_head": null,
+            "dirty": null,
+            "reason": "generation manifest has an unsupported source_revision block",
+        }),
+        None => json!({
+            "schema_version": 1,
+            "kind": "unknown",
+            "status": "unknown",
+            "commit": null,
+            "observed_head": null,
+            "dirty": null,
+            "reason": "legacy generation manifest has no source_revision provenance; rebuild to capture it",
+        }),
+    };
     let build = xref_index::build_info();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
@@ -1543,10 +1570,7 @@ fn v1_workspace_in(searcher: &Searcher, p: V1Workspace) -> Result<Json<Value>, A
         "repositories": repositories,
         // These are different identities: the builder commit is the tool, not
         // the corpus revision.
-        "source_revision": {
-            "status": "unknown",
-            "reason": "per-repository commits and dirty state are not captured yet",
-        },
+        "source_revision": source_revision,
         "runtime_build": {
             "version": build.version,
             "commit": build.commit,

@@ -7,6 +7,7 @@ pub mod repo;
 pub mod resolver;
 pub mod search;
 pub mod segments;
+mod source;
 pub mod store;
 
 pub use pipeline::{build_index, IndexOptions, IndexReport};

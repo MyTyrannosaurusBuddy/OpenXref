@@ -112,6 +112,8 @@ struct FileInput {
     mtime: i64,
     is_ascii: bool,
     hash: String,
+    /// Git blob object id of the same captured bytes (provenance only).
+    git_blob_sha1: String,
     content_pack: String,
     content_offset: u64,
     content_length: u64,
@@ -138,6 +140,8 @@ pub(crate) struct CapturedTree {
     parse_chunk: usize,
     ref_batch: usize,
     parent: Option<ParentState>,
+    /// Capture-time source provenance stored in this generation's manifest.
+    source_revision: serde_json::Value,
     started: Instant,
 }
 
@@ -253,7 +257,27 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     let (gen_id, gen_dir) = create_generation_dir(&opts.out_dir)?;
 
     // 2. Capture each file exactly once into the immutable content pack.
+    //    Observe Git state around the capture; the output directory is
+    //    ignored when it lives inside the source root (e.g. `.xref`).
     let content_name = "content.bin";
+    let ignore_prefix = {
+        let root_c = root.canonicalize().ok();
+        let out_c = opts.out_dir.canonicalize().ok();
+        match (root_c, out_c) {
+            (Some(root_c), Some(out_c)) if out_c != root_c => out_c
+                .strip_prefix(&root_c)
+                .ok()
+                .map(|p| {
+                    p.to_string_lossy()
+                        .replace('\\', "/")
+                        .trim_matches('/')
+                        .to_string()
+                })
+                .filter(|p| !p.is_empty()),
+            _ => None,
+        }
+    };
+    let source_before = crate::source::observe(&root, true, ignore_prefix.as_deref());
     let t_capture = Instant::now();
     let (inputs, written_bytes) = capture_files(
         &root,
@@ -268,6 +292,17 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     if inputs.is_empty() {
         anyhow::bail!("no indexable files under {}", root.display());
     }
+    let source_after = crate::source::observe(&root, false, ignore_prefix.as_deref());
+    let source_files: Vec<crate::source::CapturedSourceFile> = inputs
+        .iter()
+        .map(|input| crate::source::CapturedSourceFile {
+            path: input.rel.clone(),
+            blake3: input.hash.clone(),
+            git_blob_sha1: input.git_blob_sha1.clone(),
+        })
+        .collect();
+    let source_revision =
+        crate::source::build_source_revision(&source_before, &source_after, &source_files);
     Ok(CapturedTree {
         root,
         out_dir: opts.out_dir.clone(),
@@ -280,6 +315,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         parse_chunk: opts.parse_chunk,
         ref_batch: opts.ref_batch,
         parent,
+        source_revision,
         started,
     })
 }
@@ -298,6 +334,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         parse_chunk,
         ref_batch,
         parent,
+        source_revision,
         started,
     } = tree;
     // True no-op: identical inputs and semantic versions. Nothing is parsed,
@@ -946,6 +983,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         "files": files,
         "symbols": symbols,
         "refs": refs,
+        "source_revision": source_revision,
         "segments": segment_list,
         "doc_states": doc_states.values().collect::<Vec<_>>(),
         "content": {
@@ -1043,6 +1081,7 @@ fn capture_files(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
+        let git_blob_sha1 = crate::source::git_blob_sha1(&bytes);
         inputs.push(FileInput {
             lang: xref_core::language::detect_with_content(Path::new(&rel), &bytes),
             repo: crate::repo::project_for(&projects, &rel).map(|s| s.to_string()),
@@ -1054,6 +1093,7 @@ fn capture_files(
             size: bytes.len() as u64,
             mtime,
             is_ascii: bytes.is_ascii(),
+            git_blob_sha1,
             content_pack,
             content_offset,
             content_length,

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -128,6 +129,10 @@ async fn workspace_reports_repository_identity_without_faking_revisions() {
         .any(|r| r["name"] == "platform/b" && r["files"] == 1));
     assert!(repos.iter().all(|r| r["revision"] == "unknown"));
     assert_eq!(v["source_revision"]["status"], "unknown");
+    assert_eq!(v["source_revision"]["kind"], "directory");
+    assert!(v["source_revision"]["commit"].is_null());
+    assert!(v["source_revision"]["observed_head"].is_null());
+    assert!(v["source_revision"]["dirty"].is_null());
     assert!(v["runtime_build"]["commit"].is_string());
 
     let (s, mismatch) = get(
@@ -137,6 +142,172 @@ async fn workspace_reports_repository_identity_without_faking_revisions() {
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{mismatch}");
     assert_eq!(mismatch["code"], "snapshot_mismatch");
+}
+
+fn git_in(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("git {args:?} failed to start: {e}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_git_repo(root: &Path) -> String {
+    git_in(root, &["init", "-q"]);
+    git_in(root, &["config", "user.email", "openxref-test@example.com"]);
+    git_in(root, &["config", "user.name", "OpenXref Test"]);
+    git_in(root, &["config", "core.autocrlf", "false"]);
+    git_in(root, &["config", "commit.gpgsign", "false"]);
+    git_in(root, &["add", "."]);
+    git_in(root, &["commit", "-q", "-m", "initial"]);
+    git_in(root, &["rev-parse", "HEAD"])
+}
+
+fn app_for(index: &Path) -> (axum::Router, String) {
+    let pool = SearcherPool::open(index, 4).unwrap();
+    let snapshot = pool.snapshot_id().to_string();
+    let app = xref_server::router_with_workers(pool, None, 4, Vec::new());
+    (app, snapshot)
+}
+
+#[tokio::test]
+async fn workspace_reports_clean_git_provenance_immutably_and_legacy_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 1; }\n");
+    let commit_a = init_git_repo(root.path());
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (app, snapshot) = app_for(idx.path());
+
+    let (s, v) = get(&app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["snapshot_id"], snapshot);
+    assert_eq!(v["source_revision"]["schema_version"], 1);
+    assert_eq!(v["source_revision"]["kind"], "git");
+    assert_eq!(v["source_revision"]["status"], "clean");
+    assert_eq!(v["source_revision"]["commit"], commit_a.as_str());
+    assert_eq!(v["source_revision"]["observed_head"], commit_a.as_str());
+    assert_eq!(v["source_revision"]["dirty"], false);
+    assert_eq!(v["source_revision"]["capture"]["matched_head_blobs"], 1);
+    assert!(v["source_revision"]["capture"]["source_fingerprint"].is_string());
+
+    let (s, pinned) = get(&app, &format!("/api/v1/workspace?snapshot_id={snapshot}")).await;
+    assert_eq!(s, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["source_revision"]["commit"], commit_a.as_str());
+
+    // Switching HEAD after the index/server loaded must not change the old
+    // snapshot's provenance.
+    write(root.path(), "a.c", "int a(void) { return 2; }\n");
+    git_in(root.path(), &["add", "."]);
+    git_in(root.path(), &["commit", "-q", "-m", "second"]);
+    let commit_b = git_in(root.path(), &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+    let (s, old) = get(&app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{old}");
+    assert_eq!(old["snapshot_id"], snapshot);
+    assert_eq!(old["source_revision"]["commit"], commit_a.as_str());
+
+    // Legacy generation manifest without source_revision: readable, explicit
+    // unknown, never substitutes builder SHA or live HEAD.
+    let manifest_path = idx
+        .path()
+        .join("generations")
+        .join(&snapshot)
+        .join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.as_object_mut().unwrap().remove("source_revision");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let (legacy_app, legacy_snapshot) = app_for(idx.path());
+    assert_eq!(legacy_snapshot, snapshot);
+    let (s, legacy) = get(&legacy_app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{legacy}");
+    assert_eq!(legacy["source_revision"]["status"], "unknown");
+    assert_eq!(legacy["source_revision"]["kind"], "unknown");
+    assert!(legacy["source_revision"]["commit"].is_null());
+    assert!(legacy["source_revision"]["observed_head"].is_null());
+    assert!(legacy["source_revision"]["dirty"].is_null());
+    assert!(legacy["source_revision"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("legacy"));
+
+    // Unsupported/future source_revision block also degrades to unknown.
+    manifest["source_revision"] = serde_json::json!({ "schema_version": 99 });
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let (bad_app, _) = app_for(idx.path());
+    let (s, bad) = get(&bad_app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{bad}");
+    assert_eq!(bad["source_revision"]["status"], "unknown");
+    assert!(bad["source_revision"]["commit"].is_null());
+    assert!(bad["source_revision"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported"));
+}
+
+#[tokio::test]
+async fn workspace_reports_dirty_git_provenance_with_untracked_capture() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "tracked.c",
+        "int tracked(void) { return 0; }\n",
+    );
+    let head = init_git_repo(root.path());
+    write(
+        root.path(),
+        "tracked.c",
+        "int tracked(void) { return 1; }\n",
+    );
+    write(
+        root.path(),
+        "untracked.c",
+        "int untracked_fn(void) { return 7; }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (app, snapshot) = app_for(idx.path());
+
+    let (s, v) = get(&app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["snapshot_id"], snapshot);
+    assert_eq!(v["source_revision"]["status"], "dirty");
+    assert_eq!(v["source_revision"]["kind"], "git");
+    assert!(v["source_revision"]["commit"].is_null());
+    assert_eq!(v["source_revision"]["observed_head"], head.as_str());
+    assert_eq!(v["source_revision"]["dirty"], true);
+    assert_eq!(
+        v["source_revision"]["capture"]["untracked_in_index"][0],
+        "untracked.c"
+    );
+    assert_eq!(
+        v["source_revision"]["capture"]["modified_in_index"][0],
+        "tracked.c"
+    );
+
+    // The untracked file really entered the index and is served from the
+    // immutable snapshot.
+    let (s, file) = get(&app, "/api/v1/file?path=untracked.c").await;
+    assert_eq!(s, StatusCode::OK, "{file}");
+    assert!(file["lines"][0].as_str().unwrap().contains("untracked_fn"));
+
+    let (s, pinned) = get(&app, &format!("/api/v1/workspace?snapshot_id={snapshot}")).await;
+    assert_eq!(s, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["source_revision"]["status"], "dirty");
 }
 
 #[tokio::test]

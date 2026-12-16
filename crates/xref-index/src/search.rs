@@ -50,6 +50,8 @@ pub struct SnapshotData {
     generation: String,
     sqlite_path: std::path::PathBuf,
     import: Option<serde_json::Value>,
+    /// Immutable capture-time source revision provenance from the manifest.
+    source_revision: Option<serde_json::Value>,
 }
 
 pub struct Searcher {
@@ -308,6 +310,10 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
         generation: current.trim().to_string(),
         sqlite_path: gen_dir.join("index.sqlite"),
         import: manifest.get("import").cloned().filter(|v| !v.is_null()),
+        source_revision: manifest
+            .get("source_revision")
+            .cloned()
+            .filter(|v| !v.is_null()),
     }))
 }
 
@@ -328,6 +334,12 @@ impl Searcher {
     /// Manifest import metadata (origin, documents, skipped, trusted_exact).
     pub fn import_metadata(&self) -> Option<&serde_json::Value> {
         self.snapshot.import.as_ref()
+    }
+
+    /// Capture-time source revision provenance recorded in this generation's
+    /// immutable manifest. Legacy manifests return `None`.
+    pub fn source_revision_metadata(&self) -> Option<&serde_json::Value> {
+        self.snapshot.source_revision.as_ref()
     }
 
     pub fn file_count(&self) -> usize {

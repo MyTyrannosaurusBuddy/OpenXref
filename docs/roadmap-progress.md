@@ -7,7 +7,7 @@ slices.
 | Issue | Theme | State | Next concrete slice |
 |---|---|---|---|
 | #32 | Reproducible scale/quality/latency benchmarks | Extractor delta shipped | Fixed XNU extractor 18→19 diff + candidate/confirmed split + deterministic tool; next historical baseline/1M and broader benchmark matrix |
-| #33 | Workspace/repository/revision identity | First slice shipped | `/api/v1/workspace` exposes repo names/file counts; next: actual commit/dirty or explicit unknown per repo |
+| #33 | Workspace/repository/revision identity | Single-repo provenance slice shipped | `/api/v1/workspace` shows capture-time immutable Git clean/dirty/unknown provenance (legacy manifests degrade to unknown); next: AOSP multi-repo/mount, repo filters and history |
 | #34 | Retained immutable snapshots | First slice shipped | `/api/v1/snapshots` lists generations/current/loaded; next explicit retained selection + GC dry-run |
 | #35 | Resumable bounded search/refs | Partial | Default-view refs keyset postings shipped; next per-origin postings, full-text/symbol/file continuation and completion/count contract |
 | #36 | Admission, budgets, latency isolation | Second slice shipped | Refs row/target/byte budgets, strict HTTP limits, include/span separate cuts and page-boundary defer; next cancellation and true readiness |

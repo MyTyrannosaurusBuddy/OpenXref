@@ -58,20 +58,45 @@ origin 都完整；`overloaded=true` 说明当前活跃 job 已达到 worker 上
 
 ## 2.2 `GET /api/v1/workspace`
 
-返回当前快照的 workspace/repository 第一层身份：
+返回当前加载快照的 workspace/repository 第一层身份与**索引时捕获的不可变源码
+provenance**：
 
 - `snapshot_id`、`generation`
 - `repositories[]`：`.repo/manifest.xml` 中的项目名 `name`、文件数 `files`，
-  以及当前明确为 `revision: "unknown"` 的占位
-- `source_revision`：当前为 `status=unknown`，因为还没有捕获实际
-  per-repository commit/dirty 身份
+  以及当前明确为 `revision: "unknown"` 的占位；没有 `.repo` manifest 的普通
+  checkout 返回空数组
+- `source_revision`：保存在该 generation 的 `manifest.json` 中的捕获期区块，
+  只读返回，不会读取 live worktree/Git HEAD：
+  - `schema_version`: `1`
+  - `kind`: `"git"`（根目录本身是普通单仓 worktree 根）或
+    `"directory"`（非 Git 目录）；旧 manifest 无该字段时为 `"unknown"`
+  - `status`: `"clean"`、`"dirty"` 或 `"unknown"`
+  - `commit`: 完整 Git commit id，**仅当** `status="clean"` 且捕获内容已验证
+    与 HEAD tree blob 一致、捕获前后 HEAD 与 `git status` 均未变化且一致时为
+    非 null；`dirty`、`unknown` 时一律为 `null`
+  - `observed_head`: 捕获时观测到的 HEAD（只是观测值，**不是** 精确 commit
+    证明）；HEAD 在捕获中变化或非 Git/旧 manifest 时为 `null`
+  - `dirty`: `true`/`false`/`null`
+  - `reason`: 人类可读的原因说明（例如 worktree dirty、未跟踪文件进入索引、
+    捕获中变化、缺少 HEAD/tree 或旧 manifest）
+  - `capture`: 捕获摘要，包含 `captured_files`、`matched_head_blobs`,
+    `modified_in_index_count`/`modified_in_index`,
+    `untracked_in_index_count`/`untracked_in_index`（进入索引的未跟踪文件），
+    `worktree_dirty_count`/`worktree_dirty_sample`、
+    `head_before`/`head_after`、`head_changed_during_capture`、
+    `worktree_changed_during_capture`、`source_fingerprint`
+- 旧 generation manifest 缺 `source_revision` 时仍可读：返回
+  `kind=unknown`、`status=unknown`、`commit=null`、`observed_head=null`、
+  `dirty=null` 和 legacy reason；不支持的 `schema_version` 同样降级为
+  `unknown`，不把 builder SHA 或运行中的 live HEAD 冒充源码 revision
 - `runtime_build`：OpenXref 运行 binary 的版本/commit/format，**不是**语料
   revision，也不是索引 builder 身份
 
-请求可带 `snapshot_id`；不匹配返回 `409 snapshot_mismatch`，与其它快照 API
-一致。没有 `.repo` manifest 的普通 checkout 返回空数组；旧索引同样返回空
-数组和 unknown，不伪造 commit。该 API 是 #33 的第一切片，后续会替换 unknown
-为实际仓库身份。
+当前 `source_revision` 只覆盖普通单仓根目录与非 Git 目录；AOSP `.repo` 多仓、
+嵌套/mount、repo filter 和历史导航尚未实现。`repositories[]` 里的 `revision`
+仍保持 `"unknown"`。请求可带 `snapshot_id`；不匹配返回
+`409 snapshot_mismatch`，与其它快照 API 一致。更详细的抓取与证明规则见
+`docs/source-provenance.md`。
 
 ## 2.3 `GET /api/v1/snapshots`
 

@@ -84,6 +84,17 @@ generation to materialize postings instead of silently claiming a no-op. After
 that, unchanged runs fast-path again. This does not change `INDEX_FORMAT` and
 does not rewrite the old generation.
 
+## Source revision provenance manifest block
+
+New generations add an optional `source_revision` object to
+`generations/<gen>/manifest.json` (see `docs/source-provenance.md`). This is an
+additive manifest field: `INDEX_FORMAT` stays 21, old binaries can ignore the
+unknown JSON key, and new binaries still load old generations whose manifest
+lacks the field. `/api/v1/workspace` reports a legacy/unknown block for those
+old generations instead of failing or fabricating a commit. Existing
+generations are never rewritten in place; switching git HEAD after indexing
+does not change a loaded or retained generation's provenance.
+
 ## Upgrade procedure
 
 1. Build or download the binary and matching web bundle.
