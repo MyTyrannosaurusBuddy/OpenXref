@@ -21,7 +21,7 @@ slices.
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
 | #46 | CI/releases/compatibility gates | Partial | Three-OS package/install dry-run green; next tagged GitHub Release and transitive notices |
-| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 35 keeps explicit declarators, function-like macro fields, macro-stub functions, comment-bearing methods and all prior slices; next Review acceptance and seven-attribute-field parser limit |
+| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 36 keeps explicit declarators, function-like macro fields, macro-stub functions, comment-bearing methods and all prior slices; next Review acceptance and seven-attribute-field parser limit |
 
 ## Delivered first slices
 
@@ -486,7 +486,7 @@ preview and keyboard navigation.
   `ip6_un1`, `itk_settable_self`, `bpfp_header`. Data:
   `docs/data/extractor-diff-20-21.json`. No old total was targeted.
 
-### #52 extractor 21→35 correction (binary `64150c5`)
+### #52 extractor 21→36 correction (binary `ec8aacd`)
 
 Review found that the extractor-21 guard still dropped legal members:
 
@@ -506,7 +506,7 @@ uint8_t * __counted_by(len) data;
 - A trailing `ERROR` identifier after a macro declarator is recovered as the
   real field (`__counted_by(len) data` keeps `data`, not the macro name).
   The field does not inherit the macro argument list as `params`.
-- Extractor bumped 21→35 while iterating. Intermediate extractor 23/25
+- Extractor bumped 21→36 while iterating. Intermediate extractor 23/25
   snapshots were superseded and are not claimed as correct.
 - Extractor 28 also follows parenthesized declarators, so function-pointer
   members and aliases get their real name instead of the return type:
@@ -552,8 +552,15 @@ uint8_t * __counted_by(len) data;
   (`tcp_add_fsw_flow`, `tcp_del_fsw_flow`). Comments inside a parameter list
   no longer hide a method (`void f(int /* arg */) CONST;`,
   `task_find_region_details`).
-- Final same-corpus `21→35` diff (`gen-1797388305216` →
-  `gen-1797401593492`, MIG unchanged): symbols 405,479→406,399, locations
+- Extractor 36 makes function-like macro evidence position- and branch-aware:
+  a macro definition is only a decorator when it is before the declaration,
+  not invalidated by a visible `#undef`, and in the same `#if`/`#else`
+  branch. `#define f(...)` + `#undef f` before `void f(int) CONST;`, or a
+  `#ifdef STUBS` stub in the opposite branch, keep `f` as
+  Function/declaration `(int)` and do not create a `CONST` Field. Totals
+  unchanged versus 35 across XNU.
+- Final same-corpus `21→36` diff (`gen-1797388305216` →
+  `gen-1797402543319`, MIG unchanged): symbols 405,479→406,399, locations
   488,316→489,297, refs 2,202,698→2,201,715. Removed identities: 1,256
   fields, 36 functions, 217 aliases, 54 variables; added: 937 fields, 582
   functions, 607 aliases, 357 variables. Most churn is the wrong-name
@@ -576,11 +583,11 @@ uint8_t * __counted_by(len) data;
   field. Extractor 32/33 removed 118 such method decorators; 7 remain where
   the previous method has only unnamed class-type parameters and the AST
   cannot prove it is a signature. `XNU_PTRAUTH_SIGNED_PTR` no longer does.
-- Deployed: binary `64150c5`, web `0a1c51a`, index
-  `gen-1797401593492`, extractor 35, format 21. The long-running server had
+- Deployed: binary `ec8aacd`, web `0a1c51a`, index
+  `gen-1797402543319`, extractor 36, format 21. The long-running server had
   to be restarted after every reindex; before that it served the pinned
   previous snapshot. `deploy/artifact-manifest.json` was regenerated with
-  `SOURCE_COMMIT=64150c5` and reports binary/index/live
+  `SOURCE_COMMIT=ec8aacd` and reports binary/index/live
   generation, served web hashes and source metadata all consistent.
 
 ### Earlier prerequisite work
