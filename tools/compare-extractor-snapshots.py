@@ -180,6 +180,50 @@ def status_counts(refs: Counter) -> Counter:
     return out
 
 
+def field_kind_distribution(
+    removed_keys,
+    old_symbols: dict,
+    old_locations: dict,
+    new_symbols: dict,
+    new_locations: dict,
+    new_by_path_name: dict,
+    require_range_role_match: bool,
+) -> Counter:
+    """Kind distribution for removed fields, optionally only real overlaps.
+
+    Candidate mode follows same path+name only, so it must not be read as
+    provenance. Confirmed mode requires path/start/end/role equality with at
+    least one new location.
+    """
+    out = Counter()
+    for key in removed_keys:
+        sym = old_symbols[key]
+        if sym["kind"] != "field":
+            continue
+        old_locs = {
+            (loc["path"], loc["start"], loc["end"], loc["role"])
+            for loc in old_locations.get(key, [])
+        }
+        same_path_keys = {
+            other
+            for path in {loc["path"] for loc in old_locations.get(key, [])}
+            for other in new_by_path_name.get((path, sym["name"]), ())
+        }
+        kinds = set()
+        for other in same_path_keys:
+            if require_range_role_match:
+                matched = any(
+                    (loc["path"], loc["start"], loc["end"], loc["role"]) in old_locs
+                    for loc in new_locations.get(other, [])
+                )
+                if not matched:
+                    continue
+            kinds.add(new_symbols[other]["kind"])
+        for kind in kinds:
+            out[kind] += 1
+    return out
+
+
 def stable_counter_dict(counter: Counter) -> dict:
     """JSON-stable count map: sorted keys, never hash/insertion tie order."""
     return {str(key): counter[key] for key in sorted(counter, key=str)}
@@ -357,18 +401,24 @@ def main() -> None:
         ],
         key=lambda item: item["key"],
     )
-    removed_field_subkinds = Counter()
-    for key in removed:
-        if old_symbols[key]["kind"] != "field":
-            continue
-        same_path = {
-            other
-            for path in old_paths.get(key, ())
-            for other in new_by_path_name.get((path, old_symbols[key]["name"]), ())
-        }
-        kinds = sorted({new_symbols[other]["kind"] for other in same_path})
-        for kind in kinds:
-            removed_field_subkinds[kind] += 1
+    candidate_field_kind_distribution = field_kind_distribution(
+        removed,
+        old_symbols,
+        old_locations,
+        new_symbols,
+        new_locations,
+        new_by_path_name,
+        False,
+    )
+    confirmed_field_kind_distribution = field_kind_distribution(
+        removed,
+        old_symbols,
+        old_locations,
+        new_symbols,
+        new_locations,
+        new_by_path_name,
+        True,
+    )
     removed_by_kind = Counter(old_symbols[key]["kind"] for key in removed)
     added_by_kind = Counter(new_symbols[key]["kind"] for key in added)
 
@@ -451,7 +501,12 @@ def main() -> None:
             "removed_field_by_class": stable_counter_dict(removed_field_by_class),
             "removed_struct_by_class": stable_counter_dict(removed_struct_by_class),
             "confirmed_by_class": stable_counter_dict(confirmed_by_class),
-            "removed_field_reclassified_as": stable_counter_dict(removed_field_subkinds),
+            "candidate_field_kind_distribution": stable_counter_dict(
+                candidate_field_kind_distribution
+            ),
+            "confirmed_field_kind_distribution": stable_counter_dict(
+                confirmed_field_kind_distribution
+            ),
             "missing_field_candidates": missing_field_candidates,
             "old_by_identity": stable_counter_dict(identity_counter(old_symbols)),
             "new_by_identity": stable_counter_dict(identity_counter(new_symbols)),

@@ -40,6 +40,55 @@ def sym(name, kind="field"):
     }
 
 
+    def test_kind_distribution_requires_range_and_role_for_confirmed(self):
+        old_key, new_key = ("l1", "old"), ("l1", "new")
+        old_symbols = {old_key: sym("x")}
+        new_symbols = {new_key: sym("x", "struct")}
+        old_locations = {
+            old_key: [
+                {
+                    "path": "a.c",
+                    "start": 11,
+                    "end": 12,
+                    "role": "definition",
+                    "line": 1,
+                }
+            ]
+        }
+        new_locations = {
+            new_key: [
+                {
+                    "path": "a.c",
+                    "start": 30,
+                    "end": 31,
+                    "role": "definition",
+                    "line": 1,
+                }
+            ]
+        }
+        new_by_path_name = {("a.c", "x"): {new_key}}
+        confirmed = module.field_kind_distribution(
+            {old_key},
+            old_symbols,
+            old_locations,
+            new_symbols,
+            new_locations,
+            new_by_path_name,
+            True,
+        )
+        candidate = module.field_kind_distribution(
+            {old_key},
+            old_symbols,
+            old_locations,
+            new_symbols,
+            new_locations,
+            new_by_path_name,
+            False,
+        )
+        self.assertEqual(confirmed, Counter(), "no range/role overlap")
+        self.assertEqual(candidate, Counter({"struct": 1}))
+
+
 class CompareCliTest(unittest.TestCase):
     def make_index(self, root: Path, name: str, file_hash: str):
         index = root / name
