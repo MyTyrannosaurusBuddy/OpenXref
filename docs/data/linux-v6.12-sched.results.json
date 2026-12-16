@@ -88,6 +88,7 @@
       "enclosing": "update_load_avg",
       "end_byte": 133804,
       "end_character": 34,
+      "end_line0": 4823,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -106,11 +107,18 @@
       "enclosing": "update_load_avg",
       "end_byte": 134167,
       "end_character": 22,
+      "end_line0": 4833,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 8683,
+        "end_character": 24,
+        "end_line": 305,
         "kind": "definition",
         "line": 306,
         "path": "kernel/sched/pelt.c",
+        "start_byte": 8663,
+        "start_character": 4,
+        "start_line": 305,
         "symbol": "__update_load_avg_se"
       },
       "group": "update_load_avg_to___update_load_avg_se",
@@ -127,6 +135,7 @@
       "enclosing": "__update_load_avg_se",
       "end_byte": 8683,
       "end_character": 24,
+      "end_line0": 305,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -145,6 +154,7 @@
       "enclosing": "pelt.h prototype",
       "end_byte": 135,
       "end_character": 24,
+      "end_line0": 4,
       "expected_role": "declaration",
       "expected_target": {
         "kind": "self"
@@ -163,6 +173,7 @@
       "enclosing": "update_load_avg",
       "end_byte": 146153,
       "end_character": 34,
+      "end_line0": 5234,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -181,11 +192,18 @@
       "enclosing": "enqueue_entity",
       "end_byte": 150966,
       "end_character": 16,
+      "end_line0": 5403,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 133804,
+        "end_character": 34,
+        "end_line": 4823,
         "kind": "definition",
         "line": 4824,
         "path": "kernel/sched/fair.c",
+        "start_byte": 133789,
+        "start_character": 19,
+        "start_line": 4823,
         "symbol": "update_load_avg"
       },
       "group": "update_load_avg_to___update_load_avg_se",
@@ -202,6 +220,7 @@
       "enclosing": "detach_task",
       "end_byte": 261289,
       "end_character": 23,
+      "end_line0": 9455,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -220,11 +239,18 @@
       "enclosing": "detach_one_task",
       "end_byte": 261923,
       "end_character": 13,
+      "end_line0": 9480,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 261289,
+        "end_character": 23,
+        "end_line": 9455,
         "kind": "definition",
         "line": 9456,
         "path": "kernel/sched/fair.c",
+        "start_byte": 261278,
+        "start_character": 12,
+        "start_line": 9455,
         "symbol": "detach_task"
       },
       "group": "migration_attach_detach",
@@ -241,11 +267,18 @@
       "enclosing": "detach_tasks",
       "end_byte": 264699,
       "end_character": 13,
+      "end_line0": 9595,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 261289,
+        "end_character": 23,
+        "end_line": 9455,
         "kind": "definition",
         "line": 9456,
         "path": "kernel/sched/fair.c",
+        "start_byte": 261278,
+        "start_character": 12,
+        "start_line": 9455,
         "symbol": "detach_task"
       },
       "group": "migration_attach_detach",
@@ -262,6 +295,7 @@
       "enclosing": "detach_one_task",
       "end_byte": 261699,
       "end_character": 42,
+      "end_line0": 9469,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -280,6 +314,7 @@
       "enclosing": "detach_tasks",
       "end_byte": 262461,
       "end_character": 23,
+      "end_line0": 9500,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -298,6 +333,7 @@
       "enclosing": "attach_task",
       "end_byte": 265567,
       "end_character": 23,
+      "end_line0": 9635,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -316,11 +352,18 @@
       "enclosing": "attach_one_task",
       "end_byte": 265983,
       "end_character": 12,
+      "end_line0": 9654,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 265567,
+        "end_character": 23,
+        "end_line": 9635,
         "kind": "definition",
         "line": 9636,
         "path": "kernel/sched/fair.c",
+        "start_byte": 265556,
+        "start_character": 12,
+        "start_line": 9635,
         "symbol": "attach_task"
       },
       "group": "migration_attach_detach",
@@ -337,11 +380,18 @@
       "enclosing": "attach_tasks",
       "end_byte": 266449,
       "end_character": 13,
+      "end_line0": 9675,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 265567,
+        "end_character": 23,
+        "end_line": 9635,
         "kind": "definition",
         "line": 9636,
         "path": "kernel/sched/fair.c",
+        "start_byte": 265556,
+        "start_character": 12,
+        "start_line": 9635,
         "symbol": "attach_task"
       },
       "group": "migration_attach_detach",
@@ -358,6 +408,7 @@
       "enclosing": "attach_one_task",
       "end_byte": 265867,
       "end_character": 27,
+      "end_line0": 9648,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -376,6 +427,7 @@
       "enclosing": "attach_tasks",
       "end_byte": 266134,
       "end_character": 24,
+      "end_line0": 9662,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -394,11 +446,18 @@
       "enclosing": "sched_balance_rq",
       "end_byte": 324088,
       "end_character": 29,
+      "end_line0": 11739,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 262461,
+        "end_character": 23,
+        "end_line": 9500,
         "kind": "definition",
         "line": 9501,
         "path": "kernel/sched/fair.c",
+        "start_byte": 262449,
+        "start_character": 11,
+        "start_line": 9500,
         "symbol": "detach_tasks"
       },
       "group": "migration_attach_detach",
@@ -415,11 +474,18 @@
       "enclosing": "sched_balance_rq",
       "end_byte": 324446,
       "end_character": 15,
+      "end_line0": 11752,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 266134,
+        "end_character": 24,
+        "end_line": 9662,
         "kind": "definition",
         "line": 9663,
         "path": "kernel/sched/fair.c",
+        "start_byte": 266122,
+        "start_character": 12,
+        "start_line": 9662,
         "symbol": "attach_tasks"
       },
       "group": "migration_attach_detach",
@@ -436,11 +502,18 @@
       "enclosing": "active_load_balance_cpu_stop",
       "end_byte": 332681,
       "end_character": 21,
+      "end_line0": 12042,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 261699,
+        "end_character": 42,
+        "end_line": 9469,
         "kind": "definition",
         "line": 9470,
         "path": "kernel/sched/fair.c",
+        "start_byte": 261684,
+        "start_character": 27,
+        "start_line": 9469,
         "symbol": "detach_one_task"
       },
       "group": "migration_attach_detach",
@@ -457,11 +530,18 @@
       "enclosing": "active_load_balance_cpu_stop",
       "end_byte": 332995,
       "end_character": 17,
+      "end_line0": 12057,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 265867,
+        "end_character": 27,
+        "end_line": 9648,
         "kind": "definition",
         "line": 9649,
         "path": "kernel/sched/fair.c",
+        "start_byte": 265852,
+        "start_character": 12,
+        "start_line": 9648,
         "symbol": "attach_one_task"
       },
       "group": "migration_attach_detach",
@@ -478,6 +558,7 @@
       "enclosing": "sugov_update_single_freq",
       "end_byte": 11463,
       "end_character": 36,
+      "end_line0": 390,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -496,11 +577,18 @@
       "enclosing": "sugov_update_single_perf",
       "end_byte": 13241,
       "end_character": 26,
+      "end_line0": 444,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 11463,
+        "end_character": 36,
+        "end_line": 390,
         "kind": "definition",
         "line": 391,
         "path": "kernel/sched/cpufreq_schedutil.c",
+        "start_byte": 11439,
+        "start_character": 12,
+        "start_line": 390,
         "symbol": "sugov_update_single_freq"
       },
       "group": "schedutil_update_util",
@@ -517,11 +605,18 @@
       "enclosing": "sugov_start",
       "end_byte": 23853,
       "end_character": 31,
+      "end_line0": 852,
       "expected_role": "function_pointer_assignment",
       "expected_target": {
+        "end_byte": 11463,
+        "end_character": 36,
+        "end_line": 390,
         "kind": "definition",
         "line": 391,
         "path": "kernel/sched/cpufreq_schedutil.c",
+        "start_byte": 11439,
+        "start_character": 12,
+        "start_line": 390,
         "symbol": "sugov_update_single_freq"
       },
       "group": "schedutil_update_util",
@@ -541,6 +636,7 @@
       "enclosing": "update_load_avg",
       "end_byte": 133804,
       "end_character": 34,
+      "end_line0": 4823,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -576,6 +672,7 @@
         "symbol_id": 2498
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -602,7 +699,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 133804,
+              "end_character": 34,
+              "end_line": 4823,
               "path": "kernel/sched/fair.c",
+              "start_byte": 133789,
               "start_character": 19,
               "start_line": 4823
             },
@@ -624,11 +725,18 @@
       "enclosing": "update_load_avg",
       "end_byte": 134167,
       "end_character": 22,
+      "end_line0": 4833,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 8683,
+        "end_character": 24,
+        "end_line": 305,
         "kind": "definition",
         "line": 306,
         "path": "kernel/sched/pelt.c",
+        "start_byte": 8663,
+        "start_character": 4,
+        "start_line": 305,
         "symbol": "__update_load_avg_se"
       },
       "group": "update_load_avg_to___update_load_avg_se",
@@ -668,6 +776,7 @@
         "symbol_id": 3759
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -713,6 +822,7 @@
       "enclosing": "__update_load_avg_se",
       "end_byte": 8683,
       "end_character": 24,
+      "end_line0": 305,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -748,6 +858,7 @@
         "symbol_id": 3727
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -774,7 +885,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 8683,
+              "end_character": 24,
+              "end_line": 305,
               "path": "kernel/sched/pelt.c",
+              "start_byte": 8663,
               "start_character": 4,
               "start_line": 305
             },
@@ -796,6 +911,7 @@
       "enclosing": "pelt.h prototype",
       "end_byte": 135,
       "end_character": 24,
+      "end_line0": 4,
       "expected_role": "declaration",
       "expected_target": {
         "kind": "self"
@@ -831,6 +947,7 @@
         "symbol_id": 3759
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -875,6 +992,7 @@
       "enclosing": "update_load_avg",
       "end_byte": 146153,
       "end_character": 34,
+      "end_line0": 5234,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -910,6 +1028,7 @@
         "symbol_id": 2564
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -936,7 +1055,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 146153,
+              "end_character": 34,
+              "end_line": 5234,
               "path": "kernel/sched/fair.c",
+              "start_byte": 146138,
               "start_character": 19,
               "start_line": 5234
             },
@@ -958,14 +1081,21 @@
       "enclosing": "enqueue_entity",
       "end_byte": 150966,
       "end_character": 16,
+      "end_line0": 5403,
       "expected_present_ranks": [
         1
       ],
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 133804,
+        "end_character": 34,
+        "end_line": 4823,
         "kind": "definition",
         "line": 4824,
         "path": "kernel/sched/fair.c",
+        "start_byte": 133789,
+        "start_character": 19,
+        "start_line": 4823,
         "symbol": "update_load_avg"
       },
       "group": "update_load_avg_to___update_load_avg_se",
@@ -1005,6 +1135,7 @@
         "symbol_id": null
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1031,7 +1162,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 146153,
+              "end_character": 34,
+              "end_line": 5234,
               "path": "kernel/sched/fair.c",
+              "start_byte": 146138,
               "start_character": 19,
               "start_line": 5234
             },
@@ -1046,7 +1181,11 @@
           },
           {
             "definition": {
+              "end_byte": 133804,
+              "end_character": 34,
+              "end_line": 4823,
               "path": "kernel/sched/fair.c",
+              "start_byte": 133789,
               "start_character": 19,
               "start_line": 4823
             },
@@ -1068,6 +1207,7 @@
       "enclosing": "detach_task",
       "end_byte": 261289,
       "end_character": 23,
+      "end_line0": 9455,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -1103,6 +1243,7 @@
         "symbol_id": 3179
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1129,7 +1270,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 261289,
+              "end_character": 23,
+              "end_line": 9455,
               "path": "kernel/sched/fair.c",
+              "start_byte": 261278,
               "start_character": 12,
               "start_line": 9455
             },
@@ -1151,11 +1296,18 @@
       "enclosing": "detach_one_task",
       "end_byte": 261923,
       "end_character": 13,
+      "end_line0": 9480,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 261289,
+        "end_character": 23,
+        "end_line": 9455,
         "kind": "definition",
         "line": 9456,
         "path": "kernel/sched/fair.c",
+        "start_byte": 261278,
+        "start_character": 12,
+        "start_line": 9455,
         "symbol": "detach_task"
       },
       "group": "migration_attach_detach",
@@ -1195,6 +1347,7 @@
         "symbol_id": 3179
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1221,7 +1374,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 261289,
+              "end_character": 23,
+              "end_line": 9455,
               "path": "kernel/sched/fair.c",
+              "start_byte": 261278,
               "start_character": 12,
               "start_line": 9455
             },
@@ -1243,11 +1400,18 @@
       "enclosing": "detach_tasks",
       "end_byte": 264699,
       "end_character": 13,
+      "end_line0": 9595,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 261289,
+        "end_character": 23,
+        "end_line": 9455,
         "kind": "definition",
         "line": 9456,
         "path": "kernel/sched/fair.c",
+        "start_byte": 261278,
+        "start_character": 12,
+        "start_line": 9455,
         "symbol": "detach_task"
       },
       "group": "migration_attach_detach",
@@ -1287,6 +1451,7 @@
         "symbol_id": 3179
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1313,7 +1478,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 261289,
+              "end_character": 23,
+              "end_line": 9455,
               "path": "kernel/sched/fair.c",
+              "start_byte": 261278,
               "start_character": 12,
               "start_line": 9455
             },
@@ -1335,6 +1504,7 @@
       "enclosing": "detach_one_task",
       "end_byte": 261699,
       "end_character": 42,
+      "end_line0": 9469,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -1370,6 +1540,7 @@
         "symbol_id": 3182
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1396,7 +1567,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 261699,
+              "end_character": 42,
+              "end_line": 9469,
               "path": "kernel/sched/fair.c",
+              "start_byte": 261684,
               "start_character": 27,
               "start_line": 9469
             },
@@ -1418,6 +1593,7 @@
       "enclosing": "detach_tasks",
       "end_byte": 262461,
       "end_character": 23,
+      "end_line0": 9500,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -1453,6 +1629,7 @@
         "symbol_id": 3185
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1479,7 +1656,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 262461,
+              "end_character": 23,
+              "end_line": 9500,
               "path": "kernel/sched/fair.c",
+              "start_byte": 262449,
               "start_character": 11,
               "start_line": 9500
             },
@@ -1501,6 +1682,7 @@
       "enclosing": "attach_task",
       "end_byte": 265567,
       "end_character": 23,
+      "end_line0": 9635,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -1536,6 +1718,7 @@
         "symbol_id": 3191
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1562,7 +1745,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 265567,
+              "end_character": 23,
+              "end_line": 9635,
               "path": "kernel/sched/fair.c",
+              "start_byte": 265556,
               "start_character": 12,
               "start_line": 9635
             },
@@ -1584,11 +1771,18 @@
       "enclosing": "attach_one_task",
       "end_byte": 265983,
       "end_character": 12,
+      "end_line0": 9654,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 265567,
+        "end_character": 23,
+        "end_line": 9635,
         "kind": "definition",
         "line": 9636,
         "path": "kernel/sched/fair.c",
+        "start_byte": 265556,
+        "start_character": 12,
+        "start_line": 9635,
         "symbol": "attach_task"
       },
       "group": "migration_attach_detach",
@@ -1628,6 +1822,7 @@
         "symbol_id": 3191
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1654,7 +1849,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 265567,
+              "end_character": 23,
+              "end_line": 9635,
               "path": "kernel/sched/fair.c",
+              "start_byte": 265556,
               "start_character": 12,
               "start_line": 9635
             },
@@ -1676,11 +1875,18 @@
       "enclosing": "attach_tasks",
       "end_byte": 266449,
       "end_character": 13,
+      "end_line0": 9675,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 265567,
+        "end_character": 23,
+        "end_line": 9635,
         "kind": "definition",
         "line": 9636,
         "path": "kernel/sched/fair.c",
+        "start_byte": 265556,
+        "start_character": 12,
+        "start_line": 9635,
         "symbol": "attach_task"
       },
       "group": "migration_attach_detach",
@@ -1720,6 +1926,7 @@
         "symbol_id": 3191
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1746,7 +1953,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 265567,
+              "end_character": 23,
+              "end_line": 9635,
               "path": "kernel/sched/fair.c",
+              "start_byte": 265556,
               "start_character": 12,
               "start_line": 9635
             },
@@ -1768,6 +1979,7 @@
       "enclosing": "attach_one_task",
       "end_byte": 265867,
       "end_character": 27,
+      "end_line0": 9648,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -1803,6 +2015,7 @@
         "symbol_id": 3194
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1829,7 +2042,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 265867,
+              "end_character": 27,
+              "end_line": 9648,
               "path": "kernel/sched/fair.c",
+              "start_byte": 265852,
               "start_character": 12,
               "start_line": 9648
             },
@@ -1851,6 +2068,7 @@
       "enclosing": "attach_tasks",
       "end_byte": 266134,
       "end_character": 24,
+      "end_line0": 9662,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -1886,6 +2104,7 @@
         "symbol_id": 3198
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -1912,7 +2131,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 266134,
+              "end_character": 24,
+              "end_line": 9662,
               "path": "kernel/sched/fair.c",
+              "start_byte": 266122,
               "start_character": 12,
               "start_line": 9662
             },
@@ -1934,11 +2157,18 @@
       "enclosing": "sched_balance_rq",
       "end_byte": 324088,
       "end_character": 29,
+      "end_line0": 11739,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 262461,
+        "end_character": 23,
+        "end_line": 9500,
         "kind": "definition",
         "line": 9501,
         "path": "kernel/sched/fair.c",
+        "start_byte": 262449,
+        "start_character": 11,
+        "start_line": 9500,
         "symbol": "detach_tasks"
       },
       "group": "migration_attach_detach",
@@ -1978,6 +2208,7 @@
         "symbol_id": 3185
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -2004,7 +2235,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 262461,
+              "end_character": 23,
+              "end_line": 9500,
               "path": "kernel/sched/fair.c",
+              "start_byte": 262449,
               "start_character": 11,
               "start_line": 9500
             },
@@ -2026,11 +2261,18 @@
       "enclosing": "sched_balance_rq",
       "end_byte": 324446,
       "end_character": 15,
+      "end_line0": 11752,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 266134,
+        "end_character": 24,
+        "end_line": 9662,
         "kind": "definition",
         "line": 9663,
         "path": "kernel/sched/fair.c",
+        "start_byte": 266122,
+        "start_character": 12,
+        "start_line": 9662,
         "symbol": "attach_tasks"
       },
       "group": "migration_attach_detach",
@@ -2070,6 +2312,7 @@
         "symbol_id": 3198
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -2096,7 +2339,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 266134,
+              "end_character": 24,
+              "end_line": 9662,
               "path": "kernel/sched/fair.c",
+              "start_byte": 266122,
               "start_character": 12,
               "start_line": 9662
             },
@@ -2118,11 +2365,18 @@
       "enclosing": "active_load_balance_cpu_stop",
       "end_byte": 332681,
       "end_character": 21,
+      "end_line0": 12042,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 261699,
+        "end_character": 42,
+        "end_line": 9469,
         "kind": "definition",
         "line": 9470,
         "path": "kernel/sched/fair.c",
+        "start_byte": 261684,
+        "start_character": 27,
+        "start_line": 9469,
         "symbol": "detach_one_task"
       },
       "group": "migration_attach_detach",
@@ -2162,6 +2416,7 @@
         "symbol_id": 3182
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -2188,7 +2443,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 261699,
+              "end_character": 42,
+              "end_line": 9469,
               "path": "kernel/sched/fair.c",
+              "start_byte": 261684,
               "start_character": 27,
               "start_line": 9469
             },
@@ -2210,11 +2469,18 @@
       "enclosing": "active_load_balance_cpu_stop",
       "end_byte": 332995,
       "end_character": 17,
+      "end_line0": 12057,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 265867,
+        "end_character": 27,
+        "end_line": 9648,
         "kind": "definition",
         "line": 9649,
         "path": "kernel/sched/fair.c",
+        "start_byte": 265852,
+        "start_character": 12,
+        "start_line": 9648,
         "symbol": "attach_one_task"
       },
       "group": "migration_attach_detach",
@@ -2254,6 +2520,7 @@
         "symbol_id": 3194
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -2280,7 +2547,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 265867,
+              "end_character": 27,
+              "end_line": 9648,
               "path": "kernel/sched/fair.c",
+              "start_byte": 265852,
               "start_character": 12,
               "start_line": 9648
             },
@@ -2302,6 +2573,7 @@
       "enclosing": "sugov_update_single_freq",
       "end_byte": 11463,
       "end_character": 36,
+      "end_line0": 390,
       "expected_role": "definition",
       "expected_target": {
         "kind": "self"
@@ -2337,6 +2609,7 @@
         "symbol_id": 1627
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -2363,7 +2636,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 11463,
+              "end_character": 36,
+              "end_line": 390,
               "path": "kernel/sched/cpufreq_schedutil.c",
+              "start_byte": 11439,
               "start_character": 12,
               "start_line": 390
             },
@@ -2385,11 +2662,18 @@
       "enclosing": "sugov_update_single_perf",
       "end_byte": 13241,
       "end_character": 26,
+      "end_line0": 444,
       "expected_role": "direct_call",
       "expected_target": {
+        "end_byte": 11463,
+        "end_character": 36,
+        "end_line": 390,
         "kind": "definition",
         "line": 391,
         "path": "kernel/sched/cpufreq_schedutil.c",
+        "start_byte": 11439,
+        "start_character": 12,
+        "start_line": 390,
         "symbol": "sugov_update_single_freq"
       },
       "group": "schedutil_update_util",
@@ -2429,6 +2713,7 @@
         "symbol_id": 1627
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -2455,7 +2740,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 11463,
+              "end_character": 36,
+              "end_line": 390,
               "path": "kernel/sched/cpufreq_schedutil.c",
+              "start_byte": 11439,
               "start_character": 12,
               "start_line": 390
             },
@@ -2477,11 +2766,18 @@
       "enclosing": "sugov_start",
       "end_byte": 23853,
       "end_character": 31,
+      "end_line0": 852,
       "expected_role": "function_pointer_assignment",
       "expected_target": {
+        "end_byte": 11463,
+        "end_character": 36,
+        "end_line": 390,
         "kind": "definition",
         "line": 391,
         "path": "kernel/sched/cpufreq_schedutil.c",
+        "start_byte": 11439,
+        "start_character": 12,
+        "start_line": 390,
         "symbol": "sugov_update_single_freq"
       },
       "group": "schedutil_update_util",
@@ -2521,6 +2817,7 @@
         "symbol_id": 1627
       },
       "span_match_count": 1,
+      "span_start_match_count": 1,
       "spans_window": {
         "complete": true,
         "includes_truncated": false,
@@ -2547,7 +2844,11 @@
         "targets": [
           {
             "definition": {
+              "end_byte": 11463,
+              "end_character": 36,
+              "end_line": 390,
               "path": "kernel/sched/cpufreq_schedutil.c",
+              "start_byte": 11439,
               "start_character": 12,
               "start_line": 390
             },
@@ -2627,23 +2928,23 @@
         "version": "0.1.0"
       },
       "liveness": "ok",
-      "loaded_generation": "gen-1797415443409",
+      "loaded_generation": "gen-1797416303902",
       "overloaded": false,
       "queue_timeout_ms": 10000,
       "readiness": "loaded_snapshot",
       "ready": true,
-      "snapshot_id": "gen-1797415443409",
+      "snapshot_id": "gen-1797416303902",
       "status": "ok",
       "workers": 16
     },
     "index_metrics": {
-      "elapsed_ms": 1082,
+      "elapsed_ms": 1064,
       "facts_hits": 0,
       "facts_misses": 7,
       "files": 7,
       "files_parsed": 7,
       "files_skipped": 0,
-      "generation": "gen-1797415443409",
+      "generation": "gen-1797416303902",
       "includes": 184,
       "refs": 26305,
       "refs_ambiguous": 337,
@@ -2651,7 +2952,7 @@
       "refs_unresolved": 5815,
       "symbols": 5162
     },
-    "snapshot_id_pinned": "gen-1797415443409",
+    "snapshot_id_pinned": "gen-1797416303902",
     "stats": {
       "build": {
         "commit": "a7c4c419642ba269cea89cf2ae4aa0c219fc2698",
@@ -2666,7 +2967,7 @@
         "uncovered_snapshot_files": 7
       },
       "files": 7,
-      "generation": "gen-1797415443409",
+      "generation": "gen-1797416303902",
       "indexed_files": 7,
       "languages": [
         {
@@ -2679,7 +2980,7 @@
         }
       ],
       "refs": 26305,
-      "snapshot_id": "gen-1797415443409",
+      "snapshot_id": "gen-1797416303902",
       "symbols": 5162
     }
   },

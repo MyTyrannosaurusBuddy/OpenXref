@@ -522,12 +522,39 @@ def compute_positions(corpus: Path) -> list[dict]:
         computed = {
             **item,
             "line0": line0,
+            "end_line0": line0,
             "start_byte": start_byte,
             "end_byte": end_byte,
             "start_character": start_character,
             "end_character": end_character,
         }
         result.append(computed)
+    # Attach the full definition point (0-based line/character/bytes) to every
+    # reference expectation so a same-line but shifted definition is not a hit.
+    definitions = {
+        (entry["path"], entry["line"], entry["symbol"]): entry
+        for entry in result
+        if entry["expected_role"] == "definition"
+    }
+    for entry in result:
+        expected = entry["expected_target"]
+        if expected["kind"] != "definition":
+            continue
+        key = (expected["path"], expected["line"], expected["symbol"])
+        target = definitions.get(key)
+        if target is None:
+            raise RuntimeError(
+                f"golden {entry['id']}: expected definition {key} is not in golden definitions"
+            )
+        entry["expected_target"] = {
+            **expected,
+            "start_line": target["line0"],
+            "end_line": target["end_line0"],
+            "start_character": target["start_character"],
+            "end_character": target["end_character"],
+            "start_byte": target["start_byte"],
+            "end_byte": target["end_byte"],
+        }
     return result
 
 
@@ -657,6 +684,18 @@ def target_definition(t: dict) -> dict | None:
     return definition if isinstance(definition, dict) else None
 
 
+def compact_definition(definition: dict) -> dict:
+    return {
+        "path": definition.get("path"),
+        "start_line": definition.get("start_line"),
+        "end_line": definition.get("end_line"),
+        "start_character": definition.get("start_character"),
+        "end_character": definition.get("end_character"),
+        "start_byte": definition.get("start_byte"),
+        "end_byte": definition.get("end_byte"),
+    }
+
+
 def compact_target(t: dict) -> dict:
     definition = target_definition(t)
     return {
@@ -666,37 +705,65 @@ def compact_target(t: dict) -> dict:
         "role": t.get("role"),
         "rank": t.get("rank"),
         "origins": t.get("origins"),
-        "definition": (
-            {
-                "path": definition.get("path"),
-                "start_line": definition.get("start_line"),
-                "start_character": definition.get("start_character"),
-            }
-            if definition
-            else None
-        ),
+        "definition": compact_definition(definition) if definition else None,
+    }
+
+
+POINT_FIELDS = (
+    "path",
+    "start_line",
+    "end_line",
+    "start_character",
+    "end_character",
+    "start_byte",
+    "end_byte",
+)
+
+
+def point_matches(actual: dict | None, expected: dict) -> bool:
+    """Compare a complete half-open source point, not just path/line/name."""
+    if not isinstance(actual, dict):
+        return False
+    if not all(field in actual and field in expected for field in POINT_FIELDS):
+        return False
+    return all(actual[field] == expected[field] for field in POINT_FIELDS)
+
+
+def golden_point(item: dict) -> dict:
+    return {
+        "path": item["path"],
+        "start_line": item["line0"],
+        "end_line": item.get("end_line0", item["line0"]),
+        "start_character": item["start_character"],
+        "end_character": item["end_character"],
+        "start_byte": item["start_byte"],
+        "end_byte": item["end_byte"],
     }
 
 
 def expected_target_match(target: dict, expected: dict) -> bool:
     definition = target_definition(target)
-    if not definition:
-        return False
     return (
-        definition.get("path") == expected["path"]
-        and definition.get("start_line") == expected["line"] - 1
+        bool(definition)
         and target.get("name") == expected["symbol"]
+        and point_matches(definition, expected)
     )
 
 
 def apply_span_and_xref(item: dict, spans_payload: dict, xref_payload: dict) -> dict:
     spans = spans_payload.get("spans", [])
-    matches = [
+    start_matches = [
         span
         for span in spans
         if span.get("name") == item["symbol"]
         and span.get("start_line") == item["line0"]
         and span.get("start_character") == item["start_character"]
+    ]
+    matches = [
+        span
+        for span in start_matches
+        if span.get("end_line") == item.get("end_line0", item["line0"])
+        and span.get("end_character") == item["end_character"]
     ]
     span = matches[0] if matches else None
     targets = xref_payload.get("targets", [])
@@ -709,6 +776,7 @@ def apply_span_and_xref(item: dict, spans_payload: dict, xref_payload: dict) -> 
         "path": item["path"],
         "line": item["line"],
         "line0": item["line0"],
+        "end_line0": item.get("end_line0", item["line0"]),
         "symbol": item["symbol"],
         "start_byte": item["start_byte"],
         "end_byte": item["end_byte"],
@@ -738,6 +806,7 @@ def apply_span_and_xref(item: dict, spans_payload: dict, xref_payload: dict) -> 
             else None
         ),
         "span_match_count": len(matches),
+        "span_start_match_count": len(start_matches),
         "spans_window": {
             "complete": spans_payload.get("complete"),
             "truncated": spans_payload.get("truncated"),
@@ -758,20 +827,42 @@ def apply_span_and_xref(item: dict, spans_payload: dict, xref_payload: dict) -> 
     }
 
     if span is None:
-        result["verdict"] = "miss"
-        result["verdict_reason"] = "no span matched golden line/character/name"
+        if start_matches:
+            candidate = start_matches[0]
+            result["verdict"] = "span_range_mismatch"
+            result["verdict_reason"] = (
+                "span matched name and start point but not the complete half-open end point"
+            )
+            result["span_range_candidate"] = {
+                "name": candidate.get("name"),
+                "start_line": candidate.get("start_line"),
+                "start_character": candidate.get("start_character"),
+                "end_line": candidate.get("end_line"),
+                "end_character": candidate.get("end_character"),
+            }
+        else:
+            result["verdict"] = "miss"
+            result["verdict_reason"] = "no span matched golden line/character/name"
         return result
 
     status = xref_payload.get("status")
+    point = golden_point(item)
     if expected["kind"] == "self":
         expected_role = item["expected_role"]
         primary_id = xref_payload.get("primary_symbol_id")
-        matched_self = any(
-            t.get("symbol_id") == primary_id
-            and t.get("name") == item["symbol"]
-            and t.get("role") == expected_role
-            for t in targets
-        )
+
+        def self_target_matches(target: dict) -> bool:
+            if (
+                target.get("symbol_id") != primary_id
+                or target.get("name") != item["symbol"]
+                or target.get("role") != expected_role
+            ):
+                return False
+            if expected_role == "definition":
+                return point_matches(target.get("definition"), point)
+            return True
+
+        matched_self = any(self_target_matches(t) for t in targets)
         if (
             status == "resolved"
             and span.get("symbol_id") == primary_id
@@ -1184,6 +1275,7 @@ def run(args: argparse.Namespace) -> tuple[dict, dict]:
                 "path": item["path"],
                 "line": item["line"],
                 "line0": item["line0"],
+                "end_line0": item.get("end_line0", item["line0"]),
                 "symbol": item["symbol"],
                 "start_byte": item["start_byte"],
                 "end_byte": item["end_byte"],
@@ -1195,12 +1287,18 @@ def run(args: argparse.Namespace) -> tuple[dict, dict]:
                 "branch": item["branch"],
                 "span": item["span"],
                 "span_match_count": item["span_match_count"],
+                "span_start_match_count": item["span_start_match_count"],
                 "spans_window": item["spans_window"],
                 "xref": item["xref"],
                 "verdict": item["verdict"],
                 **(
                     {"verdict_reason": item["verdict_reason"]}
                     if "verdict_reason" in item
+                    else {}
+                ),
+                **(
+                    {"span_range_candidate": item["span_range_candidate"]}
+                    if "span_range_candidate" in item
                     else {}
                 ),
                 **(
@@ -1230,6 +1328,7 @@ def run(args: argparse.Namespace) -> tuple[dict, dict]:
                 "path": g["path"],
                 "line": g["line"],
                 "line0": g["line0"],
+                "end_line0": g["end_line0"],
                 "start_byte": g["start_byte"],
                 "end_byte": g["end_byte"],
                 "start_character": g["start_character"],

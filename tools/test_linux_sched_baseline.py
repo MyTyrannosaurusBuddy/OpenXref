@@ -27,6 +27,7 @@ def item(**overrides):
         "path": "kernel/sched/fair.c",
         "line": 10,
         "line0": 9,
+        "end_line0": 9,
         "symbol": "foo",
         "start_byte": 100,
         "end_byte": 103,
@@ -38,6 +39,12 @@ def item(**overrides):
             "path": "kernel/sched/fair.c",
             "line": 2,
             "symbol": "foo",
+            "start_line": 1,
+            "end_line": 1,
+            "start_character": 0,
+            "end_character": 3,
+            "start_byte": 10,
+            "end_byte": 13,
         },
         "enclosing": "caller",
         "branch": "unconditional",
@@ -55,7 +62,8 @@ def span(**overrides):
         "symbol_id": 7,
         "start_line": 9,
         "start_character": 4,
-        "payload": {},
+        "end_line": 9,
+        "end_character": 7,
     }
     base.update(overrides)
     return base
@@ -70,6 +78,18 @@ def span_payload(spans):
         "includes_truncated": False,
         "spans_truncated": False,
         "work": {},
+    }
+
+
+def point(path="kernel/sched/fair.c", start_line=9, start_character=4, end_character=7, start_byte=100, end_byte=103):
+    return {
+        "path": path,
+        "start_line": start_line,
+        "end_line": start_line,
+        "start_character": start_character,
+        "end_character": end_character,
+        "start_byte": start_byte,
+        "end_byte": end_byte,
     }
 
 
@@ -179,7 +199,7 @@ class ClassificationTest(unittest.TestCase):
         payload = module.apply_span_and_xref(
             golden,
             span_payload([span(role="definition")]),
-            xref_payload(targets=[target(definition={"path": "kernel/sched/fair.c", "start_line": 9})]),
+            xref_payload(targets=[target(definition=point())]),
         )
         self.assertEqual(payload["verdict"], "hit")
         missing = module.apply_span_and_xref(
@@ -190,11 +210,7 @@ class ClassificationTest(unittest.TestCase):
 
     def test_reference_hit_incomplete_and_ambiguous(self):
         golden = item()
-        definition = {
-            "path": "kernel/sched/fair.c",
-            "start_line": 1,
-            "start_character": 0,
-        }
+        definition = point(path="kernel/sched/fair.c", start_line=1, start_character=0, end_character=3, start_byte=10, end_byte=13)
         hit = module.apply_span_and_xref(
             golden,
             span_payload([span()]),
@@ -226,13 +242,135 @@ class ClassificationTest(unittest.TestCase):
                 primary=None,
                 candidate_count=2,
                 targets=[
-                    target(symbol_id=3, rank=0, definition={"path": "other.c", "start_line": 0}),
+                    target(symbol_id=3, rank=0, definition=point(path="other.c", start_line=0, start_character=0, end_character=1, start_byte=0, end_byte=1)),
                     target(symbol_id=7, rank=1, definition=definition),
                 ],
             ),
         )
         self.assertEqual(ambiguous["verdict"], "ambiguous")
         self.assertEqual(ambiguous["expected_present_ranks"], [1])
+
+    def test_span_and_definition_points_require_complete_half_open_range(self):
+        # Real fair.c:4824 coordinates from the Linux v6.12 slice.
+        golden_def = item(
+            id="fair.update_load_avg.def",
+            path="kernel/sched/fair.c",
+            line=4824,
+            line0=4823,
+            end_line0=4823,
+            symbol="update_load_avg",
+            start_byte=133789,
+            end_byte=133804,
+            start_character=19,
+            end_character=34,
+            expected_role="definition",
+            expected_target={"kind": "self"},
+        )
+        base_span = span(
+            name="update_load_avg",
+            role="definition",
+            start_line=4823,
+            start_character=19,
+            end_line=4823,
+            end_character=34,
+        )
+        def_point = point(
+            path="kernel/sched/fair.c",
+            start_line=4823,
+            start_character=19,
+            end_character=34,
+            start_byte=133789,
+            end_byte=133804,
+        )
+        good = module.apply_span_and_xref(
+            golden_def,
+            span_payload([base_span]),
+            xref_payload(
+                primary=7,
+                targets=[target(name="update_load_avg", definition=def_point)],
+            ),
+        )
+        self.assertEqual(good["verdict"], "hit")
+
+        # Start unchanged, end_character +1: must not be accepted as a hit.
+        wrong_end_span = dict(base_span, end_character=35)
+        wrong_end = module.apply_span_and_xref(
+            golden_def,
+            span_payload([wrong_end_span]),
+            xref_payload(
+                primary=7,
+                targets=[target(name="update_load_avg", definition=def_point)],
+            ),
+        )
+        self.assertNotEqual(wrong_end["verdict"], "hit")
+        self.assertEqual(wrong_end["verdict"], "span_range_mismatch")
+        self.assertEqual(wrong_end["span_start_match_count"], 1)
+        self.assertEqual(wrong_end["span_match_count"], 0)
+
+        # Same path/line/name but definition start shifted one character.
+        golden_call = item(
+            id="migration.detach_task.call_in_detach_one_task",
+            path="kernel/sched/fair.c",
+            line=9481,
+            line0=9480,
+            end_line0=9480,
+            symbol="detach_task",
+            start_byte=261912,
+            end_byte=261923,
+            start_character=2,
+            end_character=13,
+            expected_role="direct_call",
+            expected_target={
+                "kind": "definition",
+                "path": "kernel/sched/fair.c",
+                "line": 9456,
+                "symbol": "detach_task",
+                "start_line": 9455,
+                "end_line": 9455,
+                "start_character": 12,
+                "end_character": 23,
+                "start_byte": 261278,
+                "end_byte": 261289,
+            },
+        )
+        call_span = span(
+            name="detach_task",
+            start_line=9480,
+            start_character=2,
+            end_line=9480,
+            end_character=13,
+        )
+        shifted = dict(def_point)
+        shifted.update(
+            path="kernel/sched/fair.c",
+            start_line=9455,
+            end_line=9455,
+            start_character=13,
+            end_character=24,
+            start_byte=261279,
+            end_byte=261290,
+        )
+        shifted_target = target(name="detach_task", definition=shifted)
+        self.assertFalse(
+            module.expected_target_match(shifted_target, golden_call["expected_target"])
+        )
+        shifted_result = module.apply_span_and_xref(
+            golden_call,
+            span_payload([call_span]),
+            xref_payload(primary=7, targets=[shifted_target]),
+        )
+        self.assertNotEqual(shifted_result["verdict"], "hit")
+        self.assertEqual(shifted_result["verdict"], "resolved_other_target")
+
+        # Full target point is accepted.
+        good_target = dict(shifted)
+        good_target.update(start_character=12, end_character=23, start_byte=261278, end_byte=261289)
+        good_call = module.apply_span_and_xref(
+            golden_call,
+            span_payload([call_span]),
+            xref_payload(primary=7, targets=[target(name="detach_task", definition=good_target)]),
+        )
+        self.assertEqual(good_call["verdict"], "hit")
 
     def test_role_contract_uses_refs_kind(self):
         direct = item(expected_role="direct_call")
