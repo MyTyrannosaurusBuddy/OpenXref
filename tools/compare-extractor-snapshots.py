@@ -180,6 +180,11 @@ def status_counts(refs: Counter) -> Counter:
     return out
 
 
+def stable_counter_dict(counter: Counter) -> dict:
+    """JSON-stable count map: sorted keys, never hash/insertion tie order."""
+    return {str(key): counter[key] for key in sorted(counter, key=str)}
+
+
 def classify_removed_identity(
     key: tuple[str, str],
     old_symbols: dict,
@@ -199,17 +204,40 @@ def classify_removed_identity(
         for other in new_by_path_name.get((path, sym["name"]), ())
     }
     if same_path_keys:
+        old_locations_for_key = old_locations.get(key, [])
         old_ranges = {
-            (loc["path"], loc["start"], loc["end"])
-            for loc in old_locations.get(key, [])
+            (loc["path"], loc["start"], loc["end"], loc["role"])
+            for loc in old_locations_for_key
         }
-        same_range = any(
-            (loc["path"], loc["start"], loc["end"]) in old_ranges
+        matches = [
+            (loc, old_loc)
             for other in same_path_keys
             for loc in new_locations.get(other, [])
+            for old_loc in old_locations_for_key
+            if (loc["path"], loc["start"], loc["end"], loc["role"]) in old_ranges
+            and (loc["path"], loc["start"], loc["end"])
+            == (old_loc["path"], old_loc["start"], old_loc["end"])
+        ]
+        same_range_same_role = [
+            (new_loc, old_loc)
+            for new_loc, old_loc in matches
+            if new_loc["role"] == old_loc["role"]
+        ]
+        if same_range_same_role:
+            return (
+                "confirmed: same path/name/range and role "
+                f"({len(same_range_same_role)} of {len(old_locations_for_key)} old locations)",
+                True,
+            )
+        any_same_range = any(
+            (new_loc["path"], new_loc["start"], new_loc["end"])
+            == (old_loc["path"], old_loc["start"], old_loc["end"])
+            for other in same_path_keys
+            for new_loc in new_locations.get(other, [])
+            for old_loc in old_locations_for_key
         )
-        if same_range:
-            return "confirmed: same path/name at the same byte range", True
+        if any_same_range:
+            return "candidate: same path/name/range but role changed", False
         return "candidate: same path/name at a different range", False
     if new_by_name_kind.get((sym["name"], sym["kind"])):
         return "candidate: same name/kind elsewhere (scope/merge)", False
@@ -220,7 +248,7 @@ def classify_removed_identity(
     if sym["kind"] == "field" and re.search(
         rf"\b(?:struct|union|enum|class)\s+{re.escape(sym['name'])}\s*;", text
     ):
-        return "confirmed: forward tag declaration removed", True
+        return "candidate: forward-tag-like line (whole-line regex)", False
     if re.search(rf"(?:^|[;{{}}])\s*{re.escape(sym['name'])}\s*\(", text):
         return "candidate: macro invocation field removed (phantom)", False
     if re.search(rf"\b{re.escape(sym['name'])}\b", text):
@@ -286,7 +314,27 @@ def main() -> None:
         )
         for key in removed
     }
+    if old_digest != new_digest or old_files != new_files:
+        classification = {
+            key: (
+                label.replace("confirmed:", "candidate (corpus mismatch):"),
+                False,
+            )
+            if confirmed
+            else (label, False)
+            for key, (label, confirmed) in classification.items()
+        }
     removed_by_class = Counter(label for label, _ in classification.values())
+    removed_field_by_class = Counter(
+        label
+        for key, (label, _) in classification.items()
+        if old_symbols[key]["kind"] == "field"
+    )
+    removed_struct_by_class = Counter(
+        label
+        for key, (label, _) in classification.items()
+        if old_symbols[key]["kind"] == "struct"
+    )
     confirmed_by_class = Counter(
         label for label, confirmed in classification.values() if confirmed
     )
@@ -393,22 +441,20 @@ def main() -> None:
             "added": len(added),
             "common": len(common),
             "changed_common": len(changed),
-            "changed_breakdown": dict(changed_breakdown.most_common()),
-            "local_changes": {str(k): v for k, v in local_changes.most_common()},
-            "old_by_kind": dict(Counter(v["kind"] for v in old_symbols.values()).most_common()),
-            "new_by_kind": dict(Counter(v["kind"] for v in new_symbols.values()).most_common()),
-            "removed_by_kind": dict(removed_by_kind.most_common()),
-            "added_by_kind": dict(added_by_kind.most_common()),
-            "removed_by_class": dict(removed_by_class.most_common()),
-            "confirmed_by_class": dict(confirmed_by_class.most_common()),
-            "removed_field_reclassified_as": dict(removed_field_subkinds.most_common()),
+            "changed_breakdown": stable_counter_dict(changed_breakdown),
+            "local_changes": stable_counter_dict(local_changes),
+            "old_by_kind": stable_counter_dict(Counter(v["kind"] for v in old_symbols.values())),
+            "new_by_kind": stable_counter_dict(Counter(v["kind"] for v in new_symbols.values())),
+            "removed_by_kind": stable_counter_dict(removed_by_kind),
+            "added_by_kind": stable_counter_dict(added_by_kind),
+            "removed_by_class": stable_counter_dict(removed_by_class),
+            "removed_field_by_class": stable_counter_dict(removed_field_by_class),
+            "removed_struct_by_class": stable_counter_dict(removed_struct_by_class),
+            "confirmed_by_class": stable_counter_dict(confirmed_by_class),
+            "removed_field_reclassified_as": stable_counter_dict(removed_field_subkinds),
             "missing_field_candidates": missing_field_candidates,
-            "old_by_identity": {
-                str(k): v for k, v in identity_counter(old_symbols).most_common()
-            },
-            "new_by_identity": {
-                str(k): v for k, v in identity_counter(new_symbols).most_common()
-            },
+            "old_by_identity": stable_counter_dict(identity_counter(old_symbols)),
+            "new_by_identity": stable_counter_dict(identity_counter(new_symbols)),
             "removed_samples": sample(removed, args.samples),
             "added_samples": sample(added, args.samples),
             "removed_samples_by_class": {
@@ -418,12 +464,12 @@ def main() -> None:
             "changed_samples": sample(changed, min(5, args.samples)),
         },
         "locations": {
-            "old_by_role": {str(k): v for k, v in location_roles(old_locations).most_common()},
-            "new_by_role": {str(k): v for k, v in location_roles(new_locations).most_common()},
+            "old_by_role": stable_counter_dict(location_roles(old_locations)),
+            "new_by_role": stable_counter_dict(location_roles(new_locations)),
         },
         "refs": {
-            "old_by_status": dict(status_counts(old_refs).most_common()),
-            "new_by_status": dict(status_counts(new_refs).most_common()),
+            "old_by_status": stable_counter_dict(status_counts(old_refs)),
+            "new_by_status": stable_counter_dict(status_counts(new_refs)),
             "only_old": sum((old_refs - new_refs).values()),
             "only_new": sum((new_refs - old_refs).values()),
         },
@@ -433,10 +479,10 @@ def main() -> None:
             "WARNING: corpus digest/count mismatch; symbol/ref deltas are not same-corpus evidence",
             file=sys.stderr,
         )
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+    print(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True))
     if args.json:
         Path(args.json).write_text(
-            json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8"
         )
 
 

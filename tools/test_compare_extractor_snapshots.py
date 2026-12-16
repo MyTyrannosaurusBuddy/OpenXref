@@ -2,6 +2,12 @@
 """Unit regressions for tools/compare-extractor-snapshots.py."""
 
 import importlib.util
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -34,6 +40,75 @@ def sym(name, kind="field"):
     }
 
 
+class CompareCliTest(unittest.TestCase):
+    def make_index(self, root: Path, name: str, file_hash: str):
+        index = root / name
+        gen = index / "generations" / f"gen-{name}"
+        gen.mkdir(parents=True)
+        (index / "CURRENT").write_text(f"gen-{name}\n", encoding="utf-8")
+        (gen / "manifest.json").write_text(
+            '{"builder":{"version":"test"},"extractor_version":21}\n',
+            encoding="utf-8",
+        )
+        conn = sqlite3.connect(gen / "index.sqlite")
+        conn.executescript(
+            """
+            CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT, hash TEXT, lang TEXT,
+                               repo TEXT, size INTEGER);
+            CREATE TABLE symbols(id INTEGER PRIMARY KEY, scheme TEXT, key TEXT, name TEXT,
+                                 kind TEXT, lang TEXT, container TEXT, scope TEXT,
+                                 origin TEXT, is_local INTEGER, internal_linkage INTEGER);
+            CREATE TABLE symbol_locations(id INTEGER PRIMARY KEY, symbol_id INTEGER,
+                                 file_id INTEGER, start_byte INTEGER, end_byte INTEGER,
+                                 line INTEGER, col INTEGER, end_line INTEGER, end_col INTEGER,
+                                 role TEXT, origin TEXT);
+            CREATE TABLE refs(id INTEGER PRIMARY KEY, file_id INTEGER, start_byte INTEGER,
+                              end_byte INTEGER, name TEXT, kind TEXT, resolution_status TEXT,
+                              origin TEXT, enclosing_symbol_id INTEGER,
+                              candidate_count INTEGER, candidates_truncated INTEGER);
+            """
+        )
+        conn.execute(
+            "INSERT INTO files(id,path,hash,lang,repo,size) VALUES(1,'a.c',?,'c','',1)",
+            (file_hash,),
+        )
+        conn.commit()
+        conn.close()
+
+    def test_corpus_mismatch_warns_and_output_is_seed_stable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_index(root, "old", "hash-old")
+            self.make_index(root, "new", "hash-new")
+            script = Path(__file__).with_name("compare-extractor-snapshots.py")
+            outputs = []
+            for seed in ("1", "2", "3"):
+                report = root / f"report-{seed}.json"
+                env = dict(os.environ, PYTHONHASHSEED=seed)
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(script),
+                        str(root / "old"),
+                        str(root / "new"),
+                        "--json",
+                        str(report),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("WARNING: corpus digest/count mismatch", result.stderr)
+                data = json.loads(report.read_text(encoding="utf-8"))
+                self.assertFalse(data["corpus"]["match"])
+                self.assertIsNotNone(data["corpus"]["warning"])
+                outputs.append((result.stdout, report.read_bytes()))
+            self.assertEqual(outputs[0], outputs[1])
+            self.assertEqual(outputs[1], outputs[2])
+
+
 class StatusCountsTest(unittest.TestCase):
     def test_multiplicity_is_not_deduplicated(self):
         refs = Counter(
@@ -50,6 +125,21 @@ class StatusCountsTest(unittest.TestCase):
 
 class ClassifyRemovedTest(unittest.TestCase):
     def classify(self, old_symbols, new_symbols, old_locations, new_locations):
+        def normalize(locations):
+            return {
+                key: [
+                    {
+                        **location,
+                        "role": location.get("role", "definition"),
+                        "origin": location.get("origin", "l1"),
+                    }
+                    for location in values
+                ]
+                for key, values in locations.items()
+            }
+
+        old_locations = normalize(old_locations)
+        new_locations = normalize(new_locations)
         old_paths = module.symbol_paths(old_locations)
         new_paths = module.symbol_paths(new_locations)
         new_by_path_name = {}
@@ -83,7 +173,26 @@ class ClassifyRemovedTest(unittest.TestCase):
             {new_key: [{"path": "a.c", "start": 11, "end": 12, "line": 1}]},
         )
         self.assertTrue(confirmed, label)
-        self.assertIn("same byte range", label)
+        self.assertIn("same path/name/range and role", label)
+
+    def test_same_range_different_role_is_only_a_candidate(self):
+        old_key, new_key = ("l1", "old"), ("l1", "new")
+        label, confirmed = self.classify(
+            {old_key: sym("x")},
+            {new_key: sym("x", "struct")},
+            {
+                old_key: [
+                    {"path": "a.c", "start": 11, "end": 12, "line": 1, "role": "definition"}
+                ]
+            },
+            {
+                new_key: [
+                    {"path": "a.c", "start": 11, "end": 12, "line": 1, "role": "declaration"}
+                ]
+            },
+        )
+        self.assertFalse(confirmed)
+        self.assertIn("role changed", label)
 
     def test_same_name_in_another_file_is_only_a_candidate(self):
         old_key, new_key = ("l1", "old"), ("l1", "new")

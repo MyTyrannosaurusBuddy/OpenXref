@@ -39,6 +39,13 @@ The extractor-18 builder embedded `commit=unknown`; it was built from worktree
 21 and facts schema 2. The full machine-readable diff is
 `docs/data/extractor-diff-18-19.json`.
 
+Disk usage measured with `du -sb`: extractor 18 generation 877,897,073 bytes,
+extractor 19 generation 877,872,553 bytes (both retained on the compute host).
+`symbol_locations` is the final index table, not raw parser output; raw
+extracted/def positions and merge counts are not retained in the published
+index, so this report does not claim them. The reported 488,059 / 486,823 are
+final location rows.
+
 ## Counts
 
 | Metric | Extractor 18 | Extractor 19 | Delta |
@@ -64,36 +71,45 @@ The net is entirely field/struct identity churn:
   nested tags); net +4.
 - `653 - 4 = 649`.
 
-The 653 removed field identities classify as:
+The 653 removed field identities classify as **heuristic candidates**. Only
+same path+name+byte-range+role is confirmed; everything else remains a
+candidate pending #52/source review:
 
 | Class | Count |
 |---|---:|
-| reclassified on the same path, by new kind | 323 |
-| changed to another kind elsewhere | 132 |
-| same name/kind under another path (scope/merge) | 74 |
-| **field name still present in source but not extracted** | **119** |
-| macro invocation field removed (phantom) | 5 |
+| **confirmed** same path/name/range and role | 178 |
+| candidate: same path/name at a different range | 128 |
+| candidate: same path/name/range but role changed | 17 |
+| candidate: same name under another kind (no same path) | 132 |
+| candidate: same name/kind elsewhere (scope/merge) | 74 |
+| **candidate: field name present in source, no extracted identity** | **119** |
+| candidate: macro-invocation field (phantom) | 5 |
 
-The 323 same-path reclassifications become: struct 184, field 97, macro 88,
-variable 56, enum 9, function 6, class 2 (`removed_field_reclassified_as`
-counts kinds, so one old field can map to multiple new kinds). Examples:
+The confirmed 178 become: struct 184, field 97, macro 88, variable 56,
+enum 9, function 6, class 2 (`removed_field_reclassified_as` counts kinds, so
+one old field can map to multiple new kinds). The label is still
+"confirmed location overlap + role", not a proof that every old location was
+preserved: 5 confirmations match only 1 of 2 old locations and 5 match 2 of 2.
+Examples:
 
 - `struct ExpansionData { ... }` nested in a class was an old `field`
-  identity; extractor 19 emits a `struct`.
+  identity; extractor 19 emits a `struct` at the same range.
 - forward declarations such as `struct pfioc_qstats {` / `struct Inner;`
   no longer create phantom fields; the tag identity owns them.
 - `NSTAT_SRC_UPDATE_FIELDS;` / `PAD_ARG_(...)` macro calls were old phantom
-  fields; only 5 remain as a separate macro-invocation class in this corpus.
+  fields; only 5 remain as a separate macro-invocation candidate class.
 
-The 74 scope/merge cases are the same name/kind under another path; the 132
-"changed elsewhere" are same-name identities with a different kind and no
-same-path match. These are not lost definitions; they are identity/kind moves.
+The 74 same-name/kind-elsewhere and 132 same-name-other-kind cases are
+**candidate** merges/moves, not proven "not lost": cross-file/same-name alone
+is not evidence. The JSON keeps them unresolved.
 
-## Real defect candidate: 119 fields with source names still present
+## Candidate: 119 fields with source names still present
 
-The 119 identities are not explained by reclassification: the source line
-still contains the old field name, and the new build does not expose it under
-any identity. Minimal reproduction with real extractor binaries:
+The 119 identities are candidates, not a proven missing-field total. The
+source line still contains the old field name, and the new build does not
+expose it under any identity. At least the concrete extractor-18 example is
+compiler-verified legal C, and #52 tracks the parser fix. Minimal reproduction
+with real extractor binaries:
 
 ```c
 struct task {
@@ -112,14 +128,13 @@ Other examples: `bpfp_header` (`bsd/net/bpf_private.h:307`),
 `bd_prev_fbuf` (`bsd/net/bpfdesc.h:165`), `mnt_vnodecovered`
 (`bsd/sys/mount_internal.h`). The common shape is an attribute/macro between
 the type and the declarator (`__sized_by`, `__counted_by`, `__indexable`,
-`XNU_PTRAUTH_SIGNED_PTR`, `STAILQ_ENTRY`). The extractor-19 field-capture
-cleanup skipped/deprioritized nodes whose tree-sitter `declarator` resolution
-is hidden by those decorations.
+`XNU_PTRAUTH_SIGNED_PTR`, `STAILQ_ENTRY`). The full locatable list is
+`symbols.missing_field_candidates` in
+`docs/data/extractor-diff-18-19.json`.
 
-This is reported as a defect candidate for Review scheduling; this branch does
-not change the parser or extractor version, so it does not silently alter the
-production snapshot. Evidence is reproducible with the snippet above and the
-two binaries listed in this document.
+This report does not change the parser or extractor version. #52 owns the
+actual parser fix and targeted XNU re-check; 119 must not be read as 119
+independently confirmed regressions.
 
 ## Reference changes
 
