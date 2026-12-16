@@ -1004,7 +1004,12 @@ fn member_declaration<'a>(node: Node<'a>, source: &[u8]) -> Option<MemberDecl<'a
         return Some(decl);
     }
     // A macro invocation parsed as the declarator keeps the real field as a
-    // trailing ERROR identifier (`__counted_by(len) data`).
+    // trailing ERROR identifier (`__counted_by(len) data`). A normal field
+    // followed by an attribute macro (`int a[2] CONST;`) has no macro-shaped
+    // declarator and must keep its own name.
+    if !has_macro_shaped_declarator(node) {
+        return None;
+    }
     let declarator = node.child_by_field_name("declarator")?;
     let mut cursor = node.walk();
     let found = node
@@ -1042,6 +1047,26 @@ fn collect_function_declarators<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
     for child in node.children(&mut cursor) {
         collect_function_declarators(child, out);
     }
+}
+
+/// A decorator macro parsed as a function declarator with argument-list-like
+/// parameters, e.g. `*__counted_by(len) data`. A real method signature does
+/// not qualify.
+fn has_macro_shaped_declarator(node: Node) -> bool {
+    let mut declarator = node.child_by_field_name("declarator");
+    while let Some(current) = declarator {
+        if current.kind() == "function_declarator" {
+            let name_ok = matches!(
+                current.child_by_field_name("declarator").map(|n| n.kind()),
+                Some("identifier" | "field_identifier")
+            );
+            if name_ok && !parameters_are_function_signature(current) {
+                return true;
+            }
+        }
+        declarator = current.child_by_field_name("declarator");
+    }
+    false
 }
 
 /// Find a provable real method declarator, either in the named declarator
