@@ -81,6 +81,7 @@ jobs:
           bash deploy/release/test-verify-archive.sh
           bash deploy/release/test-package-args.sh
           bash deploy/cloud/test-source-match.sh
+          python3 tools/test_compare_extractor_snapshots.py
       - name: Package dry-run
         shell: bash
         run: |

@@ -24,8 +24,15 @@ from pathlib import Path
 
 
 def generation_dir(index_dir: Path) -> tuple[str, Path, dict]:
-    gen = (index_dir / "CURRENT").read_text(encoding="utf-8").strip()
-    path = index_dir / "generations" / gen
+    current = index_dir / "CURRENT"
+    if current.exists():
+        gen = current.read_text(encoding="utf-8").strip()
+        path = index_dir / "generations" / gen
+    else:
+        # Also accept a generation directory directly (useful for retained
+        # production generations).
+        path = index_dir
+        gen = path.name
     manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
     return gen, path, manifest
 
@@ -160,6 +167,66 @@ class SourceLines:
         return lines[line1 - 1] if line1 <= len(lines) else ""
 
 
+def status_counts(refs: Counter) -> Counter:
+    """Ref counts by status, preserving Counter multiplicity.
+
+    `Counter(k[5] for k in refs)` iterates distinct keys only; a key that
+    occurs N times must contribute N.
+    """
+    out = Counter()
+    for key, count in refs.items():
+        out[key[5]] += count
+    return out
+
+
+def classify_removed_identity(
+    key: tuple[str, str],
+    old_symbols: dict,
+    new_symbols: dict,
+    old_locations: dict,
+    new_locations: dict,
+    old_paths: dict,
+    new_by_path_name: dict,
+    new_by_name_kind: dict,
+    new_by_name: dict,
+    source: "SourceLines",
+) -> tuple[str, bool]:
+    sym = old_symbols[key]
+    same_path_keys = {
+        other
+        for path in old_paths.get(key, ())
+        for other in new_by_path_name.get((path, sym["name"]), ())
+    }
+    if same_path_keys:
+        old_ranges = {
+            (loc["path"], loc["start"], loc["end"])
+            for loc in old_locations.get(key, [])
+        }
+        same_range = any(
+            (loc["path"], loc["start"], loc["end"]) in old_ranges
+            for other in same_path_keys
+            for loc in new_locations.get(other, [])
+        )
+        if same_range:
+            return "confirmed: same path/name at the same byte range", True
+        return "candidate: same path/name at a different range", False
+    if new_by_name_kind.get((sym["name"], sym["kind"])):
+        return "candidate: same name/kind elsewhere (scope/merge)", False
+    if new_by_name.get(sym["name"]):
+        return "candidate: same name under another kind", False
+    locations = old_locations.get(key, [])
+    text = " | ".join(source.line(loc["path"], loc["line"]) for loc in locations)
+    if sym["kind"] == "field" and re.search(
+        rf"\b(?:struct|union|enum|class)\s+{re.escape(sym['name'])}\s*;", text
+    ):
+        return "confirmed: forward tag declaration removed", True
+    if re.search(rf"(?:^|[;{{}}])\s*{re.escape(sym['name'])}\s*\(", text):
+        return "candidate: macro invocation field removed (phantom)", False
+    if re.search(rf"\b{re.escape(sym['name'])}\b", text):
+        return "candidate: name present, not extracted", False
+    return "candidate: other missing identity", False
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("old")
@@ -203,39 +270,54 @@ def main() -> None:
             new_by_path_name[(path, sym["name"])].add(key)
     source = SourceLines(Path(args.source_root) if args.source_root else None)
 
-    def classify_removed(key: tuple[str, str]) -> str:
-        sym = old_symbols[key]
-        locations = old_locations.get(key, [])
-        if any(new_by_path_name.get((path, sym["name"])) for path in old_paths.get(key, ())):
-            return f"{sym['kind']} reclassified on the same path"
-        if new_by_name_kind.get((sym["name"], sym["kind"])):
-            return "same name/kind under another path (scope/merge)"
-        if new_by_name.get(sym["name"]):
-            return f"{sym['kind']} changed to another kind elsewhere"
-        texts = [source.line(loc["path"], loc["line"]) for loc in locations]
-        text = " | ".join(texts)
-        if sym["kind"] == "field" and re.search(
-            rf"\b(?:struct|union|enum|class)\s+{re.escape(sym['name'])}\s*;", text
-        ):
-            return "forward tag declaration removed"
-        if re.search(rf"(?:^|[;{{}}])\s*{re.escape(sym['name'])}\s*\(", text):
-            return "macro invocation field removed (phantom)"
-        if re.search(rf"\b{re.escape(sym['name'])}\b", text):
-            return "field name still present in source but not extracted"
-        return f"other {sym['kind']} identity removed"
-
-    removed_by_class = Counter(classify_removed(key) for key in removed)
+    classification = {
+        key: classify_removed_identity(
+            key,
+            old_symbols,
+            new_symbols,
+            old_locations,
+            new_locations,
+            old_paths,
+            new_by_path_name,
+            new_by_name_kind,
+            new_by_name,
+            source,
+        )
+        for key in removed
+    }
+    removed_by_class = Counter(label for label, _ in classification.values())
+    confirmed_by_class = Counter(
+        label for label, confirmed in classification.values() if confirmed
+    )
     removed_keys_by_class = defaultdict(list)
-    for key in removed:
-        removed_keys_by_class[classify_removed(key)].append(key)
+    for key, (label, _) in classification.items():
+        removed_keys_by_class[label].append(key)
+    missing_field_candidates = sorted(
+        [
+            {
+                "scheme": key[0],
+                "key": key[1],
+                "name": old_symbols[key]["name"],
+                "lang": old_symbols[key]["lang"],
+                "scope": old_symbols[key]["scope"],
+                "locations": old_locations.get(key, []),
+            }
+            for key, (label, _) in classification.items()
+            if label == "candidate: name present, not extracted"
+            and old_symbols[key]["kind"] == "field"
+        ],
+        key=lambda item: item["key"],
+    )
     removed_field_subkinds = Counter()
     for key in removed:
         if old_symbols[key]["kind"] != "field":
             continue
-        same_path = new_by_path_name.get(
-            (next(iter(old_paths.get(key, ())), ""), old_symbols[key]["name"])
-        )
-        kinds = sorted({new_symbols[other]["kind"] for other in (same_path or ())})
+        same_path = {
+            other
+            for path in old_paths.get(key, ())
+            for other in new_by_path_name.get((path, old_symbols[key]["name"]), ())
+        }
+        kinds = sorted({new_symbols[other]["kind"] for other in same_path})
         for kind in kinds:
             removed_field_subkinds[kind] += 1
     removed_by_kind = Counter(old_symbols[key]["kind"] for key in removed)
@@ -283,6 +365,11 @@ def main() -> None:
             "files": {"old": old_files, "new": new_files},
             "digest": {"old": old_digest, "new": new_digest},
             "match": old_files == new_files and old_digest == new_digest,
+            "warning": None
+            if old_files == new_files and old_digest == new_digest
+            else "corpus mismatch: counts/refs below are not same-corpus evidence",
+            "locations_measure": "final symbol_locations rows, not raw parser symbol/def positions",
+            "raw_parse_counts": "not retained in the published index",
         },
         "builders": {
             "old": old_manifest.get("builder"),
@@ -312,7 +399,9 @@ def main() -> None:
             "removed_by_kind": dict(removed_by_kind.most_common()),
             "added_by_kind": dict(added_by_kind.most_common()),
             "removed_by_class": dict(removed_by_class.most_common()),
+            "confirmed_by_class": dict(confirmed_by_class.most_common()),
             "removed_field_reclassified_as": dict(removed_field_subkinds.most_common()),
+            "missing_field_candidates": missing_field_candidates,
             "old_by_identity": {
                 str(k): v for k, v in identity_counter(old_symbols).most_common()
             },
@@ -332,12 +421,17 @@ def main() -> None:
             "new_by_role": {str(k): v for k, v in location_roles(new_locations).most_common()},
         },
         "refs": {
-            "old_by_status": dict(Counter(k[5] for k in old_refs).most_common()),
-            "new_by_status": dict(Counter(k[5] for k in new_refs).most_common()),
+            "old_by_status": dict(status_counts(old_refs).most_common()),
+            "new_by_status": dict(status_counts(new_refs).most_common()),
             "only_old": sum((old_refs - new_refs).values()),
             "only_new": sum((new_refs - old_refs).values()),
         },
     }
+    if not report["corpus"]["match"]:
+        print(
+            "WARNING: corpus digest/count mismatch; symbol/ref deltas are not same-corpus evidence",
+            file=sys.stderr,
+        )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     if args.json:
         Path(args.json).write_text(
