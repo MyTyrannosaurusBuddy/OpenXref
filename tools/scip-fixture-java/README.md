@@ -71,6 +71,18 @@ with references on lines 8 and 11.
 
 ## Stale source negative
 
-Modify `src/demo/Main.java` after building the L1 snapshot, then import the
+Modify `src/demo/Main.java` first, then build (or update) the L1 snapshot so it
+contains the modified source, record `CURRENT`, and only then import the
 original `index.scip` with `--strict`: it must fail with a source manifest
 fingerprint mismatch and leave `CURRENT` unchanged.
+
+## Verify committed bytes without producer jars
+
+```bash
+XREF_BIN=$PWD/target/release/xref bash tools/scip-fixture-java/verify-committed.sh
+```
+
+The script stages the committed source at `/tmp/scip-java-stage` (matching the
+committed SCIP `project_root`), checks the committed `index.scip` SHA-256,
+performs strict import, runs golden probes, and verifies the stale negative.
+CI package job runs this script against the built release binary.

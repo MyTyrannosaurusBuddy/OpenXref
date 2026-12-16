@@ -73,6 +73,12 @@ jobs:
         run: npm ci && npm run build
       - name: Build release CLI
         run: cargo build --release --locked -p xref-cli
+      - name: Verify committed scip-java fixture
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-java/verify-committed.sh
+      - name: Benchmark harness tests and 50-file smoke
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_scale.py -v
       - name: Release gate unit tests
         shell: bash
         run: |
