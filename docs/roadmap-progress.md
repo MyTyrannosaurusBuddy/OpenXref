@@ -6,21 +6,22 @@ slices.
 
 | Issue | Theme | State | Next concrete slice |
 |---|---|---|---|
-| #32 | Reproducible scale/quality/latency benchmarks | Extractor delta shipped | Fixed XNU corpus extractor 18→19 diff + defect evidence; next historical extractor/early record reproduction and 1M limit |
+| #32 | Reproducible scale/quality/latency benchmarks | Extractor delta shipped | Fixed XNU extractor 18→19 diff + heuristic candidates + deterministic tool; next historical baseline/1M and broader benchmark matrix |
 | #33 | Workspace/repository/revision identity | First slice shipped | `/api/v1/workspace` exposes repo names/file counts; next: actual commit/dirty or explicit unknown per repo |
 | #34 | Retained immutable snapshots | First slice shipped | `/api/v1/snapshots` lists generations/current/loaded; next explicit retained selection + GC dry-run |
 | #35 | Resumable bounded search/refs | Partial | Default-view refs keyset postings shipped; next per-origin postings, full-text/symbol/file continuation and completion/count contract |
-| #36 | Admission, budgets, latency isolation | Second slice shipped | Refs row/target budgets, strict 2 MiB/256 KiB HTTP limits, includes budget and work counters; next cancellation and true readiness |
+| #36 | Admission, budgets, latency isolation | Second slice shipped | Refs row/target/byte budgets, strict HTTP limits, include/span separate cuts and page-boundary defer; next cancellation and true readiness |
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
 | #38 | Metadata navigation and suggestions | Not started | Shared path index for children; bounded prefix suggest API |
 | #39 | Real SCIP C/C++/Java validation | C/C++ first slice shipped | Real scip-clang 0.4.3 + clang 18 fixture imported strictly; next Java/Kotlin producer and more contexts |
 | #40 | Explicit language/corpus capabilities | Partial | Capability matrix + per-snapshot language counts + TSX; next skip/parse-failure reasons and new grammars |
 | #41 | Evidence-aware relationships | Not started | Typed SCIP enclosing/call edges with origin/provenance; one-hop API |
 | #42 | Agent-native typed API/CLI/MCP | First slice shipped | `xref search --json` shares the HTTP hit shape; next `xref xref --json`, capabilities/schema and context bundle |
-| #43 | Human reading workbench | Partial | Refs paging + file outline shipped; next keyboard/open-preview and definition filters |
+| #43 | Human reading workbench | Partial | Refs paging + file outline + resizable detail panel shipped; next keyboard/open-preview and definition filters |
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
 | #46 | CI/releases/compatibility gates | Partial | Three-OS package/install dry-run green; next tagged GitHub Release and transitive notices |
+| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 21 restores 104 fields with no removals; next Review acceptance and targeted parser limitations |
 
 ## Delivered first slices
 
@@ -374,10 +375,14 @@ metrics endpoint, mixed-load benchmark evidence and true readiness.
   visible after a symbol click; Playwright covers switching between them.
 
 - The cross-reference panel has a left-edge resize handle (280–760 px,
-  persisted in localStorage, double-click resets to 330 px). The grid uses
+  persisted in localStorage, double-click/Home resets to 330 px). The grid uses
   the same CSS variable, so narrowing/widening the panel moves the editor and
   the floating outline together; Playwright checks both the panel width and
   outline x-position.
+- Resize keeps the user's preferred width separately from the current display
+  width, so shrinking the viewport and expanding it restores the dragged
+  width. The separator is keyboard-focusable with ARIA min/max/now and
+  ArrowLeft/Right ±20 px. Playwright covers 1400→900→1400, focus and keys.
 - MIG `.defs` files are detected as `mig` and parsed for
   `routine`/`simpleroutine` identifiers. A C caller of
   `UNDAlertCompletedWithResult_rpc` now resolves to
@@ -486,5 +491,5 @@ preview and keyboard navigation.
 - `384df9f`: extractor 8, attribute argument/builtin evidence fixes, search
   mode intent isolation, project config startup validation.
 - `c107a6a`: recorded user directory navigation after deep links.
-- Deployment `0771352` (binary + web); index
+- Deployment `0771352` (binary) + `0a1c51a` (web); index
   `gen-1797388305216`, extractor 21, format 21; compatible.
