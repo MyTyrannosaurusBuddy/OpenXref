@@ -33,6 +33,20 @@ DEFAULT_SEED = 20261216
 DEFAULT_HEAVY_QUERY = "/worker_[0-9]+_[0-9]+/"
 
 
+class HarnessFailure(Exception):
+    """Failure carrying optional manifest/results for a machine-readable report."""
+
+    def __init__(
+        self,
+        message: str,
+        manifest: dict | None = None,
+        results: dict | None = None,
+    ):
+        super().__init__(message)
+        self.manifest = manifest
+        self.results = results
+
+
 def content_for(index: int, lines_per_file: int, seed: int) -> str:
     h = hashlib.sha256(f"{seed}:{index}".encode()).digest()
     value = int.from_bytes(h[:4], "little") % 97
@@ -148,7 +162,15 @@ def http_json(port: int, path: str, timeout: float = 20.0) -> dict:
             body = response.read()
     except urllib.error.HTTPError as http_error:
         status = http_error.code
-        body = http_error.read()
+        try:
+            body = http_error.read()
+        except Exception as exc:  # noqa: BLE001 - read failure is an explicit error
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            try:
+                http_error.close()
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as exc:  # noqa: BLE001 - recorded as an explicit error
         error = f"{type(exc).__name__}: {exc}"
     elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -196,6 +218,60 @@ def summarize_results(records: list[dict]) -> dict:
     }
 
 
+def accounting_for(
+    planned_endpoints: list[tuple[str, str]],
+    records: list[dict],
+    worker_errors: list[str],
+) -> dict:
+    planned_by_kind = Counter(kind for kind, _ in planned_endpoints)
+    accounted_by_kind = Counter(record.get("kind", "unknown") for record in records)
+    missing_by_kind = {
+        kind: max(0, planned_by_kind.get(kind, 0) - accounted_by_kind.get(kind, 0))
+        for kind in sorted(planned_by_kind)
+    }
+    extra_by_kind = {
+        kind: max(0, accounted_by_kind.get(kind, 0) - planned_by_kind.get(kind, 0))
+        for kind in sorted(accounted_by_kind)
+    }
+    planned = len(planned_endpoints)
+    accounted = len(records)
+    return {
+        "planned_requests": planned,
+        "accounted_requests": accounted,
+        "missing_requests": planned - accounted if planned > accounted else 0,
+        "extra_requests": accounted - planned if accounted > planned else 0,
+        "planned_by_endpoint": dict(sorted(planned_by_kind.items())),
+        "accounted_by_endpoint": dict(sorted(accounted_by_kind.items())),
+        "missing_by_endpoint": missing_by_kind,
+        "extra_by_endpoint": extra_by_kind,
+        "worker_errors": list(worker_errors),
+    }
+
+
+def accounting_problems(accounting: dict) -> list[str]:
+    problems = []
+    if accounting["accounted_requests"] != accounting["planned_requests"]:
+        problems.append(
+            f"planned {accounting['planned_requests']} but accounted "
+            f"{accounting['accounted_requests']} requests"
+        )
+    if accounting["missing_requests"] or any(
+        v for v in accounting["missing_by_endpoint"].values()
+    ):
+        problems.append(
+            f"missing requests: {accounting['missing_by_endpoint']}"
+        )
+    if accounting["extra_requests"] or any(
+        v for v in accounting["extra_by_endpoint"].values()
+    ):
+        problems.append(f"extra requests: {accounting['extra_by_endpoint']}")
+    if accounting["worker_errors"]:
+        problems.append(
+            f"{len(accounting['worker_errors'])} worker exception(s)"
+        )
+    return problems
+
+
 def make_record(kind: str, result: dict) -> dict:
     outcome = "error"
     if result["error"] is None:
@@ -234,6 +310,7 @@ def run_light_phase(
     port: int, endpoints: list[tuple[str, str]], concurrency: int
 ) -> dict:
     records: list[dict] = []
+    worker_errors: list[str] = []
     lock = threading.Lock()
     cursor = 0
     barrier = threading.Barrier(concurrency + 1)
@@ -247,10 +324,26 @@ def run_light_phase(
                     return
                 kind, path = endpoints[cursor]
                 cursor += 1
-            result = http_json(port, path)
-            record = make_record(kind, result)
-            if kind == "xref" and result["error"] is None and isinstance(result["payload"], dict):
-                record["xref_status"] = result["payload"].get("status")
+            try:
+                result = http_json(port, path)
+                record = make_record(kind, result)
+                if (
+                    kind == "xref"
+                    and result["error"] is None
+                    and isinstance(result["payload"], dict)
+                ):
+                    record["xref_status"] = result["payload"].get("status")
+            except Exception as exc:  # noqa: BLE001 - worker failures are counted
+                message = f"{kind} {path}: {type(exc).__name__}: {exc}"
+                with lock:
+                    worker_errors.append(message)
+                record = {
+                    "kind": kind,
+                    "outcome": "error",
+                    "status": 0,
+                    "elapsed_ms": 0.0,
+                    "error": f"worker exception: {type(exc).__name__}: {exc}",
+                }
             with lock:
                 records.append(record)
 
@@ -262,9 +355,12 @@ def run_light_phase(
         thread.join()
     summary = summarize_results(records)
     xref_statuses = Counter(
-        r.get("xref_status") for r in records if r["kind"] == "xref"
+        r.get("xref_status")
+        for r in records
+        if r["kind"] == "xref" and r.get("xref_status") is not None
     )
     summary["xref_resolution_statuses"] = dict(sorted(xref_statuses.items()))
+    summary.update(accounting_for(endpoints, records, worker_errors))
     return summary
 
 
@@ -289,19 +385,38 @@ def run_mixed_phase(
         {"q": heavy_query, "limit": heavy_limit}
     )
     heavy_records: list[dict] = []
+    heavy_worker_errors: list[str] = []
     heavy_lock = threading.Lock()
     stop = threading.Event()
     started = threading.Event()
     first_completed = threading.Event()
     barrier = threading.Barrier(heavy_concurrency + 1)
-    sampler = {"samples": 0, "max_active_jobs": 0, "min_available_workers": None, "overloaded_samples": 0}
+    sampler = {
+        "samples": 0,
+        "max_active_jobs": 0,
+        "min_available_workers": None,
+        "overloaded_samples": 0,
+    }
 
     def heavy_worker() -> None:
         barrier.wait()
         started.set()
         while not stop.is_set():
-            result = http_json(port, heavy_path)
-            record = make_record("search", result)
+            try:
+                result = http_json(port, heavy_path)
+                record = make_record("search", result)
+            except Exception as exc:  # noqa: BLE001 - worker failures are counted
+                message = f"search {heavy_path}: {type(exc).__name__}: {exc}"
+                with heavy_lock:
+                    heavy_worker_errors.append(message)
+                record = {
+                    "kind": "search",
+                    "outcome": "error",
+                    "status": 0,
+                    "elapsed_ms": 0.0,
+                    "error": f"worker exception: {type(exc).__name__}: {exc}",
+                }
+            record["completed_at"] = time.perf_counter()
             with heavy_lock:
                 heavy_records.append(record)
             first_completed.set()
@@ -340,17 +455,35 @@ def run_mixed_phase(
     started.wait(timeout=2.0)
     first_completed.wait(timeout=5.0)
     sampler_thread.start()
-    started_at = time.perf_counter()
-    light = run_light_phase(port, endpoints, light_concurrency)
-    elapsed = time.perf_counter() - started_at
-    stop.set()
-    for thread in heavy_threads:
-        thread.join()
-    sampler_thread.join()
+    light_started_at = time.perf_counter()
+    try:
+        light = run_light_phase(port, endpoints, light_concurrency)
+    finally:
+        light_finished_at = time.perf_counter()
+        stop.set()
+        for thread in heavy_threads:
+            thread.join()
+        sampler_thread.join()
     heavy = summarize_results(heavy_records)
-    heavy["duration_s"] = round(elapsed, 3)
-    if heavy_concurrency > 0 and elapsed > 0:
-        heavy["approx_requests_per_s"] = round(len(heavy_records) / elapsed, 2)
+    warmup_completed = sum(
+        1 for r in heavy_records if r["completed_at"] < light_started_at
+    )
+    overlap_completed = sum(
+        1
+        for r in heavy_records
+        if light_started_at <= r["completed_at"] <= light_finished_at
+    )
+    teardown_completed = sum(
+        1 for r in heavy_records if r["completed_at"] > light_finished_at
+    )
+    heavy["overlap_evidence"] = {
+        "light_window_s": round(light_finished_at - light_started_at, 3),
+        "heavy_records_total": len(heavy_records),
+        "heavy_completed_before_light": warmup_completed,
+        "heavy_completed_during_light": overlap_completed,
+        "heavy_completed_after_light": teardown_completed,
+    }
+    heavy["worker_errors"] = list(heavy_worker_errors)
     return light, heavy, sampler
 
 
@@ -535,6 +668,23 @@ def run(args: argparse.Namespace) -> tuple[dict, dict]:
     heavy_counts = heavy["counts"]
     mixed_light_counts = mixed_light["counts"]
     recovery_counts = recovery["counts"]
+    accounting_keys = (
+        "planned_requests",
+        "accounted_requests",
+        "missing_requests",
+        "extra_requests",
+        "planned_by_endpoint",
+        "accounted_by_endpoint",
+        "missing_by_endpoint",
+        "extra_by_endpoint",
+        "worker_errors",
+    )
+    accounting_summary = {
+        "light_alone": {k: light_alone[k] for k in accounting_keys},
+        "mixed_light": {k: mixed_light[k] for k in accounting_keys},
+        "recovery_light": {k: recovery[k] for k in accounting_keys},
+        "heavy_worker_errors": heavy.get("worker_errors", []),
+    }
     summary = {
         "light_alone_success": light_alone["counts"]["success"],
         "light_alone_busy": light_alone["counts"]["busy"],
@@ -559,14 +709,43 @@ def run(args: argparse.Namespace) -> tuple[dict, dict]:
             and recovery_counts["busy"] == 0
             and recovery_counts["error"] == 0
             and drained["drained"]
+            and not accounting_problems(recovery)
         ),
         "latency_note": "absolute latency is recorded as a baseline, not used as a pass/fail threshold",
+        "accounting": accounting_summary,
+        "accounting_ok": (
+            not any(
+                accounting_problems(phase)
+                for phase in (light_alone, mixed_light, recovery)
+            )
+            and not heavy.get("worker_errors")
+        ),
     }
     # Harness correctness gates only: request/transport errors are never
     # reported as success. Busy and partial are separate expected categories;
-    # light-alone and recovery must not see busy/errors.
+    # light-alone and recovery must not see busy/errors, and every phase must
+    # account for all planned requests with no escaping worker exception.
     failed_reasons = []
-    if light_alone["counts"]["error"] or mixed_light["counts"]["error"] or heavy_counts["error"] or recovery["counts"]["error"]:
+    for label, phase in (
+        ("light_alone", light_alone),
+        ("mixed_light", mixed_light),
+        ("recovery", recovery),
+    ):
+        problems = accounting_problems(phase)
+        if problems:
+            failed_reasons.append(
+                f"{label} request accounting incomplete: " + "; ".join(problems)
+            )
+    if heavy.get("worker_errors"):
+        failed_reasons.append(
+            f"mixed heavy phase had {len(heavy['worker_errors'])} worker exception(s)"
+        )
+    if (
+        light_alone["counts"]["error"]
+        or mixed_light["counts"]["error"]
+        or heavy_counts["error"]
+        or recovery["counts"]["error"]
+    ):
         failed_reasons.append("one or more HTTP/transport errors occurred")
     if light_alone["counts"]["busy"] or light_alone["counts"]["partial"]:
         failed_reasons.append("light-alone phase unexpectedly observed busy/partial")
@@ -574,6 +753,8 @@ def run(args: argparse.Namespace) -> tuple[dict, dict]:
         failed_reasons.append("light requests did not fully recover after heavy load was removed")
     if summary["light_alone_success"] != len(endpoints):
         failed_reasons.append("light-alone phase did not return all successes")
+    failed_reasons = list(dict.fromkeys(failed_reasons))
+    summary["failed_reasons"] = failed_reasons
     status = "success" if not failed_reasons else "failed"
 
     manifest = {
@@ -708,7 +889,7 @@ def run(args: argparse.Namespace) -> tuple[dict, dict]:
         "limitations": limits,
     }
     if status != "success":
-        raise RuntimeError(
+        raise HarnessFailure(
             "mixed workload baseline failed: " + "; ".join(failed_reasons),
             manifest,
             results,
@@ -746,19 +927,14 @@ def main() -> int:
     manifest = None
     try:
         manifest, results = run(args)
-    except Exception as error:  # noqa: BLE001 - readable failed result
-        results = None
-        if len(error.args) == 3:
-            manifest, results = error.args[1], error.args[2]
-            message = error.args[0]
-        else:
-            message = str(error)
+    except HarnessFailure as error:
+        manifest, results = error.manifest, error.results
         failed = results or {
             "schema_version": 1,
             "status": "failed",
             "kind": "openxref-mixed-workload-baseline",
             "tool": TOOL,
-            "failed_reasons": [message],
+            "failed_reasons": [str(error)],
         }
         (args.out / "results.json").write_text(
             json.dumps(failed, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -768,7 +944,20 @@ def main() -> int:
                 json.dumps(manifest, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
-        print(f"mixed workload failed: {message}", file=sys.stderr)
+        print(f"mixed workload failed: {error}", file=sys.stderr)
+        return 1
+    except Exception as error:  # noqa: BLE001 - readable failed result
+        failed = {
+            "schema_version": 1,
+            "status": "failed",
+            "kind": "openxref-mixed-workload-baseline",
+            "tool": TOOL,
+            "failed_reasons": [str(error)],
+        }
+        (args.out / "results.json").write_text(
+            json.dumps(failed, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        print(f"mixed workload failed: {error}", file=sys.stderr)
         return 1
     (args.out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"

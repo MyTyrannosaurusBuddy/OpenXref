@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import json
 import os
@@ -10,7 +11,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL_PATH = Path(__file__).with_name("mixed-workload.py")
@@ -117,6 +120,58 @@ class UnitTest(unittest.TestCase):
             self.assertEqual(results["status"], "failed")
             self.assertFalse((out / "manifest.json").exists())
 
+    def test_http_error_body_read_failure_is_an_explicit_error(self):
+        class BrokenBodyHTTPError(urllib.error.HTTPError):
+            def read(self, *args, **kwargs):
+                raise http.client.IncompleteRead(b"partial")
+
+            def close(self):
+                pass
+
+        def fail_once(url, timeout=None):
+            raise BrokenBodyHTTPError(str(url), 503, "Service Unavailable", {}, None)
+
+        with mock.patch.object(module.urllib.request, "urlopen", side_effect=fail_once):
+            result = module.http_json(1, "/api/v1/file?path=a.c")
+        self.assertEqual(result["status"], 503)
+        self.assertIsNotNone(result["error"])
+        self.assertIn("IncompleteRead", result["error"])
+        record = module.make_record("file", result)
+        self.assertEqual(record["outcome"], "error")
+
+    def test_accounting_flags_missing_requests_and_worker_errors(self):
+        planned = [("file", "/api/v1/file"), ("xref", "/api/v1/xref")]
+        records = [
+            {
+                "kind": "file",
+                "outcome": "success",
+                "status": 200,
+                "elapsed_ms": 1.0,
+                "error": None,
+            }
+        ]
+        accounting = module.accounting_for(planned, records, ["boom"])
+        self.assertEqual(accounting["planned_requests"], 2)
+        self.assertEqual(accounting["accounted_requests"], 1)
+        self.assertEqual(accounting["missing_requests"], 1)
+        self.assertEqual(accounting["missing_by_endpoint"], {"file": 0, "xref": 1})
+        problems = module.accounting_problems(accounting)
+        self.assertTrue(any("planned 2" in p for p in problems))
+        self.assertTrue(any("worker" in p for p in problems))
+
+    def test_light_worker_exception_is_counted_not_dropped(self):
+        with mock.patch.object(
+            module, "http_json", side_effect=RuntimeError("injected worker boom")
+        ):
+            summary = module.run_light_phase(
+                1, [("file", "/api/v1/file"), ("xref", "/api/v1/xref")], 2
+            )
+        self.assertEqual(summary["planned_requests"], 2)
+        self.assertEqual(summary["accounted_requests"], 2)
+        self.assertEqual(summary["counts"]["error"], 2)
+        self.assertEqual(len(summary["worker_errors"]), 2)
+        self.assertTrue(module.accounting_problems(summary))
+
 
 @unittest.skipUnless(XREF_BIN, "set XREF_BIN for the small harness smoke")
 class SmokeTest(unittest.TestCase):
@@ -163,6 +218,33 @@ class SmokeTest(unittest.TestCase):
             self.assertGreater(heavy["requests"], 0)
             self.assertEqual(sum(heavy["counts"].values()), heavy["requests"])
             self.assertEqual(heavy["counts"]["error"], 0)
+            self.assertNotIn("approx_requests_per_s", heavy)
+            overlap = heavy["overlap_evidence"]
+            self.assertEqual(overlap["heavy_records_total"], heavy["requests"])
+            self.assertGreaterEqual(overlap["heavy_completed_before_light"], 1)
+            self.assertEqual(
+                overlap["heavy_records_total"],
+                overlap["heavy_completed_before_light"]
+                + overlap["heavy_completed_during_light"]
+                + overlap["heavy_completed_after_light"],
+            )
+            self.assertGreaterEqual(overlap["light_window_s"], 0)
+            for light_phase in (
+                light_alone,
+                mixed_light,
+                results["phases"]["recovery"]["light"],
+            ):
+                self.assertEqual(light_phase["planned_requests"], 24)
+                self.assertEqual(light_phase["accounted_requests"], 24)
+                self.assertEqual(light_phase["missing_requests"], 0)
+                self.assertEqual(light_phase["extra_requests"], 0)
+                self.assertEqual(light_phase["worker_errors"], [])
+                self.assertEqual(
+                    light_phase["missing_by_endpoint"], {"file": 0, "xref": 0}
+                )
+                self.assertEqual(module.accounting_problems(light_phase), [])
+            self.assertTrue(results["summary"]["accounting_ok"])
+            self.assertEqual(results["summary"]["failed_reasons"], [])
             recovery = results["phases"]["recovery"]
             self.assertEqual(recovery["light"]["counts"]["success"], 24)
             self.assertEqual(recovery["light"]["counts"]["busy"], 0)
@@ -179,6 +261,64 @@ class SmokeTest(unittest.TestCase):
                 self.assertIsNotNone(phase["latency_ms"]["p50_ms"])
                 self.assertIsNotNone(phase["latency_ms"]["p95_ms"])
                 self.assertIsNotNone(phase["latency_ms"]["p99_ms"])
+
+    def test_injected_http_error_read_interruption_in_mixed_phase_is_nonzero(self):
+        class BrokenBodyHTTPError(urllib.error.HTTPError):
+            def read(self, *args, **kwargs):
+                raise http.client.IncompleteRead(b"partial")
+
+            def close(self):
+                pass
+
+        original_urlopen = module.urllib.request.urlopen
+        xref_calls = {"count": 0}
+
+        def wrapped_urlopen(url, *args, **kwargs):
+            if "/api/v1/xref?" in str(url):
+                xref_calls["count"] += 1
+                # 12 xref calls in light_alone; the 3rd mixed xref call fails.
+                if xref_calls["count"] == 15:
+                    raise BrokenBodyHTTPError(
+                        str(url), 503, "Service Unavailable", {}, None
+                    )
+            return original_urlopen(url, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            argv = [
+                str(TOOL_PATH),
+                "--binary",
+                XREF_BIN,
+                "--out",
+                str(out),
+                "--smoke",
+            ]
+            with mock.patch.object(
+                module.urllib.request, "urlopen", side_effect=wrapped_urlopen
+            ), mock.patch.object(sys, "argv", argv):
+                rc = module.main()
+            self.assertNotEqual(rc, 0)
+            results = json.loads((out / "results.json").read_text(encoding="utf-8"))
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(results["status"], "failed")
+            self.assertEqual(manifest["corpus"]["files"], 24)
+            mixed_light = results["phases"]["mixed"]["light"]
+            self.assertEqual(mixed_light["planned_requests"], 24)
+            self.assertEqual(mixed_light["accounted_requests"], 24)
+            self.assertEqual(mixed_light["missing_requests"], 0)
+            self.assertEqual(mixed_light["worker_errors"], [])
+            self.assertEqual(mixed_light["counts"]["error"], 1)
+            self.assertTrue(
+                any(
+                    "HTTP/transport errors" in reason
+                    for reason in results["failed_reasons"]
+                )
+            )
+            # Missing requests cannot hide in the percentile: accounting is
+            # complete and the one injected failure is counted explicitly.
+            self.assertEqual(
+                sum(mixed_light["counts"].values()), mixed_light["requests"]
+            )
 
 
 if __name__ == "__main__":
