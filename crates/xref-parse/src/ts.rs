@@ -114,7 +114,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                 }
                 if previous.is_some_and(|previous| {
                     previous.kind() == "field_declaration"
-                        && declared_method(previous, source, &function_macros).is_some()
+                        && declared_method(previous, source).is_some()
                 }) {
                     continue;
                 }
@@ -1025,20 +1025,65 @@ fn member_declaration<'a>(
     source: &[u8],
     function_macros: &HashSet<String>,
 ) -> Option<MemberDecl<'a>> {
+    // A function-like macro used as a declarator is a decorator when the real
+    // field follows as a trailing ERROR identifier:
+    // `int *DECORATE() a;` / `__counted_by(len) data`. If there is no trailing
+    // identifier (`void tcp_add_fsw_flow(...);`), it is a real function that
+    // happens to share a name with a conditional macro stub.
+    if has_function_macro_declarator(node, source, function_macros) {
+        if let Some((name, name_node)) = trailing_error_identifier(node, source) {
+            return Some(MemberDecl {
+                name,
+                name_node,
+                params: None,
+                function: false,
+            });
+        }
+    }
     // A real typed method signature wins: `void f(int) CONST;` is `f`, not
     // the trailing decorator `CONST`.
-    if let Some(decl) = declared_method(node, source, function_macros) {
+    if let Some(decl) = declared_method(node, source) {
         return Some(decl);
     }
-    // A macro invocation parsed as the declarator keeps the real field as a
-    // trailing ERROR identifier (`__counted_by(len) data`). A normal field
-    // followed by an attribute macro (`int a[2] CONST;`) has no macro-shaped
-    // declarator and must keep its own name.
+    // A macro-shaped declarator keeps the real field as a trailing ERROR
+    // identifier even when the macro definition is not visible in this file.
     let declarator = node.child_by_field_name("declarator")?;
     let plain_declarator = matches!(declarator.kind(), "identifier" | "field_identifier");
     if !plain_declarator && !has_macro_shaped_declarator(node, source, function_macros) {
         return None;
     }
+    trailing_error_identifier(node, source).map(|(name, name_node)| MemberDecl {
+        name,
+        name_node,
+        params: None,
+        function: false,
+    })
+}
+
+fn has_function_macro_declarator(
+    node: Node,
+    source: &[u8],
+    function_macros: &HashSet<String>,
+) -> bool {
+    let mut declarator = node.child_by_field_name("declarator");
+    while let Some(current) = declarator {
+        if current.kind() == "function_declarator" {
+            if let Some(name) = current.child_by_field_name("declarator") {
+                if name
+                    .utf8_text(source)
+                    .is_ok_and(|name| function_macros.contains(name))
+                {
+                    return true;
+                }
+            }
+        }
+        declarator = current.child_by_field_name("declarator");
+    }
+    false
+}
+
+fn trailing_error_identifier<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, Node<'a>)> {
+    let declarator = node.child_by_field_name("declarator")?;
     let mut cursor = node.walk();
     let found = node
         .children(&mut cursor)
@@ -1059,12 +1104,7 @@ fn member_declaration<'a>(
                 .ok()
                 .map(|text| (text.trim().to_string(), child))
         });
-    found.map(|(name, name_node)| MemberDecl {
-        name,
-        name_node,
-        params: None,
-        function: false,
-    })
+    found
 }
 
 fn collect_function_declarators<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
@@ -1131,11 +1171,7 @@ fn has_macro_shaped_declarator(
 /// chain (`void f(int) CONST;`) or inside an ERROR child
 /// (`void g(int) OVERRIDE;`). Macro argument lists and function-pointer
 /// fields (`void (*cb)(int);`) are deliberately not methods.
-fn declared_method<'a>(
-    node: Node<'a>,
-    source: &[u8],
-    function_macros: &HashSet<String>,
-) -> Option<MemberDecl<'a>> {
+fn declared_method<'a>(node: Node<'a>, source: &[u8]) -> Option<MemberDecl<'a>> {
     let mut candidates: Vec<Node<'a>> = Vec::new();
     let mut declarator = node.child_by_field_name("declarator");
     while let Some(current) = declarator {
@@ -1171,9 +1207,6 @@ fn declared_method<'a>(
         let Ok(name) = name_node.utf8_text(source) else {
             continue;
         };
-        if function_macros.contains(name) {
-            continue;
-        }
         return Some(MemberDecl {
             name: name.to_string(),
             name_node,
@@ -2112,6 +2145,25 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn macro_stub_does_not_hide_real_function_declaration() {
+        let src = b"#define tcp_add_fsw_flow(...)\nstruct tcpcb;\nstruct ifnet;\nvoid tcp_add_fsw_flow(struct tcpcb *, struct ifnet *);\n";
+        let pf = parse_file(Language::C, src);
+        let function = pf
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "tcp_add_fsw_flow" && symbol.kind == SymbolKind::Function)
+            .expect("real function declaration");
+        assert_eq!(function.kind, SymbolKind::Function);
+        assert!(function.declaration);
+        assert!(
+            !pf.symbols
+                .iter()
+                .any(|symbol| symbol.kind == SymbolKind::Field && symbol.name == "tcp_add_fsw_flow"),
+            "macro stub must not turn the real declaration into a Field"
+        );
     }
 
     #[test]
