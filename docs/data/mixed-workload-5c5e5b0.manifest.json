@@ -1,0 +1,128 @@
+{
+  "corpus": {
+    "bytes": 1264293,
+    "digest_sha256": "bdadccd764f78d007e1181ec224b6dd60f1acfc63a20e401a96ed34d05c993d1",
+    "files": 320,
+    "generator": "tools/mixed-workload.py",
+    "generator_version": 1,
+    "lines_per_file": 60,
+    "seed": 20261216
+  },
+  "environment": {
+    "cpu_count": 16,
+    "machine": "x86_64",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python": "3.12.3"
+  },
+  "kind": "openxref-mixed-workload-baseline",
+  "limitations": [
+    "Local isolated WSL instance only; not an online deployment test.",
+    "Small generated corpus; not AOSP/XNU or 10k/100k scale.",
+    "No scheduler/cancellation/worker-default changes in this baseline.",
+    "Absolute latency numbers are environment-specific and not a CI pass/fail gate."
+  ],
+  "measurement": {
+    "health_sampling": "independent /api/v1/health sampler every 20ms during mixed phase",
+    "latency": "Python time.perf_counter() around one HTTP request including JSON decode",
+    "percentile": "nearest-rank: sorted[ceil(p*n)-1]",
+    "phases": [
+      "light_alone: light file/xref requests only",
+      "mixed: same light workload runs while heavy search workers loop until light finishes",
+      "recovery: same light workload after heavy workers stop and handlers drain"
+    ]
+  },
+  "openxref": {
+    "binary_path": "/mnt/c/Users/wxj/Desktop/AI_NATIVE/aosp_xref/target/x86_64-unknown-linux-musl/release/xref",
+    "binary_sha256": "34d3581b13229ea3c337b4f44240374558a5e1e423dc58bf990b6739a5f69fc3",
+    "build_info": {
+      "commit": "5c5e5b085e4b8ab03a75c86ed5bf8d4b43c1928c",
+      "dirty": "false",
+      "index_format": "21",
+      "raw": "version: 0.1.0\ncommit: 5c5e5b085e4b8ab03a75c86ed5bf8d4b43c1928c\ndirty: false\nindex_format: 21",
+      "version": "0.1.0"
+    },
+    "capabilities_subset": {
+      "api_version": "v1",
+      "limits": {
+        "file_lines_max": 5000,
+        "file_symbols_max": 2000,
+        "files_limit_max": 500,
+        "offset_max": 10000,
+        "refs_limit_max": 1000,
+        "search_limit_max": 200,
+        "spans_max": 20000,
+        "symbols_limit_max": 500
+      }
+    },
+    "commands": {
+      "build_info": [
+        "xref",
+        "build-info"
+      ],
+      "index": [
+        "xref",
+        "index",
+        "<tmp-corpus>",
+        "-o",
+        "<tmp-index>"
+      ],
+      "serve": [
+        "xref",
+        "serve",
+        "-i",
+        "<tmp-index>",
+        "-r",
+        "<tmp-corpus>",
+        "-p",
+        "34025",
+        "--bind",
+        "127.0.0.1"
+      ]
+    },
+    "index_metrics": {
+      "facts_hits": 0,
+      "facts_misses": 320,
+      "files": 320,
+      "files_parsed": 320,
+      "files_skipped": 0,
+      "generation": "gen-1797419457228",
+      "refs": 19200,
+      "refs_ambiguous": 0,
+      "refs_resolved": 19200,
+      "refs_unresolved": 0,
+      "symbols": 37760
+    },
+    "serve_command": [
+      "xref",
+      "serve",
+      "-i",
+      "<tmp-index>",
+      "-r",
+      "<tmp-corpus>",
+      "-p",
+      "34025",
+      "--bind",
+      "127.0.0.1"
+    ],
+    "server_env_queue_timeout_ms": null,
+    "snapshot_id": "gen-1797419457228",
+    "stats_subset": {
+      "files": 320,
+      "refs": 19200,
+      "symbols": 37760
+    }
+  },
+  "schema_version": 1,
+  "tool": "tools/mixed-workload.py",
+  "workload": {
+    "heavy_concurrency": 24,
+    "heavy_limit": 50,
+    "heavy_query": "/worker_[0-9]+_[0-9]+/",
+    "light_concurrency": 4,
+    "light_endpoints": {
+      "file": 120,
+      "xref": 120
+    },
+    "light_requests_per_phase": 240
+  }
+}
