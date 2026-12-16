@@ -3808,6 +3808,82 @@ fn macro_identifier_condition_incremental_matches_fresh() {
 }
 
 #[test]
+fn digit_separator_header_detected_cpp_incremental_matches_fresh() {
+    let root = tempfile::tempdir().unwrap();
+    let inc = tempfile::tempdir().unwrap();
+    let full = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let v1 = "constexpr auto count = 1'000;\nnamespace demo { int f(); }\n";
+    let v2 = "constexpr auto count = 0xFF'FF;\nnamespace demo { int f(); int g(); }\n";
+    write(root.path(), "digit.h", v1);
+    build_index(&IndexOptions::new(root.path(), inc.path())).unwrap();
+    build_index(&IndexOptions::new(root.path(), full.path())).unwrap();
+    let dump = |index: &Path| {
+        type Row = (String, String, String, u32, u32, String);
+        let s = Searcher::open(root.path(), index).unwrap();
+        let rows: Vec<Row> = s
+            .store()
+            .conn()
+            .prepare(
+                "SELECT s.name, s.kind, COALESCE(s.scope,''), l.start_byte, l.end_byte, l.role
+                 FROM symbols s
+                 JOIN symbol_locations l ON l.symbol_id=s.id
+                 JOIN files f ON f.id=l.file_id
+                 WHERE f.path='digit.h'
+                 ORDER BY l.start_byte, s.name, s.kind",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        rows
+    };
+    assert_eq!(dump(inc.path()), dump(full.path()));
+    let s = Searcher::open(root.path(), inc.path()).unwrap();
+    assert_eq!(
+        s.store().file_by_path("digit.h").unwrap().unwrap().lang,
+        "c++"
+    );
+    write(root.path(), "digit.h", v2);
+    build_index(&IndexOptions::new(root.path(), inc.path())).unwrap();
+    build_index(&IndexOptions::new(root.path(), fresh.path())).unwrap();
+    let rows = dump(inc.path());
+    assert_eq!(
+        rows,
+        dump(fresh.path()),
+        "incremental v2 must match fresh v2"
+    );
+    let s = Searcher::open(root.path(), inc.path()).unwrap();
+    assert_eq!(
+        s.store().file_by_path("digit.h").unwrap().unwrap().lang,
+        "c++"
+    );
+    for expected in ["demo", "f", "g"] {
+        let row = rows
+            .iter()
+            .find(|(name, ..)| name == expected)
+            .unwrap_or_else(|| panic!("missing {expected}: {rows:?}"));
+        assert_eq!(&v2[row.3 as usize..row.4 as usize], expected);
+    }
+    for name in ["f", "g"] {
+        let row = rows.iter().find(|(row, ..)| row == name).unwrap();
+        assert_eq!(row.1, "function", "{name}: {row:?}");
+        assert!(row.2.ends_with(":demo"), "{name} scope: {row:?}");
+        assert_eq!(row.5, "declaration", "{name}");
+    }
+}
+
+#[test]
 fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

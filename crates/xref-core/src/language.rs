@@ -189,6 +189,49 @@ pub fn detect_with_content(path: &Path, bytes: &[u8]) -> Language {
     lang
 }
 
+/// True when the single quote at `i` is a C++14 numeric digit separator such
+/// as `1'000`, `0xFF'FF`, `0b1010'0101` or `1.5'0` rather than the opening
+/// quote of a character literal.
+fn is_digit_separator(bytes: &[u8], i: usize) -> bool {
+    if i == 0 || i + 1 >= bytes.len() {
+        return false;
+    }
+    let previous = bytes[i - 1];
+    let next = bytes[i + 1];
+    if !previous.is_ascii_alphanumeric() || !next.is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut start = i - 1;
+    while start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || bytes[start - 1] == b'_'
+            || bytes[start - 1] == b'.')
+    {
+        start -= 1;
+    }
+    let numeric_token = bytes[start].is_ascii_digit()
+        || (bytes[start] == b'.'
+            && bytes
+                .get(start + 1)
+                .is_some_and(|byte| byte.is_ascii_digit()));
+    if !numeric_token {
+        return false;
+    }
+    let token = &bytes[start..i];
+    let hex = token.len() > 2 && token[0] == b'0' && (token[1] == b'x' || token[1] == b'X');
+    let binary = token.len() > 2 && token[0] == b'0' && (token[1] == b'b' || token[1] == b'B');
+    let allowed = |byte: u8| {
+        if hex {
+            byte.is_ascii_hexdigit()
+        } else if binary {
+            byte == b'0' || byte == b'1'
+        } else {
+            byte.is_ascii_digit()
+        }
+    };
+    allowed(previous) && allowed(next)
+}
+
 /// Blank `//`, `/* ... */`, string and character literals while preserving
 /// byte length and newlines, for C/C++ header sniffing only.
 fn strip_cpp_noise(bytes: &[u8]) -> Vec<u8> {
@@ -222,7 +265,7 @@ fn strip_cpp_noise(bytes: &[u8]) -> Vec<u8> {
                     i += 2;
                     continue;
                 }
-                if byte == b'"' || byte == b'\'' {
+                if byte == b'"' || (byte == b'\'' && !is_digit_separator(bytes, i)) {
                     state = State::String { quote: byte };
                     out[i] = b' ';
                 }
@@ -326,6 +369,36 @@ mod tests {
         // Non-header paths are unaffected.
         assert_eq!(
             detect_with_content(&PathBuf::from("a.c"), b"class X {};\n"),
+            Language::C
+        );
+    }
+
+    #[test]
+    fn numeric_digit_separators_do_not_hide_cpp_markers() {
+        use std::path::PathBuf;
+        let h = PathBuf::from("digit.h");
+        for src in [
+            &b"constexpr auto count = 1'000;\nnamespace demo { int f(); }\n"[..],
+            &b"constexpr auto hex = 0xFF'FF;\nclass Demo {};\n"[..],
+            &b"constexpr auto bin = 0b1010'0101;\nnamespace n { int g(); }\n"[..],
+            &b"constexpr auto many = 1'000'000;\ntemplate<int N> struct X {};\n"[..],
+            &b"constexpr auto real = 1.5'0;\nnamespace demo {}\n"[..],
+            &b"const char c = u8'a';\nnamespace demo { int f(); }\n"[..],
+            &b"const wchar_t c = L'a';\nclass Demo {};\n"[..],
+        ] {
+            assert_eq!(
+                detect_with_content(&h, src),
+                Language::Cpp,
+                "expected C++ for {}",
+                String::from_utf8_lossy(src)
+            );
+        }
+        // Real character literals still mask their contents; C headers stay C.
+        assert_eq!(
+            detect_with_content(
+                &h,
+                b"char quote = '\'';\nconst char *s = \"class Fake {}\";\nint f(void);\n"
+            ),
             Language::C
         );
     }
