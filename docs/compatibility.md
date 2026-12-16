@@ -10,7 +10,7 @@ readable by every older binary.
 |---|---|---|
 | API | `v1` | `/api/v1/capabilities` |
 | On-disk index format | `21` | `build.index_format`, generation manifest |
-| Extractor rules | `19` | generation manifest |
+| Extractor rules | `20` | generation manifest |
 | Facts schema | `2` | internal facts cache key |
 | Snapshot identity | `gen-*` | `/api/v1/health`, `/api/v1/snapshots`, manifests |
 
@@ -128,15 +128,16 @@ server is running: it reads the generation at startup.
   rows; a spans page scans at most 16384 evidence rows per definition/
   reference layer (plus one sentinel each) and materializes at most 4096
   include rows / 2 MiB of include targets. These are hard limits, not
-  client-raisable.
+  client-raisable. A page-boundary occurrence is deferred rather than returned
+  permanently partial when a fresh page can read it completely.
 - Response JSON is hard-capped: refs occurrence items at 2 MiB per page and
-  256 KiB per occurrence (arrays trimmed by priority with explicit flags); a
-  single occurrence that still cannot fit is a non-retryable
-  `413 response_too_large`. Spans and includes share one 2 MiB body budget
-  with no first-item exemption, so trimming is always explicit through
-  `partial_reason`, `evidence_budget_reached`, `truncated` and
-  `complete=false`. Refs continuation resumes after the last included
-  occurrence.
+  256 KiB per occurrence (arrays trimmed by priority with explicit flags and
+  a 4 KiB reserve for those flags); a single occurrence whose identity cannot
+  fit is a non-retryable `413 response_too_large`. Spans and includes share
+  one 2 MiB body budget with no first-item exemption. `includes_truncated`,
+  `spans_truncated` and their reasons are tracked independently, so include
+  rows/bytes do not pretend to be a span cutoff (and vice versa). Refs
+  continuation resumes after the last included occurrence.
 - The deployed XNU snapshot is L1 tree-sitter only; SCIP multi-origin behavior
   is covered by hermetic fixtures, not a real SCIP XNU corpus.
 - Refs default union view supports opaque keyset cursors and remains

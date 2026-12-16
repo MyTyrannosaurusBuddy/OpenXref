@@ -161,10 +161,14 @@ filter 仍是精确匹配。CLI 和 HTTP 共用同一 evaluator。
 - Store 只扫描最多 `SPANS_PAGE_EVIDENCE_ROW_BUDGET=16384` 条 span 证据行；
   该预算按 definition 层和 reference 层分别计算（各加一个 sentinel，总计
   最多 32770 行）。响应序列化与 includes 共享 2 MiB 预算，不再给首个
-  item 例外；超预算时 `truncated=true`、`complete=false`、
-  `partial_reason` 说明原因；`includes_truncated=true` 表示 include 列表被
-  row/byte 预算截断。无效 include decoration 只是跳过，计入
-  `includes_skipped_invalid`，不会被冒充为预算截断。
+  item 例外。include Store cutoff、include HTTP cutoff、span Store cutoff
+  和 span HTTP cutoff 分别追踪：响应有独立 `includes_truncated` /
+  `spans_truncated`，总 `truncated`/`complete` 由二者合成，
+  `partial_reason` 逐项说明真实原因。无效 include decoration 只计入
+  `includes_skipped_invalid`，既不是 include 预算截断，也不是 span 截断。
+- include-only row cutoff 不会伪称 span 截断；span-only byte cutoff 也不会
+  伪称 include 截断。空页面若单项本身超过预算，会通过
+  `truncated=true`/`partial_reason` 或 typed `413` 明确说明，不伪称完成。
 - include rows 最多 `INCLUDES_PAGE_ROW_MAX=4096`，target 字节最多 2 MiB。
   `response_bytes` 是已序列化的 spans/includes JSON 字节数，`work` 给出
   definition/reference/include 行数与 include target 字节数。
@@ -358,12 +362,18 @@ per-origin postings 再优化。既有 `next_offset` 分页保持兼容；旧 `o
 而不是返回无意义的极短 partial。
 
 响应体中的 occurrence JSON 总量不超过 2 MiB，单项超过 256 KiB 时按
-evidence → origins → untargeted_origins 的优先级保留有界前缀，并分别设置
-`evidence_partial`、`origins_truncated`、`untargeted_origins_truncated`；
-identity/path 不做静默截断。若单项在裁剪后仍超过 256 KiB，返回非重试
-`413 {"code":"response_too_large"}`，而不是接受超标首项。`evidence_complete`
-区分“occurrence 枚举完整”与“evidence 完整”；`work` 返回本页实际扫描的
-`ref_rows`、`target_rows`、`evidence_rows`，作为可复现的资源代理指标。
+evidence → origins → untargeted_origins 的优先级保留有界前缀，并为随后
+添加的 flags/reason 预留 4 KiB（避免“裁剪成功但因 flag 反而 413”）。
+分别设置 `evidence_partial`、`origins_truncated`、
+`untargeted_origins_truncated`；identity/path 不做静默截断。若单项在裁剪后
+仍超过 256 KiB，返回非重试 `413 {"code":"response_too_large"}`，而不是接受
+超标首项。`evidence_complete` 区分“occurrence 枚举完整”与“evidence 完整”；
+`work` 返回本页实际扫描的 `ref_rows`、`target_rows`、`evidence_rows`，作为
+可复现的资源代理指标。
+
+如果页面剩余预算不足以完整读取一个 occurrence，但 fresh page 的完整预算
+可以读取它，则该 occurrence 整体 defer 到下一页，而不是发布一个由页边界
+造成的永久 partial；第一项仍保证进度，单项自身超过整页预算时显式 partial。
 
 一个 reference 按源码字节区间 `(file,start_byte,end_byte)` 聚合，不按原始
 symbol 字符串聚合：同一 occurrence 在多个 origin 下可能有不同的 raw symbol

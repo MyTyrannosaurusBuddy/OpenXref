@@ -323,26 +323,34 @@ diagnostics, new Go/Kotlin/AIDL/Blueprint grammars and their fixtures.
   <=4096, ref rows <=8192 and target-row lookups <=16384 per page. Row and
   lookup budgets are counted before materialization, so 1024 untargeted rows
   per occurrence cannot hide behind the tuple budget.
-- Include pages are bounded at 4096 rows / 2 MiB target bytes in SQL, with
-  `includes_truncated`; invalid decorations are counted separately as
-  `includes_skipped_invalid`.
+- Include pages are bounded at 4096 rows / 2 MiB target bytes in SQL.
+  `includes_truncated` (include Store rows/bytes or include serialization)
+  and `spans_truncated` (span cap/row budget or span serialization) are
+  tracked independently; total `truncated` is their union. Invalid
+  decorations stay in `includes_skipped_invalid` and do not fake either cut.
 - HTTP response budgets are hard: refs occurrence JSON <=2 MiB, one item
   >256 KiB is trimmed by priority evidence -> origins -> untargeted_origins
-  with explicit flags; a still-oversized item is a non-retryable
-  `413 response_too_large`. Spans/includes share one 2 MiB budget with no
-  first-item exemption. `evidence_complete` and `work` counters separate
-  enumeration completion from evidence completeness and expose scanned
-  rows as a reproducible resource proxy.
+  with explicit flags and a 4 KiB reserve for those flags. A still
+  unrepresentable identity is a non-retryable `413 response_too_large`.
+  Spans/includes share one 2 MiB budget with no first-item exemption.
+  `evidence_complete` and `work` counters separate enumeration completion
+  from evidence completeness and expose scanned rows as a reproducible
+  resource proxy.
+- Page-boundary occurrences are deferred when a fresh page can read them
+  completely. Fixture: 7x512 + 500 tuples then a 20-tuple occurrence returns
+  8 complete occurrences / 4,084 tuples, then the remaining 1 occurrence with
+  all 20 tuples; no permanent 12-tuple partial.
 - Measured with actual HTTP fixtures: 100 occurrences x 20 evidence tuples x
   2 KiB origins returns 44 refs / 2,071,106 item bytes / 2,071,640 raw bytes,
   continuation covers all 100; 5000 long-named spans return 2150 spans /
-  2,096,180 item bytes / 2,098,597 raw bytes; 1024 long origins on one
-  occurrence trim to 261,539 item bytes with 126 origins kept and explicit
-  truncation; 10 x 1024 untargeted rows stop at 8 occurrences / 8192 ref rows
-  / 8 target rows and the cursor covers the remaining 2; 998 long includes
-  hit the shared 2 MiB body cap. Not yet measured: peak RSS by request,
-  latency p95 under mixed load, cooperative cancellation, and structured
-  metrics.
+  2,096,180 item bytes / 2,098,597 raw bytes; 1813-byte origins on one
+  occurrence trim to 257,157 item bytes with 140 origins kept and no 413;
+  10 x 1024 untargeted rows stop at 8 occurrences / 8192 ref rows / 8 target
+  rows and the cursor covers the remaining 2; 1024 long includes return 998
+  before the shared 2 MiB cap; 4100 small includes scan 4097 and return 4096
+  with `truncated=true`, `spans_truncated=false`. Not yet measured: peak RSS
+  by request, latency p95 under mixed load, cooperative cancellation, and
+  structured metrics.
 
 Not yet delivered: cooperative cancellation of blocking work, structured
 metrics endpoint, mixed-load benchmark evidence and true readiness.
@@ -363,6 +371,17 @@ metrics endpoint, mixed-load benchmark evidence and true readiness.
   definitions for the identity). The detail panel lists the other location(s)
   with their role, so a C header prototype and its `.c` definition are both
   visible after a symbol click; Playwright covers switching between them.
+
+- The cross-reference panel has a left-edge resize handle (280–760 px,
+  persisted in localStorage, double-click resets to 330 px). The grid uses
+  the same CSS variable, so narrowing/widening the panel moves the editor and
+  the floating outline together; Playwright checks both the panel width and
+  outline x-position.
+- MIG `.defs` files are detected as `mig` and parsed for
+  `routine`/`simpleroutine` identifiers. A C caller of
+  `UNDAlertCompletedWithResult_rpc` now resolves to
+  `osfmk/UserNotification/UNDReply.defs` instead of `unresolved`; parser,
+  language-detection and end-to-end index fixtures cover the shape.
 
 Not yet delivered: kind/path/origin/confidence filters, snippets, definition
 preview and keyboard navigation.
@@ -436,6 +455,24 @@ preview and keyboard navigation.
   field symbol or a use; it merges with the full definition and the later
   `struct Inner *p` binds the class scope. Parser/index fixtures added.
 - Extractor 19 reindexes the deployed snapshot.
+
+### #52 (commit `a8f31d4` parser fix + `a21df9d` MIG/extractor20)
+
+- The extractor-19 field guard skipped every `field_declaration` without a
+  tree-sitter `declarator`. Decorated real fields produce a nested
+  declarator-less `field_declaration` (`itk_settable_self;`), so
+  `XNU_PTRAUTH_SIGNED_PTR`, `__sized_by`, `__counted_by` and
+  `STAILQ_ENTRY` members disappeared.
+- The guard now skips only elaborated tag declarations/definitions
+  (`struct Inner;`, `struct Inner { ... };`, `class Foo : ...`). Parser
+  fixtures cover decorated C and C++ fields, and index fixtures assert
+  `itk_settable_self`, `bpfp_header` and a second decorated member survive
+  both incremental and fresh builds.
+- Extractor bumped 19→20 so facts/no-op correctly invalidate. Same-corpus
+  production rebuild: 404,624→404,982 symbols, 486,823→487,762 locations.
+  Candidate-only diff is in `docs/data` workflow; examples
+  (`itk_settable_self`, `bpfp_header`, `bd_prev_fbuf`) were verified through
+  the deployed API, not by restoring an old total.
 
 ### Earlier prerequisite work
 
