@@ -82,6 +82,12 @@ jobs:
       - name: Benchmark harness tests and 50-file smoke
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_scale.py -v
+      - name: API v1 schema contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet jsonschema pyyaml
+          XREF_BIN="$PWD/target/release/xref" python3 tools/test_api_v1_schema.py -v
       - name: Release gate unit tests
         shell: bash
         run: |

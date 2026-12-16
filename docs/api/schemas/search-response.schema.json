@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/search-response.schema.json",
+  "title": "OpenXref API v1 search response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "hits",
+    "next_offset",
+    "complete",
+    "truncated",
+    "candidate_files",
+    "scanned_files",
+    "full_scan"
+  ],
+  "properties": {
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "hits": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/searchHit" }
+    },
+    "next_offset": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "complete": { "type": "boolean" },
+    "truncated": { "type": "boolean" },
+    "candidate_files": { "type": "integer", "minimum": 0 },
+    "scanned_files": { "type": "integer", "minimum": 0 },
+    "full_scan": { "type": "boolean" }
+  },
+  "$defs": {
+    "searchHit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "text",
+        "start_byte",
+        "end_byte",
+        "start_line",
+        "start_character",
+        "end_line",
+        "end_character",
+        "highlight_start",
+        "highlight_end"
+      ],
+      "properties": {
+        "path": { "type": "string" },
+        "kind": { "type": "string" },
+        "text": { "type": "string" },
+        "start_byte": { "type": "integer", "minimum": 0 },
+        "end_byte": { "type": "integer", "minimum": 0 },
+        "start_line": { "type": "integer", "minimum": 0 },
+        "start_character": { "type": "integer", "minimum": 0 },
+        "end_line": { "type": "integer", "minimum": 0 },
+        "end_character": { "type": "integer", "minimum": 0 },
+        "highlight_start": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "highlight_end": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

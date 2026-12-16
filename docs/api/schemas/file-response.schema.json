@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/file-response.schema.json",
+  "title": "OpenXref API v1 file response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "path",
+    "lang",
+    "encoding",
+    "start_line",
+    "end_line",
+    "total_lines",
+    "lines"
+  ],
+  "properties": {
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "path": { "type": "string" },
+    "lang": { "type": "string" },
+    "encoding": { "const": "utf-8-lossy" },
+    "start_line": { "type": "integer", "minimum": 0 },
+    "end_line": { "type": "integer", "minimum": 0 },
+    "total_lines": { "type": "integer", "minimum": 0 },
+    "lines": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

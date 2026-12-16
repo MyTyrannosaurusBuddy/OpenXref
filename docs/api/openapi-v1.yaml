@@ -1,0 +1,198 @@
+openapi: 3.1.0
+info:
+  title: OpenXref API v1 (search + file/spans slice)
+  version: 1.0.0
+  description: |
+    Contract slice for existing read-only HTTP v1 endpoints. It documents the
+    current response shapes (0-based UTF-16 positions, 0-based byte offsets)
+    and typed error envelope. It does not add endpoints or change compatible
+    v1 responses. Other v1 endpoints (symbols, files, refs, xref, include,
+    outline, tree, stats, capabilities, workspace, snapshots, health) are
+    intentionally outside this slice.
+servers:
+  - url: /
+paths:
+  /api/v1/search:
+    get:
+      operationId: searchText
+      summary: Full-text search with typed filters
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 100
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+        - name: snapshot_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Search hits and bounded scan metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/search-response.schema.json"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/SnapshotMismatch"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/file:
+    get:
+      operationId: readFile
+      summary: Read one bounded file line window
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: start_line
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: end_line
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+          description: Exclusive end line; defaults to start_line+2000 and is clamped to start_line+5000.
+        - name: snapshot_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Bounded file lines and metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/file-response.schema.json"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/SnapshotMismatch"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/xref/spans:
+    get:
+      operationId: listXrefSpans
+      summary: List bounded symbol/reference/include spans for a file window
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: start_line
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: end_line
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+          description: Exclusive end line; defaults to start_line+2000 and is clamped to start_line+5000.
+        - name: origin
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: snapshot_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: cap
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20000
+            description: May only lower the server hard cap.
+      responses:
+        "200":
+          description: Span summary page with separate partial/truncation flags.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/spans-response.schema.json"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/SnapshotMismatch"
+        "413":
+          $ref: "#/components/responses/ResponseTooLarge"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+components:
+  responses:
+    BadRequest:
+      description: Typed invalid parameter or range error.
+      content:
+        application/json:
+          schema:
+            $ref: "./schemas/error.schema.json"
+    NotFound:
+      description: Requested file/path does not exist in the snapshot.
+      content:
+        application/json:
+          schema:
+            $ref: "./schemas/error.schema.json"
+    SnapshotMismatch:
+      description: Pinned snapshot_id does not match the loaded snapshot.
+      content:
+        application/json:
+          schema:
+            $ref: "./schemas/error.schema.json"
+    ResponseTooLarge:
+      description: A single serialized span item exceeds the response byte budget.
+      content:
+        application/json:
+          schema:
+            $ref: "./schemas/error.schema.json"
+    ServiceUnavailable:
+      description: Admission queue timeout; client should retry after the Retry-After header.
+      headers:
+        Retry-After:
+          schema:
+            type: string
+          description: Seconds to wait before retrying (currently "1").
+      content:
+        application/json:
+          schema:
+            $ref: "./schemas/error.schema.json"

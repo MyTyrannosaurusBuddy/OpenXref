@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/spans-response.schema.json",
+  "title": "OpenXref API v1 xref/spans response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "path",
+    "start_line",
+    "end_line",
+    "complete",
+    "truncated",
+    "response_bytes",
+    "partial_reason",
+    "includes_truncated",
+    "spans_truncated",
+    "includes_skipped_invalid",
+    "work",
+    "spans",
+    "includes"
+  ],
+  "properties": {
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "path": { "type": "string" },
+    "start_line": { "type": "integer", "minimum": 0 },
+    "end_line": { "type": "integer", "minimum": 0 },
+    "complete": { "type": "boolean" },
+    "truncated": { "type": "boolean" },
+    "response_bytes": { "type": "integer", "minimum": 0 },
+    "partial_reason": { "type": ["string", "null"] },
+    "includes_truncated": { "type": "boolean" },
+    "spans_truncated": { "type": "boolean" },
+    "includes_skipped_invalid": { "type": "integer", "minimum": 0 },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "definition_rows",
+        "reference_rows",
+        "include_rows",
+        "include_target_bytes"
+      ],
+      "properties": {
+        "definition_rows": { "type": "integer", "minimum": 0 },
+        "reference_rows": { "type": "integer", "minimum": 0 },
+        "include_rows": { "type": "integer", "minimum": 0 },
+        "include_target_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "spans": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/span" }
+    },
+    "includes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/include" }
+    }
+  },
+  "$defs": {
+    "span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_line",
+        "start_character",
+        "end_line",
+        "end_character",
+        "name",
+        "kind",
+        "role",
+        "status",
+        "symbol_id",
+        "candidate_count",
+        "candidate_count_raw",
+        "origins",
+        "scheme",
+        "confidence",
+        "confidence_scope",
+        "incomplete",
+        "partial_reason",
+        "primary_is_final",
+        "candidates_truncated"
+      ],
+      "properties": {
+        "start_line": { "type": "integer", "minimum": 0 },
+        "start_character": { "type": "integer", "minimum": 0 },
+        "end_line": { "type": "integer", "minimum": 0 },
+        "end_character": { "type": "integer", "minimum": 0 },
+        "name": { "type": "string" },
+        "kind": { "type": "string" },
+        "role": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["resolved", "ambiguous", "unresolved", "unsupported"]
+        },
+        "symbol_id": { "type": ["integer", "null"] },
+        "candidate_count": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "candidate_count_raw": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "origins": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "scheme": { "type": ["string", "null"] },
+        "confidence": { "type": ["string", "null"] },
+        "confidence_scope": { "type": ["string", "null"] },
+        "incomplete": { "type": "boolean" },
+        "partial_reason": { "type": ["string", "null"] },
+        "primary_is_final": { "type": "boolean" },
+        "candidates_truncated": { "type": "boolean" }
+      }
+    },
+    "include": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_line",
+        "start_character",
+        "end_line",
+        "end_character",
+        "target",
+        "quoted"
+      ],
+      "properties": {
+        "start_line": { "type": "integer", "minimum": 0 },
+        "start_character": { "type": "integer", "minimum": 0 },
+        "end_line": { "type": "integer", "minimum": 0 },
+        "end_character": { "type": "integer", "minimum": 0 },
+        "target": { "type": "string" },
+        "quoted": { "type": "boolean" }
+      }
+    }
+  }
+}
