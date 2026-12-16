@@ -267,7 +267,10 @@ def load_index_fields(index: Path) -> dict:
     current = index / "CURRENT"
     if not current.is_file():
         raise ArtifactError(f"missing CURRENT under {index}")
-    generation = current.read_text(encoding="utf-8").strip()
+    try:
+        generation = current.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ArtifactError(f"unreadable CURRENT under {index}: {exc}") from exc
     if not generation:
         raise ArtifactError(f"empty CURRENT under {index}")
     path = index / "generations" / generation / "manifest.json"
@@ -275,8 +278,12 @@ def load_index_fields(index: Path) -> dict:
         raise ArtifactError(f"missing manifest for {generation} under {index}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ArtifactError(f"invalid manifest for {generation}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ArtifactError(
+            f"invalid manifest for {generation}: expected JSON object, got {type(data).__name__}"
+        )
     for key in ("files", "symbols", "refs"):
         if not isinstance(data.get(key), int):
             raise ArtifactError(f"manifest for {generation} missing integer {key}")

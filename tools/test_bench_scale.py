@@ -123,8 +123,10 @@ class HarnessGateTest(unittest.TestCase):
                     )
                     gen_dir = out / "generations" / generation
                     gen_dir.mkdir(parents=True, exist_ok=True)
-                    (gen_dir / "manifest.json").write_text(
-                        json.dumps(
+                    manifest_text = (
+                        "[]"
+                        if mode == "list_manifest"
+                        else json.dumps(
                             {
                                 "format": 21,
                                 "extractor_version": 36,
@@ -135,6 +137,7 @@ class HarnessGateTest(unittest.TestCase):
                             }
                         )
                     )
+                    (gen_dir / "manifest.json").write_text(manifest_text)
                     (out / "CURRENT").write_text(generation)
                     print("facts:      0 hits, 50 misses")
                     raise SystemExit(0)
@@ -162,7 +165,7 @@ class HarnessGateTest(unittest.TestCase):
         script.chmod(0o755)
         return script
 
-    def run_harness(self, tmp: Path, mode: str) -> tuple[int, dict]:
+    def run_harness(self, tmp: Path, mode: str) -> tuple[int, dict, str]:
         out = tmp / f"out-{mode}"
         env = dict(os.environ, FAKE_XREF_MODE=mode)
         result = subprocess.run(
@@ -183,13 +186,13 @@ class HarnessGateTest(unittest.TestCase):
             check=False,
         )
         results = json.loads((out / "results.json").read_text(encoding="utf-8"))
-        return result.returncode, results
+        return result.returncode, results, result.stderr
 
     def test_noop_publishing_new_generation_is_failed_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.make_fake_binary(root, "noop_new_gen")
-            code, results = self.run_harness(root, "noop_new_gen")
+            code, results, stderr = self.run_harness(root, "noop_new_gen")
             self.assertNotEqual(code, 0)
             self.assertEqual(results["status"], "failed")
             self.assertIn("no-op index published a new generation", results["error"])
@@ -199,7 +202,7 @@ class HarnessGateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.make_fake_binary(root, "change_same_gen")
-            code, results = self.run_harness(root, "change_same_gen")
+            code, results, stderr = self.run_harness(root, "change_same_gen")
             self.assertNotEqual(code, 0)
             self.assertEqual(results["status"], "failed")
             self.assertIn("1% change index kept generation", results["error"])
@@ -209,7 +212,7 @@ class HarnessGateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.make_fake_binary(root, "fail_index")
-            code, results = self.run_harness(root, "fail_index")
+            code, results, stderr = self.run_harness(root, "fail_index")
             self.assertNotEqual(code, 0)
             self.assertEqual(results["status"], "failed")
             self.assertIn("full index failed with exit code 1", results["error"])
@@ -218,11 +221,21 @@ class HarnessGateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.make_fake_binary(root, "missing_artifacts")
-            code, results = self.run_harness(root, "missing_artifacts")
+            code, results, stderr = self.run_harness(root, "missing_artifacts")
             self.assertNotEqual(code, 0)
             self.assertEqual(results["status"], "failed")
             self.assertIn("did not publish usable artifacts", results["error"])
 
+
+    def test_non_object_manifest_is_readable_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_fake_binary(root, "list_manifest")
+            code, results, stderr = self.run_harness(root, "list_manifest")
+            self.assertNotEqual(code, 0)
+            self.assertEqual(results["status"], "failed")
+            self.assertIn("expected JSON object", results["error"])
+            self.assertNotIn("Traceback", stderr)
 
 if __name__ == "__main__":
     unittest.main()

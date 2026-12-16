@@ -39,12 +39,13 @@ python3 tools/bench-scale.py \
 XREF_BIN=/path/to/a374965/xref python3 tools/test_bench_scale.py -v
 ```
 
-测试 8 项：determinism/1% selection/golden queries、50-file 真实 binary smoke、
+测试 9 项：determinism/1% selection/golden queries、50-file 真实 binary smoke、
 no-op 新 generation false-success、change 未发布新 generation、index 非零退出、
-缺失产物；失败时 `results.json` 为 `status=failed` 且非零退出。CI package job
-使用已构建的 release binary 运行同一命令。Harness 明确将 no-op CURRENT 不变、
-1% change 发布新 generation 且 files 数匹配作为验收 gate，并记录各阶段 facts
-计数；读取 CURRENT/manifest 在退出码检查之后，产物缺失/非法转为可读失败。
+缺失产物、顶层为 `[]` 的非法 manifest；失败时 `results.json` 为 `status=failed`
+且非零退出。CI package job 使用已构建的 release binary 运行同一命令。Harness
+明确将 no-op CURRENT 不变、1% change 发布新 generation 且 files 数匹配作为验收
+gate，并记录各阶段 facts 计数；读取 CURRENT/manifest 在退出码检查之后，产物
+缺失、编码/JSON 非法或顶层非对象都转为可读失败。
 
 每次运行输出 `manifest.json`（工具/环境/corpus digest/缓存口径）和
 `results.json`（阶段耗时/峰值 RSS/索引字节/查询/增量对拍）。本次结果归档于
