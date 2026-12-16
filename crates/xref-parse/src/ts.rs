@@ -101,7 +101,9 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             // name as a Field would be noise. Real member functions with a
             // typed parameter list are kept by `is_function_declaration` even
             // when they end at `)` (e.g. a trailing APPLE_KEXT_OVERRIDE).
-            if text.ends_with(')') && !is_function_declaration(node, source, lang) {
+            if text.ends_with(')')
+                && !(is_function_declaration(node, lang) && declarator_has_real_signature(node))
+            {
                 continue;
             }
         }
@@ -155,7 +157,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             } else {
                 scope_path(node, source, lang)
             };
-            let (sym_kind, declaration) = if is_function_declaration(node, source, lang) {
+            let (sym_kind, declaration) = if is_function_declaration(node, lang) {
                 (SymbolKind::Function, true)
             } else if forward {
                 (symbol_kind(&kind), true)
@@ -866,7 +868,7 @@ fn is_type_forward_declaration(node: Node) -> bool {
     }
 }
 
-fn is_function_declaration(node: Node, source: &[u8], lang: Language) -> bool {
+fn is_function_declaration(node: Node, lang: Language) -> bool {
     match node.kind() {
         "declaration" => {
             let mut d = node.child_by_field_name("declarator");
@@ -907,7 +909,7 @@ fn is_function_declaration(node: Node, source: &[u8], lang: Language) -> bool {
                                     | "operator_cast"
                             )
                         );
-                        return name_ok && parameters_are_function_signature(d, source);
+                        return name_ok;
                     }
                     _ => return false,
                 }
@@ -917,11 +919,32 @@ fn is_function_declaration(node: Node, source: &[u8], lang: Language) -> bool {
     }
 }
 
+/// True when the declarator chain of a field declaration ends in a function
+/// declarator with a real parameter list. Used only to decide whether a
+/// declaration truncated at `)` is a real method or a macro decorator.
+fn declarator_has_real_signature(node: Node) -> bool {
+    let Some(mut d) = node.child_by_field_name("declarator") else {
+        return false;
+    };
+    loop {
+        match d.kind() {
+            "pointer_declarator" | "reference_declarator" | "parenthesized_declarator" => {
+                match d.child_by_field_name("declarator") {
+                    Some(inner) => d = inner,
+                    None => return false,
+                }
+            }
+            "function_declarator" => return parameters_are_function_signature(d),
+            _ => return false,
+        }
+    }
+}
+
 /// Distinguish a real parameter list from a decorator argument list.
 /// tree-sitter parses `__counted_by(n)` arguments as parameters, but they
-/// lack a declarator while real parameters (`IOService *client`, `int x`)
-/// have one. `void` is the conventional empty parameter list in C.
-fn parameters_are_function_signature(function_declarator: Node, source: &[u8]) -> bool {
+/// look like a bare type name. Real parameters either declare a name
+/// (`IOService *client`, `int x`) or use a concrete type node (`unsigned long`).
+fn parameters_are_function_signature(function_declarator: Node) -> bool {
     let Some(params) = function_declarator.child_by_field_name("parameters") else {
         return false;
     };
@@ -931,11 +954,10 @@ fn parameters_are_function_signature(function_declarator: Node, source: &[u8]) -
             "variadic_parameter" => {}
             "parameter_declaration" | "optional_parameter_declaration" => {
                 if child.child_by_field_name("declarator").is_none() {
-                    let is_void = child
+                    let concrete_type = child
                         .child_by_field_name("type")
-                        .and_then(|ty| ty.utf8_text(source).ok())
-                        .is_some_and(|ty| ty.trim() == "void");
-                    if !is_void {
+                        .is_some_and(|ty| !matches!(ty.kind(), "identifier" | "type_identifier"));
+                    if !concrete_type {
                         return false;
                     }
                 }
@@ -1364,7 +1386,7 @@ mod tests {
 
     #[test]
     fn trailing_macro_members_keep_real_symbols() {
-        let cpp = b"class A { virtual LIBKERN_RETURNS_NOT_RETAINED IOService * probe(IOService *provider, SInt32 *score); };\nclass B { __xnu_returns_data_pointer virtual void *getBytesNoCopy(); };\nclass C { virtual IOService * matchLocation(IOService *client) APPLE_KEXT_OVERRIDE; };\n";
+        let cpp = b"class A { virtual LIBKERN_RETURNS_NOT_RETAINED IOService * probe(IOService *provider, SInt32 *score); };\nclass B { __xnu_returns_data_pointer virtual void *getBytesNoCopy(); };\nclass C { virtual IOService * matchLocation(IOService *client) APPLE_KEXT_OVERRIDE; };\nclass D { virtual void tellChangeDown( unsigned long ); };\nclass E { virtual bool initWithSpecification(IOPhysicalLength maxSegmentSize = 0, IOPhysicalLength alignment = 1); };\n";
         let pf = parse_file(Language::Cpp, cpp);
         let function_names: Vec<(&str, Option<&str>)> = pf
             .symbols
@@ -1376,6 +1398,11 @@ mod tests {
             ("probe", "(IOService *provider, SInt32 *score)"),
             ("getBytesNoCopy", "()"),
             ("matchLocation", "(IOService *client)"),
+            ("tellChangeDown", "( unsigned long )"),
+            (
+                "initWithSpecification",
+                "(IOPhysicalLength maxSegmentSize = 0, IOPhysicalLength alignment = 1)",
+            ),
         ] {
             let found = function_names
                 .iter()
