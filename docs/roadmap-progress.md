@@ -13,7 +13,7 @@ slices.
 | #36 | Admission, budgets, latency isolation | Second slice shipped | Refs row/target/byte budgets, strict HTTP limits, include/span separate cuts and page-boundary defer; next cancellation and true readiness |
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
 | #38 | Metadata navigation and suggestions | Not started | Shared path index for children; bounded prefix suggest API |
-| #39 | Real SCIP C/C++/Java validation | C/C++ first slice shipped | Real scip-clang 0.4.3 + clang 18 fixture imported strictly; next Java/Kotlin producer and more contexts |
+| #39 | Real SCIP C/C++/Java validation | C/C++/Java/Kotlin fixtures shipped | Real scip-clang + scip-java Java + scip-java Kotlin standalone fixtures committed and strict-verified; next broader contexts/relationships |
 | #40 | Explicit language/corpus capabilities | Partial | Capability matrix + per-snapshot language counts + TSX; next skip/parse-failure reasons and new grammars |
 | #41 | Evidence-aware relationships | Not started | Typed SCIP enclosing/call edges with origin/provenance; one-hop API |
 | #42 | Agent-native typed API/CLI/MCP | First slice shipped | `xref search --json` shares the HTTP hit shape; next `xref xref --json`, capabilities/schema and context bundle |

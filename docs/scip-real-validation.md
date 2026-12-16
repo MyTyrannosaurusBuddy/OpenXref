@@ -3,8 +3,9 @@
 日期：2026-12-11
 
 结论：**真实 indexer 生成的 SCIP 索引**已完成导入、source manifest 匹配、普通 build
-的 L2 继承、L1/L2 alias 与 HTTP xref/refs 验证。TypeScript、C/C++ 与 Java 均已有
-真实 producer fixture；Kotlin 真实索引仍未验证。
+的 L2 继承、L1/L2 alias 与 HTTP xref/refs 验证。TypeScript、C/C++、Java 与
+Kotlin 均已有真实 producer fixture；Kotlin 使用 scip-java 0.14.2 内置的
+scip-kotlin-analysis standalone indexer + aggregate。
 
 ## 工具与环境
 
@@ -256,12 +257,66 @@ Error: source manifest fingerprint mismatch for src/demo/Main.java:
 the SCIP index was built from different bytes
 ```
 
-未覆盖：Kotlin、generated/external symbols、多 build context；relationship/
+未覆盖：generated/external symbols、多 build context；relationship/
 override 边未导入，`Dog.sound` 仅验证为独立 method 定义，不宣称 override 关系边。
+
+## 真实 scip-java Kotlin 验证（2026-12-16）
+
+新增固定 fixture `tools/scip-fixture-kotlin/`：2 个 Kotlin 文档
+（`src/demo/MathUtil.kt`、`src/demo/Main.kt`），覆盖 `package demo`、顶层
+`add(Int, Int)` / `add(Int, Int, Int)` 两个重载、`Calculator.scale` 类方法
+以及 `Main.kt` 中跨文件调用两个重载和 `calculator.scale`。命令与 golden
+truth 见 `tools/scip-fixture-kotlin/README.md`。
+
+环境与 producer：
+
+- `scip-java 0.14.2` release fat jar（sha256
+  `4b587aef590add1c36d12c0df916c03475eec126b4023b7aac84bec8b4887891`），
+  内含 `scip-kotlin-analysis` standalone indexer
+  （`org.scip_code.scip_java.kotlin_analysis.MainKt`，
+  `scip-kotlin-bindings 0.10.0`）和 `scip-java aggregate`。
+- Temurin JDK `21.0.13.1+2` Linux x64。
+- 不依赖 Gradle/Maven：直接以 fixture 根为 `sourceroot`、`src` 为源码列表、
+  fat jar 作为 classpath 运行 `KotlinAnalysisIndexer`，再在 fixture 根执行
+  `scip-java aggregate`（使 SCIP `metadata.project_root` 为 staging 根目录）。
+- staging：`/tmp/scip-kotlin-stage`；producer 输出：
+  `index.scip` 4347 bytes，sha256
+  `f1e40decd618116ccd3c88396e352e877826d40938e790e79743d01a3b1820cb`；
+  `index.scip.source.json` 647 bytes，sha256
+  `0d947cd4e19e7f994cec8dd222a832394cabdf5def431d16e02fe41f7bff811a`；
+  2 个文档 BLAKE3 全部匹配，`build_inputs` 记录 fat jar sha256 与 JDK 版本。
+
+严格导入输出：
+
+```text
+documents:  2 (covered 2, skipped 0)
+source:     fixture-kotlin-20261216 (manifest default, matched 2, mismatched 0, unverified 0)
+external:   0
+```
+
+CLI golden（真实 SCIP，1-based）：
+
+| 查询 | 结果 |
+|---|---|
+| `src/demo/Main.kt:5:12` `add(1, 2)` | resolved → `method add` at `src/demo/MathUtil.kt:3:5` |
+| `src/demo/Main.kt:5:24` `add(3, 4, 5)` | resolved → `method add` at `src/demo/MathUtil.kt:5:5` |
+| `src/demo/Main.kt:5:50` `calculator.scale` | resolved → `method scale` at `src/demo/MathUtil.kt:8:9` |
+| `src/demo/MathUtil.kt:8:9` | resolved → `method scale` definition at `src/demo/MathUtil.kt:8:9` |
+
+stale source 反例：在 stage 的 `src/demo/Main.kt` 追加注释后重建 L1 snapshot，
+记录 `CURRENT`，再用原始 `index.scip` 做 `--strict` 导入；实际非零退出并报
+`source manifest fingerprint mismatch for src/demo/Main.kt`，前后 `CURRENT`
+不变。`tools/scip-fixture-kotlin/verify-committed.sh` 与
+`test-verify-cleanup.sh` 已验证 committed artifact、golden、stale 负例及失败
+清理（CI package job 同步运行）；不需要 producer jar 即可复核 committed bytes。
+
+未覆盖：Gradle/Maven 自动探测与多模块 classpath（本 fixture 直接 standalone
+调用）、generated/external symbols、override/type relationship 边、多 build
+context、AOSP 规模。
 
 ## 仍未验证
 
-- scip-java Kotlin 真实索引尚未验证。
+- 多配置/架构、真实大型仓库未验证；Kotlin 仅直接 standalone classpath。
 - C++ fixture 是单包 4 文档；未覆盖生成源码、external symbols、多 architecture。
 - Java fixture 为 5 文档直接 javac 构建；未覆盖 Maven/Gradle 自动探测、多模块 classpath。
 - 多编译上下文、真实大型仓库未验证。

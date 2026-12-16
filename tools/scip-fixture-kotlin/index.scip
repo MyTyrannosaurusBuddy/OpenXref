@@ -1,0 +1,36 @@
+
+?
+	scip-java0.0.0-SNAPSHOTfile:///tmp/scip-kotlin-stage/ ó
+src/demo/Main.kt!scip-java maven . . demo/B8$scip-java maven . . demo/useCalls().BZ )scip-java maven . . kotlin/Int#Blocal 0BR!9/scip-java maven . . demo/Calculator#`<init>`().B)scip-java maven . . demo/add().B2(scip-java maven . . kotlin/Int#plus(+2).B+!scip-java maven . . demo/add(+1).B2(scip-java maven . . kotlin/Int#plus(+2).B$%local 0B&06,scip-java maven . . demo/Calculator#scale().B16y
+$scip-java maven . . demo/useCalls().(2useCalls:*"kotlin* public final fun useCalls(): IntBscip-java maven . . demo/i
+local 0()2
+calculator:*"kotlin* local val calculator: CalculatorB$scip-java maven . . demo/useCalls()."kotlin*…package demo
+
+fun useCalls(): Int {
+    val calculator = Calculator()
+    return add(1, 2) + add(3, 4, 5) + calculator.scale(6, 7)
+}
+Á
+src/demo/MathUtil.kt!scip-java maven . . demo/B1scip-java maven . . demo/add().BR$6"scip-java maven . . demo/add().(a)B	R)scip-java maven . . kotlin/Int#B6"scip-java maven . . demo/add().(b)BR)scip-java maven . . kotlin/Int#B)scip-java maven . . kotlin/Int#B,"scip-java maven . . demo/add().(a)B 2(scip-java maven . . kotlin/Int#plus(+2).B!","scip-java maven . . demo/add().(b)B#$3!scip-java maven . . demo/add(+1).BR08$scip-java maven . . demo/add(+1).(a)B	R)scip-java maven . . kotlin/Int#B8$scip-java maven . . demo/add(+1).(b)BR)scip-java maven . . kotlin/Int#B8$scip-java maven . . demo/add(+1).(c)BR)scip-java maven . . kotlin/Int#B)scip-java maven . . kotlin/Int#B!$.$scip-java maven . . demo/add(+1).(a)B'(2(scip-java maven . . kotlin/Int#plus(+2).B)*.$scip-java maven . . demo/add(+1).(b)B+,2(scip-java maven . . kotlin/Int#plus(+2).B-..$scip-java maven . . demo/add(+1).(c)B/08$scip-java maven . . demo/Calculator#BZ C/scip-java maven . . demo/Calculator#`<init>`().BZ @,scip-java maven . . demo/Calculator#scale().BR4C/scip-java maven . . demo/Calculator#scale().(x)BR)scip-java maven . . kotlin/Int#BH4scip-java maven . . demo/Calculator#scale().(factor)BR!)scip-java maven . . kotlin/Int#B!)scip-java maven . . kotlin/Int#B$'9/scip-java maven . . demo/Calculator#scale().(x)B*+3)scip-java maven . . kotlin/Int#times(+2).B,->4scip-java maven . . demo/Calculator#scale().(factor)B.4x
+scip-java maven . . demo/add().(2add:3"kotlin*)public final fun add(a: Int, b: Int): IntBscip-java maven . . demo/\
+"scip-java maven . . demo/add().(a)(%2a:"kotlin*a: IntBscip-java maven . . demo/add().\
+"scip-java maven . . demo/add().(b)(%2b:"kotlin*b: IntBscip-java maven . . demo/add().‚
+!scip-java maven . . demo/add(+1).(2add:;"kotlin*1public final fun add(a: Int, b: Int, c: Int): IntBscip-java maven . . demo/`
+$scip-java maven . . demo/add(+1).(a)(%2a:"kotlin*a: IntB!scip-java maven . . demo/add(+1).`
+$scip-java maven . . demo/add(+1).(b)(%2b:"kotlin*b: IntB!scip-java maven . . demo/add(+1).`
+$scip-java maven . . demo/add(+1).(c)(%2c:"kotlin*c: IntB!scip-java maven . . demo/add(+1).~
+$scip-java maven . . demo/Calculator#(2
+Calculator:-"kotlin*#public final class Calculator : AnyBscip-java maven . . demo/‘
+/scip-java maven . . demo/Calculator#`<init>`().(	2
+Calculator:*"kotlin* public constructor(): CalculatorB$scip-java maven . . demo/Calculator#™
+,scip-java maven . . demo/Calculator#scale().(2scale::"kotlin*0public final fun scale(x: Int, factor: Int): IntB$scip-java maven . . demo/Calculator#v
+/scip-java maven . . demo/Calculator#scale().(x)(%2x:"kotlin*x: IntB,scip-java maven . . demo/Calculator#scale().…
+4scip-java maven . . demo/Calculator#scale().(factor)(%2factor:"kotlin*factor: IntB,scip-java maven . . demo/Calculator#scale()."kotlin*°package demo
+
+fun add(a: Int, b: Int): Int = a + b
+
+fun add(a: Int, b: Int, c: Int): Int = a + b + c
+
+class Calculator {
+    fun scale(x: Int, factor: Int): Int = x * factor
+}
