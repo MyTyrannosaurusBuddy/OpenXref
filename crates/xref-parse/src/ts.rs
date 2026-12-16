@@ -306,6 +306,8 @@ fn ident_node<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, Node<'a>)> {
         }
     }
     // Fallback: first identifier-ish child (bounded depth via recursion).
+    // Parenthesized declarators (`int (*cb)(int);`) don't expose their inner
+    // pointer as a named `declarator` field, so descend explicitly.
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if is_ident_kind(child.kind()) {
@@ -313,6 +315,19 @@ fn ident_node<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, Node<'a>)> {
                 if !t.is_empty() {
                     return Some((t.to_string(), child));
                 }
+            }
+        }
+        if matches!(
+            child.kind(),
+            "parenthesized_declarator"
+                | "pointer_declarator"
+                | "array_declarator"
+                | "function_declarator"
+                | "reference_declarator"
+                | "abstract_pointer_declarator"
+        ) {
+            if let Some(found) = ident_node(child, source) {
+                return Some(found);
             }
         }
     }
@@ -1835,6 +1850,28 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
         assert!(
             tags.contains(&"Outer") && tags.contains(&"Inner"),
             "{tags:?}"
+        );
+    }
+
+    #[test]
+    fn function_pointer_and_tag_pointer_members_stay_fields() {
+        let src =
+            b"struct S {\n  int (*cb)(int);\n  struct S *next;\n  void (*hooks[2])(void);\n};\n";
+        let pf = parse_file(Language::C, src);
+        let fields: Vec<_> = pf
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == SymbolKind::Field)
+            .map(|symbol| symbol.name.as_str())
+            .collect();
+        for expected in ["cb", "next", "hooks"] {
+            assert!(fields.contains(&expected), "missing {expected}: {fields:?}");
+        }
+        assert!(
+            !pf.symbols
+                .iter()
+                .any(|symbol| symbol.kind == SymbolKind::Function),
+            "function pointer members must not become functions: {fields:?}"
         );
     }
 
