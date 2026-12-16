@@ -40,6 +40,7 @@ def sym(name, kind="field"):
     }
 
 
+class KindDistributionTest(unittest.TestCase):
     def test_kind_distribution_requires_range_and_role_for_confirmed(self):
         old_key, new_key = ("l1", "old"), ("l1", "new")
         old_symbols = {old_key: sym("x")}
@@ -156,6 +157,52 @@ class CompareCliTest(unittest.TestCase):
                 outputs.append((result.stdout, report.read_bytes()))
             self.assertEqual(outputs[0], outputs[1])
             self.assertEqual(outputs[1], outputs[2])
+
+
+    def add_symbol(self, root: Path, name: str, kind: str):
+        conn = sqlite3.connect(root / name / "generations" / f"gen-{name}" / "index.sqlite")
+        conn.execute(
+            "INSERT INTO symbols(id,scheme,key,name,kind,lang,container,scope,origin,"
+            "is_local,internal_linkage) VALUES(1,'l1',?,'x',?,'c','','','tree-sitter',0,0)",
+            (f"key-{name}", kind),
+        )
+        conn.execute(
+            "INSERT INTO symbol_locations(id,symbol_id,file_id,start_byte,end_byte,line,col,"
+            "end_line,end_col,role,origin) VALUES(1,1,1,11,12,1,1,1,1,'definition','l1')"
+        )
+        conn.commit()
+        conn.close()
+
+    def test_corpus_mismatch_does_not_confirm_field_kind_distribution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_index(root, "old", "hash-old")
+            self.make_index(root, "new", "hash-new")
+            self.add_symbol(root, "old", "field")
+            self.add_symbol(root, "new", "struct")
+            report = root / "report.json"
+            script = Path(__file__).with_name("compare-extractor-snapshots.py")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    str(root / "old"),
+                    str(root / "new"),
+                    "--json",
+                    str(report),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(report.read_text(encoding="utf-8"))
+            self.assertFalse(data["corpus"]["match"])
+            self.assertEqual(data["symbols"]["confirmed_by_class"], {})
+            self.assertEqual(data["symbols"]["confirmed_field_kind_distribution"], {})
+            labels = data["symbols"]["removed_by_class"]
+            self.assertEqual(len(labels), 1, labels)
+            self.assertTrue(next(iter(labels)).startswith("candidate (corpus mismatch):"))
 
 
 class StatusCountsTest(unittest.TestCase):
@@ -275,6 +322,39 @@ class ClassifyRemovedTest(unittest.TestCase):
         )
         self.assertFalse(confirmed)
         self.assertIn("name present", label)
+
+    def test_one_old_location_is_confirmed_at_most_once(self):
+        old_key = ("l1", "old")
+        new_keys = {("l1", "new"), ("scip", "new")}
+        label, confirmed = self.classify(
+            {old_key: sym("x")},
+            {key: sym("x", "struct") for key in new_keys},
+            {
+                old_key: [
+                    {
+                        "path": "a.c",
+                        "start": 11,
+                        "end": 12,
+                        "line": 1,
+                        "role": "definition",
+                    }
+                ]
+            },
+            {
+                key: [
+                    {
+                        "path": "a.c",
+                        "start": 11,
+                        "end": 12,
+                        "line": 1,
+                        "role": "definition",
+                    }
+                ]
+                for key in new_keys
+            },
+        )
+        self.assertTrue(confirmed, label)
+        self.assertIn("(1 of 1 old locations)", label)
 
 
 if __name__ == "__main__":

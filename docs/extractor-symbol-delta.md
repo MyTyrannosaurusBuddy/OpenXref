@@ -98,12 +98,20 @@ same path/name/byte range and role; an earlier draft's
 misleading "178 become struct" distribution, so that counter is withdrawn
 (#32). A field that moved ranges or changed role stays a candidate. Even a
 confirmation is location overlap, not proof every old location survived:
-5 confirmations match only 1 of 2 old locations and 5 match 2 of 2.
+5 confirmations match only 1 of 2 old locations and 5 match 2 of 2. Each old
+`(path,start,end,role)` is counted at most once, so two new identities at the
+same span cannot produce "2 of 1 old locations".
 
-The replacement `candidate_field_kind_distribution` (same path+name, any
-range/role) is: struct 184, field 97, macro 88, variable 56, enum 9, function
-6, class 2. It is explicitly a **candidate** signal and must not be read as
-"178 confirmed fields became structs".
+The replacement distributions are kept separate:
+
+- `candidate_field_kind_distribution` (same path+name, any range/role):
+  struct 184, field 97, macro 88, variable 56, enum 9, function 6, class 2.
+- `confirmed_field_kind_distribution` (same path+name+range+role, empty on
+  corpus mismatch): struct 167, enum 9, class 2.
+
+The candidate signal must not be read as "178 confirmed fields became
+structs"; the confirmed distribution is the only one that shares the
+confirmation gate.
 
 Examples:
 

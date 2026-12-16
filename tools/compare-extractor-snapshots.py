@@ -249,28 +249,22 @@ def classify_removed_identity(
     }
     if same_path_keys:
         old_locations_for_key = old_locations.get(key, [])
-        old_ranges = {
+        # Confirm each old location at most once. Multiple new identities/origins
+        # at the same span must not produce "2 of 1 old locations".
+        old_range_roles = {
             (loc["path"], loc["start"], loc["end"], loc["role"])
             for loc in old_locations_for_key
         }
-        matches = [
-            (loc, old_loc)
+        new_range_roles = {
+            (loc["path"], loc["start"], loc["end"], loc["role"])
             for other in same_path_keys
             for loc in new_locations.get(other, [])
-            for old_loc in old_locations_for_key
-            if (loc["path"], loc["start"], loc["end"], loc["role"]) in old_ranges
-            and (loc["path"], loc["start"], loc["end"])
-            == (old_loc["path"], old_loc["start"], old_loc["end"])
-        ]
-        same_range_same_role = [
-            (new_loc, old_loc)
-            for new_loc, old_loc in matches
-            if new_loc["role"] == old_loc["role"]
-        ]
-        if same_range_same_role:
+        }
+        matched_old = old_range_roles & new_range_roles
+        if matched_old:
             return (
                 "confirmed: same path/name/range and role "
-                f"({len(same_range_same_role)} of {len(old_locations_for_key)} old locations)",
+                f"({len(matched_old)} of {len(old_range_roles)} old locations)",
                 True,
             )
         any_same_range = any(
@@ -358,7 +352,8 @@ def main() -> None:
         )
         for key in removed
     }
-    if old_digest != new_digest or old_files != new_files:
+    corpus_match = old_digest == new_digest and old_files == new_files
+    if not corpus_match:
         classification = {
             key: (
                 label.replace("confirmed:", "candidate (corpus mismatch):"),
@@ -410,14 +405,20 @@ def main() -> None:
         new_by_path_name,
         False,
     )
-    confirmed_field_kind_distribution = field_kind_distribution(
-        removed,
-        old_symbols,
-        old_locations,
-        new_symbols,
-        new_locations,
-        new_by_path_name,
-        True,
+    # A confirmed kind/range overlap is only evidence on the same corpus; a
+    # mismatched file hash must not leave a non-empty confirmed distribution.
+    confirmed_field_kind_distribution = (
+        field_kind_distribution(
+            removed,
+            old_symbols,
+            old_locations,
+            new_symbols,
+            new_locations,
+            new_by_path_name,
+            True,
+        )
+        if corpus_match
+        else Counter()
     )
     removed_by_kind = Counter(old_symbols[key]["kind"] for key in removed)
     added_by_kind = Counter(new_symbols[key]["kind"] for key in added)
@@ -463,9 +464,9 @@ def main() -> None:
             "new_generation": new_gen,
             "files": {"old": old_files, "new": new_files},
             "digest": {"old": old_digest, "new": new_digest},
-            "match": old_files == new_files and old_digest == new_digest,
+            "match": corpus_match,
             "warning": None
-            if old_files == new_files and old_digest == new_digest
+            if corpus_match
             else "corpus mismatch: counts/refs below are not same-corpus evidence",
             "locations_measure": "final symbol_locations rows, not raw parser symbol/def positions",
             "raw_parse_counts": "not retained in the published index",
