@@ -96,7 +96,7 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
             if declarator.is_none() && tag_type {
                 continue;
             }
-            if text.ends_with(')') {
+            if text.ends_with(')') && !is_function_declaration(node, lang) {
                 continue;
             }
             if let Some(declarator) = declarator {
@@ -1589,6 +1589,14 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
             use_ref.enclosing_key.as_deref(),
             Some(crate::parsed::encode_scope(&inners[1].scope).as_str())
         );
+    }
+
+    #[test]
+    fn member_function_declaration_with_trailing_macro_is_a_function() {
+        let src =
+            b"class O { static OSPtr<O> withBoolean(bool value) __returns_nonnull_osptr; };\n";
+        let pf = parse_file(Language::Cpp, src);
+        assert!(pf.symbols.iter().any(|s| s.name == "withBoolean"));
     }
 
     #[test]
