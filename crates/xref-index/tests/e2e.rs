@@ -3380,6 +3380,7 @@ fn decorated_member_fields_incremental_matches_fresh() {
     let root = tempfile::tempdir().unwrap();
     let inc = tempfile::tempdir().unwrap();
     let full = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
     let source_v1 = r#"
 #define XNU_PTRAUTH_SIGNED_PTR(x)
 #define CONFIG_CSR 1
@@ -3426,9 +3427,13 @@ struct task {
 
     write(root.path(), "task.c", source_v2);
     build_index(&IndexOptions::new(root.path(), inc.path())).unwrap();
-    build_index(&IndexOptions::new(root.path(), full.path())).unwrap();
+    build_index(&IndexOptions::new(root.path(), fresh.path())).unwrap();
     let incremental = dump(inc.path());
-    assert_eq!(incremental, dump(full.path()));
+    assert_eq!(
+        incremental,
+        dump(fresh.path()),
+        "incremental v2 must match a first build from an empty directory"
+    );
     for expected in ["itk_settable_self", "itk_second", "exc_actions", "task"] {
         assert!(
             incremental.iter().any(|(name, _)| name == expected),

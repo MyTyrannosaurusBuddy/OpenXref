@@ -888,44 +888,73 @@ fn is_elaborated_tag_declaration(node: Node, source: &[u8]) -> bool {
         return false;
     };
     let trimmed = text.trim();
+    let Some(rest) = strip_tag_keyword(trimmed) else {
+        return false;
+    };
+    let mut rest = strip_leading_noise(rest);
+    // `enum class Foo` / nested `struct`.
+    if let Some(after) = strip_tag_keyword(rest) {
+        if after
+            .chars()
+            .next()
+            .map(|ch| ch.is_whitespace())
+            .unwrap_or(false)
+            || after.trim_start().starts_with('{')
+        {
+            rest = strip_leading_noise(after);
+        }
+    }
     // A tag body followed by a declarator (`struct X { ... } field;`,
     // `union { ... } member;`) is a real member field. Only a body with no
     // declarator after the closing brace is owned solely by the tag capture.
-    if let Some(open) = trimmed.find('{') {
-        if open > 0
-            && ["struct ", "union ", "enum ", "class "]
-                .iter()
-                .any(|prefix| trimmed.starts_with(prefix))
-        {
-            if let Some(close) = trimmed.rfind('}') {
-                let tail = trimmed[close + 1..].trim();
-                return tail.is_empty() || tail.starts_with(';');
-            }
-            return true;
+    if rest.contains('{') {
+        if let Some(close) = rest.rfind('}') {
+            let tail = strip_leading_noise(&rest[close + 1..]);
+            return tail.is_empty() || tail.starts_with(';');
         }
-        return false;
+        return true;
     }
-    for prefix in ["struct ", "union ", "enum ", "class "] {
-        let Some(rest) = trimmed.strip_prefix(prefix) else {
-            continue;
-        };
-        let mut rest = rest.trim_start();
-        for nested in ["class ", "struct "] {
-            if let Some(after) = rest.strip_prefix(nested) {
-                rest = after.trim_start();
-                break;
+    let end = rest
+        .find(|ch: char| ch.is_whitespace() || ch == '{' || ch == ';' || ch == ':')
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    let tail = strip_leading_noise(&rest[end..]);
+    !name.is_empty()
+        && !name.contains('*')
+        && (tail.is_empty() || tail.starts_with(';') || tail.starts_with(':'))
+}
+
+fn strip_tag_keyword(text: &str) -> Option<&str> {
+    for keyword in ["struct", "union", "enum", "class"] {
+        if let Some(rest) = text.strip_prefix(keyword) {
+            if rest
+                .chars()
+                .next()
+                .map(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+                .unwrap_or(true)
+            {
+                return Some(rest);
             }
         }
-        let end = rest
-            .find(|ch: char| ch.is_whitespace() || ch == '{' || ch == ';' || ch == ':')
-            .unwrap_or(rest.len());
-        let name = &rest[..end];
-        let tail = rest[end..].trim_start();
-        return !name.is_empty()
-            && !name.contains('*')
-            && (tail.is_empty() || tail.starts_with(';') || tail.starts_with(':'));
     }
-    false
+    None
+}
+
+fn strip_leading_noise(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("/*") {
+            if let Some(end) = after.find("*/") {
+                rest = after[end + 2..].trim_start();
+                continue;
+            }
+            return "";
+        }
+        if let Some(after) = rest.strip_prefix("//") {
+            return after.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+        }
+        return rest;
+    }
 }
 
 fn params_of(node: Node, source: &[u8]) -> Option<String> {
@@ -1607,6 +1636,48 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
             use_ref.enclosing_key.as_deref(),
             Some(crate::parsed::encode_scope(&inners[1].scope).as_str())
         );
+    }
+
+    #[test]
+    fn inline_tag_definition_keeps_real_member_declarator() {
+        let src = b"struct T { struct Inner { int n; } value; };\nint f(struct T *t) { return t->value.n; }\n";
+        let pf = parse_file(Language::C, src);
+        let fields: Vec<_> = pf
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Field)
+            .collect();
+        let value = fields
+            .iter()
+            .find(|s| s.name == "value")
+            .expect("inline tag member field");
+        assert_eq!(value.pos.line, 1);
+        assert_eq!(value.pos.col, 36);
+        assert_eq!(
+            &src[value.pos.start_byte as usize..value.pos.end_byte as usize],
+            b"value"
+        );
+        assert_eq!(value.container.as_deref(), Some("T"));
+        assert!(
+            fields.iter().all(|s| s.name != "Inner"),
+            "tag name must not be a Field: {:?}",
+            fields.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
+        );
+        assert!(fields.iter().any(|s| s.name == "n"));
+    }
+
+    #[test]
+    fn tag_only_field_shapes_do_not_emit_fields() {
+        let src = b"class C {\n  struct\tFwd;\n  struct/*comment*/Other;\n  struct Foo final {};\n  struct Real { int x; } member;\n};\n";
+        let pf = parse_file(Language::Cpp, src);
+        let mut names: Vec<_> = pf
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Field)
+            .map(|s| s.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["member", "x"], "fields: {names:?}");
     }
 
     #[test]
