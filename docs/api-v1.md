@@ -98,7 +98,7 @@ cursor、include、workspace/snapshot catalog、file outline）以及
 
 `l2_import="external-scip"` 表示通用 SCIP importer 可以接受该语言的
 document，不表示项目内置 producer；`l2_verified_producer` 当前对所有语言都是
-false，真实 scip-clang/scip-java 验证仍在 #39。检测到某语言不等于它有 L1
+false，真实 scip-clang/scip-java 验证见 docs/scip-real-validation.md。检测到某语言不等于它有 L1
 parser：Kotlin 只做 L0；Go/Shell/Make/Blueprint 等目前 text-only；
 TypeScript 与 TSX 使用不同 grammar 和不同语言 id。`render_highlight` 表示
 viewer 有可用 grammar（Kotlin 复用 Java fallback）。该字段是编译期能力声明，

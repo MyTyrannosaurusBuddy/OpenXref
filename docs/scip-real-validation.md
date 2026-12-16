@@ -3,8 +3,8 @@
 日期：2026-12-11
 
 结论：**真实 indexer 生成的 SCIP 索引**已完成导入、source manifest 匹配、普通 build
-的 L2 继承、L1/L2 alias 与 HTTP xref/refs 验证。此前仅由手工 fixture 证明的行为，在
-真实索引上成立。C/C++/Java 的真实索引仍未验证（工具不可得）。
+的 L2 继承、L1/L2 alias 与 HTTP xref/refs 验证。TypeScript、C/C++ 与 Java 均已有
+真实 producer fixture；Kotlin 真实索引仍未验证。
 
 ## 工具与环境
 
@@ -202,9 +202,67 @@ the SCIP index was built from different bytes
 scip-java/Java/Kotlin、宏展开后的类型语义、生成源码、external symbols 和
 多 architecture；这些仍是后续切片。
 
+## 真实 scip-java Java 验证（2026-12-16）
+
+新增固定 fixture `tools/scip-fixture-java/`：5 个 Java 文档，覆盖 package/class、
+`MathUtil.add` 两个重载、跨文件调用、`Animal.sound`/`Dog.sound` override 定义、
+泛型类 `Box<T>` 的构造与 `get()`。命令和 golden truth 见
+`tools/scip-fixture-java/README.md`。
+
+环境与 producer：
+
+- `scip-java 0.14.2` release（fat jar
+  sha256 `4b587aef590add1c36d12c0df916c03475eec126b4023b7aac84bec8b4887891`）
+  负责 `aggregate`；`scip-javac 0.14.2`
+  （`1c7ad1c8361f6ea9f9758e4b55decd4869b0ac7bb8610127aca045173ff590ef`）
+  作为真实 javac plugin；`scip-shared 0.14.2`
+  （`8c58e069af784b178347849f9b0e127781d9070210201ac6617947ace4f895be`）。
+- Temurin JDK `21.0.13.1` Linux x64，在 fixture 根目录直接 `javac` 全部
+  `src/**/*.java`，再执行 `scip-java aggregate`；没有 Maven/Gradle 自动探测。
+- staging：`/tmp/scip-java-stage`。
+- producer 输出：`index.scip` 5862 bytes
+  sha256 `e201986ea8e1a2738b5ecdd02209b8a1c49c62203904f0e84615fd7603e86f5f`；
+  `index.scip.source.json` 787 bytes
+  sha256 `12c7c58d3784cb534e76fb3ceec3c356f7dec0eb1d486d00fca5e746384e287c`。
+  5 个文档 BLAKE3 全部匹配。
+
+严格导入输出：
+
+```text
+generation: gen-1797407656158
+documents:  5 (covered 5, skipped 0)
+source:     fixture-java-20261216 (manifest default, matched 5, mismatched 0, unverified 0)
+external:   0
+```
+
+CLI / HTTP golden：
+
+| 查询（1-based） | 结果 |
+|---|---|
+| `src/demo/Main.java:5:28` `MathUtil.add` | resolved → `src/demo/MathUtil.java:4:23` `add(int,int)` |
+| `src/demo/Main.java:6:30` `MathUtil.add` | resolved → `src/demo/MathUtil.java:8:23` `add(int,int,int)` |
+| `src/demo/Main.java:8:28` `dog.sound` | resolved → `src/demo/Animal.java:4:28` `sound` |
+| `src/demo/Main.java:10:28` `box.get` | resolved → `src/demo/Box.java:10:14` `get` |
+| `src/demo/Dog.java:5:19` | resolved → `method sound` at `src/demo/Dog.java:5:19` |
+| `Main.java:7:16` `dog` | resolved local symbol，refs 在 Main.java:8 与 11 |
+
+HTTP `/api/v1/xref` 对两个重载分别返回 `MathUtil.java:3/7`（0-based）目标；
+`/api/v1/xref/spans` 返回 32 个 span；`/api/v1/refs` 对 2 参数重载返回 1 条真实
+SCIP reference。stale source：修改 `Main.java` 后重建 L1 snapshot，再用原
+`index.scip` `--strict` 导入，失败并保持 `CURRENT` 不变：
+
+```text
+Error: source manifest fingerprint mismatch for src/demo/Main.java:
+the SCIP index was built from different bytes
+```
+
+未覆盖：Kotlin、generated/external symbols、多 build context；relationship/
+override 边未导入，`Dog.sound` 仅验证为独立 method 定义，不宣称 override 关系边。
+
 ## 仍未验证
 
-- scip-java / Java/Kotlin 真实索引尚未验证。
+- scip-java Kotlin 真实索引尚未验证。
 - C++ fixture 是单包 4 文档；未覆盖生成源码、external symbols、多 architecture。
+- Java fixture 为 5 文档直接 javac 构建；未覆盖 Maven/Gradle 自动探测、多模块 classpath。
 - 多编译上下文、真实大型仓库未验证。
 - 以上结论不扩展到 AOSP 规模。

@@ -1,0 +1,76 @@
+# Real scip-java Java fixture
+
+Fixed five-document Java fixture used to validate a real `scip-java` producer
+(`scip-javac` compiler plugin + `scip-java aggregate`) against the generic SCIP
+importer. It covers:
+
+- package/class declarations and cross-file calls;
+- `MathUtil.add(int,int)` and `MathUtil.add(int,int,int)` overload separation;
+- `Animal.sound()` declaration and `Dog.sound()` override definition;
+- generic class `Box<T>` with constructor and `T get()`.
+
+## Fetch producer artifacts (versions used)
+
+```bash
+curl -Lo scip-java-v0.14.2 \
+  https://github.com/scip-code/scip-java/releases/download/v0.14.2/scip-java-v0.14.2
+python3 - <<'PY'
+from pathlib import Path
+data = Path("scip-java-v0.14.2").read_bytes()
+Path("scip-java-0.14.2-fat.jar").write_bytes(data[data.find(b"PK\x03\x04"):])
+PY
+curl -Lo scip-javac-0.14.2.jar \
+  https://repo1.maven.org/maven2/org/scip-code/scip-javac/0.14.2/scip-javac-0.14.2.jar
+curl -Lo scip-shared-0.14.2.jar \
+  https://repo1.maven.org/maven2/org/scip-code/scip-shared/0.14.2/scip-shared-0.14.2.jar
+```
+
+Producer versions: `scip-java 0.14.2`, `scip-javac 0.14.2`,
+`scip-shared 0.14.2`, `scip-java-bindings` bundled in the 0.14.2 release,
+Temurin JDK 21.0.13.1 (Linux x64), Python 3 with `blake3`.
+
+## Reproduce
+
+```bash
+export SCIP_JAVA_JAR="$PWD/scip-java-0.14.2-fat.jar"
+export SCIP_JAVAC_JAR="$PWD/scip-javac-0.14.2.jar"
+export SCIP_SHARED_JAR="$PWD/scip-shared-0.14.2.jar"
+export SOURCE_REVISION=fixture-java-20261216
+bash tools/scip-fixture-java/stage-and-run.sh /tmp/scip-java-stage
+```
+
+Then build an L1 snapshot and import strictly:
+
+```bash
+xref index /tmp/scip-java-stage -o /tmp/scip-java-index
+xref import-scip /tmp/scip-java-stage/index.scip \
+  -i /tmp/scip-java-index \
+  --origin "scip-java@0.14.2+jdk21.0.13" --trusted-indexer --strict
+```
+
+Expected import output:
+
+```text
+documents:  5 (covered 5, skipped 0)
+source:     fixture-java-20261216 (manifest default, matched 5, mismatched 0, unverified 0)
+external:   0
+```
+
+## Golden truth
+
+| Probe (1-based) | Expected |
+|---|---|
+| `src/demo/Main.java:5:28` (`MathUtil.add`) | `src/demo/MathUtil.java:4:23` (`add(int,int)`) |
+| `src/demo/Main.java:6:30` (`MathUtil.add`) | `src/demo/MathUtil.java:8:23` (`add(int,int,int)`) |
+| `src/demo/Main.java:8:28` (`dog.sound`) | `src/demo/Animal.java:4:28` (`sound`) |
+| `src/demo/Main.java:10:28` (`box.get`) | `src/demo/Box.java:10:14` (`get`) |
+| `src/demo/Dog.java:5:19` | `method sound` at `src/demo/Dog.java:5:19` |
+
+The spawned `Dog` local at `src/demo/Main.java:7:16` resolves as a local symbol
+with references on lines 8 and 11.
+
+## Stale source negative
+
+Modify `src/demo/Main.java` after building the L1 snapshot, then import the
+original `index.scip` with `--strict`: it must fail with a source manifest
+fingerprint mismatch and leave `CURRENT` unchanged.

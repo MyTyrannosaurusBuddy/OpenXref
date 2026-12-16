@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "algorithm": "blake3",
+  "revision": "fixture-java-20261216",
+  "build_inputs": "scip-java 0.14.2 release (aggregate); scip-javac 0.14.2; scip-shared 0.14.2; javac 21.0.13.1; openjdk version \"21.0.13.1\" 2026-11-17 LTS; direct javac all src/**/*.java from fixture root",
+  "documents": {
+    "src/demo/Animal.java": "d7855973102a10254e273217b61cf4ba6a14dcffd5230152b37a5d4d304ff1ef",
+    "src/demo/Box.java": "22881d24627ca11505fda547d9795e13b351f01801a33055f96c0493f3279a99",
+    "src/demo/Dog.java": "6027c7d7502a1364709e8ba5f53c5e898f44bd9f81796c5973fd5685aff7cb88",
+    "src/demo/Main.java": "eff2e14f649b150886401070373907a4830b2aeb27a3d92c66fb2f1de716f45f",
+    "src/demo/MathUtil.java": "2761ed4b251039e9c7ae63876a4b17325c98e09ba7ab5f3c5f668445db1aa393"
+  }
+}

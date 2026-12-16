@@ -1,0 +1,55 @@
+
+=
+	scip-java0.0.0-SNAPSHOTfile:///tmp/scip-java-stage/ ö
+src/demo/Box.java1scip-java maven . . demo/Box#BZ 4 scip-java maven . . demo/Box#[T]BZ * scip-java maven . . demo/Box#[T]B7#scip-java maven . . demo/Box#value.BR>(scip-java maven . . demo/Box#`<init>`().BZ * scip-java maven . . demo/Box#[T]Blocal 0BR-#scip-java maven . . demo/Box#value.Blocal 0B* scip-java maven . . demo/Box#[T]B	9#scip-java maven . . demo/Box#get().B	Z	 -#scip-java maven . . demo/Box#value.B
+C
+scip-java maven . . demo/Box#(2Box:"java*public class Box<T>2
+ scip-java maven . . demo/Box#[T](:2T:	"java*TM
+#scip-java maven . . demo/Box#value.(2value:"java*private final T valueQ
+(scip-java maven . . demo/Box#`<init>`().(	2<init>:"java*public Box(T value)K
+local 02value:"java*T valueB(scip-java maven . . demo/Box#`<init>`().D
+#scip-java maven . . demo/Box#get().(2get:"java*public T get()"java‚
+src/demo/Animal.java4 scip-java maven . . demo/Animal#BZ 7+scip-java maven . . demo/Animal#`<init>`().B2(scip-java maven jdk 21 java/lang/String#B<(scip-java maven . . demo/Animal#sound().B R#2(scip-java maven jdk 21 java/lang/String#BA+scip-java maven . . demo/Animal#describe().BZ R
+ scip-java maven . . demo/Animal#(2Animal:$"java*public abstract class AnimalP
++scip-java maven . . demo/Animal#`<init>`().(	2<init>:"java*public Animal()ˆ
+(scip-java maven . . demo/Animal#sound()."+
+%scip-java maven . . demo/Dog#sound().(B2sound:&"java*public abstract String sound()[
++scip-java maven . . demo/Animal#describe().(2describe: "java*public String describe()"java¤
+src/demo/Dog.java1scip-java maven . . demo/Dog#BZ 4(scip-java maven . . demo/Dog#`<init>`().B* scip-java maven . . demo/Animal#B4*scip-java maven jdk 21 java/lang/Override#B2(scip-java maven jdk 21 java/lang/String#B;%scip-java maven . . demo/Dog#sound().BZ u
+scip-java maven . . demo/Dog#"$
+ scip-java maven . . demo/Animal#(2Dog:'"java*public class Dog extends AnimalJ
+(scip-java maven . . demo/Dog#`<init>`().(	2<init>:"java*public Dog()‰
+%scip-java maven . . demo/Dog#sound().".
+(scip-java maven . . demo/Animal#sound().(2sound:'"java*@Override
+public String sound()"javaâ	
+src/demo/MathUtil.java6"scip-java maven . . demo/MathUtil#BZ
+ 9-scip-java maven . . demo/MathUtil#`<init>`().B>(scip-java maven . . demo/MathUtil#add().BZ local 0BRlocal 1B%&R!&local 0Blocal 1B@*scip-java maven . . demo/MathUtil#add(+1).BZ	 local 2BRlocal 3B%&R!&local 4B,-R(-local 2Blocal 3Blocal 4BU
+"scip-java maven . . demo/MathUtil#(2MathUtil:#"java*public final class MathUtilT
+-scip-java maven . . demo/MathUtil#`<init>`().(	2<init>:"java*public MathUtil()^
+(scip-java maven . . demo/MathUtil#add().(P2add:+"java*#public static int add(int a, int b)E
+local 02a:"java*int aB(scip-java maven . . demo/MathUtil#add().E
+local 12b:"java*int bB(scip-java maven . . demo/MathUtil#add().g
+*scip-java maven . . demo/MathUtil#add(+1).(P2add:2"java**public static int add(int a, int b, int c)G
+local 22a:"java*int aB*scip-java maven . . demo/MathUtil#add(+1).G
+local 32b:"java*int bB*scip-java maven . . demo/MathUtil#add(+1).G
+local 42c:"java*int cB*scip-java maven . . demo/MathUtil#add(+1)."javaš
+src/demo/Main.java2scip-java maven . . demo/Main#BZ 5)scip-java maven . . demo/Main#`<init>`().B:$scip-java maven . . demo/Main#use().BZ local 0BR%,"scip-java maven . . demo/MathUtil#B2(scip-java maven . . demo/MathUtil#add().Blocal 1BR*,"scip-java maven . . demo/MathUtil#B4*scip-java maven . . demo/MathUtil#add(+1).B * scip-java maven . . demo/Animal#Blocal 2BR2(scip-java maven . . demo/Dog#`<init>`().B2(scip-java maven jdk 21 java/lang/String#Blocal 3BR#local 2B2(scip-java maven . . demo/Animal#sound().B 'scip-java maven . . demo/Box#B2(scip-java maven jdk 21 java/lang/String#Blocal 4BR)2(scip-java maven . . demo/Box#`<init>`().B!2(scip-java maven jdk 21 java/lang/String#B	local 5B	R	!local 4B	-#scip-java maven . . demo/Box#get().B	local 0B
+local 1B
+local 3B
+";1scip-java maven jdk 21 java/lang/String#length().B
+#)local 5B
+.3;1scip-java maven jdk 21 java/lang/String#length().B
+4:local 2B
+?B5+scip-java maven . . demo/Animal#describe().B
+CK;1scip-java maven jdk 21 java/lang/String#length().B
+NTC
+scip-java maven . . demo/Main#(2Main:"java*public class MainL
+)scip-java maven . . demo/Main#`<init>`().(	2<init>:"java*public Main()N
+$scip-java maven . . demo/Main#use().(P2use:"java*public static int use()G
+local 0(=2two:"java*int twoB$scip-java maven . . demo/Main#use().K
+local 1(=2three:"java*	int threeB$scip-java maven . . demo/Main#use().J
+local 2(=2dog:"java*
+Animal dogB$scip-java maven . . demo/Main#use().N
+local 3(=2sound:"java*String soundB$scip-java maven . . demo/Main#use().O
+local 4(=2box:"java*Box<String> boxB$scip-java maven . . demo/Main#use().N
+local 5(=2value:"java*String valueB$scip-java maven . . demo/Main#use()."java
