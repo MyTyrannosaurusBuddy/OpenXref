@@ -888,6 +888,23 @@ fn is_elaborated_tag_declaration(node: Node, source: &[u8]) -> bool {
         return false;
     };
     let trimmed = text.trim();
+    // A tag body followed by a declarator (`struct X { ... } field;`,
+    // `union { ... } member;`) is a real member field. Only a body with no
+    // declarator after the closing brace is owned solely by the tag capture.
+    if let Some(open) = trimmed.find('{') {
+        if open > 0
+            && ["struct ", "union ", "enum ", "class "]
+                .iter()
+                .any(|prefix| trimmed.starts_with(prefix))
+        {
+            if let Some(close) = trimmed.rfind('}') {
+                let tail = trimmed[close + 1..].trim();
+                return tail.is_empty() || tail.starts_with(';');
+            }
+            return true;
+        }
+        return false;
+    }
     for prefix in ["struct ", "union ", "enum ", "class "] {
         let Some(rest) = trimmed.strip_prefix(prefix) else {
             continue;
@@ -906,10 +923,7 @@ fn is_elaborated_tag_declaration(node: Node, source: &[u8]) -> bool {
         let tail = rest[end..].trim_start();
         return !name.is_empty()
             && !name.contains('*')
-            && (tail.is_empty()
-                || tail.starts_with('{')
-                || tail.starts_with(';')
-                || tail.starts_with(':'));
+            && (tail.is_empty() || tail.starts_with(';') || tail.starts_with(':'));
     }
     false
 }
@@ -1592,6 +1606,33 @@ int x __attribute__((aligned(MAX_ALIGN(16))));
         assert_eq!(
             use_ref.enclosing_key.as_deref(),
             Some(crate::parsed::encode_scope(&inners[1].scope).as_str())
+        );
+    }
+
+    #[test]
+    fn inline_tag_definitions_with_member_declarators_are_fields() {
+        let src = b"struct Outer {\n  struct Inner { int x; } inner;\n  union { int a; } u;\n};\n";
+        let pf = parse_file(Language::C, src);
+        let names: Vec<_> = pf
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Field)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"inner"),
+            "named inline tag field: {names:?}"
+        );
+        assert!(names.contains(&"u"), "anonymous union field: {names:?}");
+        let tags: Vec<_> = pf
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Struct)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert!(
+            tags.contains(&"Outer") && tags.contains(&"Inner"),
+            "{tags:?}"
         );
     }
 
