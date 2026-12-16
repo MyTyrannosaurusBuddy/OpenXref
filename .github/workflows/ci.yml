@@ -88,6 +88,9 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet jsonschema pyyaml
           XREF_BIN="$PWD/target/release/xref" python3 tools/test_api_v1_schema.py -v
+      - name: Linux v6.12 sched navigation baseline regression tests
+        shell: bash
+        run: python3 tools/test_linux_sched_baseline.py -v
       - name: Release gate unit tests
         shell: bash
         run: |
