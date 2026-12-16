@@ -21,7 +21,7 @@ slices.
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
 | #46 | CI/releases/compatibility gates | Partial | Three-OS package/install dry-run green; next tagged GitHub Release and transitive notices |
-| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 29 keeps explicit declarators, decorated fields, real methods, method decorators and function-pointer member names; next Review acceptance and parser-limit notes |
+| #52 | Decorated C/C++ member fields | Fix deployed | Extractor 31 keeps explicit declarators, decorated fields, real methods, method decorators, function-pointer and leading-type-macro members; next Review acceptance and parser-limit notes |
 
 ## Delivered first slices
 
@@ -486,7 +486,7 @@ preview and keyboard navigation.
   `ip6_un1`, `itk_settable_self`, `bpfp_header`. Data:
   `docs/data/extractor-diff-20-21.json`. No old total was targeted.
 
-### #52 extractor 21→29 correction (binary `60c0338`)
+### #52 extractor 21→31 correction (binary `7921712`)
 
 Review found that the extractor-21 guard still dropped legal members:
 
@@ -506,7 +506,7 @@ uint8_t * __counted_by(len) data;
 - A trailing `ERROR` identifier after a macro declarator is recovered as the
   real field (`__counted_by(len) data` keeps `data`, not the macro name).
   The field does not inherit the macro argument list as `params`.
-- Extractor bumped 21→29 while iterating. Intermediate extractor 23/25
+- Extractor bumped 21→31 while iterating. Intermediate extractor 23/25
   snapshots were superseded and are not claimed as correct.
 - Extractor 28 also follows parenthesized declarators, so function-pointer
   members and aliases get their real name instead of the return type:
@@ -526,10 +526,20 @@ uint8_t * __counted_by(len) data;
   guard listed as fields (e.g. `nd6_drain`, `tcp_trace`); the removed
   functions were decorated C++ fields now correctly Field/definition (e.g.
   `i4b_bytes`, `bd_filter`, `data`). Confirmed removals: 0.
-- Final same-corpus `21→29` diff (`gen-1797388305216` →
-  `gen-1797396520656`, MIG unchanged): symbols 405,479→406,524, locations
-  488,316→489,732, refs 2,202,698→2,201,280. Removed identities: 1,191
-  fields, 36 functions, 217 aliases, 54 variables; added: 998 fields, 581
+- Extractor 30/31 tightened the fallback: a trailing identifier is only
+  recovered when the declarator is plain or macro-shaped. This keeps
+  `void (*cb)(int) CONST;` as `cb` instead of `CONST`, and also restores the
+  real field after a leading type macro
+  (`ACPI_TABLE_HEADER_DEF ACPI_GENERIC_ADDRESS EcControl;` → `EcControl`,
+  not `ACPI_GENERIC_ADDRESS`). Unit fixture covers both shapes.
+- `29→31` final diff (`gen-1797396520656` → `gen-1797397704358`): symbols
+  406,524→406,517, locations 489,732 unchanged, refs 2,201,280 unchanged.
+  Removed 62 fields, added 55; confirmed 0. Remaining churn is macro/name
+  cleanup; 30 was superseded by 31.
+- Final same-corpus `21→31` diff (`gen-1797388305216` →
+  `gen-1797397704358`, MIG unchanged): symbols 405,479→406,517, locations
+  488,316→489,732, refs 2,202,698→2,201,280. Removed identities: 1,137
+  fields, 36 functions, 217 aliases, 54 variables; added: 937 fields, 581
   functions, 607 aliases, 357 variables. Most churn is the wrong-name
   correction and function/field role correction above; for example old
   `errno_t#(...)` identities disappear in favour of `ifc_create`,
@@ -549,11 +559,11 @@ uint8_t * __counted_by(len) data;
   parses as a separate bare `field_declaration` (for example
   `APPLE_KEXT_OVERRIDE`) may still appear as fields; they are not a
   declarator owned by the member. `XNU_PTRAUTH_SIGNED_PTR` no longer does.
-- Deployed: binary `60c0338`, web `0a1c51a`, index
-  `gen-1797396520656`, extractor 29, format 21. The long-running server had
+- Deployed: binary `7921712`, web `0a1c51a`, index
+  `gen-1797397704358`, extractor 31, format 21. The long-running server had
   to be restarted after every reindex; before that it served the pinned
   previous snapshot. `deploy/artifact-manifest.json` was regenerated with
-  `SOURCE_COMMIT=60c0338` and reports binary/index/live
+  `SOURCE_COMMIT=7921712` and reports binary/index/live
   generation, served web hashes and source metadata all consistent.
 
 ### Earlier prerequisite work
