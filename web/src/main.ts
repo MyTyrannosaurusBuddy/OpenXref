@@ -421,23 +421,31 @@ const xrefResizerEl = document.getElementById('xref-resizer') as HTMLElement | n
 
 const XREF_WIDTH_DEFAULT = 330
 const XREF_WIDTH_MIN = 280
+const XREF_WIDTH_MAX = 760
 const xrefWidthKey = 'openxref.xrefWidth'
 
 function clampXrefWidth(width: number): number {
-  // Leave room for the file tree and a usable editor. The maximum is capped
-  // rather than based on the current viewer width so persistence and window
-  // resizes remain predictable.
-  return Math.round(
-    Math.max(XREF_WIDTH_MIN, Math.min(760, window.innerWidth - 520, width)),
-  )
+  return Math.round(Math.max(XREF_WIDTH_MIN, Math.min(XREF_WIDTH_MAX, width)))
 }
 
-function applyXrefWidth(width: number, persist: boolean) {
-  const clamped = clampXrefWidth(width)
-  document.documentElement.style.setProperty('--xref-width', `${clamped}px`)
+/** Preferred width survives a narrow window; only the displayed width is
+ * clamped by the current viewport. */
+function displayXrefWidth(preferred: number): number {
+  return clampXrefWidth(Math.min(preferred, window.innerWidth - 520))
+}
+
+function applyXrefWidth(preferred: number, persist: boolean) {
+  const shown = displayXrefWidth(preferred)
+  document.documentElement.style.setProperty('--xref-width', `${shown}px`)
+  if (xrefResizerEl) {
+    xrefResizerEl.setAttribute('aria-valuemin', String(XREF_WIDTH_MIN))
+    xrefResizerEl.setAttribute('aria-valuemax', String(XREF_WIDTH_MAX))
+    xrefResizerEl.setAttribute('aria-valuenow', String(preferred))
+    xrefResizerEl.setAttribute('aria-valuetext', `${preferred} pixels`)
+  }
   if (persist) {
     try {
-      localStorage.setItem(xrefWidthKey, String(clamped))
+      localStorage.setItem(xrefWidthKey, String(preferred))
     } catch {
       // Storage can be unavailable in hardened/private contexts.
     }
@@ -454,8 +462,15 @@ const storedXrefWidth = Number.parseInt(
   })(),
   10,
 )
-if (Number.isFinite(storedXrefWidth) && storedXrefWidth > 0) {
-  applyXrefWidth(storedXrefWidth, false)
+let preferredXrefWidth =
+  Number.isFinite(storedXrefWidth) && storedXrefWidth > 0
+    ? clampXrefWidth(storedXrefWidth)
+    : XREF_WIDTH_DEFAULT
+applyXrefWidth(preferredXrefWidth, false)
+
+function setPreferredXrefWidth(width: number) {
+  preferredXrefWidth = clampXrefWidth(width)
+  applyXrefWidth(preferredXrefWidth, true)
 }
 
 if (xrefResizerEl) {
@@ -471,7 +486,7 @@ if (xrefResizerEl) {
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', finish)
     window.removeEventListener('pointercancel', finish)
-    applyXrefWidth(xrefEl.getBoundingClientRect().width, true)
+    setPreferredXrefWidth(xrefEl.getBoundingClientRect().width)
   }
   const move = (event: PointerEvent) => {
     if (!dragging) return
@@ -493,10 +508,21 @@ if (xrefResizerEl) {
     window.addEventListener('pointercancel', finish)
   })
   xrefResizerEl.addEventListener('dblclick', () => {
-    applyXrefWidth(XREF_WIDTH_DEFAULT, true)
+    setPreferredXrefWidth(XREF_WIDTH_DEFAULT)
+  })
+  xrefResizerEl.addEventListener('keydown', (event) => {
+    let next: number | null = null
+    if (event.key === 'ArrowLeft') next = preferredXrefWidth + 20
+    else if (event.key === 'ArrowRight') next = preferredXrefWidth - 20
+    else if (event.key === 'Home') next = XREF_WIDTH_DEFAULT
+    else if (event.key === 'End') next = XREF_WIDTH_MAX
+    if (next == null) return
+    event.preventDefault()
+    setPreferredXrefWidth(next)
   })
   window.addEventListener('resize', () => {
-    applyXrefWidth(xrefEl.getBoundingClientRect().width, false)
+    // Recompute only the displayed width; keep the persisted preference.
+    applyXrefWidth(preferredXrefWidth, false)
   })
 }
 

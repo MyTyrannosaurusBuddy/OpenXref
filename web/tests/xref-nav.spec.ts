@@ -1670,6 +1670,32 @@ test('the cross-reference panel can be widened and the outline follows', async (
   if (!panelAfter || !outlineAfter) throw new Error('missing resized layout boxes')
   expect(outlineAfter.x).toBeLessThan(outlineBefore.x - 100)
   expect(panelAfter.width).toBeLessThanOrEqual(761)
+  const widenedWidth = Math.round(panelAfter.width)
+  await page.setViewportSize({ width: 900, height: 800 })
+  await expect
+    .poll(async () => (await page.locator('#xref').boundingBox())?.width ?? 0)
+    .toBeLessThanOrEqual(381)
+  await page.setViewportSize({ width: 1400, height: 800 })
+  await expect
+    .poll(async () => (await page.locator('#xref').boundingBox())?.width ?? 0)
+    .toBeGreaterThanOrEqual(widenedWidth - 2)
+  await page.locator('#xref-resizer').focus()
+  await expect(page.locator('#xref-resizer')).toHaveAttribute(
+    'aria-valuenow',
+    String(widenedWidth),
+  )
+  await page.keyboard.press('ArrowLeft')
+  await expect
+    .poll(async () => (await page.locator('#xref').boundingBox())?.width ?? 0)
+    .toBeGreaterThanOrEqual(widenedWidth + 18)
+  await expect(page.locator('#xref-resizer')).toHaveAttribute(
+    'aria-valuenow',
+    String(widenedWidth + 20),
+  )
+  await page.keyboard.press('Home')
+  await expect
+    .poll(async () => (await page.locator('#xref').boundingBox())?.width ?? 0)
+    .toBeLessThan(360)
   await page.locator('#xref-resizer').dblclick()
   await expect
     .poll(async () => (await page.locator('#xref').boundingBox())?.width ?? 0)
