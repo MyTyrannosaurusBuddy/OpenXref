@@ -29,12 +29,21 @@ xref gc-plan -i /path/to/index            # 人读摘要
    `index.sqlite`、generation 等于目录名、`format == INDEX_FORMAT (21)`、合法
    `segments`/`doc_states`/`content.packs`；引用文件缺失、重复 pack id、不安全
    component、损坏 JSON 或缺失 generation 均 fail closed。
+3. 扫描完成后、返回计划前做发布并发一致性复验：若 `.lock.sqlite` 存在，先在
+   其上开启只读事务（`BEGIN` + 读 `sqlite_master`，持有 SHARED 锁，不写盘），
+   随后重新读取并逐字节/逐字段比较 `CURRENT`、generation 目录集合、每个
+   manifest 的原始字节哈希、盘占用字节与依赖边；同时检查 `CURRENT.tmp` 与
+   锁文件存在性未变化。正常 builder 若在扫描途中已持有 `BEGIN EXCLUSIVE`，
+   复验会因 BUSY/LOCKED 拒绝；若在复验期间尝试进入，会被 SHARED 锁挡住直到
+   诊断结束；未持锁的写者若改变任何索引状态同样 fail closed。若扫描开始时
+   没有 `.lock.sqlite`，诊断绝不创建它，途中出现锁文件或状态变化即拒绝。
+   任何复验失败都不产生部分 JSON（CLI stdout 为空、非零退出）。
 3. 保护闭包根为 `CURRENT` 加显式 `--retain` roots；沿每个受保护 generation 的
    segments / content packs 传递跨代依赖（指向其他 generation 的 segment 文件或
    pack 文件），将目标 generation 加入保护集合并记录原因
    `segment_referenced_by:<src>` / `content_pack_referenced_by:<src>`。
    跨代依赖会继续递归；同 generation 自引用的本地文件随该 generation 自身保护。
-4. 所有不在保护闭包中的 generation 列为 `orphan_candidates`（附
+5. 所有不在保护闭包中的 generation 列为 `orphan_candidates`（附
    `diagnostic_only=true`）；盘占用按 generation 目录内普通文件逻辑字节数求和，
    报告 `total_generation_bytes`、`protected_bytes`、`orphan_candidate_bytes`。
 
@@ -60,6 +69,11 @@ xref gc-plan -i /path/to/index            # 人读摘要
     manifest format=999、损坏 JSON、缺失 manifest、缺失被引用 content pack、
     缺失被引用 segment、manifest generation mismatch、依赖 generation 不存在、
     非安全/不存在 retained root 均返回错误；`CURRENT` 未变化，恢复后可再次诊断。
+- `crates/xref-index/src/retention.rs` 内置 **6 个 deterministic 并发一致性测试**：
+  CURRENT 读完后的写者中途取得独占锁、扫描完成产出前写者取得独占锁均 fail
+  closed；CURRENT 变化 fail closed；扫描途中锁文件出现 fail closed 且无锁文件
+  时诊断不创建锁；manifest 状态变化 fail closed；SHARED 稳定视图会拒绝并发
+  builder 的 `BEGIN EXCLUSIVE`，释放后 writer 才能进入。
 - `crates/xref-cli/tests/retention_cli.rs` **2/2 通过**：真实 `xref gc-plan` CLI
   的 `--json`/文本/`--retain` 输出与状态、fail-closed 时 stdout 为空且非零、索引
   文件逐字节不变。

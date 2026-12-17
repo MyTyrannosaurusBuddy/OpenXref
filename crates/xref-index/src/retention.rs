@@ -21,6 +21,7 @@ use crate::pipeline::INDEX_FORMAT;
 use crate::search::validate_generation_id;
 use crate::segments::{doc_states, is_safe_component, segment_refs};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DependencyEdge {
     kind: &'static str,
     source_generation: String,
@@ -31,6 +32,7 @@ struct DependencyEdge {
 
 struct ParsedGeneration {
     bytes: u64,
+    manifest_hash: String,
     edges: Vec<DependencyEdge>,
 }
 
@@ -79,6 +81,7 @@ fn parse_generation(index_dir: &Path, generation: &str) -> Result<ParsedGenerati
         .with_context(|| format!("read generation '{generation}' manifest"))?;
     let manifest: Value = serde_json::from_slice(&manifest_bytes)
         .with_context(|| format!("generation '{generation}' manifest is not valid JSON"))?;
+    let manifest_hash = blake3::hash(&manifest_bytes).to_hex().to_string();
     let manifest_generation = manifest
         .get("generation")
         .and_then(Value::as_str)
@@ -202,8 +205,152 @@ fn parse_generation(index_dir: &Path, generation: &str) -> Result<ParsedGenerati
 
     Ok(ParsedGeneration {
         bytes: generation_bytes(&generation_dir, generation)?,
+        manifest_hash,
         edges,
     })
+}
+
+fn list_generation_names(index_dir: &Path) -> Result<Vec<String>> {
+    let generations_root = index_dir.join("generations");
+    let entries = fs::read_dir(&generations_root)
+        .with_context(|| format!("read {}", generations_root.display()))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", generations_root.display()))?;
+        let file_type = entry.file_type()?;
+        if !file_type.is_dir() {
+            bail!(
+                "unexpected non-directory entry in generations: {}",
+                entry.file_name().to_string_lossy()
+            );
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 generation directory name"))?;
+        validate_generation_id(&name)?;
+        names.push(name);
+    }
+    names.sort();
+    if names.is_empty() {
+        bail!("no generations found; refusing to emit a diagnostic plan");
+    }
+    Ok(names)
+}
+
+/// Holds a read-only SQLite transaction (SHARED lock) on an existing builder
+/// lock file while the final consistency validation runs. A concurrent
+/// builder/import using the normal `BEGIN EXCLUSIVE` protocol either already
+/// held the lock (our probe fails closed with BUSY/LOCKED) or is rejected by
+/// SQLite until this guard is dropped. It never writes or creates files.
+struct StableLockGuard {
+    conn: Option<rusqlite::Connection>,
+}
+
+impl Drop for StableLockGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn acquire_stable_view(index_dir: &Path, initial_lock_existed: bool) -> Result<StableLockGuard> {
+    if index_dir.join("CURRENT.tmp").exists() {
+        bail!(
+            "CURRENT.tmp exists; index publication may be in progress; refusing to emit a diagnostic plan"
+        );
+    }
+    let lock_path = index_dir.join(".lock.sqlite");
+    let lock_exists_now = lock_path.exists();
+    if lock_exists_now != initial_lock_existed {
+        bail!(
+            "builder lock file presence changed during diagnostic scan (initial {initial_lock_existed}, now {lock_exists_now}); refusing to emit a diagnostic plan"
+        );
+    }
+    if !lock_exists_now {
+        return Ok(StableLockGuard { conn: None });
+    }
+    let connection = rusqlite::Connection::open_with_flags(
+        &lock_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| {
+        anyhow::anyhow!("unable to verify builder lock state {lock_path:?}: {error}")
+    })?;
+    connection
+        .busy_timeout(Duration::ZERO)
+        .context("set builder lock probe timeout")?;
+    let probe = connection.execute_batch("BEGIN").and_then(|_| {
+        connection
+            .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|_| ())
+    });
+    match probe {
+        Ok(()) => Ok(StableLockGuard {
+            conn: Some(connection),
+        }),
+        Err(error) if lock_state_is_busy(&error) => bail!(
+            "index builder/import lock is held; publication may be in progress; refusing to emit a diagnostic plan"
+        ),
+        Err(error) => bail!("unable to verify builder lock state: {error}"),
+    }
+}
+
+/// Revalidate the on-disk state after scanning and before emitting the plan.
+/// A SHARED read transaction is taken first (when the lock file exists) so a
+/// writer that appeared after CURRENT was read is either already holding
+/// EXCLUSIVE (fail closed) or blocked until validation finishes. Re-reading
+/// CURRENT, the generation set, every manifest hash and every dependency /
+/// size catches writers that ran without respecting the lock. It never
+/// creates or modifies a lock file.
+fn verify_state_unchanged(
+    index_dir: &Path,
+    initial_current: &[u8],
+    initial_lock_existed: bool,
+    initial_names: &[String],
+    initial: &BTreeMap<String, ParsedGeneration>,
+) -> Result<StableLockGuard> {
+    let guard = acquire_stable_view(index_dir, initial_lock_existed)?;
+    let current_now = fs::read(index_dir.join("CURRENT"))
+        .with_context(|| format!("re-read {}", index_dir.join("CURRENT").display()))?;
+    if current_now != initial_current {
+        bail!("CURRENT changed during diagnostic scan; refusing to emit a diagnostic plan");
+    }
+    let names_now = list_generation_names(index_dir)?;
+    if names_now != initial_names {
+        bail!("generation set changed during diagnostic scan; refusing to emit a diagnostic plan");
+    }
+    for name in initial_names {
+        let before = initial.get(name).ok_or_else(|| {
+            anyhow::anyhow!("internal diagnostic state missing generation '{name}'")
+        })?;
+        let now = parse_generation(index_dir, name)?;
+        if now.manifest_hash != before.manifest_hash
+            || now.bytes != before.bytes
+            || now.edges != before.edges
+        {
+            bail!(
+                "generation '{name}' changed during diagnostic scan; refusing to emit a diagnostic plan"
+            );
+        }
+    }
+    // Final presence checks cover a lock/CURRENT.tmp appearing while the lock
+    // file was initially absent (when no SHARED lock could be taken).
+    if index_dir.join("CURRENT.tmp").exists() {
+        bail!(
+            "CURRENT.tmp exists; index publication may be in progress; refusing to emit a diagnostic plan"
+        );
+    }
+    let lock_exists_after = index_dir.join(".lock.sqlite").exists();
+    if lock_exists_after != initial_lock_existed {
+        bail!(
+            "builder lock file presence changed during diagnostic scan (initial {initial_lock_existed}, now {lock_exists_after}); refusing to emit a diagnostic plan"
+        );
+    }
+    Ok(guard)
 }
 
 fn lock_state_is_busy(error: &rusqlite::Error) -> bool {
@@ -259,44 +406,38 @@ fn check_not_publishing(index_dir: &Path) -> Result<()> {
 /// marked diagnostic-only / not safe to delete because active reader
 /// information is unavailable.
 pub fn diagnostic_plan(index_dir: &Path, retained_roots: &[String]) -> Result<Value> {
+    diagnostic_plan_inner(index_dir, retained_roots, |_| {}, |_| {})
+}
+
+fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
+    index_dir: &Path,
+    retained_roots: &[String],
+    after_current: F,
+    before_output: G,
+) -> Result<Value> {
     if !index_dir.is_dir() {
         bail!("index directory does not exist: {}", index_dir.display());
     }
+    let lock_path = index_dir.join(".lock.sqlite");
+    let initial_lock_existed = lock_path.exists();
     check_not_publishing(index_dir)?;
 
     let current_path = index_dir.join("CURRENT");
-    let current_raw = fs::read_to_string(&current_path)
-        .with_context(|| format!("read {}", current_path.display()))?;
+    let initial_current =
+        fs::read(&current_path).with_context(|| format!("read {}", current_path.display()))?;
+    let current_raw = std::str::from_utf8(&initial_current)
+        .with_context(|| format!("CURRENT is not valid UTF-8: {}", current_path.display()))?;
     let current = current_raw.trim().to_string();
     if current.is_empty() {
         bail!("CURRENT is empty; refusing to emit a diagnostic plan");
     }
     validate_generation_id(&current)?;
 
-    let generations_root = index_dir.join("generations");
-    let entries = fs::read_dir(&generations_root)
-        .with_context(|| format!("read {}", generations_root.display()))?;
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.with_context(|| format!("read {}", generations_root.display()))?;
-        let file_type = entry.file_type()?;
-        if !file_type.is_dir() {
-            bail!(
-                "unexpected non-directory entry in generations: {}",
-                entry.file_name().to_string_lossy()
-            );
-        }
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("non-UTF-8 generation directory name"))?;
-        validate_generation_id(&name)?;
-        names.push(name);
-    }
-    names.sort();
-    if names.is_empty() {
-        bail!("no generations found; refusing to emit a diagnostic plan");
-    }
+    // Deterministic test seam: simulate a writer starting only after CURRENT
+    // has been read and before the generation scan. Production uses a no-op.
+    after_current(index_dir);
+
+    let names = list_generation_names(index_dir)?;
     let mut parsed: BTreeMap<String, ParsedGeneration> = BTreeMap::new();
     for name in &names {
         parsed.insert(name.clone(), parse_generation(index_dir, name)?);
@@ -431,7 +572,7 @@ pub fn diagnostic_plan(index_dir: &Path, retained_roots: &[String]) -> Result<Va
         .map(|(_, info)| info.bytes)
         .sum();
 
-    Ok(json!({
+    let plan = json!({
         "schema_version": 1,
         "kind": "openxref-retained-gc-diagnostic",
         "diagnostic_only": true,
@@ -458,5 +599,175 @@ pub fn diagnostic_plan(index_dir: &Path, retained_roots: &[String]) -> Result<Va
             "available": false,
             "reason": "no active-reader/lease registry exists; this dry-run cannot prove that an orphan candidate is unused",
         },
-    }))
+    });
+    // Deterministic seam: optionally mutate the index between scan and output.
+    before_output(index_dir);
+    let _stable_view = verify_state_unchanged(
+        index_dir,
+        &initial_current,
+        initial_lock_existed,
+        &names,
+        &parsed,
+    )?;
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{build_index, IndexOptions};
+
+    fn fixture() -> (tempfile::TempDir, tempfile::TempDir, String) {
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.c"), "int a(void) { return 0; }\n").unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let current = std::fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        (root, idx, current)
+    }
+
+    #[test]
+    fn writer_lock_acquired_after_current_read_fails_closed() {
+        let (_root, idx, _current) = fixture();
+        let mut held: Option<rusqlite::Connection> = None;
+        let result = diagnostic_plan_inner(
+            idx.path(),
+            &[],
+            |dir| {
+                let conn = rusqlite::Connection::open(dir.join(".lock.sqlite")).unwrap();
+                conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+                held = Some(conn);
+            },
+            |_| {},
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("lock") || err.contains("publication"),
+            "writer lock acquired after CURRENT read must fail closed: {err}"
+        );
+        drop(held);
+        assert!(diagnostic_plan(idx.path(), &[]).is_ok());
+    }
+
+    #[test]
+    fn current_change_during_scan_fails_closed_even_if_lock_unlocked() {
+        let (_root, idx, current) = fixture();
+        let original = std::fs::read(idx.path().join("CURRENT")).unwrap();
+        let result = diagnostic_plan_inner(
+            idx.path(),
+            &[],
+            |dir| {
+                let mut changed = original.clone();
+                changed.extend_from_slice(b"\n");
+                std::fs::write(dir.join("CURRENT"), changed).unwrap();
+            },
+            |_| {},
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("CURRENT changed"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(idx.path().join("CURRENT"))
+                .unwrap()
+                .trim(),
+            current
+        );
+        std::fs::write(idx.path().join("CURRENT"), original).unwrap();
+        assert!(diagnostic_plan(idx.path(), &[]).is_ok());
+    }
+
+    #[test]
+    fn lock_file_created_mid_scan_fails_closed_and_absent_lock_is_not_created() {
+        let (_root, idx, _current) = fixture();
+        let lock_path = idx.path().join(".lock.sqlite");
+        std::fs::remove_file(&lock_path).unwrap();
+        assert!(!lock_path.exists());
+
+        let result = diagnostic_plan_inner(
+            idx.path(),
+            &[],
+            |dir| {
+                std::fs::write(dir.join(".lock.sqlite"), b"").unwrap();
+            },
+            |_| {},
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("lock file presence changed"), "{err}");
+        assert!(
+            lock_path.exists(),
+            "test hook created the simulated writer lock"
+        );
+
+        std::fs::remove_file(&lock_path).unwrap();
+        let plan = diagnostic_plan(idx.path(), &[]).unwrap();
+        assert_eq!(plan["safe_to_delete"], false);
+        assert!(
+            !lock_path.exists(),
+            "diagnostic_plan must not create .lock.sqlite when it was absent"
+        );
+    }
+
+    #[test]
+    fn writer_lock_acquired_after_scan_before_output_fails_closed() {
+        let (_root, idx, _current) = fixture();
+        let mut held: Option<rusqlite::Connection> = None;
+        let result = diagnostic_plan_inner(
+            idx.path(),
+            &[],
+            |_| {},
+            |dir| {
+                let conn = rusqlite::Connection::open(dir.join(".lock.sqlite")).unwrap();
+                conn.busy_timeout(Duration::ZERO).unwrap();
+                conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+                held = Some(conn);
+            },
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("lock") || err.contains("publication"),
+            "writer lock acquired after scan but before output must fail closed: {err}"
+        );
+        drop(held);
+        assert!(diagnostic_plan(idx.path(), &[]).is_ok());
+    }
+
+    #[test]
+    fn stable_view_lock_blocks_a_concurrent_builder_until_released() {
+        let (_root, idx, _current) = fixture();
+        let guard = acquire_stable_view(idx.path(), true).unwrap();
+        let writer = rusqlite::Connection::open(idx.path().join(".lock.sqlite")).unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        let err = writer.execute_batch("BEGIN EXCLUSIVE").unwrap_err();
+        assert!(
+            lock_state_is_busy(&err),
+            "diagnostic stable view must reject a concurrent builder's BEGIN EXCLUSIVE: {err}"
+        );
+        drop(guard);
+        let writer_after = rusqlite::Connection::open(idx.path().join(".lock.sqlite")).unwrap();
+        writer_after.busy_timeout(Duration::ZERO).unwrap();
+        writer_after
+            .execute_batch("BEGIN EXCLUSIVE")
+            .expect("writer can enter after diagnostic releases its stable view");
+        writer_after.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn generation_state_change_during_scan_fails_closed() {
+        let (_root, idx, current) = fixture();
+        let result = diagnostic_plan_inner(
+            idx.path(),
+            &[],
+            |_| {},
+            |dir| {
+                let path = dir.join("generations").join(&current).join("manifest.json");
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes.extend_from_slice(b" \n");
+                std::fs::write(&path, bytes).unwrap();
+            },
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("changed during diagnostic scan"), "{err}");
+    }
 }
