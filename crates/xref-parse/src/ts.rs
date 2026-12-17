@@ -149,6 +149,19 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
                         None => continue,
                     }
                 }
+                None if is_def
+                    && matches!(lang, Language::C | Language::Cpp)
+                    && node.kind() == "parameter_declaration" =>
+                {
+                    // `void f(thread_t)` / `void f(thread_t *)` have a type but
+                    // no parameter name. ident_node's fallback would pick the
+                    // type identifier and publish a bogus variable definition
+                    // that shadows the type alias in the same header.
+                    match parameter_declarator_name(node, source) {
+                        Some(n) => n,
+                        None => continue,
+                    }
+                }
                 None if is_def => match ident_node(node, source) {
                     Some(n) => n,
                     None => continue,
@@ -357,6 +370,19 @@ fn ident_node<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, Node<'a>)> {
         }
     }
     None
+}
+
+/// Name of a C/C++ parameter's declarator, only when the declarator actually
+/// declares a named identifier. Abstract parameter declarators (`thread_t *`,
+/// `void (*)(int)`) and type-only parameters (`struct Foo`, `thread_t`) have
+/// no variable to define; their type tokens stay references.
+fn parameter_declarator_name<'a>(node: Node<'a>, source: &[u8]) -> Option<(String, Node<'a>)> {
+    let declarator = node.child_by_field_name("declarator")?;
+    let (name, name_node) = ident_node(declarator, source)?;
+    if name_node.kind() != "identifier" {
+        return None;
+    }
+    Some((name, name_node))
 }
 
 /// Enclosing named scopes, outermost first.
@@ -2914,6 +2940,91 @@ namespace { int anon_fn() { return 0; } }
         assert!(
             get("anon_fn").internal_linkage,
             "anonymous namespace is internal linkage"
+        );
+    }
+
+    #[test]
+    fn unnamed_c_cpp_parameters_do_not_define_type_names_as_variables() {
+        let c_src = br#"typedef void *thread_t;
+struct Foo;
+extern void act_machine_sv_free(thread_t, int);
+extern void takes_ptr(thread_t *);
+extern void takes_struct(struct Foo);
+extern void takes_named(thread_t thread, int count);
+extern void takes_fnptr(void (*cb)(thread_t), void (*)(thread_t));
+"#;
+        let pf = parse_file(Language::C, c_src);
+        assert_eq!(pf.errors, 0, "C fixture must parse cleanly");
+        let var_names: Vec<&str> = pf
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Variable)
+            .map(|s| s.name.as_str())
+            .collect();
+        for name in ["thread_t", "Foo"] {
+            assert!(
+                !var_names.contains(&name),
+                "type name {name} must not become a parameter variable: {var_names:?}"
+            );
+        }
+        assert!(
+            var_names.contains(&"thread"),
+            "named param missing: {var_names:?}"
+        );
+        assert!(
+            var_names.contains(&"count"),
+            "named param missing: {var_names:?}"
+        );
+        assert!(
+            var_names.contains(&"cb"),
+            "named fnptr param missing: {var_names:?}"
+        );
+
+        // The type occurrence in an unnamed parameter stays a type reference.
+        let type_refs: Vec<_> = pf
+            .refs
+            .iter()
+            .filter(|r| r.name == "thread_t" && r.kind == RefKind::Type)
+            .map(|r| (r.pos.line, r.pos.col))
+            .collect();
+        assert!(
+            type_refs.iter().any(|(line, _)| *line == 3),
+            "unnamed parameter type reference was suppressed: {type_refs:?}"
+        );
+        assert!(
+            type_refs.iter().any(|(line, _)| *line == 4),
+            "abstract pointer parameter type reference was suppressed: {type_refs:?}"
+        );
+
+        let cpp_src = br#"namespace ns { using thread_t = int; struct Foo {}; }
+void f(ns::thread_t, ns::thread_t value, const ns::Foo *, ns::Foo named);
+void g(void (*)(ns::thread_t), void (*done)(ns::thread_t));
+"#;
+        let cpp = parse_file(Language::Cpp, cpp_src);
+        assert_eq!(cpp.errors, 0, "C++ fixture must parse cleanly");
+        let cpp_vars: Vec<&str> = cpp
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Variable)
+            .map(|s| s.name.as_str())
+            .collect();
+        for name in ["ns", "thread_t", "Foo"] {
+            assert!(
+                !cpp_vars.contains(&name),
+                "C++ type name {name} must not become a parameter variable: {cpp_vars:?}"
+            );
+        }
+        assert!(
+            cpp_vars.contains(&"value"),
+            "named C++ param missing: {cpp_vars:?}"
+        );
+        assert!(
+            cpp_vars.contains(&"named"),
+            "named C++ param missing: {cpp_vars:?}"
+        );
+        assert!(
+            cpp_vars.contains(&"done"),
+            "named C++ fnptr param missing: {cpp_vars:?}"
         );
     }
 

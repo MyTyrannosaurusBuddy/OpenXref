@@ -80,6 +80,40 @@ fn assert_occurrence_postings_consistent(s: &Searcher, label: &str) {
 }
 
 #[test]
+fn unnamed_parameter_type_name_does_not_shadow_same_header_type_alias() {
+    let mach_types = "typedef struct thread *thread_t;\n";
+    let thread_h = "#include \"mach_types.h\"\nstruct thread;\nextern void act_machine_sv_free(thread_t, int);\nextern void stack_handoff(thread_t from, thread_t to);\n";
+    let (_root, _idx, s) = indexed(&[("mach_types.h", mach_types), ("thread.h", thread_h)]);
+    let conn = s.store().conn();
+    let bogus_vars: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE scheme='l1' AND name='thread_t' AND kind='variable'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        bogus_vars, 0,
+        "unnamed parameter type must not define a variable"
+    );
+    let file = s.store().file_by_path("thread.h").unwrap().unwrap();
+    // 1-based line 3, column inside `thread_t` in the unnamed parameter.
+    let col = (thread_h.lines().nth(2).unwrap().find("thread_t").unwrap() + 1) as u32;
+    let x = s.store().xref_at(file.id, 3, col).unwrap();
+    assert_eq!(x.status, "resolved", "{:?}", x.targets);
+    let target = &x.targets[0];
+    assert_eq!(target.name, "thread_t");
+    assert_eq!(
+        target.kind, "type_alias",
+        "type must not resolve to variable: {target:?}"
+    );
+    assert_eq!(
+        target.location.as_ref().map(|loc| loc.path.as_str()),
+        Some("mach_types.h")
+    );
+}
+
+#[test]
 fn full_text_core_rejects_symbol_and_filter_only_queries() {
     let (_root, _idx, s) = indexed(&[("a.c", "int main(void) { return 0; }\n")]);
     let err = s
