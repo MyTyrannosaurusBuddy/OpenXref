@@ -70,8 +70,43 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
 - `cargo test -p xref-search`：库单测 41、解析集成 7、求值集成 7 全部通过；
   未注册任何 HTTP/CLI/trigram 入口。
 
+## AST v1 最小候选规划（#37 后续库内切片）
+
+`Searcher::plan_query_ast_candidates(&QueryAst) -> Result<AstCandidatePlan>` 复用
+现有不可变 trigram postings 与 path 列表，仅库内返回候选文件；候选不直接当结果，
+不接 HTTP/CLI，不新增查询字段，不改 postings 格式，生产工作预算另议：
+
+- 抽象域：`Exact(file_ids)` 仅用于纯 path 表达式（文件级 regex 精确匹配）；
+  `Superset(file_ids)` 来自 trigram postings（`candidate::literal`，>=3 字节 UTF-8
+  字面/phrase；ASCII 折叠只扩大候选、不产生漏召回）；`All` 表示无可证明收窄。
+  - `AND`：`Exact ∩ Exact` 仍 Exact；与 `All` 相交退化为 `Superset(Exact)`；
+    `Exact ∩ Superset`/`Superset ∩ Superset` 为 Superset。
+  - `OR`：任一 `All` 得 `All`；Exact 并集保持 Exact；其余为 Superset 并集。
+  - `NOT`：仅对 `Exact` 求补集仍 Exact；对 `Superset`/`All` 只能返回 `All`。
+  - 短词（<3 字节）、`NOT` 文本、含 `All` 的 OR 等不可证明分支使最终
+    `full_scan=true`，且 `files` 显式列出全部快照文件（绝不返回空候选）。真正被
+    约束证明为空（如必选 trigram 无 posting）才返回空候选且 `full_scan=false`。
+- 复用现有 segments/doc_states：`eval_constraint` 会过滤被更新/删除的旧 posting，
+  所以增量删除/改写文件后旧路径不会作为陈旧候选残留；已加载旧快照保持不变。
+- 独立对拍测试 `crates/xref-index/tests/ast_candidates.rs`（**4/4 通过**，命令
+  `cargo test -p xref-index --test ast_candidates -- --nocapture`）：
+  - 语料同时含普通文件、大小写碰撞、trigram 碰撞（含 abc/bcd/cde/def 但无
+    abcdef）、UTF-8 中文、quoted phrase、短词、路径目录等；对每个查询输出
+    candidates/actual 并断言 `actual ⊆ candidates`、排序去重；
+  - 可收窄正例：`needle`（candidate 3 < all）、`abcdef`（candidate 含
+    collision.txt+match.txt，actual 仅 match.txt，证明候选≠结果）、
+    `file:src/ AND needle`、`file:docs/ OR ...`、`猫`/`"猫 狗"`/`"quoted phrase"`、
+    `foo\ bar`（保留反斜杠字面，actual 空且不误报）；
+  - 不能安全收窄反例：`NOT needle`、`ab`、`needle OR ab`、
+    `NOT (needle OR file:docs/)` 均 `full_scan=true` 且列出全部文件；纯路径
+    `file:src/ OR file:docs/`、`NOT file:src/` 为 Exact 并与 actual 相等；
+  - 增量：`a.txt/c.txt/gone.txt` 改写/删除且新增 `d.txt` 后重新 build，旧
+    segment posting 被 doc_states 隐藏，新候选仅 `d.txt`、`uniqueword` 证明为空；
+    已加载旧 searcher 仍看到旧候选；
+  - typed error 与 evaluator 校验一致（错误 AST version、空文本、非法 path regex）。
+
 ## 明确未交付
 
-- 入口接线、真实 `Searcher`/trigram 候选、真实大语料执行与分页；
+- 入口接线、真实大语料执行与分页、生产工作预算/吞吐；
 - regex/符号/语言/role 等新字段、行内/overlap/语义节点组合；
 - case 谓词、Unicode case folding、跨文件组合、全图遍历或证据高亮接入。

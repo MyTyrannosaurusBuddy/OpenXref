@@ -83,6 +83,19 @@ fn compile_path_pattern(value: &str) -> Result<Regex, EvalError> {
         })
 }
 
+/// Validate an AST against the same typed version/pattern rules used by
+/// evaluation. Exposed so candidate planning and reference evaluation reject
+/// invalid queries identically.
+pub fn validate_query_ast(query: &QueryAst) -> Result<(), EvalError> {
+    if query.version != QUERY_AST_VERSION {
+        return Err(EvalError::UnsupportedVersion {
+            version: query.version,
+            expected: QUERY_AST_VERSION,
+        });
+    }
+    validate_ast(&query.root)
+}
+
 fn validate_ast(root: &Expr) -> Result<(), EvalError> {
     let mut stack: Vec<&Expr> = vec![root];
     while let Some(expr) = stack.pop() {
@@ -251,13 +264,7 @@ pub fn evaluate_query_ast(
     query: &QueryAst,
     corpus: &[EvalFile<'_>],
 ) -> Result<EvalResult, EvalError> {
-    if query.version != QUERY_AST_VERSION {
-        return Err(EvalError::UnsupportedVersion {
-            version: query.version,
-            expected: QUERY_AST_VERSION,
-        });
-    }
-    validate_ast(&query.root)?;
+    validate_query_ast(query)?;
     validate_corpus(corpus)?;
 
     let mut files = Vec::new();

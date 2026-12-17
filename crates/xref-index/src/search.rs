@@ -11,6 +11,8 @@ use regex::{Regex, RegexBuilder};
 use xref_search::{
     candidate::{self, Constraint},
     query::{Pattern, Query},
+    query_ast::{Expr, QueryAst},
+    query_eval::validate_query_ast,
     trigram::{Header, TrigramIndex},
 };
 
@@ -188,6 +190,16 @@ pub fn utf16_to_byte_col(line: &str, character: u32) -> u32 {
         units = next;
     }
     line.len() as u32 + 1
+}
+
+/// Conservative file-candidate plan for an opt-in `QueryAst` v1. `files` is a
+/// superset of all files that can match; when `full_scan` is true no safe
+/// narrowing constraint was provable and every indexed file is listed for
+/// verification. Candidates are never treated as final results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstCandidatePlan {
+    pub files: Vec<String>,
+    pub full_scan: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -682,6 +694,128 @@ impl Searcher {
         })
     }
 
+    /// Plan conservative file candidates for an opt-in `QueryAst` v1 using
+    /// the existing immutable trigram postings (and exact path predicates for
+    /// path-only branches). The returned files are a superset of true matches;
+    /// unprovable branches (short text, negated text/mixed branches, etc.)
+    /// make the whole plan a full scan instead of returning an unsafe empty
+    /// candidate set. This is library-only: no HTTP/CLI wiring, no query
+    /// fields, and no postings format change.
+    pub fn plan_query_ast_candidates(&self, query: &QueryAst) -> Result<AstCandidatePlan> {
+        validate_query_ast(query)?;
+        let universe: HashSet<i64> = self.snapshot.files.keys().copied().collect();
+        let abstract_candidates = self.eval_ast_candidates(&query.root, &universe)?;
+        let (file_ids, full_scan) = match abstract_candidates {
+            AbstractCandidates::All => (universe, true),
+            AbstractCandidates::Exact(ids) | AbstractCandidates::Superset(ids) => (ids, false),
+        };
+        let mut files: Vec<String> = file_ids
+            .into_iter()
+            .filter_map(|id| self.snapshot.files.get(&id).map(|meta| meta.path.clone()))
+            .collect();
+        files.sort();
+        Ok(AstCandidatePlan { files, full_scan })
+    }
+
+    fn eval_ast_candidates(
+        &self,
+        root: &Expr,
+        universe: &HashSet<i64>,
+    ) -> Result<AbstractCandidates> {
+        enum Frame<'a> {
+            Eval(&'a Expr),
+            And,
+            Or,
+            Not,
+        }
+        let mut frames = vec![Frame::Eval(root)];
+        let mut values: Vec<AbstractCandidates> = Vec::new();
+        while let Some(frame) = frames.pop() {
+            match frame {
+                Frame::Eval(Expr::Text { value, .. }) => {
+                    let constraint = candidate::literal(value.as_bytes());
+                    let abstract_value = match constraint {
+                        Constraint::All => AbstractCandidates::All,
+                        Constraint::None => AbstractCandidates::Superset(HashSet::new()),
+                        other => {
+                            let mut file_ids = HashSet::new();
+                            if let Some(docs) = self.eval_constraint(&other)? {
+                                for doc_id in docs {
+                                    if let Some(file_id) = self.snapshot.doc_to_file.get(&doc_id) {
+                                        file_ids.insert(*file_id);
+                                    }
+                                }
+                                AbstractCandidates::Superset(file_ids)
+                            } else {
+                                // Non-All constraint unexpectedly unconstrained:
+                                // stay conservative rather than narrowing.
+                                AbstractCandidates::All
+                            }
+                        }
+                    };
+                    values.push(abstract_value);
+                }
+                Frame::Eval(Expr::File { value, .. }) => {
+                    let re = RegexBuilder::new(value)
+                        .case_insensitive(true)
+                        .build()
+                        .map_err(|error| xref_search::EvalError::InvalidPathPattern {
+                            value: value.clone(),
+                            message: error.to_string(),
+                        })?;
+                    let mut file_ids = HashSet::new();
+                    for (file_id, meta) in &self.snapshot.files {
+                        if re.is_match(&meta.path) {
+                            file_ids.insert(*file_id);
+                        }
+                    }
+                    values.push(AbstractCandidates::Exact(file_ids));
+                }
+                Frame::Eval(Expr::Not { inner }) => {
+                    frames.push(Frame::Not);
+                    frames.push(Frame::Eval(inner));
+                }
+                Frame::Eval(Expr::And { left, right }) => {
+                    frames.push(Frame::And);
+                    frames.push(Frame::Eval(right));
+                    frames.push(Frame::Eval(left));
+                }
+                Frame::Eval(Expr::Or { left, right }) => {
+                    frames.push(Frame::Or);
+                    frames.push(Frame::Eval(right));
+                    frames.push(Frame::Eval(left));
+                }
+                Frame::Not => {
+                    let inner = values.pop().expect("balanced candidate Not operand");
+                    let value = match inner {
+                        AbstractCandidates::Exact(ids) => {
+                            AbstractCandidates::Exact(universe.difference(&ids).copied().collect())
+                        }
+                        // Complement of a superset is not a superset of the
+                        // true complement; only full scan is safe.
+                        AbstractCandidates::Superset(_) | AbstractCandidates::All => {
+                            AbstractCandidates::All
+                        }
+                    };
+                    values.push(value);
+                }
+                Frame::And => {
+                    let right = values.pop().expect("balanced candidate And right");
+                    let left = values.pop().expect("balanced candidate And left");
+                    values.push(and_candidates(left, right));
+                }
+                Frame::Or => {
+                    let right = values.pop().expect("balanced candidate Or right");
+                    let left = values.pop().expect("balanced candidate Or left");
+                    values.push(or_candidates(left, right));
+                }
+            }
+        }
+        let value = values.pop().expect("balanced candidate result");
+        assert!(values.is_empty(), "unexpected extra candidate values");
+        Ok(value)
+    }
+
     /// Evaluate a trigram constraint across all segments.
     /// `None` means unconstrained (every file is a candidate).
     fn eval_constraint(&self, c: &Constraint) -> Result<Option<HashSet<u32>>> {
@@ -756,6 +890,44 @@ impl Searcher {
     /// Build-time memory/count summary of the shared directory index.
     pub fn directory_index_stats(&self) -> DirectoryIndexStats {
         self.snapshot.tree_index.stats()
+    }
+}
+
+/// Abstract file-set candidate domain for AST candidate planning:
+/// `Exact` tracks an exact path-only truth set, `Superset` tracks a safe
+/// superset from trigram postings, and `All` means no safe narrowing.
+#[derive(Debug, Clone)]
+enum AbstractCandidates {
+    All,
+    Exact(HashSet<i64>),
+    Superset(HashSet<i64>),
+}
+
+fn and_candidates(left: AbstractCandidates, right: AbstractCandidates) -> AbstractCandidates {
+    use AbstractCandidates::{All, Exact, Superset};
+    match (left, right) {
+        (All, All) => All,
+        // Even an exact path set becomes only a superset when intersected
+        // with an unconstrained text/unknown branch (its truth set may shrink).
+        (All, Exact(ids)) | (Exact(ids), All) => Superset(ids),
+        (All, Superset(ids)) | (Superset(ids), All) => Superset(ids),
+        (Exact(a), Exact(b)) => Exact(a.intersection(&b).copied().collect()),
+        (Exact(a), Superset(b)) | (Superset(b), Exact(a)) => {
+            Superset(a.intersection(&b).copied().collect())
+        }
+        (Superset(a), Superset(b)) => Superset(a.intersection(&b).copied().collect()),
+    }
+}
+
+fn or_candidates(left: AbstractCandidates, right: AbstractCandidates) -> AbstractCandidates {
+    use AbstractCandidates::{All, Exact, Superset};
+    match (left, right) {
+        (All, _) | (_, All) => All,
+        (Exact(a), Exact(b)) => Exact(a.union(&b).copied().collect()),
+        (Exact(a), Superset(b)) | (Superset(b), Exact(a)) => {
+            Superset(a.union(&b).copied().collect())
+        }
+        (Superset(a), Superset(b)) => Superset(a.union(&b).copied().collect()),
     }
 }
 

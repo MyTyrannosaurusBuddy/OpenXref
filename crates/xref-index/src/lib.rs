@@ -14,7 +14,8 @@ pub mod tree_index;
 
 pub use pipeline::{build_index, IndexOptions, IndexReport};
 pub use search::{
-    byte_to_utf16_position, utf16_to_byte_col, QueryError, SearchHit, SearchOutcome, Searcher,
+    byte_to_utf16_position, utf16_to_byte_col, AstCandidatePlan, QueryError, SearchHit,
+    SearchOutcome, Searcher,
 };
 pub use store::Store;
 pub use xref_parse::{language_capabilities, LanguageCapability};

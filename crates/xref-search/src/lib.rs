@@ -13,7 +13,7 @@ pub use query_ast::{
     MAX_QUERY_AST_DEPTH, MAX_QUERY_AST_INPUT_BYTES, QUERY_AST_VERSION,
 };
 pub use query_eval::{
-    evaluate_query_ast, EvalError, EvalFile, EvalHit, EvalMatchedFile, EvalResult, MAX_EVAL_FILES,
-    MAX_EVAL_FILE_BYTES, MAX_EVAL_TOTAL_BYTES,
+    evaluate_query_ast, validate_query_ast, EvalError, EvalFile, EvalHit, EvalMatchedFile,
+    EvalResult, MAX_EVAL_FILES, MAX_EVAL_FILE_BYTES, MAX_EVAL_TOTAL_BYTES,
 };
 pub use trigram::{required_literals, IndexBuilder, TrigramIndex};
