@@ -574,6 +574,27 @@ pub fn symbol_key(raw: &str, document: &str) -> String {
     }
 }
 
+/// Canonical internal key for a raw SCIP symbol in one analysis context.
+///
+/// Local symbols are only unique inside their (origin, document) scope, so
+/// both descriptors/occurrences and relationship-only endpoints must use this
+/// same `origin + document + raw` key rule. Non-local symbols keep their raw
+/// identity regardless of origin/document.
+pub fn symbol_key_scoped(raw: &str, document: &str, origin: &str) -> String {
+    if scip::symbol::is_local_symbol(raw) {
+        format!(
+            "scip|o{}:{}|d{}:{}|{}",
+            origin.len(),
+            origin,
+            document.len(),
+            document,
+            raw
+        )
+    } else {
+        raw.to_string()
+    }
+}
+
 fn symbol_facts(raw: &str, document: &str) -> ScipSymbolFacts {
     let key = symbol_key(raw, document);
     if scip::symbol::is_local_symbol(raw) {
@@ -724,6 +745,19 @@ mod tests {
             ..Default::default()
         };
         index.write_to_bytes().unwrap()
+    }
+
+    #[test]
+    fn scoped_local_keys_use_origin_document_and_preserve_global_identity() {
+        let a = symbol_key_scoped("local 0", "demo.c", "build-a");
+        let b = symbol_key_scoped("local 0", "demo.c", "build-b");
+        let c = symbol_key_scoped("local 0", "other.c", "build-a");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert!(a.contains("build-a") && a.contains("demo.c") && a.ends_with("local 0"));
+        let global = "scip-java maven . . demo/Animal#";
+        assert_eq!(symbol_key_scoped(global, "demo.c", "build-a"), global);
+        assert_eq!(symbol_key_scoped(global, "other.c", "build-b"), global);
     }
 
     #[test]

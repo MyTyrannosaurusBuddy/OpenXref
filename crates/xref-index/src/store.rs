@@ -1249,14 +1249,21 @@ impl Store {
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             )?;
             for rel in &facts.relationships {
+                // Endpoints without an occurrence/descriptor must use the
+                // exact same origin+document+raw local key rule as qualified
+                // descriptors/occurrences, never an unscoped path-only key.
                 let source_key = raw_keys
                     .get(&rel.source_symbol)
                     .cloned()
-                    .unwrap_or_else(|| xref_scip::symbol_key(&rel.source_symbol, &facts.path));
+                    .unwrap_or_else(|| {
+                        xref_scip::symbol_key_scoped(&rel.source_symbol, &facts.path, origin)
+                    });
                 let target_key = raw_keys
                     .get(&rel.target_symbol)
                     .cloned()
-                    .unwrap_or_else(|| xref_scip::symbol_key(&rel.target_symbol, &facts.path));
+                    .unwrap_or_else(|| {
+                        xref_scip::symbol_key_scoped(&rel.target_symbol, &facts.path, origin)
+                    });
                 let source_id = ensure_relationship_endpoint(
                     &tx,
                     &ids,

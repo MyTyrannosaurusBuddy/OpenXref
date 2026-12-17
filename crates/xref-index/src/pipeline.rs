@@ -2532,26 +2532,16 @@ pub struct ScipImportReport {
 /// origin and the mapped workspace document in the persistent key so two
 /// conditional-compilation contexts cannot collapse local 0 into one symbol.
 fn qualify_scip_local_facts(facts: &mut xref_scip::ScipDocumentFacts, origin: &str) {
-    let scoped = |document: &str, raw: &str| {
-        format!(
-            "scip|o{}:{}|d{}:{}|{}",
-            origin.len(),
-            origin,
-            document.len(),
-            document,
-            raw
-        )
-    };
     for sym in &mut facts.symbols {
         if sym.kind == "local" {
             if let Some(document) = &sym.document {
-                sym.key = scoped(document, &sym.raw_symbol);
+                sym.key = xref_scip::symbol_key_scoped(&sym.raw_symbol, document, origin);
             }
         }
     }
     for occ in &mut facts.occurrences {
         if occ.raw_symbol.starts_with("local ") {
-            occ.symbol_key = scoped(&facts.path, &occ.raw_symbol);
+            occ.symbol_key = xref_scip::symbol_key_scoped(&occ.raw_symbol, &facts.path, origin);
         }
     }
 }

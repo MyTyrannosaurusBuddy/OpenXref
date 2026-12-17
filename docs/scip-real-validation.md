@@ -306,6 +306,19 @@ location 或 ref_target 证据时才回收；读取 API 仅做单表/端点查�
 cleanup，以及 L1 重建时按 source document/origin 继承 edge、文档变化时旧边
 失效。
 
+局部端点（local endpoint）身份统一走
+`xref_scip::symbol_key_scoped(raw, document, origin)`（`origin + document + raw`）：
+普通 descriptor/occurrence 的 qualified key 与关系端点 fallback key 使用同一
+规则；若同一 scope 的 local 已有 occurrence/descriptor，关系端点复用其 symbol
+ID；若仅出现在关系上（无 occurrence/descriptor），仍按 origin+document+raw
+生成独立 key 并物化为无本地位置占位符。`crates/xref-index/tests/scip_relationships.rs`
+新增 `relationship_local_endpoints_are_scoped_by_origin_and_document`（该文件总
+4/4）覆盖：有 occurrence 的 local 与 occurrence 同 ID、无 occurrence/descriptor
+的 fallback、descriptor-only local 同 ID、同路径不同 origin 不同 ID、同 origin
+不同文档不同 ID、全局 source 与 external 端点跨 origin 共用 ID、单 origin
+replace 后 B 与 retained 旧快照不变（旧 SQLite 文件字节哈希未变），以及原始
+flags/不按同名推断回归。
+
 未覆盖：generated/external symbols 的完整 producer 语义、多 build context；
 本切片仍不提供图查询/HTTP/UI，不宣称支持 calls/动态分派、全部
 override/interface 方向惯例或全量 producer。

@@ -281,6 +281,325 @@ fn real_java_fixture_relationships_persist_replace_and_keep_old_snapshot() {
     drop(searcher);
 }
 
+fn local_scopres_scip_index(root: &Path, clear_relationships: bool) -> Vec<u8> {
+    let demo = "int g; int x; int y;\n";
+    let other = "int h; int z;\n";
+    let mut demo_symbols = vec![SymbolInformation {
+        symbol: "cxx . demo.c/ g#".into(),
+        relationships: vec![
+            Relationship {
+                symbol: "local 0".into(),
+                is_type_definition: true,
+                ..Default::default()
+            },
+            Relationship {
+                symbol: "local 1".into(),
+                is_type_definition: true,
+                ..Default::default()
+            },
+            Relationship {
+                symbol: "local 2".into(),
+                is_type_definition: true,
+                ..Default::default()
+            },
+            Relationship {
+                symbol: "cxx . external/ Missing#".into(),
+                is_reference: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }];
+    // Descriptor-only local (no occurrence) that a relationship also names.
+    demo_symbols.push(SymbolInformation {
+        symbol: "local 2".into(),
+        ..Default::default()
+    });
+    let mut docs = vec![
+        Document {
+            relative_path: "demo.c".into(),
+            position_encoding: protobuf::EnumOrUnknown::new(
+                PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+            ),
+            occurrences: vec![
+                Occurrence {
+                    range: vec![0, 4, 0, 5],
+                    symbol: "cxx . demo.c/ g#".into(),
+                    symbol_roles: 1,
+                    ..Default::default()
+                },
+                // local 0 has an occurrence (definition) and must join it.
+                Occurrence {
+                    range: vec![0, 11, 0, 12],
+                    symbol: "local 0".into(),
+                    symbol_roles: 1,
+                    ..Default::default()
+                },
+            ],
+            symbols: demo_symbols,
+            ..Default::default()
+        },
+        Document {
+            relative_path: "other.c".into(),
+            position_encoding: protobuf::EnumOrUnknown::new(
+                PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+            ),
+            occurrences: vec![Occurrence {
+                range: vec![0, 4, 0, 5],
+                symbol: "cxx . other.c/ h#".into(),
+                symbol_roles: 1,
+                ..Default::default()
+            }],
+            symbols: vec![SymbolInformation {
+                symbol: "cxx . other.c/ h#".into(),
+                relationships: vec![Relationship {
+                    symbol: "local 0".into(),
+                    is_type_definition: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    ];
+    if clear_relationships {
+        for doc in &mut docs {
+            for sym in &mut doc.symbols {
+                sym.relationships.clear();
+            }
+        }
+    }
+    let _ = (demo, other);
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: docs,
+        ..Default::default()
+    };
+    index.write_to_bytes().unwrap()
+}
+
+fn relationship_source_key(s: &Searcher, id: i64) -> (String, String) {
+    s.store()
+        .conn()
+        .query_row("SELECT key, kind FROM symbols WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+}
+
+#[test]
+fn relationship_local_endpoints_are_scoped_by_origin_and_document() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("demo.c"), "int g; int x; int y;\n").unwrap();
+    fs::write(root.path().join("other.c"), "int h; int z;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let scip_path = root.path().join("locals.scip");
+    fs::write(&scip_path, local_scopres_scip_index(root.path(), false)).unwrap();
+    let import = |origin: &str| {
+        import_scip(&ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+    let report_a = import("A");
+    let report_b = import("B");
+    let old_generation = report_b.generation.clone();
+
+    let src_g = "cxx . demo.c/ g#";
+    let src_h = "cxx . other.c/ h#";
+    let external = "cxx . external/ Missing#";
+    let find = |rows: &[ScipRelationshipRow], source: &str, target: &str| -> ScipRelationshipRow {
+        rows.iter()
+            .find(|r| r.source_symbol == source && r.target_symbol == target)
+            .unwrap_or_else(|| panic!("missing edge {source} -> {target} in {rows:?}"))
+            .clone()
+    };
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows_a = s.store().scip_relationships(Some("A")).unwrap();
+    let rows_b = s.store().scip_relationships(Some("B")).unwrap();
+    assert_eq!(rows_a.len(), 5, "{rows_a:?}");
+    assert_eq!(rows_b.len(), 5, "{rows_b:?}");
+
+    // Global source and external endpoint identities are shared across origins.
+    let a_local0 = find(&rows_a, src_g, "local 0");
+    let b_local0 = find(&rows_b, src_g, "local 0");
+    assert_eq!(a_local0.source_symbol_id, b_local0.source_symbol_id);
+    assert_eq!(
+        relationship_source_key(&s, a_local0.source_symbol_id).0,
+        src_g
+    );
+    assert_ne!(a_local0.target_symbol_id, b_local0.target_symbol_id);
+
+    // local 0 has an occurrence in demo.c: the edge and occurrence join one ID.
+    let occ_a: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT s.id FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
+             JOIN files f ON f.id=l.file_id
+             WHERE s.scheme='scip' AND s.raw_symbol='local 0' AND l.origin='A'
+               AND f.path='demo.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let occ_b: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT s.id FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
+             JOIN files f ON f.id=l.file_id
+             WHERE s.scheme='scip' AND s.raw_symbol='local 0' AND l.origin='B'
+               AND f.path='demo.c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(a_local0.target_symbol_id, occ_a);
+    assert_eq!(b_local0.target_symbol_id, occ_b);
+    assert_ne!(occ_a, occ_b);
+    assert_eq!(
+        relationship_source_key(&s, occ_a).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "A")
+    );
+    assert_eq!(
+        relationship_source_key(&s, occ_b).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "B")
+    );
+
+    // local 1 has no occurrence/descriptor: fallback key must still be scoped.
+    let a_local1 = find(&rows_a, src_g, "local 1");
+    let b_local1 = find(&rows_b, src_g, "local 1");
+    assert_ne!(a_local1.target_symbol_id, b_local1.target_symbol_id);
+    let (a_local1_key, a_local1_kind) = relationship_source_key(&s, a_local1.target_symbol_id);
+    let (b_local1_key, b_local1_kind) = relationship_source_key(&s, b_local1.target_symbol_id);
+    assert_eq!(
+        a_local1_key,
+        xref_scip::symbol_key_scoped("local 1", "demo.c", "A")
+    );
+    assert_eq!(
+        b_local1_key,
+        xref_scip::symbol_key_scoped("local 1", "demo.c", "B")
+    );
+    assert_ne!(a_local1_key, b_local1_key);
+    assert_eq!(a_local1_kind, "external");
+    assert_eq!(b_local1_kind, "external");
+    let a_local1_locs: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbol_locations WHERE symbol_id=?1",
+            [a_local1.target_symbol_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(a_local1_locs, 0);
+
+    // Descriptor-only local 2 joins its descriptor identity per origin.
+    let a_local2 = find(&rows_a, src_g, "local 2");
+    let b_local2 = find(&rows_b, src_g, "local 2");
+    let desc_a: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='scip' AND origin='A' AND key=?1",
+            [xref_scip::symbol_key_scoped("local 2", "demo.c", "A")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let desc_b: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='scip' AND origin='B' AND key=?1",
+            [xref_scip::symbol_key_scoped("local 2", "demo.c", "B")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(a_local2.target_symbol_id, desc_a);
+    assert_eq!(b_local2.target_symbol_id, desc_b);
+    assert_ne!(desc_a, desc_b);
+    assert_eq!(relationship_source_key(&s, desc_a).1, "local");
+
+    // External endpoint remains shared and location-less; raw flags exact.
+    let a_ext = find(&rows_a, src_g, external);
+    let b_ext = find(&rows_b, src_g, external);
+    assert_eq!(a_ext.target_symbol_id, b_ext.target_symbol_id);
+    assert_eq!(
+        relationship_source_key(&s, a_ext.target_symbol_id).1,
+        "external"
+    );
+    assert!(
+        a_ext.is_reference
+            && !a_ext.is_implementation
+            && !a_ext.is_type_definition
+            && !a_ext.is_definition
+    );
+    assert!(
+        a_local0.is_type_definition
+            && !a_local0.is_reference
+            && !a_local0.is_implementation
+            && !a_local0.is_definition
+    );
+
+    // Same origin, different document: other.c's fallback local 0 is distinct.
+    let a_other = find(&rows_a, src_h, "local 0");
+    assert_ne!(a_other.target_symbol_id, a_local0.target_symbol_id);
+    assert_eq!(
+        relationship_source_key(&s, a_other.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "other.c", "A")
+    );
+    drop(s);
+
+    // Single-origin replace removes only A's edges; B and the old snapshot stay.
+    let old_db = generation_path(idx.path(), &old_generation);
+    let old_hash = blake3::hash(&fs::read(&old_db).unwrap())
+        .to_hex()
+        .to_string();
+    fs::write(&scip_path, local_scopres_scip_index(root.path(), true)).unwrap();
+    let replaced = import("A");
+    assert_ne!(replaced.generation, old_generation);
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert!(s.store().scip_relationships(Some("A")).unwrap().is_empty());
+    assert_eq!(s.store().scip_relationships(Some("B")).unwrap().len(), 5);
+    assert_eq!(s.store().scip_relationships(None).unwrap().len(), 5);
+    drop(s);
+    assert_eq!(
+        blake3::hash(&fs::read(&old_db).unwrap())
+            .to_hex()
+            .to_string(),
+        old_hash,
+        "old snapshot DB must not change on origin replace"
+    );
+    let old = Searcher::open_generation(root.path(), idx.path(), &old_generation).unwrap();
+    assert_eq!(old.store().scip_relationships(Some("A")).unwrap().len(), 5);
+    assert_eq!(old.store().scip_relationships(Some("B")).unwrap().len(), 5);
+    let old_rows_a = old.store().scip_relationships(Some("A")).unwrap();
+    let old_local0 = find(&old_rows_a, src_g, "local 0");
+    assert_eq!(old_local0.target_symbol_id, a_local0.target_symbol_id);
+    assert_ne!(
+        relationship_source_key(&old, old_local0.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "B")
+    );
+    assert_eq!(
+        relationship_source_key(&old, old_local0.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "A")
+    );
+    let _ = report_a;
+}
+
 #[test]
 fn relationships_follow_l1_rebuild_inheritance_and_invalidation() {
     let root = tempfile::tempdir().unwrap();
