@@ -112,7 +112,12 @@ fn clean_project_path(p: &str) -> Result<String> {
 }
 
 /// Project owning a file path: the longest project path prefix.
-pub fn project_for<'a>(projects: &'a HashMap<String, String>, file: &str) -> Option<&'a str> {
+/// Returns `(mount, project_name)` so duplicate project names at different
+/// mounts stay distinguishable by the caller.
+pub fn project_entry_for<'a>(
+    projects: &'a HashMap<String, String>,
+    file: &str,
+) -> Option<(&'a str, &'a str)> {
     let mut best: Option<(&str, &str)> = None;
     for (p, name) in projects {
         if (file == p || file.starts_with(&format!("{p}/")))
@@ -121,7 +126,12 @@ pub fn project_for<'a>(projects: &'a HashMap<String, String>, file: &str) -> Opt
             best = Some((p, name));
         }
     }
-    best.map(|(_, n)| n)
+    best
+}
+
+/// Project name owning a file path (longest project path prefix).
+pub fn project_for<'a>(projects: &'a HashMap<String, String>, file: &str) -> Option<&'a str> {
+    project_entry_for(projects, file).map(|(_, n)| n)
 }
 
 #[cfg(test)]
@@ -172,6 +182,21 @@ mod tests {
             Some("platform/frameworks/base")
         );
         assert_eq!(project_for(&projects, "unknown/x.c"), None);
+
+        // Duplicate project names at two mounts remain distinguishable by mount.
+        let duplicate = HashMap::from([
+            ("mount/one".to_string(), "shared/name".to_string()),
+            ("mount/two".to_string(), "shared/name".to_string()),
+        ]);
+        assert_eq!(
+            project_entry_for(&duplicate, "mount/one/a.c"),
+            Some(("mount/one", "shared/name"))
+        );
+        assert_eq!(
+            project_entry_for(&duplicate, "mount/two/a.c"),
+            Some(("mount/two", "shared/name"))
+        );
+        assert_eq!(project_entry_for(&duplicate, "other/a.c"), None);
     }
 
     #[test]

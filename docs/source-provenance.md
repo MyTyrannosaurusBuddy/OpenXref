@@ -11,10 +11,48 @@
   worktree 的 `.git` 文件，且 `git rev-parse --show-toplevel` 规范化后等于
   根目录）。
 - 非 Git 目录：根目录没有 `.git`，直接从工作目录捕获。
-- 暂不覆盖：AOSP `.repo` 多仓归属、嵌套/mount、repo filter、历史导航、
-  多仓库 workspace manifest。`.repo` 目录仍按既有第一切片列出项目名/文件数，
-  `repositories[].revision` 保持 `"unknown"`；普通单仓 provenance 在顶层
-  `source_revision` 展示。
+- `.repo` 映射的两个真实本地 Git mount（本切片）：对每个已映射 mount 单独
+  观测实际 Git 状态，按 mount 区分同名项目，不把 manifest 的 branch 声明、
+  父仓或 builder commit 当作子仓 revision。
+- 暂不覆盖：AOSP 全量多仓/嵌套 worktree、repo override/local manifest、
+  repo filter、历史导航、完整多仓库分布式模型。
+
+## 多仓 `.repo` mount 的版本化元数据（#33 新切片）
+
+当根目录存在 `.repo/manifest.xml` 且映射了项目 mount 时，generation manifest
+增加可选的有版本区块：
+
+```json
+{
+  "schema_version": 1,
+  "kind": "openxref-workspace-repositories",
+  "mode": "repo_manifest_mounts",
+  "repositories": [
+    {
+      "name": "project/name",
+      "mount": "mount-one",
+      "files": 1,
+      "source_revision": { "schema_version": 1, "kind": "git", "status": "clean", "commit": "...", "observed_head": "...", "dirty": false, "reason": "...", "capture": {} }
+    }
+  ]
+}
+```
+
+- 每个映射 mount 在捕获前后各做一次真实 Git 观测（仅当 mount 自身是 Git
+  worktree 根）；捕获文件按最长 mount 前缀归组，使用 mount 相对路径与
+  HEAD tree blob 逐文件对拍。只有 clean、worktree 前后稳定且所有捕获文件
+  匹配 HEAD blob 时才记录 `commit`；dirty/unknown 时 `commit=null`。
+- `mount` 字段保证不同 mount 的同名 `name` 项目互不碰撞；条目按 mount 排序。
+- 不记录 manifest 声明 branch 作为版本，不记录远端 URL、宿主绝对路径或
+  builder commit；缺失/非 Git/无法验证的 mount 明确输出 `kind=unknown` 或
+  `directory`、`status=unknown`、`commit=null` 及安全 reason。
+- `is_noop` 同时比较该区块：一个 mount 仅同字节换 HEAD 必须发布新
+  generation（内容 facts 可复用），相同内容与 revision 重跑才 no-op；
+  旧 generation manifest 保持不可变。
+- 旧 manifest 无 `workspace_repositories` 时仍可加载；API 退回到既有
+  `repo_counts()` 列表，每项 `revision`/`revision_status` 均为 `unknown`
+  并给 legacy reason（同名 mount 在旧存储中会合并计数）。不支持的
+  `schema_version` 或畸形条目同样明确降级为 unknown，绝不查询时读 live Git。
 
 ## 捕获与 no-op 判定
 
@@ -50,6 +88,19 @@
 `kind/status/commit/observed_head/dirty/reason`；旧 generation manifest
 缺少 `source_revision` 时返回 `kind=unknown, status=unknown` 并说明 legacy，
 不重写旧 generation，也不影响加载/查询。
+
+`.repo` 两个真实 Git mount 的 workspace 列表项在兼容字段 `name/files/revision`
+之外新增（只增兼容字段）：
+
+- `mount`：workspace 相对 mount 路径，用于区分同名 `name` 项目；
+- `revision`：仅 clean 且验证通过时为完整 commit，否则明确 `"unknown"`；
+- `revision_status`：`clean`/`dirty`/`unknown`；
+- `observed_head`、`dirty`、`reason`；
+- `source_revision`：该 mount 的完整捕获期 provenance 区块。
+
+旧 manifest 无 `workspace_repositories` 时退回既有 `repo_counts()`（每项
+`revision=unknown`，`revision_status=unknown`，附 legacy reason，`mount=null`）；
+不支持的区块版本或畸形条目也降级为 unknown；查询时绝不读取 live Git。
 
 `is_noop` 同时比较内容输入、语义版本和 `source_revision`：
 

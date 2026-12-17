@@ -436,6 +436,19 @@ pub(crate) fn build_source_revision(
     )
 }
 
+/// An explicit unknown provenance block for a mapped mount that cannot be
+/// verified without leaking host paths or remote URLs.
+pub(crate) fn unverified_repository_provenance(
+    reason: &str,
+    files: &[CapturedSourceFile],
+) -> Value {
+    let capture = json!({
+        "captured_files": files.len(),
+        "source_fingerprint": source_fingerprint(files),
+    });
+    provenance("unknown", "unknown", None, None, None, reason, capture)
+}
+
 /// Git blob object id (`sha1("blob <len>\\0" + bytes)`), lowercase hex.
 pub(crate) fn git_blob_sha1(bytes: &[u8]) -> String {
     let mut data = Vec::with_capacity(bytes.len() + 32);

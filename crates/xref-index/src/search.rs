@@ -52,6 +52,8 @@ pub struct SnapshotData {
     import: Option<serde_json::Value>,
     /// Immutable capture-time source revision provenance from the manifest.
     source_revision: Option<serde_json::Value>,
+    /// Immutable per-mount repository provenance from `.repo` mappings.
+    workspace_repositories: Option<serde_json::Value>,
 }
 
 pub struct Searcher {
@@ -384,6 +386,10 @@ pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<Snapsho
             .get("source_revision")
             .cloned()
             .filter(|v| !v.is_null()),
+        workspace_repositories: manifest
+            .get("workspace_repositories")
+            .cloned()
+            .filter(|v| !v.is_null()),
     }))
 }
 
@@ -410,6 +416,12 @@ impl Searcher {
     /// immutable manifest. Legacy manifests return `None`.
     pub fn source_revision_metadata(&self) -> Option<&serde_json::Value> {
         self.snapshot.source_revision.as_ref()
+    }
+
+    /// Capture-time per-mount repository provenance recorded in this
+    /// generation's immutable manifest. Legacy manifests return `None`.
+    pub fn workspace_repositories_metadata(&self) -> Option<&serde_json::Value> {
+        self.snapshot.workspace_repositories.as_ref()
     }
 
     pub fn file_count(&self) -> usize {

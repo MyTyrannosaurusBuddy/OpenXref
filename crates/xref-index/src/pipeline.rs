@@ -300,6 +300,9 @@ pub(crate) struct CapturedTree {
     parent: Option<ParentState>,
     /// Capture-time source provenance stored in this generation's manifest.
     source_revision: serde_json::Value,
+    /// Capture-time per-mount repository provenance from `.repo` mappings.
+    /// `None` when there is no valid mapped mount (single-repo/non-.repo root).
+    workspace_repositories: Option<serde_json::Value>,
     /// Capture-time diagnostics for this run (bounded path examples only).
     discovered_files: usize,
     skip_by_reason: IndexSkipBreakdown,
@@ -333,6 +336,8 @@ struct ParentState {
     /// Capture-time source provenance recorded by the previous manifest.
     /// `None` for legacy generations that pre-date the block.
     source_revision: Option<serde_json::Value>,
+    /// Versioned per-mount repository provenance from `.repo` mappings.
+    workspace_repositories: Option<serde_json::Value>,
 }
 
 /// A file as recorded by the previous generation.
@@ -374,6 +379,26 @@ fn read_discovered(abs: &Path, max_size: u64) -> Result<CapturedBytes> {
             Ok(CapturedBytes::Skipped(SkipReason::Other))
         }
         Err(e) => Err(e).with_context(|| format!("read {}", abs.display())),
+    }
+}
+
+/// Relative prefix of `out_dir` inside `base`, if the index lives inside the
+/// observed worktree. Used to ignore `.xref` output from git status.
+fn output_ignore_prefix(base: &Path, out_dir: &Path) -> Option<String> {
+    let base_c = base.canonicalize().ok();
+    let out_c = out_dir.canonicalize().ok();
+    match (base_c, out_c) {
+        (Some(base_c), Some(out_c)) if out_c != base_c => out_c
+            .strip_prefix(&base_c)
+            .ok()
+            .map(|p| {
+                p.to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_string()
+            })
+            .filter(|p| !p.is_empty()),
+        _ => None,
     }
 }
 
@@ -440,23 +465,32 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     //    Observe Git state around the capture; the output directory is
     //    ignored when it lives inside the source root (e.g. `.xref`).
     let content_name = "content.bin";
-    let ignore_prefix = {
-        let root_c = root.canonicalize().ok();
-        let out_c = opts.out_dir.canonicalize().ok();
-        match (root_c, out_c) {
-            (Some(root_c), Some(out_c)) if out_c != root_c => out_c
-                .strip_prefix(&root_c)
-                .ok()
-                .map(|p| {
-                    p.to_string_lossy()
-                        .replace('\\', "/")
-                        .trim_matches('/')
-                        .to_string()
-                })
-                .filter(|p| !p.is_empty()),
-            _ => None,
-        }
-    };
+    let ignore_prefix = output_ignore_prefix(&root, &opts.out_dir);
+    let projects = crate::repo::load_projects(&root)?;
+    let mut mount_specs: Vec<(String, String, PathBuf, Option<String>)> = projects
+        .iter()
+        .map(|(mount, name)| {
+            let abs = root.join(mount);
+            let ignore = output_ignore_prefix(&abs, &opts.out_dir);
+            (mount.clone(), name.clone(), abs, ignore)
+        })
+        .collect();
+    mount_specs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mount_present_before: Vec<bool> = mount_specs
+        .iter()
+        .map(|(_, _, abs, _)| abs.is_dir())
+        .collect();
+    let mount_before: Vec<crate::source::GitObservation> = mount_specs
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, abs, ignore))| {
+            if mount_present_before[i] {
+                crate::source::observe(abs, true, ignore.as_deref())
+            } else {
+                crate::source::GitObservation::default()
+            }
+        })
+        .collect();
     let source_before = crate::source::observe(&root, true, ignore_prefix.as_deref());
     let t_capture = Instant::now();
     let (inputs, written_bytes, skips) = capture_files(
@@ -467,12 +501,28 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         &opts.out_dir,
         &gen_id,
         parent.as_ref(),
+        &projects,
     )?;
     mark!("capture", t_capture);
     if inputs.is_empty() {
         anyhow::bail!("no indexable files under {}", root.display());
     }
     let captured_l0_only_files = inputs.iter().filter(|i| !i.lang.is_parsed()).count();
+    let mount_present_after: Vec<bool> = mount_specs
+        .iter()
+        .map(|(_, _, abs, _)| abs.is_dir())
+        .collect();
+    let mount_after: Vec<crate::source::GitObservation> = mount_specs
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, abs, ignore))| {
+            if mount_present_after[i] {
+                crate::source::observe(abs, false, ignore.as_deref())
+            } else {
+                crate::source::GitObservation::default()
+            }
+        })
+        .collect();
     let source_after = crate::source::observe(&root, false, ignore_prefix.as_deref());
     let source_files: Vec<crate::source::CapturedSourceFile> = inputs
         .iter()
@@ -484,6 +534,76 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         .collect();
     let source_revision =
         crate::source::build_source_revision(&source_before, &source_after, &source_files);
+
+    // Group captured files by their `.repo` mount. Paths inside each mount's
+    // provenance block stay mount-relative; no host absolute paths or remote
+    // URLs are recorded.
+    let mut files_by_mount: HashMap<String, Vec<crate::source::CapturedSourceFile>> =
+        HashMap::new();
+    for input in &inputs {
+        if let Some((mount, _name)) = crate::repo::project_entry_for(&projects, &input.rel) {
+            let rel_in_mount = input
+                .rel
+                .strip_prefix(mount)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(&input.rel)
+                .to_string();
+            files_by_mount.entry(mount.to_string()).or_default().push(
+                crate::source::CapturedSourceFile {
+                    path: rel_in_mount,
+                    blake3: input.hash.clone(),
+                    git_blob_sha1: input.git_blob_sha1.clone(),
+                },
+            );
+        }
+    }
+    let workspace_repositories = if mount_specs.is_empty() {
+        None
+    } else {
+        let mut repositories = Vec::with_capacity(mount_specs.len());
+        for (idx, (mount, project, _abs, _ignore)) in mount_specs.iter().enumerate() {
+            let files = files_by_mount.remove(mount).unwrap_or_default();
+            let files_count = files.len();
+            let provenance = if !mount_present_before[idx] || !mount_present_after[idx] {
+                crate::source::unverified_repository_provenance(
+                    &format!(
+                        "mapped mount '{mount}' is missing or not a directory; repository revision cannot be verified"
+                    ),
+                    &files,
+                )
+            } else if files.is_empty() {
+                crate::source::unverified_repository_provenance(
+                    &format!(
+                        "mapped mount '{mount}' has no captured indexed files; repository revision cannot be verified"
+                    ),
+                    &files,
+                )
+            } else if mount_before[idx].error.is_some() || mount_after[idx].error.is_some() {
+                // Never copy a raw git/probe error into the manifest: it may
+                // contain host absolute paths.
+                crate::source::unverified_repository_provenance(
+                    &format!(
+                        "mapped mount '{mount}' could not be verified as a Git work tree root"
+                    ),
+                    &files,
+                )
+            } else {
+                crate::source::build_source_revision(&mount_before[idx], &mount_after[idx], &files)
+            };
+            repositories.push(serde_json::json!({
+                "name": project,
+                "mount": mount,
+                "files": files_count,
+                "source_revision": provenance,
+            }));
+        }
+        Some(serde_json::json!({
+            "schema_version": 1,
+            "kind": "openxref-workspace-repositories",
+            "mode": "repo_manifest_mounts",
+            "repositories": repositories,
+        }))
+    };
     Ok(CapturedTree {
         root,
         out_dir: opts.out_dir.clone(),
@@ -496,6 +616,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         ref_batch: opts.ref_batch,
         parent,
         source_revision,
+        workspace_repositories,
         discovered_files: discovered_count,
         skip_by_reason: skips.by_reason,
         skip_examples: skips.examples,
@@ -518,6 +639,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         ref_batch,
         parent,
         source_revision,
+        workspace_repositories,
         discovered_files,
         skip_by_reason,
         skip_examples,
@@ -544,7 +666,13 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     // removed before any file in it is opened. L2 facts stay valid because
     // CURRENT does not move.
     if let Some(p) = &parent {
-        if is_noop(&out_dir, p, &inputs, &source_revision) {
+        if is_noop(
+            &out_dir,
+            p,
+            &inputs,
+            &source_revision,
+            workspace_repositories.as_ref(),
+        ) {
             let _ = fs::remove_dir_all(&gen_dir);
             return Ok(IndexReport {
                 noop: true,
@@ -1197,6 +1325,9 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     if let Some(l2) = &inherited_l2 {
         manifest["import"] = l2.import.clone();
     }
+    if let Some(repositories) = &workspace_repositories {
+        manifest["workspace_repositories"] = repositories.clone();
+    }
     let manifest_path = gen_dir.join("manifest.json");
     fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
     let readback: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
@@ -1233,6 +1364,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
 /// Returns the inputs, bytes written to this pack, and bounded skip diagnostics.
 /// Skip priority is size -> NUL -> encoding -> other, so a file matching two
 /// reasons is counted exactly once under the first matching reason.
+#[allow(clippy::too_many_arguments)]
 fn capture_files(
     root: &Path,
     discovered: &[PathBuf],
@@ -1241,6 +1373,7 @@ fn capture_files(
     index_root: &Path,
     gen_id: &str,
     parent: Option<&ParentState>,
+    projects: &HashMap<String, String>,
 ) -> Result<(Vec<FileInput>, u64, CaptureSkipStats)> {
     use std::io::Write;
     let mut writer = std::io::BufWriter::new(fs::File::create(pack_path)?);
@@ -1250,9 +1383,6 @@ fn capture_files(
     // Stable doc ids across generations; the allocator is its own SQLite
     // database, so unpublished allocations are harmless holes.
     let mut docids = DocIdAllocator::open(index_root)?;
-    // AOSP repo checkout: attribute files to their git project. A missing
-    // manifest yields an empty map; a present but broken one fails the build.
-    let projects = crate::repo::load_projects(root)?;
     for abs in discovered {
         // A vanished file is a deletion; any other I/O failure aborts the
         // build instead of silently dropping the file.
@@ -1298,7 +1428,7 @@ fn capture_files(
         let git_blob_sha1 = crate::source::git_blob_sha1(&bytes);
         inputs.push(FileInput {
             lang: xref_core::language::detect_with_content(Path::new(&rel), &bytes),
-            repo: crate::repo::project_for(&projects, &rel).map(|s| s.to_string()),
+            repo: crate::repo::project_for(projects, &rel).map(|s| s.to_string()),
             doc_id: docids.allocate(&rel)?,
             hash,
             rel,
@@ -1399,6 +1529,10 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
         content_packs,
         source_revision: manifest
             .get("source_revision")
+            .cloned()
+            .filter(|v| !v.is_null()),
+        workspace_repositories: manifest
+            .get("workspace_repositories")
             .cloned()
             .filter(|v| !v.is_null()),
     }))
@@ -2054,6 +2188,7 @@ fn is_noop(
     parent: &ParentState,
     inputs: &[FileInput],
     source_revision: &serde_json::Value,
+    workspace_repositories: Option<&serde_json::Value>,
 ) -> bool {
     if parent.extractor_version != Some(crate::facts::EXTRACTOR_VERSION as u64)
         || parent.facts_schema_version != Some(crate::facts::FACTS_SCHEMA_VERSION as u64)
@@ -2068,6 +2203,9 @@ fn is_noop(
     // new generation instead of keeping the old manifest. Identical inputs
     // and provenance still fast-path to no-op.
     if parent.source_revision.as_ref() != Some(source_revision) {
+        return false;
+    }
+    if parent.workspace_repositories.as_ref() != workspace_repositories {
         return false;
     }
     inputs.iter().all(|i| {

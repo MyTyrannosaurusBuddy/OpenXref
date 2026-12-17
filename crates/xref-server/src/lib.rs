@@ -1590,21 +1590,24 @@ async fn v1_workspace(
     run(&st, move |s| v1_workspace_in(s, p)).await
 }
 
-fn v1_workspace_in(searcher: &Searcher, p: V1Workspace) -> Result<Json<Value>, ApiError> {
-    check_snapshot(searcher, p.snapshot_id.as_deref())?;
-    let repositories: Vec<Value> = searcher
-        .store()
-        .repo_counts()?
-        .into_iter()
-        .map(|(name, files)| {
-            json!({
-                "name": name,
-                "files": files,
-                "revision": "unknown",
-            })
-        })
-        .collect();
-    let source_revision = match searcher.source_revision_metadata() {
+fn unknown_source_revision(reason: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "kind": "unknown",
+        "status": "unknown",
+        "commit": null,
+        "observed_head": null,
+        "dirty": null,
+        "reason": reason,
+    })
+}
+
+fn normalized_source_revision(
+    value: Option<&Value>,
+    unsupported_reason: &str,
+    missing_reason: &str,
+) -> Value {
+    match value {
         Some(v)
             if v.get("schema_version").and_then(Value::as_u64) == Some(1)
                 && v.get("kind").and_then(Value::as_str).is_some()
@@ -1612,25 +1615,106 @@ fn v1_workspace_in(searcher: &Searcher, p: V1Workspace) -> Result<Json<Value>, A
         {
             v.clone()
         }
-        Some(_) => json!({
-            "schema_version": 1,
-            "kind": "unknown",
-            "status": "unknown",
-            "commit": null,
-            "observed_head": null,
-            "dirty": null,
-            "reason": "generation manifest has an unsupported source_revision block",
-        }),
-        None => json!({
-            "schema_version": 1,
-            "kind": "unknown",
-            "status": "unknown",
-            "commit": null,
-            "observed_head": null,
-            "dirty": null,
-            "reason": "legacy generation manifest has no source_revision provenance; rebuild to capture it",
-        }),
+        Some(_) => unknown_source_revision(unsupported_reason),
+        None => unknown_source_revision(missing_reason),
+    }
+}
+
+fn legacy_workspace_repositories(
+    searcher: &Searcher,
+    reason: &str,
+) -> Result<Vec<Value>, ApiError> {
+    Ok(searcher
+        .store()
+        .repo_counts()?
+        .into_iter()
+        .map(|(name, files)| {
+            json!({
+                "name": name,
+                // Unknown for legacy manifests: no mount/provenance captured.
+                "mount": null,
+                "files": files,
+                "revision": "unknown",
+                "revision_status": "unknown",
+                "observed_head": null,
+                "dirty": null,
+                "reason": reason,
+                "source_revision": unknown_source_revision(reason),
+            })
+        })
+        .collect())
+}
+
+fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError> {
+    let Some(meta) = searcher.workspace_repositories_metadata() else {
+        return legacy_workspace_repositories(
+            searcher,
+            "legacy generation manifest has no per-repository provenance; rebuild to capture it",
+        );
     };
+    let valid_header = meta.get("schema_version").and_then(Value::as_u64) == Some(1)
+        && meta.get("kind").and_then(Value::as_str) == Some("openxref-workspace-repositories");
+    let entries = valid_header
+        .then(|| meta.get("repositories").and_then(Value::as_array))
+        .flatten();
+    let Some(entries) = entries else {
+        return legacy_workspace_repositories(
+            searcher,
+            "generation manifest has an unsupported workspace_repositories block; rebuild to capture it",
+        );
+    };
+    let mut repositories = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (Some(name), Some(mount), Some(files)) = (
+            entry.get("name").and_then(Value::as_str),
+            entry.get("mount").and_then(Value::as_str),
+            entry.get("files").and_then(Value::as_u64),
+        ) else {
+            return legacy_workspace_repositories(
+                searcher,
+                "generation manifest has a malformed workspace_repositories entry; rebuild to capture it",
+            );
+        };
+        let source = normalized_source_revision(
+            entry.get("source_revision"),
+            "repository source_revision block is unsupported",
+            "repository source_revision block is missing",
+        );
+        let status = source
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let revision = if status == "clean" {
+            source
+                .get("commit")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+        } else {
+            "unknown"
+        };
+        repositories.push(json!({
+            "name": name,
+            "mount": mount,
+            "files": files,
+            "revision": revision,
+            "revision_status": status,
+            "observed_head": source.get("observed_head").cloned().unwrap_or(Value::Null),
+            "dirty": source.get("dirty").cloned().unwrap_or(Value::Null),
+            "reason": source.get("reason").cloned().unwrap_or(Value::Null),
+            "source_revision": source,
+        }));
+    }
+    Ok(repositories)
+}
+
+fn v1_workspace_in(searcher: &Searcher, p: V1Workspace) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    let repositories = workspace_repositories_in(searcher)?;
+    let source_revision = normalized_source_revision(
+        searcher.source_revision_metadata(),
+        "generation manifest has an unsupported source_revision block",
+        "legacy generation manifest has no source_revision provenance; rebuild to capture it",
+    );
     let build = xref_index::build_info();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),

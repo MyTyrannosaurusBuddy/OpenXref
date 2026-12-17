@@ -62,9 +62,12 @@ origin 都完整；`overloaded=true` 说明当前活跃 job 已达到 worker 上
 provenance**：
 
 - `snapshot_id`、`generation`
-- `repositories[]`：`.repo/manifest.xml` 中的项目名 `name`、文件数 `files`，
-  以及当前明确为 `revision: "unknown"` 的占位；没有 `.repo` manifest 的普通
-  checkout 返回空数组
+- `repositories[]`：`.repo/manifest.xml` 中的项目名 `name`、文件数 `files`、
+  `revision`（仅 clean 捕获为完整 commit，否则 `"unknown"`）；本切片新增兼容
+  字段 `mount`、`revision_status`、`observed_head`、`dirty`、`reason`、
+  `source_revision`。旧 manifest 无 `workspace_repositories` 时回退到
+  `repo_counts()` 且明确标 unknown；没有 `.repo` manifest 的普通 checkout
+  返回空数组
 - `source_revision`：保存在该 generation 的 `manifest.json` 中的捕获期区块，
   只读返回，不会读取 live worktree/Git HEAD：
   - `schema_version`: `1`
@@ -92,11 +95,12 @@ provenance**：
 - `runtime_build`：OpenXref 运行 binary 的版本/commit/format，**不是**语料
   revision，也不是索引 builder 身份
 
-当前 `source_revision` 只覆盖普通单仓根目录与非 Git 目录；AOSP `.repo` 多仓、
-嵌套/mount、repo filter 和历史导航尚未实现。`repositories[]` 里的 `revision`
-仍保持 `"unknown"`。请求可带 `snapshot_id`；不匹配返回
-`409 snapshot_mismatch`，与其它快照 API 一致。更详细的抓取与证明规则见
-`docs/source-provenance.md`。
+当前 `source_revision` 覆盖普通单仓根目录与非 Git 目录；`repositories[]` 另覆盖
+`.repo` 映射的两个真实本地 Git mount（按 mount 区分同名项目、manifest 有版本
+元数据 `workspace_repositories`、按 mount 固定捕获期 commit）。AOSP 全量多仓、
+repo override/filter、嵌套 worktree 和历史导航仍不在本切片。请求可带
+`snapshot_id`；不匹配返回 `409 snapshot_mismatch`，与其它快照 API 一致。更详细的
+抓取与证明规则见 `docs/source-provenance.md`。
 
 ## 2.3 `GET /api/v1/snapshots`
 

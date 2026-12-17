@@ -412,6 +412,222 @@ async fn workspace_publishes_changed_provenance_and_legacy_completion_with_pins(
 }
 
 #[tokio::test]
+async fn workspace_reports_two_mount_provenance_immutably_and_legacy_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        ".repo/manifest.xml",
+        r#"<manifest>
+             <project name="shared/project" path="mount-one" revision="declared/one"/>
+             <project name="shared/project" path="mount-two" revision="declared/two"/>
+           </manifest>"#,
+    );
+    let remote_one = "https://example.invalid/private-one.git";
+    let remote_two = "https://example.invalid/private-two.git";
+
+    fn init_mount(root: &Path, branch: &str, content: &str, remote: &str) -> String {
+        write(root, "src/same.c", content);
+        git_in(root, &["init", "-q"]);
+        git_in(root, &["config", "user.email", "openxref-test@example.com"]);
+        git_in(root, &["config", "user.name", "OpenXref Test"]);
+        git_in(root, &["config", "core.autocrlf", "false"]);
+        git_in(root, &["config", "commit.gpgsign", "false"]);
+        git_in(
+            root,
+            &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+        );
+        git_in(root, &["remote", "add", "origin", remote]);
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-q", "-m", "initial"]);
+        git_in(root, &["rev-parse", "HEAD"])
+    }
+
+    let mount_one = root.path().join("mount-one");
+    let mount_two = root.path().join("mount-two");
+    let commit_one = init_mount(
+        &mount_one,
+        "actual-one",
+        "int same_fn(void) { return 1; }\n",
+        remote_one,
+    );
+    let commit_two = init_mount(
+        &mount_two,
+        "actual-two",
+        "int same_fn(void) { return 2; }\n",
+        remote_two,
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (old_app, old_snapshot) = app_for(idx.path());
+    let (s, ws) = get(&old_app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{ws}");
+    let repos = ws["repositories"].as_array().unwrap();
+    assert_eq!(repos.len(), 2, "{ws}");
+    let one = repos.iter().find(|r| r["mount"] == "mount-one").unwrap();
+    let two = repos.iter().find(|r| r["mount"] == "mount-two").unwrap();
+    assert_eq!(one["name"], "shared/project");
+    assert_eq!(two["name"], "shared/project");
+    assert_eq!(one["files"], 1);
+    assert_eq!(two["files"], 1);
+    assert_eq!(one["revision"], commit_one.as_str());
+    assert_eq!(two["revision"], commit_two.as_str());
+    assert_eq!(one["revision_status"], "clean");
+    assert_eq!(two["revision_status"], "clean");
+    assert_eq!(one["observed_head"], commit_one.as_str());
+    assert_eq!(two["observed_head"], commit_two.as_str());
+    assert_eq!(one["dirty"], false);
+    assert_eq!(two["dirty"], false);
+    assert_eq!(one["source_revision"]["commit"], commit_one.as_str());
+    assert_eq!(two["source_revision"]["commit"], commit_two.as_str());
+    assert_eq!(one["source_revision"]["capture"]["matched_head_blobs"], 1);
+    assert_eq!(two["source_revision"]["capture"]["matched_head_blobs"], 1);
+
+    // No absolute host path, remote URL, or manifest-declared branch leaks.
+    let body = serde_json::to_string(&ws).unwrap();
+    for forbidden in [
+        root.path().to_str().unwrap(),
+        mount_one.to_str().unwrap(),
+        mount_two.to_str().unwrap(),
+        remote_one,
+        remote_two,
+        "declared/one",
+        "declared/two",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "workspace leaked {forbidden}: {body}"
+        );
+    }
+
+    // Switching live HEAD after loading must not affect the old snapshot.
+    git_in(
+        &mount_two,
+        &["commit", "-q", "--allow-empty", "-m", "empty"],
+    );
+    let commit_two_b = git_in(&mount_two, &["rev-parse", "HEAD"]);
+    assert_ne!(commit_two, commit_two_b);
+    let (s, still_old) = get(&old_app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK);
+    let two_old = still_old["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["mount"] == "mount-two")
+        .unwrap();
+    assert_eq!(two_old["revision"], commit_two.as_str());
+
+    // Explicit in-place rebuild publishes a new generation with mount-two B.
+    let report_b = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!report_b.noop);
+    let (new_app, new_snapshot) = app_for(idx.path());
+    assert_ne!(old_snapshot, new_snapshot);
+    let (s, ws_new) = get(&new_app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{ws_new}");
+    let two_new = ws_new["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["mount"] == "mount-two")
+        .unwrap();
+    let one_new = ws_new["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["mount"] == "mount-one")
+        .unwrap();
+    assert_eq!(two_new["revision"], commit_two_b.as_str());
+    assert_eq!(one_new["revision"], commit_one.as_str());
+    let (s, pinned_new) = get(
+        &new_app,
+        &format!("/api/v1/workspace?snapshot_id={new_snapshot}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{pinned_new}");
+    assert_eq!(
+        pinned_new["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["mount"] == "mount-two")
+            .unwrap()["revision"],
+        commit_two_b.as_str()
+    );
+    // Already loaded old app keeps A; a new process pinned to old id is 409.
+    let (s, old_again) = get(&old_app, "/api/v1/workspace?snapshot_id=wrong").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{old_again}");
+    assert_eq!(old_again["code"], "snapshot_mismatch");
+    let (s, old_again) = get(
+        &old_app,
+        &format!("/api/v1/workspace?snapshot_id={old_snapshot}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        old_again["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["mount"] == "mount-two")
+            .unwrap()["revision"],
+        commit_two.as_str()
+    );
+
+    // Legacy snapshot without workspace_repositories: explicit unknown, never
+    // live Git/builder commit; same-name mounts collapse to stored repo_counts.
+    let old_manifest_path = idx
+        .path()
+        .join("generations")
+        .join(&old_snapshot)
+        .join("manifest.json");
+    let mut legacy_manifest: Value =
+        serde_json::from_slice(&fs::read(&old_manifest_path).unwrap()).unwrap();
+    legacy_manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace_repositories");
+    fs::write(
+        &old_manifest_path,
+        serde_json::to_vec_pretty(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(idx.path().join("CURRENT"), &old_snapshot).unwrap();
+    let (legacy_app, legacy_snapshot) = app_for(idx.path());
+    assert_eq!(legacy_snapshot, old_snapshot);
+    let (s, legacy_ws) = get(
+        &legacy_app,
+        &format!("/api/v1/workspace?snapshot_id={legacy_snapshot}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{legacy_ws}");
+    let legacy_repos = legacy_ws["repositories"].as_array().unwrap();
+    assert!(!legacy_repos.is_empty());
+    for repo in legacy_repos {
+        assert_eq!(repo["revision"], "unknown");
+        assert_eq!(repo["revision_status"], "unknown");
+        assert!(repo["mount"].is_null());
+        assert!(repo["source_revision"]["commit"].is_null());
+        assert!(repo["reason"].as_str().unwrap().contains("legacy"));
+    }
+
+    // Unsupported manifest metadata also degrades to explicit unknown.
+    legacy_manifest["workspace_repositories"] =
+        serde_json::json!({"schema_version": 99, "kind": "future"});
+    fs::write(
+        &old_manifest_path,
+        serde_json::to_vec_pretty(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    let (bad_app, _) = app_for(idx.path());
+    let (s, bad_ws) = get(&bad_app, "/api/v1/workspace").await;
+    assert_eq!(s, StatusCode::OK, "{bad_ws}");
+    for repo in bad_ws["repositories"].as_array().unwrap() {
+        assert_eq!(repo["revision"], "unknown");
+        assert_eq!(repo["revision_status"], "unknown");
+        assert!(repo["reason"].as_str().unwrap().contains("unsupported"));
+    }
+}
+
+#[tokio::test]
 async fn snapshots_lists_the_loaded_generation_without_switching_to_it() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, v) = get(&f.app, "/api/v1/snapshots").await;
