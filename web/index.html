@@ -17,6 +17,8 @@
         </select>
         <input
           id="search"
+          aria-label="Search code"
+          aria-controls="results"
           placeholder="Search  foo bar · &quot;exact phrase&quot; · /regex/ · file:*.h · lang:c++ · -path:test/"
           autocomplete="off"
           spellcheck="false"
@@ -36,10 +38,11 @@
             <p>Code search and cross-reference.</p>
             <ul>
               <li>Type a query and press <kbd>Enter</kbd></li>
+              <li>Press <kbd>↓</kbd> to move through results, <kbd>Enter</kbd> to open, <kbd>Esc</kbd> to return to search</li>
               <li>Click an identifier in the code to see its definition and references</li>
             </ul>
           </div>
-          <div id="results" hidden></div>
+          <div id="results" role="region" aria-label="Search results" hidden></div>
           <div id="editor" hidden></div>
         </section>
         <aside id="xref" aria-label="Cross references">

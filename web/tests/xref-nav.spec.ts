@@ -2398,3 +2398,238 @@ test('a history link above the new EOF is clamped in place', async ({ page }) =>
   expect(fileRequests - before).toBeLessThanOrEqual(2)
   expect(new URL(page.url()).searchParams.get('line')).toBe('10')
 })
+
+test('keyboard moves through displayed results, returns to search, and opens a point', async ({
+  page,
+}) => {
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const hits =
+      url.searchParams.get('q') === 'nav'
+        ? [
+            hit('src/systemcalls.c', 3, 4, '    panic("x");'),
+            hit('src/two.c', 1, 5, 'void fast(void) { }'),
+          ]
+        : []
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits,
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: hits.length,
+        scanned_files: hits.length,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await expect(page.locator('#results')).toHaveAttribute('aria-label', 'Search results')
+  await page.locator('#search').focus()
+  await page.locator('#search').fill('nav')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('.hit').nth(0)).toHaveAttribute(
+    'aria-label',
+    /src\/systemcalls\.c.*line 4.*column 5/,
+  )
+  await expect(page.locator('.hit').nth(1)).toHaveAttribute(
+    'aria-label',
+    /src\/two\.c.*line 2.*column 6/,
+  )
+
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').nth(0)).toBeFocused()
+  const focusStyle = await page.locator('.hit').nth(0).evaluate((node) => {
+    const style = getComputedStyle(node)
+    return { style: style.outlineStyle, width: style.outlineWidth }
+  })
+  expect(focusStyle.style).not.toBe('none')
+  expect(parseFloat(focusStyle.width)).toBeGreaterThan(0)
+
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').nth(1)).toBeFocused()
+  await page.keyboard.press('ArrowUp')
+  await expect(page.locator('.hit').nth(0)).toBeFocused()
+  await page.keyboard.press('End')
+  await expect(page.locator('.hit').nth(1)).toBeFocused()
+
+  // Escape returns focus to the search input without clearing the query or
+  // changing the displayed results. ArrowDown resumes at the saved row.
+  await page.keyboard.press('Escape')
+  await expect(page.locator('#search')).toBeFocused()
+  await expect(page.locator('#search')).toHaveValue('nav')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').nth(1)).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect
+    .poll(() => {
+      const u = new URL(page.url())
+      return [u.searchParams.get('path'), u.searchParams.get('line'), u.searchParams.get('char')]
+    })
+    .toEqual(['src/two.c', '2', '6'])
+  await expect(page.locator('#filebar')).toContainText('two.c')
+})
+
+test('keyboard search with no results leaves input focused and shows empty state', async ({
+  page,
+}) => {
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits: [],
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: 0,
+        scanned_files: 0,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('no-such-symbol')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#results .loading')).toContainText('No matches.')
+  await expect(page.locator('.hit')).toHaveCount(0)
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('#search')).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#results .loading')).toContainText('No matches.')
+})
+
+test('changing query resets keyboard selection and slow old results cannot activate', async ({
+  page,
+}) => {
+  await installMocks(page)
+  let releaseSlow!: () => void
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve
+  })
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const q = url.searchParams.get('q') ?? ''
+    if (q === 'slow') {
+      await slowGate
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          hits: [hit('README.md', 0, 2, 'old slow result')],
+          next_offset: null,
+          complete: true,
+          truncated: false,
+          candidate_files: 1,
+          scanned_files: 1,
+          full_scan: false,
+        },
+      })
+      return
+    }
+    const hits = [
+      hit('src/two.c', 1, 5, 'void fast(void) { }'),
+      hit('src/systemcalls.c', 3, 4, '    panic("x");'),
+    ]
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits,
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: 2,
+        scanned_files: 2,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  const slowRequest = page.waitForRequest(
+    (request) =>
+      request.url().includes('/api/v1/search?') && request.url().includes('q=slow'),
+  )
+  await page.locator('#search').fill('slow')
+  await page.keyboard.press('Enter')
+  await slowRequest
+  await page.locator('#search').fill('fast')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('.hit').first()).toContainText('void fast')
+  releaseSlow()
+  await page.waitForTimeout(300)
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('.hit').first()).toContainText('void fast')
+  await expect(page.locator('#results')).not.toContainText('old slow result')
+
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').first()).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get('path'))
+    .toBe('src/two.c')
+})
+
+test('IME composition and editor keys are not hijacked by result navigation', async ({
+  page,
+}) => {
+  let searchRequests = 0
+  await installMocks(page)
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/search?')) searchRequests += 1
+  })
+  await openApp(page)
+  await page.locator('#search').focus()
+  await page.locator('#search').dispatchEvent('keydown', {
+    key: 'Enter',
+    code: 'Enter',
+    keyCode: 229,
+    isComposing: true,
+    bubbles: true,
+    cancelable: true,
+  })
+  await page.waitForTimeout(150)
+  expect(searchRequests).toBe(0)
+
+  await page.locator('#search').fill('fast-query')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(1)
+  await page.locator('#search').focus()
+  await page.locator('#search').dispatchEvent('keydown', {
+    key: 'ArrowDown',
+    code: 'ArrowDown',
+    keyCode: 229,
+    isComposing: true,
+    bubbles: true,
+    cancelable: true,
+  })
+  await expect(page.locator('#search')).toBeFocused()
+  await expect(page.locator('.hit').first()).not.toBeFocused()
+
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').first()).toBeFocused()
+  const beforeUrl = page.url()
+  await page.locator('.hit').first().dispatchEvent('keydown', {
+    key: 'Enter',
+    code: 'Enter',
+    keyCode: 229,
+    isComposing: true,
+    bubbles: true,
+    cancelable: true,
+  })
+  await page.waitForTimeout(150)
+  expect(page.url()).toBe(beforeUrl)
+
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.cm-content').focus()
+  const openedUrl = page.url()
+  const openedPath = new URL(openedUrl).searchParams.get('path')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  expect(new URL(page.url()).searchParams.get('path')).toBe(openedPath)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+})

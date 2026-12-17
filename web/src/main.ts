@@ -749,6 +749,7 @@ async function runSearch(
   searchQuery = query
   searchOffset = 0
   searchShown = 0
+  resultFocusIndex = 0
   searchPending = null
   searchInput.value = query
   if (record) recordState({ q: query, mode }, 'push')
@@ -780,6 +781,36 @@ type SearchPage =
 let searchQuery = ''
 let searchOffset = 0
 let searchShown = 0
+let resultFocusIndex = 0
+
+function currentResultRows(): HTMLButtonElement[] {
+  if (resultsEl.hidden) return []
+  return Array.from(resultsEl.querySelectorAll<HTMLButtonElement>('.hit')).filter(
+    (row) => row.isConnected && !row.disabled,
+  )
+}
+
+function isCurrentResultRow(row: HTMLButtonElement): boolean {
+  return (
+    row.isConnected &&
+    resultsEl.contains(row) &&
+    !resultsEl.hidden &&
+    row.dataset.resultEpoch === String(viewEpoch)
+  )
+}
+
+function registerResultRow(
+  row: HTMLButtonElement,
+  label: string,
+  action: () => unknown,
+) {
+  row.dataset.resultEpoch = String(viewEpoch)
+  row.setAttribute('aria-label', label)
+  row.onclick = () => {
+    if (!isCurrentResultRow(row)) return
+    void action()
+  }
+}
 
 async function fetchSearchPage(
   mode: SearchMode,
@@ -938,7 +969,10 @@ function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
     )
     return
   }
-  if (!append) resultsEl.replaceChildren()
+  if (!append) {
+    resultFocusIndex = 0
+    resultsEl.replaceChildren()
+  }
   if (page.kind === 'full') {
     renderFullResults(page.res, append)
   } else if (page.kind === 'symbols') {
@@ -997,7 +1031,11 @@ function renderFullResults(res: SearchResponse, append: boolean) {
       const text = el('span', 'tx')
       text.appendChild(highlightRange(h.text, h.highlight_start, h.highlight_end))
       row.append(el('span', 'ln', String(h.start_line + 1)), text)
-      row.onclick = () => void openFile(path, h.start_line, h.start_character)
+      registerResultRow(
+        row,
+        `Open ${path} line ${h.start_line + 1} column ${h.start_character + 1}: ${h.text.trim()}`,
+        () => openFile(path, h.start_line, h.start_character),
+      )
       group.appendChild(row)
     }
   }
@@ -1019,12 +1057,16 @@ function renderSymbolResults(res: SymbolSearchResponse, append: boolean) {
       el('span', 'ln', symbol.kind),
       el('span', 'tx', `${symbol.name} · ${symbol.path}:${symbol.start_line + 1}:${symbol.start_character + 1} · ${symbol.role}`),
     )
-    row.onclick = () =>
-      void openFile(
-        symbol.path,
-        symbol.start_line,
-        symbol.start_character,
-      )
+    registerResultRow(
+      row,
+      `Open ${symbol.path} line ${symbol.start_line + 1} column ${symbol.start_character + 1}: ${symbol.name} (${symbol.kind}, ${symbol.role})`,
+      () =>
+        openFile(
+          symbol.path,
+          symbol.start_line,
+          symbol.start_character,
+        ),
+    )
     resultsEl.appendChild(row)
   }
   if (res.symbols.length === 0 && searchShown === 0) {
@@ -1045,7 +1087,7 @@ function renderFileResults(res: FileSearchResponse, append: boolean) {
       el('span', 'ln', file.lang ?? 'file'),
       el('span', 'tx', file.path),
     )
-    row.onclick = () => void openFile(file.path)
+    registerResultRow(row, `Open file ${file.path}`, () => openFile(file.path))
     resultsEl.appendChild(row)
   }
   if (res.files.length === 0 && searchShown === 0) {
@@ -2172,10 +2214,81 @@ window.addEventListener('popstate', () => {
 })
 
 searchInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') void doSearch()
+  // Never intercept Enter/Escape/ArrowDown while an IME composition is active.
+  if (e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Enter') {
+    void doSearch()
+    return
+  }
+  if (e.key === 'ArrowDown' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+    const rows = currentResultRows()
+    if (rows.length > 0) {
+      e.preventDefault()
+      const target = rows[Math.min(Math.max(resultFocusIndex, 0), rows.length - 1)]
+      target.focus()
+      target.scrollIntoView({ block: 'nearest' })
+    }
+    return
+  }
   if (e.key === 'Escape') {
     searchInput.value = ''
     searchInput.blur()
+  }
+})
+
+resultsEl.addEventListener('focusin', (event) => {
+  const target =
+    event.target instanceof HTMLElement
+      ? event.target.closest<HTMLButtonElement>('.hit')
+      : null
+  if (!target || !isCurrentResultRow(target)) return
+  const index = currentResultRows().indexOf(target)
+  if (index >= 0) resultFocusIndex = index
+})
+
+resultsEl.addEventListener('keydown', (event) => {
+  // Result navigation is scoped to the results region, never to the editor
+  // or search input, and is disabled during IME composition.
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.altKey || event.ctrlKey || event.metaKey) return
+  const target =
+    event.target instanceof HTMLElement
+      ? event.target.closest<HTMLButtonElement>('.hit')
+      : null
+  if (!target || !isCurrentResultRow(target)) return
+  const rows = currentResultRows()
+  const index = rows.indexOf(target)
+  if (index < 0) return
+  if (
+    event.key === 'ArrowDown' ||
+    event.key === 'ArrowUp' ||
+    event.key === 'Home' ||
+    event.key === 'End'
+  ) {
+    let next = index
+    if (event.key === 'ArrowDown') next = Math.min(rows.length - 1, index + 1)
+    else if (event.key === 'ArrowUp') next = Math.max(0, index - 1)
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = rows.length - 1
+    event.preventDefault()
+    resultFocusIndex = next
+    rows[next].focus()
+    rows[next].scrollIntoView({ block: 'nearest' })
+    return
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    resultFocusIndex = index
+    target.click()
+    return
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    resultFocusIndex = index
+    if (!searchInput.value && searchQuery) searchInput.value = searchQuery
+    searchInput.focus()
+    const end = searchInput.value.length
+    searchInput.setSelectionRange(end, end)
   }
 })
 

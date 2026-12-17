@@ -349,6 +349,13 @@ body.xref-resizing {
   background: var(--panel-2);
 }
 
+.hit:focus,
+.hit:focus-visible {
+  background: var(--hover);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .hit .ln {
   color: var(--muted);
   min-width: 44px;

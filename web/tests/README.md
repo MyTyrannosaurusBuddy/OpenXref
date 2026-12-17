@@ -22,6 +22,8 @@ Coverage:
 - xref panel remains floating while code is scrolled deep
 - explicit primary identity + declaration→definition
 - external target stays external
+- keyboard-only search result focus/move/Enter/Escape workflow with visible focus and aria labels
+- keyboard empty results, changed-query stale-result rejection, IME/editor key isolation
 
 The tests are written against commit `1f2e0be` and the test harness at the commit
 that adds this file. Report the actual commit with:
