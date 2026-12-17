@@ -12,7 +12,7 @@ slices.
 | #35 | Resumable bounded search/refs | Partial | Default-view refs keyset postings shipped; next per-origin postings, full-text/symbol/file continuation and completion/count contract |
 | #36 | Admission, budgets, latency isolation | Second slice shipped | Refs row/target/byte budgets, strict HTTP limits, include/span separate cuts and page-boundary defer; next cancellation and true readiness |
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
-| #38 | Metadata navigation and suggestions | Not started | Shared path index for children; bounded prefix suggest API |
+| #38 | Metadata navigation and suggestions | Tree directory index shipped | Snapshot-shared immutable `PathDirectoryIndex`: depth=1 direct children visits only target dir (small dir work invariant 10k↔100k, 100k build ~77 ms / ~6.9 MiB estimate), depth>1 oracle-equal, incremental rename A/B isolation; next bounded prefix autocomplete/quick-open |
 | #39 | Real SCIP C/C++/Java validation | C/C++/Java/Kotlin fixtures shipped | Real scip-clang + scip-java Java + scip-java Kotlin standalone fixtures committed and strict-verified; next broader contexts/relationships |
 | #40 | Explicit language/corpus capabilities | Partial | Capability matrix + per-snapshot language counts + TSX + bounded index skip diagnostics (`xref index --json`); next parse-failure/byte diagnostics and new grammars |
 | #41 | Evidence-aware relationships | Not started | Typed SCIP enclosing/call edges with origin/provenance; one-hop API |

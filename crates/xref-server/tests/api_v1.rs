@@ -2312,6 +2312,62 @@ async fn file_output_is_bounded() {
 }
 
 #[tokio::test]
+async fn tree_keeps_contract_for_root_file_prefix_and_unicode_children() {
+    let f = fixture(&[
+        ("a/x.c", "int x(void) { return 0; }\n"),
+        ("ab/y.c", "int y(void) { return 0; }\n"),
+        ("中文/z.txt", "z\n"),
+        ("root.txt", "root\n"),
+    ]);
+    let (s, root) = get(&f.app, "/api/v1/tree?path=/&depth=1").await;
+    assert_eq!(s, StatusCode::OK, "{root}");
+    assert_eq!(root["snapshot_id"], f.snapshot);
+    let entries = root["entries"].as_array().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e["path"].as_str().unwrap(), e["dir"].as_bool().unwrap()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("a", true),
+            ("ab", true),
+            ("中文", true),
+            ("root.txt", false)
+        ]
+    );
+    let file_entry = entries.last().unwrap();
+    assert_eq!(file_entry["size"], 5);
+    assert!(file_entry["mtime"].as_i64().unwrap() > 0);
+    assert!(file_entry["lang"].is_string());
+
+    let (s, a_only) = get(&f.app, "/api/v1/tree?path=a&depth=1").await;
+    assert_eq!(s, StatusCode::OK, "{a_only}");
+    assert_eq!(
+        a_only["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["a/x.c"]
+    );
+    // A file-looking prefix returns an empty 200, never the file itself or ab/.
+    for path in ["a/x.c", "root.txt", "missing", "a/"] {
+        let (s, v) = get(&f.app, &format!("/api/v1/tree?path={path}&depth=1")).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        if path == "a/" {
+            assert_eq!(v["entries"].as_array().unwrap().len(), 1);
+            assert_eq!(v["entries"][0]["path"], "a/x.c");
+        } else {
+            assert!(
+                v["entries"].as_array().unwrap().is_empty(),
+                "prefix {path}: {v}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn tree_is_lazy_and_bounded() {
     let f = fixture(&[("a/b/c/d.txt", "x\n")]);
     let (_, v) = get(&f.app, "/api/v1/tree").await;

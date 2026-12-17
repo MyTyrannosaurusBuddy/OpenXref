@@ -15,6 +15,7 @@ use xref_search::{
 };
 
 use crate::store::{FileMeta, Store};
+pub use crate::tree_index::{DirectoryIndexStats, PathDirectoryIndex, TreeEntry, TreeQueryWork};
 
 /// Hard cap on matches considered per file (protects against pathological regexes).
 const PER_FILE_MATCH_CAP: usize = 500;
@@ -46,6 +47,8 @@ pub struct SnapshotData {
     doc_states: HashMap<u32, crate::segments::DocState>,
     content: HashMap<String, Mmap>,
     files: HashMap<i64, FileMeta>,
+    /// Shared immutable directory index built once from `files`.
+    tree_index: PathDirectoryIndex,
     doc_to_file: HashMap<u32, i64>,
     generation: String,
     sqlite_path: std::path::PathBuf,
@@ -373,11 +376,13 @@ pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<Snapsho
             );
         }
     }
+    let tree_index = PathDirectoryIndex::from_files(&files);
     Ok(Arc::new(SnapshotData {
         segments,
         doc_states,
         content,
         files,
+        tree_index,
         doc_to_file,
         generation: generation.to_string(),
         sqlite_path: gen_dir.join("index.sqlite"),
@@ -720,60 +725,22 @@ impl Searcher {
         pack.get(start..end)
     }
 
-    /// Directory listing derived from the file table.
+    /// Directory listing derived from the immutable snapshot directory index.
     pub fn tree(&self, prefix: &str, depth: usize) -> Vec<TreeEntry> {
-        let mut out: Vec<TreeEntry> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let prefix = prefix.trim_matches('/');
-        for meta in self.snapshot.files.values() {
-            let p = &meta.path;
-            if !prefix.is_empty() && !(p == prefix || p.starts_with(&format!("{prefix}/"))) {
-                continue;
-            }
-            let rest = if prefix.is_empty() {
-                p.as_str()
-            } else {
-                p.strip_prefix(prefix).unwrap_or(p).trim_start_matches('/')
-            };
-            if rest.is_empty() {
-                continue;
-            }
-            let parts: Vec<&str> = rest.split('/').collect();
-            let n = parts.len().min(depth.max(1));
-            for i in 0..n {
-                let is_dir = i + 1 < parts.len();
-                let path = if prefix.is_empty() {
-                    parts[..=i].join("/")
-                } else {
-                    format!("{}/{}", prefix, parts[..=i].join("/"))
-                };
-                if seen.insert(path.clone()) {
-                    out.push(TreeEntry {
-                        path,
-                        is_dir,
-                        lang: if is_dir {
-                            None
-                        } else {
-                            Some(meta.lang.clone())
-                        },
-                        size: if is_dir { None } else { Some(meta.size) },
-                        mtime: if is_dir { None } else { Some(meta.mtime) },
-                    });
-                }
-            }
-        }
-        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.path.cmp(&b.path)));
-        out
+        self.tree_with_work(prefix, depth).0
     }
-}
 
-#[derive(Debug, Clone)]
-pub struct TreeEntry {
-    pub path: String,
-    pub is_dir: bool,
-    pub lang: Option<String>,
-    pub size: Option<u64>,
-    pub mtime: Option<i64>,
+    /// Same as `tree`, with bounded work counters for diagnostics/benchmarks.
+    pub fn tree_with_work(&self, prefix: &str, depth: usize) -> (Vec<TreeEntry>, TreeQueryWork) {
+        self.snapshot
+            .tree_index
+            .query(prefix, depth, &self.snapshot.files)
+    }
+
+    /// Build-time memory/count summary of the shared directory index.
+    pub fn directory_index_stats(&self) -> DirectoryIndexStats {
+        self.snapshot.tree_index.stats()
+    }
 }
 
 /// Evaluate a constraint inside one segment's posting lists.

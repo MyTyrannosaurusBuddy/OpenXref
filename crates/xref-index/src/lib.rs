@@ -9,6 +9,7 @@ pub mod search;
 pub mod segments;
 mod source;
 pub mod store;
+pub mod tree_index;
 
 pub use pipeline::{build_index, IndexOptions, IndexReport};
 pub use search::{
