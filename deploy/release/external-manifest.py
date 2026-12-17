@@ -14,15 +14,30 @@ import hashlib
 import json
 import re
 import sys
+import tarfile
 from pathlib import Path
 
 KIND = "openxref-external-sha256"
+IDENTITY_KIND = "openxref-release-identity"
+IDENTITY_NAME = "RELEASE-INFO.json"
 VERSION_RE = re.compile(r"(?:v[0-9A-Za-z][0-9A-Za-z._-]{0,63}|ci-[0-9a-f]{7,40})")
 BUILD_SHA_RE = re.compile(r"[0-9a-f]{40}")
 PLATFORM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 TOP_KEYS = {"schema_version", "kind", "version", "build_sha", "artifacts"}
 ENTRY_KEYS = {"filename", "platform", "sha256", "bytes"}
+IDENTITY_KEYS = {
+    "schema_version",
+    "kind",
+    "version",
+    "platform",
+    "build_sha",
+    "build_version",
+    "index_format",
+    "binary",
+    "binary_sha256",
+    "dirty",
+}
 
 
 class ManifestError(Exception):
@@ -93,6 +108,122 @@ def file_digest(path: Path) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
+def validate_identity(identity: object) -> dict:
+    expect_value(isinstance(identity, dict), "archive identity must be a JSON object")
+    expect_value(
+        set(identity.keys()) == IDENTITY_KEYS,
+        f"archive identity keys must be {sorted(IDENTITY_KEYS)}",
+    )
+    expect_value(
+        identity.get("schema_version") == 1
+        and not isinstance(identity.get("schema_version"), bool),
+        "unsupported archive identity schema_version",
+    )
+    expect_value(identity.get("kind") == IDENTITY_KIND, "unexpected archive identity kind")
+    validate_version(identity.get("version"))
+    validate_platform(identity.get("platform"))
+    validate_build_sha(identity.get("build_sha"))
+    expect_value(
+        isinstance(identity.get("build_version"), str)
+        and bool(identity["build_version"]),
+        "archive identity has invalid build_version",
+    )
+    index_format = identity.get("index_format")
+    expect_value(
+        isinstance(index_format, int)
+        and not isinstance(index_format, bool)
+        and index_format >= 1,
+        "archive identity has invalid index_format",
+    )
+    binary = identity.get("binary")
+    expect_value(
+        binary in ("xref", "xref.exe"),
+        f"archive identity has invalid binary name: {binary!r}",
+    )
+    binary_sha = identity.get("binary_sha256")
+    expect_value(
+        isinstance(binary_sha, str) and bool(SHA256_RE.fullmatch(binary_sha)),
+        "archive identity has invalid binary_sha256",
+    )
+    expect_value(identity.get("dirty") is False, "archive identity must record dirty=false")
+    return identity
+
+
+def read_archive_identity(archive: Path, expected: dict) -> dict:
+    """Read and verify embedded RELEASE-INFO.json and binary hash from an
+    archive without extracting or executing anything. `expected` carries
+    version, platform, build_sha and filename/root to bind."""
+    expect_value(archive.is_file(), f"archive is missing or not a file: {archive}")
+    expected_root = archive.name[: -len(".tar.gz")]
+    expected_member = f"{expected_root}/{IDENTITY_NAME}"
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            members = tar.getmembers()
+            identity_members = [
+                m
+                for m in members
+                if m.name.endswith(f"/{IDENTITY_NAME}")
+                and len(Path(m.name).parts) == 2
+                and m.isfile()
+            ]
+            if not identity_members:
+                raise ManifestError(
+                    f"archive identity missing: {expected_member} not found in {archive.name}"
+                )
+            expect_value(
+                len(identity_members) == 1,
+                f"duplicate archive identity member in {archive.name}",
+            )
+            identity_member = identity_members[0]
+            expect_value(
+                identity_member.size <= 64 * 1024,
+                f"archive identity is too large in {archive.name}",
+            )
+            identity_bytes = tar.extractfile(identity_member).read()
+            try:
+                identity = json.loads(identity_bytes.decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                raise ManifestError(f"invalid archive identity JSON in {archive.name}: {exc}") from exc
+            identity = validate_identity(identity)
+            expect_value(
+                identity["version"] == expected["version"],
+                f"archive identity version {identity['version']!r} != declared {expected['version']!r} for {archive.name}",
+            )
+            expect_value(
+                identity["platform"] == expected["platform"],
+                f"archive identity platform {identity['platform']!r} != filename/manifest platform {expected['platform']!r} for {archive.name}",
+            )
+            expect_value(
+                identity["build_sha"] == expected["build_sha"],
+                f"archive identity build_sha {identity['build_sha']!r} != declared {expected['build_sha']!r} for {archive.name}",
+            )
+            expect_value(
+                expected_member == identity_member.name,
+                f"archive root mismatch in {archive.name}: identity member {identity_member.name!r} != {expected_member!r}",
+            )
+            binary_member_name = f"{expected_root}/{identity['binary']}"
+            binary_members = [m for m in members if m.name == binary_member_name and m.isfile()]
+            expect_value(
+                len(binary_members) == 1,
+                f"archive binary {binary_member_name} missing or duplicated in {archive.name}",
+            )
+            digest = hashlib.sha256()
+            extracted = tar.extractfile(binary_members[0])
+            expect_value(extracted is not None, f"cannot read binary from {archive.name}")
+            while True:
+                chunk = extracted.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            expect_value(
+                digest.hexdigest() == identity["binary_sha256"],
+                f"archive binary sha256 mismatch for {archive.name}: actual {digest.hexdigest()} != identity {identity['binary_sha256']}",
+            )
+    except tarfile.TarError as exc:
+        raise ManifestError(f"invalid archive {archive}: {exc}") from exc
+    return identity
+
+
 def create_manifest(
     version: str,
     build_sha: str,
@@ -118,6 +249,15 @@ def create_manifest(
             f"duplicate archive filename {filename!r}",
         )
         size, digest = file_digest(path)
+        read_archive_identity(
+            path,
+            {
+                "version": version,
+                "platform": platform,
+                "build_sha": build_sha,
+                "filename": filename,
+            },
+        )
         seen_platforms.add(platform)
         seen_filenames.add(filename)
         entries.append(
@@ -248,6 +388,15 @@ def verify_manifest(
         expect_value(
             size == entry["bytes"],
             f"archive byte count changed for {filename}: actual {size} != manifest {entry['bytes']}",
+        )
+        read_archive_identity(
+            path,
+            {
+                "version": manifest["version"],
+                "platform": entry["platform"],
+                "build_sha": manifest["build_sha"],
+                "filename": filename,
+            },
         )
         listed.add(filename)
     # Reject unlisted archives for the same version/platform namespace so a

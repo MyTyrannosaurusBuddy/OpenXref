@@ -19,8 +19,8 @@ Release、不做签名服务或外部包仓。
     {
       "filename": "openxref-ci-5c5e5b0-linux.tar.gz",
       "platform": "linux",
-      "sha256": "c9e0b89d88b626af05f3dd8e5f921a89456d225c305701492115995c52e60703",
-      "bytes": 5245297
+      "sha256": "8fff99f070a39277c5c1e52b06d9d4a2974d77c1b007b69e294e0c6d55896850",
+      "bytes": 5247585
     }
   ]
 }
@@ -28,19 +28,36 @@ Release、不做签名服务或外部包仓。
 
 - `version` 遵循 `validate-package-version.sh` 规则（`v...` 或
   `ci-<7..40 lowercase hex>`）；`build_sha` 必须为 40 位小写 hex。
-- 每项 `platform` 遵循 `validate-os-label.sh` 规则；`filename` 必须严格等于
-  `openxref-<version>-<platform>.tar.gz`，不接受近似文件名。
-- `sha256`/`bytes` 来自归档实际字节；`create` 对同一 platform/filename 重复、
-  缺失文件、空文件、非规范文件名明确失败。
-- `verify --manifest ... --artifacts-dir ... --expect-version V --expect-build-sha S`
-  校验：
-  - manifest 结构严格（必需字段、类型、sha256/version/build_sha/platform 合法性）；
-  - manifest 的 version/build_sha 必须等于调用方期望值（防止清单自身被同步改写）；
-  - manifest 内 platform/filename 不得重复，filename/platform/version 必须互相一致；
-  - `artifacts-dir` 中每个列表归档必须存在、SHA-256 与字节数精确匹配；归档字节
-    任何改动都明确报 `archive sha256 changed`；
-  - 同版本命名空间下出现未列入 manifest 的 `openxref-<version>-*.tar.gz` 也会
-    明确失败，避免漏报平台。
+- **Archive identity binding**：`deploy/release/package.sh` 在打包时运行本地
+  受信 binary 的 `build-info`，要求 `commit` 为 40 位小写 hex、`dirty=false`，
+  计算实际打包 binary 的 SHA-256，并在生成内部 `SHA256SUMS` 之前写入归档根下
+  `RELEASE-INFO.json`：
+  ```json
+  {
+    "schema_version": 1,
+    "kind": "openxref-release-identity",
+    "version": "ci-5c5e5b0",
+    "platform": "linux",
+    "build_sha": "5c5e5b085e4b8ab03a75c86ed5bf8d4b43c1928c",
+    "build_version": "0.1.0",
+    "index_format": 21,
+    "binary": "xref",
+    "binary_sha256": "34d3581b...",
+    "dirty": false
+  }
+  ```
+  `platform` 语义就是传给 `package.sh` 的 OS label，也是归档文件名中
+  `openxref-<version>-<platform>.tar.gz` 的平台字段（本地可用 `linux`/
+  `windows`，release.yml 矩阵使用 runner label
+  `ubuntu-latest`/`windows-latest`/`macos-latest`；不是归一化 OS family）。
+- `external-manifest.py create`/`verify` 会以纯 tar 流读取归档内
+  `RELEASE-INFO.json` 并流式校验归档内 `xref`/`xref.exe` 的 SHA-256，
+  **不解包执行归档内 binary**。以下情况明确失败：identity 缺失/重复/字段非法、
+  `dirty != false`、identity 的 version/platform/build_sha 与文件名/manifest/
+  调用方期望不一致、归档根名不匹配、binary 哈希与 identity 不一致。
+- 原有外部 manifest 字段与校验保持不变：每个列出的归档必须存在、SHA-256 与
+  字节数精确匹配（归档字节变化明确 `archive sha256 changed`）；缺失/重复
+  platform/filename、同版本未列归档、期望 version/build SHA 不匹配均失败。
 - 该清单是外部可复跑校验清单，不是数字签名/attestation；信任锚是调用方提供
   的期望 version 与 build SHA（CI 中为 `$GITHUB_SHA`）。
 
@@ -65,14 +82,20 @@ python3 deploy/release/external-manifest.py verify \
   --expect-build-sha 5c5e5b085e4b8ab03a75c86ed5bf8d4b43c1928c
 ```
 
-实际结果：
+实际结果（加入归档内 `RELEASE-INFO.json` 后重打包）：
 
-- 真实归档 `openxref-ci-5c5e5b0-linux.tar.gz` 5,245,297 bytes，
-  sha256 `c9e0b89d88b626af05f3dd8e5f921a89456d225c305701492115995c52e60703`；
+- 真实归档 `openxref-ci-5c5e5b0-linux.tar.gz` 5,247,585 bytes，
+  sha256 `8fff99f070a39277c5c1e52b06d9d4a2974d77c1b007b69e294e0c6d55896850`；
 - 正例：`wrote external manifest ... (1 artifact(s))`、
-  `verified 1 external archive(s): linux=c9e0b89d88b6`，退出 0；
-- 反例：复制归档并追加一个字节后对同一 manifest 校验，退出 1，明确报
-  `archive sha256 changed for openxref-ci-5c5e5b0-linux.tar.gz: actual 68aecefe... != manifest c9e0b89d...`。
+  `verified 1 external archive(s): linux=8fff99f070a3`，退出 0；
+- 反例 1（同一有效归档误填另一 build SHA）：`create --build-sha
+  307bce12908cae93dfaefc86ccc95a5fae0d913c` 退出 1，明确报
+  `archive identity build_sha '5c5e5b08...' != declared '307bce12...'`；
+- 反例 2（同一 Linux 归档放到 Windows 文件名下）：`create` 退出 1，明确报
+  `archive identity platform 'linux' != filename/manifest platform 'windows'`；
+  手工伪造 Windows manifest 再 `verify` 同样被 identity platform 校验拒绝；
+- 反例 3（归档字节篡改）：追加一个字节后 `verify` 退出 1，明确报
+  `archive sha256 changed ... actual 3cbf986d... != manifest 8fff99f0...`。
 
 ## 三平台 dry-run 流程与当前证据
 
@@ -103,7 +126,8 @@ python3 deploy/release/external-manifest.py verify \
 
 ## 测试
 
-`deploy/release/test-external-manifest.py` 共 7 项，使用真实临时 `.tar.gz`
+`deploy/release/test-external-manifest.py` 共 9 项，使用真实临时 `.tar.gz`
 归档覆盖：create/verify 绑定 filename/platform/version/build_sha、缺失归档、
 重复 platform/重复 filename、归档字节改动、期望 version/build_sha 不匹配、
-同版本未列归档、非法创建输入。CI Release gate unit tests 运行该测试。
+同版本未列归档、非法创建输入、错误 build SHA / Windows 文件名重命名 identity
+拒绝、缺失 identity 与 dirty=false 拒绝。CI Release gate unit tests 运行该测试。
