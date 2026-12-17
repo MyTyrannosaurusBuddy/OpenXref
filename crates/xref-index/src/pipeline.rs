@@ -1575,6 +1575,10 @@ fn inherit_l2(
             parent_files.insert(path, (id, hash));
         }
     }
+    let parent_paths: HashMap<i64, String> = parent_files
+        .iter()
+        .map(|(path, (id, _))| (*id, path.clone()))
+        .collect();
 
     // New path -> file id.
     let mut new_files: HashMap<String, i64> = HashMap::new();
@@ -1705,6 +1709,11 @@ fn inherit_l2(
         bool,   // is_definition
     );
     let mut parent_relationships: Vec<ParentRelationship> = Vec::new();
+    // Relationship endpoints participate in the same location-inheritance
+    // fixed point as ref targets, but are kept separate from `doc_targets` so
+    // relationship-only placeholders are rebuilt by canonical key instead of
+    // being copied blindly by old symbol id.
+    let mut relation_targets: HashMap<(i64, String), HashSet<i64>> = HashMap::new();
     let has_relationship_table = parent_db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='symbol_relationships')",
         [],
@@ -1737,11 +1746,11 @@ fn inherit_l2(
                 continue;
             };
             if inherited.contains_key(&(old_file, row.0.clone())) {
-                doc_targets
+                relation_targets
                     .entry((old_file, row.0.clone()))
                     .or_default()
                     .insert(row.1);
-                doc_targets
+                relation_targets
                     .entry((old_file, row.0.clone()))
                     .or_default()
                     .insert(row.2);
@@ -1761,7 +1770,12 @@ fn inherit_l2(
             let (_, origin) = key.clone();
             let mut bad = force_invalid.contains(&key);
             if !bad {
-                for sym in doc_targets.get(&key).into_iter().flatten() {
+                for sym in doc_targets
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .chain(relation_targets.get(&key).into_iter().flatten())
+                {
                     if let Some(locs) = sym_locs.get(&(*sym, origin.clone())) {
                         if locs
                             .iter()
@@ -1786,13 +1800,43 @@ fn inherit_l2(
         .iter()
         .filter(|rel| inherited.contains_key(&(rel.5, rel.0.clone())))
         .collect();
+
+    // Canonical endpoint keys rebuilt from each relationship's own
+    // origin + source document + raw symbol. This repairs legacy generations
+    // whose relationship-only local endpoints used one path-only shared key
+    // across origins, without rewriting the retained old snapshot.
+    #[derive(Debug, Clone)]
+    struct CanonicalEndpoint {
+        raw: String,
+        origin: String,
+        fallback_old_id: i64,
+    }
+    let mut canonical_endpoints: HashMap<String, CanonicalEndpoint> = HashMap::new();
+    for rel in &inherited_relationships {
+        let Some(doc_path) = parent_paths.get(&rel.5) else {
+            continue;
+        };
+        for (raw, old_id) in [(&rel.3, rel.1), (&rel.4, rel.2)] {
+            let key = xref_scip::symbol_key_scoped(raw, doc_path, &rel.0);
+            canonical_endpoints
+                .entry(key)
+                .or_insert_with(|| CanonicalEndpoint {
+                    raw: raw.clone(),
+                    origin: rel.0.clone(),
+                    fallback_old_id: old_id,
+                });
+        }
+    }
+    let canonical_keys: HashSet<&str> = canonical_endpoints.keys().map(String::as_str).collect();
+
     // Documents are counted once; contexts separately.
     let inherited_files: HashSet<i64> = inherited.keys().map(|(f, _)| *f).collect();
     let invalidated_documents = candidate_files.len().saturating_sub(inherited_files.len());
     let invalidated_contexts = candidates.saturating_sub(inherited.len());
 
     // Symbols to carry: every SCIP symbol with an inherited location, plus
-    // external placeholders referenced by kept refs.
+    // external placeholders referenced by kept refs, plus any parent symbol
+    // already stored under a canonical relationship endpoint key.
     let mut needed: HashSet<i64> = HashSet::new();
     for ((sym, origin), locs) in &sym_locs {
         if locs
@@ -1806,10 +1850,6 @@ fn inherit_l2(
         for sym in doc_targets.get(key).into_iter().flatten() {
             needed.insert(*sym);
         }
-    }
-    for rel in &inherited_relationships {
-        needed.insert(rel.1);
-        needed.insert(rel.2);
     }
 
     let tx = store.conn().unchecked_transaction()?;
@@ -1852,7 +1892,7 @@ fn inherit_l2(
                 origin,
                 _confidence,
             ) = row?;
-            if !needed.contains(&old_id) {
+            if !needed.contains(&old_id) && !canonical_keys.contains(key.as_str()) {
                 continue;
             }
             tx.execute(
@@ -1885,6 +1925,59 @@ fn inherit_l2(
                 rusqlite::params![new_id],
             )?;
         }
+    }
+
+    // 1b. Ensure every canonical relationship endpoint exists in the new
+    // snapshot. Missing canonical symbols are materialized per origin/document
+    // (preserving any parent endpoint descriptor metadata when available).
+    for (key, endpoint) in &canonical_endpoints {
+        if tx
+            .query_row(
+                "SELECT 1 FROM symbols WHERE scheme='scip' AND key=?1",
+                rusqlite::params![key],
+                |_| Ok(()),
+            )
+            .is_ok()
+        {
+            continue;
+        }
+        let metadata = parent_db
+            .query_row(
+                "SELECT raw_symbol, lang, name, kind, container FROM symbols WHERE id=?1",
+                rusqlite::params![endpoint.fallback_old_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .ok();
+        let (raw, lang, name, kind, container) = match metadata {
+            Some((raw, lang, name, kind, container)) => (
+                raw.unwrap_or_else(|| endpoint.raw.clone()),
+                lang,
+                name,
+                kind,
+                container,
+            ),
+            None => (
+                endpoint.raw.clone(),
+                String::new(),
+                endpoint.raw.clone(),
+                "external".to_string(),
+                None,
+            ),
+        };
+        tx.execute(
+            "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
+                                 origin,confidence,is_local,internal_linkage)
+             VALUES('scip',?1,?2,?3,?4,?5,?6,?7,'heuristic',0,0)",
+            rusqlite::params![key, raw, lang, name, kind, container, endpoint.origin],
+        )?;
     }
 
     // 2. Carry inherited SCIP refs without deleting L1 facts. Coverage-aware
@@ -2087,22 +2180,43 @@ fn inherit_l2(
         }
     }
 
-    // 5. Raw SCIP relationship rows for inherited source documents, remapping
-    // both endpoint symbol ids to the new snapshot's ids. No edge is inferred
-    // beyond what the parent stored.
+    // 5. Raw SCIP relationship rows for inherited source documents, resolving
+    // both endpoints by their canonical origin+document+raw keys in the new
+    // snapshot. No edge is inferred beyond what the parent stored.
     for rel in &inherited_relationships {
         let old_file = rel.5;
         let Some(new_file) = inherited.get(&(old_file, rel.0.clone())) else {
             continue;
         };
-        let (Some(new_source), Some(new_target)) = (sym_map.get(&rel.1), sym_map.get(&rel.2))
-        else {
-            anyhow::bail!(
-                "parent SCIP relationship endpoint is not mappable: {} -> {}",
-                rel.3,
-                rel.4
-            );
+        let Some(doc_path) = parent_paths.get(&old_file) else {
+            continue;
         };
+        let source_key = xref_scip::symbol_key_scoped(&rel.3, doc_path, &rel.0);
+        let target_key = xref_scip::symbol_key_scoped(&rel.4, doc_path, &rel.0);
+        let new_source: i64 = tx
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
+                rusqlite::params![source_key],
+                |r| r.get(0),
+            )
+            .with_context(|| {
+                format!(
+                    "parent SCIP relationship source endpoint is not mappable: {}",
+                    rel.3
+                )
+            })?;
+        let new_target: i64 = tx
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
+                rusqlite::params![target_key],
+                |r| r.get(0),
+            )
+            .with_context(|| {
+                format!(
+                    "parent SCIP relationship target endpoint is not mappable: {}",
+                    rel.4
+                )
+            })?;
         tx.execute(
             "INSERT INTO symbol_relationships(
                origin, source_symbol_id, target_symbol_id,

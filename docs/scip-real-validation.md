@@ -319,6 +319,28 @@ ID；若仅出现在关系上（无 occurrence/descriptor），仍按 origin+doc
 replace 后 B 与 retained 旧快照不变（旧 SQLite 文件字节哈希未变），以及原始
 flags/不按同名推断回归。
 
+### 旧关系库升级/继承收口（#41 后续）
+
+L1 增量发布 `inherit_l2` 不再复用旧关系端点的 symbol id，而是对每条继承关系按
+其自身 `origin + source document path + raw endpoint` 调用同一
+`symbol_key_scoped` 重建 canonical endpoint key：若旧父代已有该 canonical
+symbol 则复制其元数据/位置；缺失的 canonical endpoint 按 origin/document 物化
+（优先保留旧端点 descriptor 元数据，否则 external placeholder）；关系行总是指向
+新快照里 canonical key 的 symbol id。关系端点单独参与 location-inheritance
+fixed-point 校验，但不会再把旧 path-only 共享占位符盲目带入新代。旧 generation
+文件不回写。
+
+`crates/xref-index/tests/scip_relationships.rs` 新增
+`legacy_shared_local_relationship_endpoints_are_rebuilt_on_incremental_publish`
+（该文件 **5/5 通过**）：构造与旧二进制 `bd7edea` 一致的稳定旧库 shape（A/B
+两 origin 的关系端点共用 `scip|demo.c|local 0` 同 id、全局 source/external
+保持），保存旧代 SQLite blake3；新版加无关文件增量发布后，新代按 A/B 各自
+canonical key 分开 local endpoint ID、旧 path-only key 不再存在、全局 source
+与 external 端点仍跨 origin 共用、原始 flags 保持；仅替换 origin A 后 B 仍为
+正确 canonical endpoint；旧代文件哈希前后不变，重新打开旧代仍保留旧 shape
+（不回写）。既有当前导入的 local/全局/外部/flags、单 origin replace、strict
+失败、真实 Java fixture 与 L1 文档失效回归全部保留。
+
 未覆盖：generated/external symbols 的完整 producer 语义、多 build context；
 本切片仍不提供图查询/HTTP/UI，不宣称支持 calls/动态分派、全部
 override/interface 方向惯例或全量 producer。

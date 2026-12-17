@@ -600,6 +600,265 @@ fn relationship_local_endpoints_are_scoped_by_origin_and_document() {
     let _ = report_a;
 }
 
+fn legacy_local_scip_index(root: &Path) -> Vec<u8> {
+    let doc = Document {
+        relative_path: "demo.c".into(),
+        position_encoding: protobuf::EnumOrUnknown::new(
+            PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+        ),
+        occurrences: vec![Occurrence {
+            range: vec![0, 4, 0, 5],
+            symbol: "cxx . demo.c/ g#".into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        symbols: vec![SymbolInformation {
+            symbol: "cxx . demo.c/ g#".into(),
+            relationships: vec![
+                Relationship {
+                    symbol: "local 0".into(),
+                    is_type_definition: true,
+                    ..Default::default()
+                },
+                Relationship {
+                    symbol: "cxx . external/ Missing#".into(),
+                    is_reference: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    index.write_to_bytes().unwrap()
+}
+
+/// Rewrite a freshly imported A/B snapshot into the exact old bd7edea shape:
+/// relationship-only local endpoints used one path-only key/origin and both
+/// origins pointed at the same symbol id. This is a stable deterministic old-
+/// library fixture; it never rewrites old snapshots after publication.
+fn rewrite_to_legacy_bd7edea_shape(index_dir: &Path, generation: &str, file_id: i64) {
+    let db_path = generation_path(index_dir, generation);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    let mut rows: Vec<(i64, i64)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT origin, target_symbol_id FROM symbol_relationships
+                 WHERE source_file_id=?1 AND target_raw_symbol='local 0' ORDER BY origin",
+            )
+            .unwrap();
+        let mapped = stmt
+            .query_map([file_id], |r| {
+                Ok((
+                    if r.get::<_, String>(0)? == "A" { 0 } else { 1 },
+                    r.get::<_, i64>(1)?,
+                ))
+            })
+            .unwrap();
+        for row in mapped {
+            let (_which, id) = row.unwrap();
+            rows.push((0, id));
+        }
+    }
+    let ids: BTreeSet<i64> = rows.into_iter().map(|(_, id)| id).collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "fixture setup must have two scoped local endpoints: {ids:?}"
+    );
+    let shared = *ids.iter().next().unwrap();
+    let other = *ids.iter().nth(1).unwrap();
+    conn.execute(
+        "UPDATE symbols SET key='scip|demo.c|local 0', origin='A' WHERE id=?1",
+        [shared],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE symbol_relationships SET target_symbol_id=?1
+         WHERE source_file_id=?2 AND target_raw_symbol='local 0'",
+        rusqlite::params![shared, file_id],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM symbols WHERE id=?1", [other])
+        .unwrap();
+    // Flush any WAL so the retained generation is a single stable DB file.
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+}
+
+#[test]
+fn legacy_shared_local_relationship_endpoints_are_rebuilt_on_incremental_publish() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("demo.c"), "int g; int x;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("legacy.scip");
+    fs::write(&scip_path, legacy_local_scip_index(root.path())).unwrap();
+    let import = |origin: &str| {
+        import_scip(&ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+    import("A");
+    let report_b = import("B");
+    let legacy_generation = report_b.generation.clone();
+    let demo_file_id = Searcher::open(root.path(), idx.path())
+        .unwrap()
+        .store()
+        .file_by_path("demo.c")
+        .unwrap()
+        .unwrap()
+        .id;
+    rewrite_to_legacy_bd7edea_shape(idx.path(), &legacy_generation, demo_file_id);
+
+    let old_db = generation_path(idx.path(), &legacy_generation);
+    let old_hash = blake3::hash(&fs::read(&old_db).unwrap())
+        .to_hex()
+        .to_string();
+    let old = Searcher::open_generation(root.path(), idx.path(), &legacy_generation).unwrap();
+    let old_a = old.store().scip_relationships(Some("A")).unwrap();
+    let old_b = old.store().scip_relationships(Some("B")).unwrap();
+    assert_eq!(old_a.len(), 2, "{old_a:?}");
+    assert_eq!(old_b.len(), 2, "{old_b:?}");
+    let old_a_local = find_edge(&old_a, "cxx . demo.c/ g#", "local 0");
+    let old_b_local = find_edge(&old_b, "cxx . demo.c/ g#", "local 0");
+    assert_eq!(old_a_local.target_symbol_id, old_b_local.target_symbol_id);
+    assert_eq!(
+        relationship_source_key(&old, old_a_local.target_symbol_id).0,
+        "scip|demo.c|local 0",
+        "legacy fixture must use the old path-only shared key"
+    );
+    drop(old);
+
+    // New code incrementally publishes a generation from that legacy parent.
+    fs::write(
+        root.path().join("extra.c"),
+        "int extra(void) { return 1; }\n",
+    )
+    .unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let new_gen = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(new_gen, legacy_generation);
+    let new = Searcher::open(root.path(), idx.path()).unwrap();
+    let new_a = new.store().scip_relationships(Some("A")).unwrap();
+    let new_b = new.store().scip_relationships(Some("B")).unwrap();
+    assert_eq!(new_a.len(), 2, "{new_a:?}");
+    assert_eq!(new_b.len(), 2, "{new_b:?}");
+    let a_local = find_edge(&new_a, "cxx . demo.c/ g#", "local 0");
+    let b_local = find_edge(&new_b, "cxx . demo.c/ g#", "local 0");
+    assert_ne!(
+        a_local.target_symbol_id, b_local.target_symbol_id,
+        "new generation must rebuild independent local endpoint ids"
+    );
+    assert_eq!(
+        relationship_source_key(&new, a_local.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "A")
+    );
+    assert_eq!(
+        relationship_source_key(&new, b_local.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "B")
+    );
+    let a_ext = find_edge(&new_a, "cxx . demo.c/ g#", "cxx . external/ Missing#");
+    let b_ext = find_edge(&new_b, "cxx . demo.c/ g#", "cxx . external/ Missing#");
+    assert_eq!(a_ext.target_symbol_id, b_ext.target_symbol_id);
+    assert_eq!(a_local.source_symbol_id, b_local.source_symbol_id);
+    assert!(a_local.is_type_definition && !a_local.is_reference);
+    assert!(a_ext.is_reference && !a_ext.is_type_definition);
+    let old_key_left: i64 = new
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE scheme='scip' AND key='scip|demo.c|local 0'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        old_key_left, 0,
+        "legacy path-only key must not be inherited"
+    );
+    drop(new);
+    assert_eq!(
+        blake3::hash(&fs::read(&old_db).unwrap())
+            .to_hex()
+            .to_string(),
+        old_hash,
+        "legacy retained snapshot must not be rewritten"
+    );
+
+    // Single-origin replace re-imports A with the fixed code; B stays correct
+    // and the legacy retained snapshot remains byte-identical.
+    let report_replace = import("A");
+    assert_ne!(report_replace.generation, new_gen);
+    let replaced = Searcher::open(root.path(), idx.path()).unwrap();
+    let rep_a = replaced.store().scip_relationships(Some("A")).unwrap();
+    let rep_b = replaced.store().scip_relationships(Some("B")).unwrap();
+    assert_eq!(rep_a.len(), 2);
+    assert_eq!(rep_b.len(), 2);
+    let rep_a_local = find_edge(&rep_a, "cxx . demo.c/ g#", "local 0");
+    let rep_b_local = find_edge(&rep_b, "cxx . demo.c/ g#", "local 0");
+    assert_ne!(rep_a_local.target_symbol_id, rep_b_local.target_symbol_id);
+    assert_eq!(
+        relationship_source_key(&replaced, rep_a_local.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "A")
+    );
+    assert_eq!(
+        relationship_source_key(&replaced, rep_b_local.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "B")
+    );
+    assert_eq!(rep_a_local.source_symbol_id, rep_b_local.source_symbol_id);
+    drop(replaced);
+    assert_eq!(
+        blake3::hash(&fs::read(&old_db).unwrap())
+            .to_hex()
+            .to_string(),
+        old_hash,
+        "origin replace must not rewrite the legacy retained snapshot"
+    );
+    let old_again = Searcher::open_generation(root.path(), idx.path(), &legacy_generation).unwrap();
+    assert_eq!(
+        find_edge(
+            &old_again.store().scip_relationships(Some("A")).unwrap(),
+            "cxx . demo.c/ g#",
+            "local 0"
+        )
+        .target_symbol_id,
+        old_a_local.target_symbol_id
+    );
+    assert_eq!(
+        relationship_source_key(&old_again, old_a_local.target_symbol_id).0,
+        "scip|demo.c|local 0"
+    );
+}
+
+fn find_edge(rows: &[ScipRelationshipRow], source: &str, target: &str) -> ScipRelationshipRow {
+    rows.iter()
+        .find(|r| r.source_symbol == source && r.target_symbol == target)
+        .unwrap_or_else(|| panic!("missing edge {source} -> {target} in {rows:?}"))
+        .clone()
+}
+
 #[test]
 fn relationships_follow_l1_rebuild_inheritance_and_invalidation() {
     let root = tempfile::tempdir().unwrap();
