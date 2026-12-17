@@ -81,6 +81,31 @@ async fn get_raw(app: &axum::Router, uri: &str) -> (StatusCode, Vec<u8>, Option<
     (status, bytes, content_type)
 }
 
+async fn post_json_raw(app: &axum::Router, uri: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, bytes)
+}
+
+async fn post_json(app: &axum::Router, uri: &str, body: &Value) -> (StatusCode, Value) {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let (status, raw) = post_json_raw(app, uri, bytes).await;
+    let value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, value)
+}
+
 #[tokio::test]
 async fn stats_reports_the_snapshot() {
     let f = fixture(&[("a.c", "int f(void) { return 0; }\n")]);
@@ -3386,4 +3411,317 @@ async fn symbols_and_refs_paginate() {
     assert_eq!(s, StatusCode::OK);
     assert!(v["references"].is_array());
     assert!(v["complete"].is_boolean());
+}
+
+#[tokio::test]
+async fn context_batch_matches_file_and_xref_routes_with_utf16_and_typed_item_errors() {
+    let f = fixture(&[
+        (
+            "utf16.c",
+            "/* 😀 */ int alpha(void) { return 1; }\nint beta(void) { return alpha(); }\n",
+        ),
+        ("b.c", "int b(void) { return 2; }\n"),
+    ]);
+    let snap = f.snapshot.as_str();
+    let (s, file_get) = get(
+        &f.app,
+        &format!("/api/v1/file?path=utf16.c&start_line=0&end_line=2&snapshot_id={snap}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{file_get}");
+    // The emoji contributes 2 UTF-16 units; alpha starts at UTF-16 column 13.
+    let (s, xref_get) = get(
+        &f.app,
+        &format!("/api/v1/xref?path=utf16.c&line=0&character=13&origin=l1&snapshot_id={snap}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{xref_get}");
+    assert_eq!(xref_get["status"], "resolved");
+    assert_eq!(xref_get["targets"][0]["definition"]["start_character"], 13);
+
+    let body = serde_json::json!({
+        "snapshot_id": snap,
+        "items": [
+            {"kind": "file", "path": "utf16.c", "start_line": 0, "end_line": 2},
+            {"kind": "xref", "path": "utf16.c", "line": 0, "character": 13, "origin": "l1"},
+            {"kind": "file", "path": "missing.c"},
+            {"kind": "file", "path": "b.c", "start_line": 0, "end_line": 1},
+            {"kind": "xref", "path": "utf16.c", "line": 99, "character": 0},
+        ]
+    });
+    let (s, v) = post_json(&f.app, "/api/v1/context", &body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["snapshot_id"], snap);
+    assert_eq!(v["complete"], true);
+    assert_eq!(v["limit_status"]["hit"], false);
+    assert!(v["limit_status"]["kind"].is_null());
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item["index"], index as u64);
+        assert_eq!(
+            item["kind"],
+            if index == 1 || index == 4 {
+                "xref"
+            } else {
+                "file"
+            }
+        );
+    }
+    // Successful items are field-equal to the single-route responses.
+    assert_eq!(items[0]["ok"], true);
+    assert_eq!(items[0]["data"], file_get);
+    assert_eq!(items[0]["data"]["lines"][0], file_get["lines"][0]);
+    assert_eq!(items[1]["ok"], true);
+    assert_eq!(items[1]["data"], xref_get);
+    assert_eq!(
+        items[1]["data"]["targets"][0]["definition"]["start_character"],
+        13
+    );
+
+    // One failed item never becomes an empty success and does not stop others.
+    assert_eq!(items[2]["ok"], false);
+    assert_eq!(items[2]["error"]["code"], "not_found");
+    assert!(items[2].get("data").is_none());
+    assert_eq!(items[3]["ok"], true);
+    assert_eq!(items[3]["data"]["path"], "b.c");
+    assert_eq!(
+        items[3]["data"]["lines"],
+        serde_json::json!(["int b(void) { return 2; }"])
+    );
+    assert_eq!(items[4]["ok"], false);
+    assert_eq!(items[4]["error"]["code"], "bad_request");
+    assert!(items[4].get("data").is_none());
+
+    assert_eq!(v["work"]["items_requested"], 5);
+    assert_eq!(v["work"]["items_processed"], 5);
+    assert_eq!(v["work"]["successful_items"], 3);
+    assert_eq!(v["work"]["failed_items"], 2);
+    assert_eq!(v["work"]["file_items_ok"], 2);
+    assert_eq!(v["work"]["xref_items_ok"], 1);
+    assert!(v["work"]["file_bytes_read"].as_u64().unwrap() > 0);
+    assert!(v["response_bytes"].as_u64().unwrap() > 0);
+
+    // Request-level validation happens before any item read: missing snapshot,
+    // empty items, too many items, bad kind, malformed JSON and huge body.
+    let (s, err) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &serde_json::json!({"items": [{"kind": "file", "path": "b.c"}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "bad_request");
+    let (s, err) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &serde_json::json!({"snapshot_id": snap, "items": []}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "bad_request");
+    let too_many: Vec<Value> = (0..17)
+        .map(|_| serde_json::json!({"kind": "file", "path": "b.c"}))
+        .collect();
+    let (s, err) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &serde_json::json!({"snapshot_id": snap, "items": too_many}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "bad_request");
+    assert!(err["error"]
+        .as_str()
+        .unwrap()
+        .contains("no items were read"));
+    let (s, err) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &serde_json::json!({"snapshot_id": snap, "items": [{"kind": "search", "q": "alpha"}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "bad_request");
+    let (s, raw) = post_json_raw(&f.app, "/api/v1/context", b"{not json".to_vec()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let err: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(err["code"], "bad_request");
+    let huge_body = serde_json::to_vec(&serde_json::json!({
+        "snapshot_id": snap,
+        "items": [{"kind": "file", "path": "x".repeat(300 * 1024)}]
+    }))
+    .unwrap();
+    let (s, raw) = post_json_raw(&f.app, "/api/v1/context", huge_body).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    let err: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(err["code"], "request_too_large");
+    assert!(err["error"]
+        .as_str()
+        .unwrap()
+        .contains("no items were read"));
+
+    // Wrong snapshot pin is typed 409 and never reads the item.
+    let (s, err) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &serde_json::json!({
+            "snapshot_id": "gen-wrong",
+            "items": [{"kind": "file", "path": "b.c"}]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "snapshot_mismatch");
+}
+
+#[tokio::test]
+async fn context_batch_enforces_cumulative_work_and_output_limits() {
+    // ~2.2 MiB L0 text file: one small requested line still reads the whole
+    // file, so repeated items consume the cumulative work budget.
+    let work_line = "x".repeat(1000);
+    let work_file = format!("{}\n", vec![work_line.as_str(); 2200].join("\n"));
+    // 5000 lines x ~100 chars: one file-window result is ~500 KiB, so a few
+    // repeated items exceed the 2 MiB output budget while work stays small.
+    let huge_line = "y".repeat(100);
+    let huge_file = format!("{}\n", vec![huge_line.as_str(); 5000].join("\n"));
+    let f = fixture(&[("work.txt", &work_file), ("huge.txt", &huge_file)]);
+    let snap = f.snapshot.as_str();
+
+    let output_items: Vec<Value> = (0..5)
+        .map(|_| {
+            serde_json::json!({
+                "kind": "file", "path": "huge.txt", "start_line": 0, "end_line": 5000
+            })
+        })
+        .collect();
+    let (s, out) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &serde_json::json!({"snapshot_id": snap, "items": output_items}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", out["error"]);
+    assert_eq!(out["complete"], false);
+    assert_eq!(out["limit_status"]["hit"], true);
+    assert_eq!(out["limit_status"]["kind"], "response_bytes");
+    assert_eq!(out["limit_status"]["limit"], 2 * 1024 * 1024);
+    let items = out["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    let successes = items.iter().filter(|i| i["ok"] == true).count();
+    assert!((1..5).contains(&successes), "{items:?}");
+    let limit_errors: Vec<&Value> = items
+        .iter()
+        .filter(|i| i["ok"] == false && i["error"]["code"] == "batch_limit_exceeded")
+        .collect();
+    assert!(!limit_errors.is_empty());
+    assert_eq!(limit_errors[0]["error"]["limit"]["kind"], "response_bytes");
+    assert!(limit_errors[0]["error"]["limit"]["limit"]
+        .as_u64()
+        .is_some());
+    assert!(limit_errors[0]["error"]["limit"]["used"].as_u64().is_some());
+    assert!(out["partial_reason"]
+        .as_str()
+        .unwrap()
+        .contains("response_bytes"));
+
+    let work_items: Vec<Value> = (0..5)
+        .map(|_| {
+            serde_json::json!({
+                "kind": "file", "path": "work.txt", "start_line": 0, "end_line": 1
+            })
+        })
+        .collect();
+    let (s, work) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &serde_json::json!({"snapshot_id": snap, "items": work_items}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{work}");
+    assert_eq!(work["complete"], false);
+    assert_eq!(work["limit_status"]["hit"], true);
+    assert_eq!(work["limit_status"]["kind"], "request_work_bytes");
+    assert_eq!(work["limit_status"]["limit"], 8 * 1024 * 1024);
+    let work_list = work["items"].as_array().unwrap();
+    assert_eq!(work_list.len(), 5);
+    let work_successes = work_list.iter().filter(|i| i["ok"] == true).count();
+    assert!((1..5).contains(&work_successes), "{work_list:?}");
+    let first_limit = work_list
+        .iter()
+        .find(|i| i["ok"] == false && i["error"]["code"] == "batch_limit_exceeded")
+        .unwrap();
+    assert_eq!(first_limit["error"]["limit"]["kind"], "request_work_bytes");
+    let unprocessed = work_list
+        .iter()
+        .filter(|i| {
+            i["ok"] == false
+                && i["error"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not processed")
+        })
+        .count();
+    assert!(unprocessed >= 1, "{work_list:?}");
+    assert!(work["work"]["file_bytes_read"].as_u64().unwrap() <= 8 * 1024 * 1024);
+    assert!(work["work"]["items_processed"].as_u64().unwrap() < 5);
+}
+
+#[tokio::test]
+async fn context_batch_pin_does_not_cross_generations() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen_a = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    write(root.path(), "a.c", "int a(void) { return 2; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen_b = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(gen_a, gen_b);
+
+    let pool_b = SearcherPool::open(idx.path(), 2).unwrap();
+    let app_b = xref_server::router_with_workers(pool_b, None, 2, Vec::new());
+    let body = serde_json::json!({
+        "snapshot_id": gen_a,
+        "items": [{"kind": "file", "path": "a.c"}]
+    });
+    let (s, err) = post_json(&app_b, "/api/v1/context", &body).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["code"], "snapshot_mismatch");
+    let body_b = serde_json::json!({
+        "snapshot_id": gen_b,
+        "items": [{"kind": "file", "path": "a.c"}]
+    });
+    let (s, ok_b) = post_json(&app_b, "/api/v1/context", &body_b).await;
+    assert_eq!(s, StatusCode::OK, "{ok_b}");
+    assert_eq!(
+        ok_b["items"][0]["data"]["lines"],
+        serde_json::json!(["int a(void) { return 2; }", ""])
+    );
+
+    // A process explicitly serving retained generation A only accepts A.
+    let pool_a = SearcherPool::open_generation(idx.path(), &gen_a, 2).unwrap();
+    let app_a = xref_server::router_with_workers(pool_a, None, 2, Vec::new());
+    let body_a = serde_json::json!({
+        "snapshot_id": gen_a,
+        "items": [{"kind": "file", "path": "a.c"}]
+    });
+    let (s, ok_a) = post_json(&app_a, "/api/v1/context", &body_a).await;
+    assert_eq!(s, StatusCode::OK, "{ok_a}");
+    assert_eq!(
+        ok_a["items"][0]["data"]["lines"],
+        serde_json::json!(["int a(void) { return 1; }", ""])
+    );
+    let (s, err) = post_json(&app_a, "/api/v1/context", &body_b).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["code"], "snapshot_mismatch");
+    // B data was never read on A: no cross-generation mixing.
+    assert!(ok_a["snapshot_id"] == gen_a);
 }

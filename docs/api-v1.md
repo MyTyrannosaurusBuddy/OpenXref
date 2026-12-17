@@ -344,6 +344,50 @@ UI 契约：
   查看 refs。
 - 点击位置是声明时，导航使用 `definition`，不是点击的 occurrence。
 
+## 6.1 `POST /api/v1/context`
+
+最小 bounded Agent context 批量读取（只组合既有 file window 与 point xref）。
+
+请求体（JSON，强制显式 `snapshot_id`；未知字段/未知 `kind` 返回 400）：
+
+```json
+{
+  "snapshot_id": "gen-...",
+  "items": [
+    {"kind": "file", "path": "src/a.c", "start_line": 0, "end_line": 50},
+    {"kind": "xref", "path": "src/a.c", "line": 0, "character": 13, "origin": "l1"}
+  ]
+}
+```
+
+- `snapshot_id` 必须是当前 loaded snapshot，缺失/空串为 `400 bad_request`，
+  不匹配为 `409 snapshot_mismatch`（在任何 item 读取前拒绝，不跨代）。
+- `items` 长度必须为 `1..=16`；请求体上限 256 KiB，超限在解析/读取前返回
+  `413 request_too_large` 且不读取任何 item。JSON 非法同样在读取前 `400`。
+- 每个 item 复用单路由语义：`file` 与 `GET /api/v1/file` 同一窗口/行数上限
+  （默认 2000、硬上限 5000、空末页/反向范围语义一致）；`xref` 与
+  `GET /api/v1/xref` 共用 `point_xref_json`（0-based UTF-16、origin 过滤、
+  targets/ranges/evidence 一致）。没有提高单路由上限的批量参数。
+- 响应 `items[]` 与输入顺序/长度一致：成功项为
+  `{"index":0,"kind":"file","ok":true,"data":{...GET file/xref JSON...}}`；
+  失败项为 `{"index":1,"kind":"file","ok":false,"error":{"error":"...","code":"not_found"|"bad_request"|"internal"|...,"retryable":false}}`，
+  绝不把失败值成空 `lines`/空 `targets` 的成功项。单项失败不阻止后续项。
+- 累计预算：`MAX_CONTEXT_WORK_FILE_BYTES=8 MiB`（每个读取存在文件的 item 按
+  整文件内容长度计入 `work.file_bytes_read`）、`MAX_CONTEXT_RESPONSE_BYTES=2 MiB`
+  （item results 的 JSON 字节和 + envelope 预留）。达到预算时当前/后续 item
+  返回 `{"error":{"code":"batch_limit_exceeded","limit":{"kind":"response_bytes"|"request_work_bytes","limit":...,"used":...}}}`，
+  响应顶层 `complete=false`、`partial_reason` 非空，并给出机器可读：
+  `limit_status: {"hit":true,"kind":"...","limit":N,"used":M}`（未命中时
+  `hit=false` 且其余为 null）。
+- 顶层还包含 `schema_version=1`、`snapshot_id`、`response_bytes`、
+  `work:{items_requested,items_processed,successful_items,failed_items,
+  file_items_ok,xref_items_ok,file_bytes_read,budget:{items,request_bytes,
+  response_bytes,work_file_bytes}}`。`/api/v1/capabilities` 暴露对应 limits 与
+  `features.context_batch=true`。
+- 具名限制：请求体/item 数超限是请求级 4xx；累计 output/work 是 200 内可
+  机器识别的 `limit_status` + item typed error；不包含 search、refs、graph
+  或 MCP。
+
 ## 7. `GET /api/v1/symbols`
 
 请求：`name`（子串匹配，按精确名优先）、`role?`（`definition` /

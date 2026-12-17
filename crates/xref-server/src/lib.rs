@@ -22,7 +22,7 @@ use axum::{
     http::request::Parts,
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,14 @@ const MAX_REF_ITEM_BYTES: usize = 256 * 1024;
 /// check. Only identity/path larger than this can still require 413.
 const MAX_REF_ITEM_CONTENT_BYTES: usize = MAX_REF_ITEM_BYTES - 4 * 1024;
 const MAX_SPANS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Bounded Agent context batch limits (#42). Request-level limits are checked
+/// before any item read; cumulative work/output limits yield item-level typed
+/// `batch_limit_exceeded` errors plus top-level `limit_status`.
+const MAX_CONTEXT_ITEMS: usize = 16;
+const MAX_CONTEXT_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_CONTEXT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONTEXT_WORK_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const CONTEXT_ENVELOPE_RESERVE_BYTES: usize = 8 * 1024;
 
 fn json_size(value: &Value) -> usize {
     serde_json::to_vec(value)
@@ -254,6 +262,7 @@ pub fn router_with_workers(
         .route("/api/v1/include", get(v1_include))
         .route("/api/v1/xref/spans", get(v1_xref_spans))
         .route("/api/v1/xref", get(v1_xref))
+        .route("/api/v1/context", post(v1_context))
         .route("/api/v1/symbols", get(v1_symbols))
         .route("/api/v1/files", get(v1_files))
         .route("/api/v1/refs", get(v1_refs))
@@ -269,7 +278,7 @@ pub fn router_with_workers(
         api = api.layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list(valid_origins))
-                .allow_methods([axum::http::Method::GET]),
+                .allow_methods([axum::http::Method::GET, axum::http::Method::POST]),
         );
     }
     match static_dir {
@@ -567,23 +576,31 @@ async fn v1_file(
 
 fn v1_file_in(searcher: &Searcher, p: V1File) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    file_window_json(searcher, &p.path, p.start_line, p.end_line).map(Json)
+}
+
+/// Shared bounded file-window read used by GET /file and POST /context.
+fn file_window_json(
+    searcher: &Searcher,
+    path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<Value, ApiError> {
     let meta = searcher
         .store()
-        .file_by_path(&p.path)?
-        .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
-    let bytes = searcher.read_file(&p.path)?;
+        .file_by_path(path)?
+        .ok_or_else(|| ApiError::not_found(format!("file not found: {path}")))?;
+    let bytes = searcher.read_file(path)?;
     let content = String::from_utf8_lossy(&bytes);
     let all: Vec<&str> = content.split('\n').collect();
-    let start = p.start_line.unwrap_or(0);
+    let start = start_line.unwrap_or(0);
     if start > all.len() {
         return Err(ApiError::bad_request(format!(
             "invalid line range: start={start}, total={}",
             all.len()
         )));
     }
-    let end = p
-        .end_line
-        .unwrap_or_else(|| start.saturating_add(DEFAULT_FILE_LINES));
+    let end = end_line.unwrap_or_else(|| start.saturating_add(DEFAULT_FILE_LINES));
     if end < start {
         return Err(ApiError::bad_request(format!(
             "invalid line range: start={start}, end={end}, total={}",
@@ -592,16 +609,16 @@ fn v1_file_in(searcher: &Searcher, p: V1File) -> Result<Json<Value>, ApiError> {
     }
     let want_end = end.min(start.saturating_add(MAX_FILE_LINES)).min(all.len());
     let lines: Vec<&str> = all[start..want_end].to_vec();
-    Ok(Json(json!({
+    Ok(json!({
         "snapshot_id": searcher.snapshot_id(),
-        "path": p.path,
+        "path": path,
         "lang": meta.lang,
         "encoding": "utf-8-lossy",
         "start_line": start,
         "end_line": want_end,
         "total_lines": all.len(),
         "lines": lines,
-    })))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1114,15 +1131,297 @@ pub fn point_xref_json(
     }))
 }
 
+fn point_xref_api_error(error: PointXrefError) -> ApiError {
+    match error {
+        PointXrefError::NotFound(message) => ApiError::not_found(message),
+        PointXrefError::BadRequest(message) => ApiError::bad_request(message),
+        PointXrefError::Internal(error) => ApiError::from(error),
+    }
+}
+
 fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     point_xref_json(searcher, &p.path, p.line, p.character, p.origin.as_deref())
         .map(Json)
-        .map_err(|error| match error {
-            PointXrefError::NotFound(message) => ApiError::not_found(message),
-            PointXrefError::BadRequest(message) => ApiError::bad_request(message),
-            PointXrefError::Internal(error) => ApiError::from(error),
+        .map_err(point_xref_api_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V1ContextRequest {
+    snapshot_id: String,
+    items: Vec<ContextItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ContextItem {
+    File {
+        path: String,
+        #[serde(default)]
+        start_line: Option<usize>,
+        #[serde(default)]
+        end_line: Option<usize>,
+    },
+    Xref {
+        path: String,
+        line: u32,
+        character: u32,
+        #[serde(default)]
+        origin: Option<String>,
+    },
+}
+
+fn context_error_item(index: usize, kind: &str, error: &ApiError) -> Value {
+    json!({
+        "index": index,
+        "kind": kind,
+        "ok": false,
+        "error": {
+            "error": error.message,
+            "code": error.code,
+            "retryable": error.status == StatusCode::SERVICE_UNAVAILABLE,
+        },
+    })
+}
+
+fn context_limit_item(
+    index: usize,
+    kind: &str,
+    message: &str,
+    limit_kind: &str,
+    limit: u64,
+    used: u64,
+) -> Value {
+    json!({
+        "index": index,
+        "kind": kind,
+        "ok": false,
+        "error": {
+            "error": message,
+            "code": "batch_limit_exceeded",
+            "retryable": false,
+            "limit": { "kind": limit_kind, "limit": limit, "used": used },
+        },
+    })
+}
+
+async fn v1_context(
+    State(st): State<Shared>,
+    request: axum::extract::Request,
+) -> Result<Json<Value>, ApiError> {
+    // Validate body size before parsing/reading anything. Reading at most
+    // limit+1 bytes guarantees a huge entity cannot be buffered unbounded.
+    let body = axum::body::to_bytes(request.into_body(), MAX_CONTEXT_REQUEST_BYTES + 1)
+        .await
+        .map_err(|_| {
+            ApiError::request_too_large(format!(
+                "context request body exceeds {} bytes; no items were read",
+                MAX_CONTEXT_REQUEST_BYTES
+            ))
+        })?;
+    if body.len() > MAX_CONTEXT_REQUEST_BYTES {
+        return Err(ApiError::request_too_large(format!(
+            "context request body exceeds {} bytes; no items were read",
+            MAX_CONTEXT_REQUEST_BYTES
+        )));
+    }
+    let p: V1ContextRequest = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_request(format!("invalid context JSON body: {error}")))?;
+    if p.snapshot_id.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/context and must be non-empty".into(),
+        ));
+    }
+    if p.items.is_empty() {
+        return Err(ApiError::bad_request(
+            "context items must contain at least 1 item".into(),
+        ));
+    }
+    if p.items.len() > MAX_CONTEXT_ITEMS {
+        return Err(ApiError::bad_request(format!(
+            "context items count {} exceeds maximum {}; no items were read",
+            p.items.len(),
+            MAX_CONTEXT_ITEMS
+        )));
+    }
+    run(&st, move |s| v1_context_in(s, p)).await
+}
+
+fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, Some(&p.snapshot_id))?;
+    let requested = p.items.len();
+    let mut results: Vec<Value> = Vec::with_capacity(requested);
+    let mut items_processed = 0usize;
+    let mut successful_items = 0usize;
+    let mut failed_items = 0usize;
+    let mut file_ok = 0usize;
+    let mut xref_ok = 0usize;
+    let mut used_work: u64 = 0;
+    let mut used_output: usize = 0;
+    let mut limit_hit = false;
+    let mut limit_kind: Option<&'static str> = None;
+    let mut limit_limit: u64 = 0;
+    let mut limit_used: u64 = 0;
+
+    for (index, item) in p.items.iter().enumerate() {
+        let kind = match item {
+            ContextItem::File { .. } => "file",
+            ContextItem::Xref { .. } => "xref",
+        };
+        if limit_hit {
+            results.push(context_limit_item(
+                index,
+                kind,
+                "not processed: context batch limit was reached at an earlier item",
+                limit_kind.unwrap_or("unknown"),
+                limit_limit,
+                limit_used,
+            ));
+            continue;
+        }
+        let path = match item {
+            ContextItem::File { path, .. } => path.as_str(),
+            ContextItem::Xref { path, .. } => path.as_str(),
+        };
+        let meta = searcher.store().file_by_path(path)?;
+        let file_size = meta.as_ref().map(|m| m.content_length);
+        if let Some(size) = file_size {
+            if used_work.saturating_add(size) > MAX_CONTEXT_WORK_FILE_BYTES {
+                limit_hit = true;
+                limit_kind = Some("request_work_bytes");
+                limit_limit = MAX_CONTEXT_WORK_FILE_BYTES;
+                limit_used = used_work;
+                results.push(context_limit_item(
+                    index,
+                    kind,
+                    "cumulative file-bytes work budget exceeded before reading this item",
+                    "request_work_bytes",
+                    MAX_CONTEXT_WORK_FILE_BYTES,
+                    used_work,
+                ));
+                continue;
+            }
+        }
+        items_processed += 1;
+        let outcome = match item {
+            ContextItem::File {
+                path,
+                start_line,
+                end_line,
+            } => file_window_json(searcher, path, *start_line, *end_line),
+            ContextItem::Xref {
+                path,
+                line,
+                character,
+                origin,
+            } => point_xref_json(searcher, path, *line, *character, origin.as_deref())
+                .map_err(point_xref_api_error),
+        };
+        // Every route read of an existing file consumes its whole-file work
+        // budget, even when the item later fails validation (e.g. bad line).
+        if let Some(size) = file_size {
+            used_work = used_work.saturating_add(size);
+        }
+        match outcome {
+            Ok(data) => {
+                let item_value = json!({
+                    "index": index,
+                    "kind": kind,
+                    "ok": true,
+                    "data": data,
+                });
+                let item_size = json_size(&item_value);
+                if used_output
+                    .saturating_add(item_size)
+                    .saturating_add(CONTEXT_ENVELOPE_RESERVE_BYTES)
+                    > MAX_CONTEXT_RESPONSE_BYTES
+                {
+                    limit_hit = true;
+                    limit_kind = Some("response_bytes");
+                    limit_limit = MAX_CONTEXT_RESPONSE_BYTES as u64;
+                    limit_used = used_output as u64;
+                    results.push(context_limit_item(
+                        index,
+                        kind,
+                        "cumulative output byte budget would be exceeded by this item",
+                        "response_bytes",
+                        MAX_CONTEXT_RESPONSE_BYTES as u64,
+                        used_output as u64,
+                    ));
+                    continue;
+                }
+                used_output = used_output.saturating_add(item_size);
+                successful_items += 1;
+                if kind == "file" {
+                    file_ok += 1;
+                } else {
+                    xref_ok += 1;
+                }
+                results.push(item_value);
+            }
+            Err(error) => {
+                let item_value = context_error_item(index, kind, &error);
+                used_output = used_output.saturating_add(json_size(&item_value));
+                failed_items += 1;
+                results.push(item_value);
+            }
+        }
+    }
+
+    let limit_status = if limit_hit {
+        json!({
+            "hit": true,
+            "kind": limit_kind.unwrap_or("unknown"),
+            "limit": limit_limit,
+            "used": limit_used,
         })
+    } else {
+        json!({ "hit": false, "kind": null, "limit": null, "used": null })
+    };
+    let response = json!({
+        "schema_version": 1,
+        "snapshot_id": searcher.snapshot_id(),
+        "items": results,
+        "complete": !limit_hit,
+        "partial_reason": if limit_hit {
+            json!(format!(
+                "context batch limit reached: {} (used {}, limit {})",
+                limit_kind.unwrap_or("unknown"),
+                limit_used,
+                limit_limit
+            ))
+        } else {
+            Value::Null
+        },
+        "limit_status": limit_status,
+        "response_bytes": used_output,
+        "work": {
+            "items_requested": requested,
+            "items_processed": items_processed,
+            "successful_items": successful_items,
+            "failed_items": failed_items,
+            "file_items_ok": file_ok,
+            "xref_items_ok": xref_ok,
+            "file_bytes_read": used_work,
+            "budget": {
+                "items": MAX_CONTEXT_ITEMS,
+                "request_bytes": MAX_CONTEXT_REQUEST_BYTES,
+                "response_bytes": MAX_CONTEXT_RESPONSE_BYTES,
+                "work_file_bytes": MAX_CONTEXT_WORK_FILE_BYTES,
+            },
+        },
+    });
+    // Defensive final boundary check (the reserve above keeps normal batches
+    // below this; a violation is a server-side invariant failure, never a
+    // silently oversized success).
+    if json_size(&response) > MAX_CONTEXT_RESPONSE_BYTES {
+        return Err(ApiError::too_large(format!(
+            "context batch response exceeds {} bytes",
+            MAX_CONTEXT_RESPONSE_BYTES
+        )));
+    }
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]
@@ -1550,6 +1849,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/include",
             "/api/v1/xref",
             "/api/v1/xref/spans",
+            "/api/v1/context",
             "/api/v1/symbols",
             "/api/v1/files",
             "/api/v1/refs",
@@ -1565,6 +1865,10 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "symbols_limit_max": 500,
             "files_limit_max": 500,
             "spans_max": MAX_SPANS,
+            "context_items_max": MAX_CONTEXT_ITEMS,
+            "context_request_bytes_max": MAX_CONTEXT_REQUEST_BYTES,
+            "context_response_bytes_max": MAX_CONTEXT_RESPONSE_BYTES,
+            "context_work_file_bytes_max": MAX_CONTEXT_WORK_FILE_BYTES,
         },
         "features": {
             "full_text": true,
@@ -1577,6 +1881,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "snapshot_catalog": true,
             "file_outline": true,
             "refs_keyset_cursor": true,
+            "context_batch": true,
             "cors": st.cors_enabled,
         },
         "languages": xref_index::language_capabilities(),
@@ -1930,6 +2235,13 @@ impl ApiError {
         Self {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             code: "response_too_large",
+            message,
+        }
+    }
+    fn request_too_large(message: String) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "request_too_large",
             message,
         }
     }

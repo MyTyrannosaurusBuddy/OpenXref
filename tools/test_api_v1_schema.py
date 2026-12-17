@@ -77,6 +77,16 @@ class ApiSchemaTest(unittest.TestCase):
             "".join(f"int m{i}(void) {{ return needle; }}\n" for i in range(205)),
             encoding="utf-8",
         )
+        (cls.corpus / "utf16.c").write_text(
+            "/* 😀 */ int alpha(void) { return 1; }\n"
+            "int beta(void) { return alpha(); }\n",
+            encoding="utf-8",
+        )
+        (cls.corpus / "huge.txt").write_text(
+            "".join("z" * 100 + "\n" for _ in range(5000)),
+            encoding="utf-8",
+        )
+        cls.request_count = 0
         cls.index = root / "index"
         subprocess.run(
             [str(BINARY), "index", str(cls.corpus), "-o", str(cls.index)],
@@ -132,23 +142,42 @@ class ApiSchemaTest(unittest.TestCase):
             cls.tmp.cleanup()
 
     @classmethod
-    def get(cls, path: str) -> tuple[int, dict, object]:
-        url = f"http://127.0.0.1:{cls.port}{path}"
+    def _request(
+        cls, url: str, data: bytes | None = None, method: str = "GET"
+    ) -> tuple[int, dict, object]:
+        cls.request_count += 1
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(url, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=10) as response:
                 body = response.read()
-                headers = dict(response.headers.items())
+                response_headers = dict(response.headers.items())
                 status = response.status
         except urllib.error.HTTPError as error:
             body = error.read()
-            headers = dict(error.headers.items())
+            response_headers = dict(error.headers.items())
             status = error.code
         content_type = next(
-            (value for key, value in headers.items() if key.lower() == "content-type"), ""
+            (
+                value
+                for key, value in response_headers.items()
+                if key.lower() == "content-type"
+            ),
+            "",
         )
         if not content_type.startswith("application/json"):
-            raise AssertionError(f"{path}: expected application/json, got {content_type!r}")
-        return status, headers, json.loads(body)
+            raise AssertionError(f"{url}: expected application/json, got {content_type!r}")
+        return status, response_headers, json.loads(body)
+
+    @classmethod
+    def get(cls, path: str) -> tuple[int, dict, object]:
+        url = f"http://127.0.0.1:{cls.port}{path}"
+        return cls._request(url)
+
+    @classmethod
+    def post(cls, path: str, payload: object) -> tuple[int, dict, object]:
+        url = f"http://127.0.0.1:{cls.port}{path}"
+        return cls._request(url, json.dumps(payload).encode("utf-8"), "POST")
 
     def test_openapi_slice_and_schema_refs(self) -> None:
         spec = yaml.safe_load(OPENAPI.read_text(encoding="utf-8"))
@@ -325,6 +354,190 @@ class ApiSchemaTest(unittest.TestCase):
         status, _headers, missing = self.get("/api/v1/xref/spans?path=missing.c")
         self.assertEqual(status, 404)
         validate("error", missing)
+
+    def test_context_batch_real_http_parity_utf16_errors_limits_and_round_trips(self) -> None:
+        snap = urllib.parse.quote(self.snapshot)
+        before = self.request_count
+        status, _headers, file_get = self.get(
+            f"/api/v1/file?path=utf16.c&start_line=0&end_line=2&snapshot_id={snap}"
+        )
+        self.assertEqual(status, 200)
+        status, _headers, xref_get = self.get(
+            f"/api/v1/xref?path=utf16.c&line=0&character=13&origin=l1&snapshot_id={snap}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(xref_get["targets"][0]["definition"]["start_character"], 13)
+        single_round_trips = self.request_count - before
+        self.assertEqual(single_round_trips, 2)
+
+        before = self.request_count
+        status, _headers, batch = self.post(
+            "/api/v1/context",
+            {
+                "snapshot_id": self.snapshot,
+                "items": [
+                    {"kind": "file", "path": "utf16.c", "start_line": 0, "end_line": 2},
+                    {
+                        "kind": "xref",
+                        "path": "utf16.c",
+                        "line": 0,
+                        "character": 13,
+                        "origin": "l1",
+                    },
+                    {"kind": "file", "path": "missing.c"},
+                ],
+            },
+        )
+        batch_round_trips = self.request_count - before
+        self.assertEqual(batch_round_trips, 1)
+        print(
+            f"context batch round trips: {single_round_trips} GET -> {batch_round_trips} POST "
+            "(mixed file+xref, UTF-16)"
+        )
+        self.assertEqual(status, 200, batch)
+        self.assertTrue(batch["complete"])
+        self.assertFalse(batch["limit_status"]["hit"])
+        self.assertEqual(batch["snapshot_id"], self.snapshot)
+        self.assertEqual(len(batch["items"]), 3)
+        self.assertEqual(batch["items"][0]["ok"], True)
+        self.assertEqual(batch["items"][0]["data"], file_get)
+        self.assertEqual(batch["items"][1]["ok"], True)
+        self.assertEqual(batch["items"][1]["data"], xref_get)
+        self.assertEqual(batch["items"][2]["ok"], False)
+        self.assertEqual(batch["items"][2]["error"]["code"], "not_found")
+        self.assertNotIn("data", batch["items"][2])
+        self.assertEqual(batch["work"]["successful_items"], 2)
+        self.assertEqual(batch["work"]["failed_items"], 1)
+
+        status, _headers, mismatch = self.post(
+            "/api/v1/context",
+            {
+                "snapshot_id": "gen-stale",
+                "items": [{"kind": "file", "path": "utf16.c"}],
+            },
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(mismatch["code"], "snapshot_mismatch")
+        too_many = [{"kind": "file", "path": "a.c"} for _ in range(17)]
+        status, _headers, over = self.post(
+            "/api/v1/context",
+            {"snapshot_id": self.snapshot, "items": too_many},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(over["code"], "bad_request")
+        huge_items = [
+            {"kind": "file", "path": "huge.txt", "start_line": 0, "end_line": 5000}
+            for _ in range(5)
+        ]
+        status, _headers, limited = self.post(
+            "/api/v1/context",
+            {"snapshot_id": self.snapshot, "items": huge_items},
+        )
+        self.assertEqual(status, 200, limited)
+        self.assertFalse(limited["complete"])
+        self.assertTrue(limited["limit_status"]["hit"])
+        self.assertEqual(limited["limit_status"]["kind"], "response_bytes")
+        self.assertTrue(
+            any(
+                item["ok"] is False and item["error"]["code"] == "batch_limit_exceeded"
+                for item in limited["items"]
+            )
+        )
+
+    def test_context_batch_real_http_does_not_cross_generations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            (corpus / "a.c").write_text("int a(void) { return 1; }\n", encoding="utf-8")
+            index = root / "index"
+            subprocess.run(
+                [str(BINARY), "index", str(corpus), "-o", str(index)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            gen_a = (index / "CURRENT").read_text().strip()
+            (corpus / "a.c").write_text("int a(void) { return 2; }\n", encoding="utf-8")
+            subprocess.run(
+                [str(BINARY), "index", str(corpus), "-o", str(index)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            gen_b = (index / "CURRENT").read_text().strip()
+            self.assertNotEqual(gen_a, gen_b)
+            port = free_port()
+            server = subprocess.Popen(
+                [
+                    str(BINARY),
+                    "serve",
+                    "-i",
+                    str(index),
+                    "-r",
+                    str(corpus),
+                    "-p",
+                    str(port),
+                    "--bind",
+                    "127.0.0.1",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    try:
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/api/v1/health", timeout=1
+                        ) as response:
+                            if response.status == 200:
+                                break
+                    except OSError:
+                        time.sleep(0.05)
+                else:
+                    raise RuntimeError("temporary server did not become healthy")
+
+                def post(payload: dict) -> tuple[int, object]:
+                    request = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/v1/context",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(request, timeout=10) as response:
+                            return response.status, json.loads(response.read())
+                    except urllib.error.HTTPError as error:
+                        return error.code, json.loads(error.read())
+
+                status, stale = post(
+                    {
+                        "snapshot_id": gen_a,
+                        "items": [{"kind": "file", "path": "a.c"}],
+                    }
+                )
+                self.assertEqual(status, 409, stale)
+                self.assertEqual(stale["code"], "snapshot_mismatch")
+                status, current = post(
+                    {
+                        "snapshot_id": gen_b,
+                        "items": [{"kind": "file", "path": "a.c"}],
+                    }
+                )
+                self.assertEqual(status, 200, current)
+                self.assertEqual(current["snapshot_id"], gen_b)
+                self.assertEqual(
+                    current["items"][0]["data"]["lines"],
+                    ["int a(void) { return 2; }", ""],
+                )
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
 
     def test_deliberately_mismatched_payload_fails_validation(self) -> None:
         status, _headers, payload = self.get("/api/v1/search?q=helper")
