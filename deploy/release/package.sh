@@ -69,7 +69,7 @@ if ! build_info="$("$bin" build-info 2>/dev/null)"; then
     exit 1
 fi
 export OPENXREF_BUILD_INFO="$build_info"
-"$py" - "$root" "$version" "$os_label" "$bin" <<'PY'
+"$py" - "$root" "$version" "$os_label" <<'PY'
 import hashlib
 import json
 import os
@@ -80,7 +80,12 @@ from pathlib import Path
 root = Path(sys.argv[1])
 version = sys.argv[2]
 platform = sys.argv[3]
-binary_path = Path(sys.argv[4]).resolve()
+binaries = [path for path in (root / "xref", root / "xref.exe") if path.is_file()]
+if len(binaries) != 1:
+    raise SystemExit(
+        f"expected exactly one packaged binary xref or xref.exe in {root}, found {[p.name for p in binaries]}"
+    )
+binary_path = binaries[0]
 fields = {}
 for line in os.environ["OPENXREF_BUILD_INFO"].splitlines():
     if ":" in line:
