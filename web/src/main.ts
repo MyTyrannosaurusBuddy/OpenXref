@@ -536,6 +536,11 @@ let currentTotalLines = 0
 let viewEpoch = 0
 /** Bumped for every symbol/include/refs intent; stale detail responses are dropped. */
 let detailEpoch = 0
+/** Search result batch token. Unlike viewEpoch, starting a file open does NOT
+ * invalidate the still-visible current result batch: rows remain interactive
+ * so the latest navigation intent (same batch B after slow A) can win.
+ * A new search or leaving the results view bumps this token. */
+let resultBatch = 0
 type SpanState = 'unavailable' | 'partial' | 'complete'
 /** Complete blocks undecorated clicks; partial keeps the fallback. */
 let spanState: SpanState = 'unavailable'
@@ -718,6 +723,7 @@ view.dom.addEventListener('click', (event) => {
 // ---------------------------------------------------------------------------
 
 function show(which: 'welcome' | 'results' | 'editor') {
+  if (which !== 'results') resultBatch += 1
   welcomeEl.hidden = which !== 'welcome'
   resultsEl.hidden = which !== 'results'
   editorEl.hidden = which !== 'editor'
@@ -750,6 +756,7 @@ async function runSearch(
   searchOffset = 0
   searchShown = 0
   resultFocusIndex = 0
+  resultBatch += 1
   searchPending = null
   searchInput.value = query
   if (record) recordState({ q: query, mode }, 'push')
@@ -795,7 +802,7 @@ function isCurrentResultRow(row: HTMLButtonElement): boolean {
     row.isConnected &&
     resultsEl.contains(row) &&
     !resultsEl.hidden &&
-    row.dataset.resultEpoch === String(viewEpoch)
+    row.dataset.resultBatch === String(resultBatch)
   )
 }
 
@@ -804,7 +811,7 @@ function registerResultRow(
   label: string,
   action: () => unknown,
 ) {
-  row.dataset.resultEpoch = String(viewEpoch)
+  row.dataset.resultBatch = String(resultBatch)
   row.setAttribute('aria-label', label)
   row.onclick = () => {
     if (!isCurrentResultRow(row)) return

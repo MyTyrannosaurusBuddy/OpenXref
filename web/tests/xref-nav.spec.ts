@@ -2399,6 +2399,138 @@ test('a history link above the new EOF is clamped in place', async ({ page }) =>
   expect(new URL(page.url()).searchParams.get('line')).toBe('10')
 })
 
+test('slow A file open does not invalidate same-batch B (mouse and keyboard)', async ({
+  page,
+}) => {
+  let releaseA!: () => void
+  let releaseB!: () => void
+  const gateA = new Promise<void>((resolve) => {
+    releaseA = resolve
+  })
+  const gateB = new Promise<void>((resolve) => {
+    releaseB = resolve
+  })
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits: [
+          hit('src/systemcalls.c', 3, 4, '    panic("x");'),
+          hit('src/two.c', 1, 5, 'void fast(void) { }'),
+        ],
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: 2,
+        scanned_files: 2,
+        full_scan: false,
+      },
+    })
+  })
+  let blockedA = false
+  let blockedB = false
+  await page.route('**/api/v1/file**', async (route) => {
+    const path = new URL(route.request().url()).searchParams.get('path')
+    if (path === 'src/systemcalls.c' && !blockedA) {
+      blockedA = true
+      await gateA
+    } else if (path === 'src/two.c' && !blockedB) {
+      blockedB = true
+      await gateB
+    }
+    await route.fallback()
+  })
+
+  await openApp(page)
+  await page.locator('#search').fill('race')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+
+  // Mouse: start slow A, then click B while A is still pending. B's request
+  // must be issued; B completes first and late-arriving A must not overwrite.
+  const requestA = page.waitForRequest(
+    (request) =>
+      request.url().includes('/api/v1/file?') &&
+      request.url().includes('path=src%2Fsystemcalls.c'),
+  )
+  await page.locator('.hit').nth(0).click()
+  await requestA
+  const requestB = page.waitForRequest(
+    (request) =>
+      request.url().includes('/api/v1/file?') &&
+      request.url().includes('path=src%2Ftwo.c'),
+  )
+  await page.locator('.hit').nth(1).click()
+  await requestB
+  releaseB()
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get('path'))
+    .toBe('src/two.c')
+  releaseA()
+  await page.waitForTimeout(350)
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/two.c')
+
+  // Keyboard: reload search, open A with Enter, move to still-visible B with
+  // ArrowDown and open B. Let A finish first (stale) while B is still pending;
+  // B's result must commit and A must not overwrite it.
+  blockedA = false
+  blockedB = false
+  let releaseA2!: () => void
+  let releaseB2!: () => void
+  const gateA2 = new Promise<void>((resolve) => {
+    releaseA2 = resolve
+  })
+  const gateB2 = new Promise<void>((resolve) => {
+    releaseB2 = resolve
+  })
+  await page.unroute('**/api/v1/file**')
+  await page.route('**/api/v1/file**', async (route) => {
+    const path = new URL(route.request().url()).searchParams.get('path')
+    if (path === 'src/systemcalls.c' && !blockedA) {
+      blockedA = true
+      await gateA2
+    } else if (path === 'src/two.c' && !blockedB) {
+      blockedB = true
+      await gateB2
+    }
+    await route.fallback()
+  })
+  await page.locator('#search').fill('race')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await page.locator('#search').focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').nth(0)).toBeFocused()
+  const requestA2 = page.waitForRequest(
+    (request) =>
+      request.url().includes('/api/v1/file?') &&
+      request.url().includes('path=src%2Fsystemcalls.c'),
+  )
+  await page.keyboard.press('Enter')
+  await requestA2
+  // A is still pending and its results are still visible; ArrowDown/Enter
+  // must accept the same batch's B and issue its navigation.
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').nth(1)).toBeFocused()
+  const requestB2 = page.waitForRequest(
+    (request) =>
+      request.url().includes('/api/v1/file?') &&
+      request.url().includes('path=src%2Ftwo.c'),
+  )
+  await page.keyboard.press('Enter')
+  await requestB2
+  releaseA2()
+  await page.waitForTimeout(200)
+  releaseB2()
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get('path'))
+    .toBe('src/two.c')
+})
+
 test('keyboard moves through displayed results, returns to search, and opens a point', async ({
   page,
 }) => {
