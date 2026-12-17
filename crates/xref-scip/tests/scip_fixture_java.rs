@@ -24,7 +24,10 @@ fn facts_for_docs() -> Vec<ScipDocumentFacts> {
         .iter()
         .map(|doc| {
             let source = std::fs::read_to_string(format!("{FIXTURE_ROOT}/{}", doc.relative_path))
-                .unwrap_or_else(|e| panic!("read source {}: {e}", doc.relative_path));
+                .unwrap_or_else(|e| panic!("read source {}: {e}", doc.relative_path))
+                // Windows Git checkouts may convert LF to CRLF; the committed
+                // SCIP byte offsets/source manifest use canonical LF bytes.
+                .replace("\r\n", "\n");
             document_facts(doc, &source, &doc.relative_path).unwrap()
         })
         .collect()
