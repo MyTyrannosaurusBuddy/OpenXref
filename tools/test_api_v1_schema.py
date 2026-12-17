@@ -409,6 +409,44 @@ class ApiSchemaTest(unittest.TestCase):
         self.assertEqual(batch["work"]["successful_items"], 2)
         self.assertEqual(batch["work"]["failed_items"], 1)
 
+        # Real cross-file declaration/definition xref: work must charge the
+        # input file plus the cross-file a.h/a.c source reads, not just input.
+        caller_line = "int caller(void) { return helper() + missing_name; }"
+        helper_char = caller_line.index("helper") + 1
+        status, _headers, cross_get = self.get(
+            f"/api/v1/xref?path=a.c&line=2&character={helper_char}&snapshot_id={snap}"
+        )
+        self.assertEqual(status, 200, cross_get)
+        location_paths = {
+            loc["path"] for loc in cross_get["targets"][0]["locations"]
+        }
+        self.assertEqual(location_paths, {"a.h", "a.c"})
+        status, _headers, cross = self.post(
+            "/api/v1/context",
+            {
+                "snapshot_id": self.snapshot,
+                "items": [
+                    {
+                        "kind": "xref",
+                        "path": "a.c",
+                        "line": 2,
+                        "character": helper_char,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(status, 200, cross)
+        self.assertTrue(cross["complete"])
+        self.assertEqual(cross["items"][0]["data"], cross_get)
+        expected_work = (
+            (self.corpus / "a.c").stat().st_size
+            + (self.corpus / "a.h").stat().st_size
+        )
+        self.assertEqual(cross["work"]["file_bytes_read"], expected_work)
+        self.assertGreater(
+            expected_work, (self.corpus / "a.c").stat().st_size
+        )
+
         status, _headers, mismatch = self.post(
             "/api/v1/context",
             {

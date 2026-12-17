@@ -372,13 +372,21 @@ UI 契约：
   `{"index":0,"kind":"file","ok":true,"data":{...GET file/xref JSON...}}`；
   失败项为 `{"index":1,"kind":"file","ok":false,"error":{"error":"...","code":"not_found"|"bad_request"|"internal"|...,"retryable":false}}`，
   绝不把失败值成空 `lines`/空 `targets` 的成功项。单项失败不阻止后续项。
-- 累计预算：`MAX_CONTEXT_WORK_FILE_BYTES=8 MiB`（每个读取存在文件的 item 按
-  整文件内容长度计入 `work.file_bytes_read`）、`MAX_CONTEXT_RESPONSE_BYTES=2 MiB`
-  （item results 的 JSON 字节和 + envelope 预留）。达到预算时当前/后续 item
-  返回 `{"error":{"code":"batch_limit_exceeded","limit":{"kind":"response_bytes"|"request_work_bytes","limit":...,"used":...}}}`，
-  响应顶层 `complete=false`、`partial_reason` 非空，并给出机器可读：
-  `limit_status: {"hit":true,"kind":"...","limit":N,"used":M}`（未命中时
-  `hit=false` 且其余为 null）。
+- 累计预算：`MAX_CONTEXT_WORK_FILE_BYTES=8 MiB` 是整批**实际源码文件读取**
+  的统一预算：`file` item 读取目标文件，`xref` item 读取输入文件以及解析
+  跨文件 `location`/`definition` 坐标所需的每个目标文件，全部在真正
+  `read_file` 之前按整文件长度检查同一批次余量，读取成功后按实际读取字节数
+  计入 `work.file_bytes_read`。缓存口径：每个 item 独立一个按路径的缓存；
+  `xref` item 的输入文件预置在该 item 缓存中，同一 item 内同一路径只实际
+  读取/计费一次（缓存命中不计费），不同 item 重新读取并分别计费。预算不足时
+  该 item 在读取前拒绝（此前该 item 已实际读取的字节仍计入 `file_bytes_read`
+  和 `limit.used`），不返回部分 `data`，后续 item 按序返回 `not processed` 的
+  `batch_limit_exceeded`。`MAX_CONTEXT_RESPONSE_BYTES=2 MiB`（item results 的
+  JSON 字节和 + envelope 预留）达到预算时同样以 typed `batch_limit_exceeded`
+  收尾。响应顶层 `complete=false`、`partial_reason` 非空，并给出机器可读：
+  `limit_status: {"hit":true,"kind":"response_bytes"|"request_work_bytes","limit":N,"used":M}`
+  （未命中时 `hit=false` 且其余为 null）。`work.file_bytes_read` 只统计实际
+  完成的源码读取字节，不把因预算不足而拒绝的读取或缓存命中计入。
 - 顶层还包含 `schema_version=1`、`snapshot_id`、`response_bytes`、
   `work:{items_requested,items_processed,successful_items,failed_items,
   file_items_ok,xref_items_ok,file_bytes_read,budget:{items,request_bytes,

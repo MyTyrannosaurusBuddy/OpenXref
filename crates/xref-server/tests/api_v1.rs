@@ -3669,6 +3669,124 @@ async fn context_batch_enforces_cumulative_work_and_output_limits() {
 }
 
 #[tokio::test]
+async fn context_batch_charges_cross_file_xref_reads_to_work_budget() {
+    let a_h = "void foo(void);\n";
+    let a_c = "#include \"a.h\"\nvoid foo(void) { }\n";
+    let b_c = "#include \"a.h\"\nvoid caller(void) { foo(); }\n";
+    let f = fixture(&[("a.h", a_h), ("a.c", a_c), ("b.c", b_c)]);
+    let line = "void caller(void) { foo(); }";
+    let character = line.find("foo").unwrap() as u32 + 1;
+    let snap = f.snapshot.as_str();
+
+    // Single-route parity for a real cross-file declaration + definition.
+    let (s, single_get) = get(
+        &f.app,
+        &format!("/api/v1/xref?path=b.c&line=1&character={character}&snapshot_id={snap}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{single_get}");
+    assert_eq!(single_get["status"], "resolved");
+    let locations = single_get["targets"][0]["locations"].as_array().unwrap();
+    assert!(
+        locations.iter().any(|l| l["path"] == "a.h"),
+        "expected cross-file declaration in a.h: {single_get}"
+    );
+    assert!(
+        locations.iter().any(|l| l["path"] == "a.c"),
+        "expected cross-file definition in a.c: {single_get}"
+    );
+
+    let body = serde_json::json!({
+        "snapshot_id": snap,
+        "items": [
+            {"kind": "xref", "path": "b.c", "line": 1, "character": character},
+            {"kind": "file", "path": "b.c", "start_line": 0, "end_line": 1}
+        ]
+    });
+    let (s, v) = post_json(&f.app, "/api/v1/context", &body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["complete"], true);
+    assert_eq!(v["items"][0]["data"], single_get);
+    // xref item reads its input file plus both cross-file coordinate files;
+    // the following file item re-reads b.c in its own item cache.
+    let expected = (a_h.len() + a_c.len() + b_c.len() + b_c.len()) as u64;
+    assert_eq!(v["work"]["file_bytes_read"], expected);
+    assert!(
+        expected > (b_c.len() * 2) as u64,
+        "cross-file reads must contribute beyond input files"
+    );
+}
+
+#[tokio::test]
+async fn context_batch_rejects_cross_file_xref_read_before_exceeding_work_budget() {
+    // ~300 KB cross-file declaration and definition; b.c input is tiny. Each
+    // xref item reads b.c + a.h + a.c through its own cache. After 13 items
+    // the shared batch budget is nearly exhausted, so the 14th item must be
+    // refused when it tries to read a cross-file coordinate file (not only
+    // when reading its tiny input file).
+    let pad = "x".repeat(300_000);
+    let a_h = format!("/* {pad} */\nvoid bigfoo(void);\n");
+    let a_c = format!("#include \"a.h\"\n/* {pad} */\nvoid bigfoo(void) {{ }}\n");
+    let b_c = "#include \"a.h\"\nvoid caller(void) { bigfoo(); }\n";
+    let f = fixture(&[("a.h", a_h.as_str()), ("a.c", a_c.as_str()), ("b.c", b_c)]);
+    let line = "void caller(void) { bigfoo(); }";
+    let character = line.find("bigfoo").unwrap() as u32 + 1;
+    let snap = f.snapshot.as_str();
+    let items: Vec<Value> = (0..16)
+        .map(|_| {
+            serde_json::json!({
+                "kind": "xref", "path": "b.c", "line": 1, "character": character
+            })
+        })
+        .collect();
+    let (s, v) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &serde_json::json!({"snapshot_id": snap, "items": items}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["complete"], false);
+    assert_eq!(v["limit_status"]["hit"], true);
+    assert_eq!(v["limit_status"]["kind"], "request_work_bytes");
+    assert_eq!(v["limit_status"]["limit"], 8 * 1024 * 1024);
+    let listed = v["items"].as_array().unwrap();
+    assert_eq!(listed.len(), 16);
+    for (index, item) in listed.iter().enumerate() {
+        assert_eq!(item["index"], index as u64);
+    }
+    let first_limit_index = listed
+        .iter()
+        .position(|i| i["ok"] == false)
+        .expect("budget must trigger");
+    // Earlier items succeeded; the triggering item is an xref item whose tiny
+    // input file fit, so the refusal happened at a cross-file read. All later
+    // items stay ordered and are explicitly not processed.
+    assert!(first_limit_index > 0, "{v}");
+    let limit_items: Vec<&Value> = listed[first_limit_index..].iter().collect();
+    assert!(limit_items.iter().all(|i| i["ok"] == false
+        && i["error"]["code"] == "batch_limit_exceeded"
+        && i["error"]["limit"]["kind"] == "request_work_bytes"));
+    assert!(limit_items[0]["error"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("source-file read"));
+    assert!(limit_items[1..].iter().all(|i| i["error"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not processed")));
+    let used = v["work"]["file_bytes_read"].as_u64().unwrap();
+    assert!(used <= 8 * 1024 * 1024, "{used}");
+    assert!(
+        used > 7 * 1024 * 1024,
+        "cross-file reads must consume work: {used}"
+    );
+    assert_eq!(v["limit_status"]["used"], used);
+    // If only input files were charged, 16 tiny b.c reads would be ~1 KiB.
+    assert!(used > b_c.len() as u64 * 100);
+}
+
+#[tokio::test]
 async fn context_batch_pin_does_not_cross_generations() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

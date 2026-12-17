@@ -36,6 +36,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher, SearcherPool,
 };
+use xref_index::store::FileMeta;
 use xref_search::parse_query;
 
 /// Current-semantics confidence. Import-time `exact` is audit evidence, not
@@ -89,6 +90,90 @@ fn json_size(value: &Value) -> usize {
     serde_json::to_vec(value)
         .map(|bytes| bytes.len())
         .unwrap_or(usize::MAX)
+}
+
+/// Shared actual-read accounting for one `/api/v1/context` batch. Every
+/// source file read (input file + cross-file target/definition coordinate
+/// reads) is charged against the same budget before `read_file` runs.
+#[derive(Debug, Default)]
+struct ContextWorkBudget {
+    used: u64,
+}
+
+impl ContextWorkBudget {
+    fn check_before_read(&self, size: u64) -> Result<(), u64> {
+        if self.used.saturating_add(size) > MAX_CONTEXT_WORK_FILE_BYTES {
+            Err(self.used)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn charge_after_read(&mut self, actual_bytes: u64) {
+        self.used = self.used.saturating_add(actual_bytes);
+    }
+}
+
+enum SourceReadError {
+    Point(PointXrefError),
+    WorkLimit(u64),
+}
+
+impl From<PointXrefError> for SourceReadError {
+    fn from(error: PointXrefError) -> Self {
+        SourceReadError::Point(error)
+    }
+}
+
+impl From<anyhow::Error> for SourceReadError {
+    fn from(error: anyhow::Error) -> Self {
+        SourceReadError::Point(PointXrefError::from(error))
+    }
+}
+
+fn read_file_with_budget(
+    searcher: &Searcher,
+    path: &str,
+    budget: Option<&mut ContextWorkBudget>,
+) -> Result<(FileMeta, Vec<u8>), SourceReadError> {
+    let meta = searcher
+        .store()
+        .file_by_path(path)
+        .map_err(|error| SourceReadError::Point(PointXrefError::from(error)))?
+        .ok_or_else(|| {
+            SourceReadError::Point(PointXrefError::NotFound(format!("file not found: {path}")))
+        })?;
+    if let Some(budget) = budget.as_ref() {
+        budget
+            .check_before_read(meta.content_length)
+            .map_err(SourceReadError::WorkLimit)?;
+    }
+    let bytes = searcher
+        .read_file(path)
+        .map_err(|error| SourceReadError::Point(PointXrefError::from(error)))?;
+    if let Some(budget) = budget {
+        budget.charge_after_read(bytes.len() as u64);
+    }
+    Ok((meta, bytes))
+}
+
+/// Read file text through a per-item cache. A cache miss charges the captured
+/// file length against the batch budget before the actual read; a cache hit
+/// does not perform or charge a read.
+fn file_text_budgeted<'a>(
+    searcher: &Searcher,
+    cache: &'a mut HashMap<String, String>,
+    path: &str,
+    budget: Option<&mut ContextWorkBudget>,
+) -> Result<&'a str, SourceReadError> {
+    if !cache.contains_key(path) {
+        let (_meta, bytes) = read_file_with_budget(searcher, path, budget)?;
+        cache.insert(
+            path.to_string(),
+            String::from_utf8_lossy(&bytes).into_owned(),
+        );
+    }
+    Ok(cache.get(path).unwrap())
 }
 
 /// Remove one JSON array field and replace it with `[]`, returning its items.
@@ -344,20 +429,14 @@ fn check_snapshot(searcher: &Searcher, snapshot_id: Option<&str>) -> Result<(), 
     Ok(())
 }
 
-/// File content from the snapshot, cached per request.
+/// File content from the snapshot, cached per request (single-route callers
+/// use no batch work budget).
 fn file_text<'a>(
     searcher: &Searcher,
     cache: &'a mut HashMap<String, String>,
     path: &str,
 ) -> Result<&'a str, ApiError> {
-    if !cache.contains_key(path) {
-        let bytes = searcher.read_file(path)?;
-        cache.insert(
-            path.to_string(),
-            String::from_utf8_lossy(&bytes).into_owned(),
-        );
-    }
-    Ok(cache.get(path).unwrap())
+    file_text_budgeted(searcher, cache, path, None).map_err(source_read_api_error)
 }
 
 // ---------------------------------------------------------------------------
@@ -586,26 +665,42 @@ fn file_window_json(
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> Result<Value, ApiError> {
-    let meta = searcher
-        .store()
-        .file_by_path(path)?
-        .ok_or_else(|| ApiError::not_found(format!("file not found: {path}")))?;
-    let bytes = searcher.read_file(path)?;
+    file_window_json_budgeted(searcher, path, start_line, end_line, None)
+        .map_err(source_read_api_error)
+}
+
+fn source_read_api_error(error: SourceReadError) -> ApiError {
+    match error {
+        SourceReadError::Point(error) => point_xref_api_error(error),
+        SourceReadError::WorkLimit(_) => {
+            ApiError::internal("context work budget used outside a context batch".into())
+        }
+    }
+}
+
+fn file_window_json_budgeted(
+    searcher: &Searcher,
+    path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    budget: Option<&mut ContextWorkBudget>,
+) -> Result<Value, SourceReadError> {
+    let (meta, bytes) = read_file_with_budget(searcher, path, budget)?;
     let content = String::from_utf8_lossy(&bytes);
     let all: Vec<&str> = content.split('\n').collect();
     let start = start_line.unwrap_or(0);
     if start > all.len() {
-        return Err(ApiError::bad_request(format!(
+        return Err(SourceReadError::Point(PointXrefError::BadRequest(format!(
             "invalid line range: start={start}, total={}",
             all.len()
-        )));
+        ))));
     }
     let end = end_line.unwrap_or_else(|| start.saturating_add(DEFAULT_FILE_LINES));
     if end < start {
-        return Err(ApiError::bad_request(format!(
+        return Err(SourceReadError::Point(PointXrefError::BadRequest(format!(
             "invalid line range: start={start}, end={end}, total={}",
             all.len()
-        )));
+        ))));
     }
     let want_end = end.min(start.saturating_add(MAX_FILE_LINES)).min(all.len());
     let lines: Vec<&str> = all[start..want_end].to_vec();
@@ -1030,30 +1125,57 @@ pub fn point_xref_json(
     character: u32,
     origin: Option<&str>,
 ) -> std::result::Result<Value, PointXrefError> {
-    let meta = searcher
-        .store()
-        .file_by_path(path)?
-        .ok_or_else(|| PointXrefError::NotFound(format!("file not found: {path}")))?;
-    let content = String::from_utf8_lossy(&searcher.read_file(path)?).into_owned();
-    let lines: Vec<&str> = content.split('\n').collect();
-    if line as usize >= lines.len() {
-        return Err(PointXrefError::BadRequest(format!(
-            "line {line} is out of range ({} lines)",
-            lines.len()
-        )));
-    }
-    let line_text = lines[line as usize].trim_end_matches('\r');
-    let byte_col = utf16_to_byte_col(line_text, character);
+    point_xref_json_budgeted(searcher, path, line, character, origin, None).map_err(|error| {
+        match error {
+            SourceReadError::Point(error) => error,
+            SourceReadError::WorkLimit(_) => PointXrefError::Internal(anyhow::anyhow!(
+                "context work budget used outside a context batch"
+            )),
+        }
+    })
+}
+
+fn point_xref_json_budgeted(
+    searcher: &Searcher,
+    path: &str,
+    line: u32,
+    character: u32,
+    origin: Option<&str>,
+    mut budget: Option<&mut ContextWorkBudget>,
+) -> std::result::Result<Value, SourceReadError> {
+    let (meta, bytes) = read_file_with_budget(searcher, path, budget.as_deref_mut())?;
+    // Per-item cache: the input file is cached by the read above, and each
+    // distinct cross-file target/definition path is read (and charged) once
+    // per item. Cache hits neither re-read nor re-charge work. Separate items
+    // keep separate caches.
+    let mut cache: HashMap<String, String> = HashMap::new();
+    cache.insert(
+        path.to_string(),
+        String::from_utf8_lossy(&bytes).into_owned(),
+    );
+    let byte_col = {
+        let content = cache.get(path).expect("input file content cached");
+        let lines: Vec<&str> = content.split('\n').collect();
+        if line as usize >= lines.len() {
+            return Err(PointXrefError::BadRequest(format!(
+                "line {line} is out of range ({} lines)",
+                lines.len()
+            ))
+            .into());
+        }
+        let line_text = lines[line as usize].trim_end_matches('\r');
+        utf16_to_byte_col(line_text, character)
+    };
 
     let x = searcher
         .store()
         .xref_at_with_origin(meta.id, line + 1, byte_col, origin)?;
-    let mut cache: HashMap<String, String> = HashMap::new();
     let mut targets: Vec<Value> = Vec::new();
     for t in &x.targets {
         let location = match &t.location {
             Some(l) => {
-                let text = file_text(searcher, &mut cache, &l.path)?;
+                let text =
+                    file_text_budgeted(searcher, &mut cache, &l.path, budget.as_deref_mut())?;
                 let (sl, sc) = byte_to_utf16_position(text, l.start_byte as usize);
                 let (el, ec) = byte_to_utf16_position(text, l.end_byte as usize);
                 Some(json!({
@@ -1077,7 +1199,8 @@ pub fn point_xref_json(
                 .store()
                 .locations_for_symbol_in_origins(t.symbol_id, Some(&evidence_origins))?
             {
-                let text = file_text(searcher, &mut cache, &l.path)?;
+                let text =
+                    file_text_budgeted(searcher, &mut cache, &l.path, budget.as_deref_mut())?;
                 let (sl, sc) = byte_to_utf16_position(text, l.start_byte as usize);
                 let (el, ec) = byte_to_utf16_position(text, l.end_byte as usize);
                 let value = json!({
@@ -1257,7 +1380,7 @@ fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>
     let mut failed_items = 0usize;
     let mut file_ok = 0usize;
     let mut xref_ok = 0usize;
-    let mut used_work: u64 = 0;
+    let mut work_budget = ContextWorkBudget::default();
     let mut used_output: usize = 0;
     let mut limit_hit = false;
     let mut limit_kind: Option<&'static str> = None;
@@ -1280,49 +1403,36 @@ fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>
             ));
             continue;
         }
-        let path = match item {
-            ContextItem::File { path, .. } => path.as_str(),
-            ContextItem::Xref { path, .. } => path.as_str(),
-        };
-        let meta = searcher.store().file_by_path(path)?;
-        let file_size = meta.as_ref().map(|m| m.content_length);
-        if let Some(size) = file_size {
-            if used_work.saturating_add(size) > MAX_CONTEXT_WORK_FILE_BYTES {
-                limit_hit = true;
-                limit_kind = Some("request_work_bytes");
-                limit_limit = MAX_CONTEXT_WORK_FILE_BYTES;
-                limit_used = used_work;
-                results.push(context_limit_item(
-                    index,
-                    kind,
-                    "cumulative file-bytes work budget exceeded before reading this item",
-                    "request_work_bytes",
-                    MAX_CONTEXT_WORK_FILE_BYTES,
-                    used_work,
-                ));
-                continue;
-            }
-        }
         items_processed += 1;
+        // Every actual source-file content read for this item (input file and
+        // cross-file target/definition coordinate reads) goes through the one
+        // shared batch budget before `read_file` runs.
         let outcome = match item {
             ContextItem::File {
                 path,
                 start_line,
                 end_line,
-            } => file_window_json(searcher, path, *start_line, *end_line),
+            } => file_window_json_budgeted(
+                searcher,
+                path,
+                *start_line,
+                *end_line,
+                Some(&mut work_budget),
+            ),
             ContextItem::Xref {
                 path,
                 line,
                 character,
                 origin,
-            } => point_xref_json(searcher, path, *line, *character, origin.as_deref())
-                .map_err(point_xref_api_error),
+            } => point_xref_json_budgeted(
+                searcher,
+                path,
+                *line,
+                *character,
+                origin.as_deref(),
+                Some(&mut work_budget),
+            ),
         };
-        // Every route read of an existing file consumes its whole-file work
-        // budget, even when the item later fails validation (e.g. bad line).
-        if let Some(size) = file_size {
-            used_work = used_work.saturating_add(size);
-        }
         match outcome {
             Ok(data) => {
                 let item_value = json!({
@@ -1360,7 +1470,24 @@ fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>
                 }
                 results.push(item_value);
             }
-            Err(error) => {
+            Err(SourceReadError::WorkLimit(used)) => {
+                limit_hit = true;
+                limit_kind = Some("request_work_bytes");
+                limit_limit = MAX_CONTEXT_WORK_FILE_BYTES;
+                limit_used = used;
+                let item_value = context_limit_item(
+                    index,
+                    kind,
+                    "cumulative actual source-file read work budget exceeded before reading a required file",
+                    "request_work_bytes",
+                    MAX_CONTEXT_WORK_FILE_BYTES,
+                    used,
+                );
+                used_output = used_output.saturating_add(json_size(&item_value));
+                results.push(item_value);
+            }
+            Err(SourceReadError::Point(error)) => {
+                let error = point_xref_api_error(error);
                 let item_value = context_error_item(index, kind, &error);
                 used_output = used_output.saturating_add(json_size(&item_value));
                 failed_items += 1;
@@ -1403,7 +1530,7 @@ fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>
             "failed_items": failed_items,
             "file_items_ok": file_ok,
             "xref_items_ok": xref_ok,
-            "file_bytes_read": used_work,
+            "file_bytes_read": work_budget.used,
             "budget": {
                 "items": MAX_CONTEXT_ITEMS,
                 "request_bytes": MAX_CONTEXT_REQUEST_BYTES,
