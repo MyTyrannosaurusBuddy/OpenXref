@@ -412,6 +412,49 @@ pub struct ScipOccurrenceFacts {
     pub role: OccurrenceRole,
 }
 
+/// Typed relation evidence derived strictly from SCIP relationship flags.
+/// An empty list means the producer supplied no flag evidence (producer gap);
+/// names are never used to infer an edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScipRelationKind {
+    Implementation,
+    TypeDefinition,
+    Definition,
+    Reference,
+}
+
+impl ScipRelationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScipRelationKind::Implementation => "implementation",
+            ScipRelationKind::TypeDefinition => "type_definition",
+            ScipRelationKind::Definition => "definition",
+            ScipRelationKind::Reference => "reference",
+        }
+    }
+}
+
+/// Raw `SymbolInformation.relationships` entry with flags and typed evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScipRelationshipFacts {
+    /// Source symbol carrying the relationship in `Document.symbols`.
+    pub source_symbol: String,
+    /// Relationship endpoint symbol.
+    pub target_symbol: String,
+    pub is_reference: bool,
+    pub is_implementation: bool,
+    pub is_type_definition: bool,
+    pub is_definition: bool,
+    /// Only flag-backed typed relations; empty when all flags are false.
+    pub typed_relations: Vec<ScipRelationKind>,
+}
+
+impl ScipRelationshipFacts {
+    pub fn has_flag_evidence(&self) -> bool {
+        !self.typed_relations.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ScipDocumentFacts {
     pub path: String,
@@ -419,6 +462,7 @@ pub struct ScipDocumentFacts {
     pub encoding_defaulted: bool,
     pub occurrences: Vec<ScipOccurrenceFacts>,
     pub symbols: Vec<ScipSymbolFacts>,
+    pub relationships: Vec<ScipRelationshipFacts>,
 }
 
 /// Convert one SCIP document into byte-ranged L2 facts.
@@ -472,6 +516,7 @@ pub fn document_facts(
     }
     // Symbols listed by the document without an occurrence (metadata such as
     // imported symbols) are kept as placeholders, never dropped.
+    let mut relationships = Vec::new();
     for info in &doc.symbols {
         if info.symbol.is_empty() {
             continue;
@@ -480,6 +525,35 @@ pub fn document_facts(
         symbols
             .entry(key)
             .or_insert_with(|| symbol_facts(&info.symbol, document_path));
+        for rel in &info.relationships {
+            if rel.symbol.is_empty() {
+                continue;
+            }
+            // Record typed relations only from explicit SCIP flags. Never
+            // infer an edge from symbol names or declarations.
+            let mut typed_relations = Vec::new();
+            if rel.is_implementation {
+                typed_relations.push(ScipRelationKind::Implementation);
+            }
+            if rel.is_type_definition {
+                typed_relations.push(ScipRelationKind::TypeDefinition);
+            }
+            if rel.is_definition {
+                typed_relations.push(ScipRelationKind::Definition);
+            }
+            if rel.is_reference {
+                typed_relations.push(ScipRelationKind::Reference);
+            }
+            relationships.push(ScipRelationshipFacts {
+                source_symbol: info.symbol.clone(),
+                target_symbol: rel.symbol.clone(),
+                is_reference: rel.is_reference,
+                is_implementation: rel.is_implementation,
+                is_type_definition: rel.is_type_definition,
+                is_definition: rel.is_definition,
+                typed_relations,
+            });
+        }
     }
     Ok(ScipDocumentFacts {
         path: document_path.to_string(),
@@ -487,6 +561,7 @@ pub fn document_facts(
         encoding_defaulted: defaulted,
         occurrences,
         symbols: symbols.into_values().collect(),
+        relationships,
     })
 }
 
@@ -1003,6 +1078,54 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(occurrence_range(&mixed).unwrap().start_line, 0);
+    }
+
+    #[test]
+    fn relationship_flags_map_to_typed_evidence_without_name_inference() {
+        use scip::types::Relationship;
+        let doc = Document {
+            relative_path: "A.java".into(),
+            symbols: vec![SymbolInformation {
+                symbol: "scip-java maven . . demo/A#foo().".into(),
+                relationships: vec![
+                    Relationship {
+                        symbol: "scip-java maven . . demo/B#foo().".into(),
+                        is_implementation: true,
+                        is_reference: true,
+                        ..Default::default()
+                    },
+                    // Same simple name but no flags: producer gap, never infer
+                    // an edge from the matching name.
+                    Relationship {
+                        symbol: "scip-java maven . . other/B#foo().".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let facts = document_facts(&doc, "", "A.java").unwrap();
+        assert_eq!(facts.relationships.len(), 2);
+        let flagged = &facts.relationships[0];
+        assert_eq!(flagged.source_symbol, "scip-java maven . . demo/A#foo().");
+        assert_eq!(flagged.target_symbol, "scip-java maven . . demo/B#foo().");
+        assert!(flagged.is_implementation);
+        assert!(flagged.is_reference);
+        assert!(!flagged.is_type_definition);
+        assert!(!flagged.is_definition);
+        assert_eq!(
+            flagged.typed_relations,
+            vec![
+                ScipRelationKind::Implementation,
+                ScipRelationKind::Reference
+            ]
+        );
+        assert!(flagged.has_flag_evidence());
+        let gap = &facts.relationships[1];
+        assert_eq!(gap.target_symbol, "scip-java maven . . other/B#foo().");
+        assert!(gap.typed_relations.is_empty());
+        assert!(!gap.has_flag_evidence());
     }
 
     #[test]

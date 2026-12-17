@@ -203,14 +203,15 @@ the SCIP index was built from different bytes
 scip-java/Java/Kotlin、宏展开后的类型语义、生成源码、external symbols 和
 多 architecture；这些仍是后续切片。
 
-## 真实 scip-java Java 验证（2026-12-16）
+## 真实 scip-java Java 验证（2026-12-16，2026-12-17 扩展关系证据）
 
-新增固定 fixture `tools/scip-fixture-java/`：5 个 Java 文档，覆盖 package/class、
+固定 fixture `tools/scip-fixture-java/` 现有 8 个 Java 文档，覆盖 package/class、
 `MathUtil.add` 两个重载、跨文件调用、`Animal.sound`/`Dog.sound` override 定义、
-泛型类 `Box<T>` 的构造与 `get()`。命令和 golden truth 见
-`tools/scip-fixture-java/README.md`。
+`Speaker` interface、`Cat implements Speaker`/`Cat.speak` override、同 simple name
+但无关的 `other.Animal`/`sound()` 负例，以及泛型类 `Box<T>` 的构造与 `get()`。
+命令和 golden truth 见 `tools/scip-fixture-java/README.md`。
 
-环境与 producer：
+环境与 producer（固定版本，实际产物已提交）：
 
 - `scip-java 0.14.2` release（fat jar
   sha256 `4b587aef590add1c36d12c0df916c03475eec126b4023b7aac84bec8b4887891`）
@@ -220,23 +221,21 @@ scip-java/Java/Kotlin、宏展开后的类型语义、生成源码、external sy
   （`8c58e069af784b178347849f9b0e127781d9070210201ac6617947ace4f895be`）。
 - Temurin JDK `21.0.13.1` Linux x64，在 fixture 根目录直接 `javac` 全部
   `src/**/*.java`，再执行 `scip-java aggregate`；没有 Maven/Gradle 自动探测。
-- staging：`/tmp/scip-java-stage`。
-- producer 输出：`index.scip` 5862 bytes
-  sha256 `e201986ea8e1a2738b5ecdd02209b8a1c49c62203904f0e84615fd7603e86f5f`；
-  `index.scip.source.json` 787 bytes
-  sha256 `12c7c58d3784cb534e76fb3ceec3c356f7dec0eb1d486d00fca5e746384e287c`。
-  5 个文档 BLAKE3 全部匹配。
+  staging：`/tmp/scip-java-stage`。
+- producer 输出：`index.scip` 7478 bytes
+  sha256 `6bb02d0de53acb9dc94011b57564584cca1bac487f2d99630c5ff52b7281668b`；
+  `index.scip.source.json` 1074 bytes
+  sha256 `5bef1dda6e3ad2c4744d7478400da55c79a4bede23c683fcf1b3647948a83817`
+  （revision `fixture-java-20261217`，8 个文档 BLAKE3 全部匹配）。
 
-严格导入输出：
+严格导入与 golden（`verify-committed.sh` 实跑，8/8）：
 
 ```text
-generation: gen-1797407656158
-documents:  5 (covered 5, skipped 0)
-source:     fixture-java-20261216 (manifest default, matched 5, mismatched 0, unverified 0)
+generation: ...
+documents:  8 (covered 8, skipped 0)
+source:     fixture-java-20261217 (manifest default, matched 8, mismatched 0, unverified 0)
 external:   0
 ```
-
-CLI / HTTP golden：
 
 | 查询（1-based） | 结果 |
 |---|---|
@@ -245,6 +244,9 @@ CLI / HTTP golden：
 | `src/demo/Main.java:8:28` `dog.sound` | resolved → `src/demo/Animal.java:4:28` `sound` |
 | `src/demo/Main.java:10:28` `box.get` | resolved → `src/demo/Box.java:10:14` `get` |
 | `src/demo/Dog.java:5:19` | resolved → `method sound` at `src/demo/Dog.java:5:19` |
+| `src/demo/Speaker.java:4:12` | resolved → `method speak` at `src/demo/Speaker.java:4:12` |
+| `src/demo/Cat.java:5:19` | resolved → `method speak` at `src/demo/Cat.java:5:19` |
+| `src/other/Animal.java:4:19` | resolved → `method sound` at `src/other/Animal.java:4:19` |
 | `Main.java:7:16` `dog` | resolved local symbol，refs 在 Main.java:8 与 11 |
 
 HTTP `/api/v1/xref` 对两个重载分别返回 `MathUtil.java:3/7`（0-based）目标；
@@ -257,8 +259,36 @@ Error: source manifest fingerprint mismatch for src/demo/Main.java:
 the SCIP index was built from different bytes
 ```
 
-未覆盖：generated/external symbols、多 build context；relationship/
-override 边未导入，`Dog.sound` 仅验证为独立 method 定义，不宣称 override 关系边。
+### 原始 relationship 证据（#41 最小切片）
+
+`crates/xref-scip` 现在解析 `SymbolInformation.relationships` 到
+`ScipDocumentFacts.relationships`，只按显式 flags 产生 `typed_relations`；所有
+flags 为 false 时 `typed_relations=[]` 且 `has_flag_evidence()==false`，明确作为
+producer 缺口，绝不按 symbol name 推断边。未改 store schema、未加图 API。
+
+`crates/xref-scip/tests/scip_fixture_java.rs` 直接读取已提交真实 `index.scip`
+核对 6 条关系（完整 package-qualified 端点与 flags）：
+
+| 源端点 | 目标端点 | raw flags | typed evidence |
+|---|---|---|---|
+| `demo/Cat#` | `demo/Speaker#` | `is_implementation=true` | `implementation` |
+| `demo/Cat#speak().` | `demo/Speaker#speak().` | `is_implementation=true, is_reference=true` | `implementation`, `reference` |
+| `demo/Speaker#speak().` | `demo/Cat#speak().` | `is_implementation=true, is_reference=true` | `implementation`, `reference` |
+| `demo/Dog#` | `demo/Animal#` | `is_implementation=true` | `implementation` |
+| `demo/Dog#sound().` | `demo/Animal#sound().` | `is_implementation=true, is_reference=true` | `implementation`, `reference` |
+| `demo/Animal#sound().` | `demo/Dog#sound().` | `is_implementation=true, is_reference=true` | `implementation`, `reference` |
+
+源位置由原始 definition/reference occurrence 的 byte/line/col 精确断言：
+`Speaker#` `Speaker.java:3:18..25` bytes `32..39`、`Speaker#speak()` `4:12..17`
+bytes `53..58`；`Cat#` `Cat.java:3:14..17` bytes `28..31`、`Cat#speak()`
+`5:19..24` bytes `85..90`；`other/Animal#` `3:14..20` bytes `29..35`、
+`other/Animal#sound()` `4:19..24` bytes `56..61`（1-based line/col）。同名不相关类
+`other/Animal.java` 的关系列表为空，且无任何关系端点包含 `other/Animal#`，证明
+producer 端点和 typed evidence 不靠 simple name 串连。
+
+未覆盖：generated/external symbols、多 build context；relationship 尚未写入
+store/图 API（本切片只做 producer 真实证据和 `xref-scip` 观测），不宣称支持
+calls/动态分派、全部 override/interface 方向惯例或全量 producer。
 
 ## 真实 scip-java Kotlin 验证（2026-12-16）
 

@@ -6655,6 +6655,7 @@ mod tests {
                 container: None,
                 document: None,
             }],
+            relationships: vec![],
         };
         s.apply_scip_document(fid, "ctx-b", "exact", &facts)
             .unwrap();
@@ -6851,6 +6852,7 @@ mod tests {
                 container: None,
                 document: Some("a.c".into()),
             }],
+            relationships: vec![],
         };
         s.apply_scip_document(fid, "scip:test", "heuristic", &facts)
             .unwrap();

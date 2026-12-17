@@ -24,7 +24,7 @@ if [ ! -x "$xref" ]; then
   echo "missing xref binary: $xref (set XREF_BIN)" >&2
   exit 1
 fi
-expected_scip_sha="e201986ea8e1a2738b5ecdd02209b8a1c49c62203904f0e84615fd7603e86f5f"
+expected_scip_sha="6bb02d0de53acb9dc94011b57564584cca1bac487f2d99630c5ff52b7281668b"
 actual_scip_sha="$(sha256sum "$root/index.scip" | awk '{print $1}')"
 if [ "$actual_scip_sha" != "$expected_scip_sha" ]; then
   echo "index.scip sha256 mismatch: $actual_scip_sha != $expected_scip_sha" >&2
@@ -43,8 +43,9 @@ cp -a "$root/src" "$stage/"
 "$xref" index "$stage" -o "$work/index" >/dev/null
 "$xref" import-scip "$root/index.scip" -i "$work/index" \
   --origin "scip-java@0.14.2+jdk21.0.13" --trusted-indexer --strict >"$work/import.txt"
-grep -q "documents:  5 (covered 5, skipped 0)" "$work/import.txt"
-grep -q "matched 5, mismatched 0, unverified 0" "$work/import.txt"
+grep -q "documents:  8 (covered 8, skipped 0)" "$work/import.txt"
+grep -q "fixture-java-20261217" "$work/import.txt"
+grep -q "matched 8, mismatched 0, unverified 0" "$work/import.txt"
 
 probe() {
   local file="$1" line="$2" col="$3" expected="$4"
@@ -60,6 +61,9 @@ probe "src/demo/Main.java" 5 28 "target: method add at src/demo/MathUtil.java:4:
 probe "src/demo/Main.java" 6 30 "target: method add at src/demo/MathUtil.java:8:23"
 probe "src/demo/Main.java" 8 28 "target: method sound at src/demo/Animal.java:4:28"
 probe "src/demo/Main.java" 10 28 "target: method get at src/demo/Box.java:10:14"
+probe "src/demo/Speaker.java" 4 12 "target: method speak at src/demo/Speaker.java:4:12"
+probe "src/demo/Cat.java" 5 19 "target: method speak at src/demo/Cat.java:5:19"
+probe "src/other/Animal.java" 4 19 "target: method sound at src/other/Animal.java:4:19"
 
 echo "// stale source after snapshot" >>"$stage/src/demo/Main.java"
 "$xref" index "$stage" -o "$work/stale" >/dev/null
@@ -80,4 +84,4 @@ if [ "$before" != "$after" ]; then
   exit 1
 fi
 
-echo "committed scip-java fixture verified: strict import 5/5, golden probes, stale negative"
+echo "committed scip-java fixture verified: strict import 8/8, golden probes, stale negative"

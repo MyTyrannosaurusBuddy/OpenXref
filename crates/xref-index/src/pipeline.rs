@@ -3205,6 +3205,7 @@ mod tests {
                 container: None,
                 document: Some("a.c".into()),
             }],
+            relationships: vec![],
         };
         let mut a = make();
         let mut b = make();

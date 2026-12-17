@@ -8,7 +8,7 @@ scip_javac_jar="${SCIP_JAVAC_JAR:?set SCIP_JAVAC_JAR to scip-javac-0.14.2.jar}"
 scip_shared_jar="${SCIP_SHARED_JAR:?set SCIP_SHARED_JAR to scip-shared-0.14.2.jar}"
 javac="${JAVAC:-javac}"
 java="${JAVA:-java}"
-revision="${SOURCE_REVISION:-fixture-java-20261216}"
+revision="${SOURCE_REVISION:-fixture-java-20261217}"
 
 cd "$root"
 rm -rf classes targetroot

@@ -1,12 +1,14 @@
 # Real scip-java Java fixture
 
-Fixed five-document Java fixture used to validate a real `scip-java` producer
+Fixed eight-document Java fixture used to validate a real `scip-java` producer
 (`scip-javac` compiler plugin + `scip-java aggregate`) against the generic SCIP
-importer. It covers:
+importer and raw relationship evidence. It covers:
 
 - package/class declarations and cross-file calls;
 - `MathUtil.add(int,int)` and `MathUtil.add(int,int,int)` overload separation;
 - `Animal.sound()` declaration and `Dog.sound()` override definition;
+- `Speaker` interface, `Cat implements Speaker` and `Cat.speak()` override;
+- unrelated same-simple-name `other.Animal` with `sound()` (negative control);
 - generic class `Box<T>` with constructor and `T get()`.
 
 ## Fetch producer artifacts (versions used)
@@ -35,7 +37,7 @@ Temurin JDK 21.0.13.1 (Linux x64), Python 3 with `blake3`.
 export SCIP_JAVA_JAR="$PWD/scip-java-0.14.2-fat.jar"
 export SCIP_JAVAC_JAR="$PWD/scip-javac-0.14.2.jar"
 export SCIP_SHARED_JAR="$PWD/scip-shared-0.14.2.jar"
-export SOURCE_REVISION=fixture-java-20261216
+export SOURCE_REVISION=fixture-java-20261217
 bash tools/scip-fixture-java/stage-and-run.sh /tmp/scip-java-stage
 ```
 
@@ -51,10 +53,34 @@ xref import-scip /tmp/scip-java-stage/index.scip \
 Expected import output:
 
 ```text
-documents:  5 (covered 5, skipped 0)
-source:     fixture-java-20261216 (manifest default, matched 5, mismatched 0, unverified 0)
+documents:  8 (covered 8, skipped 0)
+source:     fixture-java-20261217 (manifest default, matched 8, mismatched 0, unverified 0)
 external:   0
 ```
+
+## Raw relationship evidence
+
+The committed `index.scip` is real `scip-java 0.14.2` output. Its
+`SymbolInformation.relationships` entries are inspected by
+`crates/xref-scip/tests/scip_fixture_java.rs` (asserting endpoints, flags,
+typed evidence and exact source positions) and decoded by
+`xref_scip::document_facts`:
+
+| Source symbol (package-qualified) | Target symbol | Flags | Typed evidence |
+|---|---|---|---|
+| `demo/Cat#` | `demo/Speaker#` | `is_implementation=true` | `implementation` |
+| `demo/Cat#speak().` | `demo/Speaker#speak().` | `is_implementation=true, is_reference=true` | `implementation`, `reference` |
+| `demo/Speaker#speak().` | `demo/Cat#speak().` | `is_implementation=true, is_reference=true` | `implementation`, `reference` |
+| `demo/Dog#` | `demo/Animal#` | `is_implementation=true` | `implementation` |
+| `demo/Dog#sound().` | `demo/Animal#sound().` | `is_implementation=true, is_reference=true` | `implementation`, `reference` |
+| `demo/Animal#sound().` | `demo/Dog#sound().` | `is_implementation=true, is_reference=true` | `implementation`, `reference` |
+
+`src/other/Animal.java` (`other/Animal#`, `other/Animal#sound().`) has no
+relationships at all, and no relationship endpoint mentions it; names alone
+never create an edge. The Rust test also checks that a relationship with all
+flags false keeps empty typed evidence (explicit producer-gap reporting).
+No store schema or graph API is changed by this observation slice; actual
+producer artifacts are committed as `index.scip` and `index.scip.source.json`.
 
 ## Golden truth
 
@@ -65,6 +91,9 @@ external:   0
 | `src/demo/Main.java:8:28` (`dog.sound`) | `src/demo/Animal.java:4:28` (`sound`) |
 | `src/demo/Main.java:10:28` (`box.get`) | `src/demo/Box.java:10:14` (`get`) |
 | `src/demo/Dog.java:5:19` | `method sound` at `src/demo/Dog.java:5:19` |
+| `src/demo/Speaker.java:4:12` | `method speak` at `src/demo/Speaker.java:4:12` |
+| `src/demo/Cat.java:5:19` | `method speak` at `src/demo/Cat.java:5:19` |
+| `src/other/Animal.java:4:19` | `method sound` at `src/other/Animal.java:4:19` |
 
 The spawned `Dog` local at `src/demo/Main.java:7:16` resolves as a local symbol
 with references on lines 8 and 11.
