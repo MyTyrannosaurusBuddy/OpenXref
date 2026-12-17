@@ -303,6 +303,7 @@ fn new_ast_preserves_legacy_interpretations_for_supported_subset() {
 fn unsupported_fields_and_regex_are_rejected_not_silently_ignored() {
     for (input, field) in [
         ("lang:c++", "lang"),
+        ("-lang:c++", "lang"),
         ("sym:main", "sym"),
         ("case:yes", "case"),
         ("bogus:value", "bogus"),
@@ -346,6 +347,14 @@ fn unsupported_fields_and_regex_are_rejected_not_silently_ignored() {
     assert_eq!(
         parse_query_ast("\"unterminated").unwrap_err(),
         QueryAstError::UnterminatedQuote { offset: 0 }
+    );
+    // Error offsets are UTF-8 byte offsets.
+    assert_eq!(
+        parse_query_ast("\"😀\" file:").unwrap_err(),
+        QueryAstError::EmptyFieldValue {
+            field: "file".into(),
+            offset: 7,
+        }
     );
 }
 

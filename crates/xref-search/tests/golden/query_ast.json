@@ -209,6 +209,26 @@
       }
     },
     {
+      "name": "adjacent_group_without_space_is_structural",
+      "input": "foo(bar)",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "and",
+          "left": { "type": "text", "pattern": "literal", "value": "foo" },
+          "right": { "type": "text", "pattern": "literal", "value": "bar" }
+        }
+      }
+    },
+    {
+      "name": "quoted_parens_are_literal_text",
+      "input": "\"foo(bar)\"",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "phrase", "value": "foo(bar)" }
+      }
+    },
+    {
       "name": "phrase",
       "input": "\"foo bar\"",
       "ast": {
@@ -379,6 +399,11 @@
     {
       "name": "unsupported_lang_field",
       "input": "lang:c++",
+      "error": { "kind": "unsupported_field", "offset": 0 }
+    },
+    {
+      "name": "unsupported_negated_lang_field",
+      "input": "-lang:c++",
       "error": { "kind": "unsupported_field", "offset": 0 }
     },
     {

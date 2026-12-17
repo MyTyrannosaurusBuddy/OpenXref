@@ -543,29 +543,33 @@ fn parse_term(word: &str, offset: usize) -> Result<Expr, QueryAstError> {
     // Legacy negated path/file filter keeps its meaning: -path:x / -file:x.
     if let Some(rest) = word.strip_prefix('-') {
         if let Some((key, raw)) = split_field(rest) {
-            if matches!(key, "path" | "file") {
-                let value = unquote(raw);
-                if value.is_empty() {
-                    return Err(QueryAstError::EmptyFieldValue {
-                        field: key.to_string(),
-                        offset,
-                    });
-                }
-                let field = if key == "path" {
-                    FileField::Path
-                } else {
-                    FileField::File
-                };
-                return Ok(Expr::Not {
-                    inner: Box::new(Expr::File {
-                        field,
-                        value: value.to_string(),
-                    }),
+            if !matches!(key, "path" | "file") {
+                return Err(QueryAstError::UnsupportedField {
+                    field: key.to_string(),
+                    offset,
                 });
             }
+            let value = unquote(raw);
+            if value.is_empty() {
+                return Err(QueryAstError::EmptyFieldValue {
+                    field: key.to_string(),
+                    offset,
+                });
+            }
+            let field = if key == "path" {
+                FileField::Path
+            } else {
+                FileField::File
+            };
+            return Ok(Expr::Not {
+                inner: Box::new(Expr::File {
+                    field,
+                    value: value.to_string(),
+                }),
+            });
         }
-        // Other leading-hyphen words are literal text, preserving `-foo`
-        // and `-other:x` legacy default-text behavior.
+        // Leading-hyphen words without field syntax stay literal text,
+        // preserving legacy `-foo` (and compiler flags such as `-std=c++`).
         return Ok(text_from_word(word));
     }
 

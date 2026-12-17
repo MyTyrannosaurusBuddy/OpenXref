@@ -32,8 +32,9 @@ term     := literal | phrase | file/path 条件 | 旧 "-path:"/"-file:" 取反
 - 引号与反斜杠保持旧解析器含义：只有最外层引号被剥离并标记 `phrase`；
   反斜杠保护下一个字符不参与空白/引号/括号/字段分隔，但反斜杠本身保留在
   值文本中（不转换 `\n` 等转义序列）。括号在引号/转义之外是结构符号。
-- 旧 `-foo` 仍是字面词 `-foo`；旧 `-path:x` / `-file:x` 解析为显式
-  `NOT (path:x)` / `NOT (file:x)`；其他前导 `-` 词保持字面文本。
+- 旧 `-foo` 仍是无字段冒号的字面词 `-foo`；旧 `-path:x` / `-file:x` 解析为
+  显式 `NOT (path:x)` / `NOT (file:x)`；带未支持字段语法的 `-lang:c` 同样
+  明确报 `unsupported_field`，不会静默降级为文本。
 - 旧 `lang:`、`sym:`、`case:` 等未支持字段和 `/regex/` 显式返回 typed
   error，绝不静默忽略或降级成字面词。未加引号/转义的 `field:value`（字段名
   为 ASCII 标识符形状）被视为字段语法；`std::vector` 这类文本需写成
