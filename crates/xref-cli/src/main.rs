@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use serde_json::Value;
 
 use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::Searcher;
@@ -112,6 +113,17 @@ enum Cmd {
         /// Machine mode: optional import origin filter (same as HTTP `origin`).
         #[arg(long)]
         origin: Option<String>,
+    },
+    /// Diagnose retained-generation dependencies and disk use without deleting anything.
+    GcPlan {
+        #[arg(short, long, default_value = ".xref")]
+        index: PathBuf,
+        /// Explicit retained generation root to protect (repeatable).
+        #[arg(long = "retain")]
+        retain: Vec<String>,
+        /// Emit machine-readable diagnostic JSON (never an executable cleanup list).
+        #[arg(long)]
+        json: bool,
     },
     /// Import a SCIP index into an existing index (M5).
     ImportScip {
@@ -393,6 +405,110 @@ fn main() -> Result<()> {
                     x.status
                 );
             }
+        }
+        Cmd::GcPlan {
+            index,
+            retain,
+            json,
+        } => {
+            // Compute everything before writing anything: on any fail-closed
+            // error stdout stays empty and the process exits non-zero.
+            let plan = xref_index::retention::diagnostic_plan(&index, &retain)?;
+            if json {
+                println!("{plan}");
+                return Ok(());
+            }
+            let bool_field = |key: &str| plan[key].as_bool().unwrap_or(false);
+            println!("diagnostic_only: {}", bool_field("diagnostic_only"));
+            println!("safe_to_delete: {}", bool_field("safe_to_delete"));
+            println!(
+                "actionable_cleanup_list: {}",
+                bool_field("actionable_cleanup_list")
+            );
+            println!(
+                "current_generation: {}",
+                plan["current_generation"].as_str().unwrap_or("-")
+            );
+            let roots: Vec<&str> = plan["retained_roots"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            println!(
+                "retained_roots: {}",
+                if roots.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    roots.join(", ")
+                }
+            );
+            println!("protected_generations:");
+            for entry in plan["protected_generations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let reasons: Vec<&str> = entry["reasons"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                println!(
+                    "  {} (bytes={}, reasons={})",
+                    entry["generation"].as_str().unwrap_or("-"),
+                    entry["bytes"].as_u64().unwrap_or(0),
+                    reasons.join(",")
+                );
+            }
+            let mut dependencies: Vec<String> = Vec::new();
+            for kind in ["segments", "content_packs"] {
+                for entry in plan["dependencies"][kind].as_array().into_iter().flatten() {
+                    let by: Vec<&str> = entry["referenced_by"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    dependencies.push(format!(
+                        "  {} {}:{} (bytes={}, referenced_by={})",
+                        entry["kind"].as_str().unwrap_or("-"),
+                        entry["generation"].as_str().unwrap_or("-"),
+                        entry["file"].as_str().unwrap_or("-"),
+                        entry["bytes"].as_u64().unwrap_or(0),
+                        by.join(",")
+                    ));
+                }
+            }
+            println!("dependencies:");
+            for line in dependencies {
+                println!("{line}");
+            }
+            println!("orphan_candidates (diagnostic only; not a cleanup list):");
+            let orphans = plan["orphan_candidates"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if orphans.is_empty() {
+                println!("  (none)");
+            } else {
+                for entry in orphans {
+                    println!(
+                        "  {} (bytes={})",
+                        entry["generation"].as_str().unwrap_or("-"),
+                        entry["bytes"].as_u64().unwrap_or(0)
+                    );
+                }
+            }
+            let disk = &plan["disk_estimate"];
+            println!(
+                "disk_estimate: total_generation_bytes={} protected_bytes={} orphan_candidate_bytes={}",
+                disk["total_generation_bytes"].as_u64().unwrap_or(0),
+                disk["protected_bytes"].as_u64().unwrap_or(0),
+                disk["orphan_candidate_bytes"].as_u64().unwrap_or(0)
+            );
+            println!(
+                "active_reader_information: unavailable ({})",
+                plan["active_reader_information"]["reason"]
+                    .as_str()
+                    .unwrap_or("missing")
+            );
+            println!("note: {}", plan["note"].as_str().unwrap_or(""));
         }
         Cmd::ImportScip {
             scip,

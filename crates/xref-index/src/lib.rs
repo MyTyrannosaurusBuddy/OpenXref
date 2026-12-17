@@ -5,6 +5,7 @@ pub mod facts;
 pub mod pipeline;
 pub mod repo;
 pub mod resolver;
+pub mod retention;
 pub mod search;
 pub mod segments;
 mod source;

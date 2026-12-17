@@ -1,0 +1,75 @@
+# 保留代只读回收预演（#34 切片）
+
+`xref gc-plan` 是本地管理只读诊断命令，用于在删除任何保留 generation 前查看
+当前依赖闭包和盘占用估算。它**绝不删除或修改 CURRENT、文件、catalog 或任何
+generation/segment/content pack**，也不会产生可执行清理清单：当前没有活跃
+读者/租约信息，结果始终标记 `diagnostic_only=true`、`safe_to_delete=false`、
+`actionable_cleanup_list=false`，orphan 候选只表示“从 CURRENT 和显式 retained
+roots 不可达”，不能证明没有进程正在读取它们。
+
+## 用法
+
+```bash
+xref gc-plan -i /path/to/index --json
+xref gc-plan -i /path/to/index --retain gen-A --retain gen-C --json
+xref gc-plan -i /path/to/index            # 人读摘要
+```
+
+- `-i, --index <dir>`：索引目录（默认 `.xref`）。
+- `--retain <generation>`：显式保护一个 retained root，可重复；不存在、非安全
+  generation id 或无法验证时 fail closed。
+- `--json`：stdout 输出单个机器可读 JSON；任何 fail-closed 错误 stdout 为空、
+  stderr 输出原因、进程非零退出。
+
+## 计算口径
+
+1. 校验索引未处于发布状态：`CURRENT.tmp` 存在，或 `.lock.sqlite` 被
+   builder/import 的 `BEGIN EXCLUSIVE` 占用时 fail closed。
+2. 读取并校验 `CURRENT`，要求所有 generation 目录均含合法 `manifest.json` 与
+   `index.sqlite`、generation 等于目录名、`format == INDEX_FORMAT (21)`、合法
+   `segments`/`doc_states`/`content.packs`；引用文件缺失、重复 pack id、不安全
+   component、损坏 JSON 或缺失 generation 均 fail closed。
+3. 保护闭包根为 `CURRENT` 加显式 `--retain` roots；沿每个受保护 generation 的
+   segments / content packs 传递跨代依赖（指向其他 generation 的 segment 文件或
+   pack 文件），将目标 generation 加入保护集合并记录原因
+   `segment_referenced_by:<src>` / `content_pack_referenced_by:<src>`。
+   跨代依赖会继续递归；同 generation 自引用的本地文件随该 generation 自身保护。
+4. 所有不在保护闭包中的 generation 列为 `orphan_candidates`（附
+   `diagnostic_only=true`）；盘占用按 generation 目录内普通文件逻辑字节数求和，
+   报告 `total_generation_bytes`、`protected_bytes`、`orphan_candidate_bytes`。
+
+机器 JSON 关键字段：`schema_version=1`、`kind=openxref-retained-gc-diagnostic`、
+`diagnostic_only`、`safe_to_delete`、`actionable_cleanup_list`、
+`blocked_reasons=["active_reader_information_unavailable"]`、
+`current_generation`、`retained_roots`、`protected_generations[]`
+（`generation/reasons/bytes`）、`dependencies.{segments,content_packs}[]`
+（`kind/generation/file/bytes/referenced_by`）、`orphan_candidates[]`、
+`disk_estimate`、`active_reader_information`、`note`。
+
+## 测试与实测
+
+- `crates/xref-index/tests/retention.rs` **2/2 通过**（独立真实 fixture）：
+  - A 建库 → 仅修改 `a.c` 建 B，验证 B manifest 引用 A 的未变内容 pack 和 A
+    的 trigram segment；复制 A 为 `gen-orphan-fixture` 孤立代；
+  - 默认计划保护 B（`current`）与 A（跨代 segment/content_pack 引用原因），
+    `gen-orphan-fixture` 仅出现在诊断 orphan 列表，**不误判 A**；依赖详情列出
+    A 的两个文件及 `referenced_by=[B]`；盘占用满足
+    `total = protected + orphan`；`--retain gen-orphan-fixture` 后该代也受保护且
+    候选清空；计划前后索引目录所有文件（含 `CURRENT`）字节逐一相同；
+  - fail closed：`CURRENT.tmp` 存在、`.lock.sqlite` 持有 `BEGIN EXCLUSIVE`、
+    manifest format=999、损坏 JSON、缺失 manifest、缺失被引用 content pack、
+    缺失被引用 segment、manifest generation mismatch、依赖 generation 不存在、
+    非安全/不存在 retained root 均返回错误；`CURRENT` 未变化，恢复后可再次诊断。
+- `crates/xref-cli/tests/retention_cli.rs` **2/2 通过**：真实 `xref gc-plan` CLI
+  的 `--json`/文本/`--retain` 输出与状态、fail-closed 时 stdout 为空且非零、索引
+  文件逐字节不变。
+
+## 限制
+
+- 只做诊断，不执行删除、不提供租约/活跃读者保护、不做热切换、不创建自动 GC
+  任务；由于没有活跃读者信息，任何 orphan 候选都不能当作安全删除集合。
+- 盘占用是 generation 目录逻辑文件长度求和，不计算文件系统块分配、sparse/
+  hardlink 差异，也不包含 `generations/` 之外的文件。
+- 仅支持当前 `INDEX_FORMAT=21`；未知/未来 manifest 结构直接 fail closed。
+- 不验证 SQLite/segment 内部内容损坏的全部可能（只校验结构和引用文件存在），
+  不替代加载器校验，也不改变其它 retained serving 行为。
