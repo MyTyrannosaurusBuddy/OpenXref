@@ -1,0 +1,582 @@
+{
+  "corpus": {
+    "boundary": "Full clean checkout of the public XNU repository at the pinned commit. This is an L1 (tree-sitter heuristic) index with no SCIP/semantic origin. Results are a single-client local reading baseline over four manually verified workflows, not an accuracy rate, not an AOSP/OpenGrok comparison, not a concurrent mixed-workload measurement, and not a production SLO.",
+    "clean": true,
+    "clone_url": "https://github.com/apple-oss-distributions/xnu.git",
+    "commit": "f6217f891ac0bb64f3d375211650a4c1ff8ca1ea",
+    "committed_at": "2025-10-16T22:36:30+00:00",
+    "digest_algorithm": "sha256 over sorted git-ls-files paths: path_utf8 + NUL + sha256(file_bytes)_hex + LF",
+    "digest_sha256": "2cff3857b1315618e4b3860e0875e4fba8901a452a943ecd55182c30189b472a",
+    "file_count": 5698,
+    "remote": "https://github.com/apple-oss-distributions/xnu.git",
+    "repository": "apple-oss-distributions/xnu",
+    "revision_subject": "xnu-12377.1.9",
+    "total_bytes": 81118870,
+    "tracked_files": 5698
+  },
+  "environment": {
+    "cpu_count": 256,
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "disk_free_bytes": 2789742313472,
+    "disk_path": "/home/wangxiaojian3",
+    "disk_total_bytes": 22822030147584,
+    "kernel": "5.4.0-148-generic",
+    "load_average_start": [
+      15.21,
+      16.48,
+      16.81
+    ],
+    "machine": "x86_64",
+    "platform": "Linux-5.4.0-148-generic-x86_64-with-glibc2.29",
+    "python": "3.8.10",
+    "ram_total_kb": 528179952,
+    "system": "Linux",
+    "threads_requested_rayon": 4
+  },
+  "golden": [
+    {
+      "description": "Find throttle_lowpri_io in the arm syscall path, open arm/systemcalls.c, point-xref the call to its spec_vnops.c definition, and list references.",
+      "file": {
+        "end_byte": 6532,
+        "end_character": 20,
+        "end_line": 219,
+        "line": 220,
+        "line0": 219,
+        "line_text": "\t\tthrottle_lowpri_io(1);",
+        "path": "bsd/dev/arm/systemcalls.c",
+        "start_byte": 6514,
+        "start_character": 2,
+        "start_line": 219,
+        "symbol": "throttle_lowpri_io"
+      },
+      "id": "throttle_lowpri_io_call_to_definition",
+      "point": {
+        "end_byte": 6532,
+        "end_character": 20,
+        "end_line": 219,
+        "line": 220,
+        "line0": 219,
+        "path": "bsd/dev/arm/systemcalls.c",
+        "start_byte": 6514,
+        "start_character": 2,
+        "start_line": 219,
+        "symbol": "throttle_lowpri_io"
+      },
+      "refs": {
+        "expected": [
+          {
+            "end_byte": 6532,
+            "end_character": 20,
+            "end_line": 219,
+            "kind": "call",
+            "path": "bsd/dev/arm/systemcalls.c",
+            "start_byte": 6514,
+            "start_character": 2,
+            "start_line": 219,
+            "status": "resolved"
+          }
+        ],
+        "limit": 100
+      },
+      "search": {
+        "hit": {
+          "end_byte": 6532,
+          "end_character": 20,
+          "end_line": 219,
+          "line": 220,
+          "line0": 219,
+          "path": "bsd/dev/arm/systemcalls.c",
+          "start_byte": 6514,
+          "start_character": 2,
+          "start_line": 219,
+          "symbol": "throttle_lowpri_io"
+        },
+        "limit": 100,
+        "query": "throttle_lowpri_io"
+      },
+      "xref": {
+        "expected_status": "resolved",
+        "expected_via_reference": true,
+        "target": {
+          "definition": {
+            "end_byte": 57701,
+            "end_character": 18,
+            "end_line": 1962,
+            "path": "bsd/miscfs/specfs/spec_vnops.c",
+            "start_byte": 57683,
+            "start_character": 0,
+            "start_line": 1962
+          },
+          "kind": "function",
+          "name": "throttle_lowpri_io",
+          "role": "definition"
+        }
+      }
+    },
+    {
+      "description": "Find UNDReply, open KUNCUserNotifications.c at its struct definition, point-xref the definition, and list references.",
+      "file": {
+        "end_byte": 1930,
+        "end_character": 15,
+        "end_line": 56,
+        "line": 57,
+        "line0": 56,
+        "line_text": "struct UNDReply {",
+        "path": "osfmk/UserNotification/KUNCUserNotifications.c",
+        "start_byte": 1922,
+        "start_character": 7,
+        "start_line": 56,
+        "symbol": "UNDReply"
+      },
+      "id": "und_reply_struct_definition",
+      "point": {
+        "end_byte": 1930,
+        "end_character": 15,
+        "end_line": 56,
+        "line": 57,
+        "line0": 56,
+        "path": "osfmk/UserNotification/KUNCUserNotifications.c",
+        "start_byte": 1922,
+        "start_character": 7,
+        "start_line": 56,
+        "symbol": "UNDReply"
+      },
+      "refs": {
+        "expected": [
+          {
+            "end_byte": 5472,
+            "end_character": 27,
+            "end_line": 205,
+            "kind": "type",
+            "path": "osfmk/UserNotification/KUNCUserNotifications.c",
+            "start_byte": 5464,
+            "start_character": 19,
+            "start_line": 205,
+            "status": "resolved"
+          }
+        ],
+        "limit": 100
+      },
+      "search": {
+        "hit": {
+          "end_byte": 1930,
+          "end_character": 15,
+          "end_line": 56,
+          "line": 57,
+          "line0": 56,
+          "path": "osfmk/UserNotification/KUNCUserNotifications.c",
+          "start_byte": 1922,
+          "start_character": 7,
+          "start_line": 56,
+          "symbol": "UNDReply"
+        },
+        "limit": 100,
+        "query": "UNDReply"
+      },
+      "xref": {
+        "expected_status": "resolved",
+        "expected_via_reference": false,
+        "target": {
+          "definition": {
+            "end_byte": 1930,
+            "end_character": 15,
+            "end_line": 56,
+            "path": "osfmk/UserNotification/KUNCUserNotifications.c",
+            "start_byte": 1922,
+            "start_character": 7,
+            "start_line": 56
+          },
+          "kind": "struct",
+          "name": "UNDReply",
+          "role": "definition"
+        }
+      }
+    },
+    {
+      "description": "Find kernel_thread_create, open its mpsc_queue.c call, point-xref to the thread.c definition, and list references.",
+      "file": {
+        "end_byte": 5526,
+        "end_character": 26,
+        "end_line": 176,
+        "line": 177,
+        "line0": 176,
+        "line_text": "\tkr = kernel_thread_create(_mpsc_queue_thread_continue, dq, pri,",
+        "path": "osfmk/kern/mpsc_queue.c",
+        "start_byte": 5506,
+        "start_character": 6,
+        "start_line": 176,
+        "symbol": "kernel_thread_create"
+      },
+      "id": "kernel_thread_create_call_to_definition",
+      "point": {
+        "end_byte": 5526,
+        "end_character": 26,
+        "end_line": 176,
+        "line": 177,
+        "line0": 176,
+        "path": "osfmk/kern/mpsc_queue.c",
+        "start_byte": 5506,
+        "start_character": 6,
+        "start_line": 176,
+        "symbol": "kernel_thread_create"
+      },
+      "refs": {
+        "expected": [
+          {
+            "end_byte": 5526,
+            "end_character": 26,
+            "end_line": 176,
+            "kind": "call",
+            "path": "osfmk/kern/mpsc_queue.c",
+            "start_byte": 5506,
+            "start_character": 6,
+            "start_line": 176,
+            "status": "resolved"
+          }
+        ],
+        "limit": 100
+      },
+      "search": {
+        "hit": {
+          "end_byte": 5526,
+          "end_character": 26,
+          "end_line": 176,
+          "line": 177,
+          "line0": 176,
+          "path": "osfmk/kern/mpsc_queue.c",
+          "start_byte": 5506,
+          "start_character": 6,
+          "start_line": 176,
+          "symbol": "kernel_thread_create"
+        },
+        "limit": 100,
+        "query": "kernel_thread_create"
+      },
+      "xref": {
+        "expected_status": "resolved",
+        "expected_via_reference": true,
+        "target": {
+          "definition": {
+            "end_byte": 54713,
+            "end_character": 20,
+            "end_line": 1923,
+            "path": "osfmk/kern/thread.c",
+            "start_byte": 54693,
+            "start_character": 0,
+            "start_line": 1923
+          },
+          "kind": "function",
+          "name": "kernel_thread_create",
+          "role": "definition"
+        }
+      }
+    },
+    {
+      "description": "Find vn_open, open vfs_vnops.c at its definition, point-xref the definition, and list references including kern_acct.c.",
+      "file": {
+        "end_byte": 6276,
+        "end_character": 7,
+        "end_line": 160,
+        "line": 161,
+        "line0": 160,
+        "line_text": "vn_open(struct nameidata *ndp, int fmode, int cmode)",
+        "path": "bsd/vfs/vfs_vnops.c",
+        "start_byte": 6269,
+        "start_character": 0,
+        "start_line": 160,
+        "symbol": "vn_open"
+      },
+      "id": "vn_open_definition_and_refs",
+      "point": {
+        "end_byte": 6276,
+        "end_character": 7,
+        "end_line": 160,
+        "line": 161,
+        "line0": 160,
+        "path": "bsd/vfs/vfs_vnops.c",
+        "start_byte": 6269,
+        "start_character": 0,
+        "start_line": 160,
+        "symbol": "vn_open"
+      },
+      "refs": {
+        "expected": [
+          {
+            "end_byte": 6655,
+            "end_character": 22,
+            "end_line": 171,
+            "kind": "call",
+            "path": "bsd/kern/kern_acct.c",
+            "start_byte": 6648,
+            "start_character": 15,
+            "start_line": 171,
+            "status": "resolved"
+          }
+        ],
+        "limit": 100
+      },
+      "search": {
+        "hit": {
+          "end_byte": 6276,
+          "end_character": 7,
+          "end_line": 160,
+          "line": 161,
+          "line0": 160,
+          "path": "bsd/vfs/vfs_vnops.c",
+          "start_byte": 6269,
+          "start_character": 0,
+          "start_line": 160,
+          "symbol": "vn_open"
+        },
+        "limit": 100,
+        "query": "vn_open"
+      },
+      "xref": {
+        "expected_status": "resolved",
+        "expected_via_reference": false,
+        "target": {
+          "definition": {
+            "end_byte": 6276,
+            "end_character": 7,
+            "end_line": 160,
+            "path": "bsd/vfs/vfs_vnops.c",
+            "start_byte": 6269,
+            "start_character": 0,
+            "start_line": 160
+          },
+          "kind": "function",
+          "name": "vn_open",
+          "role": "definition"
+        }
+      }
+    }
+  ],
+  "kind": "openxref-xnu-reading-baseline-manifest",
+  "measurement": {
+    "client": "single Python thread, urllib request per HTTP call",
+    "cold_first_pass": "first sequential search->file->point->refs pass per task after xref serve health, before warmup; OS page cache not dropped",
+    "concurrency": 1,
+    "file_window_after_lines": 20,
+    "file_window_before_lines": 20,
+    "os_page_cache_dropped": false,
+    "percentile_method": "nearest-rank (ceil(p*n)-1) over stored samples",
+    "repeats_per_task": 20,
+    "server_restarted_between_samples": false,
+    "threads_requested_rayon": 4,
+    "warm_samples": "sequential repeats after the unmeasured warmup passes against the same running serve process; OS page cache not dropped",
+    "warmup_passes": 2
+  },
+  "openxref": {
+    "binary_sha256": "d4749d03cd172b5f5852e68bfd6ca71ec6840a2d46552e053ca04b7fd03fa3ed",
+    "build_info": {
+      "commit": "0063c43135539ca459d232f5203f832ddfc044a7",
+      "dirty": "false",
+      "index_format": "21",
+      "raw": "version: 0.1.0\ncommit: 0063c43135539ca459d232f5203f832ddfc044a7\ndirty: false\nindex_format: 21",
+      "version": "0.1.0"
+    },
+    "capabilities": {
+      "api_version": "v1",
+      "endpoints": [
+        "/api/v1/capabilities",
+        "/api/v1/health",
+        "/api/v1/stats",
+        "/api/v1/search",
+        "/api/v1/file",
+        "/api/v1/file/symbols",
+        "/api/v1/tree",
+        "/api/v1/include",
+        "/api/v1/xref",
+        "/api/v1/xref/spans",
+        "/api/v1/symbols",
+        "/api/v1/files",
+        "/api/v1/refs",
+        "/api/v1/workspace",
+        "/api/v1/snapshots"
+      ],
+      "features": {
+        "cors": false,
+        "definition_search": true,
+        "file_outline": true,
+        "file_path_search": true,
+        "full_text": true,
+        "include_resolution": true,
+        "references": true,
+        "refs_keyset_cursor": true,
+        "snapshot_catalog": true,
+        "symbol_search": true,
+        "workspace_catalog": true
+      },
+      "index_format": 21
+    },
+    "endpoints_used": [
+      "/api/v1/health",
+      "/api/v1/stats",
+      "/api/v1/capabilities",
+      "/api/v1/search",
+      "/api/v1/file",
+      "/api/v1/xref",
+      "/api/v1/refs"
+    ],
+    "health": {
+      "active_jobs": 0,
+      "available_workers": 64,
+      "build": {
+        "commit": "0063c43135539ca459d232f5203f832ddfc044a7",
+        "dirty": "false",
+        "index_format": 21,
+        "version": "0.1.0"
+      },
+      "liveness": "ok",
+      "loaded_generation": "gen-1797473090256",
+      "overloaded": false,
+      "queue_timeout_ms": 10000,
+      "readiness": "loaded_snapshot",
+      "ready": true,
+      "snapshot_id": "gen-1797473090256",
+      "status": "ok",
+      "workers": 64
+    },
+    "index_build_wall_s": 172.156,
+    "index_manifest": {
+      "builder": {
+        "commit": "0063c43135539ca459d232f5203f832ddfc044a7",
+        "dirty": "false",
+        "index_format": 21,
+        "version": "0.1.0"
+      },
+      "created_ms": 1797473262390,
+      "extractor_version": 42,
+      "facts_schema_version": 2,
+      "files": 5683,
+      "format": 21,
+      "manifest_sha256": "5990f3190ca9a3eedcc54e895f8d26ad02b751c04f419b7c957f74fc51b3ae6b",
+      "refs": 2201798,
+      "symbols": 405202
+    },
+    "index_summary": {
+      "diagnostics": {
+        "captured_files": 5683,
+        "captured_l0_only_files": 1336,
+        "captured_l0_only_note": "Captured files without an L1 parser remain L0-searchable and are counted in captured_files; they are not in any skip bucket.",
+        "counts_consistent": true,
+        "denominator": "walker_yielded_regular_files_after_pre_exclusions",
+        "discovered_files": 5696,
+        "legacy_skipped_explanation": "IndexReport.skipped_files keeps the pre-existing field meaning (nul + encoding + other after the old discovery size filter); over-size files were previously omitted from discovery. Use skipped_files_total with discovered_files = captured_files + skipped_files_total.",
+        "legacy_skipped_files": 13,
+        "other_reason": "vanished/non-regular/unnormalizable race files only; normal captures do not use it",
+        "parsed_files": 4347,
+        "schema_version": 1,
+        "skip_by_reason": {
+          "encoding": 1,
+          "nul": 12,
+          "other": 0,
+          "size": 0
+        },
+        "skip_examples": {
+          "encoding": [
+            "bsd/man/man4/aio.4"
+          ],
+          "nul": [
+            "osfmk/console/art/ProgressBarEmptyLeftEndcap.png",
+            "osfmk/console/art/ProgressBarEmptyLeftEndcap@2x.png",
+            "osfmk/console/art/ProgressBarEmptyMiddle.png"
+          ],
+          "other": [],
+          "size": []
+        },
+        "skip_examples_limit": 3,
+        "skip_priority": [
+          "size",
+          "nul",
+          "encoding",
+          "other"
+        ],
+        "skipped_files_total": 13,
+        "walker_pre_excluded": {
+          "counted": false,
+          "rules": "hidden/gitignored paths and directories .git/.repo/out/node_modules/target/.gradle/.idea/.vscode are filtered during discovery and are not in discovered_files or skip buckets"
+        }
+      },
+      "elapsed_ms": 172147,
+      "facts": {
+        "hits": 28,
+        "misses": 4319
+      },
+      "files": 5683,
+      "generation": "gen-1797473090256",
+      "includes": 33603,
+      "kind": "openxref-index-summary",
+      "noop": false,
+      "parsed_files": 4347,
+      "refs": 2201798,
+      "resolve": {
+        "ambiguous": 211951,
+        "merged": 7521,
+        "refs": 1907284,
+        "resolved": 1525412,
+        "syntax_unsupported": 6309,
+        "unresolved": 163612
+      },
+      "schema_version": 1,
+      "skipped_files": 13,
+      "symbols": 405202,
+      "trigram_bytes": 11188070
+    },
+    "snapshot_id": "gen-1797473090256",
+    "stats_summary": {
+      "coverage": {
+        "active_origin": null,
+        "by_origin": [],
+        "skipped_scip_documents": 0,
+        "uncovered_snapshot_files": 5683
+      },
+      "files": 5683,
+      "generation": "gen-1797473090256",
+      "indexed_files": 5683,
+      "languages": [
+        {
+          "files": 3730,
+          "id": "c"
+        },
+        {
+          "files": 416,
+          "id": "c++"
+        },
+        {
+          "files": 182,
+          "id": "make"
+        },
+        {
+          "files": 37,
+          "id": "markdown"
+        },
+        {
+          "files": 85,
+          "id": "mig"
+        },
+        {
+          "files": 1093,
+          "id": "other"
+        },
+        {
+          "files": 116,
+          "id": "python"
+        },
+        {
+          "files": 23,
+          "id": "shell"
+        },
+        {
+          "files": 1,
+          "id": "xml"
+        }
+      ],
+      "refs": 2201798,
+      "snapshot_id": "gen-1797473090256",
+      "symbols": 405202
+    }
+  },
+  "schema_version": 1,
+  "tool": "tools/bench-xnu-baseline.py"
+}

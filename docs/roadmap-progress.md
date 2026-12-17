@@ -6,7 +6,7 @@ slices.
 
 | Issue | Theme | State | Next concrete slice |
 |---|---|---|---|
-| #32 | Reproducible scale/quality/latency benchmarks | Extractor delta shipped | Fixed XNU extractor 18→19 diff + candidate/confirmed split + deterministic tool; next historical baseline/1M and broader benchmark matrix |
+| #32 | Reproducible scale/quality/latency benchmarks | Fixed XNU reading baseline shipped | `tools/bench-xnu-baseline.py` + pinned clean XNU `f6217f8` 5,698-file checkout: 4 exact search→file→point→refs workflows, 80 warm samples (workflow p50 23.2 ms / p95 49.3 ms), cold-first pass, corpus/index identity, hardware and cache boundary; next mixed/concurrent load, OpenGrok task comparison and SLO |
 | #33 | Workspace/repository/revision identity | Single-repo provenance slice shipped | `/api/v1/workspace` shows capture-time immutable Git clean/dirty/unknown provenance (legacy manifests degrade to unknown); next: AOSP multi-repo/mount, repo filters and history |
 | #34 | Retained immutable snapshots | Explicit read-only generation serving shipped | `/api/v1/snapshots` lists generations/current/loaded and `xref serve --snapshot <gen>` loads one retained generation read-only without touching CURRENT; next GC/retention dry-run, dependency graph and managed rollback |
 | #35 | Resumable bounded search/refs | Partial | Default-view refs keyset postings shipped; next per-origin postings, full-text/symbol/file continuation and completion/count contract |

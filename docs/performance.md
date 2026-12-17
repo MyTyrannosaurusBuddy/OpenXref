@@ -6,6 +6,10 @@
 > 不再作为当前规模或性能结论；resolver-bucket 分支不再投入。当前实际部署目标
 > 仅为 `deploy/cloud` 的 XNU 索引。
 
+固定公开 XNU revision 的中型读取基线（提交 `0063c43`，语料 `f6217f8`，5,698 tracked
+文件）见 [xnu-reading-baseline.md](xnu-reading-baseline.md) 与 `docs/data/xnu-reading.*`；
+它是单客户端 L1 顺序读取基线，不是并发负载或 SLO，也不外推 AOSP/OpenGrok。
+
 ## 语料与环境
 
 - 语料:Redis `b5e642e03d7bc1206ebecdf1d911e8108cf58e3a`(`git clone --depth 1`)

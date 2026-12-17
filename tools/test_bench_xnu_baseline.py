@@ -455,7 +455,7 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(corpus["file_count"], 5698)
         self.assertEqual(corpus["tracked_files"], 5698)
         self.assertEqual(results["corpus"]["file_count"], 5698)
-        self.assertGreater(corpus["total_bytes"], 200_000_000)
+        self.assertEqual(corpus["total_bytes"], 81_118_870)
         self.assertEqual(len(corpus["digest_sha256"]), 64)
         self.assertEqual(results["corpus"]["commit"], module.XNU_COMMIT)
         self.assertEqual(results["corpus"]["digest_sha256"], corpus["digest_sha256"])
@@ -483,6 +483,13 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(openxref["index_summary"]["noop"], False)
         diagnostics = openxref["index_summary"]["diagnostics"]
         self.assertEqual(diagnostics["counts_consistent"], True)
+        self.assertEqual(diagnostics["discovered_files"], 5696)
+        self.assertEqual(diagnostics["captured_files"], 5683)
+        self.assertEqual(diagnostics["skipped_files_total"], 13)
+        self.assertEqual(diagnostics["skip_by_reason"]["nul"], 12)
+        self.assertEqual(diagnostics["skip_by_reason"]["encoding"], 1)
+        self.assertEqual(diagnostics["skip_by_reason"]["size"], 0)
+        self.assertEqual(diagnostics["captured_l0_only_files"], 1336)
         self.assertEqual(
             diagnostics["captured_files"] + diagnostics["skipped_files_total"],
             diagnostics["discovered_files"],
