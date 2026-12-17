@@ -70,5 +70,8 @@ term     := literal | phrase | file/path 条件 | 旧 "-path:"/"-file:" 取反
 ## 明确未交付
 
 - HTTP/CLI 入口与 capabilities 暴露；
-- evaluator、组合字段/file-level 与 occurrence-level 语义执行、oracle 差分；
-- trigram 候选规划、分页/排序和端到端搜索行为。
+- 真实 Searcher/trigram 接线、端到端搜索、分页/排序。
+
+下一切片的最小参考求值语义（file/path 文件级、文本 AND 同文件任意行、
+NOT/纯过滤/混合 OR 证据规则、独立 oracle 对拍与迭代遍历）见
+`docs/query-eval.md`；它仍是仅库内的参考求值，不改变旧入口。
