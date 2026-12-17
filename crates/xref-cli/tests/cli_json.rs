@@ -233,3 +233,309 @@ async fn typescript_language_family_filter_is_equal_over_cli_and_http() {
         assert_eq!(hits[0]["path"], want_path);
     }
 }
+
+fn point_fixture(content: &str) -> (tempfile::TempDir, tempfile::TempDir, String) {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.c"), content).unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let snapshot = SearcherPool::open(idx.path(), 1)
+        .unwrap()
+        .snapshot_id()
+        .to_string();
+    (root, idx, snapshot)
+}
+
+async fn http_point_xref(
+    app: &axum::Router,
+    path: &str,
+    line: u32,
+    character: u32,
+    snapshot: &str,
+    origin: Option<&str>,
+) -> Value {
+    let origin_param = origin.map(|o| format!("&origin={o}")).unwrap_or_default();
+    let uri = format!(
+        "/api/v1/xref?path={path}&line={line}&character={character}&snapshot_id={snapshot}{origin_param}"
+    );
+    let response = app
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn run_point_cli(
+    idx: &std::path::Path,
+    root: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_xref"))
+        .arg("xref")
+        .arg("--index")
+        .arg(idx)
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cli_point_xref_json_is_field_equal_to_http_with_emoji_prefix() {
+    let line0 = "/* 😀 */ int alpha(void) { return 0; }";
+    let content = format!("{line0}\nint caller(void) {{ return alpha(); }}\n");
+    let (_root, idx, snapshot) = point_fixture(&content);
+    let character = line0[..line0.find("alpha").unwrap()].encode_utf16().count() as u32;
+    assert_eq!(character, 13, "emoji counts as two UTF-16 units");
+    let pool = SearcherPool::open(idx.path(), 1).unwrap();
+    let app = xref_server::router(pool, None);
+    let http = http_point_xref(&app, "a.c", 0, character, &snapshot, None).await;
+    assert_eq!(http["status"], "resolved");
+    assert_eq!(http["targets"][0]["name"], "alpha");
+    assert_eq!(http["targets"][0]["definition"]["start_character"], 13);
+
+    let out = run_point_cli(
+        idx.path(),
+        _root.path(),
+        &[
+            "a.c",
+            "--json",
+            "--snapshot",
+            &snapshot,
+            "--line-0",
+            "0",
+            "--character-utf16",
+            &character.to_string(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "diagnostics must not pollute success stderr"
+    );
+    let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cli, http, "point xref CLI JSON must equal HTTP");
+
+    // Origin filter uses the same evidence path as HTTP.
+    let http_origin = http_point_xref(&app, "a.c", 0, character, &snapshot, Some("l1")).await;
+    let out_origin = run_point_cli(
+        idx.path(),
+        _root.path(),
+        &[
+            "a.c",
+            "--json",
+            "--snapshot",
+            &snapshot,
+            "--line-0",
+            "0",
+            "--character-utf16",
+            &character.to_string(),
+            "--origin",
+            "l1",
+        ],
+    );
+    assert!(out_origin.status.success());
+    let cli_origin: Value = serde_json::from_slice(&out_origin.stdout).unwrap();
+    assert_eq!(cli_origin, http_origin);
+}
+
+#[tokio::test]
+async fn cli_point_xref_json_no_hit_and_legacy_text_compatibility() {
+    let line0 = "int alpha(void) { return 0; }";
+    let content = format!("{line0}\nint caller(void) {{ return alpha(); }}\n");
+    let (root, idx, snapshot) = point_fixture(&content);
+    let pool = SearcherPool::open(idx.path(), 1).unwrap();
+    let app = xref_server::router(pool, None);
+    let http = http_point_xref(&app, "a.c", 0, 0, &snapshot, None).await;
+    assert_eq!(http["status"], "unresolved");
+    assert_eq!(http["targets"], serde_json::json!([]));
+    let out = run_point_cli(
+        idx.path(),
+        root.path(),
+        &[
+            "a.c",
+            "--json",
+            "--snapshot",
+            &snapshot,
+            "--line-0",
+            "0",
+            "--character-utf16",
+            "0",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cli, http);
+    assert_eq!(cli["status"], "unresolved");
+
+    // Legacy text mode keeps its 1-based line/column convention and output.
+    let text = run_point_cli(idx.path(), root.path(), &["a.c", "1", "5"]);
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.starts_with("status: resolved\n"), "{stdout}");
+    assert!(
+        stdout.contains("target: function alpha at a.c:1:5 (rank 0, heuristic, scope current)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("references: 1"), "{stdout}");
+    assert!(stdout.contains("a.c:2:"), "{stdout}");
+    assert!(
+        stdout.contains("(call, heuristic, scope current)"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.trim_start().starts_with('{'),
+        "legacy output must remain text"
+    );
+
+    // Legacy text mode can also check an explicit matching snapshot.
+    let text_pinned = run_point_cli(
+        idx.path(),
+        root.path(),
+        &["a.c", "1", "5", "--snapshot", &snapshot],
+    );
+    assert!(text_pinned.status.success());
+    assert_eq!(text_pinned.stdout, text.stdout);
+}
+
+#[tokio::test]
+async fn cli_point_xref_requires_explicit_units_and_snapshot_and_rejects_stale_snapshot() {
+    let (root, idx, snapshot) = point_fixture("int alpha(void) { return 0; }\n");
+
+    // Missing snapshot, missing explicit units, mixed legacy/JSON modes.
+    for (args, needle) in [
+        (
+            vec!["a.c", "--json", "--line-0", "0", "--character-utf16", "4"],
+            "snapshot",
+        ),
+        (
+            vec![
+                "a.c",
+                "--json",
+                "--snapshot",
+                snapshot.as_str(),
+                "--line-0",
+                "0",
+            ],
+            "character-utf16",
+        ),
+        (
+            vec!["a.c", "1", "5", "--json", "--snapshot", snapshot.as_str()],
+            "positional LINE/COL",
+        ),
+        (
+            vec!["a.c", "1", "5", "--line-0", "0", "--character-utf16", "4"],
+            "require --json",
+        ),
+    ] {
+        let out = run_point_cli(idx.path(), root.path(), &args);
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "errors must not print JSON: {args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    }
+
+    let wrong = run_point_cli(
+        idx.path(),
+        root.path(),
+        &[
+            "a.c",
+            "--json",
+            "--snapshot",
+            "gen-wrong",
+            "--line-0",
+            "0",
+            "--character-utf16",
+            "4",
+        ],
+    );
+    assert!(!wrong.status.success());
+    assert!(wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("snapshot mismatch"));
+
+    // Rebuild to B: the old generation id must be rejected, not silently read
+    // as the new CURRENT snapshot's content.
+    let fresh_root = tempfile::tempdir().unwrap();
+    let fresh_idx = tempfile::tempdir().unwrap();
+    fs::write(
+        fresh_root.path().join("a.c"),
+        "int alpha(void) { return 0; }\n",
+    )
+    .unwrap();
+    build_index(&IndexOptions::new(fresh_root.path(), fresh_idx.path())).unwrap();
+    let old_snapshot = SearcherPool::open(fresh_idx.path(), 1)
+        .unwrap()
+        .snapshot_id()
+        .to_string();
+    fs::write(
+        fresh_root.path().join("a.c"),
+        "int beta(void) { return 0; }\n",
+    )
+    .unwrap();
+    build_index(&IndexOptions::new(fresh_root.path(), fresh_idx.path())).unwrap();
+    let new_snapshot = SearcherPool::open(fresh_idx.path(), 1)
+        .unwrap()
+        .snapshot_id()
+        .to_string();
+    assert_ne!(old_snapshot, new_snapshot);
+    let stale = run_point_cli(
+        fresh_idx.path(),
+        fresh_root.path(),
+        &[
+            "a.c",
+            "--json",
+            "--snapshot",
+            &old_snapshot,
+            "--line-0",
+            "0",
+            "--character-utf16",
+            "4",
+        ],
+    );
+    assert!(!stale.status.success());
+    assert!(stale.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("snapshot mismatch"));
+    let current = run_point_cli(
+        fresh_idx.path(),
+        fresh_root.path(),
+        &[
+            "a.c",
+            "--json",
+            "--snapshot",
+            &new_snapshot,
+            "--line-0",
+            "0",
+            "--character-utf16",
+            "4",
+        ],
+    );
+    assert!(
+        current.status.success(),
+        "{}",
+        String::from_utf8_lossy(&current.stderr)
+    );
+    let current_json: Value = serde_json::from_slice(&current.stdout).unwrap();
+    assert_eq!(current_json["snapshot_id"], new_snapshot.as_str());
+    assert_eq!(current_json["targets"][0]["name"], "beta");
+    assert!(!String::from_utf8_lossy(&current.stdout).contains("alpha"));
+}

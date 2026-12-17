@@ -58,16 +58,29 @@ xref search "helper file:src/*.h" -i .xref
 xref search needle -i .xref --json   # same JSON shape as /api/v1/search
 xref search needle -i .xref --json --snapshot gen-... --offset 100
 
-# Cross-references at file:line:col (1-based)
+# Cross-references at file:line:col (1-based) — legacy human text output
 xref xref src/util.c 42 7 -i .xref
+
+# Machine point xref: explicit snapshot + explicit 0-based UTF-16 units.
+# Stdout is clean JSON field-equal to GET /api/v1/xref; diagnostics go to stderr.
+xref xref src/util.c --json --snapshot gen-... \
+  --line-0 41 --character-utf16 6 -i .xref
+# Optional evidence filter: --origin <origin>
 
 # Serve the API + web UI
 xref serve -i .xref --static-dir web/dist --port 7890
+# Read-only explicit retained generation (never modifies CURRENT)
+xref serve -i .xref --snapshot gen-... --port 7891
 ```
 
 `--snapshot` rejects a different CURRENT. `--offset` is JSON-only and requires
-`--json`; JSON rejects `limit` outside 1..200, while HTTP clamps it. Both use
-the same validated query evaluator.
+`--json`; JSON search rejects `limit` outside 1..200, while HTTP clamps it.
+Both use the same validated query evaluator. For point `xref`, legacy text
+keeps 1-based `LINE COL`; `--json` requires `--snapshot`, `--line-0` and
+`--character-utf16` (0-based line / UTF-16 offset, identical to HTTP `line` /
+`character`), emits the shared HTTP point-xref JSON (targets, ranges,
+candidates, origins), and exits non-zero on errors without writing JSON to
+stdout. It never silently reads another snapshot.
 
 On Windows, set `CC=gcc` (or any working C compiler) if the MSVC C toolchain
 is not installed.
@@ -79,6 +92,16 @@ cd web
 npm install
 npm run build     # or: npm run dev (proxies /api to :7890)
 ```
+
+Keyboard search-result workflow: submit from the search box with `Enter`;
+`ArrowDown` from the search box focuses the current/first displayed result;
+in results `ArrowUp`/`ArrowDown` (plus `Home`/`End`) move focus between the
+currently displayed hits with a visible focus ring and `aria-label`; `Enter`
+opens the focused result's exact file point; `Escape` returns focus to the
+search box without clearing the original query. Result keys are scoped to the
+results region (never hijacked in the CodeMirror editor) and are ignored
+during IME composition; slow responses from a previous query cannot activate
+or replace the current batch.
 
 ## Query syntax
 

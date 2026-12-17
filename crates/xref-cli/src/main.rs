@@ -81,15 +81,34 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         offset: usize,
     },
-    /// Show cross-references at a file position (1-based line and column).
+    /// Show cross-references at a file position.
+    /// Legacy text mode uses 1-based LINE and COL.
     Xref {
         file: String,
-        line: u32,
-        col: u32,
+        /// Legacy text mode: 1-based line (omit when using --json).
+        line: Option<u32>,
+        /// Legacy text mode: 1-based column (omit when using --json).
+        col: Option<u32>,
         #[arg(short, long, default_value = ".xref")]
         index: PathBuf,
         #[arg(short, long)]
         root: Option<PathBuf>,
+        /// Emit machine JSON equal to GET /api/v1/xref.
+        /// Requires --snapshot, --line-0 and --character-utf16.
+        #[arg(long)]
+        json: bool,
+        /// Require this snapshot/generation (required with --json).
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// Machine mode: 0-based line number (same unit as HTTP `line`).
+        #[arg(long = "line-0")]
+        line_zero: Option<u32>,
+        /// Machine mode: 0-based UTF-16 character offset (same as HTTP `character`).
+        #[arg(long = "character-utf16")]
+        character_utf16: Option<u32>,
+        /// Machine mode: optional import origin filter (same as HTTP `origin`).
+        #[arg(long)]
+        origin: Option<String>,
     },
     /// Import a SCIP index into an existing index (M5).
     ImportScip {
@@ -232,9 +251,68 @@ fn main() -> Result<()> {
             col,
             index,
             root,
+            json,
+            snapshot,
+            line_zero,
+            character_utf16,
+            origin,
         } => {
+            if json {
+                let Some(expected) = snapshot.as_deref() else {
+                    anyhow::bail!(
+                        "--json requires --snapshot <generation>; point xref cannot use an implicit snapshot"
+                    );
+                };
+                if line.is_some() || col.is_some() {
+                    anyhow::bail!(
+                        "--json uses explicit 0-based --line-0 and --character-utf16; positional LINE/COL are legacy 1-based text mode only"
+                    );
+                }
+                let Some(line0) = line_zero else {
+                    anyhow::bail!("--json requires --line-0 <line> (0-based line)");
+                };
+                let Some(character0) = character_utf16 else {
+                    anyhow::bail!(
+                        "--json requires --character-utf16 <character> (0-based UTF-16 offset)"
+                    );
+                };
+                let root = resolve_root_for(root, &index, Some(expected));
+                let s = Searcher::open(&root, &index)?;
+                if expected != s.snapshot_id() {
+                    anyhow::bail!(
+                        "snapshot mismatch: expected {}, loaded {}",
+                        expected,
+                        s.snapshot_id()
+                    );
+                }
+                let value =
+                    xref_server::point_xref_json(&s, &file, line0, character0, origin.as_deref())
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
+                println!("{value}");
+                return Ok(());
+            }
+            if line_zero.is_some() || character_utf16.is_some() || origin.is_some() {
+                anyhow::bail!(
+                    "--line-0, --character-utf16 and --origin are machine-mode options and require --json"
+                );
+            }
+            let Some(line) = line else {
+                anyhow::bail!("missing LINE (legacy text mode is 1-based; machine mode uses --json --line-0 --character-utf16)");
+            };
+            let Some(col) = col else {
+                anyhow::bail!("missing COL (legacy text mode is 1-based)");
+            };
             let root = resolve_root(root, &index);
             let s = Searcher::open(&root, &index)?;
+            if let Some(expected) = snapshot.as_deref() {
+                if expected != s.snapshot_id() {
+                    anyhow::bail!(
+                        "snapshot mismatch: expected {}, loaded {}",
+                        expected,
+                        s.snapshot_id()
+                    );
+                }
+            }
             let meta = s
                 .store()
                 .file_by_path(&file)?

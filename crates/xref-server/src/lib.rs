@@ -959,28 +959,78 @@ async fn v1_xref(
     run(&st, move |s| v1_xref_in(s, p)).await
 }
 
-fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
-    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+#[derive(Debug)]
+pub enum PointXrefError {
+    NotFound(String),
+    BadRequest(String),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for PointXrefError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PointXrefError::NotFound(message) | PointXrefError::BadRequest(message) => {
+                f.write_str(message)
+            }
+            PointXrefError::Internal(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for PointXrefError {}
+
+impl From<ApiError> for PointXrefError {
+    fn from(error: ApiError) -> Self {
+        match error.code {
+            "not_found" => PointXrefError::NotFound(error.message),
+            "bad_request" => PointXrefError::BadRequest(error.message),
+            _ => PointXrefError::Internal(anyhow::anyhow!(error.message)),
+        }
+    }
+}
+
+impl From<anyhow::Error> for PointXrefError {
+    fn from(e: anyhow::Error) -> Self {
+        if let Some(q) = e.downcast_ref::<QueryError>() {
+            return PointXrefError::BadRequest(q.0.clone());
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::NotFound {
+                return PointXrefError::NotFound(format!("{:#}", e));
+            }
+        }
+        PointXrefError::Internal(e)
+    }
+}
+
+/// Shared point-xref parsing and evidence response for HTTP and CLI JSON.
+/// Coordinates are 0-based line and 0-based UTF-16 character offset, matching
+/// `GET /api/v1/xref`.
+pub fn point_xref_json(
+    searcher: &Searcher,
+    path: &str,
+    line: u32,
+    character: u32,
+    origin: Option<&str>,
+) -> std::result::Result<Value, PointXrefError> {
     let meta = searcher
         .store()
-        .file_by_path(&p.path)?
-        .ok_or_else(|| ApiError::not_found(format!("file not found: {}", p.path)))?;
-    let content = String::from_utf8_lossy(&searcher.read_file(&p.path)?).into_owned();
+        .file_by_path(path)?
+        .ok_or_else(|| PointXrefError::NotFound(format!("file not found: {path}")))?;
+    let content = String::from_utf8_lossy(&searcher.read_file(path)?).into_owned();
     let lines: Vec<&str> = content.split('\n').collect();
-    if p.line as usize >= lines.len() {
-        return Err(ApiError::bad_request(format!(
-            "line {} is out of range ({} lines)",
-            p.line,
+    if line as usize >= lines.len() {
+        return Err(PointXrefError::BadRequest(format!(
+            "line {line} is out of range ({} lines)",
             lines.len()
         )));
     }
-    let line_text = lines[p.line as usize].trim_end_matches('\r');
-    let byte_col = utf16_to_byte_col(line_text, p.character);
+    let line_text = lines[line as usize].trim_end_matches('\r');
+    let byte_col = utf16_to_byte_col(line_text, character);
 
-    let x =
-        searcher
-            .store()
-            .xref_at_with_origin(meta.id, p.line + 1, byte_col, p.origin.as_deref())?;
+    let x = searcher
+        .store()
+        .xref_at_with_origin(meta.id, line + 1, byte_col, origin)?;
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut targets: Vec<Value> = Vec::new();
     for t in &x.targets {
@@ -1048,7 +1098,7 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
             "origins": t.origins,
         }));
     }
-    Ok(Json(json!({
+    Ok(json!({
         "snapshot_id": searcher.snapshot_id(),
         "status": x.status,
         "primary_symbol_id": x.primary_symbol_id,
@@ -1061,7 +1111,18 @@ fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
         "candidate_count": x.candidate_count,
         "candidate_count_raw": x.candidate_count_raw,
         "candidates_truncated": x.candidates_truncated,
-    })))
+    }))
+}
+
+fn v1_xref_in(searcher: &Searcher, p: V1Xref) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    point_xref_json(searcher, &p.path, p.line, p.character, p.origin.as_deref())
+        .map(Json)
+        .map_err(|error| match error {
+            PointXrefError::NotFound(message) => ApiError::not_found(message),
+            PointXrefError::BadRequest(message) => ApiError::bad_request(message),
+            PointXrefError::Internal(error) => ApiError::from(error),
+        })
 }
 
 #[derive(Deserialize)]

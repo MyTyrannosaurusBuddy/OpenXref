@@ -16,8 +16,8 @@ slices.
 | #39 | Real SCIP C/C++/Java validation | C/C++/Java/Kotlin fixtures shipped | Real scip-clang + scip-java Java + scip-java Kotlin standalone fixtures committed and strict-verified; next broader contexts/relationships |
 | #40 | Explicit language/corpus capabilities | Partial | Capability matrix + per-snapshot language counts + TSX; next skip/parse-failure reasons and new grammars |
 | #41 | Evidence-aware relationships | Not started | Typed SCIP enclosing/call edges with origin/provenance; one-hop API |
-| #42 | Agent-native typed API/CLI/MCP | First slice shipped | `xref search --json` shares the HTTP hit shape; next `xref xref --json`, capabilities/schema and context bundle |
-| #43 | Human reading workbench | Partial | Refs paging + file outline + resizable detail panel shipped; next keyboard/open-preview and definition filters |
+| #42 | Agent-native typed API/CLI/MCP | Point xref JSON CLI shipped | `xref search --json` and `xref xref --json` share HTTP shapes, require explicit snapshot/units; next capabilities/schema and context bundle/MCP |
+| #43 | Human reading workbench | Keyboard search-result navigation shipped | Refs paging + file outline + resizable detail panel + keyboard result focus/move/open/Escape workflow; next broader keyboard/open-preview and definition filters |
 | #44 | Cross-project federation | Blocked on #33/#35/#36 | Authorized project catalog + bounded fan-out with snapshot vector |
 | #45 | History/blame/diff | Blocked on #33/#34 | Read-only Git adapter over pinned commits; no live-tree substitution |
 | #46 | CI/releases/compatibility gates | External SHA-256 manifest slice shipped | Three-OS package/install dry-run plus external manifest create/verify (filename/platform/version/build SHA binding); next tagged GitHub Release, provenance attestation and transitive notices |
