@@ -286,9 +286,29 @@ bytes `53..58`；`Cat#` `Cat.java:3:14..17` bytes `28..31`、`Cat#speak()`
 `other/Animal.java` 的关系列表为空，且无任何关系端点包含 `other/Animal#`，证明
 producer 端点和 typed evidence 不靠 simple name 串连。
 
-未覆盖：generated/external symbols、多 build context；relationship 尚未写入
-store/图 API（本切片只做 producer 真实证据和 `xref-scip` 观测），不宣称支持
-calls/动态分派、全部 override/interface 方向惯例或全量 producer。
+### 持久化 store 切片（#41 后续）
+
+`symbol_relationships` 表随每个 snapshot 的 SQLite 存在，`apply_scip_document`
+存入 producer 原始 `source_raw_symbol`/`target_raw_symbol`、全部四个原始 flags
+（包括全 false 的 producer-gap 条目）、`origin`、`source_file_id` 与稳定端点
+`source_symbol_id`/`target_symbol_id`。缺少本地定义的端点会物化为
+`kind='external'` 占位符（无 `symbol_locations`），cleanup 只在其没有关系、
+location 或 ref_target 证据时才回收；读取 API 仅做单表/端点查询
+`Store::scip_relationships(origin?)` 与 `Store::scip_relationships_for_symbol`，
+不提供图遍历、HTTP/UI/MCP，也不按同名推断边。
+
+`crates/xref-index/tests/scip_relationships.rs` 用已提交真实 Java fixture
+（不重做 producer，仅在临时 stage 重写 `project_root` 以跨平台严格导入 8/8）
+验证：重新打开快照可读回 6 条完整 package-qualified 原始边与 flags；重复导入
+幂等；同 origin 替换（清空关系的严格导入）只撤掉该 origin 旧边，另一 origin
+的 6 条相同边仍在，旧快照仍是 12 条不变（A/B 各 6）；strict fingerprint 失败
+不改 CURRENT/当前边；合成 fixture 覆盖外部无位置端点、全 false flags 与
+cleanup，以及 L1 重建时按 source document/origin 继承 edge、文档变化时旧边
+失效。
+
+未覆盖：generated/external symbols 的完整 producer 语义、多 build context；
+本切片仍不提供图查询/HTTP/UI，不宣称支持 calls/动态分派、全部
+override/interface 方向惯例或全量 producer。
 
 ## 真实 scip-java Kotlin 验证（2026-12-16）
 

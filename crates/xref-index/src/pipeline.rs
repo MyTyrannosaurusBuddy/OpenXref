@@ -1687,6 +1687,71 @@ fn inherit_l2(
         }
     }
 
+    // Persisted SCIP relationship rows carried from the parent. They belong
+    // to their source document's (file, origin) fact set, so a changed/deleted
+    // document drops its old edges just like its refs/locations. External
+    // endpoints have no local locations and remain valid constraints-free
+    // endpoints.
+    type ParentRelationship = (
+        String, // origin
+        i64,    // source_symbol_id
+        i64,    // target_symbol_id
+        String, // source_raw_symbol
+        String, // target_raw_symbol
+        i64,    // source_file_id
+        bool,   // is_reference
+        bool,   // is_implementation
+        bool,   // is_type_definition
+        bool,   // is_definition
+    );
+    let mut parent_relationships: Vec<ParentRelationship> = Vec::new();
+    let has_relationship_table = parent_db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='symbol_relationships')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? != 0;
+    if has_relationship_table {
+        let mut stmt = parent_db.prepare(
+            "SELECT origin, source_symbol_id, target_symbol_id,
+                    source_raw_symbol, target_raw_symbol, source_file_id,
+                    is_reference, is_implementation, is_type_definition, is_definition
+             FROM symbol_relationships",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, i64>(6)? != 0,
+                r.get::<_, i64>(7)? != 0,
+                r.get::<_, i64>(8)? != 0,
+                r.get::<_, i64>(9)? != 0,
+            ))
+        })?;
+        for row in rows {
+            let row = row?;
+            let Some(old_file) = row.5 else {
+                continue;
+            };
+            if inherited.contains_key(&(old_file, row.0.clone())) {
+                doc_targets
+                    .entry((old_file, row.0.clone()))
+                    .or_default()
+                    .insert(row.1);
+                doc_targets
+                    .entry((old_file, row.0.clone()))
+                    .or_default()
+                    .insert(row.2);
+                parent_relationships.push((
+                    row.0, row.1, row.2, row.3, row.4, old_file, row.6, row.7, row.8, row.9,
+                ));
+            }
+        }
+    }
+
     // Fixed point per (file, origin): only locations from the same origin
     // participate, so a broken origin never invalidates another one.
     loop {
@@ -1717,6 +1782,10 @@ fn inherit_l2(
             break;
         }
     }
+    let inherited_relationships: Vec<&ParentRelationship> = parent_relationships
+        .iter()
+        .filter(|rel| inherited.contains_key(&(rel.5, rel.0.clone())))
+        .collect();
     // Documents are counted once; contexts separately.
     let inherited_files: HashSet<i64> = inherited.keys().map(|(f, _)| *f).collect();
     let invalidated_documents = candidate_files.len().saturating_sub(inherited_files.len());
@@ -1737,6 +1806,10 @@ fn inherit_l2(
         for sym in doc_targets.get(key).into_iter().flatten() {
             needed.insert(*sym);
         }
+    }
+    for rel in &inherited_relationships {
+        needed.insert(rel.1);
+        needed.insert(rel.2);
     }
 
     let tx = store.conn().unchecked_transaction()?;
@@ -2012,6 +2085,43 @@ fn inherit_l2(
                 rusqlite::params![new_file, origin, state],
             )?;
         }
+    }
+
+    // 5. Raw SCIP relationship rows for inherited source documents, remapping
+    // both endpoint symbol ids to the new snapshot's ids. No edge is inferred
+    // beyond what the parent stored.
+    for rel in &inherited_relationships {
+        let old_file = rel.5;
+        let Some(new_file) = inherited.get(&(old_file, rel.0.clone())) else {
+            continue;
+        };
+        let (Some(new_source), Some(new_target)) = (sym_map.get(&rel.1), sym_map.get(&rel.2))
+        else {
+            anyhow::bail!(
+                "parent SCIP relationship endpoint is not mappable: {} -> {}",
+                rel.3,
+                rel.4
+            );
+        };
+        tx.execute(
+            "INSERT INTO symbol_relationships(
+               origin, source_symbol_id, target_symbol_id,
+               source_raw_symbol, target_raw_symbol, source_file_id,
+               is_reference, is_implementation, is_type_definition, is_definition)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            rusqlite::params![
+                rel.0,
+                new_source,
+                new_target,
+                rel.3,
+                rel.4,
+                new_file,
+                rel.6 as i32,
+                rel.7 as i32,
+                rel.8 as i32,
+                rel.9 as i32
+            ],
+        )?;
     }
     tx.commit()?;
 
@@ -2457,7 +2567,10 @@ fn cleanup_orphan_scip_symbols(conn: &rusqlite::Connection) -> Result<()> {
            AND NOT EXISTS (SELECT 1 FROM symbol_locations l
                             WHERE l.symbol_id=symbols.id)
            AND NOT EXISTS (SELECT 1 FROM ref_targets t
-                            WHERE t.symbol_id=symbols.id)",
+                            WHERE t.symbol_id=symbols.id)
+           AND NOT EXISTS (SELECT 1 FROM symbol_relationships r
+                            WHERE r.source_symbol_id=symbols.id
+                               OR r.target_symbol_id=symbols.id)",
         [],
     )?;
     Ok(())
@@ -2548,6 +2661,10 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         s.conn().execute(
             "DELETE FROM symbol_locations WHERE origin=?1 AND symbol_id IN
              (SELECT id FROM symbols WHERE scheme='scip')",
+            rusqlite::params![opts.origin],
+        )?;
+        s.conn().execute(
+            "DELETE FROM symbol_relationships WHERE origin=?1",
             rusqlite::params![opts.origin],
         )?;
         // The old descriptor set is gone with this origin's facts. Remove

@@ -285,6 +285,74 @@ CREATE TABLE IF NOT EXISTS includes (
 CREATE INDEX IF NOT EXISTS idx_includes_file ON includes(file_id);
 "#;
 
+/// Snapshot-local SCIP `SymbolInformation.relationships` evidence. Kept in a
+/// separate DDL constant so imports can create it in a copied parent DB that
+/// predates the table; the main schema also creates it on a fresh index.
+pub const RELATIONSHIP_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS symbol_relationships (
+  id                    INTEGER PRIMARY KEY,
+  origin                TEXT NOT NULL,
+  source_symbol_id      INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+  target_symbol_id      INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+  source_raw_symbol     TEXT NOT NULL,
+  target_raw_symbol     TEXT NOT NULL,
+  source_file_id        INTEGER REFERENCES files(id) ON DELETE SET NULL,
+  is_reference          INTEGER NOT NULL,
+  is_implementation     INTEGER NOT NULL,
+  is_type_definition    INTEGER NOT NULL,
+  is_definition         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_relationships_origin ON symbol_relationships(origin);
+CREATE INDEX IF NOT EXISTS idx_relationships_source ON symbol_relationships(source_symbol_id);
+CREATE INDEX IF NOT EXISTS idx_relationships_target ON symbol_relationships(target_symbol_id);
+"#;
+
+fn ensure_relationship_endpoint(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &HashMap<String, i64>,
+    key: &str,
+    raw: &str,
+    origin: &str,
+    confidence: &str,
+) -> Result<i64> {
+    if let Some(id) = ids.get(key) {
+        return Ok(*id);
+    }
+    if let Some(id) = tx
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
+            params![key],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
+    }
+    // Preserve exact external endpoints even when no local document/occurrence
+    // defines them. A later real descriptor may materialize this placeholder.
+    tx.execute(
+        "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,origin,confidence)
+         VALUES('scip',?1,?2,'',?3,'external',NULL,?4,?5)",
+        params![key, raw, raw, origin, confidence],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+fn map_relationship_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScipRelationshipRow> {
+    Ok(ScipRelationshipRow {
+        origin: r.get(0)?,
+        source_symbol: r.get(1)?,
+        target_symbol: r.get(2)?,
+        source_symbol_id: r.get(3)?,
+        target_symbol_id: r.get(4)?,
+        source_file_id: r.get(5)?,
+        is_reference: r.get::<_, i64>(6)? != 0,
+        is_implementation: r.get::<_, i64>(7)? != 0,
+        is_type_definition: r.get::<_, i64>(8)? != 0,
+        is_definition: r.get::<_, i64>(9)? != 0,
+    })
+}
+
 /// Resolution status values stored in `refs.resolution_status`.
 pub const STATUS_UNRESOLVED: &str = "unresolved";
 pub const STATUS_RESOLVED: &str = "resolved";
@@ -302,6 +370,23 @@ pub struct SymbolRow {
     pub container: Option<String>,
     pub scope: Option<String>,
     pub is_local: bool,
+}
+
+/// One persisted SCIP relationship row in the current snapshot. Raw endpoint
+/// strings are the producer's exact SCIP symbol spellings; the symbol ids may
+/// point to local symbols or to external placeholders without locations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScipRelationshipRow {
+    pub origin: String,
+    pub source_symbol: String,
+    pub target_symbol: String,
+    pub source_symbol_id: i64,
+    pub target_symbol_id: i64,
+    pub source_file_id: Option<i64>,
+    pub is_reference: bool,
+    pub is_implementation: bool,
+    pub is_type_definition: bool,
+    pub is_definition: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -428,6 +513,7 @@ impl Store {
              PRAGMA temp_store=MEMORY;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(RELATIONSHIP_SCHEMA)?;
         Ok(Self {
             conn,
             db_path: path.to_path_buf(),
@@ -461,6 +547,9 @@ impl Store {
              PRAGMA busy_timeout=5000;
              PRAGMA temp_store=MEMORY;",
         )?;
+        // Staged imports may copy a parent generation created before the
+        // relationship table existed; create it in the copied snapshot only.
+        conn.execute_batch(RELATIONSHIP_SCHEMA)?;
         Ok(Self {
             conn,
             db_path: path.to_path_buf(),
@@ -999,8 +1088,14 @@ impl Store {
              (SELECT id FROM symbols WHERE scheme='scip')",
             params![file_id, origin],
         )?;
+        // Re-applying one document replaces only its own origin's raw edges.
+        tx.execute(
+            "DELETE FROM symbol_relationships WHERE origin=?1 AND source_file_id=?2",
+            params![origin, file_id],
+        )?;
 
         let mut ids: HashMap<String, i64> = HashMap::new();
+        let mut raw_keys: HashMap<String, String> = HashMap::new();
         {
             let mut ins = tx.prepare(
                 "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,origin,confidence)
@@ -1068,6 +1163,7 @@ impl Store {
                 ])?;
                 let id: i64 = sel.query_row(params![s.key], |r| r.get(0))?;
                 ids.insert(s.key.clone(), id);
+                raw_keys.insert(s.raw_symbol.clone(), s.key.clone());
             }
         }
 
@@ -1141,6 +1237,57 @@ impl Store {
             )?;
         }
 
+        // Raw SCIP relationship evidence: preserve exact producer endpoint
+        // spellings and all four flags. Endpoints without a local location
+        // still get a stable external symbol placeholder and keep the edge.
+        if !facts.relationships.is_empty() {
+            let mut ins = tx.prepare(
+                "INSERT INTO symbol_relationships(
+                   origin, source_symbol_id, target_symbol_id,
+                   source_raw_symbol, target_raw_symbol, source_file_id,
+                   is_reference, is_implementation, is_type_definition, is_definition)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            )?;
+            for rel in &facts.relationships {
+                let source_key = raw_keys
+                    .get(&rel.source_symbol)
+                    .cloned()
+                    .unwrap_or_else(|| xref_scip::symbol_key(&rel.source_symbol, &facts.path));
+                let target_key = raw_keys
+                    .get(&rel.target_symbol)
+                    .cloned()
+                    .unwrap_or_else(|| xref_scip::symbol_key(&rel.target_symbol, &facts.path));
+                let source_id = ensure_relationship_endpoint(
+                    &tx,
+                    &ids,
+                    &source_key,
+                    &rel.source_symbol,
+                    origin,
+                    confidence,
+                )?;
+                let target_id = ensure_relationship_endpoint(
+                    &tx,
+                    &ids,
+                    &target_key,
+                    &rel.target_symbol,
+                    origin,
+                    confidence,
+                )?;
+                ins.execute(params![
+                    origin,
+                    source_id,
+                    target_id,
+                    rel.source_symbol,
+                    rel.target_symbol,
+                    file_id,
+                    rel.is_reference as i32,
+                    rel.is_implementation as i32,
+                    rel.is_type_definition as i32,
+                    rel.is_definition as i32,
+                ])?;
+            }
+        }
+
         tx.execute(
             "INSERT INTO document_coverage(file_id,origin,state) VALUES(?1,?2,'covered')
              ON CONFLICT(file_id,origin) DO UPDATE SET state='covered'",
@@ -1176,6 +1323,100 @@ impl Store {
             false,
             origin,
         )
+    }
+
+    fn has_table(&self, name: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            params![name],
+            |r| r.get::<_, i64>(0),
+        )? != 0)
+    }
+
+    /// Read persisted SCIP relationship rows for the current snapshot,
+    /// optionally restricted to one origin. Raw endpoint identities, every
+    /// flag and origin are returned; ordering is deterministic. This is a
+    /// single-table read, not graph traversal.
+    pub fn scip_relationships(&self, origin: Option<&str>) -> Result<Vec<ScipRelationshipRow>> {
+        if !self.has_table("symbol_relationships")? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        match origin {
+            Some(origin) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT origin, source_raw_symbol, target_raw_symbol,
+                            source_symbol_id, target_symbol_id, source_file_id,
+                            is_reference, is_implementation, is_type_definition, is_definition
+                     FROM symbol_relationships WHERE origin=?1
+                     ORDER BY origin, source_raw_symbol, target_raw_symbol,
+                              source_file_id, is_reference, is_implementation,
+                              is_type_definition, is_definition, id",
+                )?;
+                let rows = stmt.query_map(params![origin], map_relationship_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT origin, source_raw_symbol, target_raw_symbol,
+                            source_symbol_id, target_symbol_id, source_file_id,
+                            is_reference, is_implementation, is_type_definition, is_definition
+                     FROM symbol_relationships
+                     ORDER BY origin, source_raw_symbol, target_raw_symbol,
+                              source_file_id, is_reference, is_implementation,
+                              is_type_definition, is_definition, id",
+                )?;
+                let rows = stmt.query_map([], map_relationship_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read relationship rows where `symbol_id` is either the source or target
+    /// endpoint, optionally restricted to one origin. No transitive traversal.
+    pub fn scip_relationships_for_symbol(
+        &self,
+        symbol_id: i64,
+        origin: Option<&str>,
+    ) -> Result<Vec<ScipRelationshipRow>> {
+        if !self.has_table("symbol_relationships")? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut push_rows =
+            |stmt: &mut rusqlite::Statement<'_>, params: &[&dyn rusqlite::ToSql]| -> Result<()> {
+                let rows = stmt.query_map(params, map_relationship_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(())
+            };
+        let select = "SELECT origin, source_raw_symbol, target_raw_symbol,
+                             source_symbol_id, target_symbol_id, source_file_id,
+                             is_reference, is_implementation, is_type_definition, is_definition
+                      FROM symbol_relationships
+                      WHERE (source_symbol_id=?1 OR target_symbol_id=?1)";
+        let order = " ORDER BY origin, source_raw_symbol, target_raw_symbol,
+                      source_file_id, is_reference, is_implementation,
+                      is_type_definition, is_definition, id";
+        match origin {
+            Some(origin) => {
+                let mut stmt = self
+                    .conn
+                    .prepare(&format!("{select} AND origin=?2{order}"))?;
+                push_rows(&mut stmt, &[&symbol_id, &origin])?;
+            }
+            None => {
+                let mut stmt = self.conn.prepare(&format!("{select}{order}"))?;
+                push_rows(&mut stmt, &[&symbol_id])?;
+            }
+        }
+        Ok(out)
     }
 
     /// (origin, state, count) coverage summary.
