@@ -2765,3 +2765,366 @@ test('IME composition and editor keys are not hijacked by result navigation', as
   expect(new URL(page.url()).searchParams.get('path')).toBe(openedPath)
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
 })
+
+test('keyboard Enter opens file with visible editor focus and keyboard navigation', async ({
+  page,
+}) => {
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const hits =
+      url.searchParams.get('q') === 'nav'
+        ? [
+            hit('src/systemcalls.c', 3, 4, '    panic("x");'),
+            hit('src/two.c', 1, 5, 'void fast(void) { }'),
+          ]
+        : []
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits,
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: hits.length,
+        scanned_files: hits.length,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').focus()
+  await page.locator('#search').fill('nav')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').nth(1)).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect
+    .poll(() => {
+      const u = new URL(page.url())
+      return [u.searchParams.get('path'), u.searchParams.get('line'), u.searchParams.get('char')]
+    })
+    .toEqual(['src/two.c', '2', '6'])
+
+  // Only the winning keyboard intent transfers focus to the read-only editor.
+  await expect(page.locator('.cm-content')).toBeFocused()
+  await expect(page.locator('.cm-content')).toHaveAttribute('contenteditable', 'false')
+  await expect(page.locator('.cm-editor')).toHaveClass(/cm-focused/)
+  const focusStyle = await page.locator('.cm-content').evaluate((node) => {
+    const own = getComputedStyle(node)
+    const editor = getComputedStyle(node.closest('.cm-editor')!)
+    return {
+      ownOutline: own.outlineStyle,
+      ownWidth: parseFloat(own.outlineWidth),
+      editorOutline: editor.outlineStyle,
+      editorWidth: parseFloat(editor.outlineWidth),
+    }
+  })
+  expect(focusStyle.ownOutline).not.toBe('none')
+  expect(focusStyle.ownWidth).toBeGreaterThan(0)
+  expect(focusStyle.editorOutline).not.toBe('none')
+  expect(focusStyle.editorWidth).toBeGreaterThan(0)
+
+  // Keyboard navigation works directly in the read-only editor after commit.
+  const beforeLine = await page.evaluate(() => {
+    const view = (window as unknown as { __xrefView: { state: { selection: { main: { head: number } }; doc: { lineAt: (pos: number) => { number: number } } } } }).__xrefView
+    return view.state.doc.lineAt(view.state.selection.main.head).number
+  })
+  await page.keyboard.press('ArrowUp')
+  const afterLine = await page.evaluate(() => {
+    const view = (window as unknown as { __xrefView: { state: { selection: { main: { head: number } }; doc: { lineAt: (pos: number) => { number: number } } } } }).__xrefView
+    return view.state.doc.lineAt(view.state.selection.main.head).number
+  })
+  expect(afterLine).toBe(beforeLine - 1)
+  await expect(page.locator('.cm-content')).toBeFocused()
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/two.c')
+})
+
+test('mouse open and failed open do not steal focus', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const hits =
+      url.searchParams.get('q') === 'nav'
+        ? [
+            hit('src/systemcalls.c', 3, 4, '    panic("x");'),
+            hit('src/two.c', 1, 5, 'void fast(void) { }'),
+          ]
+        : []
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits,
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: hits.length,
+        scanned_files: hits.length,
+        full_scan: false,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('nav')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await page.locator('.hit').nth(1).click()
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  const afterMouse = await page.evaluate(() => document.activeElement?.className ?? '')
+  expect(afterMouse).not.toContain('cm-content')
+
+  // Failed keyboard open leaves the results/error visible and never focuses editor.
+  await page.route('**/api/v1/file**', async (route) => {
+    const path = new URL(route.request().url()).searchParams.get('path')
+    if (path === 'src/systemcalls.c') {
+      await route.fulfill({ status: 500, json: { error: 'boom' } })
+      return
+    }
+    await route.fallback()
+  })
+  await page.locator('#search').fill('nav')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await page.locator('#search').focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').first()).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#results .error')).toContainText('boom')
+  await expect(page.locator('#editor')).toBeHidden()
+  const afterFailure = await page.evaluate(() => document.activeElement?.className ?? '')
+  expect(afterFailure).not.toContain('cm-content')
+})
+
+test('pending keyboard open never steals focus already moved by the user', async ({
+  page,
+}) => {
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const hits =
+      url.searchParams.get('q') === 'nav'
+        ? [
+            hit('src/systemcalls.c', 3, 4, '    panic("x");'),
+            hit('src/two.c', 1, 5, 'void fast(void) { }'),
+          ]
+        : []
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits,
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: hits.length,
+        scanned_files: hits.length,
+        full_scan: false,
+      },
+    })
+  })
+  const release = await gateFirstFile(page, 'src/systemcalls.c')
+  await openApp(page)
+  await page.locator('#search').fill('nav')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await page.locator('#search').focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').first()).toBeFocused()
+  const request = page.waitForRequest(
+    (r) => r.url().includes('/api/v1/file?') && r.url().includes('path=src%2Fsystemcalls.c'),
+  )
+  await page.keyboard.press('Enter')
+  await request
+  // User deliberately focuses the search field while the file is pending.
+  await page.locator('#search').focus()
+  release()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#search')).toBeFocused()
+  await expect(page.locator('.cm-content')).not.toBeFocused()
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/systemcalls.c')
+})
+
+test('slow keyboard A then keyboard B lets only winning B focus the editor', async ({
+  page,
+}) => {
+  await installMocks(page)
+  let releaseA!: () => void
+  let releaseB!: () => void
+  const gateA = new Promise<void>((resolve) => {
+    releaseA = resolve
+  })
+  const gateB = new Promise<void>((resolve) => {
+    releaseB = resolve
+  })
+  let blockedA = false
+  let blockedB = false
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const hits =
+      url.searchParams.get('q') === 'nav'
+        ? [
+            hit('src/systemcalls.c', 3, 4, '    panic("x");'),
+            hit('src/two.c', 1, 5, 'void fast(void) { }'),
+          ]
+        : []
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits,
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: hits.length,
+        scanned_files: hits.length,
+        full_scan: false,
+      },
+    })
+  })
+  await page.route('**/api/v1/file**', async (route) => {
+    const path = new URL(route.request().url()).searchParams.get('path')
+    if (path === 'src/systemcalls.c' && !blockedA) {
+      blockedA = true
+      await gateA
+    } else if (path === 'src/two.c' && !blockedB) {
+      blockedB = true
+      await gateB
+    }
+    await route.fallback()
+  })
+  await openApp(page)
+  await page.locator('#search').fill('nav')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await page.locator('#search').focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').first()).toBeFocused()
+  const requestA = page.waitForRequest(
+    (r) => r.url().includes('/api/v1/file?') && r.url().includes('path=src%2Fsystemcalls.c'),
+  )
+  await page.keyboard.press('Enter')
+  await requestA
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').nth(1)).toBeFocused()
+  const requestB = page.waitForRequest(
+    (r) => r.url().includes('/api/v1/file?') && r.url().includes('path=src%2Ftwo.c'),
+  )
+  await page.keyboard.press('Enter')
+  await requestB
+  // Stale A returns first: it must not commit, focus editor, or change URL.
+  releaseA()
+  await page.waitForTimeout(200)
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('.hit').nth(1)).toBeFocused()
+  expect(new URL(page.url()).searchParams.get('q')).toBe('nav')
+  releaseB()
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get('path'))
+    .toBe('src/two.c')
+  await expect(page.locator('.cm-content')).toBeFocused()
+})
+
+test('browser Back and explicit return restore query and usable focus; slow restore does not steal focus', async ({
+  page,
+}) => {
+  await installMocks(page)
+  await page.route('**/api/v1/search**', async (route) => {
+    const url = new URL(route.request().url())
+    const q = url.searchParams.get('q') ?? ''
+    if (q !== 'nav') {
+      await route.fallback()
+      return
+    }
+    const hits = [
+      hit('src/systemcalls.c', 3, 4, '    panic("x");'),
+      hit('src/two.c', 1, 5, 'void fast(void) { }'),
+    ]
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits,
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: hits.length,
+        scanned_files: hits.length,
+        full_scan: false,
+      },
+    })
+  })
+
+  await openApp(page)
+  await page.locator('#search').fill('nav')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await page.locator('#search').focus()
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect(page.locator('.cm-content')).toBeFocused()
+
+  // Browser Back restores query/results and a usable search focus.
+  await page.goBack()
+  await expect(page.locator('#results')).toBeVisible()
+  await expect(page.locator('#search')).toHaveValue('nav')
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('#search')).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').first()).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.cm-content')).toBeFocused()
+
+  // Slow Back-restore while user moves focus elsewhere must not steal focus.
+  let releaseRestore!: () => void
+  const gate = new Promise<void>((resolve) => {
+    releaseRestore = resolve
+  })
+  let holdNextNav = true
+  await page.route('**/api/v1/search**', async (route) => {
+    const q = new URL(route.request().url()).searchParams.get('q')
+    if (q === 'nav' && holdNextNav) {
+      holdNextNav = false
+      await gate
+    }
+    await route.fallback()
+  })
+  await page.goBack()
+  await page.waitForTimeout(100)
+  await page.locator('#xref-resizer').focus()
+  releaseRestore()
+  await expect(page.locator('#results')).toBeVisible()
+  await expect(page.locator('.hit')).toHaveCount(2)
+  await expect(page.locator('#xref-resizer')).toBeFocused()
+  await expect(page.locator('#search')).not.toBeFocused()
+})
+
+test('explicit return entry restores search query and usable keyboard focus', async ({
+  page,
+}) => {
+  const xref = structuredClone(defaultXref)
+  xref.targets = [
+    {
+      ...target(1, 'panic', location('src/systemcalls.c', 0, 5), location('src/defs.c', 0, 5)),
+      locations: [
+        { ...location('src/defs.c', 0, 5), role: 'definition' },
+        { ...location('src/systemcalls.c', 0, 5), role: 'declaration' },
+      ],
+    },
+  ] as never
+  await installMocks(page, { xref })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  const searchAll = page.locator('.xref-search-occurrences')
+  await expect(searchAll).toBeVisible()
+  await searchAll.click()
+  await expect(page.locator('#search')).toHaveValue('panic')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('#search')).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.hit').first()).toBeFocused()
+})

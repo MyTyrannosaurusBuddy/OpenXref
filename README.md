@@ -115,11 +115,17 @@ Keyboard search-result workflow: submit from the search box with `Enter`;
 `ArrowDown` from the search box focuses the current/first displayed result;
 in results `ArrowUp`/`ArrowDown` (plus `Home`/`End`) move focus between the
 currently displayed hits with a visible focus ring and `aria-label`; `Enter`
-opens the focused result's exact file point; `Escape` returns focus to the
-search box without clearing the original query. Result keys are scoped to the
-results region (never hijacked in the CodeMirror editor) and are ignored
-during IME composition; slow responses from a previous query cannot activate
-or replace the current batch.
+opens the focused result's exact file point and, when that winning keyboard
+intent commits successfully, moves focus into the read-only CodeMirror viewer
+so arrow/Home/End navigation works immediately with a visible outline.
+`Escape` in results returns focus to the search box without clearing the
+original query; browser Back to a search entry or the xref panel's explicit
+`Search all occurrences` entry restores the query and usable search focus
+(without stealing focus if the user moved elsewhere while a search was in
+flight). Mouse opens, failures, superseded responses and active IME
+composition never steal focus. Result keys are scoped to the results region
+(never hijacked in the editor) and are ignored during composition; slow
+responses from a previous query cannot activate or replace the current batch.
 
 ## Query syntax
 

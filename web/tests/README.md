@@ -24,6 +24,8 @@ Coverage:
 - external target stays external
 - keyboard-only search result focus/move/Enter/Escape workflow with visible focus and aria labels
 - keyboard empty results, changed-query stale-result rejection, IME/editor key isolation
+- keyboard Enter result focus handoff into the read-only CodeMirror viewer, visible editor outline and editor key navigation
+- mouse/failed/pending-open focus ownership, slow keyboard A/B race winner focus, browser Back and explicit `Search all occurrences` query/focus restoration (including slow restore focus guard)
 
 The tests are written against commit `1f2e0be` and the test harness at the commit
 that adds this file. Report the actual commit with:

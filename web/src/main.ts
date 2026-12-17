@@ -541,6 +541,17 @@ let detailEpoch = 0
  * so the latest navigation intent (same batch B after slow A) can win.
  * A new search or leaving the results view bumps this token. */
 let resultBatch = 0
+/** Explicit keyboard-origin intent for opening a displayed result row. Only
+ * this path may hand focus to the editor after a successful commit. */
+interface KeyboardOpenIntent {
+  row: HTMLButtonElement
+  token: number
+}
+let pendingKeyboardIntent: KeyboardOpenIntent | null = null
+let focusIntentSeq = 0
+/** Search input IME composition state; programmatic focus must not disturb
+ * active composition or move its selection. */
+let searchImeComposing = false
 type SpanState = 'unavailable' | 'partial' | 'complete'
 /** Complete blocks undecorated clicks; partial keeps the fallback. */
 let spanState: SpanState = 'unavailable'
@@ -605,6 +616,13 @@ const view = new EditorView({
       // must never drift from the indexed source coordinates.
       EditorState.readOnly.of(true),
       EditorView.editable.of(false),
+      // A read-only CodeMirror content element is not keyboard-focusable by
+      // default; make it a real focus target for keyboard result navigation
+      // while preserving contenteditable="false"/readOnly.
+      EditorView.contentAttributes.of({
+        tabindex: '0',
+        'aria-label': 'Source code viewer',
+      }),
       keymap.of(defaultKeymap),
       syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
       EditorView.theme({
@@ -739,6 +757,7 @@ async function runSearch(
   q: string,
   record = true,
   mode: SearchMode = searchMode,
+  opts: { restoreSearchFocus?: boolean } = {},
 ) {
   const query = q.trim()
   if (!query) return
@@ -769,6 +788,7 @@ async function runSearch(
     const res = await fetchSearchPage(mode, query, 0)
     if (epoch !== viewEpoch) return
     renderSearchPage(mode, res, false)
+    if (opts.restoreSearchFocus) restoreSearchFocus(epoch)
   } catch (e) {
     if (epoch !== viewEpoch) return
     if (isSnapshotError(e)) {
@@ -790,6 +810,24 @@ let searchOffset = 0
 let searchShown = 0
 let resultFocusIndex = 0
 
+function restoreSearchFocus(epoch: number) {
+  if (epoch !== viewEpoch || searchImeComposing) return
+  const active = document.activeElement
+  if (active === searchInput) return
+  // Only hand focus back when the user has not moved focus elsewhere while
+  // the search was in flight (body/documentElement/null are the neutral state).
+  if (
+    active !== null &&
+    active !== document.body &&
+    active !== document.documentElement
+  ) {
+    return
+  }
+  searchInput.focus()
+  const end = searchInput.value.length
+  searchInput.setSelectionRange(end, end)
+}
+
 function currentResultRows(): HTMLButtonElement[] {
   if (resultsEl.hidden) return []
   return Array.from(resultsEl.querySelectorAll<HTMLButtonElement>('.hit')).filter(
@@ -809,13 +847,17 @@ function isCurrentResultRow(row: HTMLButtonElement): boolean {
 function registerResultRow(
   row: HTMLButtonElement,
   label: string,
-  action: () => unknown,
+  action: (intent: KeyboardOpenIntent | null) => unknown,
 ) {
   row.dataset.resultBatch = String(resultBatch)
   row.setAttribute('aria-label', label)
   row.onclick = () => {
+    // Consume the explicit keyboard intent synchronously; mouse clicks never
+    // set it, and a keyboard intent belongs only to this exact row.
+    const intent = pendingKeyboardIntent
+    pendingKeyboardIntent = null
     if (!isCurrentResultRow(row)) return
-    void action()
+    void action(intent && intent.row === row ? intent : null)
   }
 }
 
@@ -1041,7 +1083,10 @@ function renderFullResults(res: SearchResponse, append: boolean) {
       registerResultRow(
         row,
         `Open ${path} line ${h.start_line + 1} column ${h.start_character + 1}: ${h.text.trim()}`,
-        () => openFile(path, h.start_line, h.start_character),
+        (intent) =>
+          openFile(path, h.start_line, h.start_character, {
+            focusOnCommitted: intent,
+          }),
       )
       group.appendChild(row)
     }
@@ -1067,12 +1112,10 @@ function renderSymbolResults(res: SymbolSearchResponse, append: boolean) {
     registerResultRow(
       row,
       `Open ${symbol.path} line ${symbol.start_line + 1} column ${symbol.start_character + 1}: ${symbol.name} (${symbol.kind}, ${symbol.role})`,
-      () =>
-        openFile(
-          symbol.path,
-          symbol.start_line,
-          symbol.start_character,
-        ),
+      (intent) =>
+        openFile(symbol.path, symbol.start_line, symbol.start_character, {
+          focusOnCommitted: intent,
+        }),
     )
     resultsEl.appendChild(row)
   }
@@ -1094,7 +1137,9 @@ function renderFileResults(res: FileSearchResponse, append: boolean) {
       el('span', 'ln', file.lang ?? 'file'),
       el('span', 'tx', file.path),
     )
-    registerResultRow(row, `Open file ${file.path}`, () => openFile(file.path))
+    registerResultRow(row, `Open file ${file.path}`, (intent) =>
+      openFile(file.path, undefined, undefined, { focusOnCommitted: intent }),
+    )
     resultsEl.appendChild(row)
   }
   if (res.files.length === 0 && searchShown === 0) {
@@ -1479,6 +1524,9 @@ interface OpenFileOptions {
   recordHistory?: boolean
   /** Character to put in the URL when the caller does not open an xref panel. */
   recordChar?: number
+  /** Explicit keyboard result-row intent that may hand focus to the editor
+   * only when this open wins and commits successfully. */
+  focusOnCommitted?: KeyboardOpenIntent | null
 }
 
 /**
@@ -1537,6 +1585,19 @@ async function openFile(
       }
     }
     if (epoch !== viewEpoch) return { status: 'superseded' }
+    // Evaluate focus handoff before show('editor') hides #results (which
+    // would otherwise blur the origin row and change activeElement). Only
+    // the explicit keyboard result intent, still focused on its current-batch
+    // row, and still the winning epoch may focus the editor.
+    const focusRow = opts.focusOnCommitted?.row ?? null
+    const shouldFocusEditor =
+      focusRow !== null &&
+      epoch === viewEpoch &&
+      focusRow.isConnected &&
+      resultsEl.contains(focusRow) &&
+      !resultsEl.hidden &&
+      focusRow.dataset.resultBatch === String(resultBatch) &&
+      document.activeElement === focusRow
     currentPath = path
     currentStartLine = res.start_line
     currentTotalLines = res.total_lines
@@ -1573,6 +1634,7 @@ async function openFile(
         void showXref(targetLine, targetChar, epoch, false)
       }
     }
+    if (shouldFocusEditor) view.focus()
     void loadSpans(path, res.start_line, res.end_line, epoch)
     return { status: 'committed', fileEpoch: epoch, detailEpoch: detail }
   } catch (e) {
@@ -1757,7 +1819,7 @@ function renderLocationHead(
     const searchAll = el('button', 'file-link xref-search-occurrences', 'Search all occurrences')
     searchAll.onclick = () => {
       searchInput.value = target.name
-      void runSearch(target.name, true, 'full')
+      void runSearch(target.name, true, 'full', { restoreSearchFocus: true })
     }
     head.appendChild(searchAll)
   }
@@ -2189,7 +2251,10 @@ async function loadTree(container: HTMLElement, path: string) {
 // Init
 // ---------------------------------------------------------------------------
 
-async function applyUrlState(state = readUrlState()) {
+async function applyUrlState(
+  state = readUrlState(),
+  opts: { restoreSearchFocus?: boolean } = {},
+) {
   // History restoration is a view intent too: an in-flight file/search from
   // the previous entry must not commit after the user goes back/forward.
   // Recording is controlled by the caller (`recordHistory: false` /
@@ -2206,7 +2271,9 @@ async function applyUrlState(state = readUrlState()) {
   } else if (state.dir !== undefined) {
     await showDirectory(state.dir, false)
   } else if (q) {
-    await runSearch(q, false, normalizeSearchMode(state.mode))
+    await runSearch(q, false, normalizeSearchMode(state.mode), {
+      restoreSearchFocus: opts.restoreSearchFocus === true,
+    })
   } else {
     currentPath = null
     clearXref()
@@ -2217,7 +2284,14 @@ async function applyUrlState(state = readUrlState()) {
 
 window.addEventListener('popstate', () => {
   if (!snapshotId) return
-  void applyUrlState(readUrlState())
+  void applyUrlState(readUrlState(), { restoreSearchFocus: true })
+})
+
+searchInput.addEventListener('compositionstart', () => {
+  searchImeComposing = true
+})
+searchInput.addEventListener('compositionend', () => {
+  searchImeComposing = false
 })
 
 searchInput.addEventListener('keydown', (e) => {
@@ -2286,6 +2360,7 @@ resultsEl.addEventListener('keydown', (event) => {
   if (event.key === 'Enter') {
     event.preventDefault()
     resultFocusIndex = index
+    pendingKeyboardIntent = { row: target, token: ++focusIntentSeq }
     target.click()
     return
   }
