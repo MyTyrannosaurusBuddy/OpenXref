@@ -2,8 +2,13 @@
 
 pub mod candidate;
 pub mod query;
+pub mod query_ast;
 pub mod trigram;
 
 pub use candidate::Constraint;
 pub use query::{parse_query, Pattern, Query, QueryTerm};
+pub use query_ast::{
+    parse_query_ast, Expr, FileField, QueryAst, QueryAstError, TextPatternKind,
+    MAX_QUERY_AST_DEPTH, MAX_QUERY_AST_INPUT_BYTES, QUERY_AST_VERSION,
+};
 pub use trigram::{required_literals, IndexBuilder, TrigramIndex};

@@ -1,0 +1,495 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "plain_literal",
+      "input": "foo",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "literal", "value": "foo" }
+      }
+    },
+    {
+      "name": "legacy_default_adjacent_terms_are_implicit_and",
+      "input": "foo bar",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "and",
+          "left": { "type": "text", "pattern": "literal", "value": "foo" },
+          "right": { "type": "text", "pattern": "literal", "value": "bar" }
+        }
+      }
+    },
+    {
+      "name": "explicit_and",
+      "input": "foo AND bar",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "and",
+          "left": { "type": "text", "pattern": "literal", "value": "foo" },
+          "right": { "type": "text", "pattern": "literal", "value": "bar" }
+        }
+      }
+    },
+    {
+      "name": "and_is_left_associative",
+      "input": "a AND b AND c",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "and",
+          "left": {
+            "type": "and",
+            "left": { "type": "text", "pattern": "literal", "value": "a" },
+            "right": { "type": "text", "pattern": "literal", "value": "b" }
+          },
+          "right": { "type": "text", "pattern": "literal", "value": "c" }
+        }
+      }
+    },
+    {
+      "name": "or_is_left_associative",
+      "input": "a OR b OR c",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "or",
+          "left": {
+            "type": "or",
+            "left": { "type": "text", "pattern": "literal", "value": "a" },
+            "right": { "type": "text", "pattern": "literal", "value": "b" }
+          },
+          "right": { "type": "text", "pattern": "literal", "value": "c" }
+        }
+      }
+    },
+    {
+      "name": "and_binds_tighter_than_or",
+      "input": "a OR b AND c",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "or",
+          "left": { "type": "text", "pattern": "literal", "value": "a" },
+          "right": {
+            "type": "and",
+            "left": { "type": "text", "pattern": "literal", "value": "b" },
+            "right": { "type": "text", "pattern": "literal", "value": "c" }
+          }
+        }
+      }
+    },
+    {
+      "name": "or_after_and_groups_left",
+      "input": "a AND b OR c",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "or",
+          "left": {
+            "type": "and",
+            "left": { "type": "text", "pattern": "literal", "value": "a" },
+            "right": { "type": "text", "pattern": "literal", "value": "b" }
+          },
+          "right": { "type": "text", "pattern": "literal", "value": "c" }
+        }
+      }
+    },
+    {
+      "name": "parentheses_override_precedence",
+      "input": "(a OR b) AND c",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "and",
+          "left": {
+            "type": "or",
+            "left": { "type": "text", "pattern": "literal", "value": "a" },
+            "right": { "type": "text", "pattern": "literal", "value": "b" }
+          },
+          "right": { "type": "text", "pattern": "literal", "value": "c" }
+        }
+      }
+    },
+    {
+      "name": "nested_parentheses",
+      "input": "a AND (b OR (c AND d))",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "and",
+          "left": { "type": "text", "pattern": "literal", "value": "a" },
+          "right": {
+            "type": "or",
+            "left": { "type": "text", "pattern": "literal", "value": "b" },
+            "right": {
+              "type": "and",
+              "left": { "type": "text", "pattern": "literal", "value": "c" },
+              "right": { "type": "text", "pattern": "literal", "value": "d" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "not_binds_tighter_than_and",
+      "input": "NOT a AND b",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "and",
+          "left": {
+            "type": "not",
+            "inner": { "type": "text", "pattern": "literal", "value": "a" }
+          },
+          "right": { "type": "text", "pattern": "literal", "value": "b" }
+        }
+      }
+    },
+    {
+      "name": "double_not",
+      "input": "NOT NOT a",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "not",
+          "inner": {
+            "type": "not",
+            "inner": { "type": "text", "pattern": "literal", "value": "a" }
+          }
+        }
+      }
+    },
+    {
+      "name": "not_group",
+      "input": "NOT (a OR b)",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "not",
+          "inner": {
+            "type": "or",
+            "left": { "type": "text", "pattern": "literal", "value": "a" },
+            "right": { "type": "text", "pattern": "literal", "value": "b" }
+          }
+        }
+      }
+    },
+    {
+      "name": "adjacency_before_not_is_implicit_and",
+      "input": "a NOT b",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "and",
+          "left": { "type": "text", "pattern": "literal", "value": "a" },
+          "right": {
+            "type": "not",
+            "inner": { "type": "text", "pattern": "literal", "value": "b" }
+          }
+        }
+      }
+    },
+    {
+      "name": "adjacency_before_group_is_implicit_and",
+      "input": "a (b OR c)",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "and",
+          "left": { "type": "text", "pattern": "literal", "value": "a" },
+          "right": {
+            "type": "or",
+            "left": { "type": "text", "pattern": "literal", "value": "b" },
+            "right": { "type": "text", "pattern": "literal", "value": "c" }
+          }
+        }
+      }
+    },
+    {
+      "name": "phrase",
+      "input": "\"foo bar\"",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "phrase", "value": "foo bar" }
+      }
+    },
+    {
+      "name": "file_condition",
+      "input": "file:src/a.c",
+      "ast": {
+        "version": 1,
+        "root": { "type": "file", "field": "file", "value": "src/a.c" }
+      }
+    },
+    {
+      "name": "path_condition",
+      "input": "path:test/",
+      "ast": {
+        "version": 1,
+        "root": { "type": "file", "field": "path", "value": "test/" }
+      }
+    },
+    {
+      "name": "quoted_field_value",
+      "input": "file:\"a b.cpp\"",
+      "ast": {
+        "version": 1,
+        "root": { "type": "file", "field": "file", "value": "a b.cpp" }
+      }
+    },
+    {
+      "name": "legacy_negated_path",
+      "input": "-path:test/",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "not",
+          "inner": { "type": "file", "field": "path", "value": "test/" }
+        }
+      }
+    },
+    {
+      "name": "legacy_negated_file",
+      "input": "-file:test/a.c",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "not",
+          "inner": { "type": "file", "field": "file", "value": "test/a.c" }
+        }
+      }
+    },
+    {
+      "name": "leading_hyphen_plain_text_is_literal",
+      "input": "-foo",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "literal", "value": "-foo" }
+      }
+    },
+    {
+      "name": "same_text_in_field",
+      "input": "file:needle",
+      "ast": {
+        "version": 1,
+        "root": { "type": "file", "field": "file", "value": "needle" }
+      }
+    },
+    {
+      "name": "same_text_as_quoted_literal",
+      "input": "\"file:needle\"",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "phrase", "value": "file:needle" }
+      }
+    },
+    {
+      "name": "escaped_colon_is_literal_text",
+      "input": "file\\:needle",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "literal", "value": "file\\:needle" }
+      }
+    },
+    {
+      "name": "quoted_keyword_is_phrase_not_operator",
+      "input": "\"AND\"",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "phrase", "value": "AND" }
+      }
+    },
+    {
+      "name": "lowercase_and_is_text_not_operator",
+      "input": "foo and bar",
+      "ast": {
+        "version": 1,
+        "root": {
+          "type": "and",
+          "left": {
+            "type": "and",
+            "left": { "type": "text", "pattern": "literal", "value": "foo" },
+            "right": { "type": "text", "pattern": "literal", "value": "and" }
+          },
+          "right": { "type": "text", "pattern": "literal", "value": "bar" }
+        }
+      }
+    },
+    {
+      "name": "field_value_keyword_is_value",
+      "input": "file:AND",
+      "ast": {
+        "version": 1,
+        "root": { "type": "file", "field": "file", "value": "AND" }
+      }
+    },
+    {
+      "name": "escaped_keyword_is_text",
+      "input": "\\AND",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "literal", "value": "\\AND" }
+      }
+    },
+    {
+      "name": "escaped_space_is_retained_in_literal",
+      "input": "foo\\ bar",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "literal", "value": "foo\\ bar" }
+      }
+    },
+    {
+      "name": "escaped_quote_in_phrase_retains_backslash",
+      "input": "\"a \\\"b\\\" c\"",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "phrase", "value": "a \\\"b\\\" c" }
+      }
+    },
+    {
+      "name": "escaped_parens_are_literal_not_grouping",
+      "input": "foo\\(bar\\)",
+      "ast": {
+        "version": 1,
+        "root": { "type": "text", "pattern": "literal", "value": "foo\\(bar\\)" }
+      }
+    },
+    {
+      "name": "escaped_space_in_field_value",
+      "input": "file:src\\ dir/a.c",
+      "ast": {
+        "version": 1,
+        "root": { "type": "file", "field": "file", "value": "src\\ dir/a.c" }
+      }
+    },
+    {
+      "name": "unsupported_regex_is_explicit_error",
+      "input": "/foo+/",
+      "error": { "kind": "unsupported_pattern", "offset": 0 }
+    },
+    {
+      "name": "unterminated_regex_is_explicit_error",
+      "input": "/foo",
+      "error": { "kind": "unterminated_regex", "offset": 0 }
+    },
+    {
+      "name": "unsupported_lang_field",
+      "input": "lang:c++",
+      "error": { "kind": "unsupported_field", "offset": 0 }
+    },
+    {
+      "name": "unsupported_sym_field",
+      "input": "sym:main",
+      "error": { "kind": "unsupported_field", "offset": 0 }
+    },
+    {
+      "name": "unsupported_case_field",
+      "input": "case:yes",
+      "error": { "kind": "unsupported_field", "offset": 0 }
+    },
+    {
+      "name": "unsupported_unknown_field",
+      "input": "bogus:value",
+      "error": { "kind": "unsupported_field", "offset": 0 }
+    },
+    {
+      "name": "bare_colon_text_is_treated_as_field_boundary_error",
+      "input": "std::vector",
+      "error": { "kind": "unsupported_field", "offset": 0 }
+    },
+    {
+      "name": "empty_file_field_value",
+      "input": "file:",
+      "error": { "kind": "empty_field_value", "offset": 0 }
+    },
+    {
+      "name": "quoted_empty_path_field_value",
+      "input": "path:\"\"",
+      "error": { "kind": "empty_field_value", "offset": 0 }
+    },
+    {
+      "name": "empty_query",
+      "input": "",
+      "error": { "kind": "empty_query", "offset": null }
+    },
+    {
+      "name": "whitespace_only_query",
+      "input": "  \t\n",
+      "error": { "kind": "empty_query", "offset": null }
+    },
+    {
+      "name": "empty_group",
+      "input": "()",
+      "error": { "kind": "empty_group", "offset": 1 }
+    },
+    {
+      "name": "empty_group_with_spaces",
+      "input": "(  )",
+      "error": { "kind": "empty_group", "offset": 3 }
+    },
+    {
+      "name": "unclosed_group",
+      "input": "(foo",
+      "error": { "kind": "unclosed_group", "offset": 0 }
+    },
+    {
+      "name": "stray_closing_paren",
+      "input": "foo)",
+      "error": { "kind": "unexpected_closing_paren", "offset": 3 }
+    },
+    {
+      "name": "missing_expression_after_and",
+      "input": "foo AND",
+      "error": { "kind": "unexpected_end", "offset": 7 }
+    },
+    {
+      "name": "missing_expression_after_or",
+      "input": "foo OR",
+      "error": { "kind": "unexpected_end", "offset": 6 }
+    },
+    {
+      "name": "leading_or",
+      "input": "OR foo",
+      "error": { "kind": "unexpected_token", "offset": 0 }
+    },
+    {
+      "name": "double_and",
+      "input": "foo AND AND bar",
+      "error": { "kind": "unexpected_token", "offset": 8 }
+    },
+    {
+      "name": "double_or",
+      "input": "foo OR OR bar",
+      "error": { "kind": "unexpected_token", "offset": 7 }
+    },
+    {
+      "name": "only_not",
+      "input": "NOT",
+      "error": { "kind": "unexpected_end", "offset": 3 }
+    },
+    {
+      "name": "not_before_or",
+      "input": "NOT OR foo",
+      "error": { "kind": "unexpected_token", "offset": 4 }
+    },
+    {
+      "name": "group_ending_with_operator",
+      "input": "(foo OR)",
+      "error": { "kind": "unexpected_closing_paren", "offset": 7 }
+    },
+    {
+      "name": "unterminated_quote",
+      "input": "\"foo",
+      "error": { "kind": "unterminated_quote", "offset": 0 }
+    },
+    {
+      "name": "unterminated_quote_after_field",
+      "input": "file:\"foo",
+      "error": { "kind": "unterminated_quote", "offset": 5 }
+    }
+  ]
+}
