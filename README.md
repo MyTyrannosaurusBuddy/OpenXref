@@ -50,6 +50,8 @@ cargo build --release -p xref-cli
 
 # Index a tree (default output: .xref)
 xref index /path/to/source -o /path/to/source/.xref
+# Bounded machine-readable summary: generation/counts + skip diagnostics
+xref index /path/to/source -o /path/to/source/.xref --json
 
 # Search
 xref search "pthread_mutex" -i /path/to/source/.xref
@@ -81,6 +83,22 @@ keeps 1-based `LINE COL`; `--json` requires `--snapshot`, `--line-0` and
 `character`), emits the shared HTTP point-xref JSON (targets, ranges,
 candidates, origins), and exits non-zero on errors without writing JSON to
 stdout. It never silently reads another snapshot.
+
+`xref index --json` emits one JSON object (`kind: openxref-index-summary`)
+without changing the legacy text output. Its `diagnostics` block uses
+`discovered_files` (regular files yielded by the walker after pre-exclusions,
+including over-size files) as the denominator and counts each skipped file once
+with priority `size > nul > encoding > other`; `counts_consistent` checks
+`captured_files + skipped_files_total == discovered_files`. Captured files with
+no L1 parser remain L0-searchable and count in `captured_l0_only_files`, not in
+any skip bucket. Walker pre-exclusions (hidden/ignored paths and
+`.git`/`.repo`/`out`/`node_modules`/`target`/`.gradle`/`.idea`/`.vscode`) are
+outside the denominator. `skip_examples` is capped at 3 paths per reason (never
+a full path list). The legacy `skipped_files` field keeps its pre-change
+meaning (`nul + encoding + other`, excluding over-size discoveries) and is
+repeated in diagnostics as `legacy_skipped_files`; use `skipped_files_total`
+for the full reason breakdown. A no-op build still returns the same summary
+shape with `noop: true` and `parsed_files: 0`.
 
 On Windows, set `CC=gcc` (or any working C compiler) if the MSVC C toolchain
 is not installed.

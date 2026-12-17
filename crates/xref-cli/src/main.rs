@@ -60,6 +60,9 @@ enum Cmd {
         /// References resolved per batch (bounds resolver memory).
         #[arg(long, default_value_t = 100_000)]
         ref_batch: usize,
+        /// Emit a bounded machine-readable index summary (counts + skip diagnostics).
+        #[arg(long)]
+        json: bool,
     },
     /// Run a text query against an index.
     Search {
@@ -171,11 +174,16 @@ fn main() -> Result<()> {
             out,
             parse_chunk,
             ref_batch,
+            json,
         } => {
             let mut opts = IndexOptions::new(&root, &out);
             opts.parse_chunk = parse_chunk;
             opts.ref_batch = ref_batch;
             let r = build_index(&opts)?;
+            if json {
+                println!("{}", r.to_json());
+                return Ok(());
+            }
             if r.noop {
                 println!("generation: {} (noop, not published)", r.generation);
                 println!("noop:       true (inputs and semantic versions unchanged)");

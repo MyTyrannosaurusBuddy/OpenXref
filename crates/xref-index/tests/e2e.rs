@@ -6546,3 +6546,174 @@ fn index_is_deterministic_and_paths_are_relative() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "a/b.c");
 }
+
+#[test]
+fn index_diagnostics_classify_real_discovered_files_and_stay_bounded() {
+    use xref_index::pipeline::SKIP_EXAMPLES_LIMIT;
+
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "ok.c", "int needle(void) { return 0; }\n");
+    write(root.path(), "notes.txt", "l0marker only\n");
+    write(
+        root.path(),
+        "oversize.c",
+        &format!(
+            "// {}\nint hidden_by_size(void) {{ return 0; }}\n",
+            "x".repeat(120)
+        ),
+    );
+    // Two skip reasons at once: size wins over NUL / invalid UTF-8.
+    write(
+        root.path(),
+        "both_size_nul.dat",
+        &format!("{}\0", "x".repeat(120)),
+    );
+    let mut oversize_bad = vec![b'x'; 120];
+    oversize_bad.extend_from_slice(&[0xff, 0xfe]);
+    fs::write(root.path().join("both_size_encoding.dat"), oversize_bad).unwrap();
+    // NUL wins over invalid UTF-8 (binary sniff precedes UTF-8 validation).
+    fs::write(root.path().join("nul_and_bad.dat"), [0xff, 0xfe, 0, b'a']).unwrap();
+    // Five encoding skips exceed the bounded example cap.
+    for i in 0..5 {
+        fs::write(
+            root.path().join(format!("bad-{i}.dat")),
+            [0xff, 0xfe, b'0' + i as u8],
+        )
+        .unwrap();
+    }
+    // Walker pre-exclusions: hidden, .git, node_modules, target, out.
+    write(root.path(), ".hidden.c", "int hidden(void) { return 0; }\n");
+    write(root.path(), ".git/config", "ignored\n");
+    write(
+        root.path(),
+        "node_modules/dep.c",
+        "int dep(void) { return 0; }\n",
+    );
+    write(root.path(), "target/gen.c", "int gen(void) { return 0; }\n");
+    write(root.path(), "out/gen.c", "int gen(void) { return 0; }\n");
+
+    let mut opts = IndexOptions::new(root.path(), idx.path());
+    opts.max_file_size = 64;
+    let report = build_index(&opts).unwrap();
+    let d = &report.diagnostics;
+    // Discovered = ok.c, notes.txt, oversize.c, both_* (2), nul_and_bad.dat,
+    // bad-0..4.dat = 11 regular files after walker pre-exclusions.
+    assert_eq!(d.discovered_files, 11);
+    assert_eq!(d.captured_files, 2);
+    assert_eq!(d.skipped_files_total, 9);
+    assert_eq!(d.legacy_skipped_files, 6);
+    assert_eq!(d.parsed_files, 1);
+    assert_eq!(d.captured_l0_only_files, 1, "notes.txt is captured L0-only");
+    assert_eq!(d.skip_by_reason.size, 3);
+    assert_eq!(d.skip_by_reason.nul, 1);
+    assert_eq!(d.skip_by_reason.encoding, 5);
+    assert_eq!(d.skip_by_reason.other, 0);
+    assert_eq!(d.skip_by_reason.total(), d.skipped_files_total);
+    assert_eq!(d.captured_files + d.skipped_files_total, d.discovered_files);
+    assert_eq!(
+        d.skip_by_reason.size + d.skip_by_reason.nul + d.skip_by_reason.encoding,
+        9
+    );
+
+    // Existing report fields remain compatible: files is captured count and
+    // skipped_files keeps the pre-change non-size skip basis.
+    assert_eq!(report.files, 2);
+    assert_eq!(report.parsed_files, 1);
+    assert_eq!(report.skipped_files, 6);
+
+    // Bounded examples never list all paths and contain only discovered files.
+    assert_eq!(SKIP_EXAMPLES_LIMIT, 3);
+    assert_eq!(d.skip_examples.encoding.len(), SKIP_EXAMPLES_LIMIT);
+    assert_eq!(d.skip_examples.size.len(), 3);
+    assert_eq!(d.skip_examples.nul, vec!["nul_and_bad.dat".to_string()]);
+    let all_examples: Vec<&str> = d
+        .skip_examples
+        .size
+        .iter()
+        .chain(&d.skip_examples.nul)
+        .chain(&d.skip_examples.encoding)
+        .chain(&d.skip_examples.other)
+        .map(String::as_str)
+        .collect();
+    assert!(all_examples.contains(&"oversize.c"));
+    assert!(all_examples.contains(&"both_size_nul.dat"));
+    assert!(all_examples.contains(&"both_size_encoding.dat"));
+    for excluded in [
+        ".hidden.c",
+        ".git/config",
+        "node_modules/dep.c",
+        "target/gen.c",
+        "out/gen.c",
+    ] {
+        assert!(
+            !all_examples.contains(&excluded),
+            "{excluded} leaked into examples"
+        );
+    }
+
+    let json = report.to_json();
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["kind"], "openxref-index-summary");
+    assert_eq!(json["noop"], false);
+    assert_eq!(json["files"], 2);
+    assert_eq!(json["parsed_files"], 1);
+    assert_eq!(json["skipped_files"], 6);
+    let dj = &json["diagnostics"];
+    assert_eq!(
+        dj["denominator"],
+        "walker_yielded_regular_files_after_pre_exclusions"
+    );
+    assert_eq!(dj["discovered_files"], 11);
+    assert_eq!(dj["captured_files"], 2);
+    assert_eq!(dj["skipped_files_total"], 9);
+    assert_eq!(dj["legacy_skipped_files"], 6);
+    assert_eq!(dj["parsed_files"], 1);
+    assert_eq!(dj["captured_l0_only_files"], 1);
+    assert_eq!(dj["counts_consistent"], true);
+    assert_eq!(dj["skip_priority"][0], "size");
+    assert_eq!(dj["skip_by_reason"]["size"], 3);
+    assert_eq!(dj["skip_by_reason"]["nul"], 1);
+    assert_eq!(dj["skip_by_reason"]["encoding"], 5);
+    assert_eq!(dj["skip_examples"]["encoding"].as_array().unwrap().len(), 3);
+    assert_eq!(dj["walker_pre_excluded"]["counted"], false);
+
+    // L0 success and skipped files are actually indexed/absent as expected.
+    let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+    let l0 = searcher.search(&parse_query("l0marker"), 10).unwrap();
+    assert_eq!(l0.hits.len(), 1);
+    assert_eq!(l0.hits[0].path, "notes.txt");
+    assert!(searcher
+        .search(&parse_query("hidden_by_size"), 10)
+        .unwrap()
+        .hits
+        .is_empty());
+
+    // No-op: same diagnostics, no new generation, parsed_files stays 0.
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let again = build_index(&opts).unwrap();
+    assert!(again.noop);
+    assert_eq!(again.generation, report.generation);
+    assert_eq!(again.files, 2);
+    assert_eq!(again.parsed_files, 0);
+    assert_eq!(again.skipped_files, 6);
+    assert_eq!(again.diagnostics.discovered_files, 11);
+    assert_eq!(again.diagnostics.captured_files, 2);
+    assert_eq!(again.diagnostics.skipped_files_total, 9);
+    assert_eq!(again.diagnostics.legacy_skipped_files, 6);
+    assert_eq!(again.diagnostics.parsed_files, 0);
+    assert_eq!(again.diagnostics.captured_l0_only_files, 1);
+    assert_eq!(again.diagnostics.skip_by_reason.size, 3);
+    assert_eq!(again.diagnostics.skip_by_reason.nul, 1);
+    assert_eq!(again.diagnostics.skip_by_reason.encoding, 5);
+    assert_eq!(again.to_json()["diagnostics"]["counts_consistent"], true);
+    assert_eq!(again.to_json()["noop"], true);
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        current
+    );
+    let gens = fs::read_dir(idx.path().join("generations"))
+        .unwrap()
+        .count();
+    assert_eq!(gens, 1, "no-op must not publish a new generation");
+}

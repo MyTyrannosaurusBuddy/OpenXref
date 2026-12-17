@@ -99,6 +99,165 @@ pub struct IndexReport {
     pub facts: FactsStats,
     pub elapsed_ms: u128,
     pub trigram_bytes: u64,
+    /// Bounded discovery/capture/skip diagnostics (no full path listing).
+    pub diagnostics: IndexDiagnostics,
+}
+
+/// Number of example paths retained per skip reason in bounded diagnostics.
+pub const SKIP_EXAMPLES_LIMIT: usize = 3;
+
+#[derive(Debug, Clone, Default)]
+pub struct IndexSkipBreakdown {
+    pub size: usize,
+    pub nul: usize,
+    pub encoding: usize,
+    pub other: usize,
+}
+
+impl IndexSkipBreakdown {
+    pub fn total(&self) -> usize {
+        self.size + self.nul + self.encoding + self.other
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IndexSkipExamples {
+    pub size: Vec<String>,
+    pub nul: Vec<String>,
+    pub encoding: Vec<String>,
+    pub other: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkipReason {
+    Size,
+    Nul,
+    Encoding,
+    Other,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CaptureSkipStats {
+    by_reason: IndexSkipBreakdown,
+    examples: IndexSkipExamples,
+}
+
+impl CaptureSkipStats {
+    fn record(&mut self, reason: SkipReason, root: &Path, abs: &Path) {
+        let bucket = match reason {
+            SkipReason::Size => &mut self.examples.size,
+            SkipReason::Nul => &mut self.examples.nul,
+            SkipReason::Encoding => &mut self.examples.encoding,
+            SkipReason::Other => &mut self.examples.other,
+        };
+        match reason {
+            SkipReason::Size => self.by_reason.size += 1,
+            SkipReason::Nul => self.by_reason.nul += 1,
+            SkipReason::Encoding => self.by_reason.encoding += 1,
+            SkipReason::Other => self.by_reason.other += 1,
+        }
+        if bucket.len() < SKIP_EXAMPLES_LIMIT {
+            let sample = xref_core::path::normalize_path(root, abs).unwrap_or_else(|| {
+                abs.strip_prefix(root)
+                    .unwrap_or(abs)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            });
+            bucket.push(sample);
+        }
+    }
+}
+
+impl IndexReport {
+    /// Machine-readable summary for `xref index --json`.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "kind": "openxref-index-summary",
+            "generation": &self.generation,
+            "noop": self.noop,
+            "files": self.files,
+            "parsed_files": self.parsed_files,
+            "skipped_files": self.skipped_files,
+            "symbols": self.symbols,
+            "refs": self.refs,
+            "resolve": {
+                "refs": self.resolve.refs,
+                "resolved": self.resolve.resolved,
+                "unresolved": self.resolve.unresolved,
+                "ambiguous": self.resolve.ambiguous,
+                "merged": self.resolve.merged,
+                "syntax_unsupported": self.resolve.syntax_unsupported,
+            },
+            "includes": self.includes,
+            "facts": {
+                "hits": self.facts.hits,
+                "misses": self.facts.misses,
+            },
+            "elapsed_ms": self.elapsed_ms as u64,
+            "trigram_bytes": self.trigram_bytes,
+            "diagnostics": self.diagnostics.to_json(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexDiagnostics {
+    /// Denominator: regular files yielded by the walker after pre-exclusions.
+    /// Includes over-size files (they are classified as a skip reason below).
+    pub discovered_files: usize,
+    pub captured_files: usize,
+    /// Full skip total: size + nul + encoding + other.
+    pub skipped_files_total: usize,
+    /// Pre-change `IndexReport.skipped_files` basis: nul + encoding + other.
+    /// Over-size files were previously filtered out during discovery.
+    pub legacy_skipped_files: usize,
+    pub parsed_files: usize,
+    /// Captured files with no L1 parser (L0-indexed, NOT skipped).
+    pub captured_l0_only_files: usize,
+    pub skip_by_reason: IndexSkipBreakdown,
+    pub skip_examples: IndexSkipExamples,
+    pub skip_examples_limit: usize,
+    pub walker_pre_excluded_counted: bool,
+}
+
+impl IndexDiagnostics {
+    pub fn to_json(&self) -> serde_json::Value {
+        let total_skip = self.skip_by_reason.total();
+        serde_json::json!({
+            "schema_version": 1,
+            "denominator": "walker_yielded_regular_files_after_pre_exclusions",
+            "discovered_files": self.discovered_files,
+            "captured_files": self.captured_files,
+            "skipped_files_total": self.skipped_files_total,
+            "legacy_skipped_files": self.legacy_skipped_files,
+            "parsed_files": self.parsed_files,
+            "captured_l0_only_files": self.captured_l0_only_files,
+            "skip_by_reason": {
+                "size": self.skip_by_reason.size,
+                "nul": self.skip_by_reason.nul,
+                "encoding": self.skip_by_reason.encoding,
+                "other": self.skip_by_reason.other,
+            },
+            "skip_priority": ["size", "nul", "encoding", "other"],
+            "skip_examples_limit": self.skip_examples_limit,
+            "skip_examples": {
+                "size": self.skip_examples.size,
+                "nul": self.skip_examples.nul,
+                "encoding": self.skip_examples.encoding,
+                "other": self.skip_examples.other,
+            },
+            "walker_pre_excluded": {
+                "counted": self.walker_pre_excluded_counted,
+                "rules": "hidden/gitignored paths and directories .git/.repo/out/node_modules/target/.gradle/.idea/.vscode are filtered during discovery and are not in discovered_files or skip buckets",
+            },
+            "counts_consistent": self.captured_files + self.skipped_files_total == self.discovered_files
+                && self.skipped_files_total == total_skip,
+            "legacy_skipped_explanation": "IndexReport.skipped_files keeps the pre-existing field meaning (nul + encoding + other after the old discovery size filter); over-size files were previously omitted from discovery. Use skipped_files_total with discovered_files = captured_files + skipped_files_total.",
+            "captured_l0_only_note": "Captured files without an L1 parser remain L0-searchable and are counted in captured_files; they are not in any skip bucket.",
+            "other_reason": "vanished/non-regular/unnormalizable race files only; normal captures do not use it",
+        })
+    }
 }
 
 /// A captured file: metadata plus its range in the content pack.
@@ -135,13 +294,17 @@ pub(crate) struct CapturedTree {
     gen_id: String,
     content_name: &'static str,
     inputs: Vec<FileInput>,
-    discovered_count: usize,
     written_bytes: u64,
     parse_chunk: usize,
     ref_batch: usize,
     parent: Option<ParentState>,
     /// Capture-time source provenance stored in this generation's manifest.
     source_revision: serde_json::Value,
+    /// Capture-time diagnostics for this run (bounded path examples only).
+    discovered_files: usize,
+    skip_by_reason: IndexSkipBreakdown,
+    skip_examples: IndexSkipExamples,
+    captured_l0_only_files: usize,
     started: Instant,
 }
 
@@ -186,18 +349,30 @@ struct ParentFile {
 /// Read one discovered file. A file that vanished between discovery and the
 /// read is a deletion (skip it); any other I/O failure aborts the build
 /// instead of silently dropping the file from the snapshot.
-fn read_discovered(abs: &Path, max_size: u64) -> Result<Option<(fs::Metadata, Vec<u8>)>> {
+enum CapturedBytes {
+    Captured(fs::Metadata, Vec<u8>),
+    Skipped(SkipReason),
+}
+
+fn read_discovered(abs: &Path, max_size: u64) -> Result<CapturedBytes> {
     let meta = match fs::metadata(abs) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CapturedBytes::Skipped(SkipReason::Other));
+        }
         Err(e) => return Err(e).with_context(|| format!("stat {}", abs.display())),
     };
-    if !meta.is_file() || meta.len() > max_size {
-        return Ok(None);
+    if !meta.is_file() {
+        return Ok(CapturedBytes::Skipped(SkipReason::Other));
+    }
+    if meta.len() > max_size {
+        return Ok(CapturedBytes::Skipped(SkipReason::Size));
     }
     match fs::read(abs) {
-        Ok(bytes) => Ok(Some((meta, bytes))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(bytes) => Ok(CapturedBytes::Captured(meta, bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(CapturedBytes::Skipped(SkipReason::Other))
+        }
         Err(e) => Err(e).with_context(|| format!("read {}", abs.display())),
     }
 }
@@ -210,9 +385,11 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         anyhow::bail!("root is not a directory: {}", root.display());
     }
 
-    // 1. Discover files.
+    // 1. Discover files. The denominator is every regular file yielded by the
+    //    walker after pre-exclusions (including files above max_file_size, which
+    //    capture classifies as `size` below).
     let t_discover = Instant::now();
-    let discovered = discover_files(&root, opts.max_file_size)?;
+    let discovered = discover_files(&root)?;
     mark!("discover", t_discover);
     let discovered_count = discovered.len();
 
@@ -282,7 +459,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     };
     let source_before = crate::source::observe(&root, true, ignore_prefix.as_deref());
     let t_capture = Instant::now();
-    let (inputs, written_bytes) = capture_files(
+    let (inputs, written_bytes, skips) = capture_files(
         &root,
         &discovered,
         opts.max_file_size,
@@ -295,6 +472,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     if inputs.is_empty() {
         anyhow::bail!("no indexable files under {}", root.display());
     }
+    let captured_l0_only_files = inputs.iter().filter(|i| !i.lang.is_parsed()).count();
     let source_after = crate::source::observe(&root, false, ignore_prefix.as_deref());
     let source_files: Vec<crate::source::CapturedSourceFile> = inputs
         .iter()
@@ -313,12 +491,15 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         gen_id,
         content_name,
         inputs,
-        discovered_count,
         written_bytes,
         parse_chunk: opts.parse_chunk,
         ref_batch: opts.ref_batch,
         parent,
         source_revision,
+        discovered_files: discovered_count,
+        skip_by_reason: skips.by_reason,
+        skip_examples: skips.examples,
+        captured_l0_only_files,
         started,
     })
 }
@@ -332,14 +513,32 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         gen_id,
         content_name,
         inputs,
-        discovered_count,
         written_bytes,
         parse_chunk,
         ref_batch,
         parent,
         source_revision,
+        discovered_files,
+        skip_by_reason,
+        skip_examples,
+        captured_l0_only_files,
         started,
     } = tree;
+    // Pre-change `skipped_files` excluded over-size files because discovery
+    // omitted them. Keep that field compatible; full totals live in diagnostics.
+    let legacy_skipped_files = skip_by_reason.nul + skip_by_reason.encoding + skip_by_reason.other;
+    let diagnostics_for = |parsed_files: usize| IndexDiagnostics {
+        discovered_files,
+        captured_files: inputs.len(),
+        skipped_files_total: skip_by_reason.total(),
+        legacy_skipped_files,
+        parsed_files,
+        captured_l0_only_files,
+        skip_by_reason: skip_by_reason.clone(),
+        skip_examples: skip_examples.clone(),
+        skip_examples_limit: SKIP_EXAMPLES_LIMIT,
+        walker_pre_excluded_counted: false,
+    };
     // True no-op: identical inputs and semantic versions. Nothing is parsed,
     // stored or published; the staging directory just created by capture is
     // removed before any file in it is opened. L2 facts stay valid because
@@ -352,7 +551,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 generation: p.generation.clone(),
                 files: inputs.len(),
                 parsed_files: 0,
-                skipped_files: discovered_count.saturating_sub(inputs.len()),
+                skipped_files: legacy_skipped_files,
                 symbols: 0,
                 refs: 0,
                 includes: 0,
@@ -360,6 +559,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 facts: FactsStats::default(),
                 elapsed_ms: started.elapsed().as_millis(),
                 trigram_bytes: 0,
+                diagnostics: diagnostics_for(0),
             });
         }
     }
@@ -1016,7 +1216,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         generation: gen_id,
         files: inputs.len(),
         parsed_files,
-        skipped_files: discovered_count.saturating_sub(inputs.len()),
+        skipped_files: legacy_skipped_files,
         symbols,
         refs,
         includes: include_count,
@@ -1024,12 +1224,15 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         facts,
         elapsed_ms,
         trigram_bytes,
+        diagnostics: diagnostics_for(parsed_files),
     })
 }
 
 /// Read each file once. Unchanged files reuse the parent generation's content
 /// pack range; changed or new files are appended to this generation's pack.
-/// Returns the inputs plus the number of bytes written to this pack.
+/// Returns the inputs, bytes written to this pack, and bounded skip diagnostics.
+/// Skip priority is size -> NUL -> encoding -> other, so a file matching two
+/// reasons is counted exactly once under the first matching reason.
 fn capture_files(
     root: &Path,
     discovered: &[PathBuf],
@@ -1038,11 +1241,12 @@ fn capture_files(
     index_root: &Path,
     gen_id: &str,
     parent: Option<&ParentState>,
-) -> Result<(Vec<FileInput>, u64)> {
+) -> Result<(Vec<FileInput>, u64, CaptureSkipStats)> {
     use std::io::Write;
     let mut writer = std::io::BufWriter::new(fs::File::create(pack_path)?);
     let mut inputs = Vec::new();
     let mut written: u64 = 0;
+    let mut skips = CaptureSkipStats::default();
     // Stable doc ids across generations; the allocator is its own SQLite
     // database, so unpublished allocations are harmless holes.
     let mut docids = DocIdAllocator::open(index_root)?;
@@ -1052,18 +1256,25 @@ fn capture_files(
     for abs in discovered {
         // A vanished file is a deletion; any other I/O failure aborts the
         // build instead of silently dropping the file.
-        let Some((meta, bytes)) = read_discovered(abs, max_size)? else {
-            continue;
+        let (meta, bytes) = match read_discovered(abs, max_size)? {
+            CapturedBytes::Captured(meta, bytes) => (meta, bytes),
+            CapturedBytes::Skipped(reason) => {
+                skips.record(reason, root, abs);
+                continue;
+            }
         };
         // Binary sniff: NUL byte in the first 8 KiB.
         if bytes.iter().take(8192).any(|b| *b == 0) {
+            skips.record(SkipReason::Nul, root, abs);
             continue;
         }
         // M1 indexes valid UTF-8 only (frozen review decision).
         if std::str::from_utf8(&bytes).is_err() {
+            skips.record(SkipReason::Encoding, root, abs);
             continue;
         }
         let Some(rel) = xref_core::path::normalize_path(root, abs) else {
+            skips.record(SkipReason::Other, root, abs);
             continue;
         };
         let hash = blake3::hash(&bytes).to_hex().to_string();
@@ -1107,7 +1318,7 @@ fn capture_files(
         .into_inner()
         .map_err(|e| anyhow::anyhow!("flush content pack: {e}"))?;
     f.sync_all()?;
-    Ok((inputs, written))
+    Ok((inputs, written, skips))
 }
 
 /// Read the previous generation's segments, doc states and file hashes.
@@ -1887,7 +2098,9 @@ fn pack_range<'a>(pack: Option<&'a Mmap>, inp: &FileInput) -> &'a [u8] {
 }
 
 /// Walk the tree honoring .gitignore and skipping heavy/generated directories.
-fn discover_files(root: &Path, max_size: u64) -> Result<Vec<PathBuf>> {
+/// Returns every regular file yielded by the walker; size/language filtering
+/// happens during capture so each reason can be reported with its own count.
+fn discover_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut wb = WalkBuilder::new(root);
     wb.hidden(true)
         .parents(false)
@@ -1933,15 +2146,7 @@ fn discover_files(root: &Path, max_size: u64) -> Result<Vec<PathBuf>> {
             }
         };
         if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            let p = entry.into_path();
-            let meta = match fs::metadata(&p) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
-            };
-            if meta.len() <= max_size {
-                out.push(p);
-            }
+            out.push(entry.into_path());
         }
     }
     out.sort();
@@ -2730,11 +2935,15 @@ mod tests {
     fn read_discovered_distinguishes_deletion_from_io_errors() {
         let dir = tempfile::tempdir().unwrap();
         // Vanished between discovery and read: a deletion, not an error.
-        assert!(read_discovered(&dir.path().join("gone.c"), u64::MAX)
-            .unwrap()
-            .is_none());
+        assert!(matches!(
+            read_discovered(&dir.path().join("gone.c"), u64::MAX).unwrap(),
+            CapturedBytes::Skipped(SkipReason::Other)
+        ));
         // A directory is skipped, never read as a file.
-        assert!(read_discovered(dir.path(), u64::MAX).unwrap().is_none());
+        assert!(matches!(
+            read_discovered(dir.path(), u64::MAX).unwrap(),
+            CapturedBytes::Skipped(SkipReason::Other)
+        ));
         // A real I/O error must surface instead of silently dropping the file.
         #[cfg(windows)]
         {

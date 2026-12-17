@@ -14,7 +14,7 @@ slices.
 | #37 | Composable query semantics | First slice shipped | Unsupported `sym:`/filter-only now 400; next versioned query AST |
 | #38 | Metadata navigation and suggestions | Not started | Shared path index for children; bounded prefix suggest API |
 | #39 | Real SCIP C/C++/Java validation | C/C++/Java/Kotlin fixtures shipped | Real scip-clang + scip-java Java + scip-java Kotlin standalone fixtures committed and strict-verified; next broader contexts/relationships |
-| #40 | Explicit language/corpus capabilities | Partial | Capability matrix + per-snapshot language counts + TSX; next skip/parse-failure reasons and new grammars |
+| #40 | Explicit language/corpus capabilities | Partial | Capability matrix + per-snapshot language counts + TSX + bounded index skip diagnostics (`xref index --json`); next parse-failure/byte diagnostics and new grammars |
 | #41 | Evidence-aware relationships | Not started | Typed SCIP enclosing/call edges with origin/provenance; one-hop API |
 | #42 | Agent-native typed API/CLI/MCP | Point xref JSON CLI shipped | `xref search --json` and `xref xref --json` share HTTP shapes, require explicit snapshot/units; next capabilities/schema and context bundle/MCP |
 | #43 | Human reading workbench | Keyboard search-result navigation shipped | Refs paging + file outline + resizable detail panel + keyboard result focus/move/open/Escape workflow; next broader keyboard/open-preview and definition filters |

@@ -539,3 +539,101 @@ async fn cli_point_xref_requires_explicit_units_and_snapshot_and_rejects_stale_s
     assert_eq!(current_json["targets"][0]["name"], "beta");
     assert!(!String::from_utf8_lossy(&current.stdout).contains("alpha"));
 }
+
+#[test]
+fn cli_index_json_summary_diagnostics_and_legacy_text_output() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("ok.c"), "int needle(void) { return 0; }\n").unwrap();
+    fs::write(root.path().join("notes.txt"), "l0 marker only\n").unwrap();
+    fs::write(root.path().join("binary.dat"), [0xff, 0, b'x']).unwrap();
+    fs::write(root.path().join("bad.dat"), [0xff, 0xfe]).unwrap();
+    let root_s = root.path().to_str().unwrap();
+
+    // Existing text output remains line-compatible and unchanged.
+    let text_idx = tempfile::tempdir().unwrap();
+    let text_idx_s = text_idx.path().to_str().unwrap();
+    let first = Command::new(env!("CARGO_BIN_EXE_xref"))
+        .args(["index", root_s, "-o", text_idx_s])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let text = String::from_utf8(first.stdout).unwrap();
+    assert!(
+        text.contains("files:      2 (1 parsed, 2 skipped)"),
+        "{text}"
+    );
+    assert!(text.contains("symbols:"));
+    assert!(text.contains("refs:"));
+    assert!(text.contains("elapsed:"));
+    assert!(!text.trim_start().starts_with('{'));
+
+    let noop = Command::new(env!("CARGO_BIN_EXE_xref"))
+        .args(["index", root_s, "-o", text_idx_s])
+        .output()
+        .unwrap();
+    assert!(noop.status.success());
+    let noop_text = String::from_utf8(noop.stdout).unwrap();
+    assert!(noop_text.contains("(noop, not published)"), "{noop_text}");
+    assert!(noop_text.contains("noop:       true"), "{noop_text}");
+
+    // Machine summary is a single JSON object on stdout, diagnostics only.
+    let json_idx = tempfile::tempdir().unwrap();
+    let json_idx_s = json_idx.path().to_str().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_xref"))
+        .args(["index", root_s, "-o", json_idx_s, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "index --json stderr must stay clean: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["kind"], "openxref-index-summary");
+    assert_eq!(json["noop"], false);
+    assert_eq!(json["files"], 2);
+    assert_eq!(json["parsed_files"], 1);
+    assert_eq!(json["skipped_files"], 2);
+    assert_eq!(json["symbols"], 1);
+    assert_eq!(json["resolve"]["resolved"], 0);
+    let d = &json["diagnostics"];
+    assert_eq!(
+        d["denominator"],
+        "walker_yielded_regular_files_after_pre_exclusions"
+    );
+    assert_eq!(d["discovered_files"], 4);
+    assert_eq!(d["captured_files"], 2);
+    assert_eq!(d["skipped_files_total"], 2);
+    assert_eq!(d["legacy_skipped_files"], 2);
+    assert_eq!(d["parsed_files"], 1);
+    assert_eq!(d["captured_l0_only_files"], 1);
+    assert_eq!(d["skip_by_reason"]["nul"], 1);
+    assert_eq!(d["skip_by_reason"]["encoding"], 1);
+    assert_eq!(d["skip_by_reason"]["size"], 0);
+    assert_eq!(d["counts_consistent"], true);
+    assert_eq!(d["skip_examples"]["nul"][0], "binary.dat");
+
+    // The JSON no-op path keeps the same bounded summary shape.
+    let again = Command::new(env!("CARGO_BIN_EXE_xref"))
+        .args(["index", root_s, "-o", json_idx_s, "--json"])
+        .output()
+        .unwrap();
+    assert!(again.status.success());
+    let json2: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(json2["noop"], true);
+    assert_eq!(json2["parsed_files"], 0);
+    assert_eq!(json2["diagnostics"]["captured_files"], 2);
+    assert_eq!(json2["diagnostics"]["captured_l0_only_files"], 1);
+    assert_eq!(json2["diagnostics"]["skip_by_reason"]["nul"], 1);
+    assert_eq!(json2["diagnostics"]["counts_consistent"], true);
+}
