@@ -489,11 +489,34 @@ partial，绝不返回未标注的完整结论。`untargeted_origins` 列出只�
 
 ## 10. `GET /api/v1/tree`
 
-请求：`path?`（目录前缀）、`depth?`（默认 1，上限 3）、`snapshot_id?`。
+旧请求：`path?`（目录前缀）、`depth?`（默认 1，上限 3）、`snapshot_id?`。
+不带新分页参数时响应与行为完全兼容旧契约：
 
 返回：`entries[]`（`path`、`dir`、`lang`、`size?`、`mtime?`）。目录项只带
 `path/dir`；文件项带 `lang`、字节大小 `size` 和 epoch 毫秒级 `mtime`。仅返回
 已索引文件，不是完整磁盘目录。
+
+**显式 opt-in 直接孩子分页（`limit` / `cursor`）**：
+
+- `limit`（1..=500）显式开启分页；仅支持有效 `depth=1`（`depth` 省略/1/被旧
+  规则 clamp 到 1 均可，`depth=2/3/99` 等搭配 `limit`/`cursor` 返回 400）。
+  顺序保持目录在前、文件在后，各自按完整 path 排序；只分页直接孩子，不做递归
+  分页。
+- `cursor` 是服务端返回的不透明 `tree1:` token，绑定 `snapshot_id`、规范化目录
+  （path 去除首尾 `/`）与上一页最后的 `(dir|file, path)` 边界；`cursor` 必须与
+  `limit` 同时提供（仅 cursor 无 limit 返回 400）。携带 cursor 但游标 snapshot
+  与 loaded snapshot 不一致返回 `409 snapshot_mismatch`；目录切换/非法/篡改
+  cursor 返回 `400 bad_request`。cursor 是边界而非偏移，跨页可改变 `limit`
+  （仍须合法），拼页结果与不分页完全一致。
+- 分页响应：`{"snapshot_id":"...","entries":[...],"complete":true|false,
+  "next_cursor":"tree1:..."|null}`；`complete=true` 时 `next_cursor=null`；
+  非末页 `entries` 非空。不存在 path/文件前缀是合法末页空列表。
+- 实现：基于不可变 `PathDirectoryIndex` 已排序向量做二分定位，只物化当页
+  `<= limit` 项，不复制/排序整个目录；`work` 诊断计数（库内测试）每页只含
+  二分探测 + 当页项。`/api/v1/capabilities` 增加
+  `limits.tree_page_size_max=500` 与
+  `features.tree_direct_children_pagination=true`。旧 `depth>1` 不分页行为
+  与响应字段（无 `complete`/`next_cursor`）保持原样。
 
 ## 11. `GET /api/v1/include`
 

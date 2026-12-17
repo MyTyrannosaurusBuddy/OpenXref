@@ -15,7 +15,9 @@ use xref_search::{
 };
 
 use crate::store::{FileMeta, Store};
-pub use crate::tree_index::{DirectoryIndexStats, PathDirectoryIndex, TreeEntry, TreeQueryWork};
+pub use crate::tree_index::{
+    DirectoryIndexStats, PathDirectoryIndex, TreeEntry, TreePageCursor, TreeQueryWork,
+};
 
 /// Hard cap on matches considered per file (protects against pathological regexes).
 const PER_FILE_MATCH_CAP: usize = 500;
@@ -735,6 +737,20 @@ impl Searcher {
         self.snapshot
             .tree_index
             .query(prefix, depth, &self.snapshot.files)
+    }
+
+    /// Bounded direct-children page (`depth == 1` only) of the immutable
+    /// directory index. Returns `(entries, has_more, work)`; no full child
+    /// scan or sort is performed for a page.
+    pub fn tree_page(
+        &self,
+        prefix: &str,
+        limit: usize,
+        after: Option<&TreePageCursor>,
+    ) -> (Vec<TreeEntry>, bool, TreeQueryWork) {
+        self.snapshot
+            .tree_index
+            .query_page(prefix, limit, after, &self.snapshot.files)
     }
 
     /// Build-time memory/count summary of the shared directory index.

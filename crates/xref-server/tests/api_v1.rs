@@ -106,6 +106,18 @@ async fn post_json(app: &axum::Router, uri: &str, body: &Value) -> (StatusCode, 
     (status, value)
 }
 
+fn query_encode(raw: &str) -> String {
+    raw.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn stats_reports_the_snapshot() {
     let f = fixture(&[("a.c", "int f(void) { return 0; }\n")]);
@@ -2390,6 +2402,228 @@ async fn tree_keeps_contract_for_root_file_prefix_and_unicode_children() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn tree_pagination_is_opt_in_direct_children_and_cursor_bound() {
+    let f = fixture(&[
+        ("root.txt", "root\n"),
+        ("README.md", "# readme\n"),
+        ("a/x.c", "int x(void) { return 0; }\n"),
+        ("a/sub/y.c", "int y(void) { return 0; }\n"),
+        ("a/sub/中文.txt", "unicode\n"),
+        ("ab/z.c", "int z(void) { return 0; }\n"),
+        ("中文/文.txt", "unicode dir\n"),
+        ("space dir/f.txt", "space\n"),
+    ]);
+
+    // Legacy response has no pagination keys and keeps full depth behavior.
+    let (s, legacy_root) = get(&f.app, "/api/v1/tree?path=/&depth=1").await;
+    assert_eq!(s, StatusCode::OK, "{legacy_root}");
+    assert!(legacy_root.get("complete").is_none());
+    assert!(legacy_root.get("next_cursor").is_none());
+    assert_eq!(legacy_root["snapshot_id"], f.snapshot);
+    let expected_root = legacy_root["entries"].as_array().unwrap().clone();
+
+    // Explicit limit opt-in: every page stays <= limit, order is dirs then
+    // files each sorted by path, and concatenating pages equals the legacy
+    // unpaginated listing exactly (including Unicode and space directories).
+    for path in [
+        "/",
+        "",
+        "a",
+        "a/",
+        "/a/",
+        "a/sub",
+        "ab",
+        "中文",
+        "space dir",
+        "missing",
+        "root.txt",
+    ] {
+        let (s, legacy) = get(
+            &f.app,
+            &format!("/api/v1/tree?path={}&depth=1", query_encode(path)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{legacy}");
+        let expected = legacy["entries"].as_array().unwrap().clone();
+        for limit in [1usize, 2, 3, 500] {
+            let mut collected: Vec<Value> = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0usize;
+            loop {
+                pages += 1;
+                assert!(pages < 1000);
+                let mut uri = format!(
+                    "/api/v1/tree?path={}&depth=1&limit={}",
+                    query_encode(path),
+                    limit
+                );
+                if let Some(c) = &cursor {
+                    uri.push_str("&cursor=");
+                    uri.push_str(&query_encode(c));
+                }
+                let (s, page) = get(&f.app, &uri).await;
+                assert_eq!(s, StatusCode::OK, "path={path:?} limit={limit}: {page}");
+                assert_eq!(page["snapshot_id"], f.snapshot);
+                let entries = page["entries"].as_array().unwrap();
+                assert!(entries.len() <= limit, "{page}");
+                let complete = page["complete"].as_bool().expect("complete bool");
+                if complete {
+                    assert!(page["next_cursor"].is_null());
+                } else {
+                    let c = page["next_cursor"].as_str().expect("next_cursor string");
+                    assert!(c.starts_with("tree1:"), "{c}");
+                    assert!(!entries.is_empty(), "non-terminal page cannot be empty");
+                    cursor = Some(c.to_string());
+                }
+                collected.extend(entries.iter().cloned());
+                if complete {
+                    break;
+                }
+            }
+            assert_eq!(
+                collected, expected,
+                "path={path:?} limit={limit} pages={pages}"
+            );
+            assert!(pages >= 1);
+        }
+    }
+    assert!(!expected_root.is_empty());
+
+    // Cursor is bound to normalized directory: `/a/` and `a` are the same
+    // directory, while sibling/root switches are rejected.
+    let (s, first) = get(&f.app, "/api/v1/tree?path=/a/&limit=1").await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert_eq!(first["complete"], false);
+    let cursor = first["next_cursor"].as_str().unwrap().to_string();
+    let (s, same_dir) = get(
+        &f.app,
+        &format!(
+            "/api/v1/tree?path=a&limit=2&cursor={}",
+            query_encode(&cursor)
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{same_dir}");
+    for wrong_dir in ["ab", "/", "a/sub"] {
+        let (s, err) = get(
+            &f.app,
+            &format!(
+                "/api/v1/tree?path={}&limit=1&cursor={}",
+                query_encode(wrong_dir),
+                query_encode(&cursor)
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "wrong_dir={wrong_dir}: {err}");
+        assert_eq!(err["code"], "bad_request");
+    }
+
+    // Pagination validation: cursor requires limit; limit is bounded 1..=500;
+    // depth != 1 is rejected while legacy depth > 1 without limit still works.
+    for bad in [
+        format!("/api/v1/tree?path=a&cursor={}", query_encode(&cursor)),
+        "/api/v1/tree?path=a&limit=0".to_string(),
+        "/api/v1/tree?path=a&limit=501".to_string(),
+        "/api/v1/tree?path=a&depth=2&limit=1".to_string(),
+        "/api/v1/tree?path=a&depth=99&limit=1".to_string(),
+        "/api/v1/tree?path=a&limit=1&cursor=not-a-cursor".to_string(),
+        "/api/v1/tree?path=a&limit=1&cursor=tree1%3Azz".to_string(),
+    ] {
+        let (s, err) = get(&f.app, &bad).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {err}");
+        assert_eq!(err["code"], "bad_request");
+    }
+    let (s, legacy_depth) = get(&f.app, "/api/v1/tree?path=a&depth=2").await;
+    assert_eq!(s, StatusCode::OK, "{legacy_depth}");
+    assert!(legacy_depth.get("complete").is_none());
+    assert!(legacy_depth["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["path"] == "a/sub/y.c"));
+    // Missing path is a valid terminal empty page, not an error.
+    let (s, empty_page) = get(&f.app, "/api/v1/tree?path=missing&limit=2").await;
+    assert_eq!(s, StatusCode::OK, "{empty_page}");
+    assert_eq!(empty_page["entries"], serde_json::json!([]));
+    assert_eq!(empty_page["complete"], true);
+    assert!(empty_page["next_cursor"].is_null());
+}
+
+#[tokio::test]
+async fn tree_pagination_rejects_old_snapshot_cursor_and_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a/old.c", "int old(void) { return 0; }\n");
+    write(root.path(), "a/other.c", "int other(void) { return 0; }\n");
+    write(root.path(), "root.txt", "root\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen_a = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let pool_a = SearcherPool::open(idx.path(), 2).unwrap();
+    let app_a = xref_server::router_with_workers(pool_a, None, 2, Vec::new());
+    let (s, first) = get(&app_a, "/api/v1/tree?path=a&limit=1").await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert_eq!(first["complete"], false);
+    let old_cursor = first["next_cursor"].as_str().unwrap().to_string();
+
+    // Build B and serve it; the cursor created on A must be rejected for both
+    // omitted and explicit snapshot pins.
+    write(root.path(), "a/new.c", "int new(void) { return 1; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen_b = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(gen_a, gen_b);
+    let pool_b = SearcherPool::open(idx.path(), 2).unwrap();
+    let app_b = xref_server::router_with_workers(pool_b, None, 2, Vec::new());
+    for uri in [
+        format!(
+            "/api/v1/tree?path=a&limit=1&cursor={}",
+            query_encode(&old_cursor)
+        ),
+        format!(
+            "/api/v1/tree?path=a&limit=1&cursor={}&snapshot_id={}",
+            query_encode(&old_cursor),
+            gen_a
+        ),
+        format!(
+            "/api/v1/tree?path=a&limit=1&cursor={}&snapshot_id={}",
+            query_encode(&old_cursor),
+            gen_b
+        ),
+        format!("/api/v1/tree?path=a&limit=1&snapshot_id={}", gen_a),
+    ] {
+        let (s, err) = get(&app_b, &uri).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{uri}: {err}");
+        assert_eq!(err["code"], "snapshot_mismatch");
+    }
+    // The loaded A snapshot still accepts its own cursor and old contents.
+    let (s, next_a) = get(
+        &app_a,
+        &format!(
+            "/api/v1/tree?path=a&limit=1&cursor={}",
+            query_encode(&old_cursor)
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{next_a}");
+    assert_eq!(next_a["entries"][0]["path"], "a/other.c");
+    // B's pagination uses the new snapshot contents.
+    let (s, page_b) = get(&app_b, "/api/v1/tree?path=a&limit=10").await;
+    assert_eq!(s, StatusCode::OK, "{page_b}");
+    let paths_b: Vec<&str> = page_b["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths_b, vec!["a/new.c", "a/old.c", "a/other.c"]);
 }
 
 #[tokio::test]

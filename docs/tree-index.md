@@ -1,7 +1,9 @@
-# Tree 直接子项目录索引（#38）
+# Tree 直接子项目录索引与大目录有界分页（#38）
 
-本次只优化现有 `/api/v1/tree` 的直接子项（`depth=1`），不改 HTTP/JSON 响应契约，
-不新增 autocomplete、substring、分页或 UI。更深 `depth` 仍支持且与旧实现逐项一致。
+本文件包含已验收的 `PathDirectoryIndex` 直接孩子索引，以及后续“大目录的有界
+直接孩子分页”切片。旧 `/api/v1/tree` 请求（无 `limit`/`cursor`）响应与行为
+保持兼容；显式 opt-in 分页只支持 `depth=1`，不做递归分页、autocomplete、
+substring 或 UI 改造。更深 `depth` 仍支持且与旧实现逐项一致。
 
 ## 实现
 
@@ -22,9 +24,49 @@
   目录 key；报告估算堆字节与实测进程 RSS 增量。未改变 SQLite schema 或
   `INDEX_FORMAT`。
 
+## 有界直接孩子分页（opt-in）
+
+- `PathDirectoryIndex::query_page(prefix, limit, after, files)` / `Searcher::tree_page`
+  仅基于已排序 `dirs`/`files` 向量二分定位
+  cursor 边界，只物化当页 `<= limit` 个直接孩子；目录在前、文件在后，各自按
+  完整 path 排序，不复制/排序整个目录。
+- HTTP 显式 opt-in：`GET /api/v1/tree?...&limit=1..=500[&cursor=tree1:...]`。
+  仅有效 `depth=1`；不带 `limit`/`cursor` 时仍返回旧 `{snapshot_id, entries}`
+  （无 `complete`/`next_cursor`）。分页响应为 `{snapshot_id, entries, complete,
+  next_cursor}`；cursor 绑定 snapshot + 规范化目录（首尾 `/` 归一）+ 边界
+  `(dir|file, path)`，可在跨页改变合法 `limit`；旧/错 snapshot cursor 返回
+  `409 snapshot_mismatch`，目录切换/非法 limit/cursor-without-limit/深度>1
+  返回 `400 bad_request`。非法/篡改 cursor 包含校验版本、目录/边界长度与
+  NUL 等。
+- `TreeQueryWork` 分页算法名 `immutable_directory_index_page`；诊断计数
+  `child_dirs_scanned`/`child_files_scanned` 是“二分探测 + 当页物化条目”的
+  实际访问数，不包含未访问的孩子，因此每页为 `O(limit + log N)`。
+- capabilities 增加 `limits.tree_page_size_max=500` 与
+  `features.tree_direct_children_pagination=true`。
+- 对拍测试（`crates/xref-index/tests/tree_index.rs` 新增 3 项，总 7 项）：
+  - 真实小语料 Unicode/空格目录/重名 basename/多 depth 下，`limit=1/2/3/5/500`
+    拼页与 `tree(prefix,1)` 逐项一致；覆盖目录→文件接缝、空/根/尾斜杠、文件
+    前缀、不存在前缀、跨页改变 limit；
+  - cursor 边界之后/最后文件空的终止页；缺失 prefix 空终端页；
+  - 20,000 直接孩子（10,000 目录 + 10,000 文件）大目录、`limit=50` 共 400 页：
+    拼页与全量完全一致，每页 `child_dirs_scanned <= 64`、
+    `child_files_scanned <= 64`（`<= limit + 32`，远小于 20,000），首目录页
+    `child_files_scanned=0`；实测可复现命令：
+    `cargo test -p xref-index --test tree_index large_directory_pages_do_not_scan_or_sort_all_children -- --nocapture`
+    输出 `pages=400 limit=50 max_dir_scanned=64 max_file_scanned=64
+    total_children=20000`。
+- `crates/xref-server/tests/api_v1.rs` 新增 2 项：
+  `tree_pagination_is_opt_in_direct_children_and_cursor_bound` 覆盖旧响应无新字段、
+  limit 1/2/3/500 拼页与 legacy 完全一致、Unicode/空格/重名、`/a/` 与 `a`
+  归一、目录切换/sibling/root 拒绝、cursor without limit/limit 0/501/depth=2/99/
+  非法 cursor 400、legacy depth=2 仍工作、missing prefix 空末页；
+  `tree_pagination_rejects_old_snapshot_cursor_and_pin` 覆盖 A→B 新代后旧 cursor
+  与旧 snapshot pin 均 409 `snapshot_mismatch`、已加载 A 快照仍可用旧 cursor、
+  B 分页读取新内容。
+
 ## 对拍与隔离测试
 
-`crates/xref-index/tests/tree_index.rs`（4 项）：
+`crates/xref-index/tests/tree_index.rs`（7 项，含分页 3 项）：
 
 - `tree_matches_naive_scan_for_unicode_case_prefix_and_duplicates`：真实小样本
   index（Unicode 目录、大小写 `Case`、相似前缀 `a`/`ab`、重复 basename
@@ -83,8 +125,10 @@ HTTP 大语料服务；更深深度的访问量按请求子树增长（测试仅
 
 ## 限制
 
-- 只针对已有 tree 直接子项优化；其他 API（files/search/symbols/autocomplete）
-  未改变，也未新增。
-- 不改变 tree 响应契约或排序；未引入 SQLite 目录表，不改 on-disk format。
+- 只针对已有 tree 直接子项（含 opt-in depth=1 分页）；其他 API
+  （files/search/symbols/autocomplete）未改变，也未新增。
+- 不做递归分页、autocomplete、substring、UI 改造或 cursor 签名鉴权（cursor
+  只绑定 snapshot/目录/边界并做结构校验，不是安全 token）；未引入 SQLite
+  目录表，不改 on-disk format。
 - 100k 是合成内存 path-index benchmark，不代表真实 AOSP 或服务 SLO；没有
   1M 或并发压测结论。

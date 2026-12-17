@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use xref_index::pipeline::{build_index, IndexOptions};
-use xref_index::search::{Searcher, TreeEntry};
+use xref_index::search::{Searcher, TreeEntry, TreePageCursor};
 use xref_index::store::FileMeta;
 use xref_index::tree_index::PathDirectoryIndex;
 
@@ -264,6 +264,244 @@ fn directory_index_case_unicode_and_similar_prefix_match_naive_oracle() {
             .map(|e| e.path.as_str())
             .collect::<Vec<_>>(),
         vec!["case/file.c"]
+    );
+}
+
+fn paginate_tree(
+    searcher: &Searcher,
+    prefix: &str,
+    limit: usize,
+) -> (Vec<TreeEntry>, Vec<xref_index::tree_index::TreeQueryWork>) {
+    let mut out: Vec<TreeEntry> = Vec::new();
+    let mut works = Vec::new();
+    let mut cursor: Option<TreePageCursor> = None;
+    let mut pages = 0usize;
+    loop {
+        let (entries, has_more, work) = searcher.tree_page(prefix, limit, cursor.as_ref());
+        pages += 1;
+        assert!(pages < 10_000, "pagination loop did not terminate");
+        assert_eq!(work.algorithm, "immutable_directory_index_page");
+        assert_eq!(work.entries_returned, entries.len());
+        assert!(entries.len() <= limit);
+        assert!(
+            !has_more || !entries.is_empty(),
+            "has_more pages must not be empty: prefix={prefix:?} limit={limit} cursor={cursor:?} work={work:?}"
+        );
+        works.push(work);
+        if entries.is_empty() {
+            assert!(!has_more);
+            break;
+        }
+        let last = entries.last().unwrap().clone();
+        out.extend(entries);
+        if !has_more {
+            break;
+        }
+        cursor = Some(TreePageCursor {
+            after_is_dir: last.is_dir,
+            after_path: last.path,
+        });
+    }
+    (out, works)
+}
+
+#[test]
+fn tree_page_pagination_matches_full_direct_children_for_seams_and_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let files = [
+        ("root.txt", "root\n"),
+        ("README.md", "# readme\n"),
+        ("a/file.c", "int a_file(void) { return 1; }\n"),
+        ("a/sub/dup.c", "int dup_a(void) { return 2; }\n"),
+        ("a/sub/z.c", "int z(void) { return 3; }\n"),
+        ("a/sub/中文.txt", "unicode\n"),
+        ("ab/y.c", "int y(void) { return 4; }\n"),
+        ("b/dup.c", "int dup_b(void) { return 5; }\n"),
+        ("中文/z.txt", "z\n"),
+        ("space dir/x.txt", "space\n"),
+    ];
+    for (path, content) in files {
+        write(root.path(), path, content);
+    }
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+
+    for prefix in [
+        "",
+        "/",
+        "a",
+        "a/",
+        "a/sub",
+        "ab",
+        "中文",
+        "space dir",
+        "a/file.c",
+        "missing",
+    ] {
+        let full = searcher.tree(prefix, 1);
+        for limit in [1usize, 2, 3, 5, 500] {
+            let (paged, works) = paginate_tree(&searcher, prefix, limit);
+            assert_eq!(paged, full, "prefix={prefix:?} limit={limit}");
+            assert!(works.iter().all(|w| w.directories_visited <= 1));
+            // Directories must precede files and each group sort by path on
+            // every page/splice.
+            let dirs: Vec<&str> = paged
+                .iter()
+                .filter(|e| e.is_dir)
+                .map(|e| e.path.as_str())
+                .collect();
+            let mut sorted_dirs = dirs.clone();
+            sorted_dirs.sort();
+            assert_eq!(dirs, sorted_dirs);
+            let files: Vec<&str> = paged
+                .iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| e.path.as_str())
+                .collect();
+            let mut sorted_files = files.clone();
+            sorted_files.sort();
+            assert_eq!(files, sorted_files);
+            if !dirs.is_empty() && !files.is_empty() {
+                assert!(
+                    paged.iter().rposition(|e| e.is_dir).unwrap()
+                        < paged.iter().position(|e| !e.is_dir).unwrap()
+                );
+            }
+        }
+    }
+
+    // A cursor is a pure boundary: changing the page size between requests
+    // still yields the exact same concatenated direct children.
+    let full = searcher.tree("", 1);
+    let mut out = Vec::new();
+    let mut cursor = None;
+    let mut limits = [1usize, 2, 3].into_iter().cycle();
+    loop {
+        let limit = limits.next().unwrap();
+        let (entries, has_more, _) = searcher.tree_page("", limit, cursor.as_ref());
+        let last = entries.last().unwrap().clone();
+        out.extend(entries);
+        if !has_more {
+            break;
+        }
+        cursor = Some(TreePageCursor {
+            after_is_dir: last.is_dir,
+            after_path: last.path,
+        });
+    }
+    assert_eq!(out, full);
+
+    // Seam between the final directory and first file: root has 5 dirs and 2
+    // files; limit=5 puts the cursor exactly after the last dir.
+    let (first, more, _) = searcher.tree_page("", 5, None);
+    assert!(more);
+    assert_eq!(first.len(), 5);
+    assert!(first.iter().all(|e| e.is_dir));
+    let cursor = TreePageCursor {
+        after_is_dir: true,
+        after_path: first.last().unwrap().path.clone(),
+    };
+    let (second, more, _) = searcher.tree_page("", 5, Some(&cursor));
+    assert!(!more);
+    assert_eq!(second, full[5..]);
+    assert!(second.iter().all(|e| !e.is_dir));
+}
+
+#[test]
+fn tree_page_directory_boundary_after_last_file_is_complete_and_empty() {
+    let mut files = HashMap::new();
+    let id = 1i64;
+    files.insert(id, dummy_meta(id, "a/only.c".to_string()));
+    let index = PathDirectoryIndex::from_files(&files);
+    let cursor = TreePageCursor {
+        after_is_dir: false,
+        after_path: "a/only.c".to_string(),
+    };
+    let (entries, has_more, work) = index.query_page("a", 10, Some(&cursor), &files);
+    assert!(entries.is_empty());
+    assert!(!has_more);
+    assert_eq!(work.entries_returned, 0);
+    assert_eq!(work.directories_visited, 1);
+    // Missing prefix/file-prefix returns a clean empty terminal page.
+    let (entries, has_more, work) = index.query_page("a/only.c", 10, None, &files);
+    assert!(entries.is_empty() && !has_more);
+    assert_eq!(work.directories_visited, 0);
+}
+
+#[test]
+fn large_directory_pages_do_not_scan_or_sort_all_children() {
+    let mut files = HashMap::new();
+    let mut id = 0i64;
+    // 10,000 direct child directories (each with one nested file).
+    for i in 0..10_000u32 {
+        let path = format!("big/d{i:05}/f.c");
+        files.insert(id, dummy_meta(id, path));
+        id += 1;
+    }
+    // 10,000 direct child files.
+    for i in 0..10_000u32 {
+        let path = format!("big/f{i:05}.c");
+        files.insert(id, dummy_meta(id, path));
+        id += 1;
+    }
+    let index = PathDirectoryIndex::from_files(&files);
+    let full = index.query("big", 1, &files).0;
+    assert_eq!(full.len(), 20_000);
+
+    let limit = 50usize;
+    let mut out = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0usize;
+    let mut max_dir_work = 0usize;
+    let mut max_file_work = 0usize;
+    loop {
+        let (entries, has_more, work) = index.query_page("big", limit, cursor.as_ref(), &files);
+        pages += 1;
+        assert!(pages < 1_000);
+        assert_eq!(work.algorithm, "immutable_directory_index_page");
+        assert_eq!(work.directories_visited, 1);
+        assert_eq!(work.entries_returned, entries.len());
+        assert!(entries.len() <= limit);
+        assert!(out.len() + entries.len() <= full.len());
+        // Binary-search probes (~log2(10k) = 14) plus page entries, never the
+        // 20,000 children. Pages before the seam do not touch files at all.
+        assert!(
+            work.child_dirs_scanned <= limit + 32,
+            "page {pages} scanned too many dirs: {work:?}"
+        );
+        assert!(
+            work.child_files_scanned <= limit + 32,
+            "page {pages} scanned too many files: {work:?}"
+        );
+        if pages == 1 {
+            assert_eq!(
+                work.child_files_scanned, 0,
+                "first dir-only page touches no files"
+            );
+        }
+        max_dir_work = max_dir_work.max(work.child_dirs_scanned);
+        max_file_work = max_file_work.max(work.child_files_scanned);
+        let last = entries.last().unwrap().clone();
+        out.extend(entries);
+        if !has_more {
+            break;
+        }
+        cursor = Some(TreePageCursor {
+            after_is_dir: last.is_dir,
+            after_path: last.path,
+        });
+    }
+    assert_eq!(pages, 400);
+    assert_eq!(
+        out, full,
+        "paged large directory must equal unpaginated listing"
+    );
+    assert!(max_dir_work <= limit + 32);
+    assert!(max_file_work <= limit + 32);
+    eprintln!(
+        "tree page diagnostic: pages={pages} limit={limit} max_dir_scanned={max_dir_work} max_file_scanned={max_file_work} total_children={}",
+        full.len()
     );
 }
 

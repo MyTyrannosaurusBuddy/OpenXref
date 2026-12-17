@@ -34,7 +34,8 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use xref_index::search::{
-    byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher, SearcherPool,
+    byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher, SearcherPool, TreeEntry,
+    TreePageCursor,
 };
 use xref_index::store::FileMeta;
 use xref_search::parse_query;
@@ -66,6 +67,8 @@ const MAX_FILE_LINES: usize = 5_000;
 const DEFAULT_FILE_LINES: usize = 2_000;
 const MAX_SPANS: usize = 20_000;
 const MAX_TREE_DEPTH: usize = 3;
+/// Opt-in direct-children pagination limit for `/api/v1/tree` (`depth=1`).
+const MAX_TREE_PAGE_SIZE: usize = 500;
 /// Independent response-body budget. Store row/tuple budgets bound query
 /// work, but long paths/origins and JSON field names still require a byte cap.
 /// The first item is always returned (with its evidence trimmed to fit), so a
@@ -721,6 +724,83 @@ struct V1Tree {
     snapshot_id: Option<String>,
     path: Option<String>,
     depth: Option<usize>,
+    /// Explicit opt-in page size. Absent without `cursor` preserves the legacy
+    /// unpaginated response and any depth.
+    limit: Option<usize>,
+    /// Opaque `tree1:` cursor bound to snapshot + normalized directory.
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TreeCursorPayload {
+    v: u32,
+    snapshot_id: String,
+    dir: String,
+    after_kind: String,
+    after_path: String,
+}
+
+fn encode_tree_cursor(payload: &TreeCursorPayload) -> String {
+    let body = serde_json::to_vec(payload).expect("tree cursor payload serializes");
+    format!("tree1:{}", hex_encode(&body))
+}
+
+fn decode_tree_cursor(raw: &str) -> Result<TreeCursorPayload, ApiError> {
+    let body = raw
+        .strip_prefix("tree1:")
+        .and_then(hex_decode)
+        .ok_or_else(|| ApiError::bad_request("invalid tree cursor".to_string()))?;
+    let payload: TreeCursorPayload = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::bad_request("invalid tree cursor payload".to_string()))?;
+    if payload.v != 1 {
+        return Err(ApiError::bad_request(
+            "unsupported tree cursor version".to_string(),
+        ));
+    }
+    if payload.snapshot_id.is_empty() || payload.snapshot_id.len() > 4096 {
+        return Err(ApiError::bad_request(
+            "invalid tree cursor snapshot".to_string(),
+        ));
+    }
+    if payload.dir.len() > 4096 || payload.dir.contains('\0') {
+        return Err(ApiError::bad_request(
+            "invalid tree cursor directory".to_string(),
+        ));
+    }
+    if payload.after_kind != "dir" && payload.after_kind != "file" {
+        return Err(ApiError::bad_request(
+            "invalid tree cursor entry kind".to_string(),
+        ));
+    }
+    if payload.after_path.is_empty()
+        || payload.after_path.len() > 4096
+        || payload.after_path.contains('\0')
+    {
+        return Err(ApiError::bad_request(
+            "invalid tree cursor boundary".to_string(),
+        ));
+    }
+    if !payload.dir.is_empty()
+        && !payload
+            .after_path
+            .strip_prefix(&payload.dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return Err(ApiError::bad_request(
+            "tree cursor boundary is outside its directory".to_string(),
+        ));
+    }
+    Ok(payload)
+}
+
+fn tree_entry_json(entry: TreeEntry) -> Value {
+    json!({
+        "path": entry.path,
+        "dir": entry.is_dir,
+        "lang": entry.lang,
+        "size": entry.size,
+        "mtime": entry.mtime,
+    })
 }
 
 async fn v1_tree(
@@ -733,22 +813,73 @@ async fn v1_tree(
 fn v1_tree_in(searcher: &Searcher, p: V1Tree) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let depth = p.depth.unwrap_or(1).clamp(1, MAX_TREE_DEPTH);
-    let entries: Vec<Value> = searcher
-        .tree(p.path.as_deref().unwrap_or(""), depth)
-        .into_iter()
-        .map(|e| {
-            json!({
-                "path": e.path,
-                "dir": e.is_dir,
-                "lang": e.lang,
-                "size": e.size,
-                "mtime": e.mtime,
+    // Compatibility: no new parameters keeps the exact legacy response shape
+    // and full-result behavior for every supported depth.
+    if p.limit.is_none() && p.cursor.is_none() {
+        let entries: Vec<Value> = searcher
+            .tree(p.path.as_deref().unwrap_or(""), depth)
+            .into_iter()
+            .map(tree_entry_json)
+            .collect();
+        return Ok(Json(json!({
+            "snapshot_id": searcher.snapshot_id(),
+            "entries": entries,
+        })));
+    }
+    let limit = p.limit.ok_or_else(|| {
+        ApiError::bad_request("tree pagination requires an explicit limit".to_string())
+    })?;
+    if !(1..=MAX_TREE_PAGE_SIZE).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "tree limit must be between 1 and {MAX_TREE_PAGE_SIZE}"
+        )));
+    }
+    if depth != 1 {
+        return Err(ApiError::bad_request(
+            "tree pagination is supported only for effective depth=1".to_string(),
+        ));
+    }
+    let prefix = p.path.as_deref().unwrap_or("").trim_matches('/');
+    let cursor = p.cursor.as_deref().map(decode_tree_cursor).transpose()?;
+    if let Some(c) = &cursor {
+        if c.snapshot_id != searcher.snapshot_id() {
+            return Err(ApiError::conflict(format!(
+                "tree cursor represents snapshot {} but loaded snapshot is {}",
+                c.snapshot_id,
+                searcher.snapshot_id()
+            )));
+        }
+        if c.dir != prefix {
+            return Err(ApiError::bad_request(format!(
+                "tree cursor belongs to directory {:?}, not normalized {:?}",
+                c.dir, prefix
+            )));
+        }
+    }
+    let after = cursor.as_ref().map(|c| TreePageCursor {
+        after_is_dir: c.after_kind == "dir",
+        after_path: c.after_path.clone(),
+    });
+    let (entries, has_more, _work) = searcher.tree_page(prefix, limit, after.as_ref());
+    let next_cursor = if has_more {
+        entries.last().map(|last| {
+            encode_tree_cursor(&TreeCursorPayload {
+                v: 1,
+                snapshot_id: searcher.snapshot_id().to_string(),
+                dir: prefix.to_string(),
+                after_kind: if last.is_dir { "dir" } else { "file" }.to_string(),
+                after_path: last.path.clone(),
             })
         })
-        .collect();
+    } else {
+        None
+    };
+    let entries: Vec<Value> = entries.into_iter().map(tree_entry_json).collect();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "entries": entries,
+        "complete": next_cursor.is_none(),
+        "next_cursor": next_cursor,
     })))
 }
 
@@ -1992,6 +2123,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "symbols_limit_max": 500,
             "files_limit_max": 500,
             "spans_max": MAX_SPANS,
+            "tree_page_size_max": MAX_TREE_PAGE_SIZE,
             "context_items_max": MAX_CONTEXT_ITEMS,
             "context_request_bytes_max": MAX_CONTEXT_REQUEST_BYTES,
             "context_response_bytes_max": MAX_CONTEXT_RESPONSE_BYTES,
@@ -2007,6 +2139,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "workspace_catalog": true,
             "snapshot_catalog": true,
             "file_outline": true,
+            "tree_direct_children_pagination": true,
             "refs_keyset_cursor": true,
             "context_batch": true,
             "cors": st.cors_enabled,

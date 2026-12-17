@@ -5,6 +5,7 @@
 //! only that directory's direct children; work does not grow with unrelated
 //! files elsewhere in the snapshot.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::store::FileMeta;
@@ -16,6 +17,15 @@ pub struct TreeEntry {
     pub lang: Option<String>,
     pub size: Option<u64>,
     pub mtime: Option<i64>,
+}
+
+/// Boundary after the last returned direct child for opt-in depth=1 paging.
+/// The HTTP cursor also binds snapshot and normalized directory; this struct
+/// is only the in-index position inside one immutable directory node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreePageCursor {
+    pub after_is_dir: bool,
+    pub after_path: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -203,5 +213,123 @@ impl PathDirectoryIndex {
         }
         work.entries_returned = entries.len();
         (entries, work)
+    }
+
+    /// First index whose element compares `Greater` than the cursor boundary.
+    /// Counts every accessed element in the caller's diagnostic work counter.
+    fn upper_bound<T>(
+        slice: &[T],
+        mut cmp: impl FnMut(&T) -> Ordering,
+        probes: &mut usize,
+    ) -> usize {
+        let mut lo = 0usize;
+        let mut hi = slice.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            *probes += 1;
+            if cmp(&slice[mid]) == Ordering::Greater {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+
+    fn child_dir_path(prefix: &str, name: &str) -> String {
+        if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        }
+    }
+
+    /// Bounded opt-in pagination for direct children only (`depth == 1`).
+    ///
+    /// Uses the immutable sorted directory vectors: the cursor is located by
+    /// binary search and at most `limit` entries are materialized; nothing is
+    /// cloned or sorted for the whole directory. Ordering is unchanged:
+    /// directories first by full path, then files by full path. Returns
+    /// `(entries, has_more, work)` where work counts binary-search probes plus
+    /// materialized entries, not the whole child list.
+    pub fn query_page(
+        &self,
+        prefix: &str,
+        limit: usize,
+        after: Option<&TreePageCursor>,
+        files: &HashMap<i64, FileMeta>,
+    ) -> (Vec<TreeEntry>, bool, TreeQueryWork) {
+        let prefix = prefix.trim_matches('/');
+        let limit = limit.max(1);
+        let mut work = TreeQueryWork {
+            algorithm: "immutable_directory_index_page",
+            ..Default::default()
+        };
+        let Some(node) = self.children.get(prefix) else {
+            return (Vec::new(), false, work);
+        };
+        work.directories_visited = 1;
+        let mut dir_pos = 0usize;
+        let mut file_pos = 0usize;
+        match after {
+            None => {}
+            Some(cursor) if cursor.after_is_dir => {
+                dir_pos = Self::upper_bound(
+                    &node.dirs,
+                    |name| {
+                        Self::child_dir_path(prefix, name)
+                            .as_str()
+                            .cmp(cursor.after_path.as_str())
+                    },
+                    &mut work.child_dirs_scanned,
+                );
+            }
+            Some(cursor) => {
+                // Directories precede files, so a file boundary means every
+                // directory child has already been consumed on earlier pages.
+                dir_pos = node.dirs.len();
+                file_pos = Self::upper_bound(
+                    &node.files,
+                    |id| {
+                        files
+                            .get(id)
+                            .map(|meta| meta.path.as_str())
+                            .unwrap_or("")
+                            .cmp(cursor.after_path.as_str())
+                    },
+                    &mut work.child_files_scanned,
+                );
+            }
+        }
+        let mut entries = Vec::with_capacity(limit);
+        while entries.len() < limit && dir_pos < node.dirs.len() {
+            let name = &node.dirs[dir_pos];
+            work.child_dirs_scanned += 1;
+            entries.push(TreeEntry {
+                path: Self::child_dir_path(prefix, name),
+                is_dir: true,
+                lang: None,
+                size: None,
+                mtime: None,
+            });
+            dir_pos += 1;
+        }
+        while entries.len() < limit && file_pos < node.files.len() {
+            let id = node.files[file_pos];
+            work.child_files_scanned += 1;
+            if let Some(meta) = files.get(&id) {
+                entries.push(TreeEntry {
+                    path: meta.path.clone(),
+                    is_dir: false,
+                    lang: Some(meta.lang.clone()),
+                    size: Some(meta.size),
+                    mtime: Some(meta.mtime),
+                });
+            }
+            file_pos += 1;
+        }
+        let has_more = dir_pos < node.dirs.len() || file_pos < node.files.len();
+        work.entries_returned = entries.len();
+        (entries, has_more, work)
     }
 }
