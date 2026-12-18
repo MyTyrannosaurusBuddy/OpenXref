@@ -1757,7 +1757,7 @@ test('old backend without pagination capability keeps the legacy directory path'
   await expect(page.locator('.dir-row')).toHaveCount(2)
   await expect(page.locator('.dir-more')).toHaveCount(0)
   await expect(page.locator('.dir-legacy-note')).toContainText(
-    'results may be incomplete',
+    'running in compatibility mode with an unpaginated response; results may be incomplete',
   )
   const dirRequests = treeRequests.filter(
     (url) => url.searchParams.get('path') === 'src',

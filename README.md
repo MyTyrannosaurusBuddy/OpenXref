@@ -150,10 +150,11 @@ usable for `Retry load more`); repeated rows are deduplicated by stable
 `/api/v1/capabilities` failures (5xx/network) show an explicit retryable error
 instead of silently falling back to the unbounded legacy tree; an old backend
 (404 or missing feature field) keeps the legacy path with a persistent
-"pagination unavailable; results may be incomplete" notice. Rendered directory
-rows are capped at `DIRECTORY_ROW_LIMIT=1000`; reaching the cap stops
-pagination, removes `Load more`, and shows an explicit "limit reached; narrow
-the directory or use search" notice instead of silently truncating.
+"compatibility mode with an unpaginated response; results may be incomplete"
+notice. Rendered directory rows are capped at `DIRECTORY_ROW_LIMIT=1000`;
+reaching the cap stops pagination, removes `Load more`, and shows an explicit
+"limit reached; narrow the directory or use search" notice instead of silently
+truncating.
 
 ## Query syntax
 

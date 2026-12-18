@@ -1390,7 +1390,7 @@ async function showDirectory(path: string, record = true) {
       const note = el(
         'div',
         'dir-legacy-note',
-        'Directory pagination is unavailable; results may be incomplete.',
+        'Directory pagination is unavailable; running in compatibility mode with an unpaginated response; results may be incomplete.',
       )
       note.setAttribute('role', 'status')
       resultsEl.appendChild(note)
