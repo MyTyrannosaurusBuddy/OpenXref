@@ -137,6 +137,34 @@ per-kind/per-status 差分和一句原因（没有新建 XNU generation）：
 - 参考计数是分布证据，不是准确率 oracle；更早的 434,529 → 405,202 因当时未记录
   builder/extractor 仍不归因，见 `docs/extractor-symbol-delta.md`。
 
+## Index format / extractor version 变化时如何更新 golden
+
+Golden 绑定版本是刻意约束，**不允许只手改数字绕过**。触发条件：`INDEX_FORMAT`
+或 `EXTRACTOR_VERSION` 变化，或 fixture 语义/预期输出变化。由执行该
+format/extractor bump 的提交作者负责更新，并在提交说明中列出：
+
+1. 用新 binary（clean commit，记录 commit/sha256/index format/extractor）重新跑
+   `python3 tools/bench-incremental-semantics.py --out <new-out> --seed 20261218 --threads 4 --force`，
+   确认退出 0 且 `results.json` 为 `status=success`；如作为新归档证据，重新生成
+   `docs/data/incremental-mutations-<short-sha>.{manifest,results}.json`，不要复用旧
+   binary 的结果。
+2. 显式更新 `docs/data/incremental-mutations.golden.json`：
+   - `expected_versions.index_format` / `expected_versions.extractor_version` 改为新值；
+   - 若增删/重命名的预期文件、搜索命中、点引用或旧代行为变化，同步更新对应字段；
+   - 若 extractor bump：更新 `extractor_bump` 的 `from`/`to`、验证 generation、按
+     kind/status 的实际计数差分与一句可核对原因（从同源只读 generation 统计，
+     不编造数字；无法归因的历史下降继续明确不归因）。
+3. 同步更新测试中固定的版本断言：`tools/test_bench_incremental_semantics.py` 里的
+   `expected_versions`（当前 pin 为 `{"index_format": 22, "extractor_version": 43}`），
+   以及任何受影响的文档计数；这是 second gate，避免只改 golden 绕过。
+4. 校验命令：`XREF_BIN=/path/to/xref python3 tools/test_bench_incremental_semantics.py -v`
+   （6/6，含真实 binary smoke）、`XREF_BIN=... python3 tools/test_bench_scale.py -v`
+   （9/9）、`cargo test --workspace --quiet`；harness 运行前校验 golden shape 与
+   `extractor_bump` 差分算术，版本不匹配会失败；CI package job 运行同一 smoke；
+   最终由只读复核检查 golden diff、归档 manifest 中 binary commit/sha 与测试结果。
+5. 回滚/失败：若更新后 harness 失败，保留失败 `results.json` 与日志，先修 fixture/
+   预期或回退版本再重跑，不用手改 `results.json` 或跳过 golden 校验。
+
 ## 限制（未测/未覆盖）
 
 - 仅小规模合成 C 语料与固定 6 个变更操作；不代表 AOSP/XNU 或真实仓库分布。
