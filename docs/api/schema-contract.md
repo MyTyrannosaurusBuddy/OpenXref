@@ -74,6 +74,9 @@ only independent booleans:
   these three paths;
 - partial spans (`cap=1`) with `truncated=true`, `spans_truncated=true`,
   `complete=false`, non-null `partial_reason`;
+- spans budget-flag matrix (includes-only, spans-only, both truncation) and
+  unified known counts (unique definition span reports `candidate_count=1`
+  and `candidate_count_raw=1`) validate against the closed schema;
 - deliberate mismatches (missing `hits`, wrong field type, invalid span
   `status`) must raise `ValidationError`;
 - spans contradictory flags (e.g. `complete=true, partial_reason=null` while

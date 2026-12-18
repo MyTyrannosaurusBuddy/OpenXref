@@ -27,10 +27,23 @@
     "end_line": { "type": "integer", "minimum": 0 },
     "complete": { "type": "boolean" },
     "truncated": { "type": "boolean" },
-    "response_bytes": { "type": "integer", "minimum": 0 },
-    "partial_reason": { "type": ["string", "null"] },
-    "includes_truncated": { "type": "boolean" },
-    "spans_truncated": { "type": "boolean" },
+    "response_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Serialized bytes of the returned spans/includes items (excluding the envelope); the complete response body also stays within the 2 MiB budget."
+    },
+    "partial_reason": {
+      "type": ["string", "null"],
+      "description": "Null only when complete=true. Uses structured spans_budget/includes_budget prefixes and may combine reasons; budget hits can make the same span resolve in one window/cap and be conservative ambiguous+partial in another."
+    },
+    "includes_truncated": {
+      "type": "boolean",
+      "description": "True when store include limits or the remaining response byte budget cut the includes array. Independently tracked; never implies spans_truncated."
+    },
+    "spans_truncated": {
+      "type": "boolean",
+      "description": "True when the span cap, evidence row/segment budget, segment cap, or response byte budget cut span evidence. Spans are prioritized before includes."
+    },
     "includes_skipped_invalid": { "type": "integer", "minimum": 0 },
     "work": {
       "type": "object",
@@ -137,11 +150,13 @@
         "symbol_id": { "type": ["integer", "null"] },
         "candidate_count": {
           "type": ["integer", "null"],
-          "minimum": 0
+          "minimum": 0,
+          "description": "Known canonical candidate/identity count for this span. Resolved unique definitions and references report at least 1; an observed occurrence with zero candidates reports 0; null only when no occurrence/evidence was observable."
         },
         "candidate_count_raw": {
           "type": ["integer", "null"],
-          "minimum": 0
+          "minimum": 0,
+          "description": "Diagnostic pre-truncation count when recorded, falling back to the observed known count. Resolved unique definition spans report 1."
         },
         "origins": {
           "type": "array",
@@ -150,10 +165,22 @@
         "scheme": { "type": ["string", "null"] },
         "confidence": { "type": ["string", "null"] },
         "confidence_scope": { "type": ["string", "null"] },
-        "incomplete": { "type": "boolean" },
-        "partial_reason": { "type": ["string", "null"] },
-        "primary_is_final": { "type": "boolean" },
-        "candidates_truncated": { "type": "boolean" }
+        "incomplete": {
+          "type": "boolean",
+          "description": "True when this span's evidence/overlap coverage is partial (row budget, omitted overlap frontier, segment cap, or page segment budget). Incomplete spans are conservatively ambiguous and never resolved."
+        },
+        "partial_reason": {
+          "type": ["string", "null"],
+          "description": "Explicit per-span partial reason; budget hits may change the same span's status across windows/cap because prior spans consume the page segment budget."
+        },
+        "primary_is_final": {
+          "type": "boolean",
+          "description": "False when partial_reason is set; status/symbol_id are conservative observed evidence and must not auto-navigate."
+        },
+        "candidates_truncated": {
+          "type": "boolean",
+          "description": "True when an index-time candidate cap or overlap segment cap may have truncated the candidate evidence for this span."
+        }
       }
     },
     "include": {

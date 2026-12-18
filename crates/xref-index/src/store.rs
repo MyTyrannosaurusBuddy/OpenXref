@@ -35,6 +35,13 @@ pub const SPANS_PAGE_CAP_MAX: usize = 20_000;
 /// response serialization; individual spans beyond the budget are marked
 /// incomplete with a reason instead of silently dropping ranges.
 pub const SPANS_PAGE_EVIDENCE_ROW_BUDGET: usize = 16_384;
+/// Maximum elementary overlap segments evaluated for one span. A span that
+/// would need more segments is conservatively marked ambiguous/partial.
+pub const MAX_SPAN_EVIDENCE_SEGMENTS: usize = 64;
+/// Aggregate segment-evaluation budget for one spans page. Once exhausted,
+/// remaining spans are conservatively marked ambiguous/partial instead of
+/// silently claiming a resolved primary.
+pub const SPANS_PAGE_SEGMENT_BUDGET: usize = 131_072;
 /// Hard aggregate ref/target evidence tuple budget for one refs page. The
 /// per-occurrence caps alone (1024 ref rows x 512 targets) could otherwise
 /// multiply by the page limit (1000).
@@ -128,7 +135,7 @@ const REFS_PAGE_KEYS_SQL: &str = "SELECT r.file_id, r.start_byte, r.end_byte,
 /// `idx_refs_occurrence` makes this bounded by the range, not by all refs in
 /// the file; the row LIMIT also bounds dense untargeted evidence.
 const REFS_EXPANSION_SQL: &str = "SELECT r.id, r.kind, r.resolution_status,
-            r.candidates_truncated, r.origin
+            r.candidates_truncated, r.candidate_count, r.origin
      FROM refs r
      WHERE r.file_id=?1 AND r.start_byte=?2 AND r.end_byte=?3
        AND ((?4 IS NULL AND (r.origin!='l1' OR NOT EXISTS (
@@ -1779,6 +1786,27 @@ impl Store {
         origin: Option<&str>,
         cap: usize,
     ) -> Result<SpanPage> {
+        self.spans_in_file_with_segment_budget(
+            file_id,
+            start_line,
+            end_line,
+            origin,
+            cap,
+            SPANS_PAGE_SEGMENT_BUDGET,
+        )
+    }
+
+    /// Internal entry point with an explicit page segment budget so tests can
+    /// force the conservative budget-exhaustion path with a small fixture.
+    fn spans_in_file_with_segment_budget(
+        &self,
+        file_id: i64,
+        start_line: u32,
+        end_line: u32,
+        origin: Option<&str>,
+        cap: usize,
+        segments_budget: usize,
+    ) -> Result<SpanPage> {
         // Direct Store callers get the same hard window as HTTP: cap is not
         // allowed to overflow the SQL LIMIT cast or remove the row budget.
         let cap = cap.min(SPANS_PAGE_CAP_MAX);
@@ -2068,29 +2096,125 @@ impl Store {
             })
         };
 
+        #[derive(Clone)]
+        struct SpanMeta {
+            scheme: String,
+            name: String,
+            kind: String,
+            confidence: Option<String>,
+        }
+        let mut meta_by_id: HashMap<i64, SpanMeta> = HashMap::new();
+        for d in defs.values() {
+            for (id, (name, kind, scheme)) in &d.meta {
+                let confidence = d.evidence.get(id).cloned();
+                meta_by_id
+                    .entry(*id)
+                    .and_modify(|m| {
+                        if confidence.as_deref() == Some("exact") {
+                            m.confidence = Some("exact".to_string());
+                        }
+                    })
+                    .or_insert_with(|| SpanMeta {
+                        scheme: scheme.clone(),
+                        name: name.clone(),
+                        kind: kind.clone(),
+                        confidence,
+                    });
+            }
+        }
+        let mut ref_occurrences: HashMap<(u32, u32), EvidenceOccurrence> = HashMap::new();
+        for (key, r) in &refs {
+            let mut all: Vec<CanonicalTarget> = Vec::new();
+            for id in &r.target_ids {
+                let Some(origins) = r.target_origins.get(id) else {
+                    continue;
+                };
+                for evidence_origin in origins {
+                    let confidence = r.evidence.get(&(*id, evidence_origin.clone()));
+                    let c = canonical(*id, confidence, evidence_origin)?;
+                    if let Some(existing) = all.iter_mut().find(|seen| seen.id == c.id) {
+                        if c.confidence.as_deref() == Some("exact") {
+                            existing.confidence = Some("exact".to_string());
+                        }
+                    } else {
+                        all.push(c);
+                    }
+                }
+            }
+            for t in &all {
+                let confidence = t.confidence.clone();
+                meta_by_id
+                    .entry(t.id)
+                    .and_modify(|m| {
+                        if confidence.as_deref() == Some("exact") {
+                            m.confidence = Some("exact".to_string());
+                        }
+                    })
+                    .or_insert_with(|| SpanMeta {
+                        scheme: t.scheme.clone(),
+                        name: t.name.clone(),
+                        kind: t.kind.clone(),
+                        confidence,
+                    });
+            }
+            let mut primary_ids: HashSet<i64> = HashSet::new();
+            for (id, origins) in &r.resolved_primaries {
+                for evidence_origin in origins {
+                    let c = canonical(*id, None, evidence_origin)?;
+                    primary_ids.insert(c.id);
+                    meta_by_id.entry(c.id).or_insert_with(|| SpanMeta {
+                        scheme: c.scheme.clone(),
+                        name: c.name.clone(),
+                        kind: c.kind.clone(),
+                        confidence: c.confidence.clone(),
+                    });
+                }
+            }
+            let mut target_ids: Vec<i64> = all.iter().map(|t| t.id).collect();
+            target_ids.sort_unstable();
+            target_ids.dedup();
+            let mut resolved_primary_ids: Vec<i64> = primary_ids.into_iter().collect();
+            resolved_primary_ids.sort_unstable();
+            ref_occurrences.insert(
+                *key,
+                EvidenceOccurrence {
+                    is_definition: false,
+                    target_ids,
+                    resolved_primary_ids,
+                    any_ambiguous: r.any_ambiguous,
+                    any_unsupported: r.any_unsupported,
+                    candidate_count_raw: r.candidate_count,
+                    candidates_truncated: r.candidates_truncated,
+                },
+            );
+        }
+
         struct SpanDraft {
             span: SpanAt,
-            /// Canonical identities represented by this span. Two partially
-            /// overlapping spans with disjoint identities must not each claim
-            /// a unique resolution.
-            ids: HashSet<i64>,
-            primary_id: Option<i64>,
-            /// Status before the overlap sweep mutates display summaries.
-            orig_status: String,
+            /// Own layer, used for per-layer coverage-frontier checks.
             def: bool,
         }
         let mut keys: Vec<(u32, u32)> = defs.keys().chain(refs.keys()).copied().collect();
         keys.sort_unstable();
         keys.dedup();
         let total_keys = keys.len();
-        // Build up to cap+1 drafts: the extra boundary range participates in
-        // the overlap sweep, so raw evidence already read cannot be ignored
-        // just because it falls past the page cap.
+        // Loaded occurrence ranges (including the cap+1 boundary range) are
+        // the evidence universe for the conservative span segment evaluation.
+        let mut occurrence_ranges: Vec<(u32, u32, EvidenceOccurrence)> = Vec::new();
         let mut drafts: Vec<SpanDraft> = Vec::with_capacity(keys.len());
         for &key in &keys {
             if let Some(d) = defs.get(&key) {
-                // Definitions keep their own identity: the point query's
-                // target_at_symbol does not alias L1 definitions, only refs.
+                let mut target_ids: Vec<i64> = d.symbol_ids.iter().copied().collect();
+                target_ids.sort_unstable();
+                occurrence_ranges.push((
+                    key.0,
+                    key.1,
+                    EvidenceOccurrence {
+                        is_definition: true,
+                        target_ids,
+                        ..Default::default()
+                    },
+                ));
                 let single = d.symbol_ids.len() == 1;
                 let id = single.then(|| *d.symbol_ids.iter().next().unwrap());
                 let meta = id.and_then(|i| d.meta.get(&i));
@@ -2102,107 +2226,62 @@ impl Store {
                         name: meta.map(|m| m.0.clone()).unwrap_or_else(|| d.name.clone()),
                         kind: meta.map(|m| m.1.clone()).unwrap_or_else(|| d.kind.clone()),
                         role: d.role.clone(),
-                        status: if single {
-                            STATUS_RESOLVED.to_string()
-                        } else {
-                            STATUS_AMBIGUOUS.to_string()
-                        },
-                        candidate_count: if single {
-                            None
-                        } else {
-                            Some(d.symbol_ids.len() as u32)
-                        },
-                        candidate_count_raw: None,
+                        status: STATUS_UNRESOLVED.to_string(),
+                        candidate_count: Some(0),
+                        candidate_count_raw: Some(0),
                         start_byte: key.0,
                         end_byte: key.1,
                         origins,
                         scheme: meta.map(|m| m.2.clone()),
-                        // Only a unique identity may claim exact/heuristic.
-                        // Ambiguous spans have no single confidence.
                         confidence: id.and_then(|i| d.evidence.get(&i).cloned()),
                         incomplete: false,
                         partial_reason: None,
                         candidates_truncated: false,
                     },
-                    ids: d.symbol_ids.clone(),
-                    primary_id: id,
-                    orig_status: if single {
-                        STATUS_RESOLVED.to_string()
-                    } else {
-                        STATUS_AMBIGUOUS.to_string()
-                    },
                     def: true,
                 });
             } else if let Some(r) = refs.get(&key) {
-                let mut all: Vec<CanonicalTarget> = Vec::new();
-                for id in &r.target_ids {
-                    let Some(origins) = r.target_origins.get(id) else {
-                        continue;
-                    };
-                    for evidence_origin in origins {
-                        let confidence = r.evidence.get(&(*id, evidence_origin.clone()));
-                        let c = canonical(*id, confidence, evidence_origin)?;
-                        if let Some(existing) = all.iter_mut().find(|seen| seen.id == c.id) {
-                            if c.confidence.as_deref() == Some("exact") {
-                                existing.confidence = Some("exact".to_string());
-                            }
-                        } else {
-                            all.push(c);
-                        }
-                    }
-                }
-                let mut primary_ids: HashSet<i64> = HashSet::new();
-                for (id, origins) in &r.resolved_primaries {
-                    for evidence_origin in origins {
-                        primary_ids.insert(canonical(*id, None, evidence_origin)?.id);
-                    }
-                }
-                let (status, primary_id) = evidence_status(
-                    &primary_ids,
-                    r.any_ambiguous,
-                    r.any_unsupported,
-                    !all.is_empty(),
-                );
-                let primary = primary_id.and_then(|id| all.iter().find(|t| t.id == id));
+                let occurrence = ref_occurrences
+                    .get(&key)
+                    .cloned()
+                    .expect("ref occurrence precomputed for every ref key");
+                let own_eval = evaluate_overlap_evidence(std::slice::from_ref(&occurrence));
+                let own_primary = own_eval.primary_symbol_id;
                 let mut origins: Vec<String> = r.origins.iter().cloned().collect();
                 origins.sort();
-                // Complete evidence: exact count of canonical unique targets.
-                // When the ref was truncated at index time, this is the
-                // number of stored targets (a lower bound); the separate
-                // `candidates_truncated` flag carries the uncertainty.
-                let candidate_count = if all.is_empty() {
-                    r.candidate_count
-                } else {
-                    Some(all.len() as u32)
-                };
-                let ids: HashSet<i64> = all.iter().map(|t| t.id).collect();
+                let fallback = own_primary.and_then(|id| meta_by_id.get(&id));
                 drafts.push(SpanDraft {
                     span: SpanAt {
-                        symbol_id: primary.map(|p| p.id),
-                        name: primary
-                            .map(|p| p.name.clone())
+                        symbol_id: own_primary,
+                        name: fallback
+                            .map(|m| m.name.clone())
                             .unwrap_or_else(|| r.name.clone()),
-                        kind: primary
-                            .map(|p| p.kind.clone())
+                        kind: fallback
+                            .map(|m| m.kind.clone())
                             .unwrap_or_else(|| r.kind.clone()),
                         role: "reference".to_string(),
-                        status: status.to_string(),
-                        candidate_count,
-                        candidate_count_raw: r.candidate_count,
+                        status: STATUS_UNRESOLVED.to_string(),
+                        candidate_count: Some(0),
+                        candidate_count_raw: Some(0),
                         start_byte: key.0,
                         end_byte: key.1,
                         origins,
-                        scheme: primary.map(|p| p.scheme.clone()),
-                        confidence: primary.and_then(|p| p.confidence.clone()),
+                        scheme: fallback.map(|m| m.scheme.clone()),
+                        confidence: fallback.and_then(|m| m.confidence.clone()),
                         incomplete: false,
                         partial_reason: None,
                         candidates_truncated: r.candidates_truncated,
                     },
-                    ids,
-                    primary_id: primary.map(|p| p.id),
-                    orig_status: status.to_string(),
                     def: false,
                 });
+            }
+        }
+        for &key in &keys {
+            if let Some(occ) = ref_occurrences.get(&key) {
+                // If a range has both a definition and a reference, the
+                // segment evaluator gives the definition precedence exactly
+                // like the point query.
+                occurrence_ranges.push((key.0, key.1, occ.clone()));
             }
         }
 
@@ -2210,59 +2289,147 @@ impl Store {
             // The row budget may have cut one selected range's evidence before
             // the semantic merge. Mark only the cut range here; spans that
             // overlap later unread ranges are handled by the per-layer
-            // coverage frontier below.
+            // coverage frontier below. Incomplete evidence can never claim a
+            // resolved primary.
             for draft in &mut drafts {
                 if cut_keys.contains(&(draft.span.start_byte, draft.span.end_byte)) {
-                    draft.span.incomplete = true;
-                    draft.span.partial_reason.get_or_insert_with(|| {
-                        "span evidence row budget reached; status and candidate count are observed values"
-                            .into()
-                    });
+                    mark_span_incomplete(
+                        &mut draft.span,
+                        "span evidence row budget reached; status and candidate count are observed values",
+                        false,
+                    );
                 }
             }
         }
 
-        // Partial overlap is the same conflict as identical ranges: a cursor
-        // in the shared bytes is ambiguous for the point query. Do not let
-        // each overlapping span claim its own unique resolution.
-        let mut active: Vec<usize> = Vec::new();
-        for i in 0..drafts.len() {
-            let start = drafts[i].span.start_byte;
-            active.retain(|&j| drafts[j].span.end_byte > start);
-            for &j in &active {
-                if drafts[i].def != drafts[j].def {
+        // Span-level status is the conservative lower bound of position-level
+        // point results. Split each span at every overlapping occurrence
+        // boundary, evaluate each elementary segment with the exact same pure
+        // evaluator as point xref, and claim resolved(P) only when every segment
+        // is resolved to the same P. Overlapping row evidence already read is
+        // bounded by the store row budget; the two segment caps below bound
+        // pathological overlap work and degrade conservatively on overflow.
+        let mut segments_used = 0usize;
+        let mut segment_partial_hit = false;
+        for draft in &mut drafts {
+            let span_start = draft.span.start_byte;
+            let span_end = draft.span.end_byte;
+            let overlapping: Vec<usize> = occurrence_ranges
+                .iter()
+                .enumerate()
+                .filter(|(_, (start, end, _))| *start < span_end && *end > span_start)
+                .map(|(idx, _)| idx)
+                .collect();
+            let mut observed_ids: HashSet<i64> = HashSet::new();
+            let mut observed_raw: Option<u32> = None;
+            for &idx in &overlapping {
+                let (_, _, occurrence) = &occurrence_ranges[idx];
+                observed_ids.extend(occurrence.target_ids.iter().copied());
+                let raw = if occurrence.is_definition {
+                    Some(occurrence.target_ids.len() as u32)
+                } else {
+                    occurrence.candidate_count_raw
+                };
+                if let Some(raw) = raw {
+                    observed_raw = Some(observed_raw.map_or(raw, |old| old.max(raw)));
+                }
+            }
+            let mut bounds: Vec<u32> = vec![span_start, span_end];
+            for &idx in &overlapping {
+                let (start, end, _) = &occurrence_ranges[idx];
+                if *start > span_start && *start < span_end {
+                    bounds.push(*start);
+                }
+                if *end > span_start && *end < span_end {
+                    bounds.push(*end);
+                }
+            }
+            bounds.sort_unstable();
+            bounds.dedup();
+            let segment_count = bounds.len().saturating_sub(1);
+            if segment_count > MAX_SPAN_EVIDENCE_SEGMENTS {
+                mark_span_incomplete(
+                    &mut draft.span,
+                    "span overlap segment cap reached; status conservatively ambiguous",
+                    true,
+                );
+                draft.span.candidate_count = Some(observed_ids.len() as u32);
+                draft.span.candidate_count_raw =
+                    Some(observed_raw.unwrap_or(observed_ids.len() as u32));
+                segment_partial_hit = true;
+                continue;
+            }
+            if segments_used.saturating_add(segment_count) > segments_budget {
+                mark_span_incomplete(
+                    &mut draft.span,
+                    "span overlap segment budget reached; status conservatively ambiguous",
+                    true,
+                );
+                draft.span.candidate_count = Some(observed_ids.len() as u32);
+                draft.span.candidate_count_raw =
+                    Some(observed_raw.unwrap_or(observed_ids.len() as u32));
+                segment_partial_hit = true;
+                continue;
+            }
+            segments_used = segments_used.saturating_add(segment_count);
+
+            let mut segment_ids: HashSet<i64> = HashSet::new();
+            let mut segment_raw: Option<u32> = None;
+            let mut segment_truncated = false;
+            let mut all_resolved_same = segment_count > 0;
+            let mut common_primary: Option<i64> = None;
+            for window in bounds.windows(2) {
+                let (a, b) = (window[0], window[1]);
+                if a >= b {
                     continue;
                 }
-                let disjoint = drafts[i].ids.is_empty()
-                    || drafts[j].ids.is_empty()
-                    || drafts[i].ids.is_disjoint(&drafts[j].ids);
-                let primary_conflict = match (drafts[i].primary_id, drafts[j].primary_id) {
-                    (Some(a), Some(b)) => a != b,
-                    _ => false,
-                };
-                let unresolved_overlap = drafts[i].orig_status != STATUS_RESOLVED
-                    || drafts[j].orig_status != STATUS_RESOLVED;
-                if disjoint || primary_conflict || unresolved_overlap {
-                    let mut known = drafts[i].ids.clone();
-                    known.extend(drafts[j].ids.iter().copied());
-                    let known_count = known.len() as u32;
-                    for idx in [i, j] {
-                        mark_overlap_ambiguous(&mut drafts[idx].span);
-                        if known_count >= 2 {
-                            drafts[idx].span.candidate_count = Some(
-                                drafts[idx]
-                                    .span
-                                    .candidate_count
-                                    .unwrap_or(0)
-                                    .max(known_count),
-                            );
-                        } else {
-                            drafts[idx].span.candidate_count = None;
+                let mut active: Vec<EvidenceOccurrence> = Vec::new();
+                for &idx in &overlapping {
+                    let (start, end, occurrence) = &occurrence_ranges[idx];
+                    if *start <= a && *end >= b {
+                        active.push(occurrence.clone());
+                    }
+                }
+                let evidence = evaluate_overlap_evidence(&active);
+                segment_truncated |= evidence.candidates_truncated;
+                if let Some(raw) = evidence.candidate_count_raw {
+                    segment_raw = Some(segment_raw.map_or(raw, |old| old.max(raw)));
+                }
+                segment_ids.extend(evidence.candidate_ids);
+                if evidence.status != STATUS_RESOLVED || evidence.primary_symbol_id.is_none() {
+                    all_resolved_same = false;
+                } else {
+                    match common_primary {
+                        None => common_primary = evidence.primary_symbol_id,
+                        Some(primary) if Some(primary) != evidence.primary_symbol_id => {
+                            all_resolved_same = false;
                         }
+                        _ => {}
                     }
                 }
             }
-            active.push(i);
+            if !all_resolved_same {
+                common_primary = None;
+            }
+            let known_count = segment_ids.len() as u32;
+            draft.span.candidate_count = Some(known_count);
+            draft.span.candidate_count_raw = Some(segment_raw.unwrap_or(known_count));
+            draft.span.candidates_truncated = segment_truncated;
+            draft.span.symbol_id = None;
+            draft.span.scheme = None;
+            draft.span.confidence = None;
+            if let (true, Some(primary)) = (all_resolved_same, common_primary) {
+                draft.span.status = STATUS_RESOLVED.to_string();
+                draft.span.symbol_id = Some(primary);
+                if let Some(meta) = meta_by_id.get(&primary) {
+                    draft.span.name = meta.name.clone();
+                    draft.span.kind = meta.kind.clone();
+                    draft.span.scheme = Some(meta.scheme.clone());
+                    draft.span.confidence = meta.confidence.clone();
+                }
+            } else {
+                draft.span.status = STATUS_AMBIGUOUS.to_string();
+            }
         }
 
         // Per-layer coverage frontier. A cut layer has read rows only up to
@@ -2317,28 +2484,61 @@ impl Store {
             None
         };
         for draft in &mut drafts {
-            let (cut_start, next_start) = if draft.def {
-                (def_cut_start, next_def)
-            } else {
-                (ref_cut_start, next_ref)
-            };
-            if let Some(cut_start) = cut_start {
-                if draft.span.end_byte > cut_start {
-                    draft.span.incomplete = true;
-                    draft.span.partial_reason.get_or_insert_with(|| {
-                        "evidence budget ended before later ranges; overlap coverage is partial"
-                            .into()
-                    });
+            let end = draft.span.end_byte;
+            if draft.def {
+                if let Some(cut_start) = def_cut_start {
+                    if end > cut_start {
+                        mark_span_incomplete(
+                            &mut draft.span,
+                            "evidence budget ended before later ranges; overlap coverage is partial",
+                            false,
+                        );
+                    }
+                } else if let Some(next_start) = next_def {
+                    if next_start < end {
+                        mark_span_incomplete(
+                            &mut draft.span,
+                            "omitted overlapping range beyond page cap; overlap coverage is partial",
+                            false,
+                        );
+                    }
                 }
-                continue;
-            }
-            if let Some(next_start) = next_start {
-                if next_start < draft.span.end_byte {
-                    draft.span.incomplete = true;
-                    draft.span.partial_reason.get_or_insert_with(|| {
-                        "omitted overlapping range beyond page cap; overlap coverage is partial"
-                            .into()
-                    });
+            } else {
+                // A reference span's point result can be overridden wherever an
+                // unread definition overlaps it, so both layers matter here.
+                if let Some(cut_start) = ref_cut_start {
+                    if end > cut_start {
+                        mark_span_incomplete(
+                            &mut draft.span,
+                            "evidence budget ended before later ranges; overlap coverage is partial",
+                            false,
+                        );
+                    }
+                } else if let Some(next_start) = next_ref {
+                    if next_start < end {
+                        mark_span_incomplete(
+                            &mut draft.span,
+                            "omitted overlapping range beyond page cap; overlap coverage is partial",
+                            false,
+                        );
+                    }
+                }
+                if let Some(cut_start) = def_cut_start {
+                    if end > cut_start {
+                        mark_span_incomplete(
+                            &mut draft.span,
+                            "evidence budget ended before later ranges; overlap coverage is partial",
+                            false,
+                        );
+                    }
+                } else if let Some(next_start) = next_def {
+                    if next_start < end {
+                        mark_span_incomplete(
+                            &mut draft.span,
+                            "omitted overlapping range beyond page cap; overlap coverage is partial",
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -2347,7 +2547,10 @@ impl Store {
         let spans_len = spans.len();
         Ok(SpanPage {
             spans,
-            truncated: keys_truncated || evidence_budget_hit || spans_len < total_keys,
+            truncated: keys_truncated
+                || evidence_budget_hit
+                || segment_partial_hit
+                || spans_len < total_keys,
             definition_rows_scanned: defs_raw,
             reference_rows_scanned: ref_rows_raw,
         })
@@ -2693,25 +2896,19 @@ impl Store {
         // 1. Cursor inside one or more symbol definitions/declarations.
         let targets = self.target_at_symbol(file_id, line, col, origin)?;
         if !targets.is_empty() {
-            let count = targets.len();
-            let primary_symbol_id = if count == 1 {
-                Some(targets[0].symbol_id)
-            } else {
-                None
-            };
+            let evidence = evaluate_overlap_evidence(&[EvidenceOccurrence {
+                is_definition: true,
+                target_ids: targets.iter().map(|t| t.symbol_id).collect(),
+                ..Default::default()
+            }]);
             return Ok(XrefResult {
-                status: if count == 1 {
-                    STATUS_RESOLVED
-                } else {
-                    STATUS_AMBIGUOUS
-                }
-                .to_string(),
-                primary_symbol_id,
+                status: evidence.status.to_string(),
+                primary_symbol_id: evidence.primary_symbol_id,
                 targets,
                 via_ref: false,
-                candidate_count: Some(count as u32),
-                candidate_count_raw: Some(count as u32),
-                candidates_truncated: false,
+                candidate_count: evidence.candidate_count,
+                candidate_count_raw: evidence.candidate_count_raw,
+                candidates_truncated: evidence.candidates_truncated,
             });
         }
         // 2. Cursor inside one or more reference occurrences (one per origin).
@@ -2729,28 +2926,28 @@ impl Store {
         }
         let mut merged: Vec<XrefTarget> = Vec::new();
         let mut by_id: HashMap<i64, usize> = HashMap::new();
-        // Rank-0 target of each origin that claims `resolved`: merging must
-        // not turn multiple candidates of one resolved ref into ambiguity, and
-        // origins pointing at different primary targets must conflict.
-        let mut resolved_primaries: HashSet<i64> = HashSet::new();
-        let mut any_ambiguous = false;
-        let mut any_unsupported = false;
-        let mut truncated = false;
+        let mut occurrences: Vec<EvidenceOccurrence> = Vec::with_capacity(refs.len());
         for m in &refs {
-            if m.status == STATUS_AMBIGUOUS {
-                any_ambiguous = true;
-            } else if m.status == STATUS_UNSUPPORTED {
-                any_unsupported = true;
-            }
-            truncated |= m.candidates_truncated;
             // The location must come from the origin that supplied this
             // occurrence, not from the request's global origin selector.
             let targets = self.targets_for_ref(m.id, Some(m.origin.as_str()))?;
-            if m.status == STATUS_RESOLVED {
-                if let Some(first) = targets.first() {
-                    resolved_primaries.insert(first.symbol_id);
-                }
-            }
+            let resolved_primary_ids = if m.status == STATUS_RESOLVED {
+                targets
+                    .first()
+                    .map(|first| vec![first.symbol_id])
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            occurrences.push(EvidenceOccurrence {
+                is_definition: false,
+                target_ids: targets.iter().map(|t| t.symbol_id).collect(),
+                resolved_primary_ids,
+                any_ambiguous: m.status == STATUS_AMBIGUOUS,
+                any_unsupported: m.status == STATUS_UNSUPPORTED,
+                candidate_count_raw: m.candidate_count,
+                candidates_truncated: m.candidates_truncated,
+            });
             for mut t in targets {
                 if !t.origins.iter().any(|o| o == &m.origin) {
                     t.origins.push(m.origin.clone());
@@ -2776,30 +2973,19 @@ impl Store {
             t.origins.sort();
             t.origins.dedup();
         }
-        // Review contract: one primary target across resolved origins is
-        // resolved; different primaries conflict. Without resolved evidence,
-        // an existing ambiguity stays ambiguous; otherwise unsupported /
-        // unresolved follow the evidence.
-        let (status, primary_symbol_id) = evidence_status(
-            &resolved_primaries,
-            any_ambiguous,
-            any_unsupported,
-            !merged.is_empty(),
-        );
-        let candidate_count_raw = refs.iter().filter_map(|m| m.candidate_count).max();
-        let candidate_count = if merged.is_empty() {
-            None
-        } else {
-            Some(merged.len() as u32)
-        };
+        // Point, refs and spans share the same evidence rule. The evaluator
+        // yields the explicit primary (never target display order), candidate
+        // counts (`Some(0)` for an observed occurrence with no candidates)
+        // and truncation flags.
+        let evidence = evaluate_overlap_evidence(&occurrences);
         Ok(XrefResult {
-            status: status.to_string(),
-            primary_symbol_id,
-            candidate_count,
-            candidate_count_raw,
+            status: evidence.status.to_string(),
+            primary_symbol_id: evidence.primary_symbol_id,
+            candidate_count: evidence.candidate_count,
+            candidate_count_raw: evidence.candidate_count_raw,
             targets: merged,
             via_ref: true,
-            candidates_truncated: truncated,
+            candidates_truncated: evidence.candidates_truncated,
         })
     }
 
@@ -3374,6 +3560,7 @@ impl Store {
             kind: String,
             status: String,
             candidates_truncated: bool,
+            candidate_count: Option<u32>,
             origin: String,
         }
 
@@ -3515,7 +3702,8 @@ impl Store {
                             kind: r.get(1)?,
                             status: r.get(2)?,
                             candidates_truncated: r.get::<_, i64>(3)? != 0,
-                            origin: r.get(4)?,
+                            candidate_count: r.get::<_, Option<i64>>(4)?.map(|c| c.max(0) as u32),
+                            origin: r.get(5)?,
                         })
                     },
                 )?;
@@ -3548,8 +3736,8 @@ impl Store {
             let mut origins: BTreeSet<String> = BTreeSet::new();
             let mut untargeted_origins: BTreeSet<String> = BTreeSet::new();
             let mut evidence: Vec<RefTargetEvidence> = Vec::new();
+            let mut occurrence_evidence: Vec<EvidenceOccurrence> = Vec::new();
             let mut primary_groups: HashSet<(i64, i64)> = HashSet::new();
-            let mut status_rank = 0i64;
             let mut candidates_truncated = false;
             let mut kind: Option<String> = None;
 
@@ -3558,8 +3746,15 @@ impl Store {
                 if kind.is_none() {
                     kind = Some(row.kind.clone());
                 }
-                status_rank = status_rank.max(exit_status_rank(&row.status));
                 candidates_truncated |= row.candidates_truncated;
+                let mut occurrence = EvidenceOccurrence {
+                    is_definition: false,
+                    any_ambiguous: row.status == STATUS_AMBIGUOUS,
+                    any_unsupported: row.status == STATUS_UNSUPPORTED,
+                    candidate_count_raw: row.candidate_count,
+                    candidates_truncated: row.candidates_truncated,
+                    ..Default::default()
+                };
 
                 let target_query_limit =
                     (EVIDENCE_LIMIT + 1).min(target_rows_left.saturating_add(1).max(1));
@@ -3578,6 +3773,7 @@ impl Store {
                             "occurrence evidence budget reached; status and primary are observed values"
                                 .to_string()
                         });
+                        occurrence_evidence.push(occurrence);
                         break 'refs;
                     }
                     if evidence_budget == 0 {
@@ -3588,6 +3784,7 @@ impl Store {
                         page_budget_reached = true;
                         occurrence_page_cut = true;
                         budget_reason = Some("request evidence budget reached".to_string());
+                        occurrence_evidence.push(occurrence);
                         break 'refs;
                     }
                     let raw_id: i64 = target.get(0)?;
@@ -3595,6 +3792,10 @@ impl Store {
                     let confidence: String = target.get(2)?;
                     let (canonical_id, via_alias) =
                         self.canonical_ref_target(raw_id, &row.origin, &mut canon)?;
+                    occurrence.target_ids.push(canonical_id);
+                    if row.status == STATUS_RESOLVED && rank == 0 {
+                        occurrence.resolved_primary_ids.push(canonical_id);
+                    }
                     let relation = if canonical_id == symbol_id {
                         if row.status == STATUS_RESOLVED && rank == 0 {
                             "primary"
@@ -3633,12 +3834,15 @@ impl Store {
                     page_budget_reached = true;
                     occurrence_page_cut = true;
                     budget_reason = Some("request target-lookup budget reached".to_string());
+                    occurrence_evidence.push(occurrence);
                     break 'refs;
                 }
                 if !any_target {
                     untargeted_origins.insert(row.origin.clone());
                 }
+                occurrence_evidence.push(occurrence);
             }
+            let occurrence_summary = evaluate_overlap_evidence(&occurrence_evidence);
 
             evidence.sort_by(|a, b| {
                 a.origin
@@ -3685,7 +3889,7 @@ impl Store {
                 end_byte: key.end_byte,
                 path: key.path,
                 kind: kind.unwrap_or_default(),
-                status: Some(exit_status_name(status_rank).to_string()),
+                status: Some(occurrence_summary.status.to_string()),
                 confidence,
                 relation: Some(relation),
                 target_symbol_id,
@@ -3834,24 +4038,6 @@ struct RefCanonCache {
     scheme: HashMap<i64, String>,
     alias: HashMap<i64, Option<i64>>,
     navigable: HashMap<(i64, String), bool>,
-}
-
-fn exit_status_rank(status: &str) -> i64 {
-    match status {
-        STATUS_RESOLVED => 4,
-        STATUS_AMBIGUOUS => 3,
-        STATUS_UNSUPPORTED => 2,
-        _ => 1,
-    }
-}
-
-fn exit_status_name(rank: i64) -> &'static str {
-    match rank {
-        4 => STATUS_RESOLVED,
-        3 => STATUS_AMBIGUOUS,
-        2 => STATUS_UNSUPPORTED,
-        _ => STATUS_UNRESOLVED,
-    }
 }
 
 /// Summarize only evidence tuples for one real target identity. If origins
@@ -4203,14 +4389,36 @@ pub struct XrefResult {
     pub candidates_truncated: bool,
 }
 
-/// Shared status/primary rule for point xref and the spans batch view.
-fn mark_overlap_ambiguous(span: &mut SpanAt) {
-    span.status = STATUS_AMBIGUOUS.to_string();
-    span.symbol_id = None;
-    span.scheme = None;
-    span.confidence = None;
+/// One occurrence's already-canonicalized evidence at a cursor/segment.
+/// Definition occurrences carry only their visible symbol ids; reference
+/// occurrences carry canonical targets, ranked primaries and index-time
+/// truncation metadata. This is the single input shape shared by point xref,
+/// reference-page occurrence summaries and span overlap evaluation.
+#[derive(Debug, Clone, Default)]
+struct EvidenceOccurrence {
+    is_definition: bool,
+    target_ids: Vec<i64>,
+    resolved_primary_ids: Vec<i64>,
+    any_ambiguous: bool,
+    any_unsupported: bool,
+    candidate_count_raw: Option<u32>,
+    candidates_truncated: bool,
 }
 
+/// Outcome of applying the point-evidence rule to all overlapping
+/// occurrences. `candidate_ids` is the sorted canonical identity set visible
+/// at this position (definition identities win over references).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverlapEvidence {
+    status: &'static str,
+    primary_symbol_id: Option<i64>,
+    candidate_count: Option<u32>,
+    candidate_count_raw: Option<u32>,
+    candidates_truncated: bool,
+    candidate_ids: Vec<i64>,
+}
+
+/// Shared status/primary rule for point xref and the spans batch view.
 fn evidence_status(
     resolved_primaries: &HashSet<i64>,
     any_ambiguous: bool,
@@ -4226,6 +4434,97 @@ fn evidence_status(
         (STATUS_UNSUPPORTED, None)
     } else {
         (STATUS_UNRESOLVED, None)
+    }
+}
+
+/// The one store-level pure evaluator for point xref, reference occurrence
+/// summaries and span overlap segments. Definitions short-circuit references
+/// exactly like `target_at_symbol`; otherwise the point rule for merged
+/// reference evidence applies. `candidate_count` is `Some(n)` (including `0`
+/// and `1`) whenever an occurrence was observed; `None` means no occurrence
+/// or no observable evidence.
+fn evaluate_overlap_evidence(occurrences: &[EvidenceOccurrence]) -> OverlapEvidence {
+    let mut def_ids: HashSet<i64> = HashSet::new();
+    for occurrence in occurrences.iter().filter(|o| o.is_definition) {
+        def_ids.extend(occurrence.target_ids.iter().copied());
+    }
+    if !def_ids.is_empty() {
+        let mut candidate_ids: Vec<i64> = def_ids.into_iter().collect();
+        candidate_ids.sort_unstable();
+        let count = candidate_ids.len() as u32;
+        let (status, primary_symbol_id) = if candidate_ids.len() == 1 {
+            (STATUS_RESOLVED, Some(candidate_ids[0]))
+        } else {
+            (STATUS_AMBIGUOUS, None)
+        };
+        return OverlapEvidence {
+            status,
+            primary_symbol_id,
+            candidate_count: Some(count),
+            candidate_count_raw: Some(count),
+            candidates_truncated: false,
+            candidate_ids,
+        };
+    }
+
+    let refs: Vec<&EvidenceOccurrence> = occurrences.iter().filter(|o| !o.is_definition).collect();
+    if refs.is_empty() {
+        return OverlapEvidence {
+            status: STATUS_UNRESOLVED,
+            primary_symbol_id: None,
+            candidate_count: None,
+            candidate_count_raw: None,
+            candidates_truncated: false,
+            candidate_ids: Vec::new(),
+        };
+    }
+    let mut target_ids: HashSet<i64> = HashSet::new();
+    let mut resolved_primaries: HashSet<i64> = HashSet::new();
+    let mut any_ambiguous = false;
+    let mut any_unsupported = false;
+    let mut candidates_truncated = false;
+    let mut raw_max: Option<u32> = None;
+    for occurrence in &refs {
+        target_ids.extend(occurrence.target_ids.iter().copied());
+        resolved_primaries.extend(occurrence.resolved_primary_ids.iter().copied());
+        any_ambiguous |= occurrence.any_ambiguous;
+        any_unsupported |= occurrence.any_unsupported;
+        candidates_truncated |= occurrence.candidates_truncated;
+        if let Some(raw) = occurrence.candidate_count_raw {
+            raw_max = Some(raw_max.map_or(raw, |old| old.max(raw)));
+        }
+    }
+    let mut candidate_ids: Vec<i64> = target_ids.into_iter().collect();
+    candidate_ids.sort_unstable();
+    let (status, primary_symbol_id) = evidence_status(
+        &resolved_primaries,
+        any_ambiguous,
+        any_unsupported,
+        !candidate_ids.is_empty(),
+    );
+    let known = candidate_ids.len() as u32;
+    OverlapEvidence {
+        status,
+        primary_symbol_id,
+        candidate_count: Some(known),
+        candidate_count_raw: Some(raw_max.unwrap_or(known)),
+        candidates_truncated,
+        candidate_ids,
+    }
+}
+
+/// Mark a span as conservatively ambiguous because its overlap/evidence
+/// coverage is incomplete. It can never advertise `resolved` once partial.
+fn mark_span_incomplete(span: &mut SpanAt, reason: &str, candidates_truncated: bool) {
+    span.incomplete = true;
+    span.partial_reason
+        .get_or_insert_with(|| reason.to_string());
+    span.status = STATUS_AMBIGUOUS.to_string();
+    span.symbol_id = None;
+    span.scheme = None;
+    span.confidence = None;
+    if candidates_truncated {
+        span.candidates_truncated = true;
     }
 }
 
@@ -5789,7 +6088,11 @@ mod tests {
             .find(|span| span.role == "reference")
             .unwrap();
         assert_eq!(point.targets.len(), 3);
-        assert_eq!(span.candidate_count, Some(3));
+        assert_eq!(span.status, point.status);
+        assert_eq!(span.symbol_id, point.primary_symbol_id);
+        assert_eq!(span.candidate_count, point.candidate_count);
+        assert_eq!(span.candidate_count_raw, point.candidate_count_raw);
+        assert_eq!(span.candidates_truncated, point.candidates_truncated);
 
         let point_a = s.xref_at_with_origin(fid, 1, 1, Some("ctx-a")).unwrap();
         let page_a = s.spans_in_file(fid, 0, 10, Some("ctx-a"), 100).unwrap();
@@ -5799,7 +6102,681 @@ mod tests {
             .find(|span| span.role == "reference")
             .unwrap();
         assert_eq!(point_a.targets.len(), 2);
+        assert_eq!(span_a.status, point_a.status);
+        assert_eq!(span_a.symbol_id, point_a.primary_symbol_id);
         assert_eq!(span_a.candidate_count, Some(2));
+        assert_eq!(span_a.candidate_count, point_a.candidate_count);
+    }
+
+    fn evidence_ref(
+        targets: &[i64],
+        primaries: &[i64],
+        ambiguous: bool,
+        unsupported: bool,
+        raw: Option<u32>,
+        truncated: bool,
+    ) -> EvidenceOccurrence {
+        EvidenceOccurrence {
+            is_definition: false,
+            target_ids: targets.to_vec(),
+            resolved_primary_ids: primaries.to_vec(),
+            any_ambiguous: ambiguous,
+            any_unsupported: unsupported,
+            candidate_count_raw: raw,
+            candidates_truncated: truncated,
+        }
+    }
+
+    #[test]
+    fn overlap_evidence_evaluator_unit_matrix() {
+        let empty = evaluate_overlap_evidence(&[]);
+        assert_eq!(empty.status, STATUS_UNRESOLVED);
+        assert_eq!(empty.primary_symbol_id, None);
+        assert_eq!(empty.candidate_count, None);
+        assert_eq!(empty.candidate_count_raw, None);
+        assert!(!empty.candidates_truncated);
+        assert!(empty.candidate_ids.is_empty());
+
+        let single_def = evaluate_overlap_evidence(&[EvidenceOccurrence {
+            is_definition: true,
+            target_ids: vec![1],
+            ..Default::default()
+        }]);
+        assert_eq!(single_def.status, STATUS_RESOLVED);
+        assert_eq!(single_def.primary_symbol_id, Some(1));
+        assert_eq!(single_def.candidate_count, Some(1));
+        assert_eq!(single_def.candidate_count_raw, Some(1));
+        assert_eq!(single_def.candidate_ids, vec![1]);
+
+        let conflicting_defs = evaluate_overlap_evidence(&[EvidenceOccurrence {
+            is_definition: true,
+            target_ids: vec![1, 2],
+            ..Default::default()
+        }]);
+        assert_eq!(conflicting_defs.status, STATUS_AMBIGUOUS);
+        assert_eq!(conflicting_defs.primary_symbol_id, None);
+        assert_eq!(conflicting_defs.candidate_count, Some(2));
+        assert_eq!(conflicting_defs.candidate_count_raw, Some(2));
+
+        // One consistent resolved primary wins even beside an ambiguous
+        // occurrence, matching the #14/#49 point contract.
+        let mixed = evaluate_overlap_evidence(&[
+            evidence_ref(&[1], &[1], false, false, Some(1), false),
+            evidence_ref(&[1, 2], &[], true, false, Some(2), false),
+        ]);
+        assert_eq!(mixed.status, STATUS_RESOLVED);
+        assert_eq!(mixed.primary_symbol_id, Some(1));
+        assert_eq!(mixed.candidate_count, Some(2));
+        assert_eq!(mixed.candidate_count_raw, Some(2));
+
+        let conflict = evaluate_overlap_evidence(&[
+            evidence_ref(&[1], &[1], false, false, Some(1), false),
+            evidence_ref(&[2], &[2], false, false, Some(1), false),
+        ]);
+        assert_eq!(conflict.status, STATUS_AMBIGUOUS);
+        assert_eq!(conflict.primary_symbol_id, None);
+        assert_eq!(conflict.candidate_count, Some(2));
+
+        let no_resolved_primary =
+            evaluate_overlap_evidence(&[evidence_ref(&[1, 2], &[], false, false, Some(2), false)]);
+        assert_eq!(no_resolved_primary.status, STATUS_AMBIGUOUS);
+        assert_eq!(no_resolved_primary.primary_symbol_id, None);
+        assert_eq!(no_resolved_primary.candidate_count, Some(2));
+
+        let unsupported =
+            evaluate_overlap_evidence(&[evidence_ref(&[], &[], false, true, None, false)]);
+        assert_eq!(unsupported.status, STATUS_UNSUPPORTED);
+        assert_eq!(unsupported.candidate_count, Some(0));
+
+        let zero_candidates =
+            evaluate_overlap_evidence(&[evidence_ref(&[], &[], false, false, None, false)]);
+        assert_eq!(zero_candidates.status, STATUS_UNRESOLVED);
+        assert_eq!(zero_candidates.primary_symbol_id, None);
+        assert_eq!(zero_candidates.candidate_count, Some(0));
+        assert_eq!(zero_candidates.candidate_count_raw, Some(0));
+
+        let truncated =
+            evaluate_overlap_evidence(&[evidence_ref(&[1], &[1], false, false, Some(5), true)]);
+        assert_eq!(truncated.status, STATUS_RESOLVED);
+        assert_eq!(truncated.primary_symbol_id, Some(1));
+        assert_eq!(truncated.candidate_count, Some(1));
+        assert_eq!(truncated.candidate_count_raw, Some(5));
+        assert!(truncated.candidates_truncated);
+
+        // Multiple origins/target rows deduplicate canonically while keeping
+        // the point-rule conflict.
+        let multi_origin = evaluate_overlap_evidence(&[
+            evidence_ref(&[3, 4], &[3], false, false, Some(2), false),
+            evidence_ref(&[4, 3], &[3], false, false, Some(2), false),
+        ]);
+        assert_eq!(multi_origin.status, STATUS_RESOLVED);
+        assert_eq!(multi_origin.primary_symbol_id, Some(3));
+        assert_eq!(multi_origin.candidate_count, Some(2));
+    }
+
+    #[test]
+    fn span_and_point_share_unified_known_counts() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let sym = add_symbol(&mut s, "c::f", "f", "function");
+        s.insert_symbol_location(sym, fid, 0, 1, 1, 1, 1, 2, "definition")
+            .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        let def = page
+            .spans
+            .iter()
+            .find(|span| span.role == "definition")
+            .unwrap();
+        assert_eq!(def.status, STATUS_RESOLVED);
+        assert_eq!(def.symbol_id, Some(sym));
+        assert_eq!(def.candidate_count, Some(1));
+        assert_eq!(def.candidate_count_raw, Some(1));
+        let point_def = s.xref_at(fid, 1, 1).unwrap();
+        assert_eq!(point_def.status, STATUS_RESOLVED);
+        assert_eq!(point_def.candidate_count, Some(1));
+        assert_eq!(point_def.candidate_count_raw, Some(1));
+
+        // An unresolved reference occurrence with no target rows is an
+        // observed zero-candidate occurrence (not null); a blank byte without
+        // any occurrence remains null.
+        let rid = s
+            .insert_ref(
+                fid,
+                10,
+                11,
+                1,
+                11,
+                1,
+                12,
+                "x",
+                "function",
+                None,
+                STATUS_UNRESOLVED,
+            )
+            .unwrap();
+        let point_unresolved = s.xref_at(fid, 1, 11).unwrap();
+        assert_eq!(point_unresolved.status, STATUS_UNRESOLVED);
+        assert_eq!(point_unresolved.candidate_count, Some(0));
+        assert_eq!(point_unresolved.candidate_count_raw, Some(0));
+        assert!(point_unresolved.targets.is_empty());
+        let blank = s.xref_at(fid, 1, 20).unwrap();
+        assert_eq!(blank.candidate_count, None);
+        assert_eq!(blank.candidate_count_raw, None);
+
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        let reference = page
+            .spans
+            .iter()
+            .find(|span| span.role == "reference")
+            .unwrap();
+        assert_eq!(reference.status, STATUS_AMBIGUOUS);
+        assert_eq!(reference.symbol_id, None);
+        assert_eq!(reference.candidate_count, Some(0));
+        assert_eq!(reference.candidate_count_raw, Some(0));
+        assert!(!reference.incomplete);
+        s.conn
+            .execute("DELETE FROM refs WHERE id=?1", params![rid])
+            .unwrap();
+    }
+
+    #[test]
+    fn span_is_conservative_lower_bound_of_point_evidence() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        let d = add_symbol(&mut s, "c::d", "d", "function");
+        // UTF-8 span: byte range [0,4) crosses a four-byte emoji.
+        s.insert_symbol_location(a, fid, 0, 4, 1, 1, 1, 5, "definition")
+            .unwrap();
+        s.insert_symbol_location(b, fid, 30, 32, 1, 31, 1, 33, "definition")
+            .unwrap();
+        s.insert_symbol_location(d, fid, 20, 24, 1, 21, 1, 25, "definition")
+            .unwrap();
+
+        // ref1: ambiguous (targets A rank0, B rank1) over [4,12).
+        let r1 = s
+            .insert_ref(
+                fid,
+                4,
+                12,
+                1,
+                5,
+                1,
+                13,
+                "a",
+                "function",
+                None,
+                STATUS_AMBIGUOUS,
+            )
+            .unwrap();
+        // ref2: resolved primary A with A/B candidates over [9,16).
+        let r2 = s
+            .insert_ref(
+                fid,
+                9,
+                16,
+                1,
+                10,
+                1,
+                17,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: r1,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r1,
+                symbol_id: b,
+                rank: 1,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: None,
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r2,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            },
+        ])
+        .unwrap();
+        // ref3 resolved primary B over [16,22), overlapping definition D at
+        // [20,22): inside the definition point resolves D, outside it B.
+        let r3 = s
+            .insert_ref(
+                fid,
+                16,
+                22,
+                1,
+                17,
+                1,
+                23,
+                "b",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[Resolution {
+            ref_id: r3,
+            symbol_id: b,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }])
+        .unwrap();
+
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        let find = |start: u32, end: u32| {
+            page.spans
+                .iter()
+                .find(|span| span.start_byte == start && span.end_byte == end)
+                .unwrap()
+        };
+        // Unique definition spans report Some(1)/Some(1).
+        let def_a = find(0, 4);
+        assert_eq!(def_a.status, STATUS_RESOLVED);
+        assert_eq!(def_a.symbol_id, Some(a));
+        assert_eq!(def_a.candidate_count, Some(1));
+        assert_eq!(def_a.candidate_count_raw, Some(1));
+
+        // [4,12): [4,9) only ambiguous ref1; [9,12) ref1+ref2 resolve A;
+        // conservative lower bound is ambiguous with observed union {A,B}.
+        let ref1_span = find(4, 12);
+        assert_eq!(ref1_span.status, STATUS_AMBIGUOUS);
+        assert_eq!(ref1_span.symbol_id, None);
+        assert_eq!(ref1_span.candidate_count, Some(2));
+
+        // [9,16): [9,12) resolves A (mixed ambiguous+resolved rule), [12,16)
+        // resolves A => whole span resolved A. Candidate union is {A,B}.
+        let ref2_span = find(9, 16);
+        assert_eq!(ref2_span.status, STATUS_RESOLVED);
+        assert_eq!(ref2_span.symbol_id, Some(a));
+        assert_eq!(ref2_span.candidate_count, Some(2));
+        assert!(!ref2_span.candidates_truncated);
+
+        // [16,22): [16,20) resolves B; [20,22) point returns definition D
+        // because definitions take precedence in point semantics.
+        let ref3_span = find(16, 22);
+        assert_eq!(ref3_span.status, STATUS_AMBIGUOUS);
+        assert_eq!(ref3_span.symbol_id, None);
+
+        // Differential sampling per span: if a span advertises resolved(P),
+        // every sampled byte position must be point-resolved to the same P.
+        // Positions cover start, end-1, midpoint and each occurrence boundary
+        // side (clamped into the span).
+        let boundaries = [0u32, 4, 9, 12, 16, 20, 22, 24];
+        for span in &page.spans {
+            let mut samples: Vec<u32> = vec![
+                span.start_byte,
+                span.end_byte.saturating_sub(1),
+                span.start_byte + (span.end_byte - span.start_byte) / 2,
+            ];
+            for boundary in boundaries {
+                if boundary >= span.start_byte && boundary < span.end_byte {
+                    samples.push(boundary);
+                }
+                if boundary > span.start_byte && boundary <= span.end_byte {
+                    samples.push(boundary - 1);
+                }
+            }
+            samples.sort_unstable();
+            samples.dedup();
+            for byte in samples {
+                let point = s.xref_at(fid, 1, byte + 1).unwrap();
+                if span.status == STATUS_RESOLVED {
+                    assert_eq!(
+                        point.status,
+                        STATUS_RESOLVED,
+                        "span {:?} resolved but point at byte {byte} is {:?}",
+                        (span.start_byte, span.end_byte),
+                        point
+                    );
+                    assert_eq!(point.primary_symbol_id, span.symbol_id);
+                }
+                // The span-level candidate set is the union of observed
+                // segment candidate sets and is always a valid lower bound.
+                assert!(span.candidate_count.unwrap_or(0) >= point.candidate_count.unwrap_or(0));
+            }
+        }
+    }
+
+    #[test]
+    fn span_candidate_count_and_primary_match_point_for_single_segment_spans() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        let c = add_symbol(&mut s, "c::c", "c", "function");
+        let rid = s
+            .insert_ref(fid, 0, 3, 1, 1, 1, 4, "x", "call", None, STATUS_AMBIGUOUS)
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: rid,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: rid,
+                symbol_id: b,
+                rank: 1,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: None,
+                truncated: false,
+            },
+            Resolution {
+                ref_id: rid,
+                symbol_id: c,
+                rank: 2,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: None,
+                truncated: false,
+            },
+        ])
+        .unwrap();
+        let page = s.spans_in_file(fid, 0, 3, None, 100).unwrap();
+        let span = page.spans.iter().find(|s| s.role == "reference").unwrap();
+        let point = s.xref_at(fid, 1, 2).unwrap();
+        assert_eq!(span.status, point.status);
+        assert_eq!(span.symbol_id, point.primary_symbol_id);
+        assert_eq!(span.candidate_count, point.candidate_count);
+        assert_eq!(span.candidate_count_raw, point.candidate_count_raw);
+        assert_eq!(span.candidates_truncated, point.candidates_truncated);
+    }
+
+    #[test]
+    fn pathological_overlap_segment_cap_is_conservative_ambiguous() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let base = s
+            .insert_ref(
+                fid,
+                0,
+                1000,
+                1,
+                1,
+                1,
+                1001,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        let mut resolutions = vec![Resolution {
+            ref_id: base,
+            symbol_id: a,
+            rank: 0,
+            status: STATUS_RESOLVED,
+            candidate_count: Some(1),
+            truncated: false,
+        }];
+        // 40 narrow occurrences add 80 distinct boundaries inside the base
+        // span => 81 elementary segments, over MAX_SPAN_EVIDENCE_SEGMENTS=64.
+        for i in 0..40u32 {
+            let start = 10 + i * 4;
+            let end = start + 2;
+            let rid = s
+                .insert_ref(
+                    fid,
+                    start,
+                    end,
+                    1,
+                    start + 1,
+                    1,
+                    end + 1,
+                    "a",
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            resolutions.push(Resolution {
+                ref_id: rid,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            });
+        }
+        s.apply_resolutions(&resolutions).unwrap();
+
+        let page = s.spans_in_file(fid, 0, 1000, None, 100).unwrap();
+        assert!(page.truncated, "segment cap must mark the page truncated");
+        let span = page
+            .spans
+            .iter()
+            .find(|span| span.start_byte == 0 && span.end_byte == 1000)
+            .unwrap();
+        assert_eq!(span.status, STATUS_AMBIGUOUS);
+        assert_eq!(span.symbol_id, None);
+        assert!(span.incomplete);
+        assert!(span.candidates_truncated);
+        assert!(span
+            .partial_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("segment cap")));
+        let small = page
+            .spans
+            .iter()
+            .find(|span| span.start_byte == 10 && span.end_byte == 12)
+            .unwrap();
+        assert_eq!(small.status, STATUS_RESOLVED);
+        assert_eq!(small.symbol_id, Some(a));
+    }
+
+    #[test]
+    fn page_segment_budget_exhaustion_is_conservative_per_span() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        for (start, end, sym) in [(0u32, 10u32, a), (20, 30, b)] {
+            let rid = s
+                .insert_ref(
+                    fid,
+                    start,
+                    end,
+                    1,
+                    start + 1,
+                    1,
+                    end + 1,
+                    "x",
+                    "function",
+                    None,
+                    STATUS_RESOLVED,
+                )
+                .unwrap();
+            s.apply_resolutions(&[Resolution {
+                ref_id: rid,
+                symbol_id: sym,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            }])
+            .unwrap();
+        }
+        // Budget of one segment: first span consumes it and resolves, second
+        // span is conservatively ambiguous/partial instead of resolved.
+        let page = s
+            .spans_in_file_with_segment_budget(fid, 0, 100, None, 100, 1)
+            .unwrap();
+        assert!(page.truncated);
+        let first = page.spans.iter().find(|span| span.start_byte == 0).unwrap();
+        assert_eq!(first.status, STATUS_RESOLVED);
+        assert_eq!(first.symbol_id, Some(a));
+        let second = page
+            .spans
+            .iter()
+            .find(|span| span.start_byte == 20)
+            .unwrap();
+        assert_eq!(second.status, STATUS_AMBIGUOUS);
+        assert_eq!(second.symbol_id, None);
+        assert!(second.incomplete);
+        assert!(second.candidates_truncated);
+        assert!(second
+            .partial_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("segment budget")));
+    }
+
+    #[test]
+    fn ambig_plus_resolved_overlap_keeps_span_lower_bound_and_point_rule() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let b = add_symbol(&mut s, "c::b", "b", "function");
+        let r1 = s
+            .insert_ref(
+                fid,
+                0,
+                10,
+                1,
+                1,
+                1,
+                11,
+                "x",
+                "function",
+                None,
+                STATUS_AMBIGUOUS,
+            )
+            .unwrap();
+        let r2 = s
+            .insert_ref(
+                fid,
+                5,
+                15,
+                1,
+                6,
+                1,
+                16,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.apply_resolutions(&[
+            Resolution {
+                ref_id: r1,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: Some(2),
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r1,
+                symbol_id: b,
+                rank: 1,
+                status: STATUS_AMBIGUOUS,
+                candidate_count: None,
+                truncated: false,
+            },
+            Resolution {
+                ref_id: r2,
+                symbol_id: a,
+                rank: 0,
+                status: STATUS_RESOLVED,
+                candidate_count: Some(1),
+                truncated: false,
+            },
+        ])
+        .unwrap();
+        let point = s.xref_at(fid, 1, 8).unwrap();
+        assert_eq!(
+            point.status, STATUS_RESOLVED,
+            "point keeps one resolved primary beside an ambiguous occurrence"
+        );
+        assert_eq!(point.primary_symbol_id, Some(a));
+        assert_eq!(point.candidate_count, Some(2));
+
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        let first = page
+            .spans
+            .iter()
+            .find(|span| span.start_byte == 0 && span.end_byte == 10)
+            .unwrap();
+        assert_eq!(first.status, STATUS_AMBIGUOUS);
+        assert_eq!(first.symbol_id, None);
+        assert_eq!(first.candidate_count, Some(2));
+        assert_eq!(first.candidate_count_raw, Some(2));
+        let second = page
+            .spans
+            .iter()
+            .find(|span| span.start_byte == 5 && span.end_byte == 15)
+            .unwrap();
+        assert_eq!(second.status, STATUS_RESOLVED);
+        assert_eq!(second.symbol_id, Some(a));
+        assert_eq!(second.candidate_count, Some(2));
+    }
+
+    #[test]
+    fn partial_overlap_evidence_never_claims_resolved_primary() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let d = add_symbol(&mut s, "c::d", "d", "function");
+        s.insert_symbol_location(d, fid, 100, 101, 1, 101, 1, 102, "definition")
+            .unwrap();
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<4097)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, 0, 1, 1, 1, 1, 2, 'x', 'function', 'resolved', 'l1' FROM n",
+                params![fid],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT id, ?2, 0, 'l1', 'heuristic'
+                 FROM refs WHERE file_id=?1 AND start_byte=0",
+                params![fid, a],
+            )
+            .unwrap();
+        let page = s.spans_in_file(fid, 0, 1, None, 2).unwrap();
+        let reference = page
+            .spans
+            .iter()
+            .find(|span| span.role == "reference")
+            .unwrap();
+        assert!(reference.incomplete);
+        assert_eq!(reference.status, STATUS_AMBIGUOUS);
+        assert_eq!(reference.symbol_id, None);
+        assert!(reference.partial_reason.is_some());
+        let definition = page
+            .spans
+            .iter()
+            .find(|span| span.symbol_id == Some(d))
+            .unwrap();
+        assert_eq!(definition.status, STATUS_RESOLVED);
+        assert_eq!(definition.candidate_count, Some(1));
+        assert_eq!(definition.candidate_count_raw, Some(1));
+        assert!(!definition.incomplete);
     }
 
     #[test]

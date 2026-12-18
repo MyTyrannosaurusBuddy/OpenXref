@@ -642,6 +642,48 @@ class ApiSchemaTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             VALIDATORS["spans"].validate(contradiction)
 
+    def test_spans_budget_flag_matrix_and_unified_known_counts(self) -> None:
+        status, _headers, complete = self.get(
+            "/api/v1/xref/spans?path=a.c&start_line=0&end_line=5"
+        )
+        self.assertEqual(status, 200)
+        validate("spans", complete)
+        self.assertTrue(complete["complete"])
+        self.assertFalse(complete["truncated"])
+        self.assertFalse(complete["spans_truncated"])
+        self.assertFalse(complete["includes_truncated"])
+        self.assertIsNone(complete["partial_reason"])
+        helper_defs = [
+            span
+            for span in complete["spans"]
+            if span["name"] == "helper" and span["role"] == "definition"
+        ]
+        self.assertTrue(helper_defs, complete)
+        for span in helper_defs:
+            self.assertEqual(span["candidate_count"], 1, span)
+            self.assertEqual(span["candidate_count_raw"], 1, span)
+
+        # Every legal combination of the three truncation flags validates
+        # against the closed schema and preserves the allOf invariants.
+        for includes_truncated, spans_truncated, reason in (
+            (True, False, "includes_budget: include row/byte budget reached"),
+            (False, True, "spans_budget: response byte budget reached while serializing spans"),
+            (
+                True,
+                True,
+                "spans_budget: span cap; includes_budget: include row/byte budget reached",
+            ),
+        ):
+            case = json.loads(json.dumps(complete))
+            case.update(
+                complete=False,
+                truncated=True,
+                includes_truncated=includes_truncated,
+                spans_truncated=spans_truncated,
+                partial_reason=reason,
+            )
+            validate("spans", case)
+
     def test_search_invariants_keep_legal_null_continuation_incomplete(self) -> None:
         status, _headers, payload = self.get("/api/v1/search?q=helper")
         self.assertEqual(status, 200)

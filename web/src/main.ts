@@ -184,6 +184,10 @@ interface XrefSpansResponse {
   end_line: number
   complete: boolean
   truncated: boolean
+  spans_truncated: boolean
+  includes_truncated: boolean
+  includes_skipped_invalid: number
+  partial_reason: string | null
   spans: XrefSpan[]
   includes?: IncludeSpan[]
 }
@@ -1430,7 +1434,7 @@ function applySpanDecorations(
   includes: IncludeSpan[],
   fileStartLine: number,
   epoch: number,
-  truncated: boolean,
+  spansTruncated: boolean,
 ) {
   if (epoch !== viewEpoch) return
   const doc = view.state.doc
@@ -1540,7 +1544,9 @@ function applySpanDecorations(
     )
   }
   view.dispatch({ effects: setXrefSpans.of(builder.finish()) })
-  spanState = truncated ? 'partial' : 'complete'
+  // Only span-evidence truncation invalidates the complete click guard.
+  // Includes truncation never widens the point-query fallback.
+  spanState = spansTruncated ? 'partial' : 'complete'
 }
 
 async function loadSpans(
@@ -1556,9 +1562,13 @@ async function loadSpans(
       { path, window: { start, end } },
     )
     if (epoch !== viewEpoch || currentPath !== path) return
-    applySpanDecorations(res.spans, res.includes ?? [], start, epoch, res.truncated)
-    if (res.truncated) {
+    const spansTruncated = res.spans_truncated === true
+    applySpanDecorations(res.spans, res.includes ?? [], start, epoch, spansTruncated)
+    if (spansTruncated) {
       appendFilebarNote('symbols truncated')
+    }
+    if (res.includes_truncated === true) {
+      appendFilebarNote('includes truncated (some include links omitted)')
     }
     if (res.spans.some((span) => span.candidates_truncated)) {
       appendFilebarNote('some candidate lists truncated')

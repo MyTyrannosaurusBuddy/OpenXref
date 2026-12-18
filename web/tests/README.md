@@ -16,6 +16,7 @@ Coverage:
 - read-only CodeMirror
 - blank/unresolved clicks make no xref requests
 - truncated spans keep the point-query fallback
+- includes-only truncation keeps the complete span click guard and shows a separate filebar note (never “symbols truncated”)
 - slow spans A / fast file B
 - slow xref/refs A / fast file B
 - same-file slow/fast navigation

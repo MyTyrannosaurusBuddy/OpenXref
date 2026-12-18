@@ -1184,10 +1184,7 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         .includes_in_file(meta.id, start as u32, want_end as u32)?;
     let mut invalid_includes = 0usize;
     let index = Utf16LineIndex::new(&content);
-    let mut response_bytes = 0usize;
-    let mut include_byte_budget_hit = false;
-    let mut span_byte_budget_hit = false;
-    let mut includes: Vec<Value> = Vec::new();
+    let mut prepared_includes: Vec<Value> = Vec::new();
     for inc in include_page.includes {
         let Some(line_text) = lines.get(inc.line.saturating_sub(1) as usize) else {
             invalid_includes += 1;
@@ -1206,27 +1203,50 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
         };
         let sc = line_text[..byte].encode_utf16().count() as u32;
         let ec = sc + inc.target.encode_utf16().count() as u32;
-        let value = json!({
+        prepared_includes.push(json!({
             "start_line": inc.line.saturating_sub(1),
             "start_character": sc,
             "end_line": inc.line.saturating_sub(1),
             "end_character": ec,
             "target": inc.target,
             "quoted": inc.quoted,
-        });
-        let size = json_size(&value);
-        if response_bytes.saturating_add(size) > MAX_SPANS_RESPONSE_BYTES {
-            include_byte_budget_hit = true;
-            break;
-        }
-        response_bytes = response_bytes.saturating_add(size);
-        includes.push(value);
+        }));
     }
+
+    // Strict total-response budget: reserve room for the envelope (including
+    // a worst-case partial_reason and counter digits) so arrays + envelope
+    // never exceed MAX_SPANS_RESPONSE_BYTES. Spans are serialized first and
+    // get priority; includes may only consume the remaining budget.
+    let envelope = json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "path": p.path,
+        "start_line": start,
+        "end_line": want_end,
+        "complete": true,
+        "truncated": false,
+        "response_bytes": 0,
+        "partial_reason": Value::Null,
+        "includes_truncated": false,
+        "spans_truncated": false,
+        "includes_skipped_invalid": invalid_includes,
+        "work": {
+            "definition_rows": page.definition_rows_scanned,
+            "reference_rows": page.reference_rows_scanned,
+            "include_rows": include_page.rows_scanned,
+            "include_target_bytes": include_page.target_bytes_scanned,
+        },
+        "spans": [],
+        "includes": [],
+    });
+    const ENVELOPE_RESERVE_BYTES: usize = 1024;
+    let item_budget = MAX_SPANS_RESPONSE_BYTES
+        .saturating_sub(json_size(&envelope).saturating_add(ENVELOPE_RESERVE_BYTES));
+
+    let mut response_bytes = 0usize;
+    let mut used_budget = 0usize;
+    let mut span_byte_budget_hit = false;
     let mut spans: Vec<Value> = Vec::new();
     for s in &page.spans {
-        if include_byte_budget_hit {
-            break;
-        }
         let (sl, sc) = index.position(s.start_byte as usize);
         let (el, ec) = index.position(s.end_byte as usize);
         let value = json!({
@@ -1251,30 +1271,44 @@ fn v1_xref_spans_in(searcher: &Searcher, p: V1XrefSpans) -> Result<Json<Value>, 
             "candidates_truncated": s.candidates_truncated,
         });
         let size = json_size(&value);
-        if response_bytes.saturating_add(size) > MAX_SPANS_RESPONSE_BYTES {
+        let comma = usize::from(!spans.is_empty());
+        if used_budget.saturating_add(size).saturating_add(comma) > item_budget {
             span_byte_budget_hit = true;
             break;
         }
+        used_budget = used_budget.saturating_add(size).saturating_add(comma);
         response_bytes = response_bytes.saturating_add(size);
         spans.push(value);
     }
+    let mut include_byte_budget_hit = false;
+    let mut includes: Vec<Value> = Vec::new();
+    for value in prepared_includes {
+        let size = json_size(&value);
+        let comma = usize::from(!includes.is_empty());
+        if used_budget.saturating_add(size).saturating_add(comma) > item_budget {
+            include_byte_budget_hit = true;
+            break;
+        }
+        used_budget = used_budget.saturating_add(size).saturating_add(comma);
+        response_bytes = response_bytes.saturating_add(size);
+        includes.push(value);
+    }
     let includes_truncated = include_page.truncated || include_byte_budget_hit;
-    let spans_truncated = page.truncated
-        || span_byte_budget_hit
-        || (!page.spans.is_empty() && include_byte_budget_hit);
+    let spans_truncated = page.truncated || span_byte_budget_hit;
     let truncated = includes_truncated || spans_truncated;
     let mut reasons: Vec<&str> = Vec::new();
-    if include_page.truncated {
-        reasons.push("include row/byte budget reached");
-    }
-    if include_byte_budget_hit {
-        reasons.push("response byte budget reached while serializing includes");
-    }
     if page.truncated {
-        reasons.push("span cap or evidence row budget reached");
+        reasons
+            .push("spans_budget: span cap, overlap segment budget, or evidence row budget reached");
     }
     if span_byte_budget_hit {
-        reasons.push("response byte budget reached while serializing spans");
+        reasons.push("spans_budget: response byte budget reached while serializing spans");
+    }
+    if include_page.truncated {
+        reasons.push("includes_budget: include row/byte budget reached");
+    }
+    if include_byte_budget_hit {
+        reasons.push("includes_budget: response byte budget reached while serializing includes");
     }
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),

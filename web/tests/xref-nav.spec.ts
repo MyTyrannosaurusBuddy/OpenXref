@@ -106,6 +106,10 @@ const defaultSpans = {
   end_line: 6,
   complete: true,
   truncated: false,
+  spans_truncated: false,
+  includes_truncated: false,
+  includes_skipped_invalid: 0,
+  partial_reason: null,
   spans: [
     span('panic', 0, 5, 'resolved', 1, 'declaration'),
     span('panic', 3, 4, 'resolved', 1, 'reference'),
@@ -963,6 +967,8 @@ test('truncated spans keep the point-query fallback', async ({ page }) => {
   const spans = structuredClone(defaultSpans)
   spans.complete = false
   spans.truncated = true
+  spans.spans_truncated = true
+  spans.partial_reason = 'spans_budget: response byte budget reached while serializing spans'
   spans.spans = []
   await installMocks(page, { spans })
   let xrefRequests = 0
@@ -975,6 +981,44 @@ test('truncated spans keep the point-query fallback', async ({ page }) => {
   await page.locator('.cm-line').filter({ hasText: 'panic(' }).first().click({
     position: { x: 12, y: 5 },
   })
+  await page.waitForTimeout(300)
+  expect(xrefRequests).toBeGreaterThan(before)
+})
+
+test('includes truncation alone keeps the complete span click guard', async ({ page }) => {
+  const spans = structuredClone(defaultSpans)
+  spans.complete = false
+  spans.truncated = true
+  spans.spans_truncated = false
+  spans.includes_truncated = true
+  spans.partial_reason = 'includes_budget: response byte budget reached while serializing includes'
+  spans.includes = []
+  await installMocks(page, { spans })
+  let xrefRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/xref?')) xrefRequests++
+  })
+  await openPanicFile(page)
+  await expect(page.locator('#filebar')).toContainText('includes truncated')
+  await expect(page.locator('#filebar')).not.toContainText('symbols truncated')
+  const before = xrefRequests
+  const blank = await page.evaluate(() => {
+    const line = [...document.querySelectorAll('.cm-line')].find(
+      (element) =>
+        element.textContent !== null &&
+        element.textContent.trim().length > 0 &&
+        element.querySelector('.xref-symbol') === null,
+    )
+    if (!line) return null
+    line.scrollIntoView({ block: 'center' })
+    const rect = line.getBoundingClientRect()
+    return { x: rect.left + 3, y: rect.top + rect.height / 2 }
+  })
+  expect(blank).not.toBeNull()
+  await page.mouse.click(blank!.x, blank!.y)
+  await page.waitForTimeout(250)
+  expect(xrefRequests).toBe(before)
+  await clickSymbol(page, 'panic')
   await page.waitForTimeout(300)
   expect(xrefRequests).toBeGreaterThan(before)
 })

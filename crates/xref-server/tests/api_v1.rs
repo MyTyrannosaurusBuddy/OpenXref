@@ -1875,8 +1875,8 @@ async fn spans_response_byte_budget_is_bounded() {
         .as_deref()
         .is_some_and(|t| t.starts_with("application/json")));
     assert!(
-        bytes.len() <= 2 * 1024 * 1024 + 64 * 1024,
-        "spans response exceeded budget: {} bytes",
+        bytes.len() <= 2 * 1024 * 1024,
+        "spans response exceeded strict total budget: {} bytes",
         bytes.len()
     );
     let v: Value = serde_json::from_slice(&bytes).unwrap();
@@ -1998,8 +1998,8 @@ async fn spans_and_includes_share_one_strict_byte_budget() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        bytes.len() <= 2 * 1024 * 1024 + 64 * 1024,
-        "spans/includes response exceeded shared budget: {} bytes",
+        bytes.len() <= 2 * 1024 * 1024,
+        "spans/includes response exceeded strict total budget: {} bytes",
         bytes.len()
     );
     let v: Value = serde_json::from_slice(&bytes).unwrap();
@@ -2019,6 +2019,116 @@ async fn spans_and_includes_share_one_strict_byte_budget() {
         bytes.len(),
         v["work"]
     );
+}
+
+#[tokio::test]
+async fn include_dense_header_keeps_spans_priority_and_separate_truncation_flags() {
+    let target = "h".repeat(2_000);
+    let mut content = String::new();
+    for _ in 0..1_024 {
+        content.push_str(&format!("#include \"{}\"\n", target));
+    }
+    content.push_str("int f(void) { return 0; }\n");
+    let f = fixture(&[("a.c", &content)]);
+    let (status, bytes, _) = get_raw(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=1025&cap=20000",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        bytes.len() <= 2 * 1024 * 1024,
+        "response body must fit the strict total budget: {} bytes",
+        bytes.len()
+    );
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["complete"], false, "{v}");
+    assert_eq!(v["truncated"], true, "{v}");
+    assert_eq!(v["includes_truncated"], true, "{v}");
+    assert_eq!(
+        v["spans_truncated"], false,
+        "includes truncation must not mark spans truncated or zero out spans: {v}"
+    );
+    assert!(v["partial_reason"].as_str().is_some_and(
+        |reason| reason.contains("includes_budget") && !reason.contains("spans_budget")
+    ));
+    let spans = v["spans"].as_array().unwrap();
+    assert!(
+        !spans.is_empty(),
+        "spans must be serialized before includes: {v}"
+    );
+    assert_eq!(spans[0]["status"], "resolved", "{v}");
+    assert_eq!(spans[0]["candidate_count"], 1, "{v}");
+    assert_eq!(spans[0]["candidate_count_raw"], 1, "{v}");
+    assert!(v["includes"].as_array().unwrap().len() < 1_024, "{v}");
+    assert_eq!(v["includes_skipped_invalid"], 0, "{v}");
+}
+
+#[tokio::test]
+async fn spans_and_includes_can_both_truncate_without_zeroing_spans() {
+    let target = "h".repeat(2_000);
+    let mut content = String::new();
+    for _ in 0..1_024 {
+        content.push_str(&format!("#include \"{}\"\n", target));
+    }
+    let f = fixture(&[("a.c", &content)]);
+    let long_name = "n".repeat(600);
+    {
+        let conn = rusqlite::Connection::open(index_db_path(f._idx.path())).unwrap();
+        let fid: i64 = conn
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<2999)
+             INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                              name,kind,resolution_status,origin)
+             SELECT ?1, x*2, x*2+1, (x%1024)+1, 1, (x%1024)+1, 2,
+                    ?2, 'function', 'unresolved', 'l1' FROM n",
+            rusqlite::params![fid, long_name],
+        )
+        .unwrap();
+    }
+    let (status, bytes, _) = get_raw(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=0&end_line=1024&cap=20000",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        bytes.len() <= 2 * 1024 * 1024,
+        "response body must fit the strict total budget: {} bytes",
+        bytes.len()
+    );
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["complete"], false, "{v}");
+    assert_eq!(v["truncated"], true, "{v}");
+    assert_eq!(v["spans_truncated"], true, "{v}");
+    assert_eq!(v["includes_truncated"], true, "{v}");
+    let reason = v["partial_reason"].as_str().unwrap();
+    assert!(reason.contains("spans_budget"), "{v}");
+    assert!(reason.contains("includes_budget"), "{v}");
+    assert!(
+        !v["spans"].as_array().unwrap().is_empty(),
+        "span priority must not be emptied by includes: {v}"
+    );
+}
+
+#[tokio::test]
+async fn empty_spans_and_empty_includes_stay_complete() {
+    let f = fixture(&[("a.c", "int a(void) { return 0; }\n")]);
+    let (status, v) = get(
+        &f.app,
+        "/api/v1/xref/spans?path=a.c&start_line=1&end_line=2",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["complete"], true, "{v}");
+    assert_eq!(v["truncated"], false, "{v}");
+    assert_eq!(v["spans_truncated"], false, "{v}");
+    assert_eq!(v["includes_truncated"], false, "{v}");
+    assert!(v["partial_reason"].is_null(), "{v}");
+    assert_eq!(v["spans"].as_array().unwrap().len(), 0, "{v}");
+    assert_eq!(v["includes"].as_array().unwrap().len(), 0, "{v}");
 }
 
 #[tokio::test]

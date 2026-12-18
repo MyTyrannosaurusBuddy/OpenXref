@@ -149,10 +149,14 @@ server is running: it reads the generation at startup.
   256 KiB per occurrence (arrays trimmed by priority with explicit flags and
   a 4 KiB reserve for those flags); a single occurrence whose identity cannot
   fit is a non-retryable `413 response_too_large`. Spans and includes share
-  one 2 MiB body budget with no first-item exemption. `includes_truncated`,
-  `spans_truncated` and their reasons are tracked independently, so include
-  rows/bytes do not pretend to be a span cutoff (and vice versa). Refs
-  continuation resumes after the last included occurrence.
+  one strict 2 MiB budget including the envelope; spans are serialized first
+  and includes may use only the remaining budget. `includes_truncated`,
+  `spans_truncated` and their reasons (`spans_budget:` / `includes_budget:`)
+  are tracked independently, so include rows/bytes never pretend to be a span
+  cutoff and never zero out spans. Per-span overlap evaluation uses the same
+  pure evidence rule as point xref, caps segments at 64 per span and 131072
+  per page, and degrades conservatively to ambiguous+partial on overflow.
+  Refs continuation resumes after the last included occurrence.
 - The deployed XNU snapshot is L1 tree-sitter only; SCIP multi-origin behavior
   is covered by hermetic fixtures, not a real SCIP XNU corpus.
 - Refs default union view supports opaque keyset cursors and remains

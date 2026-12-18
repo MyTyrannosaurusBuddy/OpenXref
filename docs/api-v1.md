@@ -226,17 +226,23 @@ outline 面向导航，默认不返回 `kind=variable` 与 `kind=field`：函数
 - `cap` 只能降低服务端硬上限 `MAX_SPANS=20000`，不能提高。
 - Store 只扫描最多 `SPANS_PAGE_EVIDENCE_ROW_BUDGET=16384` 条 span 证据行；
   该预算按 definition 层和 reference 层分别计算（各加一个 sentinel，总计
-  最多 32770 行）。响应序列化与 includes 共享 2 MiB 预算，不再给首个
-  item 例外。include Store cutoff、include HTTP cutoff、span Store cutoff
-  和 span HTTP cutoff 分别追踪：响应有独立 `includes_truncated` /
-  `spans_truncated`，总 `truncated`/`complete` 由二者合成，
-  `partial_reason` 逐项说明真实原因。无效 include decoration 只计入
-  `includes_skipped_invalid`，既不是 include 预算截断，也不是 span 截断。
-- include-only row cutoff 不会伪称 span 截断；span-only byte cutoff 也不会
-  伪称 include 截断。空页面若单项本身超过预算，会通过
-  `truncated=true`/`partial_reason` 或 typed `413` 明确说明，不伪称完成。
+  最多 32770 行）。HTTP 响应**先序列化 spans，再用剩余预算序列化 includes**，
+  两数组加 envelope 总计严格不超过 `MAX_SPANS_RESPONSE_BYTES=2 MiB`（为
+  envelope 预留固定余量；`response_bytes` 只统计已序列化的项字节数）。
+  include Store cutoff、include HTTP cutoff、span Store cutoff 和 span HTTP
+  cutoff 分别追踪：响应有独立 `includes_truncated` / `spans_truncated`，
+  总 `truncated`/`complete` 由二者合成，`partial_reason` 用结构化前缀
+  `spans_budget:` / `includes_budget:` 逐项说明真实原因（可同时出现）。
+  无效 include decoration 只计入 `includes_skipped_invalid`，既不是 include
+  预算截断，也不是 span 截断。
+- includes 很大时不会挤空 spans：spans 始终优先占预算；include-only cutoff
+  或 include byte cutoff 只把 `includes_truncated` 置 true，不会把
+  `spans_truncated` 置 true。spans 自身被 cap、evidence row budget、segment
+  cap/budget 或 span 序列化 byte budget 截断时才是 `spans_truncated=true`。
+  空页面若单项本身超过预算，会通过 `truncated=true`/`partial_reason` 明确
+  说明，不伪称完成。
 - include rows 最多 `INCLUDES_PAGE_ROW_MAX=4096`，target 字节最多 2 MiB。
-  `response_bytes` 是已序列化的 spans/includes JSON 字节数，`work` 给出
+  `response_bytes` 是已序列化的 spans/includes 项 JSON 字节数，`work` 给出
   definition/reference/include 行数与 include target 字节数。
 - `spans` 是轻量摘要：每个 span 只带状态/identity 摘要，**不带完整 targets、
   definitions 或 refs**。点击后必须查 `/api/v1/xref` 或 `/api/v1/refs`。
@@ -297,40 +303,61 @@ outline 面向导航，默认不返回 `kind=variable` 与 `kind=field`：函数
 | `unresolved` | 尝试过但无候选 | 否 |
 | `unsupported` | 语言/构造未实现或证据不足 | 否 |
 
-截断语义：
+span/point 统一证据求值与预算语义：
 
-- `truncated=true` 表示页面之外还有 span，或 span evidence row budget 被
-  耗尽；它本身不说明**当前返回的某个 span** 的证据不完整。
-- `incomplete=true` 只表示**当前 span 自身**的 evidence 不完全；它不是真实
-  歧义，也不应被 UI 当成 resolved 的唯一目标。`partial_reason` 目前有两种：
-  该 span 的 evidence row budget 被切，或 page cap 之外还有 earliest omitted
-  range 与该 span 相交（overlap coverage 无法证明完整）。此时
-  `primary_is_final=false`，`symbol_id`/status 只是 observed evidence；客户端
-  不得据其自动导航。
+- **统一求值器**：point、refs occurrence 摘要和 spans 的每段重叠求值都调用
+  同一个 store 级纯函数 `evaluate_overlap_evidence`。规则以 point 为准：
+  定义位置优先于引用；引用侧只有一个一致的 resolved primary 时（即使另有
+  ambiguous occurrence）结果为 `resolved`，多个冲突 resolved primary 或没有
+  resolved primary 但有候选时为 `ambiguous`，否则按证据为 `unsupported` /
+  `unresolved`。禁止各视图自行写 status 判定。
+- **span 是位置级 point 的保守下界**：对每个 span，合并 span 边界与该 span
+  内所有 overlapping occurrence 的 start/end 边界，按半开区间分段；每段取
+  该段 active occurrence 集合调用同一纯函数。只有当**每一段**都是
+  `resolved(P)` 且 primary 相同，span 才标 `resolved(P)` 并给出
+  `symbol_id=P`；任一段为 unresolved/ambiguous/多 primary 冲突或证据不完整，
+  整个 span 标 `ambiguous` 且 `symbol_id=null`（不新增字段）。
+  `candidate_count` 是各段可见规范化候选的并集下界；`resolved` span 的
+  `candidate_count` 可能大于某个单独位置点查的值。span 的
+  `confidence`/`scheme` 只在唯一 primary 时给出；ambiguous span 为 `null`。
+- **分段上限**：每 span 最多求值 `MAX_SPAN_EVIDENCE_SEGMENTS=64` 个初等段，
+  每页累计最多 `SPANS_PAGE_SEGMENT_BUDGET=131072` 段。任一上限命中时该 span
+  保守标 `ambiguous`、`symbol_id=null`、`incomplete=true`、
+  `candidates_truncated=true`、`partial_reason` 分别包含 `segment cap` 或
+  `segment budget`，页面 `spans_truncated=true`；绝不静默 `resolved`。
+  由于页级预算按 span 顺序消耗，**同一 span 在不同窗口或不同 `cap` 下可能
+  一次 resolved、另一次 ambiguous+partial**；这是预算与保守下界的预期结果，
+  不是状态漂移。
+- **候选计数口径**：`candidate_count` 在可观察证据上统一为 `Some(n)`（含
+  `0`/`1`），仅当没有 occurrence 或证据完全不可观察时为 `null`。唯一定义
+  span 为 `Some(1)`，`candidate_count_raw` 也为 `Some(1)`；多定义/
+  多候选为观察到的规范化唯一 identity 数；存在 unresolved 引用但零候选为
+  `Some(0)`。`candidate_count_raw` 是截断前诊断计数，未记录时回退为
+  observed known count。`candidates_truncated=true` 表示 index-time 候选截断
+  或 segment cap 可能截断候选；它与页面 `truncated`、span `incomplete` 是
+  不同标记。
+- `truncated=true` 表示 spans 被页面 cap、evidence row/segment budget、span
+  byte budget 之一截断，或 includes 被 include Store/byte budget 截断；
+  它本身不说明当前某个 span 的证据不完整。`incomplete=true` 表示当前 span
+  自身证据不完整（row budget 切到、cap 外 omitted range 与它相交、segment
+  cap/budget 命中）；此时 `primary_is_final=false`、status 保守为
+  `ambiguous`、`symbol_id=null`，客户端不得自动导航。页面 `partial_reason`
+  用 `spans_budget:` / `includes_budget:` 前缀区分来源；两者可同时出现，
+  且 `complete=true` ⇔ 三个 truncated 标志全 false 且 `partial_reason=null`。
 - span 选择先按 distinct `(start_byte,end_byte)` 单元取 cap+1 个，再读取
   每个单元在有效 origins 下的完整 ref/target 行。第 cap+1 个边界单元也参与
-  overlap sweep，再截断到 cap；因此同 range 的多个 origin 不会因为没有填满
-  cap 而被提前切开，边界上的真实 overlap 也不会被 page cap 伪装成 resolved。
-  page cap 与 evidence row budget 是两个独立标记。
-- 真实的 overlap conflict 是 `ambiguous`，不是 partial：`candidate_count`
-  保留可证明的 canonical 数量（未知时为 null），`incomplete=false`，
-  `primary_is_final=true`，用户仍可通过点查选择候选。只有 evidence row
-  budget 实际切到该 span 或 overlap coverage 无法证明时才给
-  `partial_reason`。
+  分段求值，再截断到 cap；同 range 的多个 origin 不会因为没有填满 cap 而被
+  提前切开，边界上的真实 overlap 也不会被 page cap 伪装成 resolved。
 - 对 page cap 之外的 range，先 probe 每层最早的 omitted `start_byte`。若它
-  小于该层已返回 span 的最大 `end_byte`，只把与它相交的 span 标为
-  overlap-coverage partial；由于 range 按 start 排序，更后面的 range 不可能
-  再相交。这样不会把普通 page cap 全页标 partial。
-- `candidates_truncated=true` 表示该 reference 在索引期就截断了候选；此时
-  `candidate_count` 是**已存规范化 target 的下界**，不是精确数量；原始
-  pre-truncation 计数在独立的 `candidate_count_raw` 诊断字段中。它与页面
-  `truncated`、span `incomplete` 是三种不同标记，不能互相替代。
-- 证据完整时，span/point 的 `candidate_count` 都是所有 rank 的规范化唯一
-  target 数；`resolved` 的 primary 仍只由 rank-0 resolved 目标决定。
-- span 的 `confidence`/`scheme` 只在唯一 primary 时给出；ambiguous span 为
-  `null`，不会把某个候选的 `exact` 附给另一个 identity。
-- 同范围 definition 优先于 reference；部分重叠的同层 span 会保守标记为
-  ambiguous，避免各自宣称唯一。
+  小于返回 span 的 `end_byte`，只把可能相交的 span 标为 overlap-coverage
+  partial（reference span 同时考虑 definition 层，因为未读定义会在点查中优先）；
+  由于 range 按 start 排序，更后面的 range 不可能再相交，普通 page cap 不会
+  把整页标 partial。
+- 同范围 definition 优先于 reference；reference 与 definition 部分重叠时
+  按分段 point 结果取保守下界（例如 def 区间内为 resolved(D)、def 外为
+  resolved(R) 时整个 reference span 为 ambiguous）。
+- 无任何 occurrence 的空白位置 point 返回 `unresolved`、`candidate_count=null`、
+  `candidate_count_raw=null`。
 
 ## 6. `GET /api/v1/xref`
 
@@ -338,8 +365,16 @@ outline 面向导航，默认不返回 `kind=variable` 与 `kind=field`：函数
 `snapshot_id?`。
 
 返回：`status`、`primary_symbol_id`、`refs_for`、`candidate_count`（已存规范化
-target 数）、`candidate_count_raw`（截断前原始计数，诊断用）、
-`candidates_truncated`、`via_reference`、`targets[]`。
+target 数）、`candidate_count_raw`（截断前原始计数；未记录时回退 observed
+known count，诊断用）、`candidates_truncated`、`via_reference`、`targets[]`。
+
+**有意的口径变更（相对旧 #14/#49 行为）**：存在 unresolved 引用但 0 候选的
+位置，point 的 `candidate_count`/`candidate_count_raw` 从 `null` 统一为
+`Some(0)`；唯一定义位置仍为 `Some(1)`/`Some(1)`，多候选为规范化唯一
+identity 数；只有完全没有 occurrence 的空白位置或证据完全不可观察时才为
+`null`。依赖 `candidate_count == null` 判断“不适用”的外部客户端需按新口径
+适配；`status`/`primary_symbol_id`/`targets` 的主语义未变。point 与 spans
+使用同一纯函数计算 status/primary/count/truncation。
 
 `targets[]` 字段：
 
@@ -501,7 +536,9 @@ origin 字符串本身可以包含逗号。`evidence[]` 保留每个真实
 relation, via_alias)` tuple，包括不指向请求身份的其它 primary；`target_symbol_id`
 是应用与点查相同的 per-origin L1→SCIP alias 规则后的身份。
 
-`status` 是该 occurrence 的摘要。scalar `relation` 是
+`status` 是该 occurrence 的摘要，由与 point/spans 相同的
+`evaluate_overlap_evidence` 纯函数按加载到的 evidence 计算（partial 时只是
+observed 值）。scalar `relation` 是
 `primary`/`candidate`/`mixed`/`alias_primary`/`alias_candidate`/`alias_mixed`/
 `other`；`target_rank` 和 `confidence` 只在选中身份的同一组真实 tuple 一致时
 给出，否则为 null，绝不从另一个 target/origin 借用 `exact`。
