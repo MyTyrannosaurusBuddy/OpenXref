@@ -42,8 +42,11 @@
 `refs`、`languages[]`（按文件语言计数的 `id`/`files`，单位是文件而不是
 occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过的 SCIP
 文档）以及 `build`（`version`、完整 `commit`、`dirty`/`unknown`、
-`index_format`）。`build.commit` 来自构建时 git 或显式
-`OPENXREF_BUILD_COMMIT`；无法取得时显式为 `unknown`，不会伪造 SHA。
+`index_format`）。`build.commit` 只来自构建时 checkout 的 git HEAD；外部
+`OPENXREF_BUILD_COMMIT`/`OPENXREF_BUILD_DIRTY` 覆盖被忽略，CI 注入
+`GITHUB_SHA` 与 checkout HEAD 不一致时构建直接失败；无 git 的 source bundle
+显式为 `unknown`（unverified），不会伪造 SHA；`dirty` 按
+`git status --porcelain` 计算（包含未跟踪文件）。
 这里的 `build` 是**当前运行的 binary**，不是索引 builder。索引 builder 身份
 与 extractor 版本记录在 generation `manifest.json`（`builder`、
 `extractor_version`），不通过 `stats` 暴露。
@@ -529,6 +532,15 @@ UI 契约：
 - 具名限制：请求体/item 数/Content-Type 是请求级 4xx（415/413/400）；累计
   output/work/deadline 是 200 内可机器识别的 `limit_status` + item typed error；
   不包含 search、refs、graph 或 MCP。
+- 部署可达性：当前公开 Tomcat proxy 只放行 GET 与 `POST /api/v1/search`，对
+  `POST /api/v1/context` 有意返回 `405`；context batch 仅限 loopback/受信任
+  调用方（MCP stdio 等直接访问 `127.0.0.1` 后端）。公开暴露需单独设计 proxy
+  侧 body 大小/超时上限并扩展 ProxySmoke，不在当前契约内。
+- 口径提醒：`limit_status.used` 在 `response_bytes` 限额下是触发限额前已用的
+  item 字节数，而顶层 `response_bytes` 始终是最终响应 JSON 的实际字节数；
+  慢 body 读取超时当前映射为 `400 bad_request`（非 408），客户端不能仅凭
+  status/code 区分 JSON 格式错误与读 body 超时，后续如需机器区分再新增 typed
+  code。
 
 ## 7. `GET /api/v1/symbols`
 

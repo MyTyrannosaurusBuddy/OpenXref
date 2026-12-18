@@ -28,9 +28,10 @@ Release、不做签名服务或外部包仓。
 
 - `version` 遵循 `validate-package-version.sh` 规则（`v...` 或
   `ci-<7..40 lowercase hex>`）；`build_sha` 必须为 40 位小写 hex。
-- **Archive identity binding**：`deploy/release/package.sh` 在打包时运行本地
-  受信 binary 的 `build-info`，要求 `commit` 为 40 位小写 hex、`dirty=false`，
-  计算实际打包 binary 的 SHA-256，并在生成内部 `SHA256SUMS` 之前写入归档根下
+- **Archive identity binding**：`deploy/release/package.sh` 以打包时外部 git
+  证据（clean checkout 的 40 位 HEAD）为权威，同时校验本地 binary 的
+  `build-info` commit 与外部 HEAD 一致且 `dirty=false`，计算实际打包 binary
+  的 SHA-256，并在生成内部 `SHA256SUMS` 之前写入归档根下
   `RELEASE-INFO.json`：
   ```json
   {
@@ -124,10 +125,73 @@ python3 deploy/release/external-manifest.py verify \
 - 本切片不做签名/SLSA attestation、包仓、自动 tag 或发布；三平台 dry-run 的
   artifacts 仅保存为 GitHub Actions action artifact（不创建 Release）。
 
+## 外部 git 证据与来源绑定（D 切片）
+
+- **构建身份**：`crates/xref-index/build.rs` 不再接受
+  `OPENXREF_BUILD_COMMIT`/`OPENXREF_BUILD_DIRTY` 覆盖；`commit` 只来自实际
+  checkout 的 `git rev-parse HEAD`，`dirty` 用 `git status --porcelain`
+  （包含未跟踪文件）；CI 注入 `GITHUB_SHA` 时若与 checkout HEAD 不一致构建
+  直接失败；无 git 的 source-bundle 构建输出 `unknown/unknown`（unverified）。
+  `deploy/build-release.sh` 拒绝外部覆盖并把无 git 构建标为未验证。
+- **package 阶段**：`deploy/release/package.sh` 拒绝外部
+  `OPENXREF_BUILD_*` 覆盖，要求外部 git checkout 且工作树干净（含未跟踪
+  文件），要求 `XREF_BIN` 解析到本仓库 `target/release/xref(.exe)` 或
+  `target/<triple>/release/xref(.exe)`（拒绝任意外部可执行文件），并要求
+  binary 自报的 `commit` 等于外部 git HEAD 且 `dirty=false`；
+  `RELEASE-INFO.json` 的 `build_sha` 取外部 git HEAD，不再以自报值为准。
+  伪造 commit、伪造 clean、未跟踪源文件、缺 git 元数据均在 package 阶段拒绝。
+- **verify 阶段**：`verify-archive.sh` 强制要求 `RELEASE-INFO.json`；
+  `verify-manifest.py` 可独立运行，校验闭集 identity、`dirty=false` 及归档
+  binary 的 SHA-256 绑定，**不跟随任何符号链接**（发现 symlink 即拒绝）。
+- **部署 manifest**：`write-manifest.sh` 的 `source_metadata` 以外部 git
+  证据为准（`OPENXREF_SOURCE_GIT_DIR` / `OPENXREF_EXTERNAL_GIT_COMMIT`+
+  `OPENXREF_EXTERNAL_GIT_DIRTY` / `SOURCE_COMMIT`+`SOURCE_DIRTY`），显式记录
+  `external_git_commit`、`external_git_dirty`、
+  `source_file_matches_external`、`external_clean`；仅当外部 full 40-hex
+  commit 匹配 binary 与 live 且外部/binary/live 都 clean 时 `match=true`。
+- **脱敏核验命令**（不打印 token/凭证，只输出摘要与布尔值）：
+
+```bash
+# 构建端：checkout 与二进制自报身份
+git rev-parse HEAD
+test -z "$(git status --porcelain)" && echo clean || echo dirty
+target/release/xref build-info | sed -n 's/^commit: //p;s/^dirty: //p'
+
+# 归档：解包后独立验证（不执行归档内 binary）
+tar -tzf openxref-<version>-<platform>.tar.gz | sed -n '1,40p'
+python3 deploy/release/verify-manifest.py /path/to/extracted/openxref-<version>-<platform>
+sha256sum /path/to/extracted/openxref-<version>-<platform>/xref
+
+# 部署端：manifest 的 source 证据（只打印非敏感字段）
+python3 - <<'PY'
+import json
+d = json.load(open("deploy/artifact-manifest.json"))
+s = d["source_metadata"]
+print({k: s.get(k) for k in (
+    "expected_source_commit", "external_git_commit", "external_git_dirty",
+    "source_file_matches_external", "observed_binary_commit",
+    "observed_live_commit", "match")})
+print(d["disk_live_consistent"], d["artifact_bytes_verified"], d["web_served_verified"])
+PY
+```
+
+注意：`write-manifest.sh` 仍只做本地文件/进程/HTTP 身份校验，不提供签名或
+SLSA attestation；信任锚是调用方提供的期望 version/commit 与外部 git 证据。
+
 ## 测试
 
 `deploy/release/test-external-manifest.py` 共 9 项，使用真实临时 `.tar.gz`
 归档覆盖：create/verify 绑定 filename/platform/version/build_sha、缺失归档、
 重复 platform/重复 filename、归档字节改动、期望 version/build_sha 不匹配、
 同版本未列归档、非法创建输入、错误 build SHA / Windows 文件名重命名 identity
-拒绝、缺失 identity 与 dirty=false 拒绝。CI Release gate unit tests 运行该测试。
+拒绝、缺失 identity 与 dirty=false 拒绝。
+
+D 切片新增/扩展：
+- `deploy/release/test-package-provenance.sh`：临时真实 git repo + 假 release
+  artifact，覆盖 clean 打包生成外部 SHA identity、伪造 commit、伪造 clean、
+  未跟踪源文件、修改 tracked 文件、外部 `XREF_BIN`、环境覆盖、无 git
+  source-bundle 均被拒绝；CI package job 的 Release gate unit tests 运行。
+- `deploy/release/test-verify-archive.sh`：强制 RELEASE-INFO.json、binary
+  SHA 绑定、dirty=false，以及独立 `verify-manifest.py` 拒绝 symlink；
+- `deploy/cloud/test-source-match.sh`：新增 expected dirty true/unknown 不匹配
+  用例。CI Release gate unit tests 运行这些测试。

@@ -26,7 +26,7 @@ rm -rf "$root"
 mkdir -p "$out"
 tar -xzf "$tarball" -C "$out"
 
-for required in README.md LICENSE THIRD-PARTY.md SHA256SUMS api-v1.md compatibility.md web/index.html; do
+for required in README.md LICENSE THIRD-PARTY.md SHA256SUMS RELEASE-INFO.json api-v1.md compatibility.md web/index.html; do
     if [ ! -f "$root/$required" ]; then
         echo "missing $required in $name" >&2
         exit 1

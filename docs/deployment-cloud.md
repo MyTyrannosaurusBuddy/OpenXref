@@ -152,6 +152,39 @@ The measured index run and peak RSS are recorded in `docs/performance.md`.
 The 2026-12-11 first full xnu index took 197s wall with 128 Rayon threads,
 peaked at about 658 MiB RSS, and produced 434,529 symbols / 2,150,402 refs.
 
+## Source provenance and deployment manifest
+
+Release/deploy packaging does not trust caller-supplied `OPENXREF_BUILD_COMMIT`
+or `OPENXREF_BUILD_DIRTY`: `crates/xref-index/build.rs` ignores them, derives
+`commit`/`dirty` from the actual git checkout (dirty includes untracked files),
+fails when CI `GITHUB_SHA` disagrees with checkout HEAD, and emits
+`commit=unknown`/`dirty=unknown` for a source bundle without git. A no-git
+binary is unverified and cannot enter a verified release package.
+
+Before uploading a deployment, capture the external git identity and write
+both full-commit and clean-status evidence next to `SOURCE_COMMIT`:
+
+```bash
+git -C /path/to/openxref rev-parse HEAD > ~/openxref/deploy/SOURCE_COMMIT
+if [ -z "$(git -C /path/to/openxref status --porcelain)" ]; then
+  echo false > ~/openxref/deploy/SOURCE_DIRTY
+else
+  echo true > ~/openxref/deploy/SOURCE_DIRTY
+fi
+```
+
+`write-manifest.sh` treats external git evidence as authoritative: it can read
+a checkout via `OPENXREF_SOURCE_GIT_DIR`, explicit
+`OPENXREF_EXTERNAL_GIT_COMMIT`/`OPENXREF_EXTERNAL_GIT_DIRTY`, or the
+`SOURCE_COMMIT`/`SOURCE_DIRTY` files. `source_metadata.match` is true only
+when the external commit is a full 40-hex SHA matching the binary and live
+`build.commit`, the external dirty is `false`, binary/live dirty are `false`,
+and any `SOURCE_COMMIT` marker is a prefix of the external commit. Missing or
+untracked-dirty evidence is recorded as mismatch/unverified, never true.
+
+`POST /api/v1/context` is intentionally not exposed through the public Tomcat
+proxy (it returns 405); context batch is loopback/trusted-caller only.
+
 ## Updates
 
 1. Build a new `xref` binary and `web/` with the same commands.

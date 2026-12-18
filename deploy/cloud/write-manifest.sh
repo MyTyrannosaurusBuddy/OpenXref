@@ -14,6 +14,7 @@ PORT="${OPENXREF_PORT:-7891}"
 WAR="${OPENXREF_WAR:-$BASE/deploy/openxref.war}"
 PIDFILE="${OPENXREF_PIDFILE:-$BASE/run/serve.pid}"
 SOURCE_FILE="${OPENXREF_SOURCE_COMMIT_FILE:-$BASE/deploy/SOURCE_COMMIT}"
+SOURCE_DIRTY_FILE="${OPENXREF_SOURCE_DIRTY_FILE:-$BASE/deploy/SOURCE_DIRTY}"
 
 for required in "$INDEX/CURRENT" "$BIN" "$WEB/index.html" "$WEB/build-info.json"; do
   if [ ! -f "$required" ]; then
@@ -46,6 +47,48 @@ BUILDER_VERSION="$2"
 BUILDER_DIRTY="$3"
 SOURCE="$(cat "$SOURCE_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
 [ -n "$SOURCE" ] || SOURCE=unknown
+# External git evidence is authoritative, not the binary's self-reported
+# build-info. It can come from a git checkout path, explicit env commit/dirty,
+# or deployment-side SOURCE_COMMIT/SOURCE_DIRTY files (written by the deployer
+# from git). Missing/unknown dirty never matches.
+EXTERNAL_COMMIT="unknown"
+EXTERNAL_DIRTY="unknown"
+if [ -n "${OPENXREF_SOURCE_GIT_DIR:-}" ]; then
+  if git -C "$OPENXREF_SOURCE_GIT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    EXTERNAL_COMMIT="$(git -C "$OPENXREF_SOURCE_GIT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+    if EXTERNAL_STATUS="$(git -C "$OPENXREF_SOURCE_GIT_DIR" status --porcelain 2>/dev/null)"; then
+      if [ -n "$EXTERNAL_STATUS" ]; then EXTERNAL_DIRTY=true; else EXTERNAL_DIRTY=false; fi
+    else
+      EXTERNAL_DIRTY=unknown
+    fi
+  fi
+elif [ -n "${OPENXREF_EXTERNAL_GIT_COMMIT:-}" ]; then
+  EXTERNAL_COMMIT="$OPENXREF_EXTERNAL_GIT_COMMIT"
+  if [ -n "${OPENXREF_EXTERNAL_GIT_DIRTY:-}" ]; then
+    EXTERNAL_DIRTY="$OPENXREF_EXTERNAL_GIT_DIRTY"
+  fi
+else
+  EXTERNAL_COMMIT="$SOURCE"
+  if [ -n "${OPENXREF_EXTERNAL_GIT_DIRTY:-}" ]; then
+    EXTERNAL_DIRTY="$OPENXREF_EXTERNAL_GIT_DIRTY"
+  elif [ -f "$SOURCE_DIRTY_FILE" ]; then
+    EXTERNAL_DIRTY="$(tr -d '[:space:]' < "$SOURCE_DIRTY_FILE")"
+  fi
+fi
+if ! printf '%s' "$EXTERNAL_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+  EXTERNAL_COMMIT_INVALID=true
+fi
+if [ "${EXTERNAL_COMMIT_INVALID:-false}" = "true" ]; then
+  EXTERNAL_MATCH_COMMIT=unknown
+else
+  EXTERNAL_MATCH_COMMIT="$EXTERNAL_COMMIT"
+fi
+SOURCE_MATCHES_EXTERNAL=false
+if [ "$SOURCE" != "unknown" ] && [ "$EXTERNAL_MATCH_COMMIT" != "unknown" ] \
+   && printf '%s' "$SOURCE" | grep -Eq '^[0-9a-f]{7,40}$' \
+   && [[ "$EXTERNAL_MATCH_COMMIT" == "$SOURCE"* ]]; then
+  SOURCE_MATCHES_EXTERNAL=true
+fi
 WAR_SHA=""
 if [ -f "$WAR" ]; then
   WAR_SHA="$(sha256sum "$WAR" | awk '{print $1}')"
@@ -151,7 +194,10 @@ if curl -fsS -o "$TMP_WEB/index.html" "http://127.0.0.1:$PORT/index.html" 2>/dev
 fi
 
 SOURCE_MATCH="$(bash "$(dirname "$0")/source-match.sh" \
-  "$SOURCE" "$BIN_COMMIT" "$LIVE_COMMIT" "$BIN_DIRTY" "$LIVE_DIRTY")"
+  "$EXTERNAL_MATCH_COMMIT" "$BIN_COMMIT" "$LIVE_COMMIT" "$BIN_DIRTY" "$LIVE_DIRTY" "$EXTERNAL_DIRTY")"
+if [ "$SOURCE" != "unknown" ] && [ "$SOURCE_MATCHES_EXTERNAL" != "true" ]; then
+  SOURCE_MATCH=false
+fi
 # Compatibility is the already-checked index format, not builder commit.
 INDEX_FORMAT_COMPATIBLE=true
 if [ "$BUILDER_COMMIT" = "unknown" ]; then
@@ -169,7 +215,7 @@ python3 - "$OUT" "$PROJECT" "$SOURCE" "$BIN_COMMIT" "$BIN_VERSION" "$BIN_DIRTY" 
   "$RUN_PID" "$RUN_PATH" "$RUN_SHA" "$PIDFILE_EXE_MATCH" "$LISTEN_PID" "$RUNTIME_SERVICE_VERIFIED" "$ARTIFACT_MATCH" \
   "$WEB_SERVED_ENTRY" "$WEB_SERVED_COMMIT" "$WEB_SERVED_SHA" "$WEB_SERVED_INDEX_SHA" "$WEB_SERVED_INFO_SHA" \
   "$INDEX_HTML_MATCH" "$INFO_JSON_MATCH" "$WEB_SERVED_MATCH" \
-  "$WAR_SHA" "$SOURCE_MATCH" <<'PY'
+  "$WAR_SHA" "$SOURCE_MATCH" "$EXTERNAL_COMMIT" "$EXTERNAL_DIRTY" "$SOURCE_MATCHES_EXTERNAL" <<'PY'
 import json, sys
 (a, project, source, bin_commit, bin_version, bin_dirty, bin_sha,
  web_commit, web_entry, web_sha, web_info_sha, gen, fmt,
@@ -178,7 +224,7 @@ import json, sys
  run_pid, run_path, run_sha, pidfile_match, listen_pid, service_verified, artifact_match,
  served_entry, served_commit, served_sha, served_index_sha, served_info_sha,
  index_html_match, info_json_match, served_match,
- war_sha, source_match) = sys.argv[1:]
+ war_sha, source_match, external_git_commit, external_git_dirty, source_matches_external) = sys.argv[1:]
 to_bool = lambda s: s == "true"
 artifact_verified = to_bool(artifact_match)
 web_served_verified = to_bool(served_match)
@@ -197,12 +243,16 @@ with open(a, "w", encoding="utf-8") as f:
         "source_commit": source,
         "source_metadata": {
             "expected_source_commit": source,
+            "external_git_commit": external_git_commit,
+            "external_git_dirty": external_git_dirty,
+            "source_file_matches_external": to_bool(source_matches_external),
             "observed_binary_commit": bin_commit,
             "observed_live_commit": live_commit,
-            "expected_matches_binary": source_matches(source, bin_commit),
-            "expected_matches_live": source_matches(source, live_commit),
+            "expected_matches_binary": source_matches(external_git_commit, bin_commit),
+            "expected_matches_live": source_matches(external_git_commit, live_commit),
             "binary_clean": bin_dirty == "false",
             "live_clean": live_dirty == "false",
+            "external_clean": external_git_dirty == "false",
             "match": source_metadata_match,
         },
         "binary": {

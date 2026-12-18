@@ -9,6 +9,7 @@ observed_binary="${2:-unknown}"
 observed_live="${3:-unknown}"
 binary_dirty="${4:-unknown}"
 live_dirty="${5:-unknown}"
+expected_dirty="${6:-false}"
 
 matches() {
     local want="$1" got="$2"
@@ -21,7 +22,8 @@ matches() {
 if matches "$expected" "$observed_binary" \
     && matches "$expected" "$observed_live" \
     && [ "$binary_dirty" = "false" ] \
-    && [ "$live_dirty" = "false" ]; then
+    && [ "$live_dirty" = "false" ] \
+    && [ "$expected_dirty" = "false" ]; then
     echo true
 else
     echo false

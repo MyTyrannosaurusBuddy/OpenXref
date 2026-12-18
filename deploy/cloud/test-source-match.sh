@@ -23,4 +23,7 @@ check false unknown aaaaaaa aaaaaaa false false
 check false aaaaaaa aaaaaaa aaaaaaa true false
 check false aaaaaaa aaaaaaa aaaaaaa false true
 check false aaaaaaa aaaaaaa aaaaaaa unknown false
+check true aaaaaaa aaaaaaa aaaaaaa false false false
+check false aaaaaaa aaaaaaa aaaaaaa false false true
+check false aaaaaaa aaaaaaa aaaaaaa false false unknown
 echo "source match ok"

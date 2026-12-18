@@ -30,16 +30,78 @@ esac
 name="openxref-${version}-${os_label}"
 root="${out_dir}/${name}"
 
-if [ -n "${XREF_BIN:-}" ]; then
-    bin="$XREF_BIN"
-elif [ -f target/release/xref ]; then
-    bin=target/release/xref
-elif [ -f target/release/xref.exe ]; then
-    bin=target/release/xref.exe
-else
-    echo "missing target/release/xref (or xref.exe); set XREF_BIN to override" >&2
+if [ -n "${OPENXREF_BUILD_COMMIT:-}" ] || [ -n "${OPENXREF_BUILD_DIRTY:-}" ]; then
+    echo "external OPENXREF_BUILD_COMMIT/OPENXREF_BUILD_DIRTY overrides are not accepted in release packaging" >&2
     exit 1
 fi
+
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+repo_root="$(cd "$script_dir/../.." && pwd)"
+
+if [ -n "${PYTHON:-}" ]; then
+    py="$PYTHON"
+elif command -v python3 >/dev/null 2>&1; then
+    py=python3
+else
+    py=python
+fi
+
+# External git evidence is authoritative for package identity. A source
+# bundle without git metadata is unverified and cannot enter a verified
+# package. git status --porcelain includes untracked files.
+if ! git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "release packaging requires external git evidence (no git checkout at $repo_root); source-bundle builds are unverified" >&2
+    exit 1
+fi
+external_commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
+if ! printf '%s' "$external_commit" | grep -Eq '^[0-9a-f]{40}$'; then
+    echo "release packaging requires a full 40-hex git HEAD, got '$external_commit'" >&2
+    exit 1
+fi
+if ! external_status="$(git -C "$repo_root" status --porcelain 2>/dev/null)"; then
+    echo "cannot read git status from $repo_root; source tree is unverified" >&2
+    exit 1
+fi
+if [ -n "$external_status" ]; then
+    echo "refusing to package a dirty working tree (git status --porcelain includes untracked files):" >&2
+    printf '%s\n' "$external_status" | head -20 >&2
+    exit 1
+fi
+
+if [ -n "${XREF_BIN:-}" ]; then
+    candidate="$XREF_BIN"
+elif [ -f target/release/xref ]; then
+    candidate=target/release/xref
+elif [ -f target/release/xref.exe ]; then
+    candidate=target/release/xref.exe
+else
+    echo "missing target/release/xref (or xref.exe); set XREF_BIN to a cargo release artifact" >&2
+    exit 1
+fi
+"$py" - "$repo_root" "$candidate" <<'PY'
+import sys
+from pathlib import Path
+
+repo = Path(sys.argv[1]).resolve()
+candidate = Path(sys.argv[2])
+if not candidate.is_file():
+    raise SystemExit(f"XREF_BIN artifact does not exist: {candidate}")
+resolved = candidate.resolve()
+try:
+    rel = resolved.relative_to(repo / "target")
+except ValueError:
+    raise SystemExit(
+        f"XREF_BIN must resolve to a cargo release artifact under {repo / 'target'}: {resolved}"
+    )
+parts = rel.parts
+if not parts or parts[-1] not in ("xref", "xref.exe"):
+    raise SystemExit(f"XREF_BIN has unexpected artifact name: {resolved}")
+if not ((len(parts) == 2 and parts[0] == "release") or (len(parts) == 3 and parts[1] == "release")):
+    raise SystemExit(
+        f"XREF_BIN must be target/release/xref(.exe) or target/<triple>/release/xref(.exe): {resolved}"
+    )
+PY
+bin="$candidate"
 if [ ! -f web/dist/index.html ]; then
     echo "missing web/dist/index.html; run npm run build in web/" >&2
     exit 1
@@ -52,14 +114,6 @@ cp -R web/dist/. "$root/web/"
 cp README.md LICENSE THIRD-PARTY.md "$root/"
 cp docs/api-v1.md docs/compatibility.md "$root/"
 
-if [ -n "${PYTHON:-}" ]; then
-    py="$PYTHON"
-elif command -v python3 >/dev/null 2>&1; then
-    py=python3
-else
-    py=python
-fi
-
 # Release identity is derived from the locally built binary (never from an
 # external archive during verification) and embedded in the archive so the
 # external SHA-256 manifest can bind build SHA/platform/version without
@@ -69,7 +123,7 @@ if ! build_info="$("$bin" build-info 2>/dev/null)"; then
     exit 1
 fi
 export OPENXREF_BUILD_INFO="$build_info"
-"$py" - "$root" "$version" "$os_label" <<'PY'
+"$py" - "$root" "$version" "$os_label" "$external_commit" <<'PY'
 import hashlib
 import json
 import os
@@ -80,6 +134,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 version = sys.argv[2]
 platform = sys.argv[3]
+external_commit = sys.argv[4]
 binaries = [path for path in (root / "xref", root / "xref.exe") if path.is_file()]
 if len(binaries) != 1:
     raise SystemExit(
@@ -95,8 +150,14 @@ build_sha = fields.get("commit", "")
 dirty = fields.get("dirty", "")
 build_version = fields.get("version", "")
 index_format = fields.get("index_format", "")
+if not re.fullmatch(r"[0-9a-f]{40}", external_commit):
+    raise SystemExit(f"invalid external git commit: {external_commit!r}")
 if not re.fullmatch(r"[0-9a-f]{40}", build_sha):
     raise SystemExit(f"invalid build commit from xref build-info: {build_sha!r}")
+if build_sha != external_commit:
+    raise SystemExit(
+        f"binary build-info commit {build_sha!r} does not match external git HEAD {external_commit!r}; refusing unverified/mismatched binary"
+    )
 if dirty != "false":
     raise SystemExit(
         f"refusing to package a binary with dirty/unknown build provenance (dirty={dirty!r}); build from a clean commit"
@@ -113,7 +174,7 @@ identity = {
     "kind": "openxref-release-identity",
     "version": version,
     "platform": platform,
-    "build_sha": build_sha,
+    "build_sha": external_commit,
     "build_version": build_version,
     "index_format": int(index_format),
     "binary": binary_name,

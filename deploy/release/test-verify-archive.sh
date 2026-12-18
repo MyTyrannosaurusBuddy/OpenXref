@@ -16,6 +16,34 @@ py() {
     fi
 }
 
+write_identity() {
+    local dir="$1"
+    py - "$dir" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+binary = root / "xref"
+identity = {
+    "schema_version": 1,
+    "kind": "openxref-release-identity",
+    "version": "v0.1.0",
+    "platform": "linux",
+    "build_sha": "a" * 40,
+    "build_version": "0.1.0",
+    "index_format": 21,
+    "binary": "xref",
+    "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+    "dirty": False,
+}
+(root / "RELEASE-INFO.json").write_text(
+    json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+)
+PY
+}
+
 make_pkg() {
     local dir="$tmp/$1"
     rm -rf "$dir"
@@ -27,6 +55,7 @@ make_pkg() {
     printf 'api' > "$dir/api-v1.md"
     printf 'compat' > "$dir/compatibility.md"
     printf 'html' > "$dir/web/index.html"
+    write_identity "$dir"
     echo "$dir"
 }
 
@@ -87,7 +116,7 @@ expect_members_fail() {
     esac
 }
 
-all_files=(README.md LICENSE THIRD-PARTY.md api-v1.md compatibility.md web/index.html xref)
+all_files=(README.md LICENSE THIRD-PARTY.md RELEASE-INFO.json api-v1.md compatibility.md web/index.html xref)
 
 pkg="$(make_pkg openxref-test-ok)"
 write_sums "$pkg" "${all_files[@]}"
@@ -149,6 +178,53 @@ mkdir -p "$tmp/extra-root"
 printf 'extra' > "$tmp/extra-root/file"
 tar -czf "$pkg.tar.gz" -C "$tmp" "$(basename "$pkg")" extra-root
 expect_fail "$pkg.tar.gz" "extra top-level directory"
+
+# RELEASE-INFO.json is mandatory and must bind the packaged binary bytes.
+pkg="$(make_pkg openxref-test-missing-identity)"
+rm "$pkg/RELEASE-INFO.json"
+write_sums "$pkg" README.md LICENSE THIRD-PARTY.md api-v1.md compatibility.md web/index.html xref
+pack "$pkg"
+expect_fail "$pkg.tar.gz" "missing RELEASE-INFO.json"
+
+pkg="$(make_pkg openxref-test-bad-identity-hash)"
+py - "$pkg/RELEASE-INFO.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+identity = json.loads(path.read_text(encoding="utf-8"))
+identity["binary_sha256"] = "b" * 64
+path.write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
+write_sums "$pkg" "${all_files[@]}"
+pack "$pkg"
+expect_fail "$pkg.tar.gz" "packaged binary sha256 mismatch"
+
+pkg="$(make_pkg openxref-test-dirty-identity)"
+py - "$pkg/RELEASE-INFO.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+identity = json.loads(path.read_text(encoding="utf-8"))
+identity["dirty"] = True
+path.write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
+write_sums "$pkg" "${all_files[@]}"
+pack "$pkg"
+expect_fail "$pkg.tar.gz" "RELEASE-INFO must record dirty=false"
+
+# verify-manifest.py run standalone must reject symlinks instead of following
+# them during file discovery or hashing.
+pkg="$(make_pkg openxref-test-manifest-symlink)"
+write_sums "$pkg" "${all_files[@]}"
+ln -s /etc/passwd "$pkg/extra-link"
+if py "$root/verify-manifest.py" "$pkg" >/dev/null 2>&1; then
+    echo "expected standalone manifest rejection: symlink in tree" >&2
+    exit 1
+fi
+rm "$pkg/extra-link"
+py "$root/verify-manifest.py" "$pkg" >/dev/null
 
 make_custom_tar() {
     local tarball="$1" root_name="$2"

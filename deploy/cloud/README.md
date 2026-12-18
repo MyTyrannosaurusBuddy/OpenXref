@@ -109,9 +109,21 @@ matches disk **and** that PID owns the listening port), `web_served_verified`
 `war_verified=false` means the WAR hash is disk-only. A compatible index
 built by a different commit is recorded, not treated as a format failure.
 
-`build-info` prints `commit: unknown` when the source bundle had no git
-metadata and no `OPENXREF_BUILD_COMMIT`/`OPENXREF_BUILD_DIRTY` was supplied;
-it never fabricates a SHA. The web bundle exposes
+`build-info` derives `commit`/`dirty` only from the actual git checkout
+(ignoring `OPENXREF_BUILD_COMMIT`/`OPENXREF_BUILD_DIRTY`; dirty includes
+untracked files). It prints `commit: unknown` / `dirty: unknown` when the
+source bundle has no git metadata and never fabricates a SHA; such binaries
+are unverified and rejected by release packaging. CI builds fail if
+`GITHUB_SHA` disagrees with checkout HEAD.
+
+`write-manifest.sh` treats external git evidence as authoritative for
+`source_metadata`: pass `OPENXREF_SOURCE_GIT_DIR` or
+`OPENXREF_EXTERNAL_GIT_COMMIT`/`OPENXREF_EXTERNAL_GIT_DIRTY`, or place a full
+40-hex commit in `deploy/SOURCE_COMMIT` plus `false` in `deploy/SOURCE_DIRTY`.
+`source_metadata.match` requires external/binary/live commits consistent and
+all dirty flags `false`; the manifest records `external_git_commit`,
+`external_git_dirty`, `source_file_matches_external` and `external_clean`.
+The web bundle exposes
 `<html data-openxref-build="...">`, a `meta[name=openxref-build]` tag, and the
 `build <id>` suffix in the stats line. Index `manifest.json` records a
 `builder` object (version/commit/dirty/index_format), separate from the
