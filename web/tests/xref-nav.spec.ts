@@ -343,6 +343,16 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       })
       return
     }
+    if (p === '/api/v1/capabilities') {
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          limits: { tree_page_size_max: 500 },
+          features: { tree_direct_children_pagination: true },
+        },
+      })
+      return
+    }
     if (p === '/api/v1/tree') {
       const path = url.searchParams.get('path') ?? ''
       const entries =
@@ -363,7 +373,13 @@ async function installMocks(page: Page, options: MockOptions = {}) {
                 { path: 'README.md', dir: false, lang: 'markdown' },
               ]
             : []
-      await route.fulfill({ json: { snapshot_id: SNAPSHOT, entries } })
+      if (url.searchParams.get('limit') !== null) {
+        await route.fulfill({
+          json: { snapshot_id: SNAPSHOT, entries, complete: true, next_cursor: null },
+        })
+      } else {
+        await route.fulfill({ json: { snapshot_id: SNAPSHOT, entries } })
+      }
       return
     }
     if (p === '/api/v1/include') {
@@ -1441,6 +1457,270 @@ test('a child directory clicked after a history restore is recorded', async ({ p
   await page.reload()
   await expect(page.locator('.dir-table')).toContainText('deep.c')
   expect(new URL(page.url()).searchParams.get('dir')).toBe('src/nested')
+})
+
+const BIG_DIRECTORY_ENTRIES = Array.from({ length: 120 }, (_, i) =>
+  i < 60
+    ? { path: `big/dir_${String(i).padStart(3, '0')}`, dir: true, lang: null }
+    : {
+        path: `big/file_${String(i - 60).padStart(3, '0')}.c`,
+        dir: false,
+        lang: 'c',
+        size: 10,
+        mtime: 1764575351000,
+      },
+)
+
+function bigDirectoryPage(url: URL) {
+  const limit = Number(url.searchParams.get('limit') ?? '50')
+  const cursor = url.searchParams.get('cursor')
+  const start = cursor ? Number(cursor.slice(1)) : 0
+  const end = Math.min(start + limit, BIG_DIRECTORY_ENTRIES.length)
+  return {
+    snapshot_id: SNAPSHOT,
+    entries: BIG_DIRECTORY_ENTRIES.slice(start, end),
+    complete: end >= BIG_DIRECTORY_ENTRIES.length,
+    next_cursor: end < BIG_DIRECTORY_ENTRIES.length ? `p${end}` : null,
+  }
+}
+
+test('directory page fetches one bounded page and loads more by cursor', async ({ page }) => {
+  await installMocks(page)
+  const treeRequests: URL[] = []
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    treeRequests.push(url)
+    const path = url.searchParams.get('path') ?? ''
+    if (path === 'big') {
+      await route.fulfill({ json: bigDirectoryPage(url) })
+      return
+    }
+    await route.fulfill({
+      json: { snapshot_id: SNAPSHOT, entries: [], complete: true, next_cursor: null },
+    })
+  })
+  await page.goto('./?dir=big')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  await expect(page.locator('.dir-more')).toBeVisible()
+  const pageRequests = () =>
+    treeRequests.filter((url) => url.searchParams.get('path') === 'big')
+  expect(pageRequests()).toHaveLength(1)
+  expect(pageRequests()[0].searchParams.get('path')).toBe('big')
+  expect(pageRequests()[0].searchParams.get('depth')).toBe('1')
+  expect(pageRequests()[0].searchParams.get('limit')).toBe('50')
+  expect(pageRequests()[0].searchParams.get('cursor')).toBeNull()
+  expect(pageRequests()[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('big')
+
+  // Explicit keyboard activation advances exactly one cursor page; no
+  // automatic full-directory crawl happens.
+  await page.locator('.dir-more').focus()
+  await expect(page.locator('.dir-more')).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(100)
+  await expect(page.locator('.dir-more')).toHaveText('Load more')
+  await expect(page.locator('.dir-more')).toBeEnabled()
+  expect(pageRequests()).toHaveLength(2)
+  expect(pageRequests()[1].searchParams.get('cursor')).toBe('p50')
+  expect(pageRequests()[1].searchParams.get('limit')).toBe('50')
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('big')
+  await page.waitForTimeout(100)
+  expect(pageRequests()).toHaveLength(2)
+
+  await page.locator('.dir-more').click()
+  await expect(page.locator('.dir-row')).toHaveCount(120)
+  await expect(page.locator('.dir-more')).toHaveCount(0)
+  expect(pageRequests()).toHaveLength(3)
+  expect(pageRequests()[2].searchParams.get('cursor')).toBe('p100')
+  const names = await page.locator('.dir-name').allTextContents()
+  expect(names).toEqual(
+    BIG_DIRECTORY_ENTRIES.map((entry) => entry.path.split('/').pop() ?? entry.path),
+  )
+})
+
+test('directory pagination prevents duplicate submit and retries a failed page', async ({ page }) => {
+  await installMocks(page)
+  let p50Calls = 0
+  let releaseSecond!: () => void
+  let secondStarted!: () => void
+  const secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve
+  })
+  const started = new Promise<void>((resolve) => {
+    secondStarted = resolve
+  })
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    const cursor = url.searchParams.get('cursor')
+    if (!cursor) {
+      await route.fulfill({ json: bigDirectoryPage(url) })
+      return
+    }
+    p50Calls += 1
+    if (p50Calls === 1) {
+      await route.fulfill({ status: 500, json: { error: 'tree page down' } })
+      return
+    }
+    secondStarted()
+    await secondGate
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        entries: BIG_DIRECTORY_ENTRIES.slice(50),
+        complete: true,
+        next_cursor: null,
+      },
+    })
+  })
+  await page.goto('./?dir=big')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  await page.locator('.dir-more').click()
+  await expect(page.locator('.dir-more')).toHaveText('Retry load more')
+  await expect(page.locator('.dir-more-error')).toContainText('tree page down')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  expect(p50Calls).toBe(1)
+
+  // Programmatic double activation while the retry is in flight must issue
+  // only one request; the button is disabled synchronously.
+  await page.locator('.dir-more').evaluate((el: HTMLButtonElement) => {
+    el.click()
+    el.click()
+  })
+  await started
+  await expect(page.locator('.dir-more')).toBeDisabled()
+  await expect(page.locator('.dir-more')).toHaveText('Loading…')
+  expect(p50Calls).toBe(2)
+  releaseSecond()
+  await expect(page.locator('.dir-row')).toHaveCount(120)
+  await expect(page.locator('.dir-more')).toHaveCount(0)
+  expect(p50Calls).toBe(2)
+})
+
+test('a late directory page after switching directories cannot contaminate the new view', async ({ page }) => {
+  await installMocks(page)
+  let releaseOld!: () => void
+  let oldStarted!: () => void
+  const oldGate = new Promise<void>((resolve) => {
+    releaseOld = resolve
+  })
+  const started = new Promise<void>((resolve) => {
+    oldStarted = resolve
+  })
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = url.searchParams.get('path') ?? ''
+    if (path === 'first') {
+      if (url.searchParams.get('cursor') === null) {
+        await route.fulfill({
+          json: {
+            snapshot_id: SNAPSHOT,
+            entries: BIG_DIRECTORY_ENTRIES.slice(0, 50).map((entry, i) => ({
+              ...entry,
+              path: `first/item_${i}`,
+            })),
+            complete: false,
+            next_cursor: 'p50',
+          },
+        })
+      } else {
+        oldStarted()
+        await oldGate
+        await route.fulfill({
+          json: {
+            snapshot_id: SNAPSHOT,
+            entries: [
+              { path: 'first/STALE_LATE', dir: true, lang: null },
+            ],
+            complete: true,
+            next_cursor: null,
+          },
+        })
+      }
+      return
+    }
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        entries: [
+          { path: 'second', dir: true, lang: null },
+          { path: 'README.md', dir: false, lang: 'markdown' },
+        ],
+        complete: true,
+        next_cursor: null,
+      },
+    })
+  })
+  await page.goto('./?dir=first')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  await page.locator('.dir-more').click()
+  await started
+  await page.locator('.dirbar .file-link', { hasText: 'Home' }).click()
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.dir-name', { hasText: 'second' })).toBeVisible()
+  releaseOld()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.dir-table')).not.toContainText('STALE_LATE')
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('')
+})
+
+test('a directory cursor 409 does not append entries across snapshots', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('cursor') === null) {
+      await route.fulfill({ json: bigDirectoryPage(url) })
+      return
+    }
+    await route.fulfill({
+      status: 409,
+      json: {
+        error: 'tree cursor represents snapshot fixture-snapshot-1 but loaded snapshot is new-snapshot',
+        code: 'snapshot_mismatch',
+      },
+    })
+  })
+  await page.goto('./?dir=big')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  await page.locator('.dir-more').click()
+  await expect(page.locator('#stats')).toContainText('index snapshot changed')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  await expect(page.locator('.dir-more')).toBeDisabled()
+  await expect(page.locator('.dir-more')).toHaveText('Reload required')
+  await expect(page.locator('.dir-table')).not.toContainText('file_')
+})
+
+test('old backend without pagination capability keeps the legacy directory path', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/capabilities**', async (route) => {
+    await route.fulfill({ status: 404, json: { error: 'capabilities unavailable' } })
+  })
+  const treeRequests: URL[] = []
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    treeRequests.push(url)
+    const path = url.searchParams.get('path') ?? ''
+    const entries =
+      path === 'src'
+        ? [
+            { path: 'src/nested', dir: true, lang: null },
+            { path: 'src/systemcalls.c', dir: false, lang: 'c', size: 120, mtime: 1764575351000 },
+          ]
+        : [{ path: 'src', dir: true, lang: null }]
+    await route.fulfill({ json: { snapshot_id: SNAPSHOT, entries } })
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.dir-more')).toHaveCount(0)
+  const dirRequests = treeRequests.filter(
+    (url) => url.searchParams.get('path') === 'src',
+  )
+  expect(dirRequests).toHaveLength(1)
+  expect(dirRequests[0].searchParams.get('limit')).toBeNull()
+  expect(dirRequests[0].searchParams.get('cursor')).toBeNull()
+  expect(treeRequests.every((url) => url.searchParams.get('limit') === null)).toBe(true)
+  await page.locator('.dir-row', { hasText: 'systemcalls.c' }).click()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
 })
 
 test('a slow load-more from A cannot block or contaminate B', async ({ page }) => {

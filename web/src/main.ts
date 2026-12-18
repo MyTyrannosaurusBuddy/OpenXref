@@ -205,6 +205,17 @@ interface TreeEntry {
   size?: number | null
   mtime?: number | null
 }
+interface TreeResponse {
+  snapshot_id?: string
+  entries: TreeEntry[]
+  complete?: boolean
+  next_cursor?: string | null
+}
+interface CapabilitiesResponse {
+  snapshot_id?: string
+  limits?: { tree_page_size_max?: number }
+  features?: { tree_direct_children_pagination?: boolean }
+}
 interface FileSymbol {
   symbol_id: number
   name: string
@@ -528,6 +539,27 @@ if (xrefResizerEl) {
 
 let snapshotId = ''
 let currentPath: string | null = null
+/** Directory page size when the backend advertises #38 pagination. */
+const DIRECTORY_PAGE_SIZE = 50
+let directoryPaginationAvailable = false
+let directoryPageSizeMax = DIRECTORY_PAGE_SIZE
+
+async function loadDirectoryPaginationCapability() {
+  directoryPaginationAvailable = false
+  directoryPageSizeMax = DIRECTORY_PAGE_SIZE
+  try {
+    const caps = await api<CapabilitiesResponse>('/api/v1/capabilities')
+    if (caps.features?.tree_direct_children_pagination === true) {
+      directoryPaginationAvailable = true
+      const max = caps.limits?.tree_page_size_max
+      if (typeof max === 'number' && Number.isFinite(max) && max >= 1) {
+        directoryPageSizeMax = Math.max(1, Math.min(DIRECTORY_PAGE_SIZE, Math.floor(max)))
+      }
+    }
+  } catch {
+    // Older backend without capabilities/pagination: retain the legacy path.
+  }
+}
 /** Absolute source line (0-based) of the first line in the editor. */
 let currentStartLine = 0
 let currentTotalLines = 0
@@ -1184,6 +1216,7 @@ async function showDirectory(path: string, record = true) {
     return
   }
   const epoch = ++viewEpoch
+  const viewSnapshot = snapshotId
   ++detailEpoch
   currentPath = null
   clearXref()
@@ -1191,37 +1224,119 @@ async function showDirectory(path: string, record = true) {
   show('results')
   if (record) recordState({ dir: path }, 'push')
   resultsEl.replaceChildren(el('div', 'loading', 'Loading directory…'))
+  const paginate = directoryPaginationAvailable
+  const pageSize = Math.max(1, Math.min(DIRECTORY_PAGE_SIZE, directoryPageSizeMax))
+  const treeUrl = (limit?: number, cursor?: string): string => {
+    let url = `/api/v1/tree?path=${qs(path)}&depth=1`
+    if (limit !== undefined) url += `&limit=${limit}`
+    if (cursor) url += `&cursor=${qs(cursor)}`
+    return url
+  }
   try {
-    const res = await api<{ entries: TreeEntry[] }>(
-      `/api/v1/tree?path=${qs(path)}&depth=1`,
+    const res = await api<TreeResponse>(
+      paginate ? treeUrl(pageSize) : treeUrl(),
     )
-    if (epoch !== viewEpoch) return
+    if (epoch !== viewEpoch || snapshotId !== viewSnapshot) return
     resultsEl.replaceChildren()
     resultsEl.appendChild(directoryBar(path))
     const table = el('div', 'dir-table')
-    for (const entry of res.entries) {
-      const row = el('button', entry.dir ? 'dir-row dir-link' : 'dir-row file-link')
-      const name = el('span', 'dir-name', entry.path.split('/').pop() ?? entry.path)
-      const meta = el(
-        'span',
-        'dir-meta',
-        entry.dir
-          ? 'directory'
-          : `${entry.lang ?? 'file'} · ${formatBytes(entry.size)} · ${formatMtime(entry.mtime)}`,
-      )
-      row.append(name, meta)
-      row.onclick = () =>
-        entry.dir
-          ? void showDirectory(entry.path, true)
-          : void openFile(entry.path)
-      table.appendChild(row)
+    resultsEl.appendChild(table)
+    const appendEntries = (entries: TreeEntry[]) => {
+      for (const entry of entries) {
+        const row = el('button', entry.dir ? 'dir-row dir-link' : 'dir-row file-link')
+        const name = el('span', 'dir-name', entry.path.split('/').pop() ?? entry.path)
+        const meta = el(
+          'span',
+          'dir-meta',
+          entry.dir
+            ? 'directory'
+            : `${entry.lang ?? 'file'} · ${formatBytes(entry.size)} · ${formatMtime(entry.mtime)}`,
+        )
+        row.append(name, meta)
+        row.onclick = () => {
+          if (epoch !== viewEpoch) return
+          if (entry.dir) void showDirectory(entry.path, true)
+          else void openFile(entry.path)
+        }
+        table.appendChild(row)
+      }
     }
-    if (res.entries.length === 0) {
+    appendEntries(res.entries)
+    const initialNext =
+      typeof res.next_cursor === 'string' && res.next_cursor.length > 0
+        ? res.next_cursor
+        : null
+    let cursor: string | null =
+      paginate && res.complete === false && initialNext ? initialNext : null
+    let loadingMore = false
+    const moreError = el('div', 'error dir-more-error')
+    moreError.hidden = true
+    const moreButton = el('button', 'file-link dir-more', 'Load more')
+    moreButton.type = 'button'
+    const hasMore = cursor !== null
+    if (res.entries.length === 0 && !hasMore) {
       table.appendChild(el('div', 'loading', 'Empty directory.'))
     }
-    resultsEl.appendChild(table)
+    if (hasMore) {
+      resultsEl.appendChild(moreButton)
+      resultsEl.appendChild(moreError)
+    }
+    const loadMore = async () => {
+      if (!paginate || loadingMore || !cursor || epoch !== viewEpoch) return
+      const requestedCursor = cursor
+      loadingMore = true
+      moreButton.disabled = true
+      moreButton.textContent = 'Loading…'
+      moreError.hidden = true
+      moreError.textContent = ''
+      try {
+        const next = await api<TreeResponse>(treeUrl(pageSize, requestedCursor))
+        if (
+          epoch !== viewEpoch ||
+          snapshotId !== viewSnapshot ||
+          currentPath !== null
+        ) {
+          return
+        }
+        appendEntries(next.entries)
+        const nextCursor =
+          typeof next.next_cursor === 'string' && next.next_cursor.length > 0
+            ? next.next_cursor
+            : null
+        cursor =
+          paginate && next.complete === false && nextCursor ? nextCursor : null
+        loadingMore = false
+        if (cursor === null) {
+          moreButton.remove()
+          moreError.remove()
+        } else {
+          moreButton.disabled = false
+          moreButton.textContent = 'Load more'
+        }
+      } catch (e) {
+        if (
+          epoch !== viewEpoch ||
+          snapshotId !== viewSnapshot ||
+          currentPath !== null
+        ) {
+          return
+        }
+        loadingMore = false
+        if (isSnapshotError(e)) {
+          moreButton.disabled = true
+          moreButton.textContent = 'Reload required'
+          showSnapshotError(e)
+          return
+        }
+        moreButton.disabled = false
+        moreButton.textContent = 'Retry load more'
+        moreError.hidden = false
+        moreError.textContent = `Failed to load more: ${String(e)}`
+      }
+    }
+    moreButton.onclick = () => void loadMore()
   } catch (e) {
-    if (epoch !== viewEpoch) return
+    if (epoch !== viewEpoch || snapshotId !== viewSnapshot) return
     if (isSnapshotError(e)) {
       showSnapshotError(e)
       return
@@ -2402,6 +2517,7 @@ async function bootstrap() {
     return
   }
   snapshotId = stats.snapshot_id
+  await loadDirectoryPaginationCapability()
   let text = `${stats.indexed_files} files · ${stats.symbols} symbols · ${stats.refs} refs · ${stats.generation}`
   if (stats.coverage) {
     const covered = stats.coverage.by_origin

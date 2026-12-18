@@ -149,6 +149,22 @@ header {
   font-size: 11px;
 }
 
+.dir-more {
+  margin-top: 12px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.dir-more:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.dir-more-error {
+  margin-top: 6px;
+}
+
 .filebar-meta {
   color: var(--muted);
   margin-left: 4px;

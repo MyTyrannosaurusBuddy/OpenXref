@@ -26,6 +26,7 @@ Coverage:
 - keyboard empty results, changed-query stale-result rejection, IME/editor key isolation
 - keyboard Enter result focus handoff into the read-only CodeMirror viewer, visible editor outline and editor key navigation
 - mouse/failed/pending-open focus ownership, slow keyboard A/B race winner focus, browser Back and explicit `Search all occurrences` query/focus restoration (including slow restore focus guard)
+- directory page opt-in #38 pagination: first bounded page, keyboard/click cursor continuation, stale page ignored after directory switch, 409 snapshot conflict does not mix rows, duplicate-submit guard and failed-page retry, legacy backend fallback without capabilities
 
 The tests are written against commit `1f2e0be` and the test harness at the commit
 that adds this file. Report the actual commit with:
