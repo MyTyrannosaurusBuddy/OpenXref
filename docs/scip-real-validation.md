@@ -240,6 +240,53 @@ scip-java/Java/Kotlin、宏展开后的类型语义、生成源码、external sy
   fixture 不同 stage 路径的 SCIP 元数据路径字节不同，语义一致但 artifact 哈希
   不要求逐字节重现。
 
+## 真实 scip-clang 生成头文件验证（2026-12-18）
+
+新增固定 fixture `tools/scip-fixture-generated/`：单个 C++20 TU `src/main.cpp`
+include 一个由 `gen_header.py` 确定性生成的头文件；两份固定输入
+`inputs/v1.json` / `inputs/v2.json` 生成内容不同的 header（v1 187 bytes、
+v2 215 bytes，`generated_value` 定义行从 `5:12` 移到 `6:12`，
+`GENERATED_VERSION` 宏从 `4:9` 移到 `5:9`）。真实 producer 为
+`scip-clang 0.4.3`（LLVM `2078da43…`，binary sha256 `53921e32…`）+
+`clang++ 18.1.3`，在 stage `/home/wxj/scip-generated-stage2` 分别运行两次，
+提交的是原始 SCIP 产物与 BLAKE3 source manifest（未手工构造 SCIP）；完整
+哈希、命令与限制见 `tools/scip-fixture-generated/README.md`：
+
+- `index-v1.scip` 1104 bytes sha256 `1ef559d0…`，manifest 817 bytes sha256
+  `b4b522ef…`；`index-v2.scip` 1104 bytes sha256 `4ee1ac4d…`，manifest
+  817 bytes sha256 `8e988705…`；`compile_commands.v1/v2.json` sha256
+  `ee2acb04…` / `7da05535…`，生成器/输入/header SHA-256 与生成命令、
+  producer/clang 版本一起记入 `build_inputs`。
+- `python3 tools/scip-fixture-generated/verify-committed.py` 独立两次调用
+  generator，要求输出与 committed header 快照逐字节一致、v1/v2 不同且
+  固定哈希全部匹配（不依赖 `scip-clang`/`blake3`）。
+- `crates/xref-index/tests/scip_generated_header.rs`（2 tests）只将 fixture
+  两份源文件 staged 到临时目录并仅重写 SCIP metadata `project_root`；
+  v1/v2 source manifest 的文档 BLAKE3 与 staged 字节匹配，严格导入各
+  `documents 2 / covered 2 / matched 2 / mismatched 0 / unverified 0`、
+  `exact_documents 2`、`external 0`。显式 origin 下：
+  - `src/main.cpp:4:10` `generated_value` → SCIP method exact，v1 定义
+    `include/generated_config.h:5:12`、v2 `6:12`，refs 均为
+    `src/main.cpp:4:10`；
+  - `src/main.cpp:4:30` `GENERATED_VERSION` → SCIP macro exact，v1 定义
+    `include/generated_config.h:4:9`、v2 `5:9`（raw symbol 内含对应行号），
+    refs 均为 `src/main.cpp:4:30`。
+- 变更契约：切到 v2 header 并重建 L1 后，旧 v1 artifact 严格导入按既有
+  contract 拒绝（`source manifest fingerprint mismatch for
+  include/generated_config.h`），`CURRENT`/generation 集合不变且不发布半成品；
+  非 strict 导入明确降级为 `matched 1`（未变的 `src/main.cpp`）、
+  `mismatched 1`（变更的 generated header）、`covered 1`、
+  `exact_documents 1`，被跳过的 header 没有 `document_coverage` 或 SCIP
+  location；重新生成的 v2 artifact 严格导入后恢复 2/2 exact 与 v2 golden。
+  旧 v1 imported generation 的 SQLite blake3 全程不变，
+  `Searcher::open_generation` 仍能读回旧 v1 header 字节以及 `5:12`/`4:9`
+  的旧 SCIP 命中/引用。
+- 限制：固定单个 TU/header、固定 Linux/WSL2 producer/compiler，未在
+  Windows/macOS 实跑 producer（只有 committed artifact 跨平台回放）；
+  精确 stage 路径影响路径相关字节与哈希，语义/golden 行不变。不覆盖
+  AOSP/Soong、任意代码生成器、多架构/多上下文、external/relationship 或
+  动态分派；generated header fixture 不扩展为通用 build 系统适配。
+
 ## 真实 scip-java Java 验证（2026-12-16，2026-12-17 扩展关系证据）
 
 固定 fixture `tools/scip-fixture-java/` 现有 8 个 Java 文档，覆盖 package/class、
@@ -515,7 +562,9 @@ context、AOSP 规模。
 ## 仍未验证
 
 - 多配置/架构、真实大型仓库未验证；Kotlin 仅直接 standalone classpath。
-- C++ fixture 是单包 4 文档；未覆盖生成源码、external symbols、多 architecture。
+- C++ 基础 fixture 是单包 4 文档；生成头文件仅有单 TU 小 fixture（固定
+  producer/compiler、跨平台只回放 committed artifact）；未覆盖 Soong/任意
+  代码生成、external symbols、多 architecture 或多编译上下文。
 - Java fixture 为 5 文档直接 javac 构建；未覆盖 Maven/Gradle 自动探测、多模块 classpath。
 - 多编译上下文、真实大型仓库未验证。
 - 以上结论不扩展到 AOSP 规模。

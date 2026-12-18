@@ -85,6 +85,9 @@ jobs:
       - name: Verify committed scip-kotlin fixture cleanup on failure
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-kotlin/test-verify-cleanup.sh
+      - name: Verify committed generated-header scip-clang fixture
+        shell: bash
+        run: python3 tools/scip-fixture-generated/verify-committed.py
       - name: Benchmark harness tests and 50-file smoke
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_scale.py -v

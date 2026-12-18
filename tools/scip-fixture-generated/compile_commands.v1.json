@@ -1,0 +1,8 @@
+[
+  {
+    "directory": "/home/wxj/scip-generated-stage2",
+    "file": "/home/wxj/scip-generated-stage2/src/main.cpp",
+    "output": "/home/wxj/scip-generated-stage2/.build/main-v1.o",
+    "command": "clang++ -std=c++20 -I/home/wxj/scip-generated-stage2/include -c /home/wxj/scip-generated-stage2/src/main.cpp -o /home/wxj/scip-generated-stage2/.build/main-v1.o"
+  }
+]
