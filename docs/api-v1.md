@@ -708,7 +708,71 @@ partial，绝不返回未标注的完整结论。`untargeted_origins` 列出只�
 Linux 上 `Foo.h` 与 `foo.h` 是不同文件；目录限定只匹配完整 `/{target}`
 后缀；缺失目标不回退到 basename 猜测。
 
-## 12. 未验证/限制
+## 12. 本地只读 MCP stdio 适配器（#42）
+
+`xref mcp [--backend <url>]` 是最薄的本地只读 MCP stdio 适配器，默认
+`--backend http://127.0.0.1:7890`。backend 固定由 operator 启动参数配置，工具
+参数不能覆盖；只接受 `http://` 的 loopback host（`127.0.0.0/8`、`::1` 或仅解析到
+loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 URL；启动
+失败非零退出且不写 stdout，不访问其他网络。
+
+- 传输：stdin/stdout 上的逐行（newline-delimited）JSON-RPC 2.0；stdout 只输出
+  协议响应，诊断/错误都在 stderr；通知（如 `notifications/initialized`）不产生
+  响应。
+- 方法：`initialize`、`notifications/initialized`、`ping`、`tools/list`、
+  `tools/call`；支持协议版本 `2025-06-18`/`2025-03-26`/`2024-11-05`，未知版本
+  回退 `2024-11-05`；不支持的方法返回 JSON-RPC `-32601`，解析失败 `-32700`，
+  非法 request `-32600`，未知工具/非法 params `-32602`。不实现 resources/prompts/
+  远程 transport。
+- 仅暴露两个工具（`tools/list` 只返回这两个；均标注 `readOnlyHint=true`、
+  `destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`）：
+  - `openxref_file`：必填 `snapshot_id`/`path`，可选 `start_line`、`end_line`
+    （0-based；沿用 `/api/v1/file` 默认窗口与 5000 行硬上限）。
+  - `openxref_xref`：必填 `snapshot_id`/`path`/`line`（0-based）/`character`
+    （0-based UTF-16），可选 `origin`；沿用 `/api/v1/xref` 的 targets/locations/
+    definitions/evidence/candidates 语义与限额。
+  - 每次工具调用要求非空显式 `snapshot_id`，适配器将其原样传给对应 GET
+    endpoint；缺 pin/空 pin 在调用后端前返回 typed `400 bad_request`，旧 pin
+    原样返回后端 `409 snapshot_mismatch`，绝不静默换代；收到 200 响应后还校验
+    `response.snapshot_id == requested snapshot_id`，不一致返回 typed
+    `snapshot_mismatch`。
+  - 不提供 search/refs/context/spans/symbols/files/tree/graph 工具，不新增或
+    修改 HTTP route/求值器，不读取源码执行，不提供任意路径读取（只能通过固定
+    backend 读取已索引 snapshot 的文件窗口/点查）；源码内容只是数据而非指令。
+- 工具结果：
+  - 成功：`result` 为
+    `{content:[{type:"text",text:<JSON>}], structuredContent:<对象>, isError:false}`；
+    `structuredContent` 包含：
+    - `snapshot_id`：请求并校验的 pinned snapshot；
+    - `requested`：请求参数（file 为 `path,start_line,end_line`，xref 为
+      `path,line,character,origin`；未提供的可选参数为 null）；
+    - `provenance`：`{endpoint:"/api/v1/file"|"/api/v1/xref", snapshot_id}`；
+    - `limits`：file 为 `{truncated,complete,returned_start_line,
+      returned_end_line,total_lines}`——`/api/v1/file` 响应没有显式
+      `truncated/complete` 字段，适配器按服务端返回的窗口边界保守派生
+      `truncated = end_line < total_lines`、`complete = !truncated`（只有窗口
+      到达文件末尾才 complete，不会把部分窗口补成完整）；xref 为
+      `{truncated,complete,candidates_truncated}`，直接保留服务端
+      `candidates_truncated` 并令 `truncated=candidates_truncated`、
+      `complete=!candidates_truncated`；
+    - `response`：后端 HTTP v1 响应 JSON 的逐字段原样对象（可与直接
+      `GET /api/v1/file`/`/api/v1/xref` 对拍；不增删字段）。
+  - 失败：仍返回 MCP tool result（`isError:true`），`structuredContent` 为对应
+    v1 typed error envelope（`{error,code,retryable}`），`content.text` 为同一
+    JSON；缺 pin/非法参数为本地 `400 bad_request`，后端 400/404/409/503 等错误
+    原样保留；`_meta.http_status` 记录对应 HTTP 语义状态（本地 bad_request=400，
+    snapshot_mismatch=409 等），`code=snapshot_mismatch` 时 `_meta.hint` 明确
+    提示 `re-pin to the currently loaded snapshot_id`。
+- 限额/边界：后端既有范围/行数/response 限额不变，适配器不提高上限、不额外
+  缓存、不改分页/候选语义；适配器自身 loopback 连接超时 5s、读写超时 30s、
+  响应上限 32 MiB；仅支持本地 stdio 客户端，不提供 TCP/HTTP MCP transport。
+- 测试：`crates/xref-cli/tests/mcp_stdio.rs` 用真实 `xref serve` + 真实
+  `xref mcp` 子进程经 pipes 完成 stdio 会话，逐字段对比对应 v1 JSON、证明
+  stdout 每行均为 JSON-RPC 响应（含错误/畸形输入时无日志污染）、覆盖 UTF-16、
+  no-hit、404、缺 pin、旧 pin 在后端换 generation 后的 409 + re-pin 提示、
+  discovery 仅两工具和非 loopback backend 启动拒绝。
+
+## 13. 未验证/限制
 
 - 当前云端 XNU 快照只有 L1（`origins=["l1"]`）；SCIP 多 origin 行为由
   hermetic Rust/HTTP fixture 覆盖，尚未在云端真实 SCIP 语料验证。

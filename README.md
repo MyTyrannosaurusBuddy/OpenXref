@@ -73,6 +73,10 @@ xref xref src/util.c --json --snapshot gen-... \
 xref serve -i .xref --static-dir web/dist --port 7890
 # Read-only explicit retained generation (never modifies CURRENT)
 xref serve -i .xref --snapshot gen-... --port 7891
+
+# Local read-only MCP stdio adapter over the loopback backend (file + point xref)
+# stdout carries JSON-RPC only; every read requires an explicit snapshot_id.
+xref mcp --backend http://127.0.0.1:7890
 ```
 
 `--snapshot` rejects a different CURRENT. `--offset` is JSON-only and requires

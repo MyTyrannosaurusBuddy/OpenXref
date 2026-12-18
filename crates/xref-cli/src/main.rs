@@ -10,6 +10,8 @@ use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::Searcher;
 use xref_search::parse_query;
 
+mod mcp;
+
 /// Refs must use the explicit primary identity. Ambiguous views have no
 /// single primary and therefore no reference list.
 fn refs_symbol_id(x: &xref_index::store::XrefResult) -> Option<i64> {
@@ -168,6 +170,12 @@ enum Cmd {
         /// Repeatable; omitted means CORS is disabled.
         #[arg(long = "cors-origin")]
         cors_origin: Vec<String>,
+    },
+    /// Run the minimal read-only MCP stdio adapter over a fixed loopback backend.
+    Mcp {
+        /// Operator-configured loopback backend URL (http:// only, no path).
+        #[arg(long, default_value = "http://127.0.0.1:7890")]
+        backend: String,
     },
 }
 
@@ -567,6 +575,9 @@ fn main() -> Result<()> {
                 snapshot,
                 cors_origins: cors_origin,
             })?;
+        }
+        Cmd::Mcp { backend } => {
+            mcp::serve_stdio(&backend)?;
         }
     }
     Ok(())
