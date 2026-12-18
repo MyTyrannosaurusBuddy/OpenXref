@@ -203,6 +203,43 @@ the SCIP index was built from different bytes
 scip-java/Java/Kotlin、宏展开后的类型语义、生成源码、external symbols 和
 多 architecture；这些仍是后续切片。
 
+## 真实 scip-clang 双编译配置验证（2026-12-18）
+
+新增固定双配置 fixture `tools/scip-fixture-cpp-dual/`：同一份 `include/dual.hpp`、
+`src/impl.cpp`、`src/entry.cpp` 在 `-DUSE_ALPHA` 与 `-DUSE_BETA` 两个真实
+`compile_commands` 下编译；同一调用位置 `src/entry.cpp:3:22` 的 `choose(1)`
+分别解析到 `choose(int)` 与 `choose(long)` 两个不同定义，实际由固定版本
+`scip-clang 0.4.3`（LLVM `2078da43…`）+ `clang++ 18.1.3` 生成两份真实 SCIP
+产物（未手工构造 SCIP）。命令与完整指纹见
+`tools/scip-fixture-cpp-dual/README.md`：
+
+- `index-alpha.scip` 1214 bytes sha256
+  `bdd06245c745a5d4b39eb71f5644a91f3fddc08bce5f49a4d3317477e240f2d7`；
+  manifest sha256 `bb11d584…`；`index-beta.scip` 1212 bytes sha256
+  `ff7e9db7…`；manifest sha256 `94de8a8c…`；compile_commands alpha/beta
+  sha256 `667eb5cf…` / `e23fd513…`；三份源文件 BLAKE3 写入两份 manifest，
+  `build_inputs` 记录 producer/clang 版本、compile_commands 哈希与 flags。
+- `crates/xref-index/tests/scip_dual_config.rs` 将 fixture 源文件 staged 到
+  临时目录（仅重写 SCIP metadata `project_root` 以跨平台复放 committed
+  artifact，不改 documents/occurrences/symbols），L1 基础索引后以严格
+  `--trusted-indexer --strict` 导入 A/B 两个 origin（各 3/3 covered/matched、
+  external 0），验证显式 origin 的 point 与 refs：
+  - alpha：point `entry.cpp:3:22` → `choose` method exact，raw symbol
+    `cxx . . $ choose(7864480464b09eea).`，definition `src/impl.cpp:4:5`；
+    refs 为 `include/dual.hpp:4:5` + `src/entry.cpp:3:22`，全部仅带 alpha
+    origin。
+  - beta：同调用位置 → `choose` method exact，raw symbol
+    `cxx . . $ choose(a9e4e82268fd7bfa).`，definition `src/impl.cpp:6:5`；
+    refs 为 `include/dual.hpp:6:5` + 同一 `src/entry.cpp:3:22`，全部仅带 beta
+    origin。
+- 替换 A：把真实 beta artifact 严格重导为 alpha origin 后，A 解析到
+  `impl.cpp:6:5`、旧 alpha location/refs 清除，B identity/refs 不变，A+B 保留
+  generation SQLite blake3 前后不变且重新打开仍 A→line4/B→line6。
+- 限制：固定 producer/compiler、两个 TU；依赖 compile_commands flags 的预处理
+  上下文，不覆盖 AOSP/Soong、多模块、generated symbols、ODR/动态分派或关系图；
+  fixture 不同 stage 路径的 SCIP 元数据路径字节不同，语义一致但 artifact 哈希
+  不要求逐字节重现。
+
 ## 真实 scip-java Java 验证（2026-12-16，2026-12-17 扩展关系证据）
 
 固定 fixture `tools/scip-fixture-java/` 现有 8 个 Java 文档，覆盖 package/class、

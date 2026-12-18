@@ -1,0 +1,14 @@
+[
+  {
+    "directory": "/home/wxj/scip-cpp-dual-stage",
+    "file": "/home/wxj/scip-cpp-dual-stage/src/impl.cpp",
+    "output": "/home/wxj/scip-cpp-dual-stage/.build/alpha/impl.o",
+    "command": "clang++ -std=c++20 -I/home/wxj/scip-cpp-dual-stage/include -DUSE_ALPHA -c /home/wxj/scip-cpp-dual-stage/src/impl.cpp -o /home/wxj/scip-cpp-dual-stage/.build/alpha/impl.o"
+  },
+  {
+    "directory": "/home/wxj/scip-cpp-dual-stage",
+    "file": "/home/wxj/scip-cpp-dual-stage/src/entry.cpp",
+    "output": "/home/wxj/scip-cpp-dual-stage/.build/alpha/entry.o",
+    "command": "clang++ -std=c++20 -I/home/wxj/scip-cpp-dual-stage/include -DUSE_ALPHA -c /home/wxj/scip-cpp-dual-stage/src/entry.cpp -o /home/wxj/scip-cpp-dual-stage/.build/alpha/entry.o"
+  }
+]
