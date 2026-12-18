@@ -29,9 +29,9 @@ python3 tools/bench-incremental-semantics.py \
 XREF_BIN=/path/to/xref python3 tools/test_bench_incremental_semantics.py -v
 ```
 
-默认成功后只保留 `manifest.json`/`results.json`；`--keep` 保留语料和两个索引目录，
-`--smoke` 跑完删除临时语料和索引。CI package job 使用构建出的 release binary 运行
-同一测试命令。
+默认成功后只保留 `manifest.json`、`results.json` 和 `serve-old.log`；`--keep` 额外
+保留语料和两个索引目录；`--smoke` 与默认一样在成功后清理语料和索引（用于 CI/临时
+运行）。CI package job 使用构建出的 release binary 运行同一测试命令。
 
 ## 固定 fixture 与 golden
 

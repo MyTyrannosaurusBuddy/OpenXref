@@ -1320,10 +1320,9 @@ def main() -> int:
     if results["status"] != "success":
         return 1
     if args.smoke or not args.keep:
-        if args.smoke:
-            shutil.rmtree(corpus, ignore_errors=True)
-            shutil.rmtree(index_inc, ignore_errors=True)
-            shutil.rmtree(index_clean, ignore_errors=True)
+        shutil.rmtree(corpus, ignore_errors=True)
+        shutil.rmtree(index_inc, ignore_errors=True)
+        shutil.rmtree(index_clean, ignore_errors=True)
     return 0
 
 
