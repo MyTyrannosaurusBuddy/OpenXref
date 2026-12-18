@@ -748,7 +748,7 @@ pub enum RelationshipQueryError {
     #[error("unknown symbol handle {symbol_id} in snapshot {snapshot_id:?}")]
     UnknownSymbol { snapshot_id: String, symbol_id: i64 },
     #[error(
-        "snapshot lacks required relationship origin index {index}; rebuild it with `xref index`"
+        "snapshot lacks required relationship origin index {index}; build a fresh index in a new output directory and re-import SCIP with the original origin(s)"
     )]
     MissingOriginIndex { index: &'static str },
     #[error(transparent)]
@@ -2194,7 +2194,8 @@ impl Store {
             if !self.has_index(index)? {
                 anyhow::bail!(
                     "snapshot lacks required relationship origin index {index}; \
-                     rebuild it with `xref index`"
+                     build a fresh index in a new output directory and re-import \
+                     SCIP with the original origin(s)"
                 );
             }
         }
@@ -10319,7 +10320,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            outgoing.contains("idx_relationships_source_origin") && outgoing.contains("rebuild"),
+            outgoing.contains("idx_relationships_source_origin")
+                && outgoing.contains("fresh index")
+                && outgoing.contains("re-import SCIP"),
             "{outgoing}"
         );
         let incoming = s
@@ -10327,7 +10330,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            incoming.contains("idx_relationships_target_origin") && incoming.contains("rebuild"),
+            incoming.contains("idx_relationships_target_origin")
+                && incoming.contains("fresh index")
+                && incoming.contains("re-import SCIP"),
             "{incoming}"
         );
         // The unfiltered path does not need the origin composite indexes.

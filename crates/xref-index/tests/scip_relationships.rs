@@ -2908,7 +2908,8 @@ fn old_format_22_snapshot_without_origin_indexes_fails_closed_for_explicit_origi
         ),
         "{outgoing:?}"
     );
-    assert!(outgoing.to_string().contains("rebuild"));
+    assert!(outgoing.to_string().contains("fresh index"));
+    assert!(outgoing.to_string().contains("re-import SCIP"));
     let incoming = s
         .relationships_one_hop(
             &gen,
