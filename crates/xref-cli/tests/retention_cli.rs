@@ -204,3 +204,25 @@ fn gc_plan_cli_fails_closed_without_plan_output() {
 
     assert_eq!(snapshot(idx.path()), before);
 }
+
+#[test]
+fn gc_plan_cli_fails_closed_on_hot_lock_journal_without_touching_files() {
+    let (_root, idx, _gen_a, _gen_b, _orphan) = fixture();
+    let journal = idx.path().join(".lock.sqlite-journal");
+    fs::write(&journal, b"pending-hot-journal").unwrap();
+    let before = snapshot(idx.path());
+    let idx_s = idx.path().to_str().unwrap();
+    let out = run(&["gc-plan", "-i", idx_s, "--json"]);
+    assert!(!out.status.success());
+    assert!(
+        out.stdout.is_empty(),
+        "hot journal fail-closed must not emit a plan: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("journal") || stderr.contains("recovery"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(snapshot(idx.path()), before);
+}

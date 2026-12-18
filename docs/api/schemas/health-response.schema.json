@@ -32,7 +32,7 @@
     "failed_checks": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 },
-      "description": "Empty when ready; otherwise snapshot_sqlite, content_pack:<id>, static:index.html, static:build-info.json, and/or connection_pool."
+      "description": "Empty when ready; otherwise stable names/prefixes: connection_pool is transient overload (back off/retry), while snapshot_sqlite, content_pack:<id>, static:index.html, static:build-info.json are persistent resource failures (alert/repair). Probes classify by exact value or prefix before ':', never free text."
     },
     "overloaded": {
       "type": "boolean",

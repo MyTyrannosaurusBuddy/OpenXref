@@ -112,9 +112,12 @@ packs remain reusable across that provenance-only generation.
    `index.sqlite`, content packs, configured `static-dir`
    `index.html`/`build-info.json`, and an idle pool connection; failures stay
    HTTP 200 with `status/readiness="degraded"`, `ready=false` and failed
-   check ids (`snapshot_sqlite`, `content_pack:<id>`,
-   `static:index.html`, `static:build-info.json`, `connection_pool`). Disk
-   checks are cached for 1 second; pool availability is live. Then check
+   check ids with stable prefixes (`snapshot_sqlite`, `content_pack:<id>`,
+   `static:index.html`, `static:build-info.json` are persistent resource
+   failures; `connection_pool` is transient and should be retried/backed off).
+   Readiness intentionally fails while the pool is exhausted; probes should use
+   `liveness` for restart decisions and not parse free-form text. Disk checks
+   are cached for 1 second; pool availability is live. Then check
    `/api/v1/capabilities` and a known file/xref query. Do not treat a SPA
    fallback HTML 200 as a health check.
 5. Keep the previous binary and generation until the new one has been checked.

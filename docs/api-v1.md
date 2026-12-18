@@ -71,9 +71,19 @@ occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过�
 仍为 `"ok"`。磁盘/文件检查结果按短 TTL（1 秒）缓存，避免高频探针反复 stat；
 连接池耗尽不缓存、立即反映，TTL 后磁盘状态变化也会反映。`overloaded` 按
 `active_jobs >= workers || available_workers == 0` 判断，消除 permit 已取走
-但 `active_jobs` 尚未自增的窗口。该端点仍是 liveness + 已加载 snapshot/
-静态目录可读性 + admission telemetry，不检查磁盘 CURRENT 是否推进、资源配额
-或所有 origin 是否完整。
+但 `active_jobs` 尚未自增的窗口。设计上有意让过载也表现为 `ready=false`
+（而非仅 `overloaded=true`）：上游探针用 `liveness` 决定是否重启，用
+`ready=false` 决定暂不服务；自动化探针必须按 `failed_checks` 的稳定命名前缀
+分类，不能解析自由文本：
+
+- 瞬时/可退避（过载）：精确值 `connection_pool` 表示无空闲连接，应退避重试/
+  限流，不应视为持久损坏；
+- 持久资源问题（摘流量/告警/修复文件）：`snapshot_sqlite`、
+  `content_pack:<id>`、`static:index.html`、`static:build-info.json`（按
+  `:` 或前缀匹配 `<category>:<detail>`）。
+
+该端点仍是 liveness + 已加载 snapshot/静态目录可读性 + admission telemetry，
+不检查磁盘 CURRENT 是否推进、资源配额或所有 origin 是否完整。
 
 `admission` 无查询文本、无路径、无 snapshot 内容，字段为 `AdmissionStats`：
 

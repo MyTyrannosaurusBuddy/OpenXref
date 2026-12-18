@@ -412,10 +412,13 @@ fn main() -> Result<()> {
             json,
         } => {
             // Compute everything before writing anything: on any fail-closed
-            // error stdout stays empty and the process exits non-zero.
-            let plan = xref_index::retention::diagnostic_plan(&index, &retain)?;
+            // error stdout stays empty and the process exits non-zero. Hold
+            // the final SHARED validation lock through output so a concurrent
+            // writer cannot publish between verification and printing.
+            let (plan, guard) = xref_index::retention::diagnostic_plan_guarded(&index, &retain)?;
             if json {
                 println!("{plan}");
+                drop(guard);
                 return Ok(());
             }
             let bool_field = |key: &str| plan[key].as_bool().unwrap_or(false);
@@ -509,6 +512,7 @@ fn main() -> Result<()> {
                     .unwrap_or("missing")
             );
             println!("note: {}", plan["note"].as_str().unwrap_or(""));
+            drop(guard);
         }
         Cmd::ImportScip {
             scip,

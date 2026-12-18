@@ -1,8 +1,9 @@
 # 保留代只读回收预演（#34 切片）
 
 `xref gc-plan` 是本地管理只读诊断命令，用于在删除任何保留 generation 前查看
-当前依赖闭包和盘占用估算。它**绝不删除或修改 CURRENT、文件、catalog 或任何
-generation/segment/content pack**，也不会产生可执行清理清单：当前没有活跃
+当前依赖闭包和盘占用估算。它的可验证保证是**不创建、不修改任何文件**
+（不删除/不改写 CURRENT、catalog、generation/segment/content pack，不创建
+`.lock.sqlite`，不回滚 journal），也不会产生可执行清理清单：当前没有活跃
 读者/租约信息，结果始终标记 `diagnostic_only=true`、`safe_to_delete=false`、
 `actionable_cleanup_list=false`，orphan 候选只表示“从 CURRENT 和显式 retained
 roots 不可达”，不能证明没有进程正在读取它们。
@@ -23,37 +24,53 @@ xref gc-plan -i /path/to/index            # 人读摘要
 
 ## 计算口径
 
-1. 校验索引未处于发布状态：`CURRENT.tmp` 存在，或 `.lock.sqlite` 被
-   builder/import 的 `BEGIN EXCLUSIVE` 占用时 fail closed。
+1. 入口短 probe 校验索引未处于发布状态：`CURRENT.tmp` 存在、`.lock.sqlite`
+   存在 pending journal（`.lock.sqlite-journal`），或 `.lock.sqlite` 被
+   builder/import 的 `BEGIN EXCLUSIVE` 占用时 fail closed。lock 文件只用
+   `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` 打开（**不用** `immutable=1`，
+   保持 SHARED 协调），从不写盘/回滚 journal；遇到 read-only rollback /
+   recovery 错误同样 fail closed。probe 后立即释放锁，后续扫描不持锁。
 2. 读取并校验 `CURRENT`，要求所有 generation 目录均含合法 `manifest.json` 与
    `index.sqlite`、generation 等于目录名、`format == INDEX_FORMAT (21)`、合法
    `segments`/`doc_states`/`content.packs`；引用文件缺失、重复 pack id、不安全
-   component、损坏 JSON 或缺失 generation 均 fail closed。
-3. 扫描完成后、返回计划前做发布并发一致性复验：若 `.lock.sqlite` 存在，先在
+   component、损坏 JSON 或缺失 generation 均 fail closed。整个 generation 扫描
+   与依赖闭包计算**不持任何 SQLite 锁**，并发 `xref index`/`import-scip` 可正常
+   取得写锁，不会因诊断被拒绝。
+3. 扫描完成后、返回计划前做短窗口发布一致性复验：若 `.lock.sqlite` 存在，在
    其上开启只读事务（`BEGIN` + 读 `sqlite_master`，持有 SHARED 锁，不写盘），
-   随后重新读取并逐字节/逐字段比较 `CURRENT`、generation 目录集合、每个
-   manifest 的原始字节哈希、盘占用字节与依赖边；同时检查 `CURRENT.tmp` 与
-   锁文件存在性未变化。正常 builder 若在扫描途中已持有 `BEGIN EXCLUSIVE`，
-   复验会因 BUSY/LOCKED 拒绝；若在复验期间尝试进入，会被 SHARED 锁挡住直到
-   诊断结束；未持锁的写者若改变任何索引状态同样 fail closed。若扫描开始时
-   没有 `.lock.sqlite`，诊断绝不创建它，途中出现锁文件或状态变化即拒绝。
-   任何复验失败都不产生部分 JSON（CLI stdout 为空、非零退出）。
-3. 保护闭包根为 `CURRENT` 加显式 `--retain` roots；沿每个受保护 generation 的
+   只比较必要指纹：`CURRENT` 原始字节、generation 目录集合、每个
+   `manifest.json` 原始哈希、`index.sqlite` 长度与每个跨/同代依赖文件长度；
+   同时检查 `CURRENT.tmp` 与锁文件存在性未变化（不在锁内解析 manifest JSON 或
+   做整代 WalkDir）。正常写者若在复验窗口已持有 `BEGIN EXCLUSIVE`，复验因
+   BUSY/LOCKED 拒绝；若在复验窗口尝试进入，会被 SHARED 锁挡住。CLI 使用
+   `diagnostic_plan_guarded` 并持有 SHARED 锁直到 stdout 打印完成，避免“复验
+   返回后、打印前写者发布”的 TOCTOU；任何失败都不产生部分 JSON（stdout 为空、
+   非零退出）。若扫描开始没有 `.lock.sqlite`，诊断绝不创建它，途中出现锁文件、
+   `CURRENT.tmp` 或指纹变化即拒绝（无锁文件时无法阻止未遵守锁协议的写者，属于
+   已声明边界）。
+4. 保护闭包根为 `CURRENT` 加显式 `--retain` roots；沿每个受保护 generation 的
    segments / content packs 传递跨代依赖（指向其他 generation 的 segment 文件或
    pack 文件），将目标 generation 加入保护集合并记录原因
    `segment_referenced_by:<src>` / `content_pack_referenced_by:<src>`。
    跨代依赖会继续递归；同 generation 自引用的本地文件随该 generation 自身保护。
 5. 所有不在保护闭包中的 generation 列为 `orphan_candidates`（附
-   `diagnostic_only=true`）；盘占用按 generation 目录内普通文件逻辑字节数求和，
-   报告 `total_generation_bytes`、`protected_bytes`、`orphan_candidate_bytes`。
+   `diagnostic_only=true`）；每个 orphan 的跨代引用列在候选的
+   `cross_generation_dependencies` 与顶层 `orphan_dependencies`（含
+   `source_generation`、`kind`、`target_generation`、`file`、`bytes`、
+   `target_is_protected`），即使目标受保护也可见。盘占用按 generation 目录内
+   普通文件逻辑字节数求和，报告 `total_generation_bytes`、`protected_bytes`、
+   `orphan_candidate_bytes`。
 
 机器 JSON 关键字段：`schema_version=1`、`kind=openxref-retained-gc-diagnostic`、
-`diagnostic_only`、`safe_to_delete`、`actionable_cleanup_list`、
-`blocked_reasons=["active_reader_information_unavailable"]`、
-`current_generation`、`retained_roots`、`protected_generations[]`
-（`generation/reasons/bytes`）、`dependencies.{segments,content_packs}[]`
-（`kind/generation/file/bytes/referenced_by`）、`orphan_candidates[]`、
-`disk_estimate`、`active_reader_information`、`note`。
+`diagnostic_only`、`safe_to_delete=false`、`actionable_cleanup_list=false`、
+`blocked_reasons`（按实际报告推导，非硬编码：始终有
+`active_reader_information_unavailable`；存在孤儿跨代引用时加
+`orphan_cross_generation_dependencies_present`；存在 orphan 候选时加
+`orphan_candidates_present`）、`current_generation`、`retained_roots`、
+`protected_generations[]`（`generation/reasons/bytes`）、
+`dependencies.{segments,content_packs}[]`（`kind/generation/file/bytes/referenced_by`）、
+`orphan_candidates[]`（含 `cross_generation_dependencies[]`）、
+`orphan_dependencies[]`、`disk_estimate`、`active_reader_information`、`note`。
 
 ## 测试与实测
 
@@ -69,14 +86,19 @@ xref gc-plan -i /path/to/index            # 人读摘要
     manifest format=999、损坏 JSON、缺失 manifest、缺失被引用 content pack、
     缺失被引用 segment、manifest generation mismatch、依赖 generation 不存在、
     非安全/不存在 retained root 均返回错误；`CURRENT` 未变化，恢复后可再次诊断。
-- `crates/xref-index/src/retention.rs` 内置 **6 个 deterministic 并发一致性测试**：
-  CURRENT 读完后的写者中途取得独占锁、扫描完成产出前写者取得独占锁均 fail
-  closed；CURRENT 变化 fail closed；扫描途中锁文件出现 fail closed 且无锁文件
-  时诊断不创建锁；manifest 状态变化 fail closed；SHARED 稳定视图会拒绝并发
-  builder 的 `BEGIN EXCLUSIVE`，释放后 writer 才能进入。
-- `crates/xref-cli/tests/retention_cli.rs` **2/2 通过**：真实 `xref gc-plan` CLI
-  的 `--json`/文本/`--retain` 输出与状态、fail-closed 时 stdout 为空且非零、索引
-  文件逐字节不变。
+- `crates/xref-index/src/retention.rs` 内置 **11 个 deterministic 并发一致性
+  测试（Unix 含 1 个只读权限目录/锁文件测试）**：CURRENT 读完后的写者中途取得
+  独占锁、扫描完成产出前写者取得独占锁均 fail closed；CURRENT 变化、真实
+  `xref index` 在扫描中完成发布均 fail closed；扫描途中锁文件出现 fail closed
+  且无锁文件时诊断不创建锁；manifest 状态变化 fail closed；扫描期间并发写者可
+  正常取得 EXCLUSIVE 锁（诊断不持锁）；SHARED 稳定视图与 `diagnostic_plan_guarded`
+  会拒绝并发 builder 的 `BEGIN EXCLUSIVE`，释放 guard 后 writer 才能进入；
+  `.lock.sqlite-journal` 存在时 fail closed 且原目录逐字节不变；Unix 下锁文件
+  0444 + 索引目录 0555 只读时诊断成功且不改任何字节。
+- `crates/xref-cli/tests/retention_cli.rs` **3/3 通过**：真实 `xref gc-plan` CLI
+  的 `--json`/文本/`--retain` 输出与状态、fail-closed（含 hot journal）时 stdout
+  为空且非零、索引文件（含 journal）逐字节不变；CLI 输出期间持有最终 SHARED
+  锁直到打印完成。
 
 ## 限制
 
@@ -87,3 +109,9 @@ xref gc-plan -i /path/to/index            # 人读摘要
 - 仅支持当前 `INDEX_FORMAT=21`；未知/未来 manifest 结构直接 fail closed。
 - 不验证 SQLite/segment 内部内容损坏的全部可能（只校验结构和引用文件存在），
   不替代加载器校验，也不改变其它 retained serving 行为。
+- 最终锁内指纹只比较 `CURRENT`、generation 集合、manifest 原始哈希、
+  `index.sqlite` 与依赖文件长度，不比较内容哈希；扫描开始时若没有
+  `.lock.sqlite`，诊断不会创建它，因此无法阻止一个完全不使用 builder lock
+  协议的外部写者在最终检查与输出之间修改非 CURRENT 文件。
+- 只读约束依赖 `SQLITE_OPEN_READ_ONLY`（不写盘）与 `NO_MUTEX`；遇到
+  `.lock.sqlite-journal` 或 read-only rollback 直接 fail closed，不尝试恢复。

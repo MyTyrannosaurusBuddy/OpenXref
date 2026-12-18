@@ -115,6 +115,12 @@ pool exhaustion is live. `admission` exposes process-local queue/execution
 counters (`queue_entries_total`, `available_permits`, `in_flight_now`,
 outcome counters) without request text or paths. Deploy checks should require
 HTTP 200 + `ready=true` + empty `failed_checks`, not merely HTTP 200.
+`failed_checks` prefixes are a contract for automated probes:
+`connection_pool` is transient overload (back off/rate-limit; `liveness` stays
+`ok` and should not trigger restart), while `snapshot_sqlite`,
+`content_pack:<id>`, `static:index.html` and `static:build-info.json` are
+persistent file/resource failures requiring repair or traffic removal.
+Future checks follow `<category>` or `<category>:<detail>` naming.
 
 ## Current xnu deployment
 

@@ -33,6 +33,7 @@ struct DependencyEdge {
 struct ParsedGeneration {
     bytes: u64,
     manifest_hash: String,
+    sqlite_len: u64,
     edges: Vec<DependencyEdge>,
 }
 
@@ -73,7 +74,7 @@ fn parse_generation(index_dir: &Path, generation: &str) -> Result<ParsedGenerati
         &generation_dir.join("manifest.json"),
         &format!("generation '{generation}' manifest"),
     )?;
-    require_file(
+    let sqlite_len = require_file(
         &generation_dir.join("index.sqlite"),
         &format!("generation '{generation}' index.sqlite"),
     )?;
@@ -206,6 +207,7 @@ fn parse_generation(index_dir: &Path, generation: &str) -> Result<ParsedGenerati
     Ok(ParsedGeneration {
         bytes: generation_bytes(&generation_dir, generation)?,
         manifest_hash,
+        sqlite_len,
         edges,
     })
 }
@@ -238,11 +240,58 @@ fn list_generation_names(index_dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+fn reject_hot_journal(index_dir: &Path) -> Result<()> {
+    let journal_path = index_dir.join(".lock.sqlite-journal");
+    if fs::symlink_metadata(&journal_path).is_ok() {
+        bail!(
+            "builder lock has a pending SQLite journal ({}); publication or recovery may be in progress; refusing to emit a diagnostic plan",
+            journal_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Open the existing builder lock file without write or create flags. This
+/// never rolls back a hot journal or modifies the lock database; SQLITE_OPEN_READ_ONLY
+/// (not immutable=1) still participates in SHARED/EXCLUSIVE lock coordination.
+fn open_lock_read_only(lock_path: &Path) -> Result<rusqlite::Connection> {
+    rusqlite::Connection::open_with_flags(
+        lock_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "unable to verify builder lock state in read-only mode {lock_path:?}: {error}"
+        )
+    })
+}
+
+fn lock_probe_failure(error: rusqlite::Error) -> anyhow::Error {
+    if lock_state_is_busy(&error) {
+        anyhow::anyhow!(
+            "index builder/import lock is held; publication may be in progress; refusing to emit a diagnostic plan"
+        )
+    } else if matches!(
+        &error,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if inner.code == rusqlite::ErrorCode::ReadOnly
+                || inner.code == rusqlite::ErrorCode::DatabaseCorrupt
+    ) {
+        anyhow::anyhow!(
+            "builder lock state requires recovery (read-only rollback/hot journal); refusing to emit a diagnostic plan: {error}"
+        )
+    } else {
+        anyhow::anyhow!("unable to verify builder lock state: {error}")
+    }
+}
+
 /// Holds a read-only SQLite transaction (SHARED lock) on an existing builder
 /// lock file while the final consistency validation runs. A concurrent
 /// builder/import using the normal `BEGIN EXCLUSIVE` protocol either already
 /// held the lock (our probe fails closed with BUSY/LOCKED) or is rejected by
-/// SQLite until this guard is dropped. It never writes or creates files.
+/// SQLite until this guard is dropped. It opens READ_ONLY and never writes,
+/// rolls back journals, or creates files.
+#[derive(Debug)]
 struct StableLockGuard {
     conn: Option<rusqlite::Connection>,
 }
@@ -261,6 +310,7 @@ fn acquire_stable_view(index_dir: &Path, initial_lock_existed: bool) -> Result<S
             "CURRENT.tmp exists; index publication may be in progress; refusing to emit a diagnostic plan"
         );
     }
+    reject_hot_journal(index_dir)?;
     let lock_path = index_dir.join(".lock.sqlite");
     let lock_exists_now = lock_path.exists();
     if lock_exists_now != initial_lock_existed {
@@ -271,13 +321,7 @@ fn acquire_stable_view(index_dir: &Path, initial_lock_existed: bool) -> Result<S
     if !lock_exists_now {
         return Ok(StableLockGuard { conn: None });
     }
-    let connection = rusqlite::Connection::open_with_flags(
-        &lock_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| {
-        anyhow::anyhow!("unable to verify builder lock state {lock_path:?}: {error}")
-    })?;
+    let connection = open_lock_read_only(&lock_path)?;
     connection
         .busy_timeout(Duration::ZERO)
         .context("set builder lock probe timeout")?;
@@ -292,20 +336,19 @@ fn acquire_stable_view(index_dir: &Path, initial_lock_existed: bool) -> Result<S
         Ok(()) => Ok(StableLockGuard {
             conn: Some(connection),
         }),
-        Err(error) if lock_state_is_busy(&error) => bail!(
-            "index builder/import lock is held; publication may be in progress; refusing to emit a diagnostic plan"
-        ),
-        Err(error) => bail!("unable to verify builder lock state: {error}"),
+        Err(error) => Err(lock_probe_failure(error)),
     }
 }
 
 /// Revalidate the on-disk state after scanning and before emitting the plan.
 /// A SHARED read transaction is taken first (when the lock file exists) so a
 /// writer that appeared after CURRENT was read is either already holding
-/// EXCLUSIVE (fail closed) or blocked until validation finishes. Re-reading
-/// CURRENT, the generation set, every manifest hash and every dependency /
-/// size catches writers that ran without respecting the lock. It never
-/// creates or modifies a lock file.
+/// EXCLUSIVE (fail closed) or blocked until validation and output finish.
+/// Under the lock only the necessary fingerprint checks run: CURRENT bytes,
+/// generation directory set, each manifest raw hash, index.sqlite length and
+/// referenced dependency file lengths. No manifest JSON parsing or WalkDir
+/// disk scan happens inside the lock window. When the lock file was absent at
+/// the start, it is never created; any lock/CURRENT.tmp appearance fails closed.
 fn verify_state_unchanged(
     index_dir: &Path,
     initial_current: &[u8],
@@ -327,18 +370,46 @@ fn verify_state_unchanged(
         let before = initial.get(name).ok_or_else(|| {
             anyhow::anyhow!("internal diagnostic state missing generation '{name}'")
         })?;
-        let now = parse_generation(index_dir, name)?;
-        if now.manifest_hash != before.manifest_hash
-            || now.bytes != before.bytes
-            || now.edges != before.edges
-        {
+        let gen_dir = index_dir.join("generations").join(name);
+        let manifest_path = gen_dir.join("manifest.json");
+        let manifest_bytes = fs::read(&manifest_path)
+            .with_context(|| format!("re-read generation '{name}' manifest"))?;
+        let manifest_hash = blake3::hash(&manifest_bytes).to_hex().to_string();
+        if manifest_hash != before.manifest_hash {
             bail!(
                 "generation '{name}' changed during diagnostic scan; refusing to emit a diagnostic plan"
             );
         }
+        let sqlite_len = require_file(
+            &gen_dir.join("index.sqlite"),
+            &format!("generation '{name}' index.sqlite"),
+        )?;
+        if sqlite_len != before.sqlite_len {
+            bail!(
+                "generation '{name}' changed during diagnostic scan; refusing to emit a diagnostic plan"
+            );
+        }
+        for edge in &before.edges {
+            let path = index_dir
+                .join("generations")
+                .join(&edge.target_generation)
+                .join(&edge.file);
+            let now = require_file(
+                &path,
+                &format!(
+                    "generation '{name}' dependency {}/{}",
+                    edge.target_generation, edge.file
+                ),
+            )?;
+            if now != edge.bytes {
+                bail!(
+                    "generation '{name}' dependency {}/{} changed during diagnostic scan; refusing to emit a diagnostic plan",
+                    edge.target_generation,
+                    edge.file
+                );
+            }
+        }
     }
-    // Final presence checks cover a lock/CURRENT.tmp appearing while the lock
-    // file was initially absent (when no SHARED lock could be taken).
     if index_dir.join("CURRENT.tmp").exists() {
         bail!(
             "CURRENT.tmp exists; index publication may be in progress; refusing to emit a diagnostic plan"
@@ -362,28 +433,23 @@ fn lock_state_is_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
-/// Read-only builder lock probe. Opening the existing lock file read-write
-/// without CREATE does not write its contents for the empty lock database;
-/// querying sqlite_master fails with BUSY/LOCKED while a builder/import holds
-/// `BEGIN EXCLUSIVE`, which is the fail-closed signal for an in-progress
-/// publication. The probe never creates, deletes, or rewrites files.
+/// Read-only builder lock probe. Opening the existing lock file READ_ONLY
+/// (never CREATE, never immutable=1) participates in SQLite SHARED/EXCLUSIVE
+/// coordination without writing or rolling back journals. A pending journal
+/// or SQLITE_READONLY/READONLY_ROLLBACK fail closed before any filesystem
+/// mutation could occur.
 fn check_not_publishing(index_dir: &Path) -> Result<()> {
     if index_dir.join("CURRENT.tmp").exists() {
         bail!(
             "CURRENT.tmp exists; index publication may be in progress; refusing to emit a diagnostic plan"
         );
     }
+    reject_hot_journal(index_dir)?;
     let lock_path = index_dir.join(".lock.sqlite");
     if !lock_path.exists() {
         return Ok(());
     }
-    let connection = rusqlite::Connection::open_with_flags(
-        &lock_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| {
-        anyhow::anyhow!("unable to verify builder lock state {lock_path:?}: {error}")
-    })?;
+    let connection = open_lock_read_only(&lock_path)?;
     connection
         .busy_timeout(Duration::ZERO)
         .context("set builder lock probe timeout")?;
@@ -391,11 +457,15 @@ fn check_not_publishing(index_dir: &Path) -> Result<()> {
         row.get::<_, i64>(0)
     }) {
         Ok(_) => Ok(()),
-        Err(error) if lock_state_is_busy(&error) => bail!(
-            "index builder/import lock is held; publication may be in progress; refusing to emit a diagnostic plan"
-        ),
-        Err(error) => bail!("unable to verify builder lock state: {error}"),
+        Err(error) => Err(lock_probe_failure(error)),
     }
+}
+
+/// Opaque guard that keeps the final SHARED validation lock alive while a
+/// CLI prints the already-validated plan. Drop it immediately after output so
+/// writers are blocked only for the short final-validation/output window.
+pub struct DiagnosticPlanGuard {
+    _lock: StableLockGuard,
 }
 
 /// Build a diagnostic-only retained-generation plan.
@@ -406,7 +476,17 @@ fn check_not_publishing(index_dir: &Path) -> Result<()> {
 /// marked diagnostic-only / not safe to delete because active reader
 /// information is unavailable.
 pub fn diagnostic_plan(index_dir: &Path, retained_roots: &[String]) -> Result<Value> {
-    diagnostic_plan_inner(index_dir, retained_roots, |_| {}, |_| {})
+    Ok(diagnostic_plan_guarded(index_dir, retained_roots)?.0)
+}
+
+/// Same as [`diagnostic_plan`], but returns an opaque guard that keeps the
+/// final SHARED validation lock until the caller drops it (after printing).
+pub fn diagnostic_plan_guarded(
+    index_dir: &Path,
+    retained_roots: &[String],
+) -> Result<(Value, DiagnosticPlanGuard)> {
+    let (plan, lock) = diagnostic_plan_inner(index_dir, retained_roots, |_| {}, |_| {})?;
+    Ok((plan, DiagnosticPlanGuard { _lock: lock }))
 }
 
 fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
@@ -414,7 +494,7 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
     retained_roots: &[String],
     after_current: F,
     before_output: G,
-) -> Result<Value> {
+) -> Result<(Value, StableLockGuard)> {
     if !index_dir.is_dir() {
         bail!("index directory does not exist: {}", index_dir.display());
     }
@@ -531,18 +611,55 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
         })
         .collect();
 
+    // Orphan generations' own outgoing cross-generation references are
+    // reported even though they do not enter the protected closure.
     let orphan_candidates: Vec<Value> = parsed
         .iter()
         .filter(|(generation, _)| !protected.contains_key(*generation))
         .map(|(generation, info)| {
+            let cross_generation_dependencies: Vec<Value> = info
+                .edges
+                .iter()
+                .filter(|edge| edge.target_generation != *generation)
+                .map(|edge| {
+                    json!({
+                        "kind": edge.kind,
+                        "target_generation": edge.target_generation,
+                        "file": edge.file,
+                        "bytes": edge.bytes,
+                        "target_is_protected": protected.contains_key(&edge.target_generation),
+                    })
+                })
+                .collect();
             json!({
                 "generation": generation,
                 "bytes": info.bytes,
                 "diagnostic_only": true,
                 "reason": "not_reachable_from_current_or_explicit_retained_roots",
+                "cross_generation_dependencies": cross_generation_dependencies,
             })
         })
         .collect();
+    let mut orphan_dependencies: Vec<Value> = Vec::new();
+    for (generation, info) in parsed
+        .iter()
+        .filter(|(generation, _)| !protected.contains_key(*generation))
+    {
+        for edge in info
+            .edges
+            .iter()
+            .filter(|edge| edge.target_generation != *generation)
+        {
+            orphan_dependencies.push(json!({
+                "source_generation": generation,
+                "kind": edge.kind,
+                "target_generation": edge.target_generation,
+                "file": edge.file,
+                "bytes": edge.bytes,
+                "target_is_protected": protected.contains_key(&edge.target_generation),
+            }));
+        }
+    }
 
     let mut content_packs = Vec::new();
     let mut segments = Vec::new();
@@ -572,14 +689,27 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
         .map(|(_, info)| info.bytes)
         .sum();
 
+    // Derived from the actual report rather than a hard-coded constant.
+    let active_reader_available = false;
+    let mut blocked_reasons: Vec<&str> = Vec::new();
+    if !active_reader_available {
+        blocked_reasons.push("active_reader_information_unavailable");
+    }
+    if !orphan_dependencies.is_empty() {
+        blocked_reasons.push("orphan_cross_generation_dependencies_present");
+    }
+    if !orphan_candidates.is_empty() {
+        blocked_reasons.push("orphan_candidates_present");
+    }
+
     let plan = json!({
         "schema_version": 1,
         "kind": "openxref-retained-gc-diagnostic",
         "diagnostic_only": true,
         "safe_to_delete": false,
         "actionable_cleanup_list": false,
-        "blocked_reasons": ["active_reader_information_unavailable"],
-        "note": "Diagnostic dependency closure and disk estimate only. This command never deletes or modifies CURRENT, files, catalogs, or generations. Orphan candidates are not a safe deletion list because active reader/lease information is unavailable.",
+        "blocked_reasons": blocked_reasons,
+        "note": "Diagnostic dependency closure and disk estimate only. This command does not create, delete, or modify CURRENT, files, catalogs, or generations; it opens the builder lock read-only and never rolls back journals. Orphan candidates are not a safe deletion list because active reader/lease information is unavailable.",
         "current_generation": current,
         "retained_roots": requested_roots.into_iter().collect::<Vec<_>>(),
         "protected_generations": protected_generations,
@@ -588,6 +718,7 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
             "segments": segments,
         },
         "orphan_candidates": orphan_candidates,
+        "orphan_dependencies": orphan_dependencies,
         "disk_estimate": {
             "bytes_kind": "logical_file_bytes_sum_of_generation_directories",
             "total_generation_bytes": total_generation_bytes,
@@ -596,20 +727,20 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
             "notes": "Logical file lengths only; excludes filesystem block allocation, sparse/link accounting nuances, and data outside generations/.",
         },
         "active_reader_information": {
-            "available": false,
+            "available": active_reader_available,
             "reason": "no active-reader/lease registry exists; this dry-run cannot prove that an orphan candidate is unused",
         },
     });
     // Deterministic seam: optionally mutate the index between scan and output.
     before_output(index_dir);
-    let _stable_view = verify_state_unchanged(
+    let stable_view = verify_state_unchanged(
         index_dir,
         &initial_current,
         initial_lock_existed,
         &names,
         &parsed,
     )?;
-    Ok(plan)
+    Ok((plan, stable_view))
 }
 
 #[cfg(test)]
@@ -769,5 +900,128 @@ mod tests {
         );
         let err = result.unwrap_err().to_string();
         assert!(err.contains("changed during diagnostic scan"), "{err}");
+    }
+
+    fn test_tree_snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(root: &Path, rel: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            let mut entries: Vec<_> = std::fs::read_dir(root.join(rel))
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let rel_path = rel.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    walk(root, &rel_path, out);
+                } else {
+                    out.insert(
+                        rel_path.to_string_lossy().replace('\\', "/"),
+                        std::fs::read(entry.path()).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, Path::new(""), &mut out);
+        out
+    }
+
+    #[test]
+    fn hot_journal_fails_closed_without_creating_or_modifying_files() {
+        let (_root, idx, _current) = fixture();
+        let journal_path = idx.path().join(".lock.sqlite-journal");
+        std::fs::write(&journal_path, b"pending-hot-journal").unwrap();
+        let before = test_tree_snapshot(idx.path());
+        let err = diagnostic_plan(idx.path(), &[]).unwrap_err().to_string();
+        assert!(
+            err.contains("journal") || err.contains("recovery"),
+            "hot journal must fail closed: {err}"
+        );
+        assert_eq!(test_tree_snapshot(idx.path()), before);
+        assert_eq!(
+            std::fs::read(&journal_path).unwrap(),
+            b"pending-hot-journal"
+        );
+        std::fs::remove_file(&journal_path).unwrap();
+        assert!(diagnostic_plan(idx.path(), &[]).is_ok());
+    }
+
+    #[test]
+    fn writer_can_acquire_lock_during_scan_when_final_window_is_quiescent() {
+        let (_root, idx, _current) = fixture();
+        let writer: std::sync::Mutex<Option<rusqlite::Connection>> = std::sync::Mutex::new(None);
+        let result = diagnostic_plan_inner(
+            idx.path(),
+            &[],
+            |dir| {
+                let conn = rusqlite::Connection::open(dir.join(".lock.sqlite")).unwrap();
+                conn.busy_timeout(Duration::ZERO).unwrap();
+                conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+                *writer.lock().unwrap() = Some(conn);
+            },
+            |_| {
+                if let Some(conn) = writer.lock().unwrap().take() {
+                    conn.execute_batch("ROLLBACK").unwrap();
+                }
+            },
+        );
+        assert!(
+            result.is_ok(),
+            "scan must not hold SHARED lock and reject a writer: {:?}",
+            result.err().map(|error| error.to_string())
+        );
+    }
+
+    #[test]
+    fn writer_completing_publication_during_scan_fails_closed() {
+        let (root, idx, _current) = fixture();
+        let result = diagnostic_plan_inner(
+            idx.path(),
+            &[],
+            |_| {
+                std::fs::write(root.path().join("a.c"), "int a(void) { return 99; }\n").unwrap();
+                build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+            },
+            |_| {},
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("CURRENT changed") || err.contains("generation set changed"),
+            "completed publish during scan must not yield a stale plan: {err}"
+        );
+        assert!(diagnostic_plan(idx.path(), &[]).is_ok());
+    }
+
+    #[test]
+    fn diagnostic_plan_guard_holds_shared_lock_until_dropped() {
+        let (_root, idx, _current) = fixture();
+        let (_plan, guard) = diagnostic_plan_guarded(idx.path(), &[]).unwrap();
+        let writer = rusqlite::Connection::open(idx.path().join(".lock.sqlite")).unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        let err = writer.execute_batch("BEGIN EXCLUSIVE").unwrap_err();
+        assert!(
+            lock_state_is_busy(&err),
+            "guard must keep final SHARED lock until output finishes: {err}"
+        );
+        drop(guard);
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_lock_file_and_directory_still_run_without_mutation() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, idx, _current) = fixture();
+        let lock_path = idx.path().join(".lock.sqlite");
+        let before = test_tree_snapshot(idx.path());
+        let original_dir = std::fs::metadata(idx.path()).unwrap().permissions();
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(idx.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = diagnostic_plan(idx.path(), &[]);
+        std::fs::set_permissions(idx.path(), original_dir).unwrap();
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(result.is_ok(), "{:?}", result.err().map(|e| e.to_string()));
+        assert_eq!(test_tree_snapshot(idx.path()), before);
     }
 }

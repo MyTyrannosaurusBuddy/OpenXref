@@ -136,7 +136,11 @@ fn diagnostic_plan_protects_shared_dependencies_and_never_modifies_files() {
     assert_eq!(plan["retained_roots"], serde_json::json!([]));
     assert_eq!(
         plan["blocked_reasons"],
-        serde_json::json!(["active_reader_information_unavailable"])
+        serde_json::json!([
+            "active_reader_information_unavailable",
+            "orphan_cross_generation_dependencies_present",
+            "orphan_candidates_present"
+        ])
     );
     assert_eq!(plan["active_reader_information"]["available"], false);
     assert!(plan["active_reader_information"]["reason"]
@@ -174,6 +178,25 @@ fn diagnostic_plan_protects_shared_dependencies_and_never_modifies_files() {
     assert_eq!(orphans[0]["generation"], orphan.as_str());
     assert_eq!(orphans[0]["diagnostic_only"], true);
     assert!(orphans[0]["bytes"].as_u64().unwrap() > 0);
+    let orphan_refs = orphans[0]["cross_generation_dependencies"]
+        .as_array()
+        .unwrap();
+    assert!(
+        orphan_refs.iter().all(|edge| {
+            edge["target_generation"] == gen_a.as_str()
+                && edge["target_is_protected"] == true
+                && edge["kind"].is_string()
+                && edge["file"].is_string()
+        }) && !orphan_refs.is_empty(),
+        "orphan outgoing cross-generation references must be visible: {orphan_refs:?}"
+    );
+    let orphan_dependencies = plan["orphan_dependencies"].as_array().unwrap();
+    assert!(!orphan_dependencies.is_empty());
+    assert!(orphan_dependencies.iter().any(|dep| {
+        dep["source_generation"] == orphan.as_str()
+            && dep["target_generation"] == gen_a.as_str()
+            && dep["target_is_protected"] == true
+    }));
     assert!(
         !protected_by_gen.contains_key(orphan.as_str()),
         "A must not be misclassified as an orphan"
@@ -221,6 +244,15 @@ fn diagnostic_plan_protects_shared_dependencies_and_never_modifies_files() {
         serde_json::json!(["explicit_retained_root"])
     );
     assert!(retained["orphan_candidates"].as_array().unwrap().is_empty());
+    assert!(retained["orphan_dependencies"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        retained["blocked_reasons"],
+        serde_json::json!(["active_reader_information_unavailable"]),
+        "blocked_reasons must be derived from the actual report state"
+    );
     assert_eq!(retained["safe_to_delete"], false);
 
     // Plan-only: every byte under the index directory, including CURRENT, is
