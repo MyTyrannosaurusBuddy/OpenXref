@@ -336,7 +336,9 @@ async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
 }
 
 let snapshotErrorShown = false
+let normalStatsText = ''
 function showPinnedSnapshotUnavailable(pinned: string, current: string) {
+  statsEl.textContent = `Pinned snapshot unavailable · server currently serves ${current}`
   currentPath = null
   clearXref()
   clearSpanDecorations()
@@ -359,6 +361,12 @@ function showPinnedSnapshotUnavailable(pinned: string, current: string) {
     ),
   )
   resultsEl.appendChild(box)
+}
+
+function restoreNormalStats() {
+  if (!snapshotErrorShown && normalStatsText) {
+    statsEl.textContent = normalStatsText
+  }
 }
 
 function showSnapshotError(error: unknown) {
@@ -944,6 +952,7 @@ async function runSearch(
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return
   }
+  restoreNormalStats()
   searchMode = mode
   searchModeEl.value = mode
   const epoch = ++viewEpoch
@@ -1435,6 +1444,7 @@ async function showDirectory(path: string, record = true) {
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return
   }
+  restoreNormalStats()
   const epoch = ++viewEpoch
   ++detailEpoch
   currentPath = null
@@ -2065,6 +2075,7 @@ async function openFile(
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return { status: 'failed' }
   }
+  restoreNormalStats()
   const epoch = ++viewEpoch
   const detail = ++detailEpoch
   // Old content may still be on screen until the new file arrives; it must
@@ -2778,6 +2789,14 @@ async function applyUrlState(
   ++detailEpoch
   const q = state.q?.trim() ?? ''
   searchInput.value = q
+  // History restoration must obey the same no-fallback contract as initial
+  // bootstrap: a pinned URL that does not match the loaded snapshot never
+  // opens the current version and never rewrites the URL.
+  if (state.snapshot && state.snapshot !== snapshotId) {
+    showPinnedSnapshotUnavailable(state.snapshot, snapshotId)
+    return
+  }
+  restoreNormalStats()
   if (state.path) {
     const line0 = state.line !== undefined ? state.line - 1 : undefined
     const char0 = state.char !== undefined ? state.char - 1 : undefined
@@ -2918,7 +2937,6 @@ async function bootstrap() {
   const initial = readUrlState()
   if (initial.snapshot && initial.snapshot !== stats.snapshot_id) {
     snapshotId = ''
-    statsEl.textContent = `Pinned snapshot unavailable · server currently serves ${stats.snapshot_id}`
     showPinnedSnapshotUnavailable(initial.snapshot, stats.snapshot_id)
     return
   }
@@ -2936,6 +2954,7 @@ async function bootstrap() {
   }
   statsEl.textContent = text
   statsEl.textContent += ` · build ${BUILD_LABEL}`
+  normalStatsText = statsEl.textContent
   try {
     await loadTree(treeEl, '')
   } catch (e) {

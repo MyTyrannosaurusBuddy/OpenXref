@@ -159,6 +159,8 @@ interface MockOptions {
   spansDelayMs?: number
   xrefDelayMs?: number | ((url: URL) => number)
   refsDelayMs?: number
+  /** Current backend snapshot id; read per request so a test can switch it. */
+  snapshotId?: () => string
 }
 
 type RefsFixture = {
@@ -175,14 +177,15 @@ async function installMocks(page: Page, options: MockOptions = {}) {
   await page.route('**/api/v1/**', async (route) => {
     const url = new URL(route.request().url())
     const p = url.pathname.replace(/^\/openxref/, '')
+    const snapshotNow = options.snapshotId?.() ?? SNAPSHOT
     const delay = async (ms: number) => {
       if (ms > 0) await new Promise((resolve) => setTimeout(resolve, ms))
     }
     if (p === '/api/v1/stats') {
       await route.fulfill({
         json: {
-          snapshot_id: SNAPSHOT,
-          generation: SNAPSHOT,
+          snapshot_id: snapshotNow,
+          generation: snapshotNow,
           files: 2,
           symbols: 3,
           refs: 2,
@@ -206,7 +209,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
                 : [hit('src/systemcalls.c', 3, 4, '    panic("x");')]
       await route.fulfill({
         json: {
-          snapshot_id: SNAPSHOT,
+          snapshot_id: snapshotNow,
           hits,
           next_offset: null,
           complete: true,
@@ -225,7 +228,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           ? options.fileSymbols(url)
           : options.fileSymbols
       if (custom) {
-        await route.fulfill({ json: { snapshot_id: SNAPSHOT, path, ...custom } })
+        await route.fulfill({ json: { snapshot_id: snapshotNow, path, ...custom } })
         return
       }
       const symbols =
@@ -270,7 +273,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             ]
           : []
       await route.fulfill({
-        json: { snapshot_id: SNAPSHOT, path, symbols, truncated: false },
+        json: { snapshot_id: snapshotNow, path, symbols, truncated: false },
       })
       return
     }
@@ -298,7 +301,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       const endLine = Math.min(requestedEnd, allLines.length)
       await route.fulfill({
         json: {
-          snapshot_id: SNAPSHOT,
+          snapshot_id: snapshotNow,
           path,
           lang: path.endsWith('.c') ? 'c' : null,
           encoding: 'utf-8-lossy',
@@ -314,7 +317,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       const name = url.searchParams.get('name') ?? ''
       await route.fulfill({
         json: {
-          snapshot_id: SNAPSHOT,
+          snapshot_id: snapshotNow,
           symbols: [
             {
               symbol_id: 1,
@@ -337,7 +340,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
     if (p === '/api/v1/files') {
       await route.fulfill({
         json: {
-          snapshot_id: SNAPSHOT,
+          snapshot_id: snapshotNow,
           files: [
             { path: 'src/systemcalls.c', lang: 'c', size: 120, mtime: 1 },
           ],
@@ -350,7 +353,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
     if (p === '/api/v1/capabilities') {
       await route.fulfill({
         json: {
-          snapshot_id: SNAPSHOT,
+          snapshot_id: snapshotNow,
           limits: { tree_page_size_max: 500 },
           features: { tree_direct_children_pagination: true },
         },
@@ -379,17 +382,17 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             : []
       if (url.searchParams.get('limit') !== null) {
         await route.fulfill({
-          json: { snapshot_id: SNAPSHOT, entries, complete: true, next_cursor: null },
+          json: { snapshot_id: snapshotNow, entries, complete: true, next_cursor: null },
         })
       } else {
-        await route.fulfill({ json: { snapshot_id: SNAPSHOT, entries } })
+        await route.fulfill({ json: { snapshot_id: snapshotNow, entries } })
       }
       return
     }
     if (p === '/api/v1/include') {
       await route.fulfill({
         json: {
-          snapshot_id: SNAPSHOT,
+          snapshot_id: snapshotNow,
           status: 'resolved',
           targets: [{ path: 'src/defs.c', line: 1, character: 1 }],
         },
@@ -405,7 +408,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           : requestedPath === 'src/systemcalls.c'
             ? options.spans ?? defaultSpans
             : {
-                snapshot_id: SNAPSHOT,
+                snapshot_id: snapshotNow,
                 path: requestedPath,
                 start_line: 0,
                 end_line: 0,
@@ -416,7 +419,12 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       const requestStart = Number(url.searchParams.get('start_line') ?? '0')
       const requestEnd = Number(url.searchParams.get('end_line') ?? String(requestStart))
       await route.fulfill({
-        json: { ...data, start_line: requestStart, end_line: requestEnd },
+        json: {
+          ...data,
+          snapshot_id: snapshotNow,
+          start_line: requestStart,
+          end_line: requestEnd,
+        },
       })
       return
     }
@@ -427,7 +435,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           : options.xrefDelayMs ?? 0
       await delay(delayMs)
       const data = typeof options.xref === 'function' ? options.xref(url) : options.xref ?? defaultXref
-      await route.fulfill({ json: data })
+      await route.fulfill({ json: { ...data, snapshot_id: snapshotNow } })
       return
     }
     if (p === '/api/v1/refs') {
@@ -450,7 +458,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       }
       await delay(options.refsDelayMs ?? 0)
       const data = typeof options.refs === 'function' ? options.refs(url) : options.refs ?? defaultRefs
-      await route.fulfill({ json: data })
+      await route.fulfill({ json: { ...data, snapshot_id: snapshotNow } })
       return
     }
     await route.fulfill({ status: 404, json: { error: `unmocked ${p}` } })
@@ -1343,6 +1351,73 @@ test('pinned permalink reports unavailable snapshot instead of opening current v
   await expect(page.locator('#stats')).toContainText('Pinned snapshot unavailable')
   expect(fileRequests).toHaveLength(0)
   expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe('old-snapshot-0')
+})
+
+test('history Back to a pinned URL after refresh never falls back to the new snapshot', async ({
+  page,
+}) => {
+  let backendSnapshot = 'review-A'
+  await installMocks(page, { snapshotId: () => backendSnapshot })
+  const fileRequests: string[] = []
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file?')) fileRequests.push(request.url())
+  })
+  const pinnedA = new URL('http://127.0.0.1:4173/openxref/')
+  pinnedA.searchParams.set('path', 'src/systemcalls.c')
+  pinnedA.searchParams.set('line', '4')
+  pinnedA.searchParams.set('snapshot_id', 'review-A')
+  await page.goto(pinnedA.toString())
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.cm-activeLineGutter').first()).toContainText('4')
+  expect(fileRequests.length).toBeGreaterThan(0)
+  expect(
+    fileRequests.every(
+      (request) => new URL(request).searchParams.get('snapshot_id') === 'review-A',
+    ),
+  ).toBe(true)
+
+  // A new search history entry is intentionally unpinned.
+  await page.locator('#search').fill('panic')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('q')).toBe('panic')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBeNull()
+
+  // The backend moves to review-B while the browser is reloaded on the search
+  // entry; history Back then restores the old review-A pinned URL.
+  backendSnapshot = 'review-B'
+  await page.reload()
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('#stats')).toContainText('review-B')
+  const fileRequestsBeforeBack = fileRequests.length
+  await page.goBack()
+
+  const unavailable = page.locator('.snapshot-unavailable')
+  await expect(unavailable).toBeVisible()
+  await expect(unavailable).toContainText('Pinned snapshot review-A is unavailable')
+  await expect(unavailable).toContainText('review-B')
+  await expect(unavailable).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('#stats')).toContainText('Pinned snapshot unavailable')
+  const backUrl = new URL(page.url())
+  expect(backUrl.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(backUrl.searchParams.get('line')).toBe('4')
+  expect(backUrl.searchParams.get('snapshot_id')).toBe('review-A')
+  await page.waitForTimeout(200)
+  expect(fileRequests.slice(fileRequestsBeforeBack)).toHaveLength(0)
+  expect(
+    fileRequests.some(
+      (request) => new URL(request).searchParams.get('snapshot_id') === 'review-B',
+    ),
+  ).toBe(false)
+
+  // Returning forward to the unpinned search history entry still works on B.
+  await page.goForward()
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('#stats')).toContainText('2 files')
+  await expect(page.locator('#stats')).not.toContainText('Pinned snapshot unavailable')
+  expect(new URL(page.url()).searchParams.get('q')).toBe('panic')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBeNull()
 })
 
 test('include paths are clickable navigation targets', async ({ page }) => {
