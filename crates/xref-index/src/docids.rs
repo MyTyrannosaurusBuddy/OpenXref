@@ -12,10 +12,106 @@
 //! `BEGIN IMMEDIATE`, so concurrent allocators serialize and a crash leaves
 //! either the whole allocation or nothing.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use thiserror::Error;
+
+const WAL_SWITCH_MAX_ATTEMPTS: u32 = 10;
+const WAL_SWITCH_BACKOFF_BASE_MS: u64 = 5;
+const WAL_SWITCH_BACKOFF_CAP_MS: u64 = 160;
+
+#[derive(Debug, Error)]
+pub enum DocIdOpenError {
+    #[error("create doc id store directory {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("open doc id store in {path}: {source}")]
+    Sqlite {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error("read SQLite journal_mode for {path}: {source}")]
+    JournalModeRead {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error("SQLite journal_mode for {path} remained {mode:?} after WAL switch")]
+    JournalModeNotWal { path: PathBuf, mode: String },
+    #[error("SQLite journal_mode=WAL for {path} failed after {attempts} attempts: {last_error}")]
+    JournalModeSwitch {
+        path: PathBuf,
+        attempts: u32,
+        last_error: String,
+    },
+}
+
+fn sqlite_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn ensure_wal_journal_mode(
+    conn: &Connection,
+    path: &Path,
+) -> std::result::Result<(), DocIdOpenError> {
+    let current: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .map_err(|source| DocIdOpenError::JournalModeRead {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if current.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+
+    let mut last_error = String::new();
+    for attempt in 0..WAL_SWITCH_MAX_ATTEMPTS {
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => {
+                return Err(DocIdOpenError::JournalModeNotWal {
+                    path: path.to_path_buf(),
+                    mode,
+                });
+            }
+            Err(source) if sqlite_busy(&source) => {
+                last_error = source.to_string();
+            }
+            Err(source) => {
+                return Err(DocIdOpenError::Sqlite {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        if attempt + 1 < WAL_SWITCH_MAX_ATTEMPTS {
+            let delay = WAL_SWITCH_BACKOFF_BASE_MS
+                .saturating_mul(1u64 << attempt.min(5))
+                .min(WAL_SWITCH_BACKOFF_CAP_MS);
+            thread::sleep(Duration::from_millis(delay));
+        }
+    }
+    Err(DocIdOpenError::JournalModeSwitch {
+        path: path.to_path_buf(),
+        attempts: WAL_SWITCH_MAX_ATTEMPTS,
+        last_error,
+    })
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS docids (
@@ -35,17 +131,36 @@ pub struct DocIdAllocator {
 
 impl DocIdAllocator {
     /// Open (or create) the allocator database under an index root.
-    pub fn open(index_root: &Path) -> Result<Self> {
-        std::fs::create_dir_all(index_root)?;
-        let conn = Connection::open(index_root.join("docids.sqlite"))
-            .with_context(|| format!("open doc id store in {}", index_root.display()))?;
+    ///
+    /// Concurrent opens of the same directory are safe: an already-WAL
+    /// database skips the journal-mode switch, and an in-progress switch is
+    /// retried a bounded number of times on SQLITE_BUSY before returning a
+    /// typed `DocIdOpenError::JournalModeSwitch` (never panicking).
+    pub fn open(index_root: &Path) -> std::result::Result<Self, DocIdOpenError> {
+        std::fs::create_dir_all(index_root).map_err(|source| DocIdOpenError::Io {
+            path: index_root.to_path_buf(),
+            source,
+        })?;
+        let db_path = index_root.join("docids.sqlite");
+        let conn = Connection::open(&db_path).map_err(|source| DocIdOpenError::Sqlite {
+            path: db_path.clone(),
+            source,
+        })?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=5000;
              PRAGMA synchronous=NORMAL;
-             PRAGMA foreign_keys=ON;
-             PRAGMA busy_timeout=5000;",
-        )?;
-        conn.execute_batch(SCHEMA)?;
+             PRAGMA foreign_keys=ON;",
+        )
+        .map_err(|source| DocIdOpenError::Sqlite {
+            path: db_path.clone(),
+            source,
+        })?;
+        ensure_wal_journal_mode(&conn, &db_path)?;
+        conn.execute_batch(SCHEMA)
+            .map_err(|source| DocIdOpenError::Sqlite {
+                path: db_path,
+                source,
+            })?;
         Ok(Self { conn })
     }
 
@@ -167,6 +282,40 @@ mod tests {
         let id = a.allocate("src/gone.c").unwrap();
         // The file disappears from the tree, but the mapping is retained.
         assert_eq!(a.allocate("src/gone.c").unwrap(), id);
+    }
+
+    #[test]
+    fn concurrent_open_on_fresh_directory_is_panic_free_and_succeeds() {
+        for round in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|t| {
+                    let path = dir.path().to_path_buf();
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                DocIdAllocator::open(&path).map(|_| ())
+                            }));
+                        assert!(
+                            outcome.is_ok(),
+                            "round {round} thread {t}: DocIdAllocator::open panicked"
+                        );
+                        let open_result = outcome.unwrap();
+                        assert!(
+                            open_result.is_ok(),
+                            "round {round} thread {t}: open returned typed error: {:?}",
+                            open_result.err()
+                        );
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        }
     }
 
     #[test]
