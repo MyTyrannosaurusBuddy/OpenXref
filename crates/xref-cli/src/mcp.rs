@@ -21,6 +21,11 @@ const MAX_BACKEND_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Fixed loopback backend configuration. The host is resolved once in
+/// `Backend::parse`; `addrs` contains only validated loopback `SocketAddr`s.
+/// Every request connects directly to these pinned addresses and never
+/// re-resolves the original host, so DNS rebinding cannot bypass the
+/// loopback-only check.
 #[derive(Debug, Clone)]
 struct Backend {
     authority: String,
