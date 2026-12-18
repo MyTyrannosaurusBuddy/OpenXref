@@ -19,7 +19,10 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
   证据**（见下）；未出现在结果中表示不匹配。不会伪造空文本命中或把过滤命中
   变成错误。
 - 错误：`UnsupportedVersion`、`EmptyTextPattern`、`InvalidPathPattern`、
-  `CorpusFileLimit`、`CorpusByteLimit`、`FileTooLarge`、`DuplicatePath`。
+  `CorpusFileLimit`、`CorpusByteLimit`、`FileTooLarge`、`DuplicatePath`；
+  以及 AST 结构/遍历/规划的安全错误：`AstNodeLimit`、`AstHeightLimit`、
+  `AstValueByteLimit`、`UnknownFileId`、`AstInvariant`、
+  `CandidatePlanStorage`。所有错误均为 typed `EvalError`，不靠 panic/assert 兜底。
 
 ## 谓词与层次
 
@@ -55,27 +58,62 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
 程序化构造的树也可以更高。求值器使用显式工作栈的迭代遍历，不依赖递归深度，
 也不把 32 当作 AST 高度上限。
 
+程序化 AST（以及未来任何反序列化入口）另由共享 `validate_query_ast` 做
+结构安全校验：`MAX_QUERY_AST_NODES = 4096`、`MAX_QUERY_AST_HEIGHT = 1024`
+（root 深度为 1）、`MAX_QUERY_AST_VALUE_BYTES = 4096`（所有 `Text`/`File`
+值的 UTF-8 字节总和）；超限分别返回 typed `AstNodeLimit`、`AstHeightLimit`、
+`AstValueByteLimit`，非法 path regex 仍为 `InvalidPathPattern`。AST 形状保持
+不变：`Expr::And/Or` 是二元非空结构，`Expr::Not` 必有操作数（不存在可构造的
+“空列表/缺操作数” AST）；遍历栈不变量（缺操作数/额外结果等）若被违反返回
+`AstInvariant` 而不是 `expect`/`assert!` panic。512 层左深 AST 仍在结构上限内
+并继续有 evaluator 回归。
+
 ## 兼容性与测试
 
 - `crates/xref-search/tests/query_eval.rs` 内置独立小型 oracle（独立递归求值、
-  手写 UTF-8 字节边界 literal 扫描、独立路径模式匹配）与生产迭代求值器在
-  21 条查询上逐文件、逐 byte range 对拍完全一致，覆盖：同文件不同行、同一行、
-  跨文件不合并、NOT/双 NOT、纯过滤、OR/AND 混合、引号 phrase、Unicode
-  `猫/狗` 与 `"猫 狗"`、大小写边界、重复 OR 去重。
+  手写 UTF-8 字节边界 literal 扫描、独立路径模式匹配）与生产迭代求值器逐
+  文件、逐 byte range 对拍完全一致，覆盖：同文件不同行、同一行、跨文件不
+  合并、NOT/双 NOT、纯过滤、OR/AND 混合、引号 phrase、Unicode `猫/狗` 与
+  `"猫 狗"`、大小写边界、重复 OR 去重。
 - 具体断言还覆盖：`file:`/`path:` 等价文件级过滤、空证据合法命中、跨行
-  AND 的完整证据排序、Unicode byte range、输入/深度边界与 typed error。
+  AND 的完整证据排序、Unicode byte range、输入/深度/结构边界与 typed error。
 - 旧模式不变：独立 legacy oracle 验证 `parse_query` 的大小写不敏感、文件级
   AND、`-foo` 字面、`-path:` 排除、`file:`/`path:` regex、phrase 仍保持原有
   语义；新增求值器不会改变旧入口。
-- `cargo test -p xref-search`：库单测 41、解析集成 7、求值集成 7 全部通过；
-  未注册任何 HTTP/CLI/trigram 入口。
+- `cargo test -p xref-search` 覆盖库单测、解析集成与求值集成；未注册任何
+  HTTP/CLI/trigram 入口。测试不硬编码通过条数，实际数量随测试套件输出。
 
 ## AST v1 最小候选规划（#37 后续库内切片）
 
-`Searcher::plan_query_ast_candidates(&QueryAst) -> Result<AstCandidatePlan>` 复用
+`Searcher::plan_query_ast_candidates(&QueryAst) -> Result<AstCandidatePlan, EvalError>` 复用
 现有不可变 trigram postings 与 path 列表，仅库内返回候选文件；候选不直接当结果，
-不接 HTTP/CLI，不新增查询字段，不改 postings 格式，生产工作预算另议：
+不接 HTTP/CLI，不新增查询字段，不改 postings 格式。`plan_query_ast_candidates_with_budget`
+允许测试/调用方传入 `AstPlannerBudget`；默认 `DEFAULT_AST_PLANNER_BUDGET` 只用于库内，
+不等同于生产请求准入/调度预算。
 
+- `AstCandidatePlan` 一次性定型，调用方不需要从 `full_scan` 猜原因：
+  - `files: Option<Vec<String>>`：`Some(paths)` 是有限、排序去重的候选超集
+    （约束证明无命中时可为 `Some([])`）；`None` 表示全部快照文件（**不物化**
+    路径列表，避免百万文件下预算退化反而分配百 MB 列表）。
+  - `full_scan = files.is_none()`；`budget_hit = degraded_reason.is_some()`。
+  - 正常不可证明全扫描：`files=None, full_scan=true, budget_hit=false,
+    degraded_reason=None`。
+  - 预算耗尽：`files=None, full_scan=true, budget_hit=true,
+    degraded_reason=Some(AstPlanDegradedReason { kind, limit, used })`；**绝不**
+    返回截断的候选子集（那会静默丢匹配）。
+- 预算（`AstPlannerBudget`，字段均可在测试中调低）：
+  - `max_universe_files`（默认 100,000）：快照文件数上限；超过时不构造
+    universe 集合，直接返回 `universe_files` 降级标记。
+  - `max_file_regex_scans`（默认 1,000,000）：每个 `Expr::File` 节点按
+    `快照文件数` 计一次路径扫描，累计超限返回 `file_regex_scans`。
+  - `max_or_terms`（默认 256）：`Expr::Or` 二项节点数上限（每个节点计一个 OR
+    项；超限返回 `or_terms`）。
+  - `max_duplicate_terms`（默认 64）：整个 AST 中重复叶词（同类型同值）次数
+    上限，超限返回 `duplicate_terms`。
+  - `max_set_entries`（默认 200,000）：候选集合累计插入/合并条目上限，超限
+    返回 `set_entries`。
+  - 结构上限（`MAX_QUERY_AST_NODES=4096` / `MAX_QUERY_AST_HEIGHT=1024` /
+    `MAX_QUERY_AST_VALUE_BYTES=4096`）是硬校验错误，见上文，不是降级预算。
 - 抽象域：`Exact(file_ids)` 仅用于纯 path 表达式（文件级 regex 精确匹配）；
   `Superset(file_ids)` 来自 trigram postings（`candidate::literal`，>=3 字节 UTF-8
   字面/phrase；ASCII 折叠只扩大候选、不产生漏召回）；`All` 表示无可证明收窄。
@@ -83,30 +121,46 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
     `Exact ∩ Superset`/`Superset ∩ Superset` 为 Superset。
   - `OR`：任一 `All` 得 `All`；Exact 并集保持 Exact；其余为 Superset 并集。
   - `NOT`：仅对 `Exact` 求补集仍 Exact；对 `Superset`/`All` 只能返回 `All`。
-  - 短词（<3 字节）、`NOT` 文本、含 `All` 的 OR 等不可证明分支使最终
-    `full_scan=true`，且 `files` 显式列出全部快照文件（绝不返回空候选）。真正被
-    约束证明为空（如必选 trigram 无 posting）才返回空候选且 `full_scan=false`。
+  - 短词（<3 字节）、`NOT` 文本、含 `All` 的 OR 等不可证明分支得到正常
+    `files=None` 全扫描标记；真正被约束证明为空来自必选 trigram postings 无
+    命中（`eval_constraint` 返回空集），返回 `files=Some([])`/`full_scan=false`，
+    不是 `Constraint::None` 分支（AST v1 `candidate::literal` 不可达该分支）。
+  - 3×3 的 `AND`/`OR` 抽象域组合矩阵有独立穷举单测锁住。
+- 无 panic 契约：planner/遍历栈的缺失操作数、额外结果（含防御性不变量，
+  AST 形状本身仍是二元非空）返回 typed `AstInvariant`；未知 file id 映射返回
+  `UnknownFileId`；regex 编译失败、空文本、结构超限均为 typed `EvalError`。
+  pub planner 路径不使用 `expect`/`assert!`/`unwrap` 或越界索引。
 - 复用现有 segments/doc_states：`eval_constraint` 会过滤被更新/删除的旧 posting，
-  所以增量删除/改写文件后旧路径不会作为陈旧候选残留；已加载旧快照保持不变。
-- 独立对拍测试 `crates/xref-index/tests/ast_candidates.rs`（**4/4 通过**，命令
-  `cargo test -p xref-index --test ast_candidates -- --nocapture`）：
+  所以增量删除/改写文件后旧路径不会作为陈旧候选残留；已加载旧快照的 planner
+  与 evaluator 都继续看到旧候选（有真实 re-plan/re-evaluate 回归）。
+- 测试 `crates/xref-index/tests/ast_candidates.rs`（命令
+  `cargo test -p xref-index --test ast_candidates`）覆盖：
   - 语料同时含普通文件、大小写碰撞、trigram 碰撞（含 abc/bcd/cde/def 但无
     abcdef）、UTF-8 中文、quoted phrase、短词、路径目录等；对每个查询输出
-    candidates/actual 并断言 `actual ⊆ candidates`、排序去重；
-  - 可收窄正例：`needle`（candidate 3 < all）、`abcdef`（candidate 含
+    candidates/actual 并断言 `actual ⊆ candidates`、排序去重、`full_scan`/
+    `files=None`/`budget_hit`/`degraded_reason` 一致性；
+  - 可收窄正例：`needle`（候选严格少于全文件集）、`abcdef`（候选含
     collision.txt+match.txt，actual 仅 match.txt，证明候选≠结果）、
     `file:src/ AND needle`、`file:docs/ OR ...`、`猫`/`"猫 狗"`/`"quoted phrase"`、
     `foo\ bar`（保留反斜杠字面，actual 空且不误报）；
   - 不能安全收窄反例：`NOT needle`、`ab`、`needle OR ab`、
-    `NOT (needle OR file:docs/)` 均 `full_scan=true` 且列出全部文件；纯路径
-    `file:src/ OR file:docs/`、`NOT file:src/` 为 Exact 并与 actual 相等；
-  - 增量：`a.txt/c.txt/gone.txt` 改写/删除且新增 `d.txt` 后重新 build，旧
-    segment posting 被 doc_states 隐藏，新候选仅 `d.txt`、`uniqueword` 证明为空；
-    已加载旧 searcher 仍看到旧候选；
-  - typed error 与 evaluator 校验一致（错误 AST version、空文本、非法 path regex）。
+    `NOT (needle OR file:docs/)` 均 `full_scan=true`、`files=None`、
+    `budget_hit=false`；纯路径 `file:src/ OR file:docs/`、`NOT file:src/` 为
+    Exact 并与 actual 相等；
+  - 每种预算调低触发（universe/files regex/OR/duplicate/set entries）都断言
+    `files=None + full_scan + budget_hit + degraded_reason(kind,limit,used)`，
+    且 actual 仍为全文件超集；极端 fan-out（40 文件同一 Text）默认返回有限
+    候选、调低预算退化为全扫描标记而非截断；
+  - 随机 AST + 随机语料属性测试（多 seed、随机组合 Text/File/And/Or/Not）逐项
+    验证 `actual ⊆ candidates`，并抽检强制低预算路径；深 AST（>32 层隐式 AND、
+    512 层程序化左深链）、多代增量（旧/新 searcher 各自 planner+evaluator）、
+    非 ASCII 大小写（Kelvin sign `K`、土耳其 `İ`/`i`）均有专门用例；
+  - H1 typed error 用例（catch_unwind 断言不 panic）：超大值字节、超深、
+    超节点数、非法 path regex、空文本、错误 version、未知 file id 映射与
+    错误栈不变量（`crates/xref-index/src/search.rs` 单测，含抽象域 9 臂矩阵）。
 
 ## 明确未交付
 
-- 入口接线、真实大语料执行与分页、生产工作预算/吞吐；
+- 入口接线、真实大语料执行与分页、生产请求预算/吞吐与并发调度；
 - regex/符号/语言/role 等新字段、行内/overlap/语义节点组合；
 - case 谓词、Unicode case folding、跨文件组合、全图遍历或证据高亮接入。

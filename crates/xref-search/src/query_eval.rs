@@ -22,7 +22,10 @@ use std::collections::HashSet;
 use regex::{Regex, RegexBuilder};
 use thiserror::Error;
 
-use crate::query_ast::{Expr, QueryAst, QUERY_AST_VERSION};
+use crate::query_ast::{
+    Expr, QueryAst, MAX_QUERY_AST_HEIGHT, MAX_QUERY_AST_NODES, MAX_QUERY_AST_VALUE_BYTES,
+    QUERY_AST_VERSION,
+};
 
 pub const MAX_EVAL_FILES: usize = 64;
 pub const MAX_EVAL_FILE_BYTES: usize = 64 * 1024;
@@ -59,6 +62,18 @@ pub enum EvalError {
     EmptyTextPattern,
     #[error("invalid path pattern {value:?}: {message}")]
     InvalidPathPattern { value: String, message: String },
+    #[error("query AST has {nodes} nodes (limit {limit})")]
+    AstNodeLimit { nodes: usize, limit: usize },
+    #[error("query AST height is {height} (limit {limit})")]
+    AstHeightLimit { height: usize, limit: usize },
+    #[error("query AST values total {bytes} bytes (limit {limit})")]
+    AstValueByteLimit { bytes: usize, limit: usize },
+    #[error("query AST references unknown indexed file id {file_id}")]
+    UnknownFileId { file_id: i64 },
+    #[error("query AST traversal invariant failed: {context}")]
+    AstInvariant { context: &'static str },
+    #[error("candidate planning storage error: {message}")]
+    CandidatePlanStorage { message: String },
     #[error("corpus has {files} files (limit {limit})")]
     CorpusFileLimit { files: usize, limit: usize },
     #[error("corpus has {bytes} bytes (limit {limit})")]
@@ -97,21 +112,51 @@ pub fn validate_query_ast(query: &QueryAst) -> Result<(), EvalError> {
 }
 
 fn validate_ast(root: &Expr) -> Result<(), EvalError> {
-    let mut stack: Vec<&Expr> = vec![root];
-    while let Some(expr) = stack.pop() {
+    let mut stack: Vec<(&Expr, usize)> = vec![(root, 1)];
+    let mut nodes = 0usize;
+    let mut value_bytes = 0usize;
+    while let Some((expr, depth)) = stack.pop() {
+        nodes = nodes.saturating_add(1);
+        if nodes > MAX_QUERY_AST_NODES {
+            return Err(EvalError::AstNodeLimit {
+                nodes,
+                limit: MAX_QUERY_AST_NODES,
+            });
+        }
+        if depth > MAX_QUERY_AST_HEIGHT {
+            return Err(EvalError::AstHeightLimit {
+                height: depth,
+                limit: MAX_QUERY_AST_HEIGHT,
+            });
+        }
+        let next_depth = depth.saturating_add(1);
         match expr {
             Expr::Text { value, .. } => {
                 if value.is_empty() {
                     return Err(EvalError::EmptyTextPattern);
                 }
+                value_bytes = value_bytes.saturating_add(value.len());
+                if value_bytes > MAX_QUERY_AST_VALUE_BYTES {
+                    return Err(EvalError::AstValueByteLimit {
+                        bytes: value_bytes,
+                        limit: MAX_QUERY_AST_VALUE_BYTES,
+                    });
+                }
             }
             Expr::File { value, .. } => {
+                value_bytes = value_bytes.saturating_add(value.len());
+                if value_bytes > MAX_QUERY_AST_VALUE_BYTES {
+                    return Err(EvalError::AstValueByteLimit {
+                        bytes: value_bytes,
+                        limit: MAX_QUERY_AST_VALUE_BYTES,
+                    });
+                }
                 compile_path_pattern(value)?;
             }
-            Expr::Not { inner } => stack.push(inner),
+            Expr::Not { inner } => stack.push((inner, next_depth)),
             Expr::And { left, right } | Expr::Or { left, right } => {
-                stack.push(left);
-                stack.push(right);
+                stack.push((left, next_depth));
+                stack.push((right, next_depth));
             }
         }
     }
@@ -178,6 +223,21 @@ fn finish_hits(acc: &mut Vec<EvalHit>, extra: Vec<EvalHit>) {
     acc.dedup();
 }
 
+fn pop_truth(values: &mut Vec<Truth>, context: &'static str) -> Result<Truth, EvalError> {
+    values.pop().ok_or(EvalError::AstInvariant { context })
+}
+
+fn finish_truth(values: &mut Vec<Truth>) -> Result<Truth, EvalError> {
+    if values.len() != 1 {
+        return Err(EvalError::AstInvariant {
+            context: "expression evaluation stack must contain exactly one result",
+        });
+    }
+    values.pop().ok_or(EvalError::AstInvariant {
+        context: "expression evaluation result missing",
+    })
+}
+
 fn eval_expr_on_file(
     root: &Expr,
     path: &str,
@@ -216,15 +276,15 @@ fn eval_expr_on_file(
                 frames.push(Frame::Eval(left));
             }
             Frame::Not => {
-                let inner = values.pop().expect("balanced Not operand");
+                let inner = pop_truth(&mut values, "evaluation Not operand")?;
                 values.push(Truth {
                     matched: !inner.matched,
                     hits: Vec::new(),
                 });
             }
             Frame::And => {
-                let right = values.pop().expect("balanced And right operand");
-                let left = values.pop().expect("balanced And left operand");
+                let right = pop_truth(&mut values, "evaluation And right operand")?;
+                let left = pop_truth(&mut values, "evaluation And left operand")?;
                 let matched = left.matched && right.matched;
                 let mut hits = Vec::new();
                 if matched {
@@ -234,8 +294,8 @@ fn eval_expr_on_file(
                 values.push(Truth { matched, hits });
             }
             Frame::Or => {
-                let right = values.pop().expect("balanced Or right operand");
-                let left = values.pop().expect("balanced Or left operand");
+                let right = pop_truth(&mut values, "evaluation Or right operand")?;
+                let left = pop_truth(&mut values, "evaluation Or left operand")?;
                 let matched = left.matched || right.matched;
                 let mut hits = Vec::new();
                 if matched {
@@ -250,8 +310,7 @@ fn eval_expr_on_file(
             }
         }
     }
-    let value = values.pop().expect("balanced expression result");
-    assert!(values.is_empty(), "unexpected extra evaluation values");
+    let value = finish_truth(&mut values)?;
     Ok((value.matched, value.hits))
 }
 
@@ -279,4 +338,36 @@ pub fn evaluate_query_ast(
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(EvalResult { files })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truth_stack_invariants_return_typed_errors() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let missing = catch_unwind(AssertUnwindSafe(|| {
+            let mut values = Vec::new();
+            pop_truth(&mut values, "test missing operand")
+        }));
+        assert!(matches!(
+            missing,
+            Ok(Err(EvalError::AstInvariant {
+                context: "test missing operand"
+            }))
+        ));
+
+        let truth = || Truth {
+            matched: true,
+            hits: Vec::new(),
+        };
+        for mut stack in [Vec::new(), vec![truth(), truth()]] {
+            let result = catch_unwind(AssertUnwindSafe(|| finish_truth(&mut stack)));
+            assert!(matches!(result, Ok(Err(EvalError::AstInvariant { .. }))));
+        }
+        let mut single = vec![truth()];
+        assert!(finish_truth(&mut single).unwrap().matched);
+        assert!(single.is_empty());
+    }
 }

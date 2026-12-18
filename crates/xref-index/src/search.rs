@@ -12,7 +12,7 @@ use xref_search::{
     candidate::{self, Constraint},
     query::{Pattern, Query},
     query_ast::{Expr, QueryAst},
-    query_eval::validate_query_ast,
+    query_eval::{validate_query_ast, EvalError},
     trigram::{Header, TrigramIndex},
 };
 
@@ -220,14 +220,97 @@ pub fn utf16_to_byte_col(line: &str, character: u32) -> u32 {
     line.len() as u32 + 1
 }
 
-/// Conservative file-candidate plan for an opt-in `QueryAst` v1. `files` is a
-/// superset of all files that can match; when `full_scan` is true no safe
-/// narrowing constraint was provable and every indexed file is listed for
-/// verification. Candidates are never treated as final results.
+/// Caller-adjustable hard work budget for the library-only AST candidate
+/// planner. Exceeding any budget degrades conservatively to an all-files plan
+/// marker instead of returning a truncated candidate subset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstPlannerBudget {
+    /// Maximum indexed files for which the planner will build a universe or
+    /// inspect file paths at all.
+    pub max_universe_files: usize,
+    /// Maximum cumulative `Expr::File` path-regex scans
+    /// (`snapshot_files × File_pattern_nodes`).
+    pub max_file_regex_scans: usize,
+    /// Maximum `Expr::Or` nodes accepted during planning.
+    pub max_or_terms: usize,
+    /// Maximum repeated leaf terms accepted during planning.
+    pub max_duplicate_terms: usize,
+    /// Maximum cumulative candidate-set entries inserted/combined.
+    pub max_set_entries: usize,
+}
+
+pub const DEFAULT_AST_PLANNER_BUDGET: AstPlannerBudget = AstPlannerBudget {
+    max_universe_files: 100_000,
+    max_file_regex_scans: 1_000_000,
+    max_or_terms: 256,
+    max_duplicate_terms: 64,
+    max_set_entries: 200_000,
+};
+
+impl Default for AstPlannerBudget {
+    fn default() -> Self {
+        DEFAULT_AST_PLANNER_BUDGET
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstPlanBudgetKind {
+    UniverseFiles,
+    FileRegexScans,
+    OrTerms,
+    DuplicateTerms,
+    SetEntries,
+}
+
+impl AstPlanBudgetKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UniverseFiles => "universe_files",
+            Self::FileRegexScans => "file_regex_scans",
+            Self::OrTerms => "or_terms",
+            Self::DuplicateTerms => "duplicate_terms",
+            Self::SetEntries => "set_entries",
+        }
+    }
+}
+
+impl std::fmt::Display for AstPlanBudgetKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstPlanDegradedReason {
+    pub kind: AstPlanBudgetKind,
+    pub limit: usize,
+    pub used: usize,
+}
+
+impl std::fmt::Display for AstPlanDegradedReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} budget exceeded: used {} > limit {}",
+            self.kind, self.used, self.limit
+        )
+    }
+}
+
+/// Conservative file-candidate plan for an opt-in `QueryAst` v1.
+///
+/// `files: Some(paths)` is a finite sorted/deduplicated superset of matching
+/// paths (possibly empty when a real constraint proves no file matches).
+/// `files: None` means every indexed file is a candidate without materializing
+/// the path list. `budget_hit`/`degraded_reason` distinguish a budget-driven
+/// all-files fallback from a normal full scan (`full_scan=true`, `budget_hit=false`).
+/// Candidates are never treated as final results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AstCandidatePlan {
-    pub files: Vec<String>,
+    pub files: Option<Vec<String>>,
     pub full_scan: bool,
+    pub budget_hit: bool,
+    pub degraded_reason: Option<AstPlanDegradedReason>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -747,27 +830,65 @@ impl Searcher {
     /// make the whole plan a full scan instead of returning an unsafe empty
     /// candidate set. This is library-only: no HTTP/CLI wiring, no query
     /// fields, and no postings format change.
-    pub fn plan_query_ast_candidates(&self, query: &QueryAst) -> Result<AstCandidatePlan> {
+    pub fn plan_query_ast_candidates(
+        &self,
+        query: &QueryAst,
+    ) -> std::result::Result<AstCandidatePlan, EvalError> {
+        self.plan_query_ast_candidates_with_budget(query, DEFAULT_AST_PLANNER_BUDGET)
+    }
+
+    /// Plan candidates with explicit work budgets. Budget exhaustion returns
+    /// `Ok(AstCandidatePlan { files: None, full_scan: true, budget_hit: true,
+    /// degraded_reason: Some(..) })`; it never returns a truncated subset.
+    pub fn plan_query_ast_candidates_with_budget(
+        &self,
+        query: &QueryAst,
+        budget: AstPlannerBudget,
+    ) -> std::result::Result<AstCandidatePlan, EvalError> {
         validate_query_ast(query)?;
+        let file_count = self.snapshot.files.len();
+        if file_count > budget.max_universe_files {
+            return Ok(degraded_plan(AstPlanDegradedReason {
+                kind: AstPlanBudgetKind::UniverseFiles,
+                limit: budget.max_universe_files,
+                used: file_count,
+            }));
+        }
         let universe: HashSet<i64> = self.snapshot.files.keys().copied().collect();
-        let abstract_candidates = self.eval_ast_candidates(&query.root, &universe)?;
-        let (file_ids, full_scan) = match abstract_candidates {
-            AbstractCandidates::All => (universe, true),
-            AbstractCandidates::Exact(ids) | AbstractCandidates::Superset(ids) => (ids, false),
+        let mut state = PlannerBudgetState::new(&budget);
+        let abstract_candidates = match self.eval_ast_candidates(&query.root, &universe, &mut state)
+        {
+            Ok(value) => value,
+            Err(PlanFailure::Budget(reason)) => return Ok(degraded_plan(reason)),
+            Err(PlanFailure::Error(error)) => return Err(error),
         };
-        let mut files: Vec<String> = file_ids
-            .into_iter()
-            .filter_map(|id| self.snapshot.files.get(&id).map(|meta| meta.path.clone()))
-            .collect();
-        files.sort();
-        Ok(AstCandidatePlan { files, full_scan })
+        match abstract_candidates {
+            // A normal (non-budget) full scan uses the all-files marker too:
+            // callers must not require the planner to materialize every path.
+            AbstractCandidates::All => Ok(AstCandidatePlan {
+                files: None,
+                full_scan: true,
+                budget_hit: false,
+                degraded_reason: None,
+            }),
+            AbstractCandidates::Exact(ids) | AbstractCandidates::Superset(ids) => {
+                let files = materialize_candidate_paths(&self.snapshot.files, &ids)?;
+                Ok(AstCandidatePlan {
+                    files: Some(files),
+                    full_scan: false,
+                    budget_hit: false,
+                    degraded_reason: None,
+                })
+            }
+        }
     }
 
     fn eval_ast_candidates(
         &self,
         root: &Expr,
         universe: &HashSet<i64>,
-    ) -> Result<AbstractCandidates> {
+        state: &mut PlannerBudgetState<'_>,
+    ) -> std::result::Result<AbstractCandidates, PlanFailure> {
         enum Frame<'a> {
             Eval(&'a Expr),
             And,
@@ -779,40 +900,57 @@ impl Searcher {
         while let Some(frame) = frames.pop() {
             match frame {
                 Frame::Eval(Expr::Text { value, .. }) => {
+                    state.note_leaf(format!("text:{value}"))?;
                     let constraint = candidate::literal(value.as_bytes());
                     let abstract_value = match constraint {
                         Constraint::All => AbstractCandidates::All,
+                        // Not currently reachable from candidate::literal on
+                        // AST v1; keep the conservative empty-proving case.
                         Constraint::None => AbstractCandidates::Superset(HashSet::new()),
                         other => {
-                            let mut file_ids = HashSet::new();
-                            if let Some(docs) = self.eval_constraint(&other)? {
-                                for doc_id in docs {
-                                    if let Some(file_id) = self.snapshot.doc_to_file.get(&doc_id) {
-                                        file_ids.insert(*file_id);
+                            let docs = self.eval_constraint(&other).map_err(|error| {
+                                PlanFailure::Error(EvalError::CandidatePlanStorage {
+                                    message: format!("{error:#}"),
+                                })
+                            })?;
+                            match docs {
+                                Some(docs) => {
+                                    let mut file_ids = HashSet::new();
+                                    for doc_id in docs {
+                                        if let Some(file_id) =
+                                            self.snapshot.doc_to_file.get(&doc_id).copied()
+                                        {
+                                            if file_ids.insert(file_id) {
+                                                state.note_set_entry()?;
+                                            }
+                                        }
                                     }
+                                    AbstractCandidates::Superset(file_ids)
                                 }
-                                AbstractCandidates::Superset(file_ids)
-                            } else {
-                                // Non-All constraint unexpectedly unconstrained:
-                                // stay conservative rather than narrowing.
-                                AbstractCandidates::All
+                                None => {
+                                    // Non-All constraint unexpectedly
+                                    // unconstrained: stay conservative.
+                                    AbstractCandidates::All
+                                }
                             }
                         }
                     };
                     values.push(abstract_value);
                 }
                 Frame::Eval(Expr::File { value, .. }) => {
+                    state.note_leaf(format!("file:{value}"))?;
                     let re = RegexBuilder::new(value)
                         .case_insensitive(true)
                         .build()
-                        .map_err(|error| xref_search::EvalError::InvalidPathPattern {
+                        .map_err(|error| EvalError::InvalidPathPattern {
                             value: value.clone(),
                             message: error.to_string(),
                         })?;
+                    state.charge_file_regex_scans(self.snapshot.files.len())?;
                     let mut file_ids = HashSet::new();
                     for (file_id, meta) in &self.snapshot.files {
-                        if re.is_match(&meta.path) {
-                            file_ids.insert(*file_id);
+                        if re.is_match(&meta.path) && file_ids.insert(*file_id) {
+                            state.note_set_entry()?;
                         }
                     }
                     values.push(AbstractCandidates::Exact(file_ids));
@@ -827,15 +965,18 @@ impl Searcher {
                     frames.push(Frame::Eval(left));
                 }
                 Frame::Eval(Expr::Or { left, right }) => {
+                    state.note_or_term()?;
                     frames.push(Frame::Or);
                     frames.push(Frame::Eval(right));
                     frames.push(Frame::Eval(left));
                 }
                 Frame::Not => {
-                    let inner = values.pop().expect("balanced candidate Not operand");
+                    let inner = pop_candidate_value(&mut values, "candidate plan Not operand")?;
                     let value = match inner {
                         AbstractCandidates::Exact(ids) => {
-                            AbstractCandidates::Exact(universe.difference(&ids).copied().collect())
+                            let out: HashSet<i64> = universe.difference(&ids).copied().collect();
+                            state.note_set_entries(out.len())?;
+                            AbstractCandidates::Exact(out)
                         }
                         // Complement of a superset is not a superset of the
                         // true complement; only full scan is safe.
@@ -846,19 +987,24 @@ impl Searcher {
                     values.push(value);
                 }
                 Frame::And => {
-                    let right = values.pop().expect("balanced candidate And right");
-                    let left = values.pop().expect("balanced candidate And left");
-                    values.push(and_candidates(left, right));
+                    let right =
+                        pop_candidate_value(&mut values, "candidate plan And right operand")?;
+                    let left = pop_candidate_value(&mut values, "candidate plan And left operand")?;
+                    let value = and_candidates(left, right);
+                    state.note_candidate_set(&value)?;
+                    values.push(value);
                 }
                 Frame::Or => {
-                    let right = values.pop().expect("balanced candidate Or right");
-                    let left = values.pop().expect("balanced candidate Or left");
-                    values.push(or_candidates(left, right));
+                    let right =
+                        pop_candidate_value(&mut values, "candidate plan Or right operand")?;
+                    let left = pop_candidate_value(&mut values, "candidate plan Or left operand")?;
+                    let value = or_candidates(left, right);
+                    state.note_candidate_set(&value)?;
+                    values.push(value);
                 }
             }
         }
-        let value = values.pop().expect("balanced candidate result");
-        assert!(values.is_empty(), "unexpected extra candidate values");
+        let value = finish_candidate_result(&mut values)?;
         Ok(value)
     }
 
@@ -937,6 +1083,159 @@ impl Searcher {
     pub fn directory_index_stats(&self) -> DirectoryIndexStats {
         self.snapshot.tree_index.stats()
     }
+}
+
+enum PlanFailure {
+    Error(EvalError),
+    Budget(AstPlanDegradedReason),
+}
+
+impl From<EvalError> for PlanFailure {
+    fn from(error: EvalError) -> Self {
+        Self::Error(error)
+    }
+}
+
+struct PlannerBudgetState<'a> {
+    budget: &'a AstPlannerBudget,
+    file_regex_scans: usize,
+    or_terms: usize,
+    duplicate_terms: usize,
+    set_entries: usize,
+    seen_leaves: HashMap<String, usize>,
+}
+
+impl<'a> PlannerBudgetState<'a> {
+    fn new(budget: &'a AstPlannerBudget) -> Self {
+        Self {
+            budget,
+            file_regex_scans: 0,
+            or_terms: 0,
+            duplicate_terms: 0,
+            set_entries: 0,
+            seen_leaves: HashMap::new(),
+        }
+    }
+
+    fn exceeded(kind: AstPlanBudgetKind, limit: usize, used: usize) -> PlanFailure {
+        PlanFailure::Budget(AstPlanDegradedReason { kind, limit, used })
+    }
+
+    fn note_or_term(&mut self) -> std::result::Result<(), PlanFailure> {
+        let used = self.or_terms.saturating_add(1);
+        if used > self.budget.max_or_terms {
+            return Err(Self::exceeded(
+                AstPlanBudgetKind::OrTerms,
+                self.budget.max_or_terms,
+                used,
+            ));
+        }
+        self.or_terms = used;
+        Ok(())
+    }
+
+    fn note_leaf(&mut self, key: String) -> std::result::Result<(), PlanFailure> {
+        let count = self.seen_leaves.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count > 1 {
+            self.duplicate_terms = self.duplicate_terms.saturating_add(1);
+            if self.duplicate_terms > self.budget.max_duplicate_terms {
+                return Err(Self::exceeded(
+                    AstPlanBudgetKind::DuplicateTerms,
+                    self.budget.max_duplicate_terms,
+                    self.duplicate_terms,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn charge_file_regex_scans(&mut self, scans: usize) -> std::result::Result<(), PlanFailure> {
+        let used = self.file_regex_scans.saturating_add(scans);
+        if used > self.budget.max_file_regex_scans {
+            return Err(Self::exceeded(
+                AstPlanBudgetKind::FileRegexScans,
+                self.budget.max_file_regex_scans,
+                used,
+            ));
+        }
+        self.file_regex_scans = used;
+        Ok(())
+    }
+
+    fn note_set_entry(&mut self) -> std::result::Result<(), PlanFailure> {
+        self.note_set_entries(1)
+    }
+
+    fn note_set_entries(&mut self, additional: usize) -> std::result::Result<(), PlanFailure> {
+        let used = self.set_entries.saturating_add(additional);
+        if used > self.budget.max_set_entries {
+            return Err(Self::exceeded(
+                AstPlanBudgetKind::SetEntries,
+                self.budget.max_set_entries,
+                used,
+            ));
+        }
+        self.set_entries = used;
+        Ok(())
+    }
+
+    fn note_candidate_set(
+        &mut self,
+        value: &AbstractCandidates,
+    ) -> std::result::Result<(), PlanFailure> {
+        match value {
+            AbstractCandidates::Exact(ids) | AbstractCandidates::Superset(ids) => {
+                self.note_set_entries(ids.len())
+            }
+            AbstractCandidates::All => Ok(()),
+        }
+    }
+}
+
+fn degraded_plan(reason: AstPlanDegradedReason) -> AstCandidatePlan {
+    AstCandidatePlan {
+        files: None,
+        full_scan: true,
+        budget_hit: true,
+        degraded_reason: Some(reason),
+    }
+}
+
+fn materialize_candidate_paths(
+    files: &HashMap<i64, FileMeta>,
+    ids: &HashSet<i64>,
+) -> std::result::Result<Vec<String>, EvalError> {
+    let mut paths = Vec::with_capacity(ids.len());
+    for file_id in ids {
+        let meta = files
+            .get(file_id)
+            .ok_or(EvalError::UnknownFileId { file_id: *file_id })?;
+        paths.push(meta.path.clone());
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn pop_candidate_value(
+    values: &mut Vec<AbstractCandidates>,
+    context: &'static str,
+) -> std::result::Result<AbstractCandidates, EvalError> {
+    values.pop().ok_or(EvalError::AstInvariant { context })
+}
+
+fn finish_candidate_result(
+    values: &mut Vec<AbstractCandidates>,
+) -> std::result::Result<AbstractCandidates, EvalError> {
+    if values.len() != 1 {
+        return Err(EvalError::AstInvariant {
+            context: "candidate plan result stack must contain exactly one value",
+        });
+    }
+    values.pop().ok_or(EvalError::AstInvariant {
+        context: "candidate plan result missing",
+    })
 }
 
 /// Abstract file-set candidate domain for AST candidate planning:
@@ -1200,5 +1499,122 @@ mod tests {
     fn invalid_path_filter_is_an_error() {
         assert!(compile_filter("a(b").is_err());
         assert!(compile_filter(r"\.h$").is_ok());
+    }
+
+    #[test]
+    fn candidate_materialization_rejects_unknown_file_id() {
+        let files: HashMap<i64, FileMeta> = HashMap::new();
+        let ids: HashSet<i64> = HashSet::from([7i64]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            materialize_candidate_paths(&files, &ids)
+        }));
+        let error = result.expect("materialization must not panic").unwrap_err();
+        assert!(matches!(error, EvalError::UnknownFileId { file_id: 7 }));
+    }
+
+    #[test]
+    fn candidate_plan_stack_invariants_return_typed_errors_without_panicking() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use AbstractCandidates::{All, Superset};
+
+        // The public AST is binary with mandatory Box operands, so a missing
+        // operand or an empty And/Or list is not constructible in safe Rust;
+        // these defensive stack helpers cover the same invariant violations
+        // with typed errors instead of `expect`/`assert!` panics.
+        for context in [
+            "candidate plan Not operand",
+            "candidate plan And right operand",
+            "candidate plan And left operand",
+            "candidate plan Or right operand",
+            "candidate plan Or left operand",
+        ] {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut empty: Vec<AbstractCandidates> = Vec::new();
+                pop_candidate_value(&mut empty, context)
+            }));
+            assert!(matches!(
+                result,
+                Ok(Err(EvalError::AstInvariant { context: got })) if got == context
+            ));
+        }
+        let mut single = vec![All];
+        let missing_left = catch_unwind(AssertUnwindSafe(|| {
+            let _right = pop_candidate_value(&mut single, "and right")?;
+            pop_candidate_value(&mut single, "and left")
+        }));
+        assert!(matches!(
+            missing_left,
+            Ok(Err(EvalError::AstInvariant {
+                context: "and left"
+            }))
+        ));
+
+        // Result stack must contain exactly one value (empty / extra).
+        for mut stack in [
+            Vec::<AbstractCandidates>::new(),
+            vec![All, Superset(HashSet::new())],
+        ] {
+            let result = catch_unwind(AssertUnwindSafe(|| finish_candidate_result(&mut stack)));
+            assert!(matches!(result, Ok(Err(EvalError::AstInvariant { .. }))));
+        }
+    }
+
+    #[test]
+    fn abstract_candidate_domain_and_or_matrix_is_exhaustive() {
+        use AbstractCandidates::{All, Exact, Superset};
+
+        fn set(ids: &[i64]) -> HashSet<i64> {
+            ids.iter().copied().collect()
+        }
+        fn assert_exact(value: AbstractCandidates, expected: &[i64], label: &str) {
+            match value {
+                Exact(ids) => assert_eq!(ids, set(expected), "{label}"),
+                other => panic!("{label}: expected Exact, got {other:?}"),
+            }
+        }
+        fn assert_superset(value: AbstractCandidates, expected: &[i64], label: &str) {
+            match value {
+                Superset(ids) => assert_eq!(ids, set(expected), "{label}"),
+                other => panic!("{label}: expected Superset, got {other:?}"),
+            }
+        }
+
+        let all = || All;
+        let exact = || Exact(set(&[1, 2]));
+        let sup = || Superset(set(&[2, 3]));
+
+        // AND matrix (3×3 = 9 arms).
+        assert!(matches!(and_candidates(all(), all()), All));
+        assert_superset(and_candidates(all(), exact()), &[1, 2], "All ∧ Exact");
+        assert_superset(and_candidates(exact(), all()), &[1, 2], "Exact ∧ All");
+        assert_superset(and_candidates(all(), sup()), &[2, 3], "All ∧ Superset");
+        assert_superset(and_candidates(sup(), all()), &[2, 3], "Superset ∧ All");
+        assert_exact(and_candidates(exact(), exact()), &[1, 2], "Exact ∧ Exact");
+        assert_superset(and_candidates(exact(), sup()), &[2], "Exact ∧ Superset");
+        assert_superset(and_candidates(sup(), exact()), &[2], "Superset ∧ Exact");
+        assert_superset(and_candidates(sup(), sup()), &[2, 3], "Superset ∧ Superset");
+
+        // OR matrix (3×3 = 9 arms).
+        for (left, right, label) in [
+            (all(), all(), "All ∨ All"),
+            (all(), exact(), "All ∨ Exact"),
+            (exact(), all(), "Exact ∨ All"),
+            (all(), sup(), "All ∨ Superset"),
+            (sup(), all(), "Superset ∨ All"),
+        ] {
+            assert!(matches!(or_candidates(left, right), All), "{label}");
+        }
+        assert_exact(or_candidates(exact(), exact()), &[1, 2], "Exact ∨ Exact");
+        assert_superset(
+            or_candidates(exact(), sup()),
+            &[1, 2, 3],
+            "Exact ∨ Superset",
+        );
+        assert_superset(
+            or_candidates(sup(), exact()),
+            &[1, 2, 3],
+            "Superset ∨ Exact",
+        );
+        assert_superset(or_candidates(sup(), sup()), &[2, 3], "Superset ∨ Superset");
     }
 }

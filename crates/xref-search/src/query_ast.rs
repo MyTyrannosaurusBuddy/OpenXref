@@ -31,7 +31,19 @@ use thiserror::Error;
 
 pub const QUERY_AST_VERSION: u32 = 1;
 pub const MAX_QUERY_AST_INPUT_BYTES: usize = 4096;
+/// Parser syntax nesting limit (groups and `NOT`).
 pub const MAX_QUERY_AST_DEPTH: usize = 32;
+/// Structural safety limits for programmatically constructed ASTs (and any
+/// future deserialization). Parsed ASTs are already bounded by the parser's
+/// input/nesting limits; validation still enforces these limits so traversal
+/// and candidate planning are bounded for every caller.
+pub const MAX_QUERY_AST_NODES: usize = 4096;
+/// Maximum AST height (root is depth 1). Higher than the parser's syntax
+/// nesting limit because implicit `AND` chains can be deeper; existing
+/// evaluator tests exercise a 512-level chain.
+pub const MAX_QUERY_AST_HEIGHT: usize = 1024;
+/// Maximum total UTF-8 bytes across all `Text`/`File` leaf values.
+pub const MAX_QUERY_AST_VALUE_BYTES: usize = MAX_QUERY_AST_INPUT_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QueryAst {
