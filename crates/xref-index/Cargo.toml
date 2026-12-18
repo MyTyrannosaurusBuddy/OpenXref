@@ -9,6 +9,7 @@ xref-core = { path = "../xref-core" }
 xref-search = { path = "../xref-search" }
 xref-parse = { path = "../xref-parse" }
 anyhow.workspace = true
+thiserror.workspace = true
 blake3.workspace = true
 rayon.workspace = true
 walkdir.workspace = true

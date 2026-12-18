@@ -2,6 +2,7 @@
 
 pub mod docids;
 pub mod facts;
+pub mod history;
 pub mod pipeline;
 pub mod repo;
 pub mod resolver;

@@ -1,0 +1,678 @@
+//! Real temporary Git fixture tests for the read-only file-history adapter (#45).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+use xref_index::history::{
+    recent_file_history, recent_file_history_for_snapshot, FileHistoryOptions, HistoryError,
+    HistoryIncompleteReason, RENAME_BOUNDARY_NOTE,
+};
+use xref_index::pipeline::{build_index, IndexOptions};
+
+fn write(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("git {args:?} failed to start: {error}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_repo(root: &Path) {
+    fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "history-test@example.com"]);
+    git(root, &["config", "user.name", "History Test"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+}
+
+fn commit_all(root: &Path, message: &str) -> String {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", message]);
+    git(root, &["rev-parse", "HEAD"])
+}
+
+fn build_manifest(root: &Path, index: &Path) -> Value {
+    build_index(&IndexOptions::new(root, index)).unwrap();
+    let generation = fs::read_to_string(index.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    serde_json::from_slice(
+        &fs::read(
+            index
+                .join("generations")
+                .join(generation)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+fn tree_snapshot(root: &Path) -> BTreeMap<String, String> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let file_type = entry.file_type().unwrap();
+            assert!(!file_type.is_symlink(), "unexpected symlink: {path:?}");
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy();
+            let rel = rel.replace('\\', "/");
+            if file_type.is_dir() {
+                out.insert(format!("{rel}/"), "dir".to_string());
+                walk(root, &path, out);
+            } else {
+                let digest = blake3::hash(&fs::read(&path).unwrap()).to_hex().to_string();
+                out.insert(rel, digest);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn clean_snapshot_history_is_bounded_typed_and_metadata_complete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let index = tmp.path().join("index");
+    init_repo(&repo);
+    write(&repo, "src/a.c", "int version(void) { return 1; }\n");
+    let c1 = commit_all(&repo, "add a.c");
+    write(&repo, "src/a.c", "int version(void) { return 2; }\n");
+    let c2 = commit_all(&repo, "edit a.c to 2");
+    write(&repo, "src/a.c", "int version(void) { return 3; }\n");
+    let c3 = commit_all(&repo, "edit a.c to 3");
+    let manifest = build_manifest(&repo, &index);
+
+    let history = recent_file_history_for_snapshot(
+        &repo,
+        &manifest,
+        "src/a.c",
+        FileHistoryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(history.recorded_commit, c3);
+    assert_eq!(history.path, "src/a.c");
+    assert_eq!(history.limit, 20);
+    assert_eq!(
+        history
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![c3.as_str(), c2.as_str(), c1.as_str()]
+    );
+    assert!(history.complete);
+    assert!(!history.truncated);
+    assert!(!history.shallow);
+    assert!(!history.renames_followed);
+    assert_eq!(history.rename_boundary_note, RENAME_BOUNDARY_NOTE);
+    assert!(history
+        .rename_boundary_note
+        .contains("renames are not followed"));
+    assert!(history.rename_boundary_note.contains("earlier"));
+    assert!(history.incomplete_reasons.is_empty());
+    assert_eq!(history.commits_scanned, 3);
+    assert!(history.output_bytes > 0);
+    assert!(history.output_bytes <= history.max_output_bytes);
+
+    let newest = &history.entries[0];
+    assert_eq!(newest.parents, vec![c2.clone()]);
+    assert_eq!(newest.author_name, "History Test");
+    assert_eq!(newest.author_email, "history-test@example.com");
+    assert!(newest.author_time > 0);
+    assert!(newest.committer_time > 0);
+    assert_eq!(newest.subject, "edit a.c to 3");
+    assert!(history.entries[2].parents.is_empty());
+
+    // Rename boundary is always explicit even when no rename exists.
+    let limited = recent_file_history(
+        &repo,
+        &c3,
+        "src/a.c",
+        FileHistoryOptions {
+            limit: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(limited.entries.len(), 2);
+    assert!(limited.truncated);
+    assert!(!limited.complete);
+    assert!(limited
+        .incomplete_reasons
+        .contains(&HistoryIncompleteReason::LimitReached));
+}
+
+#[test]
+fn newer_head_and_dirty_worktree_do_not_change_history_and_git_tree_is_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let index = tmp.path().join("index");
+    init_repo(&repo);
+    write(&repo, "a.c", "int value(void) { return 1; }\n");
+    let recorded = commit_all(&repo, "snapshot commit");
+    let manifest = build_manifest(&repo, &index);
+
+    // Advance live HEAD and make the worktree dirty with tracked + untracked
+    // changes. History must still start at the recorded snapshot commit.
+    write(&repo, "a.c", "int value(void) { return 2; }\n");
+    let newer = commit_all(&repo, "newer commit after snapshot");
+    assert_ne!(newer, recorded);
+    write(&repo, "a.c", "dirty live worktree bytes\n");
+    write(&repo, "untracked.txt", "untracked\n");
+
+    let before_git = tree_snapshot(&repo.join(".git"));
+    let before_repo = tree_snapshot(&repo);
+    let history =
+        recent_file_history_for_snapshot(&repo, &manifest, "a.c", FileHistoryOptions::default())
+            .unwrap();
+    assert_eq!(history.recorded_commit, recorded);
+    assert_eq!(
+        history
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![recorded.as_str()]
+    );
+    assert!(history.complete);
+    assert_eq!(history.entries[0].subject, "snapshot commit");
+    assert_eq!(tree_snapshot(&repo.join(".git")), before_git);
+    assert_eq!(tree_snapshot(&repo), before_repo);
+    assert_eq!(
+        fs::read_to_string(repo.join("a.c")).unwrap(),
+        "dirty live worktree bytes\n"
+    );
+    assert!(!repo.join(".git").join("index.lock").exists());
+}
+
+#[test]
+fn cap_scan_output_and_shallow_states_are_explicit_and_never_complete_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write(&repo, "a.c", "v0\n");
+    let _c1 = commit_all(&repo, "v0");
+    for version in 1..=4 {
+        write(&repo, "a.c", &format!("v{version}\n"));
+        commit_all(&repo, &format!("v{version}"));
+    }
+    let latest = git(&repo, &["rev-parse", "HEAD"]);
+
+    let capped = recent_file_history(
+        &repo,
+        &latest,
+        "a.c",
+        FileHistoryOptions {
+            limit: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(capped.entries.len(), 2);
+    assert!(capped.truncated);
+    assert!(!capped.complete);
+    assert_eq!(
+        capped.incomplete_reasons,
+        vec![HistoryIncompleteReason::LimitReached]
+    );
+
+    let budget_capped = recent_file_history(
+        &repo,
+        &latest,
+        "a.c",
+        FileHistoryOptions {
+            max_output_bytes: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(budget_capped.entries.is_empty());
+    assert!(budget_capped.truncated);
+    assert!(!budget_capped.complete);
+    assert_eq!(
+        budget_capped.incomplete_reasons,
+        vec![HistoryIncompleteReason::OutputByteLimitReached]
+    );
+
+    // Scan cap stops before finding an older file change: empty entries must
+    // still be explicitly incomplete (never "no history").
+    let scan_tmp = tempfile::tempdir().unwrap();
+    let scan_repo = scan_tmp.path().join("repo");
+    init_repo(&scan_repo);
+    write(&scan_repo, "a.c", "original\n");
+    let old = commit_all(&scan_repo, "add a.c");
+    for index in 0..4 {
+        write(&scan_repo, "b.c", &format!("other {index}\n"));
+        commit_all(&scan_repo, &format!("other {index}"));
+    }
+    let head = git(&scan_repo, &["rev-parse", "HEAD"]);
+    let scan_capped = recent_file_history(
+        &scan_repo,
+        &head,
+        "a.c",
+        FileHistoryOptions {
+            limit: 10,
+            max_commits_scanned: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(scan_capped.entries.is_empty());
+    assert!(scan_capped.truncated);
+    assert!(!scan_capped.complete);
+    assert_eq!(scan_capped.commits_scanned, 2);
+    assert_eq!(
+        scan_capped.incomplete_reasons,
+        vec![HistoryIncompleteReason::CommitScanLimitReached]
+    );
+    let found = recent_file_history(
+        &scan_repo,
+        &head,
+        "a.c",
+        FileHistoryOptions {
+            limit: 10,
+            max_commits_scanned: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(found.entries.len(), 1);
+    assert_eq!(found.entries[0].commit, old);
+    assert!(found.complete);
+
+    // Manually mark the latest commit as a shallow boundary. The path exists
+    // in that commit, but no history change is visible inside the truncated
+    // ancestry; this must be incomplete/shallow, not complete empty history.
+    let shallow_repo = scan_tmp.path().join("shallow");
+    init_repo(&shallow_repo);
+    write(&shallow_repo, "a.c", "one\n");
+    commit_all(&shallow_repo, "add a.c");
+    write(&shallow_repo, "a.c", "two\n");
+    let hidden_parent = commit_all(&shallow_repo, "edit a.c");
+    write(&shallow_repo, "b.c", "b\n");
+    let shallow_head = commit_all(&shallow_repo, "edit b.c");
+    fs::write(
+        shallow_repo.join(".git").join("shallow"),
+        format!("{shallow_head}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        git(&shallow_repo, &["rev-parse", "--is-shallow-repository"]),
+        "true"
+    );
+    let shallow = recent_file_history(
+        &shallow_repo,
+        &shallow_head,
+        "a.c",
+        FileHistoryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        shallow
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![shallow_head.as_str()],
+        "shallow boundary is treated as a root; hidden ancestor must not appear"
+    );
+    assert!(shallow.shallow);
+    assert!(!shallow.truncated);
+    assert!(!shallow.complete);
+    assert_eq!(
+        shallow.incomplete_reasons,
+        vec![HistoryIncompleteReason::ShallowRepository]
+    );
+    assert!(!shallow
+        .entries
+        .iter()
+        .any(|entry| entry.commit == hidden_parent));
+}
+
+#[test]
+fn rename_boundary_is_literal_and_missing_paths_or_dirty_snapshot_are_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write(&repo, "old.txt", "v1\n");
+    let before_rename = commit_all(&repo, "add old.txt");
+    git(&repo, &["mv", "old.txt", "new.txt"]);
+    let rename_commit = commit_all(&repo, "rename old to new");
+    write(&repo, "new.txt", "v2\n");
+    let edit = commit_all(&repo, "edit new.txt");
+
+    let history =
+        recent_file_history(&repo, &edit, "new.txt", FileHistoryOptions::default()).unwrap();
+    assert_eq!(
+        history
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![edit.as_str(), rename_commit.as_str()]
+    );
+    assert!(!history.renames_followed);
+    assert!(history
+        .rename_boundary_note
+        .contains("renames are not followed"));
+    assert!(!history
+        .entries
+        .iter()
+        .any(|entry| entry.commit == before_rename));
+    assert!(history.complete, "literal path history is complete");
+
+    // The old name is not present at the recorded commit; never return empty.
+    assert!(matches!(
+        recent_file_history(&repo, &edit, "old.txt", FileHistoryOptions::default()),
+        Err(HistoryError::PathUnavailable { .. })
+    ));
+    assert!(matches!(
+        recent_file_history(&repo, &edit, "../old.txt", FileHistoryOptions::default()),
+        Err(HistoryError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        recent_file_history(
+            &repo,
+            "not-a-commit",
+            "new.txt",
+            FileHistoryOptions::default()
+        ),
+        Err(HistoryError::InvalidCommitId { .. })
+    ));
+
+    // Dirty single-repo snapshot manifest is rejected rather than treated as
+    // no history.
+    let index = tmp.path().join("index");
+    write(&repo, "new.txt", "dirty\n");
+    let dirty_manifest = build_manifest(&repo, &index);
+    assert_eq!(dirty_manifest["source_revision"]["status"], "dirty");
+    assert!(matches!(
+        recent_file_history_for_snapshot(&repo, &dirty_manifest, "new.txt", Default::default()),
+        Err(HistoryError::SnapshotRevisionUnavailable { .. })
+    ));
+
+    // Legacy manifest without source_revision is also rejected, not empty.
+    let mut legacy = dirty_manifest.clone();
+    legacy.as_object_mut().unwrap().remove("source_revision");
+    assert!(matches!(
+        recent_file_history_for_snapshot(&repo, &legacy, "new.txt", Default::default()),
+        Err(HistoryError::SnapshotRevisionUnavailable { .. })
+    ));
+}
+
+#[test]
+fn missing_commit_missing_object_non_git_and_invalid_inputs_are_typed_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Non-Git directory (and a manifest captured from it) is never empty history.
+    let plain = tmp.path().join("plain");
+    write(&plain, "a.c", "int x;\n");
+    let plain_index = tmp.path().join("plain-index");
+    let plain_manifest = build_manifest(&plain, &plain_index);
+    assert!(matches!(
+        recent_file_history(
+            &plain,
+            &"a".repeat(40),
+            "a.c",
+            FileHistoryOptions::default()
+        ),
+        Err(HistoryError::NotGitRepository { .. })
+    ));
+    assert!(matches!(
+        recent_file_history_for_snapshot(&plain, &plain_manifest, "a.c", Default::default()),
+        Err(HistoryError::SnapshotRevisionUnavailable { .. })
+    ));
+
+    // Missing commit id and invalid option caps.
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write(&repo, "a.c", "one\n");
+    let first = commit_all(&repo, "first");
+    write(&repo, "a.c", "two\n");
+    let second = commit_all(&repo, "second");
+    assert!(matches!(
+        recent_file_history(&repo, &"f".repeat(40), "a.c", FileHistoryOptions::default()),
+        Err(HistoryError::CommitUnavailable { .. })
+    ));
+    assert!(matches!(
+        recent_file_history(
+            &repo,
+            &second,
+            "a.c",
+            FileHistoryOptions {
+                limit: 0,
+                ..Default::default()
+            }
+        ),
+        Err(HistoryError::InvalidLimit { .. })
+    ));
+    assert!(matches!(
+        recent_file_history(
+            &repo,
+            &second,
+            "a.c",
+            FileHistoryOptions {
+                max_commits_scanned: 0,
+                ..Default::default()
+            }
+        ),
+        Err(HistoryError::InvalidCommitScanCap { .. })
+    ));
+    assert!(matches!(
+        recent_file_history(
+            &repo,
+            &second,
+            "a.c",
+            FileHistoryOptions {
+                max_output_bytes: 0,
+                ..Default::default()
+            }
+        ),
+        Err(HistoryError::InvalidOutputByteCap { .. })
+    ));
+
+    // Missing recorded commit object.
+    let objects = repo.join(".git").join("objects");
+    let second_object = objects.join(&second[..2]).join(&second[2..]);
+    let first_object = objects.join(&first[..2]).join(&first[2..]);
+    assert!(second_object.is_file(), "expected loose commit object");
+    fs::remove_file(&second_object).unwrap();
+    assert!(matches!(
+        recent_file_history(&repo, &second, "a.c", FileHistoryOptions::default()),
+        Err(HistoryError::CommitUnavailable { .. })
+    ));
+
+    // Missing ancestor object also fails closed instead of returning a
+    // truncated "complete" empty history.
+    let repo2 = tmp.path().join("repo2");
+    init_repo(&repo2);
+    write(&repo2, "a.c", "one\n");
+    let parent = commit_all(&repo2, "parent");
+    write(&repo2, "a.c", "two\n");
+    let child = commit_all(&repo2, "child");
+    let parent_object = repo2
+        .join(".git")
+        .join("objects")
+        .join(&parent[..2])
+        .join(&parent[2..]);
+    assert!(parent_object.is_file());
+    fs::remove_file(&parent_object).unwrap();
+    let result = recent_file_history(&repo2, &child, "a.c", FileHistoryOptions::default());
+    assert!(result.is_err(), "missing parent object must be typed error");
+    assert!(first_object.is_file());
+}
+
+#[test]
+fn same_filename_in_two_repos_and_literal_special_paths_do_not_mix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_one = tmp.path().join("repo-one");
+    let repo_two = tmp.path().join("repo-two");
+    init_repo(&repo_one);
+    init_repo(&repo_two);
+    write(&repo_one, "src/util.c", "one v1\n");
+    let one_a = commit_all(&repo_one, "one v1");
+    write(&repo_one, "src/util.c", "one v2\n");
+    let one_b = commit_all(&repo_one, "one v2");
+    write(&repo_two, "src/util.c", "two v1\n");
+    let two_a = commit_all(&repo_two, "two v1");
+    write(&repo_two, "src/util.c", "two v2\n");
+    let two_b = commit_all(&repo_two, "two v2");
+    assert_ne!(one_a, two_a);
+
+    let one = recent_file_history(
+        &repo_one,
+        &one_b,
+        "src/util.c",
+        FileHistoryOptions::default(),
+    )
+    .unwrap();
+    let two = recent_file_history(
+        &repo_two,
+        &two_b,
+        "src/util.c",
+        FileHistoryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        one.entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![one_b.as_str(), one_a.as_str()]
+    );
+    assert_eq!(
+        two.entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![two_b.as_str(), two_a.as_str()]
+    );
+
+    // Literal pathspecs: a[1].txt must not match a1.txt, and a path starting
+    // with '-' must not be parsed as a git option.
+    let literal_repo = tmp.path().join("literal");
+    init_repo(&literal_repo);
+    write(&literal_repo, "a[1].txt", "bracket v1\n");
+    write(&literal_repo, "a1.txt", "plain v1\n");
+    write(&literal_repo, "-dash.txt", "dash v1\n");
+    let base = commit_all(&literal_repo, "add special paths");
+    write(&literal_repo, "a1.txt", "plain v2\n");
+    let plain_edit = commit_all(&literal_repo, "edit a1");
+    write(&literal_repo, "a[1].txt", "bracket v2\n");
+    let bracket_edit = commit_all(&literal_repo, "edit bracket");
+    write(&literal_repo, "-dash.txt", "dash v2\n");
+    let dash_edit = commit_all(&literal_repo, "edit dash");
+
+    let bracket = recent_file_history(
+        &literal_repo,
+        &dash_edit,
+        "a[1].txt",
+        FileHistoryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        bracket
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![bracket_edit.as_str(), base.as_str()]
+    );
+    assert!(!bracket
+        .entries
+        .iter()
+        .any(|entry| entry.commit == plain_edit));
+    let dash = recent_file_history(
+        &literal_repo,
+        &dash_edit,
+        "-dash.txt",
+        FileHistoryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        dash.entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![dash_edit.as_str(), base.as_str()]
+    );
+}
+
+#[test]
+fn merge_fixture_records_parents_metadata_and_bounds_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write(&repo, "f.txt", "base\n");
+    write(&repo, "other.txt", "base other\n");
+    let base = commit_all(&repo, "base");
+    let main_branch = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "feature"]);
+    write(&repo, "f.txt", "feature\n");
+    let feature = commit_all(&repo, "feature edit f");
+    git(&repo, &["checkout", "-q", &main_branch]);
+    write(&repo, "other.txt", "main other\n");
+    let main_edit = commit_all(&repo, "main edit other");
+    git(
+        &repo,
+        &["merge", "--no-ff", "-q", "feature", "-m", "merge feature"],
+    );
+    let merge = git(&repo, &["rev-parse", "HEAD"]);
+
+    let history =
+        recent_file_history(&repo, &merge, "f.txt", FileHistoryOptions::default()).unwrap();
+    assert!(history.complete);
+    let merge_entry = history
+        .entries
+        .iter()
+        .find(|entry| entry.commit == merge)
+        .expect("merge commit should be included when it changes f.txt vs a parent");
+    assert_eq!(merge_entry.parents.len(), 2);
+    assert!(merge_entry.parents.contains(&feature));
+    assert!(merge_entry.parents.contains(&main_edit));
+    assert!(history.entries.iter().any(|entry| entry.commit == feature));
+    assert!(history.entries.iter().any(|entry| entry.commit == base));
+    assert!(!history
+        .entries
+        .iter()
+        .any(|entry| entry.commit == main_edit));
+
+    let capped = recent_file_history(
+        &repo,
+        &merge,
+        "f.txt",
+        FileHistoryOptions {
+            limit: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(capped.entries.len(), 1);
+    assert!(capped.truncated);
+    assert!(!capped.complete);
+    assert!(capped
+        .incomplete_reasons
+        .contains(&HistoryIncompleteReason::LimitReached));
+}
