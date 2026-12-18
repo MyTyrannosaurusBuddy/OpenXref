@@ -44,6 +44,14 @@ pub enum DocIdOpenError {
         #[source]
         source: rusqlite::Error,
     },
+    #[error(
+        "read SQLite journal_mode for {path} failed after {attempts} busy attempts: {last_error}"
+    )]
+    JournalModeReadBusy {
+        path: PathBuf,
+        attempts: u32,
+        last_error: String,
+    },
     #[error("SQLite journal_mode for {path} remained {mode:?} after WAL switch")]
     JournalModeNotWal { path: PathBuf, mode: String },
     #[error("SQLite journal_mode=WAL for {path} failed after {attempts} attempts: {last_error}")]
@@ -65,16 +73,47 @@ fn sqlite_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
+fn wal_retry_delay(attempt: u32) -> Duration {
+    let delay = WAL_SWITCH_BACKOFF_BASE_MS
+        .saturating_mul(1u64 << attempt.min(5))
+        .min(WAL_SWITCH_BACKOFF_CAP_MS);
+    Duration::from_millis(delay)
+}
+
+fn read_journal_mode_with_retry(
+    conn: &Connection,
+    path: &Path,
+) -> std::result::Result<String, DocIdOpenError> {
+    let mut last_error = String::new();
+    for attempt in 0..WAL_SWITCH_MAX_ATTEMPTS {
+        match conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)) {
+            Ok(mode) => return Ok(mode),
+            Err(source) if sqlite_busy(&source) => {
+                last_error = source.to_string();
+            }
+            Err(source) => {
+                return Err(DocIdOpenError::JournalModeRead {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        if attempt + 1 < WAL_SWITCH_MAX_ATTEMPTS {
+            thread::sleep(wal_retry_delay(attempt));
+        }
+    }
+    Err(DocIdOpenError::JournalModeReadBusy {
+        path: path.to_path_buf(),
+        attempts: WAL_SWITCH_MAX_ATTEMPTS,
+        last_error,
+    })
+}
+
 fn ensure_wal_journal_mode(
     conn: &Connection,
     path: &Path,
 ) -> std::result::Result<(), DocIdOpenError> {
-    let current: String = conn
-        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-        .map_err(|source| DocIdOpenError::JournalModeRead {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    let current = read_journal_mode_with_retry(conn, path)?;
     if current.eq_ignore_ascii_case("wal") {
         return Ok(());
     }
@@ -100,10 +139,7 @@ fn ensure_wal_journal_mode(
             }
         }
         if attempt + 1 < WAL_SWITCH_MAX_ATTEMPTS {
-            let delay = WAL_SWITCH_BACKOFF_BASE_MS
-                .saturating_mul(1u64 << attempt.min(5))
-                .min(WAL_SWITCH_BACKOFF_CAP_MS);
-            thread::sleep(Duration::from_millis(delay));
+            thread::sleep(wal_retry_delay(attempt));
         }
     }
     Err(DocIdOpenError::JournalModeSwitch {
