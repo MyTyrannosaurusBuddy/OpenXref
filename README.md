@@ -127,6 +127,17 @@ composition never steal focus. Result keys are scoped to the results region
 (never hijacked in the editor) and are ignored during composition; slow
 responses from a previous query cannot activate or replace the current batch.
 
+Directory results keep pagination keyboard-safe: activating `Load more` parks
+focus on an operable directory row while the page is in flight (disabling a
+focused button must not drop focus to `<body>`), returns focus to `Load more`
+after a non-final page, focuses `Retry load more` after a failed page, and on
+the final page hands focus to the first newly loaded directory row before
+removing the button so the next `Tab` stays inside the directory rather than
+jumping to the xref resizer. Focus is never stolen if the user moved it while
+a page was in flight or if a late page resolves after switching directories.
+Directory rows remain native button/Tab targets and are intentionally not part
+of the search-result `currentResultRows()` Arrow/Home/End/Escape workflow.
+
 ## Query syntax
 
 ```

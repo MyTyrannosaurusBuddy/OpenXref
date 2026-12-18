@@ -28,6 +28,7 @@ Coverage:
 - keyboard Enter result focus handoff into the read-only CodeMirror viewer, visible editor outline and editor key navigation
 - mouse/failed/pending-open focus ownership, slow keyboard A/B race winner focus, browser Back and explicit `Search all occurrences` query/focus restoration (including slow restore focus guard)
 - directory page opt-in #38 pagination: first bounded page, keyboard/click cursor continuation, stale page ignored after directory switch, 409 snapshot conflict does not mix rows, duplicate-submit guard and failed-page retry, legacy backend fallback without capabilities
+- directory Load more keyboard focus handoff (G4): slow page parks focus on a directory row instead of `<body>`, success returns focus to Load more, failed page focuses `Retry load more`, final page hands focus to the first newly loaded row before removing the button and the next `Tab` stays in the directory (not `#xref-resizer`), user-moved focus is never stolen, and a stale page after switching directories leaves the new view's focus untouched. Directory rows remain native button/Tab targets and are intentionally not merged into search-result `currentResultRows()` Arrow/Home/End/Escape navigation.
 
 The tests are written against commit `1f2e0be` and the test harness at the commit
 that adds this file. Report the actual commit with:

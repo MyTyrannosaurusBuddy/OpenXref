@@ -205,3 +205,10 @@ GitHub access.
   into the source tree, and output/caches live under `~/openxref/index/xnu`.
 - The server process is started with `nohup`; it does not install a system
   service (the account has no passwordless sudo).
+- After the format-22 rebuild, older retained generations in
+  `index/xnu/generations` (formats 18/21) are intentionally left untouched.
+  `xref gc-plan` validates every generation and therefore fails closed with
+  `unsupported index format` until an operator explicitly archives/removes
+  old generations; this is a retention decision, not automatic cleanup.
+  Cross-format rollback requires keeping the old binary and old generation
+  together (a format-22 binary rejects format-21 generations).

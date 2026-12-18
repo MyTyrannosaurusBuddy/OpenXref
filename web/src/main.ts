@@ -1245,7 +1245,8 @@ async function showDirectory(path: string, record = true) {
     resultsEl.appendChild(directoryBar(path))
     const table = el('div', 'dir-table')
     resultsEl.appendChild(table)
-    const appendEntries = (entries: TreeEntry[]) => {
+    const appendEntries = (entries: TreeEntry[]): HTMLButtonElement[] => {
+      const appended: HTMLButtonElement[] = []
       for (const entry of entries) {
         const row = el('button', entry.dir ? 'dir-row dir-link' : 'dir-row file-link')
         const name = el('span', 'dir-name', entry.path.split('/').pop() ?? entry.path)
@@ -1263,7 +1264,9 @@ async function showDirectory(path: string, record = true) {
           else void openFile(entry.path)
         }
         table.appendChild(row)
+        appended.push(row)
       }
+      return appended
     }
     appendEntries(res.entries)
     const initialNext =
@@ -1285,10 +1288,60 @@ async function showDirectory(path: string, record = true) {
       resultsEl.appendChild(moreButton)
       resultsEl.appendChild(moreError)
     }
+    // Disabling a focused button drops focus to <body> in Chromium, and
+    // removing the final-page button leaves sequential focus pointing at the
+    // next tabbable (the xref resizer). Park focus on a directory row while a
+    // page is in flight and, if we still own focus when it finishes, hand it
+    // to an explicit directory control before the button is removed.
+    const directoryFocusParkingTarget = (): HTMLElement => {
+      const rows = table.querySelectorAll<HTMLButtonElement>('.dir-row')
+      const lastRow = rows.length > 0 ? rows[rows.length - 1] : null
+      if (lastRow) return lastRow
+      const home = resultsEl.querySelector<HTMLButtonElement>('.dirbar .file-link')
+      if (home) return home
+      resultsEl.tabIndex = -1
+      return resultsEl
+    }
+    const handOffFinalPageFocus = (appended: HTMLButtonElement[]) => {
+      const firstNew = appended.find((row) => row.isConnected && !row.disabled)
+      if (
+        firstNew &&
+        firstNew.nextElementSibling?.classList.contains('dir-row')
+      ) {
+        firstNew.focus()
+        return
+      }
+      const rows = table.querySelectorAll<HTMLButtonElement>('.dir-row')
+      const firstRow = rows.length > 0 ? rows[0] : null
+      if (
+        firstRow &&
+        firstRow.nextElementSibling?.classList.contains('dir-row')
+      ) {
+        firstRow.focus()
+        return
+      }
+      // Directory controls always include Home; focusing it keeps the next
+      // Tab inside the directory view instead of jumping to #xref-resizer.
+      const home = resultsEl.querySelector<HTMLButtonElement>('.dirbar .file-link')
+      if (home) {
+        home.focus()
+        return
+      }
+      resultsEl.tabIndex = -1
+      resultsEl.focus()
+    }
     const loadMore = async () => {
       if (!paginate || loadingMore || !cursor || epoch !== viewEpoch) return
       const requestedCursor = cursor
       loadingMore = true
+      const hadFocus = document.activeElement === moreButton
+      let parkedFocus: HTMLElement | null = null
+      if (hadFocus) {
+        parkedFocus = directoryFocusParkingTarget()
+        parkedFocus.focus()
+      }
+      const ownsFocus = () =>
+        parkedFocus !== null && document.activeElement === parkedFocus
       moreButton.disabled = true
       moreButton.textContent = 'Loading…'
       moreError.hidden = true
@@ -1302,7 +1355,7 @@ async function showDirectory(path: string, record = true) {
         ) {
           return
         }
-        appendEntries(next.entries)
+        const appended = appendEntries(next.entries)
         const nextCursor =
           typeof next.next_cursor === 'string' && next.next_cursor.length > 0
             ? next.next_cursor
@@ -1311,11 +1364,13 @@ async function showDirectory(path: string, record = true) {
           paginate && next.complete === false && nextCursor ? nextCursor : null
         loadingMore = false
         if (cursor === null) {
+          if (ownsFocus()) handOffFinalPageFocus(appended)
           moreButton.remove()
           moreError.remove()
         } else {
           moreButton.disabled = false
           moreButton.textContent = 'Load more'
+          if (ownsFocus()) moreButton.focus()
         }
       } catch (e) {
         if (
@@ -1336,6 +1391,7 @@ async function showDirectory(path: string, record = true) {
         moreButton.textContent = 'Retry load more'
         moreError.hidden = false
         moreError.textContent = `Failed to load more: ${String(e)}`
+        if (ownsFocus()) moreButton.focus()
       }
     }
     moreButton.onclick = () => void loadMore()

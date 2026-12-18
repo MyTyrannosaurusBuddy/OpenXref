@@ -1767,6 +1767,203 @@ test('old backend without pagination capability keeps the legacy directory path'
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
 })
 
+test('directory load more keeps keyboard focus through slow page, retry failure, and final page', async ({
+  page,
+}) => {
+  await installMocks(page)
+  let releaseP50!: () => void
+  let p50Started!: () => void
+  const p50Gate = new Promise<void>((resolve) => {
+    releaseP50 = resolve
+  })
+  const p50StartedGate = new Promise<void>((resolve) => {
+    p50Started = resolve
+  })
+  let p100Calls = 0
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = url.searchParams.get('path') ?? ''
+    if (path !== 'big') {
+      await route.fulfill({
+        json: { snapshot_id: SNAPSHOT, entries: [], complete: true, next_cursor: null },
+      })
+      return
+    }
+    const cursor = url.searchParams.get('cursor')
+    if (cursor === 'p50') {
+      p50Started()
+      await p50Gate
+      await route.fulfill({ json: bigDirectoryPage(url) })
+      return
+    }
+    if (cursor === 'p100') {
+      p100Calls += 1
+      if (p100Calls === 1) {
+        await route.fulfill({ status: 500, json: { error: 'final page failed' } })
+        return
+      }
+      await route.fulfill({ json: bigDirectoryPage(url) })
+      return
+    }
+    await route.fulfill({ json: bigDirectoryPage(url) })
+  })
+  await page.goto('./?dir=big')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  await page.locator('.dir-more').focus()
+  await page.keyboard.press('Enter')
+  await p50StartedGate
+  await expect(page.locator('.dir-more')).toBeDisabled()
+  await expect(page.locator('.dir-more')).toHaveText('Loading…')
+  // Disabling the focused button must not drop focus to <body>: focus is
+  // parked on an operable directory row while the slow page is in flight.
+  const during = await page.evaluate(() => {
+    const active = document.activeElement as HTMLElement | null
+    return {
+      tag: active?.tagName ?? null,
+      className: active?.className ?? '',
+      inTable: !!active?.closest('.dir-table'),
+      isNeutral: active === null || active === document.body || active === document.documentElement,
+    }
+  })
+  expect(during.isNeutral).toBe(false)
+  expect(during.inTable).toBe(true)
+  expect(during.tag).toBe('BUTTON')
+  expect(during.className).toContain('dir-row')
+
+  releaseP50()
+  await expect(page.locator('.dir-row')).toHaveCount(100)
+  await expect(page.locator('.dir-more')).toBeEnabled()
+  await expect(page.locator('.dir-more')).toHaveText('Load more')
+  await expect(page.locator('.dir-more')).toBeFocused()
+
+  // Failed final page: Retry load more gets focus back so keyboard users can
+  // retry immediately.
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(100)
+  await expect(page.locator('.dir-more')).toHaveText('Retry load more')
+  await expect(page.locator('.dir-more-error')).toContainText('final page failed')
+  await expect(page.locator('.dir-more')).toBeEnabled()
+  await expect(page.locator('.dir-more')).toBeFocused()
+
+  // Retry reaches the final page; focus hands off to the first newly loaded
+  // row before the Load more button is removed.
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(120)
+  await expect(page.locator('.dir-more')).toHaveCount(0)
+  await expect(page.locator('.dir-row').nth(100)).toBeFocused()
+  expect(
+    await page.evaluate(() => {
+      const active = document.activeElement
+      return active === null || active === document.body || active === document.documentElement
+    }),
+  ).toBe(false)
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.dir-row').nth(101)).toBeFocused()
+  await expect(page.locator('#xref-resizer')).not.toBeFocused()
+})
+
+test('directory load more does not steal user focus or change focus on a stale page', async ({
+  page,
+}) => {
+  await installMocks(page)
+  let releaseP50!: () => void
+  let p50Started!: () => void
+  const p50Gate = new Promise<void>((resolve) => {
+    releaseP50 = resolve
+  })
+  const p50StartedGate = new Promise<void>((resolve) => {
+    p50Started = resolve
+  })
+  let releaseStale!: () => void
+  let staleStarted!: () => void
+  const staleGate = new Promise<void>((resolve) => {
+    releaseStale = resolve
+  })
+  const staleStartedGate = new Promise<void>((resolve) => {
+    staleStarted = resolve
+  })
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = url.searchParams.get('path') ?? ''
+    if (path === 'big') {
+      if (url.searchParams.get('cursor') === 'p50') {
+        p50Started()
+        await p50Gate
+      }
+      await route.fulfill({ json: bigDirectoryPage(url) })
+      return
+    }
+    if (path === 'stale') {
+      if (url.searchParams.get('cursor') === 'p50') {
+        staleStarted()
+        await staleGate
+        await route.fulfill({
+          json: {
+            snapshot_id: SNAPSHOT,
+            entries: [{ path: 'stale/STALE_LATE', dir: true, lang: null }],
+            complete: true,
+            next_cursor: null,
+          },
+        })
+        return
+      }
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          entries: BIG_DIRECTORY_ENTRIES.slice(0, 50).map((entry, i) => ({
+            ...entry,
+            path: `stale/item_${i}`,
+          })),
+          complete: false,
+          next_cursor: 'p50',
+        },
+      })
+      return
+    }
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        entries: [
+          { path: 'other', dir: true, lang: null },
+          { path: 'README.md', dir: false, lang: 'markdown', size: 10, mtime: 1764575351000 },
+        ],
+        complete: true,
+        next_cursor: null,
+      },
+    })
+  })
+
+  await page.goto('./?dir=big')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  await page.locator('.dir-more').focus()
+  await page.keyboard.press('Enter')
+  await p50StartedGate
+  await page.locator('#search').focus()
+  releaseP50()
+  await expect(page.locator('.dir-row')).toHaveCount(100)
+  await expect(page.locator('.dir-more')).toHaveText('Load more')
+  await expect(page.locator('#search')).toBeFocused()
+
+  await page.goto('./?dir=stale')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  await page.locator('.dir-more').focus()
+  await page.keyboard.press('Enter')
+  await staleStartedGate
+  // Switch directories with a real keyboard activation, then move focus to a
+  // row in the new view before the stale page arrives.
+  await page.locator('.dirbar .file-link', { hasText: 'Home' }).focus()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  const other = page.locator('.dir-row', { hasText: 'other' })
+  await other.focus()
+  await expect(other).toBeFocused()
+  releaseStale()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.dir-table')).not.toContainText('STALE_LATE')
+  await expect(other).toBeFocused()
+})
+
 test('a slow load-more from A cannot block or contaminate B', async ({ page }) => {
   await installMocks(page)
   let release!: () => void
