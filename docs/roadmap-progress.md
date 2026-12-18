@@ -289,11 +289,14 @@ multiple architectures/compile contexts and large-corpus coverage.
 
 ### #46 (commit `f63d6ec`, CI green on `fc01b3d`; packaging slice `fd5395c` + `6b834e1`)
 
-- `.github/workflows/ci.yml`: SHA-bound Linux/Windows/macOS rustfmt + clippy
+- `.github/workflows/ci.yml`: SHA-bound Linux/Windows rustfmt + clippy
   (`-D warnings`) + tests; Linux web build-base + Playwright; Tomcat proxy
   smoke with a downloaded servlet API. The servlet jar download tries the
   canonical Maven host, the CDN host and the Google mirror, and validates the
   zip/class contents, because shared runners intermittently get HTTP 429.
+  `.github/workflows/ci-macos.yml` runs the Rust matrix on macOS separately so
+  runner-side cancellation (empty steps, seen on #68/#64/#55) does not turn the
+  main run into a false failure; `docs/ci.md` documents the classification.
 - `.github/workflows/release.yml` and `deploy/release/package.sh`: one
   cross-platform package layout (`xref`/`xref.exe`, `web/`, README, LICENSE,
   THIRD-PARTY, API and compatibility docs, SHA256SUMS) for tag-triggered

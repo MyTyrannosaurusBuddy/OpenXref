@@ -9,7 +9,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS is intentionally in ci-macos.yml: GitHub-hosted macOS runners
+        # have repeatedly queued/cancelled with empty steps, which must not turn
+        # the main Linux/Windows/web/package run into a false failure.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

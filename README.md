@@ -249,6 +249,7 @@ See [docs/release-external-checksums.md](docs/release-external-checksums.md).
 
 - [API v1](docs/api-v1.md)
 - [Compatibility, upgrade and rollback](docs/compatibility.md)
+- [CI workflows and macOS runner caveat](docs/ci.md)
 - [Cloud deployment](docs/deployment-cloud.md)
 - [Design](docs/design.md)
 - [XNU/OpenGrok gap](docs/opengrok-gap.md)
