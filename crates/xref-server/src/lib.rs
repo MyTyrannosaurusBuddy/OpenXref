@@ -37,7 +37,9 @@ use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher, SearcherPool, TreeEntry,
     TreePageCursor,
 };
-use xref_index::store::FileMeta;
+use xref_index::store::{
+    FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
+};
 use xref_search::parse_query;
 
 /// Current-semantics confidence. Import-time `exact` is audit evidence, not
@@ -737,6 +739,7 @@ pub fn router_with_workers(
         .route("/api/v1/symbols", get(v1_symbols))
         .route("/api/v1/files", get(v1_files))
         .route("/api/v1/refs", get(v1_refs))
+        .route("/api/v1/relationships", get(v1_relationships))
         .route("/api/v1/stats", get(v1_stats))
         .route("/api/v1/health", get(v1_health))
         .route("/api/v1/capabilities", get(v1_capabilities))
@@ -2665,6 +2668,97 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
 }
 
 #[derive(Deserialize)]
+struct V1Relationships {
+    snapshot_id: Option<String>,
+    symbol_id: i64,
+    direction: String,
+    origin: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn v1_relationships(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1Relationships>,
+) -> Result<Json<Value>, ApiError> {
+    run(&st, move |s| v1_relationships_in(s, p)).await
+}
+
+fn relationship_edge_json(edge: &RelationshipEdge) -> Value {
+    json!({
+        "relationship_id": edge.relationship_id,
+        "origin": edge.origin,
+        "source_symbol": edge.source_symbol,
+        "target_symbol": edge.target_symbol,
+        "source_symbol_id": edge.source_symbol_id,
+        "target_symbol_id": edge.target_symbol_id,
+        "source_file_id": edge.source_file_id,
+        "source_file": edge.source_file,
+        "is_reference": edge.is_reference,
+        "is_implementation": edge.is_implementation,
+        "is_type_definition": edge.is_type_definition,
+        "is_definition": edge.is_definition,
+    })
+}
+
+fn relationship_query_api_error(error: RelationshipQueryError) -> ApiError {
+    match error {
+        RelationshipQueryError::SnapshotMismatch { requested, loaded } => ApiError::conflict(
+            format!("snapshot {requested} is not the loaded snapshot {loaded}"),
+        ),
+        RelationshipQueryError::InvalidLimit { limit, max } => ApiError::bad_request(format!(
+            "relationship limit {limit} must be between 1 and {max}"
+        )),
+        RelationshipQueryError::UnknownSymbol { symbol_id, .. } => ApiError::not_found(format!(
+            "symbol {symbol_id} does not exist in this snapshot"
+        )),
+        RelationshipQueryError::MissingOriginIndex { index } => {
+            ApiError::relationship_origin_index_missing(index)
+        }
+        RelationshipQueryError::Store(error) => ApiError::from(error),
+    }
+}
+
+/// `GET /api/v1/relationships` — explicit-snapshot bridge to the bounded
+/// library one-hop relationship read. It returns only stored raw relationship
+/// evidence and never infers edges, spans, or locations.
+fn v1_relationships_in(searcher: &Searcher, p: V1Relationships) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().map(str::trim).unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/relationships and must be non-empty".to_string(),
+        ));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let direction = match p.direction.as_str() {
+        "incoming" => RelationshipDirection::Incoming,
+        "outgoing" => RelationshipDirection::Outgoing,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "direction must be incoming or outgoing, got {other:?}"
+            )))
+        }
+    };
+    let page = searcher
+        .relationships_one_hop(
+            snapshot_id,
+            p.symbol_id,
+            direction,
+            p.origin.as_deref(),
+            p.limit,
+        )
+        .map_err(relationship_query_api_error)?;
+    Ok(Json(json!({
+        "snapshot_id": page.snapshot_id,
+        "symbol_id": page.symbol_id,
+        "direction": page.direction.as_str(),
+        "origin": page.origin,
+        "limit": page.limit,
+        "edges": page.edges.iter().map(relationship_edge_json).collect::<Vec<_>>(),
+        "truncated": page.truncated,
+    })))
+}
+
+#[derive(Deserialize)]
 struct V1Stats {
     snapshot_id: Option<String>,
 }
@@ -2700,6 +2794,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/symbols",
             "/api/v1/files",
             "/api/v1/refs",
+            "/api/v1/relationships",
             "/api/v1/workspace",
             "/api/v1/snapshots",
         ],
@@ -2709,6 +2804,8 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "file_lines_max": MAX_FILE_LINES,
             "file_symbols_max": 2_000,
             "refs_limit_max": 1_000,
+            "relationship_limit_default": xref_index::store::DEFAULT_RELATIONSHIP_LIMIT,
+            "relationship_limit_max": xref_index::store::MAX_RELATIONSHIP_LIMIT,
             "symbols_limit_max": 500,
             "files_limit_max": 500,
             "spans_max": MAX_SPANS,
@@ -2726,6 +2823,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "symbol_search": true,
             "file_path_search": true,
             "references": true,
+            "relationships": true,
             "include_resolution": true,
             "workspace_catalog": true,
             "snapshot_catalog": true,
@@ -3209,6 +3307,17 @@ impl ApiError {
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
             code: "unsupported_media_type",
             message,
+        }
+    }
+    fn relationship_origin_index_missing(index: &'static str) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "relationship_origin_index_missing",
+            message: format!(
+                "snapshot lacks required relationship origin index {index}; \
+                 build a fresh index in a new output directory and re-import \
+                 SCIP with the original origin(s)"
+            ),
         }
     }
 }

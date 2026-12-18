@@ -13,6 +13,7 @@
         "bad_request",
         "not_found",
         "snapshot_mismatch",
+        "relationship_origin_index_missing",
         "response_too_large",
         "request_too_large",
         "unsupported_media_type",

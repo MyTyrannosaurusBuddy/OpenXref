@@ -4562,3 +4562,423 @@ async fn context_limit_accounting_partitions_items_and_matches_response_bytes() 
         }
     }
 }
+
+struct RelationshipBase {
+    root: tempfile::TempDir,
+    idx: tempfile::TempDir,
+    snapshot: String,
+    source_id: i64,
+    target_id: i64,
+    local_a_id: i64,
+    local_b_id: i64,
+}
+
+fn import_relationship_scip(root: &Path, idx: &Path, origin: &str) {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{
+        Document, Index, Metadata, Occurrence, PositionEncoding, Relationship, SymbolInformation,
+    };
+
+    let doc = Document {
+        relative_path: "demo.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, 0, 0, 7],
+            symbol: "cxx . demo/ Source#".into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        symbols: vec![SymbolInformation {
+            symbol: "cxx . demo/ Source#".into(),
+            relationships: vec![
+                Relationship {
+                    symbol: "cxx . demo/ Target#".into(),
+                    is_reference: true,
+                    ..Default::default()
+                },
+                Relationship {
+                    symbol: "cxx . demo/ Other#".into(),
+                    is_type_definition: true,
+                    ..Default::default()
+                },
+                Relationship {
+                    symbol: "local 0".into(),
+                    is_type_definition: true,
+                    ..Default::default()
+                },
+                Relationship {
+                    symbol: "cxx . external/ Missing#".into(),
+                    is_reference: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.join(format!("relationships-{origin}.scip"));
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    xref_index::pipeline::import_scip(&xref_index::pipeline::ScipImportOptions {
+        index_dir: idx.to_path_buf(),
+        scip_path,
+        origin: origin.into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+}
+
+fn relationship_base() -> RelationshipBase {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "demo.c", "int src(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    import_relationship_scip(root.path(), idx.path(), "A");
+    import_relationship_scip(root.path(), idx.path(), "B");
+    let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+    let snapshot = searcher.snapshot_id().to_string();
+    let rows_a = searcher.store().scip_relationships(Some("A")).unwrap();
+    let rows_b = searcher.store().scip_relationships(Some("B")).unwrap();
+    let row_a = rows_a
+        .iter()
+        .find(|row| row.target_symbol == "local 0")
+        .expect("origin A local edge");
+    let row_b = rows_b
+        .iter()
+        .find(|row| row.target_symbol == "local 0")
+        .expect("origin B local edge");
+    let target_id = rows_a
+        .iter()
+        .find(|row| row.target_symbol == "cxx . demo/ Target#")
+        .expect("target edge")
+        .target_symbol_id;
+    assert_eq!(row_a.source_symbol_id, row_b.source_symbol_id);
+    assert_ne!(row_a.target_symbol_id, row_b.target_symbol_id);
+    RelationshipBase {
+        root,
+        idx,
+        snapshot,
+        source_id: row_a.source_symbol_id,
+        target_id,
+        local_a_id: row_a.target_symbol_id,
+        local_b_id: row_b.target_symbol_id,
+    }
+}
+
+fn relationship_page_json(page: &xref_index::store::RelationshipPage) -> Value {
+    serde_json::json!({
+        "snapshot_id": page.snapshot_id,
+        "symbol_id": page.symbol_id,
+        "direction": page.direction.as_str(),
+        "origin": page.origin,
+        "limit": page.limit,
+        "edges": page.edges.iter().map(|edge| serde_json::json!({
+            "relationship_id": edge.relationship_id,
+            "origin": edge.origin,
+            "source_symbol": edge.source_symbol,
+            "target_symbol": edge.target_symbol,
+            "source_symbol_id": edge.source_symbol_id,
+            "target_symbol_id": edge.target_symbol_id,
+            "source_file_id": edge.source_file_id,
+            "source_file": edge.source_file,
+            "is_reference": edge.is_reference,
+            "is_implementation": edge.is_implementation,
+            "is_type_definition": edge.is_type_definition,
+            "is_definition": edge.is_definition,
+        })).collect::<Vec<_>>(),
+        "truncated": page.truncated,
+    })
+}
+
+#[tokio::test]
+async fn relationships_endpoint_matches_library_contract_with_two_origins_and_errors() {
+    use xref_index::store::RelationshipDirection;
+
+    let base = relationship_base();
+    let snap = base.snapshot.as_str();
+    let pool = SearcherPool::open(base.idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+    let library = Searcher::open(base.root.path(), base.idx.path()).unwrap();
+
+    let cases = [
+        (
+            "outgoing A limit 2",
+            format!(
+                "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=outgoing&origin=A&limit=2",
+                base.source_id
+            ),
+            base.source_id,
+            RelationshipDirection::Outgoing,
+            Some("A"),
+            Some(2),
+        ),
+        (
+            "outgoing B limit 2",
+            format!(
+                "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=outgoing&origin=B&limit=2",
+                base.source_id
+            ),
+            base.source_id,
+            RelationshipDirection::Outgoing,
+            Some("B"),
+            Some(2),
+        ),
+        (
+            "outgoing A default limit",
+            format!(
+                "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=outgoing&origin=A",
+                base.source_id
+            ),
+            base.source_id,
+            RelationshipDirection::Outgoing,
+            Some("A"),
+            None,
+        ),
+        (
+            "incoming target without origin",
+            format!(
+                "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=incoming",
+                base.target_id
+            ),
+            base.target_id,
+            RelationshipDirection::Incoming,
+            None,
+            None,
+        ),
+        (
+            "incoming target origin B",
+            format!(
+                "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=incoming&origin=B",
+                base.target_id
+            ),
+            base.target_id,
+            RelationshipDirection::Incoming,
+            Some("B"),
+            None,
+        ),
+        (
+            "incoming local A origin A",
+            format!(
+                "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=incoming&origin=A",
+                base.local_a_id
+            ),
+            base.local_a_id,
+            RelationshipDirection::Incoming,
+            Some("A"),
+            None,
+        ),
+        (
+            "incoming local A wrong origin B is empty",
+            format!(
+                "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=incoming&origin=B",
+                base.local_a_id
+            ),
+            base.local_a_id,
+            RelationshipDirection::Incoming,
+            Some("B"),
+            None,
+        ),
+        (
+            "empty outgoing target is empty success",
+            format!(
+                "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=outgoing&origin=A",
+                base.target_id
+            ),
+            base.target_id,
+            RelationshipDirection::Outgoing,
+            Some("A"),
+            None,
+        ),
+    ];
+
+    for (label, uri, symbol_id, direction, origin, limit) in cases {
+        let (status, body) = get(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {body}");
+        let library_page = library
+            .relationships_one_hop(snap, symbol_id, direction, origin, limit)
+            .unwrap();
+        assert_eq!(
+            body,
+            relationship_page_json(&library_page),
+            "{label}: HTTP and library must agree"
+        );
+        if label == "outgoing A limit 2" || label == "outgoing B limit 2" {
+            assert_eq!(body["truncated"], true, "{label}");
+            assert_eq!(body["edges"].as_array().unwrap().len(), 2, "{label}");
+            let expected_origin = if label.contains(" A ") { "A" } else { "B" };
+            assert!(body["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|edge| edge["origin"] == expected_origin));
+        }
+        if label == "outgoing A default limit" {
+            assert_eq!(body["limit"], 20);
+            assert_eq!(body["truncated"], false);
+            assert_eq!(body["edges"].as_array().unwrap().len(), 4);
+        }
+        if label == "incoming target without origin" {
+            assert_eq!(body["edges"].as_array().unwrap().len(), 2);
+            assert!(body["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["origin"] == "A"));
+            assert!(body["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["origin"] == "B"));
+        }
+        if label == "empty outgoing target is empty success"
+            || label == "incoming local A wrong origin B is empty"
+        {
+            assert_eq!(body["edges"], serde_json::json!([]));
+            assert_eq!(body["truncated"], false);
+        }
+    }
+    assert_ne!(base.local_a_id, base.local_b_id);
+
+    // Explicit pin is mandatory; malformed/unknown handles and limits are
+    // typed errors rather than empty successes or clamps.
+    let base_uri = format!(
+        "/api/v1/relationships?symbol_id={}&direction=outgoing&origin=A",
+        base.source_id
+    );
+    let (status, err) = get(&app, &base_uri).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], "bad_request");
+    assert!(err["error"].as_str().unwrap().contains("snapshot_id"));
+    let (status, err) = get(&app, &format!("{base_uri}&snapshot_id=")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], "bad_request");
+    let (status, err) = get(&app, &format!("{base_uri}&snapshot_id=wrong")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["code"], "snapshot_mismatch");
+    let (status, err) = get(
+        &app,
+        &format!(
+            "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=sideways",
+            base.source_id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], "bad_request");
+    let (status, err) = get(
+        &app,
+        &format!("/api/v1/relationships?snapshot_id={snap}&symbol_id=999999999&direction=outgoing"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+    assert_eq!(err["code"], "not_found");
+    for limit in [0, 101] {
+        let (status, err) = get(
+            &app,
+            &format!(
+                "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=outgoing&limit={limit}",
+                base.source_id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "limit={limit}: {err}");
+        assert_eq!(err["code"], "bad_request");
+    }
+
+    let (status, caps) = get(&app, "/api/v1/capabilities").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(caps["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e == "/api/v1/relationships"));
+    assert_eq!(caps["limits"]["relationship_limit_default"], 20);
+    assert_eq!(caps["limits"]["relationship_limit_max"], 100);
+    assert_eq!(caps["features"]["relationships"], true);
+}
+
+#[tokio::test]
+async fn relationships_endpoint_maps_missing_origin_index_to_explicit_error() {
+    use xref_index::store::RelationshipDirection;
+
+    let base = relationship_base();
+    let snap = base.snapshot.as_str();
+    let db_path = base
+        .idx
+        .path()
+        .join("generations")
+        .join(&base.snapshot)
+        .join("index.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_relationships_source_origin;
+             DROP INDEX idx_relationships_target_origin;",
+        )
+        .unwrap();
+    }
+    let pool = SearcherPool::open(base.idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+
+    for (direction, origin) in [("outgoing", "A"), ("incoming", "A")] {
+        let symbol_id = if direction == "outgoing" {
+            base.source_id
+        } else {
+            base.target_id
+        };
+        let (status, err) = get(
+            &app,
+            &format!(
+                "/api/v1/relationships?snapshot_id={snap}&symbol_id={symbol_id}&direction={direction}&origin={origin}"
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{direction}: {err}");
+        assert_eq!(err["code"], "relationship_origin_index_missing");
+        assert_eq!(err["retryable"], false);
+        assert!(err.get("edges").is_none(), "must not be an empty success");
+        let message = err["error"].as_str().unwrap();
+        let expected_index = if direction == "outgoing" {
+            "idx_relationships_source_origin"
+        } else {
+            "idx_relationships_target_origin"
+        };
+        assert!(message.contains(expected_index), "{message}");
+        assert!(message.contains("fresh index"), "{message}");
+        assert!(message.contains("re-import SCIP"), "{message}");
+    }
+
+    // Unfiltered queries still work on the old snapshot (old indexes remain).
+    let library = Searcher::open(base.root.path(), base.idx.path()).unwrap();
+    let (status, body) = get(
+        &app,
+        &format!(
+            "/api/v1/relationships?snapshot_id={snap}&symbol_id={}&direction=outgoing",
+            base.source_id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let library_page = library
+        .relationships_one_hop(
+            snap,
+            base.source_id,
+            RelationshipDirection::Outgoing,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(body, relationship_page_json(&library_page));
+    assert_eq!(body["edges"].as_array().unwrap().len(), 8);
+}

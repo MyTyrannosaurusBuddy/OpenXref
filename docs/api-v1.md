@@ -200,10 +200,11 @@ dry-run、自动 rollback）仍是后续工作。
 
 返回 version/limits/feature negotiation：
 `api_version`、`snapshot_id`、`index_format`、`build`、`endpoints[]`、
-`limits`（search/offset/file lines/file symbols/refs/symbols/files/spans）、
-`features`（full text、definition/symbol/file search、refs、refs keyset
-cursor、include、workspace/snapshot catalog、file outline）以及
-`languages[]`。
+`limits`（search/offset/file lines/file symbols/refs/relationships/symbols/files/spans）、
+`features`（full text、definition/symbol/file search、refs、relationships、
+refs keyset cursor、include、workspace/snapshot catalog、file outline）以及
+`languages[]`。关系端点限额为 `relationship_limit_default=20`、
+`relationship_limit_max=100`。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
 `filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
@@ -656,6 +657,33 @@ tuple 分别有上限（当前 ref 行 1024、target tuple 512），任一上限
 partial，绝不返回未标注的完整结论。`untargeted_origins` 列出只有 ref、
 没有任何 target 的 origin。`complete=false` 时继续带 `next_cursor`（或旧
 `offset`）翻页；不要假定第一页就是全部。
+
+## 9.1 `GET /api/v1/relationships`
+
+库内单跳 SCIP 关系读的 HTTP 桥接，不做图遍历、上下文聚合或推断边。
+
+请求：**必填显式** `snapshot_id`、`symbol_id`、`direction`（`incoming` 或
+`outgoing`）、可选 `origin`、可选 `limit`（默认 20，服务端硬上限 100；
+`0`/`>100` 返回 `400 bad_request`，不静默 clamp）。缺少/空 `snapshot_id`
+返回 `400 bad_request`；不匹配当前 loaded snapshot 返回 `409
+snapshot_mismatch`；不存在的 `symbol_id` 返回 `404 not_found`；非法
+`direction` 返回 `400 bad_request`。只有当快照缺少显式 `origin` 复合索引
+（例如未重建的旧 format-22 generation）且请求带 `origin` 时返回 `409
+{"code":"relationship_origin_index_missing"}`，错误正文带所需索引名及
+“新输出目录 fresh index build + 用原 origin 重新严格导入 SCIP”的恢复指引；
+不会返回空成功，也不会静默回落慢扫描。不带 `origin` 的查询仍可用。
+
+返回（与库 `Searcher::relationships_one_hop` 的 `RelationshipPage` 逐字段一致）：
+`snapshot_id`、`symbol_id`、`direction`（`incoming`/`outgoing`）、`origin`
+（未过滤为 `null`）、`limit`、`truncated`、`edges[]`。每条 edge 只含存储中
+已有证据：`relationship_id`、`origin`、`source_symbol`/`target_symbol`（producer
+原始 raw spelling）、`source_symbol_id`/`target_symbol_id`、`source_file_id`、
+`source_file`（关系边来源文档路径，缺失为 `null`）以及四个直接来自 SCIP flags
+的布尔值 `is_reference`/`is_implementation`/`is_type_definition`/`is_definition`。
+空结果是 `200` + `edges:[]`、`truncated:false`；截断是 `truncated:true` 且最多
+`limit` 条，按 snapshot 内 relationship id 升序稳定返回。不输出位置/span，
+不把边解释为已证明的调用边/动态分派或跨 origin 合并；调用方需结合 flags 与
+raw 证据读取。
 
 ## 10. `GET /api/v1/tree`
 

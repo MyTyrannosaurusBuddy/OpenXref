@@ -1,8 +1,9 @@
 # 有界 SCIP 单跳关系查询（#63）
 
-本切片只新增库内只读的一跳关系查询：从已保存的 `symbol_relationships`
+本切片提供库内只读的一跳关系查询：从已保存的 `symbol_relationships`
 读取一个 symbol handle 的直接入边或出边，不修改存储格式、不迁移、不做图
-遍历/推断调用边，也不接 HTTP/UI/MCP/refs。
+遍历/推断调用边；HTTP 桥接见 `docs/api-v1.md` 的 `GET /api/v1/relationships`
+（#72），不改 UI/MCP/refs。
 
 ## API
 
@@ -106,6 +107,18 @@ cargo test -p xref-index --test scip_relationships one_hop_relationship_query --
   typed `MissingOriginIndex`（含 fresh index / 新输出目录 + 原 origin 重新导入
   SCIP 的恢复指引），不会静默走慢路径。
 
-限制：仅 library 单跳查询；不提供多跳/图 API/HTTP/UI/MCP/refs；不改变
+## HTTP 桥接（#72）
+
+`GET /api/v1/relationships` 复用上述库契约：必填显式 `snapshot_id`、
+`symbol_id`、`direction`，可选 `origin`/`limit`（默认 20、上限 100）。
+HTTP 返回与 `RelationshipPage` 同构的字段和原始 edge 证据；缺 pin/空 pin 为
+`400 bad_request`，错 pin 为 `409 snapshot_mismatch`，未知 handle 为
+`404 not_found`，非法 direction/limit 为 `400 bad_request`；旧 format-22 缺
+显式 origin 索引时映射为 `409 relationship_origin_index_missing`（明确错误而非
+空成功或慢扫描）。不带 `origin` 的查询仍可用。该桥接不新增图遍历/上下文
+聚合/UI/MCP；`docs/api-v1.md` 第 9.1 节记录请求/响应/错误与证据边界。
+
+限制：单跳查询与 HTTP 桥接；不提供多跳/图遍历/UI/MCP/refs；不改变
 `symbol_relationships` 表/格式（format 22 不变，仅新增两个查询复合索引，
-旧快照显式 origin 需重建才能获得该查询）；未做真实大语料查询延迟基准。
+旧快照显式 origin 需 fresh 新输出目录重建并重导原 origin）；未做真实大语料
+查询延迟基准。
