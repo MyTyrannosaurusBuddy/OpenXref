@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/health-response.schema.json",
+  "title": "OpenXref API v1 health response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "liveness",
+    "readiness",
+    "ready",
+    "failed_checks",
+    "overloaded",
+    "snapshot_id",
+    "loaded_generation",
+    "workers",
+    "active_jobs",
+    "available_workers",
+    "queue_timeout_ms",
+    "admission",
+    "build"
+  ],
+  "properties": {
+    "status": { "type": "string", "enum": ["ok", "degraded"] },
+    "liveness": { "const": "ok" },
+    "readiness": {
+      "type": "string",
+      "enum": ["loaded_snapshot", "degraded"],
+      "description": "loaded_snapshot when ready, degraded otherwise; HTTP status stays 200."
+    },
+    "ready": { "type": "boolean" },
+    "failed_checks": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Empty when ready; otherwise snapshot_sqlite, content_pack:<id>, static:index.html, static:build-info.json, and/or connection_pool."
+    },
+    "overloaded": {
+      "type": "boolean",
+      "description": "active_jobs >= workers || available_workers == 0."
+    },
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "loaded_generation": { "type": "string", "minLength": 1 },
+    "workers": { "type": "integer", "minimum": 1 },
+    "active_jobs": { "type": "integer", "minimum": 0 },
+    "available_workers": { "type": "integer", "minimum": 0 },
+    "queue_timeout_ms": { "type": "integer", "minimum": 1 },
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "queue_entries_total",
+        "waiting_now",
+        "available_permits",
+        "in_flight_now",
+        "queue_timeouts_total",
+        "queue_cancelled_total",
+        "queue_closed_total",
+        "queue_acquired_total",
+        "queue_wait_ms_total",
+        "queue_wait_ms_max",
+        "queue_timeout_wait_ms_total",
+        "queue_timeout_wait_ms_max",
+        "queue_cancelled_wait_ms_total",
+        "queue_cancelled_wait_ms_max",
+        "queue_closed_wait_ms_total",
+        "queue_closed_wait_ms_max",
+        "executing_now",
+        "executions_never_started_total",
+        "executions_started_total",
+        "executions_finished_total",
+        "executions_succeeded_total",
+        "executions_errored_total",
+        "executions_panicked_total",
+        "execution_ms_total",
+        "execution_ms_max"
+      ],
+      "properties": {
+        "queue_entries_total": { "type": "integer", "minimum": 0 },
+        "waiting_now": { "type": "integer", "minimum": 0 },
+        "available_permits": { "type": "integer", "minimum": 0 },
+        "in_flight_now": { "type": "integer", "minimum": 0 },
+        "queue_timeouts_total": { "type": "integer", "minimum": 0 },
+        "queue_cancelled_total": { "type": "integer", "minimum": 0 },
+        "queue_closed_total": { "type": "integer", "minimum": 0 },
+        "queue_acquired_total": { "type": "integer", "minimum": 0 },
+        "queue_wait_ms_total": { "type": "integer", "minimum": 0 },
+        "queue_wait_ms_max": { "type": "integer", "minimum": 0 },
+        "queue_timeout_wait_ms_total": { "type": "integer", "minimum": 0 },
+        "queue_timeout_wait_ms_max": { "type": "integer", "minimum": 0 },
+        "queue_cancelled_wait_ms_total": { "type": "integer", "minimum": 0 },
+        "queue_cancelled_wait_ms_max": { "type": "integer", "minimum": 0 },
+        "queue_closed_wait_ms_total": { "type": "integer", "minimum": 0 },
+        "queue_closed_wait_ms_max": { "type": "integer", "minimum": 0 },
+        "executing_now": { "type": "integer", "minimum": 0 },
+        "executions_never_started_total": { "type": "integer", "minimum": 0 },
+        "executions_started_total": { "type": "integer", "minimum": 0 },
+        "executions_finished_total": { "type": "integer", "minimum": 0 },
+        "executions_succeeded_total": { "type": "integer", "minimum": 0 },
+        "executions_errored_total": { "type": "integer", "minimum": 0 },
+        "executions_panicked_total": { "type": "integer", "minimum": 0 },
+        "execution_ms_total": { "type": "integer", "minimum": 0 },
+        "execution_ms_max": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "commit", "dirty", "index_format"],
+      "properties": {
+        "version": { "type": "string" },
+        "commit": { "type": "string" },
+        "dirty": { "type": "string" },
+        "index_format": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "ready": { "const": true } },
+        "required": ["ready"]
+      },
+      "then": {
+        "properties": {
+          "status": { "const": "ok" },
+          "readiness": { "const": "loaded_snapshot" },
+          "failed_checks": { "maxItems": 0 }
+        }
+      },
+      "else": {
+        "properties": {
+          "status": { "const": "degraded" },
+          "readiness": { "const": "degraded" },
+          "failed_checks": { "minItems": 1 }
+        }
+      }
+    }
+  ]
+}

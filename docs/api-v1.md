@@ -49,39 +49,64 @@ occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过�
 `extractor_version`），不通过 `stats` 暴露。
 
 ## 2.1 `GET /api/v1/health`
-请求不要求 snapshot pin。返回进程存活、当前加载的快照与有界执行器状态：
-`status`/`liveness`、`readiness`（`loaded_snapshot`）、`ready`、`overloaded`、
-`snapshot_id`、`loaded_generation`、`workers`、`active_jobs`、
-`available_workers`、`queue_timeout_ms`、`build`。这是 liveness + loaded
-snapshot + admission telemetry，不表示磁盘 CURRENT 检查、资源配额或所有
-origin 都完整；`overloaded=true` 说明当前活跃 job 已达到 worker 上限。
+请求不要求 snapshot pin，**HTTP 状态码保持 200**（就绪失败也返回 200，不改成
+503/剔除 liveness）。旧顶层字段保持兼容：`status`、`liveness`、`readiness`、
+`ready`、`overloaded`、`snapshot_id`、`loaded_generation`、`workers`、
+`active_jobs`、`available_workers`、`queue_timeout_ms`、`build`；新增
+`failed_checks`（始终为数组）与 `admission`（结构化进程内准入遥测）。
 
-服务端同时在进程内维护无查询文本、无路径、无 snapshot 内容的
-`AdmissionStats`（`AppState::admission_stats()`，保持 `/api/v1/health` 旧
-响应字段不变，当前不新增 HTTP 字段）：
+就绪（readiness）判据：
 
-- `queue_entries_total`：进入 admission 等待的 `run()` 次数；
-  `waiting_now`：当前等待 permit 的请求数。
-- `queue_acquired_total`：获得 permit 的次数；`queue_wait_ms_total/max`：这些
-  成功入队等待的排队耗时（从进入 `run` 到获得 permit，ms）。
+- 已加载 snapshot 的 `index.sqlite` 存在、可打开读取且长度与加载时一致
+  （失败项 `snapshot_sqlite`）；
+- manifest 中每个 content pack 文件存在、可打开读取且长度与加载时一致
+  （失败项 `content_pack:<id>`）；
+- 配置了 `--static-dir` 时，`index.html` 与 `build-info.json` 存在且可读
+  （失败项 `static:index.html` / `static:build-info.json`）；
+- 连接池至少有一个空闲只读连接（失败项 `connection_pool`）。
+
+就绪时：`status="ok"`、`readiness="loaded_snapshot"`、`ready=true`、
+`failed_checks=[]`；任一失败时：`status="degraded"`、
+`readiness="degraded"`、`ready=false`、`failed_checks` 列出失败项，`liveness`
+仍为 `"ok"`。磁盘/文件检查结果按短 TTL（1 秒）缓存，避免高频探针反复 stat；
+连接池耗尽不缓存、立即反映，TTL 后磁盘状态变化也会反映。`overloaded` 按
+`active_jobs >= workers || available_workers == 0` 判断，消除 permit 已取走
+但 `active_jobs` 尚未自增的窗口。该端点仍是 liveness + 已加载 snapshot/
+静态目录可读性 + admission telemetry，不检查磁盘 CURRENT 是否推进、资源配额
+或所有 origin 是否完整。
+
+`admission` 无查询文本、无路径、无 snapshot 内容，字段为 `AdmissionStats`：
+
+- `queue_entries_total`：进入 admission 等待的 `run()` 次数；`waiting_now`：
+  当前等待 permit 的请求数；`available_permits`：当前空闲 permit 数；
+  `in_flight_now`：持有 permit（从准入到释放）的请求数。
+- `queue_acquired_total`：获得 permit 的次数；`queue_wait_ms_total/max`：
+  这些成功获准请求的排队耗时（从进入 `run()` 到获得 permit）。
 - `queue_timeouts_total` / `queue_timeout_wait_ms_total/max`：超过
   `queue_timeout` 返回 typed `busy` 的次数与等待耗时；排队超时不会启动
   blocking work。
-- `queue_cancelled_total` / `queue_cancelled_wait_ms_total/max`：在等待
-  permit 期间 future 被 drop/abort 的次数与等待耗时；同样不会启动 blocking
-  work。`queue_closed_total`：等待时 semaphore 已关闭（shutdown）。
-- `executing_now` 取自 `/health` 同一 `active_jobs` gauge；
-  `executions_started_total` 只在实际 blocking closure 开始
-  时递增，`executions_finished_total` 在 closure 正常返回、错误返回或 unwind
-  时递增；`execution_ms_total/max` 是这些已结束 closure 的执行耗时，与排队
-  耗时分开统计。
-- 采样限制：所有字段是独立的 relaxed atomic，`admission_stats()` 不是一致性
-  快照；并发更新时可能短暂观察到例如 `queue_acquired` 与
-  `executions_started` 不一致、`executions_finished` 与 `executing_now` 跨事件
-  错位，或 max 与 total 的读取代际差。耗时是 wall-clock 毫秒向下取整，只看
-  已完成/已终止的等待或执行样本；排队等待从 `run()` 入口到 permit 获取，
-  执行耗时从 blocking closure 开始到结束（不含获得 permit 到 closure 被调度
-  之间的调度延迟，也不提供执行期强制取消）。
+- `queue_cancelled_total` / `queue_cancelled_wait_ms_total/max`：等待 permit
+  期间 future 被 drop/abort 的次数与等待耗时；同样不会启动 blocking work。
+- `queue_closed_total` / `queue_closed_wait_ms_total/max`：等待时 semaphore
+  已关闭（shutdown）的次数与等待耗时。
+- `executions_never_started_total`：已获得 permit 但 blocking work 未开始的
+  次数（连接池取连接失败，或 runtime 在任务执行前取消）；不计入执行耗时样本。
+- `executions_started_total`：取到连接后、调用闭包 `f` 前实际开始执行的次数；
+  `executing_now` 取自 `/health` 同一 `active_jobs` gauge。
+- `executions_finished_total` = `executions_succeeded_total` +
+  `executions_errored_total` + `executions_panicked_total`；成功/typed error/
+  panic（闭包内 `catch_unwind` 区分后重新 unwind）分别计数。
+- `execution_ms_total/max`：仅统计已结束的真实执行耗时；与排队耗时分开。
+  连接获取时间不计入执行耗时，由 `in_flight_now` / `never_started` 反映。
+- 时间均为基于 `Instant` 的单调毫秒（向下取整），不是 wall-clock；`*_max`
+  是进程生命周期最大值、无 reset/窗口，`*_total` 速率需外部两次采样差分；
+  本端点不提供 histogram/分桶。
+- 客户端断开时，已开始的 blocking closure 会继续跑完并按最终结果（成功/
+  错误/panic）与耗时计账，不提供执行期强制取消。
+- 采样限制：所有字段是独立 relaxed atomic，`admission` 不是一致性快照；并发
+  更新时可能短暂观察到例如 `queue_acquired` 与 `executions_started` 不一致、
+  `executions_finished` 与 `executing_now` 跨事件错位，或 max 与 total 的代际
+  差，不能用差值做精确配额判断。
 
 ## 2.2 `GET /api/v1/workspace`
 

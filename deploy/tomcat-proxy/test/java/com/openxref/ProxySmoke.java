@@ -65,6 +65,15 @@ public final class ProxySmoke {
                     "other routing: " + r.text());
             check(!r.text().contains("A "), "other leaked into xnu backend");
 
+            // Health readiness uses HTTP 200 even when degraded; the proxy must
+            // pass the JSON body through without turning it into an error page.
+            r = call(servlet, "GET", "/openxref/xnu/api/v1/health", null);
+            check(r.status == 200, "xnu health status " + r.status);
+            check(r.text().contains("A GET /api/v1/health"), "health routing: " + r.text());
+            check(r.header("Content-Type") != null
+                            && r.header("Content-Type").startsWith("application/json"),
+                    "health content type " + r.header("Content-Type"));
+
             // Same asset path on two projects resolves to the owning backend.
             r = call(servlet, "GET", "/openxref/xnu/", null);
             check(r.text().contains("A GET /"), "xnu entry: " + r.text());

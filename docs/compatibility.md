@@ -105,11 +105,18 @@ packs remain reusable across that provenance-only generation.
 2. Stop the project server (or use a second port).
 3. Run `xref index <source> -o <index-dir>` with the new binary. This publishes
    `CURRENT` only after the new generation is complete.
-4. Start the new binary, then verify `/api/v1/health` returns JSON with
-   `ready=true`, `liveness="ok"`, `readiness="loaded_snapshot"`, and the
-   expected `snapshot_id`/`build.commit`. Then check `/api/v1/capabilities`
-   and a known file/xref query. Do not treat a SPA fallback HTML 200 as a
-   health check.
+4. Start the new binary, then verify `/api/v1/health` returns HTTP 200 JSON
+   with `ready=true`, `liveness="ok"`, `readiness="loaded_snapshot"`,
+   `failed_checks=[]`, and the expected `snapshot_id`/`build.commit`
+   (`admission` telemetry is included). Readiness verifies loaded
+   `index.sqlite`, content packs, configured `static-dir`
+   `index.html`/`build-info.json`, and an idle pool connection; failures stay
+   HTTP 200 with `status/readiness="degraded"`, `ready=false` and failed
+   check ids (`snapshot_sqlite`, `content_pack:<id>`,
+   `static:index.html`, `static:build-info.json`, `connection_pool`). Disk
+   checks are cached for 1 second; pool availability is live. Then check
+   `/api/v1/capabilities` and a known file/xref query. Do not treat a SPA
+   fallback HTML 200 as a health check.
 5. Keep the previous binary and generation until the new one has been checked.
 
 ## Rollback procedure

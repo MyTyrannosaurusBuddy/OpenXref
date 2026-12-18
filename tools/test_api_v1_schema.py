@@ -34,6 +34,7 @@ SCHEMAS = {
     "search": load_schema("search-response.schema.json"),
     "file": load_schema("file-response.schema.json"),
     "spans": load_schema("spans-response.schema.json"),
+    "health": load_schema("health-response.schema.json"),
 }
 VALIDATORS = {
     name: Draft202012Validator(schema) for name, schema in SCHEMAS.items()
@@ -641,6 +642,35 @@ class ApiSchemaTest(unittest.TestCase):
         contradiction["partial_reason"] = "unexpected"
         with self.assertRaises(ValidationError):
             VALIDATORS["spans"].validate(contradiction)
+
+    def test_health_readiness_and_admission_telemetry_schema(self) -> None:
+        status, _headers, health = self.get("/api/v1/health")
+        self.assertEqual(status, 200)
+        validate("health", health)
+        self.assertIn(health["status"], ("ok", "degraded"))
+        self.assertEqual(health["liveness"], "ok")
+        self.assertEqual(health["ready"], health["status"] == "ok")
+        self.assertEqual(health["ready"], health["readiness"] == "loaded_snapshot")
+        self.assertEqual(health["ready"], len(health["failed_checks"]) == 0)
+        admission = health["admission"]
+        self.assertEqual(
+            admission["executions_finished_total"],
+            admission["executions_succeeded_total"]
+            + admission["executions_errored_total"]
+            + admission["executions_panicked_total"],
+        )
+        # The closed health schema must reject a degraded response claiming ready.
+        contradiction = json.loads(json.dumps(health))
+        contradiction.update(
+            status="degraded",
+            readiness="degraded",
+            ready=False,
+            failed_checks=["static:index.html"],
+        )
+        validate("health", contradiction)
+        contradiction["ready"] = True
+        with self.assertRaises(ValidationError):
+            VALIDATORS["health"].validate(contradiction)
 
     def test_spans_budget_flag_matrix_and_unified_known_counts(self) -> None:
         status, _headers, complete = self.get(

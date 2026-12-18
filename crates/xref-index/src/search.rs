@@ -45,6 +45,23 @@ pub struct LoadedSegment {
     pub header: Header,
 }
 
+/// One content pack file recorded at snapshot load time for readiness checks.
+#[derive(Debug, Clone)]
+pub struct ContentPackFile {
+    pub id: String,
+    pub path: std::path::PathBuf,
+    pub len: u64,
+}
+
+/// On-disk files belonging to a loaded snapshot. Readiness checks stat/open
+/// and length-match these paths instead of trusting the live memory maps.
+#[derive(Debug, Clone)]
+pub struct SnapshotReadinessFiles {
+    pub sqlite_path: std::path::PathBuf,
+    pub sqlite_len: u64,
+    pub content_packs: Vec<ContentPackFile>,
+}
+
 /// Immutable per-snapshot data, shared by all read workers.
 pub struct SnapshotData {
     segments: Vec<LoadedSegment>,
@@ -56,6 +73,7 @@ pub struct SnapshotData {
     doc_to_file: HashMap<u32, i64>,
     generation: String,
     sqlite_path: std::path::PathBuf,
+    readiness: SnapshotReadinessFiles,
     import: Option<serde_json::Value>,
     /// Immutable capture-time source revision provenance from the manifest.
     source_revision: Option<serde_json::Value>,
@@ -105,6 +123,16 @@ impl SearcherPool {
 
     pub fn workers(&self) -> usize {
         self.idle.lock().unwrap().len()
+    }
+
+    /// Number of idle connections currently available in the pool.
+    pub fn available_connections(&self) -> usize {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Snapshot files recorded at load time for readiness verification.
+    pub fn readiness_files(&self) -> &SnapshotReadinessFiles {
+        &self.snapshot.readiness
     }
 
     pub fn snapshot_id(&self) -> &str {
@@ -321,6 +349,7 @@ pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<Snapsho
     }
     let doc_states = crate::segments::doc_states(&manifest)?;
     let mut content: HashMap<String, Mmap> = HashMap::new();
+    let mut content_pack_files: Vec<ContentPackFile> = Vec::new();
     if let Some(packs) = manifest["content"]["packs"].as_array() {
         for p in packs {
             let id = p["id"].as_str().context("content pack id")?;
@@ -332,12 +361,23 @@ pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<Snapsho
                 "unsafe content pack reference"
             );
             let pack_dir = index_dir.join("generations").join(pack_gen);
-            let f = fs::File::open(pack_dir.join(file))
+            let pack_path = pack_dir.join(file);
+            let f = fs::File::open(&pack_path)
                 .with_context(|| format!("content pack {pack_gen}/{file}"))?;
-            content.insert(id.to_string(), unsafe { Mmap::map(&f)? });
+            let mmap = unsafe { Mmap::map(&f)? };
+            content_pack_files.push(ContentPackFile {
+                id: id.to_string(),
+                path: pack_path,
+                len: mmap.len() as u64,
+            });
+            content.insert(id.to_string(), mmap);
         }
     }
-    let store = Store::open(&gen_dir.join("index.sqlite"))?;
+    let sqlite_path = gen_dir.join("index.sqlite");
+    let sqlite_len = fs::metadata(&sqlite_path)
+        .with_context(|| format!("stat generation '{generation}' index.sqlite"))?
+        .len();
+    let store = Store::open(&sqlite_path)?;
     let fmt: u32 = store
         .get_meta("format")?
         .and_then(|s| s.parse().ok())
@@ -399,7 +439,12 @@ pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<Snapsho
         tree_index,
         doc_to_file,
         generation: generation.to_string(),
-        sqlite_path: gen_dir.join("index.sqlite"),
+        sqlite_path: sqlite_path.clone(),
+        readiness: SnapshotReadinessFiles {
+            sqlite_path,
+            sqlite_len,
+            content_packs: content_pack_files,
+        },
         import: manifest.get("import").cloned().filter(|v| !v.is_null()),
         source_revision: manifest
             .get("source_revision")

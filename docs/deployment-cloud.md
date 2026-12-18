@@ -106,6 +106,15 @@ bash ~/openxref/deploy/cloud/stop.sh
 ```
 
 `start.sh` binds `127.0.0.1:7891`; only the Tomcat proxy exposes it.
+`/api/v1/health` always uses HTTP 200: healthy returns `ready=true` with
+`failed_checks=[]`; missing/unreadable generation sqlite, content packs,
+configured `static-dir` files (`index.html`, `build-info.json`) or no idle
+pool connection returns `status/readiness="degraded"`, `ready=false` with
+`failed_checks` listing the exact failure. Disk checks use a 1-second TTL;
+pool exhaustion is live. `admission` exposes process-local queue/execution
+counters (`queue_entries_total`, `available_permits`, `in_flight_now`,
+outcome counters) without request text or paths. Deploy checks should require
+HTTP 200 + `ready=true` + empty `failed_checks`, not merely HTTP 200.
 
 ## Current xnu deployment
 

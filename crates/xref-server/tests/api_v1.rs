@@ -945,6 +945,7 @@ async fn health_is_snapshot_scoped_and_does_not_require_pinning() {
     assert_eq!(v["liveness"], "ok");
     assert_eq!(v["readiness"], "loaded_snapshot");
     assert_eq!(v["ready"], true);
+    assert_eq!(v["failed_checks"], serde_json::json!([]));
     assert_eq!(v["overloaded"], false);
     assert_eq!(v["snapshot_id"], f.snapshot);
     assert_eq!(v["loaded_generation"], f.snapshot);
@@ -952,6 +953,86 @@ async fn health_is_snapshot_scoped_and_does_not_require_pinning() {
     assert!(v["available_workers"].as_u64().unwrap() >= 1);
     assert!(v["queue_timeout_ms"].as_u64().unwrap() >= 1);
     assert!(v["build"]["commit"].is_string());
+    let admission = &v["admission"];
+    assert_eq!(admission["waiting_now"], 0);
+    assert_eq!(admission["executing_now"], 0);
+    assert_eq!(admission["in_flight_now"], 0);
+    assert_eq!(admission["queue_entries_total"], 0);
+    assert!(admission["available_permits"].is_u64());
+
+    // Stats runs through admission; the HTTP health outlet exposes the
+    // counters to operators (not only internal tests).
+    let (s, _stats) = get(&f.app, "/api/v1/stats").await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = get(&f.app, "/api/v1/health").await;
+    assert_eq!(s, StatusCode::OK);
+    let admission = &v["admission"];
+    assert!(
+        admission["queue_entries_total"].as_u64().unwrap() >= 1,
+        "{v}"
+    );
+    assert!(
+        admission["queue_acquired_total"].as_u64().unwrap() >= 1,
+        "{v}"
+    );
+    assert!(
+        admission["executions_started_total"].as_u64().unwrap() >= 1,
+        "{v}"
+    );
+    assert!(
+        admission["executions_finished_total"].as_u64().unwrap() >= 1,
+        "{v}"
+    );
+    assert_eq!(
+        admission["executions_succeeded_total"], admission["executions_finished_total"],
+        "{v}"
+    );
+    assert_eq!(admission["executions_errored_total"], 0);
+    assert_eq!(admission["executions_panicked_total"], 0);
+    assert_eq!(admission["executions_never_started_total"], 0);
+    assert_eq!(admission["in_flight_now"], 0);
+    assert_eq!(admission["executing_now"], 0);
+    assert!(admission["execution_ms_total"].is_u64());
+    assert!(admission["queue_closed_wait_ms_total"].is_u64());
+    assert!(admission["queue_closed_wait_ms_max"].is_u64());
+}
+
+#[tokio::test]
+async fn health_http_returns_200_degraded_for_missing_static_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int x(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let static_dir = tempfile::tempdir().unwrap();
+    write(static_dir.path(), "index.html", "<html></html>");
+    write(static_dir.path(), "build-info.json", "{}");
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(
+        pool,
+        Some(static_dir.path().to_path_buf()),
+        2,
+        Vec::new(),
+    );
+    let (s, healthy) = get(&app, "/api/v1/health").await;
+    assert_eq!(s, StatusCode::OK, "{healthy}");
+    assert_eq!(healthy["ready"], true);
+    assert_eq!(healthy["failed_checks"], serde_json::json!([]));
+    fs::remove_dir_all(static_dir.path()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (s, degraded) = get(&app, "/api/v1/health").await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "readiness uses 200, never 503: {degraded}"
+    );
+    assert_eq!(degraded["status"], "degraded");
+    assert_eq!(degraded["liveness"], "ok");
+    assert_eq!(degraded["readiness"], "degraded");
+    assert_eq!(degraded["ready"], false);
+    assert_eq!(
+        degraded["failed_checks"],
+        serde_json::json!(["static:index.html", "static:build-info.json"])
+    );
 }
 
 #[tokio::test]

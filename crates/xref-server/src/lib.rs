@@ -12,7 +12,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -211,6 +211,8 @@ fn fit_json_array(value: &mut Value, key: &str, items: Vec<Value>, max_bytes: us
 }
 /// Upper bound on concurrently executing blocking workers.
 const MAX_WORKERS: usize = 64;
+/// Readiness disk-check cache TTL. Pool availability is always sampled live.
+const READINESS_CACHE_TTL: Duration = Duration::from_millis(1000);
 
 /// Process-local structured admission telemetry (no query text, paths or
 /// snapshot data). Fields are sampled independently from atomics; see
@@ -221,6 +223,10 @@ pub struct AdmissionStats {
     pub queue_entries_total: u64,
     /// Calls currently waiting for a worker permit.
     pub waiting_now: usize,
+    /// Semaphore permits currently available.
+    pub available_permits: usize,
+    /// Permits currently held from admission through release.
+    pub in_flight_now: usize,
     /// Waits that exceeded `queue_timeout` and returned typed `busy`.
     pub queue_timeouts_total: u64,
     /// Waiting futures dropped/cancelled before admission (no blocking work).
@@ -229,22 +235,31 @@ pub struct AdmissionStats {
     pub queue_closed_total: u64,
     /// Calls that acquired a worker permit.
     pub queue_acquired_total: u64,
-    /// Sum of wait durations for admitted calls (milliseconds).
+    /// Sum of wait durations for admitted calls (monotonic ms).
     pub queue_wait_ms_total: u64,
     pub queue_wait_ms_max: u64,
-    /// Sum of wait durations for timed-out calls (milliseconds).
+    /// Sum of wait durations for timed-out calls (monotonic ms).
     pub queue_timeout_wait_ms_total: u64,
     pub queue_timeout_wait_ms_max: u64,
-    /// Sum of wait durations for calls cancelled while waiting (milliseconds).
+    /// Sum of wait durations for calls cancelled while waiting (monotonic ms).
     pub queue_cancelled_wait_ms_total: u64,
     pub queue_cancelled_wait_ms_max: u64,
+    /// Sum of wait durations for calls closed during shutdown (monotonic ms).
+    pub queue_closed_wait_ms_total: u64,
+    pub queue_closed_wait_ms_max: u64,
     /// Blocking workers currently executing (mirrors `/health active_jobs`).
     pub executing_now: usize,
-    /// Blocking closures that actually began execution.
+    /// Permits acquired whose blocking work never started (pool acquire
+    /// failure or task cancelled before execution).
+    pub executions_never_started_total: u64,
+    /// Blocking executions that actually began after connection acquisition.
     pub executions_started_total: u64,
-    /// Blocking closures that ended (success, error, or unwind/panic).
+    /// Executions that ended successfully/with error/panic (sum of the three).
     pub executions_finished_total: u64,
-    /// Sum of completed blocking-closure durations (milliseconds).
+    pub executions_succeeded_total: u64,
+    pub executions_errored_total: u64,
+    pub executions_panicked_total: u64,
+    /// Sum of completed execution durations (monotonic ms; real executions only).
     pub execution_ms_total: u64,
     pub execution_ms_max: u64,
 }
@@ -263,8 +278,15 @@ struct AdmissionMetrics {
     queue_timeout_wait_ms_max: AtomicU64,
     queue_cancelled_wait_ms_total: AtomicU64,
     queue_cancelled_wait_ms_max: AtomicU64,
+    queue_closed_wait_ms_total: AtomicU64,
+    queue_closed_wait_ms_max: AtomicU64,
+    in_flight: AtomicUsize,
+    executions_never_started: AtomicU64,
     executions_started: AtomicU64,
     executions_finished: AtomicU64,
+    executions_succeeded: AtomicU64,
+    executions_errored: AtomicU64,
+    executions_panicked: AtomicU64,
     execution_ms_total: AtomicU64,
     execution_ms_max: AtomicU64,
 }
@@ -284,10 +306,12 @@ fn update_max(counter: &AtomicU64, value: u64) {
 }
 
 impl AdmissionMetrics {
-    fn snapshot(&self, active_jobs: usize) -> AdmissionStats {
+    fn snapshot(&self, active_jobs: usize, available_permits: usize) -> AdmissionStats {
         AdmissionStats {
             queue_entries_total: self.queue_entries.load(Ordering::Relaxed),
             waiting_now: self.waiting.load(Ordering::Relaxed),
+            available_permits,
+            in_flight_now: self.in_flight.load(Ordering::Relaxed),
             queue_timeouts_total: self.queue_timeouts.load(Ordering::Relaxed),
             queue_cancelled_total: self.queue_cancelled.load(Ordering::Relaxed),
             queue_closed_total: self.queue_closed.load(Ordering::Relaxed),
@@ -300,13 +324,25 @@ impl AdmissionMetrics {
                 .queue_cancelled_wait_ms_total
                 .load(Ordering::Relaxed),
             queue_cancelled_wait_ms_max: self.queue_cancelled_wait_ms_max.load(Ordering::Relaxed),
+            queue_closed_wait_ms_total: self.queue_closed_wait_ms_total.load(Ordering::Relaxed),
+            queue_closed_wait_ms_max: self.queue_closed_wait_ms_max.load(Ordering::Relaxed),
             executing_now: active_jobs,
+            executions_never_started_total: self.executions_never_started.load(Ordering::Relaxed),
             executions_started_total: self.executions_started.load(Ordering::Relaxed),
             executions_finished_total: self.executions_finished.load(Ordering::Relaxed),
+            executions_succeeded_total: self.executions_succeeded.load(Ordering::Relaxed),
+            executions_errored_total: self.executions_errored.load(Ordering::Relaxed),
+            executions_panicked_total: self.executions_panicked.load(Ordering::Relaxed),
             execution_ms_total: self.execution_ms_total.load(Ordering::Relaxed),
             execution_ms_max: self.execution_ms_max.load(Ordering::Relaxed),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct ReadinessCache {
+    checked_at: Instant,
+    failed_checks: Vec<String>,
 }
 
 pub struct AppState {
@@ -317,6 +353,8 @@ pub struct AppState {
     admission: Arc<AdmissionMetrics>,
     queue_timeout: Duration,
     cors_enabled: bool,
+    static_dir: Option<PathBuf>,
+    readiness_cache: Mutex<Option<ReadinessCache>>,
 }
 
 type Shared = Arc<AppState>;
@@ -324,7 +362,7 @@ type Shared = Arc<AppState>;
 impl AppState {
     #[cfg(test)]
     fn with_timeout(pool: Arc<SearcherPool>, workers: usize, queue_timeout: Duration) -> Arc<Self> {
-        Self::with_options(pool, workers, Some(queue_timeout), false)
+        Self::with_options(pool, workers, Some(queue_timeout), false, None)
     }
 
     fn with_options(
@@ -332,6 +370,7 @@ impl AppState {
         workers: usize,
         queue_timeout: Option<Duration>,
         cors_enabled: bool,
+        static_dir: Option<PathBuf>,
     ) -> Arc<Self> {
         let queue_timeout = queue_timeout.unwrap_or_else(|| {
             let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
@@ -350,14 +389,17 @@ impl AppState {
             admission: Arc::new(AdmissionMetrics::default()),
             queue_timeout,
             cors_enabled,
+            static_dir,
+            readiness_cache: Mutex::new(None),
         })
     }
 
     /// Snapshot the process-local admission counters. This is a diagnostic
     /// read of independent atomics, not a linearizable point-in-time view.
     pub fn admission_stats(&self) -> AdmissionStats {
-        self.admission
-            .snapshot(self.active_jobs.load(Ordering::Relaxed))
+        let active = self.active_jobs.load(Ordering::Relaxed);
+        let available = self.sem.available_permits();
+        self.admission.snapshot(active, available)
     }
 }
 
@@ -389,6 +431,7 @@ impl WaitGuard {
         self.settled = true;
         self.metrics.waiting.fetch_sub(1, Ordering::Relaxed);
         self.metrics.queue_acquired.fetch_add(1, Ordering::Relaxed);
+        self.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
         self.record_wait(
             &self.metrics.queue_wait_ms_total,
             &self.metrics.queue_wait_ms_max,
@@ -409,6 +452,10 @@ impl WaitGuard {
         self.settled = true;
         self.metrics.waiting.fetch_sub(1, Ordering::Relaxed);
         self.metrics.queue_closed.fetch_add(1, Ordering::Relaxed);
+        self.record_wait(
+            &self.metrics.queue_closed_wait_ms_total,
+            &self.metrics.queue_closed_wait_ms_max,
+        );
     }
 }
 
@@ -427,11 +474,46 @@ impl Drop for WaitGuard {
     }
 }
 
-/// Tracks an actually-started blocking closure, including unwinds/panics.
+/// Holds an admitted permit and keeps the explicit `in_flight_now` gauge in
+/// sync with the permit lifetime, including tasks cancelled before execution.
+struct PermitGuard {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    metrics: Arc<AdmissionMetrics>,
+}
+
+impl PermitGuard {
+    fn new(permit: tokio::sync::OwnedSemaphorePermit, metrics: Arc<AdmissionMetrics>) -> Self {
+        Self {
+            permit: Some(permit),
+            metrics,
+        }
+    }
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        // Settle the gauge at the permit boundary. Independent atomics are
+        // still not a linearizable snapshot; see docs/api-v1.md.
+        drop(self.permit.take());
+        self.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ExecutionOutcome {
+    Success,
+    Error,
+    Panic,
+}
+
+/// Tracks an actually-started blocking execution, including panics. The guard
+/// is created only after a pooled connection is acquired and `f` is about to
+/// run, so connection-acquire failures never inject zero-ms execution samples.
 struct ExecutionGuard {
     active: Arc<AtomicUsize>,
     metrics: Arc<AdmissionMetrics>,
     started: Instant,
+    outcome: Option<ExecutionOutcome>,
 }
 
 impl ExecutionGuard {
@@ -442,13 +524,37 @@ impl ExecutionGuard {
             active,
             metrics,
             started: Instant::now(),
+            outcome: None,
         }
+    }
+
+    fn finish(mut self, outcome: ExecutionOutcome) {
+        self.outcome = Some(outcome);
+        // Drop records counters and releases the active gauge.
     }
 }
 
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
         let ms = elapsed_ms(self.started);
+        let outcome = self.outcome.unwrap_or(ExecutionOutcome::Panic);
+        match outcome {
+            ExecutionOutcome::Success => {
+                self.metrics
+                    .executions_succeeded
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            ExecutionOutcome::Error => {
+                self.metrics
+                    .executions_errored
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            ExecutionOutcome::Panic => {
+                self.metrics
+                    .executions_panicked
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
         self.metrics
             .executions_finished
             .fetch_add(1, Ordering::Relaxed);
@@ -467,37 +573,71 @@ where
     F: FnOnce(&Searcher) -> Result<T, ApiError> + Send + 'static,
 {
     let wait = WaitGuard::start(Arc::clone(&st.admission));
-    let permit = match tokio::time::timeout(st.queue_timeout, st.sem.clone().acquire_owned()).await
-    {
-        Ok(Ok(permit)) => {
-            wait.acquired();
-            permit
-        }
-        Ok(Err(_)) => {
-            wait.closed();
-            return Err(ApiError::internal("server shutting down".into()));
-        }
-        Err(_) => {
-            wait.timeout();
-            return Err(ApiError::busy(format!(
-                "query queue exceeded {} ms",
-                st.queue_timeout.as_millis()
-            )));
-        }
-    };
+    let raw_permit =
+        match tokio::time::timeout(st.queue_timeout, st.sem.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => {
+                wait.acquired();
+                permit
+            }
+            Ok(Err(_)) => {
+                wait.closed();
+                return Err(ApiError::internal("server shutting down".into()));
+            }
+            Err(_) => {
+                wait.timeout();
+                return Err(ApiError::busy(format!(
+                    "query queue exceeded {} ms",
+                    st.queue_timeout.as_millis()
+                )));
+            }
+        };
+    let permit = PermitGuard::new(raw_permit, Arc::clone(&st.admission));
     let pool = Arc::clone(&st.pool);
     let active = Arc::clone(&st.active_jobs);
     let metrics = Arc::clone(&st.admission);
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let _execution = ExecutionGuard::start(active, metrics);
-        let searcher = pool
-            .acquire()
-            .ok_or_else(|| ApiError::internal("no idle connection".into()))?;
-        f(&searcher)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker failed: {e}")))?
+    let join_metrics = Arc::clone(&st.admission);
+    let join = tokio::task::spawn_blocking(move || {
+        let permit = permit;
+        let searcher = match pool.acquire() {
+            Some(searcher) => searcher,
+            None => {
+                // Permit admitted, but no connection was available: this is
+                // not an execution and must not enter duration samples.
+                metrics
+                    .executions_never_started
+                    .fetch_add(1, Ordering::Relaxed);
+                drop(permit);
+                return Err(ApiError::internal("no idle connection".into()));
+            }
+        };
+        let execution = ExecutionGuard::start(active, metrics);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&searcher)));
+        match outcome {
+            Ok(Ok(value)) => {
+                execution.finish(ExecutionOutcome::Success);
+                drop(permit);
+                Ok(value)
+            }
+            Ok(Err(error)) => {
+                execution.finish(ExecutionOutcome::Error);
+                drop(permit);
+                Err(error)
+            }
+            Err(payload) => {
+                execution.finish(ExecutionOutcome::Panic);
+                drop(permit);
+                std::panic::resume_unwind(payload)
+            }
+        }
+    });
+    join.await.map_err(|e| {
+        if e.is_cancelled() {
+            join_metrics
+                .executions_never_started
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        ApiError::internal(format!("worker failed: {e}"))
+    })?
 }
 
 /// Clamp a requested worker count to what the pool can actually serve.
@@ -546,7 +686,13 @@ pub fn router_with_workers(
             o.parse().ok()
         })
         .collect();
-    let state = AppState::with_options(pool, workers, None, !valid_origins.is_empty());
+    let state = AppState::with_options(
+        pool,
+        workers,
+        None,
+        !valid_origins.is_empty(),
+        static_dir.clone(),
+    );
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
         .route("/api/v1/file", get(v1_file))
@@ -2616,21 +2762,101 @@ fn v1_snapshots_in(searcher: &Searcher) -> Result<Json<Value>, ApiError> {
     })))
 }
 
+/// Existence, file type, open/read and (when known) loaded-length check.
+fn check_readable_file(path: &Path, expected_len: Option<u64>) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if let Some(expected) = expected_len {
+        if meta.len() != expected {
+            return false;
+        }
+    }
+    if meta.len() > 0 {
+        let mut byte = [0u8; 1];
+        if file.read(&mut byte).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn disk_readiness_failed_checks(st: &AppState) -> Vec<String> {
+    let files = st.pool.readiness_files();
+    let mut failed = Vec::new();
+    if !check_readable_file(&files.sqlite_path, Some(files.sqlite_len)) {
+        failed.push("snapshot_sqlite".to_string());
+    }
+    for pack in &files.content_packs {
+        if !check_readable_file(&pack.path, Some(pack.len)) {
+            failed.push(format!("content_pack:{}", pack.id));
+        }
+    }
+    if let Some(dir) = st.static_dir.as_ref() {
+        for name in ["index.html", "build-info.json"] {
+            if !check_readable_file(&dir.join(name), None) {
+                failed.push(format!("static:{name}"));
+            }
+        }
+    }
+    failed
+}
+
+/// Disk checks use a short TTL so repeated health probes do not stat every
+/// pack on each call; pool availability is sampled live outside this cache.
+fn readiness_failed_checks(st: &AppState) -> Vec<String> {
+    {
+        let cache = st.readiness_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.as_ref() {
+            if entry.checked_at.elapsed() < READINESS_CACHE_TTL {
+                return entry.failed_checks.clone();
+            }
+        }
+    }
+    let failed = disk_readiness_failed_checks(st);
+    let checked_at = Instant::now();
+    let mut cache = st.readiness_cache.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some(ReadinessCache {
+        checked_at,
+        failed_checks: failed.clone(),
+    });
+    failed
+}
+
 async fn v1_health(State(st): State<Shared>) -> Json<Value> {
     let build = xref_index::build_info();
     let active = st.active_jobs.load(Ordering::Relaxed);
+    let available = st.sem.available_permits();
+    // Avoid the permit-acquired-before-active_jobs-increment window:
+    // exhaustion is visible through either gauge.
+    let overloaded = active >= st.workers || available == 0;
+    let mut failed_checks = readiness_failed_checks(&st);
+    if st.pool.available_connections() == 0 {
+        failed_checks.push("connection_pool".to_string());
+    }
+    let ready = failed_checks.is_empty();
+    let admission = st.admission.snapshot(active, available);
     Json(json!({
-        "status": "ok",
+        "status": if ready { "ok" } else { "degraded" },
         "liveness": "ok",
-        "readiness": "loaded_snapshot",
-        "ready": true,
-        "overloaded": active >= st.workers,
+        "readiness": if ready { "loaded_snapshot" } else { "degraded" },
+        "ready": ready,
+        "failed_checks": failed_checks,
+        "overloaded": overloaded,
         "snapshot_id": st.pool.snapshot_id(),
         "loaded_generation": st.pool.snapshot_id(),
         "workers": st.workers,
         "active_jobs": active,
-        "available_workers": st.sem.available_permits(),
+        "available_workers": available,
         "queue_timeout_ms": st.queue_timeout.as_millis(),
+        "admission": admission,
         "build": {
             "version": build.version,
             "commit": build.commit,
@@ -2935,8 +3161,14 @@ mod tests {
         assert_eq!(stats.queue_closed_total, 0);
         assert_eq!(stats.waiting_now, 0);
         assert_eq!(stats.executing_now, 1);
+        assert_eq!(stats.in_flight_now, 1);
+        assert_eq!(stats.available_permits, 0);
         assert_eq!(stats.executions_started_total, 1);
         assert_eq!(stats.executions_finished_total, 0);
+        assert_eq!(stats.executions_succeeded_total, 0);
+        assert_eq!(stats.executions_errored_total, 0);
+        assert_eq!(stats.executions_panicked_total, 0);
+        assert_eq!(stats.executions_never_started_total, 0);
         assert!(
             stats.queue_timeout_wait_ms_total >= 1,
             "timeout wait duration should be recorded: {stats:?}"
@@ -2948,10 +3180,20 @@ mod tests {
             "1",
             "busy responses carry Retry-After"
         );
-        // Health does not need a worker permit while the queue is occupied.
+        // Health does not need a worker permit while the queue is occupied,
+        // but with the only connection in use it must report degraded
+        // readiness rather than a contradictory ok/ready pair.
         let health = v1_health(State(Arc::clone(&st))).await.0;
-        assert_eq!(health["status"], "ok");
+        assert_eq!(health["status"], "degraded");
+        assert_eq!(health["liveness"], "ok");
+        assert_eq!(health["readiness"], "degraded");
+        assert_eq!(health["ready"], false);
+        assert_eq!(health["failed_checks"], json!(["connection_pool"]));
+        assert_eq!(health["overloaded"], true);
+        assert_eq!(health["available_workers"], 0);
         assert!(health["active_jobs"].as_u64().unwrap() >= 1);
+        assert_eq!(health["admission"]["in_flight_now"], 1);
+        assert_eq!(health["admission"]["executing_now"], 1);
 
         release_tx.send(()).unwrap();
         first.await.unwrap().unwrap();
@@ -2961,12 +3203,17 @@ mod tests {
         let stats = st.admission_stats();
         assert_eq!(stats.waiting_now, 0);
         assert_eq!(stats.executing_now, 0);
+        assert_eq!(stats.in_flight_now, 0);
         assert_eq!(stats.queue_entries_total, 3);
         assert_eq!(stats.queue_acquired_total, 2);
         assert_eq!(stats.queue_timeouts_total, 1);
         assert_eq!(stats.queue_cancelled_total, 0);
         assert_eq!(stats.executions_started_total, 2);
         assert_eq!(stats.executions_finished_total, 2);
+        assert_eq!(stats.executions_succeeded_total, 2);
+        assert_eq!(stats.executions_errored_total, 0);
+        assert_eq!(stats.executions_panicked_total, 0);
+        assert_eq!(stats.executions_never_started_total, 0);
     }
 
     #[tokio::test]
@@ -3030,6 +3277,8 @@ mod tests {
         assert_eq!(stats.queue_cancelled_total, 1);
         assert_eq!(stats.queue_timeouts_total, 0);
         assert_eq!(stats.queue_acquired_total, 1);
+        assert_eq!(stats.in_flight_now, 1);
+        assert_eq!(stats.available_permits, 0);
         assert_eq!(stats.executions_started_total, 1);
         assert_eq!(stats.executions_finished_total, 0);
         assert_eq!(stats.executing_now, 1);
@@ -3112,9 +3361,284 @@ mod tests {
         let stats = st.admission_stats();
         assert_eq!(stats.executions_started_total, 3);
         assert_eq!(stats.executions_finished_total, 3);
+        assert_eq!(stats.executions_succeeded_total, 2);
+        assert_eq!(stats.executions_errored_total, 1);
+        assert_eq!(stats.executions_panicked_total, 0);
+        assert_eq!(stats.executions_never_started_total, 0);
+        assert_eq!(stats.in_flight_now, 0);
         assert_eq!(stats.executing_now, 0);
         assert_eq!(stats.waiting_now, 0);
         assert_eq!(st.active_jobs.load(Ordering::Relaxed), 0);
+    }
+
+    fn test_state_with_static(
+        idx: &Path,
+        static_dir: Option<PathBuf>,
+        workers: usize,
+    ) -> Arc<AppState> {
+        let pool = xref_index::search::SearcherPool::open(idx, workers).unwrap();
+        AppState::with_options(
+            pool,
+            workers,
+            Some(Duration::from_secs(5)),
+            false,
+            static_dir,
+        )
+    }
+
+    fn build_test_index() -> (tempfile::TempDir, tempfile::TempDir) {
+        use xref_index::pipeline::{build_index, IndexOptions};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.c"), "int x(void) { return 0; }\n").unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        (root, idx)
+    }
+
+    #[tokio::test]
+    async fn health_pool_exhaustion_and_overloaded_permit_window_are_honest() {
+        let (_root, idx) = build_test_index();
+        let st = test_state_with_static(idx.path(), None, 1);
+
+        // Healthy baseline has one idle connection and a free permit.
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["ready"], true);
+        assert_eq!(health["failed_checks"], json!([]));
+        assert_eq!(health["overloaded"], false);
+
+        // Take the last connection without starting a blocking execution.
+        let held = st.pool.clone().acquire().expect("idle connection");
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(health["status"], "degraded");
+        assert_eq!(health["liveness"], "ok");
+        assert_eq!(health["readiness"], "degraded");
+        assert_eq!(health["ready"], false);
+        assert_eq!(health["failed_checks"], json!(["connection_pool"]));
+        drop(held);
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(health["ready"], true);
+
+        // Take the last permit while active_jobs is still zero: overloaded
+        // must be true via available_workers == 0.
+        let permit = st.sem.clone().acquire_owned().await.unwrap();
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(health["active_jobs"], 0);
+        assert_eq!(health["available_workers"], 0);
+        assert_eq!(health["overloaded"], true);
+        assert_eq!(health["admission"]["available_permits"], 0);
+        drop(permit);
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(health["overloaded"], false);
+        assert_eq!(health["available_workers"], 1);
+    }
+
+    #[tokio::test]
+    async fn admission_records_never_started_without_execution_duration_samples() {
+        let (_root, idx) = build_test_index();
+        let st = test_state_with_static(idx.path(), None, 1);
+        let held = st.pool.clone().acquire().expect("idle connection");
+        let error = run(&st, |_| Ok(())).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        let stats = st.admission_stats();
+        assert_eq!(stats.queue_entries_total, 1);
+        assert_eq!(stats.queue_acquired_total, 1);
+        assert_eq!(stats.executions_never_started_total, 1);
+        assert_eq!(stats.executions_started_total, 0);
+        assert_eq!(stats.executions_finished_total, 0);
+        assert_eq!(stats.executions_succeeded_total, 0);
+        assert_eq!(stats.executions_errored_total, 0);
+        assert_eq!(stats.executions_panicked_total, 0);
+        assert_eq!(stats.execution_ms_total, 0);
+        assert_eq!(stats.execution_ms_max, 0);
+        assert_eq!(stats.in_flight_now, 0);
+        assert_eq!(stats.available_permits, 1);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn admission_records_panic_without_double_counting_and_cleans_gauges() {
+        let (_root, idx) = build_test_index();
+        let st = test_state_with_static(idx.path(), None, 1);
+        let error = run(&st, |_| -> Result<(), ApiError> {
+            panic!("intentional worker panic");
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        let stats = st.admission_stats();
+        assert_eq!(stats.executions_started_total, 1);
+        assert_eq!(stats.executions_finished_total, 1);
+        assert_eq!(stats.executions_succeeded_total, 0);
+        assert_eq!(stats.executions_errored_total, 0);
+        assert_eq!(stats.executions_panicked_total, 1);
+        assert_eq!(stats.executions_never_started_total, 0);
+        assert_eq!(stats.executing_now, 0);
+        assert_eq!(stats.in_flight_now, 0);
+        assert_eq!(stats.available_permits, 1);
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(health["ready"], true);
+        assert_eq!(health["admission"]["executions_panicked_total"], 1);
+    }
+
+    #[tokio::test]
+    async fn admission_records_closed_wait_duration_and_cleans_waiting_gauge() {
+        let (_root, idx) = build_test_index();
+        let st = test_state_with_static(idx.path(), None, 1);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move {
+                run(&st, move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+            }
+        });
+        entered_rx.await.unwrap();
+        let second = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move { run(&st, |_| Ok(())).await }
+        });
+        let mut observed_waiting = false;
+        for _ in 0..200 {
+            if st.admission_stats().waiting_now == 1 {
+                observed_waiting = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(observed_waiting, "second call must be visibly queued");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        st.sem.close();
+        let closed = second.await.unwrap().unwrap_err();
+        assert_eq!(closed.code, "internal");
+        let stats = st.admission_stats();
+        assert_eq!(stats.queue_closed_total, 1);
+        assert!(stats.queue_closed_wait_ms_total >= 1, "{stats:?}");
+        assert!(stats.queue_closed_wait_ms_max >= 1, "{stats:?}");
+        assert_eq!(stats.waiting_now, 0);
+        assert_eq!(stats.in_flight_now, 1);
+        release_tx.send(()).unwrap();
+        first.await.unwrap().unwrap();
+        let stats = st.admission_stats();
+        assert_eq!(stats.executions_succeeded_total, 1);
+        assert_eq!(stats.in_flight_now, 0);
+    }
+
+    #[tokio::test]
+    async fn admission_client_disconnect_does_not_cancel_blocking_execution() {
+        let (_root, idx) = build_test_index();
+        let st = test_state_with_static(idx.path(), None, 1);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move {
+                run(&st, move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+            }
+        });
+        entered_rx.await.unwrap();
+        task.abort();
+        let _ = task.await;
+        let stats = st.admission_stats();
+        assert_eq!(stats.executing_now, 1);
+        assert_eq!(stats.in_flight_now, 1);
+        release_tx.send(()).unwrap();
+        let mut finished = false;
+        for _ in 0..200 {
+            let stats = st.admission_stats();
+            if stats.executions_finished_total == 1 && stats.in_flight_now == 0 {
+                finished = true;
+                assert_eq!(stats.executions_succeeded_total, 1);
+                assert_eq!(stats.executing_now, 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            finished,
+            "blocking closure must finish after disconnect: {:?}",
+            st.admission_stats()
+        );
+    }
+
+    #[tokio::test]
+    async fn health_readiness_checks_files_and_honors_short_ttl_cache() {
+        let (_root, idx) = build_test_index();
+        let static_dir = tempfile::tempdir().unwrap();
+        std::fs::write(static_dir.path().join("index.html"), "<html></html>").unwrap();
+        std::fs::write(static_dir.path().join("build-info.json"), "{}").unwrap();
+        let st = test_state_with_static(idx.path(), Some(static_dir.path().to_path_buf()), 2);
+
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(health["status"], "ok", "{health}");
+        assert_eq!(health["ready"], true);
+        assert_eq!(health["failed_checks"], json!([]));
+
+        // Delete the whole static directory: within TTL the cached disk result
+        // stays ready (no repeated stat); after TTL it becomes degraded with
+        // both missing static checks listed.
+        std::fs::remove_dir_all(static_dir.path()).unwrap();
+        let cached = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(
+            cached["ready"], true,
+            "TTL cache must avoid immediate stat: {cached}"
+        );
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let degraded = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(degraded["status"], "degraded");
+        assert_eq!(degraded["readiness"], "degraded");
+        assert_eq!(degraded["ready"], false);
+        assert_eq!(degraded["liveness"], "ok");
+        assert_eq!(
+            degraded["failed_checks"],
+            json!(["static:index.html", "static:build-info.json"])
+        );
+
+        // Restore static files and delete a content pack; expiry must reflect
+        // the missing pack by id, and restoring it must recover.
+        std::fs::create_dir_all(static_dir.path()).unwrap();
+        std::fs::write(static_dir.path().join("index.html"), "<html></html>").unwrap();
+        std::fs::write(static_dir.path().join("build-info.json"), "{}").unwrap();
+        let generation = std::fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let gen_dir = idx.path().join("generations").join(&generation);
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(gen_dir.join("manifest.json")).unwrap()).unwrap();
+        let pack = &manifest["content"]["packs"][0];
+        let pack_id = pack["id"].as_str().unwrap().to_string();
+        let pack_file = pack["file"].as_str().unwrap();
+        let pack_gen = pack["generation"].as_str().unwrap_or(&generation);
+        let pack_path = idx
+            .path()
+            .join("generations")
+            .join(pack_gen)
+            .join(pack_file);
+        let pack_bytes = std::fs::read(&pack_path).unwrap();
+        std::fs::remove_file(&pack_path).unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let pack_degraded = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(pack_degraded["ready"], false, "{pack_degraded}");
+        assert_eq!(
+            pack_degraded["failed_checks"],
+            json!([format!("content_pack:{pack_id}")])
+        );
+        // Touch/restore pack with the exact original bytes; after TTL ready.
+        std::fs::write(&pack_path, pack_bytes).unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let recovered = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(recovered["ready"], true, "{recovered}");
     }
 
     #[test]
