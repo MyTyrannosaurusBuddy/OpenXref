@@ -1,0 +1,704 @@
+{
+  "cancellation": {
+    "note": "Server exposes no request cancellation; cancellation is marked not tested.",
+    "supported": false,
+    "tested": false
+  },
+  "corpus": {
+    "commit": "f6217f891ac0bb64f3d375211650a4c1ff8ca1ea",
+    "digest_sha256": "2cff3857b1315618e4b3860e0875e4fba8901a452a943ecd55182c30189b472a",
+    "file_count": 5698,
+    "repository": "apple-oss-distributions/xnu",
+    "revision_subject": "xnu-12377.1.9",
+    "total_bytes": 81118870,
+    "tracked_files": 5698
+  },
+  "environment": {
+    "cpu_count": 256,
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "disk_free_bytes": 2761335934976,
+    "disk_path": "/home/wangxiaojian3/openxref-bench",
+    "disk_total_bytes": 22822030147584,
+    "kernel": "5.4.0-148-generic",
+    "load_average_start": [
+      15.89,
+      16.31,
+      17.65
+    ],
+    "machine": "x86_64",
+    "platform": "Linux-5.4.0-148-generic-x86_64-with-glibc2.29",
+    "python": "3.8.10",
+    "ram_total_kb": 528179952,
+    "system": "Linux",
+    "threads_requested_rayon": 4
+  },
+  "failed_reasons": [],
+  "golden_light_task_id": "throttle_lowpri_io_call_to_definition",
+  "kind": "openxref-xnu-mixed-workload",
+  "limitations": [
+    "Single local isolated XNU WSL/cloud instance; not an online deployment or SLO.",
+    "L1 tree-sitter heuristic index only; no SCIP/semantic origin.",
+    "Fixed one light golden reading chain and one heavy search query; not a full matrix.",
+    "No request cancellation API exists; cancellation is explicitly not tested.",
+    "Latency includes Python client/HTTP/JSON overhead and is environment-specific."
+  ],
+  "measurement": {
+    "cancellation": {
+      "note": "Server exposes no request cancellation; cancellation is marked not tested.",
+      "supported": false,
+      "tested": false
+    },
+    "heavy_alone_requests": 64,
+    "heavy_concurrency": 16,
+    "heavy_limit": 50,
+    "heavy_query": "panic",
+    "latency_unit": "per HTTP request, Python perf_counter including JSON decode",
+    "light_chain_steps": [
+      "search",
+      "file",
+      "xref",
+      "refs"
+    ],
+    "light_chains": 40,
+    "light_concurrency": 1,
+    "light_task_id": "throttle_lowpri_io_call_to_definition",
+    "mixed_heavy_schedule": "workers loop until light chains finish; no fixed request count",
+    "os_page_cache_dropped": false,
+    "overlap_rule": "exact perf_counter request intervals: heavy started_s < light_finished_s and heavy completed_s > light_started_s",
+    "percentile_method": "nearest-rank (ceil(p*n)-1) over stored request samples",
+    "rss_sample_interval_s": 0.02,
+    "rss_source": "/proc/<server-pid>/status VmRSS kB (None/available=false off Linux)",
+    "threads_requested_rayon": 4
+  },
+  "openxref": {
+    "binary_sha256": "d84ffab055f8067ee6928f3892e18d3f0024b55524db028404479651b07079b6",
+    "build_info": {
+      "commit": "d00944cf68c3b0f105be2aae8050d99e1ec0c9d2",
+      "dirty": "false",
+      "index_format": "22",
+      "raw": "version: 0.1.0\ncommit: d00944cf68c3b0f105be2aae8050d99e1ec0c9d2\ndirty: false\nindex_format: 22",
+      "version": "0.1.0"
+    },
+    "extractor_version": 43,
+    "index_format": 22,
+    "index_summary": {
+      "diagnostics": {
+        "captured_files": 5683,
+        "captured_l0_only_files": 1336,
+        "captured_l0_only_note": "Captured files without an L1 parser remain L0-searchable and are counted in captured_files; they are not in any skip bucket.",
+        "counts_consistent": true,
+        "denominator": "walker_yielded_regular_files_after_pre_exclusions",
+        "discovered_files": 5696,
+        "legacy_skipped_explanation": "IndexReport.skipped_files keeps the pre-existing field meaning (nul + encoding + other after the old discovery size filter); over-size files were previously omitted from discovery. Use skipped_files_total with discovered_files = captured_files + skipped_files_total.",
+        "legacy_skipped_files": 13,
+        "other_reason": "vanished/non-regular/unnormalizable race files only; normal captures do not use it",
+        "parsed_files": 4347,
+        "schema_version": 1,
+        "skip_by_reason": {
+          "encoding": 1,
+          "nul": 12,
+          "other": 0,
+          "size": 0
+        },
+        "skip_examples": {
+          "encoding": [
+            "bsd/man/man4/aio.4"
+          ],
+          "nul": [
+            "osfmk/console/art/ProgressBarEmptyLeftEndcap.png",
+            "osfmk/console/art/ProgressBarEmptyLeftEndcap@2x.png",
+            "osfmk/console/art/ProgressBarEmptyMiddle.png"
+          ],
+          "other": [],
+          "size": []
+        },
+        "skip_examples_limit": 3,
+        "skip_priority": [
+          "size",
+          "nul",
+          "encoding",
+          "other"
+        ],
+        "skipped_files_total": 13,
+        "walker_pre_excluded": {
+          "counted": false,
+          "rules": "hidden/gitignored paths and directories .git/.repo/out/node_modules/target/.gradle/.idea/.vscode are filtered during discovery and are not in discovered_files or skip buckets"
+        }
+      },
+      "elapsed_ms": 130033,
+      "facts": {
+        "hits": 28,
+        "misses": 4319
+      },
+      "files": 5683,
+      "generation": "gen-1797586809779",
+      "includes": 33603,
+      "kind": "openxref-index-summary",
+      "noop": false,
+      "parsed_files": 4347,
+      "refs": 2215111,
+      "resolve": {
+        "ambiguous": 214834,
+        "merged": 7520,
+        "refs": 1920597,
+        "resolved": 1529177,
+        "syntax_unsupported": 6318,
+        "unresolved": 170268
+      },
+      "schema_version": 1,
+      "skipped_files": 13,
+      "symbols": 399018,
+      "trigram_bytes": 11188070
+    },
+    "queue_timeout_ms": 10000,
+    "server_rss_peak_kb": 75472,
+    "snapshot_id": "gen-1797586809779",
+    "stats_summary": {
+      "coverage": {
+        "active_origin": null,
+        "by_origin": [],
+        "skipped_scip_documents": 0,
+        "uncovered_snapshot_files": 5683
+      },
+      "files": 5683,
+      "generation": "gen-1797586809779",
+      "indexed_files": 5683,
+      "languages": [
+        {
+          "files": 3730,
+          "id": "c"
+        },
+        {
+          "files": 416,
+          "id": "c++"
+        },
+        {
+          "files": 182,
+          "id": "make"
+        },
+        {
+          "files": 37,
+          "id": "markdown"
+        },
+        {
+          "files": 85,
+          "id": "mig"
+        },
+        {
+          "files": 1093,
+          "id": "other"
+        },
+        {
+          "files": 116,
+          "id": "python"
+        },
+        {
+          "files": 23,
+          "id": "shell"
+        },
+        {
+          "files": 1,
+          "id": "xml"
+        }
+      ],
+      "refs": 2215111,
+      "snapshot_id": "gen-1797586809779",
+      "symbols": 399018
+    },
+    "workers": 64
+  },
+  "phases": {
+    "heavy_alone": {
+      "accounting": {
+        "accounted_by_endpoint": {
+          "search": 64
+        },
+        "accounted_requests": 64,
+        "extra_by_endpoint": {
+          "search": 0
+        },
+        "extra_requests": 0,
+        "missing_by_endpoint": {
+          "search": 0
+        },
+        "missing_requests": 0,
+        "planned_by_endpoint": {
+          "search": 64
+        },
+        "planned_requests": 64,
+        "worker_errors": []
+      },
+      "by_endpoint": {
+        "search": {
+          "counts": {
+            "partial": 64
+          },
+          "latency_ms": {
+            "count": 64,
+            "max_ms": 68.363,
+            "min_ms": 18.77,
+            "p50_ms": 40.525,
+            "p95_ms": 65.896,
+            "p99_ms": 68.363
+          },
+          "requests": 64,
+          "validation_failures": 0
+        }
+      },
+      "concurrency": 16,
+      "counts": {
+        "busy": 0,
+        "error": 0,
+        "partial": 64,
+        "success": 0
+      },
+      "error_samples": [],
+      "latency_ms": {
+        "count": 64,
+        "max_ms": 68.363,
+        "min_ms": 18.77,
+        "p50_ms": 40.525,
+        "p95_ms": 65.896,
+        "p99_ms": 68.363
+      },
+      "requests": 64,
+      "requests_requested": 64,
+      "rss_kb": {
+        "available": true,
+        "first_kb": 45812,
+        "last_kb": 49432,
+        "max_kb": 58840,
+        "min_kb": 45812,
+        "samples": 11
+      },
+      "throughput": {
+        "phase_requests_per_s": 334.893,
+        "phase_wall_s": 0.191106,
+        "record_window_s": 0.186412,
+        "requests": 64,
+        "requests_per_s": 343.325
+      },
+      "validation_error_samples": [],
+      "validation_failures": 0
+    },
+    "light_alone": {
+      "accounting": {
+        "accounted_by_endpoint": {
+          "file": 40,
+          "refs": 40,
+          "search": 40,
+          "xref": 40
+        },
+        "accounted_requests": 160,
+        "extra_by_endpoint": {
+          "file": 0,
+          "refs": 0,
+          "search": 0,
+          "xref": 0
+        },
+        "extra_requests": 0,
+        "missing_by_endpoint": {
+          "file": 0,
+          "refs": 0,
+          "search": 0,
+          "xref": 0
+        },
+        "missing_requests": 0,
+        "planned_by_endpoint": {
+          "file": 40,
+          "refs": 40,
+          "search": 40,
+          "xref": 40
+        },
+        "planned_requests": 160,
+        "worker_errors": []
+      },
+      "by_endpoint": {
+        "file": {
+          "counts": {
+            "success": 40
+          },
+          "latency_ms": {
+            "count": 40,
+            "max_ms": 0.801,
+            "min_ms": 0.442,
+            "p50_ms": 0.512,
+            "p95_ms": 0.762,
+            "p99_ms": 0.801
+          },
+          "requests": 40,
+          "validation_failures": 0
+        },
+        "refs": {
+          "counts": {
+            "success": 40
+          },
+          "latency_ms": {
+            "count": 40,
+            "max_ms": 2.665,
+            "min_ms": 2.042,
+            "p50_ms": 2.151,
+            "p95_ms": 2.417,
+            "p99_ms": 2.665
+          },
+          "requests": 40,
+          "validation_failures": 0
+        },
+        "search": {
+          "counts": {
+            "success": 40
+          },
+          "latency_ms": {
+            "count": 40,
+            "max_ms": 20.679,
+            "min_ms": 19.558,
+            "p50_ms": 19.962,
+            "p95_ms": 20.411,
+            "p99_ms": 20.679
+          },
+          "requests": 40,
+          "validation_failures": 0
+        },
+        "xref": {
+          "counts": {
+            "success": 40
+          },
+          "latency_ms": {
+            "count": 40,
+            "max_ms": 1.969,
+            "min_ms": 1.27,
+            "p50_ms": 1.347,
+            "p95_ms": 1.519,
+            "p99_ms": 1.969
+          },
+          "requests": 40,
+          "validation_failures": 0
+        }
+      },
+      "chain_latency_ms": {
+        "count": 40,
+        "max_ms": 25.376,
+        "min_ms": 23.886,
+        "p50_ms": 24.328,
+        "p95_ms": 25.361,
+        "p99_ms": 25.376
+      },
+      "counts": {
+        "busy": 0,
+        "error": 0,
+        "partial": 0,
+        "success": 160
+      },
+      "error_samples": [],
+      "latency_ms": {
+        "count": 160,
+        "max_ms": 20.679,
+        "min_ms": 0.442,
+        "p50_ms": 1.969,
+        "p95_ms": 20.231,
+        "p99_ms": 20.593
+      },
+      "light_window_s": 0.983415,
+      "requests": 160,
+      "rss_kb": {
+        "available": true,
+        "first_kb": 45488,
+        "last_kb": 45812,
+        "max_kb": 46288,
+        "min_kb": 45488,
+        "samples": 50
+      },
+      "validation_error_samples": [],
+      "validation_failures": 0
+    },
+    "mixed": {
+      "heavy": {
+        "accounting": {
+          "accounted_by_endpoint": {
+            "search": 1530
+          },
+          "accounted_requests": 1530,
+          "extra_by_endpoint": {
+            "search": 0
+          },
+          "extra_requests": 0,
+          "missing_by_endpoint": {
+            "search": 0
+          },
+          "missing_requests": 0,
+          "planned_by_endpoint": {
+            "search": 1530
+          },
+          "planned_requests": 1530,
+          "worker_errors": []
+        },
+        "by_endpoint": {
+          "search": {
+            "counts": {
+              "partial": 1530
+            },
+            "latency_ms": {
+              "count": 1530,
+              "max_ms": 76.95,
+              "min_ms": 27.735,
+              "p50_ms": 54.245,
+              "p95_ms": 66.835,
+              "p99_ms": 70.942
+            },
+            "requests": 1530,
+            "validation_failures": 0
+          }
+        },
+        "concurrency": 16,
+        "counts": {
+          "busy": 0,
+          "error": 0,
+          "partial": 1530,
+          "success": 0
+        },
+        "error_samples": [],
+        "latency_ms": {
+          "count": 1530,
+          "max_ms": 76.95,
+          "min_ms": 27.735,
+          "p50_ms": 54.245,
+          "p95_ms": 66.835,
+          "p99_ms": 70.942
+        },
+        "overlap_evidence": {
+          "heavy_completed_after_light": 16,
+          "heavy_completed_before_light": 0,
+          "heavy_completed_during_light": 1514,
+          "heavy_overlapping_light": 1530,
+          "heavy_records_total": 1530,
+          "light_window_end_rel_s": 5.190782,
+          "light_window_s": 5.187601,
+          "light_window_start_rel_s": 0.003182,
+          "overlap_observed": true,
+          "overlap_rule": "exact perf_counter intervals: heavy started_s < light_finished_s and heavy completed_s > light_started_s"
+        },
+        "requests": 1530,
+        "rss_kb": {
+          "available": true,
+          "first_kb": 49432,
+          "last_kb": 64272,
+          "max_kb": 75472,
+          "min_kb": 49432,
+          "samples": 257
+        },
+        "throughput": {
+          "phase_requests_per_s": 292.578,
+          "phase_wall_s": 5.229379,
+          "record_window_s": 5.227115,
+          "requests": 1530,
+          "requests_per_s": 292.704
+        },
+        "validation_error_samples": [],
+        "validation_failures": 0
+      },
+      "light": {
+        "accounting": {
+          "accounted_by_endpoint": {
+            "file": 40,
+            "refs": 40,
+            "search": 40,
+            "xref": 40
+          },
+          "accounted_requests": 160,
+          "extra_by_endpoint": {
+            "file": 0,
+            "refs": 0,
+            "search": 0,
+            "xref": 0
+          },
+          "extra_requests": 0,
+          "missing_by_endpoint": {
+            "file": 0,
+            "refs": 0,
+            "search": 0,
+            "xref": 0
+          },
+          "missing_requests": 0,
+          "planned_by_endpoint": {
+            "file": 40,
+            "refs": 40,
+            "search": 40,
+            "xref": 40
+          },
+          "planned_requests": 160,
+          "worker_errors": []
+        },
+        "by_endpoint": {
+          "file": {
+            "counts": {
+              "success": 40
+            },
+            "latency_ms": {
+              "count": 40,
+              "max_ms": 4.515,
+              "min_ms": 0.765,
+              "p50_ms": 2.671,
+              "p95_ms": 3.83,
+              "p99_ms": 4.515
+            },
+            "requests": 40,
+            "validation_failures": 0
+          },
+          "refs": {
+            "counts": {
+              "success": 40
+            },
+            "latency_ms": {
+              "count": 40,
+              "max_ms": 46.39,
+              "min_ms": 7.952,
+              "p50_ms": 29.917,
+              "p95_ms": 43.714,
+              "p99_ms": 46.39
+            },
+            "requests": 40,
+            "validation_failures": 0
+          },
+          "search": {
+            "counts": {
+              "success": 40
+            },
+            "latency_ms": {
+              "count": 40,
+              "max_ms": 104.654,
+              "min_ms": 60.649,
+              "p50_ms": 78.385,
+              "p95_ms": 99.806,
+              "p99_ms": 104.654
+            },
+            "requests": 40,
+            "validation_failures": 0
+          },
+          "xref": {
+            "counts": {
+              "success": 40
+            },
+            "latency_ms": {
+              "count": 40,
+              "max_ms": 23.363,
+              "min_ms": 8.528,
+              "p50_ms": 15.285,
+              "p95_ms": 21.395,
+              "p99_ms": 23.363
+            },
+            "requests": 40,
+            "validation_failures": 0
+          }
+        },
+        "chain_latency_ms": {
+          "count": 40,
+          "max_ms": 170.461,
+          "min_ms": 103.18,
+          "p50_ms": 126.074,
+          "p95_ms": 157.325,
+          "p99_ms": 170.461
+        },
+        "counts": {
+          "busy": 0,
+          "error": 0,
+          "partial": 0,
+          "success": 160
+        },
+        "error_samples": [],
+        "latency_ms": {
+          "count": 160,
+          "max_ms": 104.654,
+          "min_ms": 0.765,
+          "p50_ms": 21.395,
+          "p95_ms": 90.49,
+          "p99_ms": 103.649
+        },
+        "light_window_s": 5.185786,
+        "requests": 160,
+        "rss_kb": {
+          "available": true,
+          "first_kb": 49420,
+          "last_kb": 65356,
+          "max_kb": 75332,
+          "min_kb": 49420,
+          "samples": 256
+        },
+        "validation_error_samples": [],
+        "validation_failures": 0
+      },
+      "overlap_evidence": {
+        "heavy_completed_after_light": 16,
+        "heavy_completed_before_light": 0,
+        "heavy_completed_during_light": 1514,
+        "heavy_overlapping_light": 1530,
+        "heavy_records_total": 1530,
+        "light_window_end_rel_s": 5.190782,
+        "light_window_s": 5.187601,
+        "light_window_start_rel_s": 0.003182,
+        "overlap_observed": true,
+        "overlap_rule": "exact perf_counter intervals: heavy started_s < light_finished_s and heavy completed_s > light_started_s"
+      },
+      "phase_wall_s": 5.229379,
+      "rss_kb": {
+        "available": true,
+        "first_kb": 49432,
+        "last_kb": 64272,
+        "max_kb": 75472,
+        "min_kb": 49432,
+        "samples": 257
+      },
+      "worker_errors": []
+    }
+  },
+  "preflight": {
+    "classifications": {
+      "file": "success",
+      "point": "success",
+      "refs": "success",
+      "search": "success"
+    },
+    "primary_symbol_id": 50871,
+    "workflow_ms": 27.101
+  },
+  "schema_version": 1,
+  "status": "success",
+  "summary": {
+    "cancellation_tested": false,
+    "heavy_alone_classifications": {
+      "busy": 0,
+      "error": 0,
+      "partial": 64,
+      "success": 0
+    },
+    "heavy_alone_requests": 64,
+    "heavy_alone_requests_per_s": 343.325,
+    "heavy_overlapping_light": 1530,
+    "light_alone_classifications": {
+      "busy": 0,
+      "error": 0,
+      "partial": 0,
+      "success": 160
+    },
+    "light_alone_p50_ms": 1.969,
+    "light_alone_p95_ms": 20.231,
+    "mixed_heavy_classifications": {
+      "busy": 0,
+      "error": 0,
+      "partial": 1530,
+      "success": 0
+    },
+    "mixed_heavy_requests": 1530,
+    "mixed_heavy_requests_per_s": 292.704,
+    "mixed_light_classifications": {
+      "busy": 0,
+      "error": 0,
+      "partial": 0,
+      "success": 160
+    },
+    "mixed_light_p50_ms": 21.395,
+    "mixed_light_p95_ms": 90.49,
+    "overlap_observed": true,
+    "server_rss_peak_kb": 75472
+  },
+  "tool": "tools/bench-xnu-baseline.py"
+}

@@ -9,7 +9,8 @@ p50/p95 与错误/partial。机器可读结果归档在：
 - `docs/data/xnu-reading.results.json`
 
 这是单客户端 L1 读取基线，不是 AOSP/OpenGrok 对比、不是并发混合负载测量，也不是
-生产 SLO，更不把 resolved 比例当作语义准确率。
+生产 SLO，更不把 resolved 比例当作语义准确率。复用本固定 checkout 与 golden 的
+并发混跑基准另见 `docs/xnu-mixed-workload.md`（独立归档，不修改本单客户端归档）。
 
 ## 固定语料与边界
 

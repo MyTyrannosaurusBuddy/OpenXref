@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL_PATH = Path(__file__).with_name("bench-xnu-baseline.py")
@@ -21,6 +22,8 @@ spec.loader.exec_module(module)
 
 ARCHIVE_MANIFEST = ROOT / "docs" / "data" / "xnu-reading.manifest.json"
 ARCHIVE_RESULTS = ROOT / "docs" / "data" / "xnu-reading.results.json"
+MIXED_MANIFEST = ROOT / "docs" / "data" / "xnu-mixed-workload.manifest.json"
+MIXED_RESULTS = ROOT / "docs" / "data" / "xnu-mixed-workload.results.json"
 SNAPSHOT = "gen-test"
 
 
@@ -361,6 +364,96 @@ class ValidationTest(unittest.TestCase):
             module.validate_refs(task, wrong_symbol, SNAPSHOT, 7)
 
 
+class MixedArchiveTest(unittest.TestCase):
+    def test_archived_mixed_manifest_results_and_accounting(self):
+        manifest = json.loads(MIXED_MANIFEST.read_text(encoding="utf-8"))
+        results = json.loads(MIXED_RESULTS.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["kind"], "openxref-xnu-mixed-workload-manifest")
+        self.assertEqual(results["kind"], "openxref-xnu-mixed-workload")
+        self.assertEqual(results["status"], "success")
+        self.assertEqual(results["failed_reasons"], [])
+        self.assertEqual(manifest["corpus"]["digest_sha256"], module.XNU_CORPUS_DIGEST)
+        self.assertEqual(manifest["corpus"]["file_count"], 5698)
+        self.assertEqual(manifest["golden"]["light_task_id"], module.XNU_MIXED_LIGHT_TASK_ID)
+        measurement = manifest["measurement"]
+        self.assertEqual(measurement["light_task_id"], module.XNU_MIXED_LIGHT_TASK_ID)
+        self.assertEqual(measurement["light_chain_steps"], list(module.XNU_MIXED_LIGHT_STEPS))
+        self.assertEqual(measurement["light_chains"], 40)
+        self.assertEqual(measurement["light_concurrency"], 1)
+        self.assertEqual(measurement["heavy_query"], "panic")
+        self.assertEqual(measurement["heavy_limit"], 50)
+        self.assertEqual(measurement["heavy_concurrency"], 16)
+        self.assertEqual(measurement["heavy_alone_requests"], 64)
+        self.assertFalse(measurement["cancellation"]["tested"])
+        self.assertFalse(results["cancellation"]["tested"])
+        self.assertEqual(results["measurement"], measurement)
+
+        light_alone = results["phases"]["light_alone"]
+        heavy_alone = results["phases"]["heavy_alone"]
+        mixed = results["phases"]["mixed"]
+        mixed_light = mixed["light"]
+        mixed_heavy = mixed["heavy"]
+        for name, phase, expected_requests in (
+            ("light_alone", light_alone, 160),
+            ("mixed_light", mixed_light, 160),
+            ("heavy_alone", heavy_alone, 64),
+            ("mixed_heavy", mixed_heavy, None),
+        ):
+            self.assertEqual(module.mixed_accounting_problems(phase["accounting"]), [], name)
+            self.assertEqual(phase["counts"]["error"], 0, name)
+            self.assertEqual(phase["counts"]["busy"], 0, name)
+            self.assertEqual(phase["validation_failures"], 0, name)
+            if expected_requests is not None:
+                self.assertEqual(phase["requests"], expected_requests, name)
+                self.assertEqual(phase["accounting"]["planned_requests"], expected_requests)
+            self.assertEqual(phase["accounting"]["missing_requests"], 0, name)
+            self.assertEqual(phase["accounting"]["extra_requests"], 0, name)
+            self.assertEqual(phase["accounting"]["worker_errors"], [], name)
+            self.assertTrue(phase["latency_ms"]["count"] == phase["requests"], name)
+            self.assertTrue(phase["rss_kb"]["available"], name)
+            self.assertGreater(phase["rss_kb"]["max_kb"], 0, name)
+        self.assertEqual(light_alone["counts"]["success"], 160)
+        self.assertEqual(mixed_light["counts"]["success"], 160)
+        self.assertEqual(light_alone["chain_latency_ms"]["count"], 40)
+        self.assertEqual(mixed_light["chain_latency_ms"]["count"], 40)
+        self.assertEqual(heavy_alone["counts"]["partial"], 64)
+        self.assertEqual(mixed_heavy["counts"]["partial"], mixed_heavy["requests"])
+        self.assertEqual(heavy_alone["throughput"]["requests"], 64)
+        self.assertEqual(
+            mixed_heavy["throughput"]["requests"], mixed_heavy["requests"]
+        )
+        overlap = mixed_heavy["overlap_evidence"]
+        self.assertTrue(overlap["overlap_observed"])
+        self.assertGreater(overlap["heavy_overlapping_light"], 0)
+        self.assertEqual(
+            overlap["heavy_records_total"],
+            overlap["heavy_completed_before_light"]
+            + overlap["heavy_completed_during_light"]
+            + overlap["heavy_completed_after_light"],
+        )
+        self.assertEqual(overlap["heavy_records_total"], mixed_heavy["requests"])
+        summary = results["summary"]
+        self.assertEqual(summary["light_alone_p50_ms"], light_alone["latency_ms"]["p50_ms"])
+        self.assertEqual(summary["light_alone_p95_ms"], light_alone["latency_ms"]["p95_ms"])
+        self.assertEqual(summary["mixed_light_p50_ms"], mixed_light["latency_ms"]["p50_ms"])
+        self.assertEqual(summary["mixed_light_p95_ms"], mixed_light["latency_ms"]["p95_ms"])
+        self.assertEqual(
+            summary["heavy_alone_requests_per_s"],
+            heavy_alone["throughput"]["requests_per_s"],
+        )
+        self.assertEqual(
+            summary["mixed_heavy_requests_per_s"],
+            mixed_heavy["throughput"]["requests_per_s"],
+        )
+        self.assertEqual(
+            summary["heavy_overlapping_light"], overlap["heavy_overlapping_light"]
+        )
+        self.assertEqual(
+            summary["server_rss_peak_kb"], results["openxref"]["server_rss_peak_kb"]
+        )
+        self.assertFalse(summary["cancellation_tested"])
+
+
 class CorpusIdentityTest(unittest.TestCase):
     def git(self, repo: Path, *args: str) -> str:
         proc = subprocess.run(
@@ -567,6 +660,188 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(
                 results["summary"]["steps_ms"][key], module.latency_summary(values)
             )
+
+
+class MixedWorkloadFixtureTest(unittest.TestCase):
+    def test_mixed_accounting_detects_missing_extra_and_worker_errors(self):
+        planned = list(module.XNU_MIXED_LIGHT_STEPS) * 2
+        records = [
+            {"kind": "search", "outcome": "success", "elapsed_ms": 1.0, "validation_error": None},
+            {"kind": "file", "outcome": "success", "elapsed_ms": 2.0, "validation_error": None},
+        ]
+        accounting = module.mixed_accounting(planned, records, ["worker boom"])
+        self.assertEqual(accounting["planned_requests"], 8)
+        self.assertEqual(accounting["accounted_requests"], 2)
+        self.assertEqual(accounting["missing_requests"], 6)
+        self.assertEqual(
+            accounting["missing_by_endpoint"],
+            {"file": 1, "refs": 2, "search": 1, "xref": 2},
+        )
+        problems = module.mixed_accounting_problems(accounting)
+        self.assertTrue(any("planned 8" in problem for problem in problems))
+        self.assertTrue(any("missing requests" in problem for problem in problems))
+        self.assertTrue(any("worker exception" in problem for problem in problems))
+
+        extra = module.mixed_accounting(
+            ["search", "search"],
+            [
+                {"kind": "search", "outcome": "success", "elapsed_ms": 1.0, "validation_error": None},
+                {"kind": "search", "outcome": "success", "elapsed_ms": 1.0, "validation_error": None},
+                {"kind": "file", "outcome": "success", "elapsed_ms": 1.0, "validation_error": None},
+            ],
+            [],
+        )
+        self.assertEqual(extra["extra_requests"], 1)
+        self.assertEqual(extra["extra_by_endpoint"], {"file": 1, "search": 0})
+        self.assertTrue(any("extra requests" in p for p in module.mixed_accounting_problems(extra)))
+
+    def test_mixed_overlap_classifies_exact_intersections_and_no_overlap(self):
+        records = [
+            {"started_s": 0.0, "completed_s": 9.0},   # before
+            {"started_s": 9.0, "completed_s": 11.0},  # overlaps at start
+            {"started_s": 12.0, "completed_s": 19.0}, # inside
+            {"started_s": 19.5, "completed_s": 21.0}, # overlaps at end
+            {"started_s": 20.0, "completed_s": 22.0}, # starts at boundary: not overlap
+            {"started_s": 30.0, "completed_s": 31.0}, # after
+        ]
+        evidence = module.mixed_overlap_evidence(0.0, 10.0, 20.0, records)
+        self.assertEqual(evidence["heavy_records_total"], 6)
+        self.assertEqual(evidence["heavy_completed_before_light"], 1)
+        self.assertEqual(evidence["heavy_completed_during_light"], 2)
+        self.assertEqual(evidence["heavy_completed_after_light"], 3)
+        self.assertEqual(evidence["heavy_overlapping_light"], 3)
+        self.assertTrue(evidence["overlap_observed"])
+        self.assertEqual(
+            evidence["heavy_records_total"],
+            evidence["heavy_completed_before_light"]
+            + evidence["heavy_completed_during_light"]
+            + evidence["heavy_completed_after_light"],
+        )
+
+        no_overlap = module.mixed_overlap_evidence(
+            0.0,
+            10.0,
+            20.0,
+            [
+                {"started_s": 0.0, "completed_s": 5.0},
+                {"started_s": 30.0, "completed_s": 35.0},
+            ],
+        )
+        self.assertEqual(no_overlap["heavy_overlapping_light"], 0)
+        self.assertFalse(no_overlap["overlap_observed"])
+        self.assertEqual(no_overlap["heavy_completed_before_light"], 1)
+        self.assertEqual(no_overlap["heavy_completed_after_light"], 1)
+        self.assertEqual(no_overlap["heavy_completed_during_light"], 0)
+
+    def test_mixed_classification_summary_and_validation_errors(self):
+        self.assertEqual(
+            module.classify_mixed_kind(
+                "search",
+                {"status": 503, "payload": {"code": "busy"}, "error": None},
+            ),
+            "busy",
+        )
+        self.assertEqual(
+            module.classify_mixed_kind(
+                "search",
+                {
+                    "status": 200,
+                    "payload": {"complete": False, "truncated": True},
+                    "error": None,
+                },
+            ),
+            "partial",
+        )
+        self.assertEqual(
+            module.classify_mixed_kind(
+                "search", {"status": 200, "payload": None, "error": "bad json"}
+            ),
+            "error",
+        )
+        records = [
+            {"kind": "search", "outcome": "success", "elapsed_ms": 10.0, "validation_error": None},
+            {"kind": "search", "outcome": "partial", "elapsed_ms": 20.0, "validation_error": None},
+            {"kind": "search", "outcome": "busy", "elapsed_ms": 30.0, "validation_error": None},
+            {
+                "kind": "search",
+                "outcome": "error",
+                "elapsed_ms": 40.0,
+                "error": "boom",
+                "validation_error": "golden mismatch",
+            },
+        ]
+        summary = module.summarize_mixed_records(records, ["search"] * 4, [])
+        self.assertEqual(summary["requests"], 4)
+        self.assertEqual(
+            summary["counts"],
+            {"success": 1, "busy": 1, "partial": 1, "error": 1},
+        )
+        self.assertEqual(summary["latency_ms"]["p50_ms"], 20.0)
+        self.assertEqual(summary["latency_ms"]["p95_ms"], 40.0)
+        self.assertEqual(summary["validation_failures"], 1)
+        self.assertEqual(summary["error_samples"], ["boom"])
+        self.assertEqual(module.mixed_accounting_problems(summary["accounting"]), [])
+
+        # A fixture light request with a mismatched response records a
+        # validation failure while still accounting for the request.
+        task = sample_task()
+        step = {
+            "kind": "search",
+            "endpoint": "/api/v1/search",
+            "params": {"q": "foo", "limit": 100, "snapshot_id": SNAPSHOT},
+        }
+        wrong = dict(search_payload())
+        wrong["snapshot_id"] = "other"
+        with mock.patch.object(
+            module,
+            "mixed_http_json",
+            return_value={
+                "endpoint": "/api/v1/search",
+                "params": step["params"],
+                "status": 200,
+                "started_s": 1.0,
+                "completed_s": 1.01,
+                "elapsed_ms": 10.0,
+                "body_bytes": 10,
+                "payload": wrong,
+                "error": None,
+            },
+        ):
+            record = module.mixed_light_request(
+                None, SNAPSHOT, task, 7, step, 0, 0
+            )
+        self.assertIsNotNone(record["validation_error"])
+        self.assertIn("snapshot_id", record["validation_error"])
+
+    def test_mixed_light_specs_use_golden_task_and_pin(self):
+        task = sample_task()
+        specs = module.mixed_light_request_specs(task, SNAPSHOT, 7)
+        self.assertEqual([spec["kind"] for spec in specs], list(module.XNU_MIXED_LIGHT_STEPS))
+        for spec in specs:
+            self.assertEqual(spec["params"]["snapshot_id"], SNAPSHOT)
+        self.assertEqual(specs[0]["params"]["q"], "foo")
+        self.assertEqual(specs[1]["params"]["path"], "a.c")
+        self.assertEqual(specs[2]["params"]["line"], 9)
+        self.assertEqual(specs[2]["params"]["character"], 4)
+        self.assertEqual(specs[3]["params"]["symbol_id"], 7)
+
+    def test_process_rss_sampler_handles_available_and_unavailable(self):
+        with mock.patch.object(module, "read_process_rss_kb", side_effect=[100, 120]):
+            sampler = module.ProcessRssSampler(123, interval_s=10.0)
+            sampler._sample()
+            sampler._sample()
+        summary = sampler.summary()
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["samples"], 2)
+        self.assertEqual(summary["min_kb"], 100)
+        self.assertEqual(summary["max_kb"], 120)
+        self.assertEqual(summary["first_kb"], 100)
+        self.assertEqual(summary["last_kb"], 120)
+        with mock.patch.object(module, "read_process_rss_kb", return_value=None):
+            sampler = module.ProcessRssSampler(123)
+            sampler._sample()
+        self.assertFalse(sampler.summary()["available"])
+        self.assertEqual(sampler.summary()["samples"], 0)
 
 
 if __name__ == "__main__":

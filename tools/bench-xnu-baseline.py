@@ -25,6 +25,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -42,6 +43,18 @@ DEFAULT_WARMUP_PASSES = 2
 DEFAULT_THREADS = 4
 FILE_WINDOW_BEFORE = 20
 FILE_WINDOW_AFTER = 20
+XNU_TRACKED_FILE_COUNT = 5698
+XNU_CORPUS_DIGEST = (
+    "2cff3857b1315618e4b3860e0875e4fba8901a452a943ecd55182c30189b472a"
+)
+XNU_MIXED_LIGHT_TASK_ID = "throttle_lowpri_io_call_to_definition"
+XNU_MIXED_LIGHT_STEPS = ("search", "file", "xref", "refs")
+DEFAULT_MIXED_LIGHT_CHAINS = 50
+DEFAULT_MIXED_HEAVY_QUERY = "panic"
+DEFAULT_MIXED_HEAVY_LIMIT = 50
+DEFAULT_MIXED_HEAVY_CONCURRENCY = 16
+DEFAULT_MIXED_HEAVY_ALONE_REQUESTS = 80
+DEFAULT_MIXED_RSS_INTERVAL_S = 0.02
 BOUNDARY = (
     "Full clean checkout of the public XNU repository at the pinned commit. "
     "This is an L1 (tree-sitter heuristic) index with no SCIP/semantic origin. "
@@ -1035,7 +1048,1044 @@ def select_manifest_fields(raw_manifest: dict, raw_bytes: bytes) -> dict:
     return selected
 
 
+def mixed_http_json(
+    server: HttpServer,
+    endpoint: str,
+    params: dict,
+    timeout: float = 60.0,
+) -> dict:
+    """Timed JSON HTTP request that records HTTP/transport/JSON failures."""
+    query = f"?{urllib.parse.urlencode(params)}" if params else ""
+    url = f"http://127.0.0.1:{server.port}{endpoint}{query}"
+    started = time.perf_counter()
+    status = 0
+    body = b""
+    error = None
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            status = response.status
+            body = response.read()
+    except urllib.error.HTTPError as http_error:
+        status = http_error.code
+        try:
+            body = http_error.read()
+        except Exception as exc:  # noqa: BLE001 - read failure is explicit error
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            try:
+                http_error.close()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as exc:  # noqa: BLE001 - recorded as explicit error
+        error = f"{type(exc).__name__}: {exc}"
+    completed = time.perf_counter()
+    payload = None
+    if error is None:
+        try:
+            payload = json.loads(body)
+        except Exception as exc:  # noqa: BLE001
+            error = f"invalid JSON response: {exc}"
+    return {
+        "endpoint": endpoint,
+        "params": dict(params),
+        "status": status,
+        "started_s": started,
+        "completed_s": completed,
+        "elapsed_ms": (completed - started) * 1000.0,
+        "body_bytes": len(body),
+        "payload": payload,
+        "error": error,
+    }
+
+
+def classify_mixed_kind(kind: str, record: dict) -> str:
+    if record.get("error") is not None:
+        return "error"
+    payload = record.get("payload")
+    if record.get("status") == 503 or (
+        isinstance(payload, dict) and payload.get("code") == "busy"
+    ):
+        return "busy"
+    if record.get("status") != 200 or not isinstance(payload, dict):
+        return "error"
+    outcome = classify_response(kind, payload)
+    return outcome if outcome in ("success", "partial") else "error"
+
+
+def mixed_accounting(
+    planned_kinds: list[str],
+    records: list[dict],
+    worker_errors: list[str],
+) -> dict:
+    planned_by_kind = Counter(planned_kinds)
+    accounted_by_kind = Counter(record.get("kind", "unknown") for record in records)
+    missing_by_kind = {
+        kind: max(0, planned_by_kind.get(kind, 0) - accounted_by_kind.get(kind, 0))
+        for kind in sorted(planned_by_kind)
+    }
+    extra_by_kind = {
+        kind: max(0, accounted_by_kind.get(kind, 0) - planned_by_kind.get(kind, 0))
+        for kind in sorted(accounted_by_kind)
+    }
+    planned = len(planned_kinds)
+    accounted = len(records)
+    return {
+        "planned_requests": planned,
+        "accounted_requests": accounted,
+        "missing_requests": max(0, planned - accounted),
+        "extra_requests": max(0, accounted - planned),
+        "planned_by_endpoint": dict(sorted(planned_by_kind.items())),
+        "accounted_by_endpoint": dict(sorted(accounted_by_kind.items())),
+        "missing_by_endpoint": missing_by_kind,
+        "extra_by_endpoint": extra_by_kind,
+        "worker_errors": list(worker_errors),
+    }
+
+
+def mixed_accounting_problems(accounting: dict) -> list[str]:
+    problems = []
+    if accounting["accounted_requests"] != accounting["planned_requests"]:
+        problems.append(
+            f"planned {accounting['planned_requests']} but accounted "
+            f"{accounting['accounted_requests']} requests"
+        )
+    if accounting["missing_requests"] or any(
+        value for value in accounting["missing_by_endpoint"].values()
+    ):
+        problems.append(f"missing requests: {accounting['missing_by_endpoint']}")
+    if accounting["extra_requests"] or any(
+        value for value in accounting["extra_by_endpoint"].values()
+    ):
+        problems.append(f"extra requests: {accounting['extra_by_endpoint']}")
+    if accounting["worker_errors"]:
+        problems.append(
+            f"{len(accounting['worker_errors'])} worker exception(s)"
+        )
+    return problems
+
+
+def summarize_mixed_records(
+    records: list[dict],
+    planned_kinds: list[str],
+    worker_errors: list[str],
+) -> dict:
+    counts = Counter(record["outcome"] for record in records)
+    latencies = [record["elapsed_ms"] for record in records]
+    by_endpoint = {}
+    kinds = sorted(set(planned_kinds) | {record.get("kind", "unknown") for record in records})
+    for kind in kinds:
+        subset = [record for record in records if record.get("kind") == kind]
+        by_endpoint[kind] = {
+            "requests": len(subset),
+            "counts": dict(sorted(Counter(record["outcome"] for record in subset).items())),
+            "latency_ms": latency_summary([record["elapsed_ms"] for record in subset]),
+            "validation_failures": sum(
+                1 for record in subset if record.get("validation_error")
+            ),
+        }
+    validation_errors = [
+        {
+            "kind": record.get("kind"),
+            "chain_index": record.get("chain_index"),
+            "error": record["validation_error"],
+        }
+        for record in records
+        if record.get("validation_error")
+    ]
+    errors = [
+        record["error"]
+        for record in records
+        if record.get("outcome") == "error" and record.get("error")
+    ]
+    return {
+        "requests": len(records),
+        "counts": {
+            "success": counts.get("success", 0),
+            "busy": counts.get("busy", 0),
+            "partial": counts.get("partial", 0),
+            "error": counts.get("error", 0),
+        },
+        "latency_ms": latency_summary(latencies),
+        "by_endpoint": by_endpoint,
+        "validation_failures": len(validation_errors),
+        "validation_error_samples": validation_errors[:5],
+        "error_samples": errors[:5],
+        "accounting": mixed_accounting(planned_kinds, records, worker_errors),
+    }
+
+
+def read_process_rss_kb(pid: int) -> int | None:
+    try:
+        text = Path("/proc").joinpath(str(pid), "status").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    return None
+    return None
+
+
+class ProcessRssSampler:
+    def __init__(self, pid: int | None, interval_s: float = 0.02) -> None:
+        self.pid = pid
+        self.interval_s = interval_s
+        self.samples: list[int] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _sample(self) -> None:
+        if self.pid is None:
+            return
+        value = read_process_rss_kb(self.pid)
+        if value is not None:
+            self.samples.append(value)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval_s):
+            self._sample()
+
+    def start(self) -> None:
+        self._sample()
+        if self.pid is not None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+        self._sample()
+
+    def summary(self) -> dict:
+        if not self.samples:
+            return {
+                "available": False,
+                "samples": 0,
+                "min_kb": None,
+                "max_kb": None,
+                "first_kb": None,
+                "last_kb": None,
+            }
+        return {
+            "available": True,
+            "samples": len(self.samples),
+            "min_kb": min(self.samples),
+            "max_kb": max(self.samples),
+            "first_kb": self.samples[0],
+            "last_kb": self.samples[-1],
+        }
+
+
+def mixed_light_request_specs(
+    task: dict, snapshot_id: str, symbol_id: int
+) -> list[dict]:
+    file_start = max(0, task["file"]["line0"] - FILE_WINDOW_BEFORE)
+    file_end = task["file"]["line0"] + FILE_WINDOW_AFTER + 1
+    return [
+        {
+            "kind": "search",
+            "endpoint": "/api/v1/search",
+            "params": {
+                "q": task["search"]["query"],
+                "limit": task["search"]["limit"],
+                "snapshot_id": snapshot_id,
+            },
+        },
+        {
+            "kind": "file",
+            "endpoint": "/api/v1/file",
+            "params": {
+                "path": task["file"]["path"],
+                "start_line": file_start,
+                "end_line": file_end,
+                "snapshot_id": snapshot_id,
+            },
+        },
+        {
+            "kind": "xref",
+            "endpoint": "/api/v1/xref",
+            "params": {
+                "path": task["point"]["path"],
+                "line": task["point"]["line0"],
+                "character": task["point"]["start_character"],
+                "snapshot_id": snapshot_id,
+            },
+        },
+        {
+            "kind": "refs",
+            "endpoint": "/api/v1/refs",
+            "params": {
+                "symbol_id": symbol_id,
+                "limit": task["refs"]["limit"],
+                "snapshot_id": snapshot_id,
+            },
+        },
+    ]
+
+
+def validate_light_payload(
+    step: dict,
+    task: dict,
+    symbol_id: int,
+    snapshot_id: str,
+    payload: dict,
+) -> str | None:
+    try:
+        if step["kind"] == "search":
+            validate_search(task, payload, snapshot_id)
+        elif step["kind"] == "file":
+            validate_file(
+                task,
+                payload,
+                snapshot_id,
+                step["params"]["start_line"],
+                step["params"]["end_line"],
+            )
+        elif step["kind"] == "xref":
+            primary, _target = validate_xref(task, payload, snapshot_id)
+            if primary != symbol_id:
+                raise BaselineMismatch(
+                    f"{task['id']}: xref primary_symbol_id {primary} != "
+                    f"preflight symbol {symbol_id}"
+                )
+        elif step["kind"] == "refs":
+            validate_refs(task, payload, snapshot_id, symbol_id)
+    except BaselineMismatch as error:
+        return str(error)
+    return None
+
+
+def mixed_light_request(
+    server: HttpServer,
+    snapshot_id: str,
+    task: dict,
+    symbol_id: int,
+    step: dict,
+    chain_index: int,
+    step_index: int,
+) -> dict:
+    raw = mixed_http_json(server, step["endpoint"], step["params"])
+    outcome = classify_mixed_kind(step["kind"], raw)
+    validation_error = None
+    if (
+        raw["error"] is None
+        and raw["status"] == 200
+        and isinstance(raw["payload"], dict)
+        and outcome != "busy"
+    ):
+        validation_error = validate_light_payload(
+            step, task, symbol_id, snapshot_id, raw["payload"]
+        )
+    return {
+        "kind": step["kind"],
+        "endpoint": step["endpoint"],
+        "params": step["params"],
+        "chain_index": chain_index,
+        "step_index": step_index,
+        "outcome": outcome,
+        "status": raw["status"],
+        "elapsed_ms": raw["elapsed_ms"],
+        "started_s": raw["started_s"],
+        "completed_s": raw["completed_s"],
+        "body_bytes": raw["body_bytes"],
+        "error": raw["error"],
+        "validation_error": validation_error,
+    }
+
+
+def run_mixed_light_chains(
+    server: HttpServer,
+    snapshot_id: str,
+    task: dict,
+    symbol_id: int,
+    chains: int,
+) -> dict:
+    specs = mixed_light_request_specs(task, snapshot_id, symbol_id)
+    planned_kinds = [spec["kind"] for _ in range(chains) for spec in specs]
+    records = []
+    worker_errors = []
+    sampler = ProcessRssSampler(
+        server.proc.pid if getattr(server, "proc", None) else None,
+        DEFAULT_MIXED_RSS_INTERVAL_S,
+    )
+    started = time.perf_counter()
+    sampler.start()
+    for chain_index in range(chains):
+        for step_index, step in enumerate(specs):
+            try:
+                record = mixed_light_request(
+                    server,
+                    snapshot_id,
+                    task,
+                    symbol_id,
+                    step,
+                    chain_index,
+                    step_index,
+                )
+            except Exception as exc:  # noqa: BLE001 - worker failures are counted
+                message = f"{step['kind']}: {type(exc).__name__}: {exc}"
+                worker_errors.append(message)
+                now = time.perf_counter()
+                record = {
+                    "kind": step["kind"],
+                    "endpoint": step["endpoint"],
+                    "params": step["params"],
+                    "chain_index": chain_index,
+                    "step_index": step_index,
+                    "outcome": "error",
+                    "status": 0,
+                    "elapsed_ms": 0.0,
+                    "started_s": now,
+                    "completed_s": now,
+                    "body_bytes": 0,
+                    "error": f"worker exception: {message}",
+                    "validation_error": None,
+                }
+            records.append(record)
+    finished = time.perf_counter()
+    sampler.stop()
+    summary = summarize_mixed_records(records, planned_kinds, worker_errors)
+    summary["light_window_s"] = round(finished - started, 6)
+    chain_groups = {}
+    for record in records:
+        chain_index = record.get("chain_index")
+        if chain_index is None:
+            continue
+        chain = chain_groups.setdefault(
+            chain_index,
+            {"started_s": record["started_s"], "completed_s": record["completed_s"]},
+        )
+        chain["started_s"] = min(chain["started_s"], record["started_s"])
+        chain["completed_s"] = max(chain["completed_s"], record["completed_s"])
+    summary["chain_latency_ms"] = latency_summary(
+        [
+            (chain["completed_s"] - chain["started_s"]) * 1000.0
+            for chain in chain_groups.values()
+        ]
+    )
+    summary["rss_kb"] = sampler.summary()
+    return summary
+
+
+def mixed_heavy_request(
+    server: HttpServer,
+    snapshot_id: str,
+    heavy_query: str,
+    heavy_limit: int,
+) -> dict:
+    params = {"q": heavy_query, "limit": heavy_limit, "snapshot_id": snapshot_id}
+    raw = mixed_http_json(server, "/api/v1/search", params)
+    outcome = classify_mixed_kind("search", raw)
+    validation_error = None
+    hits_count = None
+    complete = None
+    truncated = None
+    response_snapshot = None
+    if raw["error"] is None and raw["status"] == 200 and isinstance(raw["payload"], dict):
+        payload = raw["payload"]
+        response_snapshot = payload.get("snapshot_id")
+        hits = payload.get("hits")
+        hits_count = len(hits) if isinstance(hits, list) else None
+        complete = payload.get("complete")
+        truncated = payload.get("truncated")
+        if response_snapshot != snapshot_id:
+            validation_error = (
+                f"heavy search snapshot_id {response_snapshot!r} != {snapshot_id!r}"
+            )
+        elif not isinstance(hits, list):
+            validation_error = "heavy search hits is not a list"
+    return {
+        "kind": "search",
+        "endpoint": "/api/v1/search",
+        "params": params,
+        "outcome": outcome,
+        "status": raw["status"],
+        "elapsed_ms": raw["elapsed_ms"],
+        "started_s": raw["started_s"],
+        "completed_s": raw["completed_s"],
+        "body_bytes": raw["body_bytes"],
+        "error": raw["error"],
+        "validation_error": validation_error,
+        "hits_count": hits_count,
+        "complete": complete,
+        "truncated": truncated,
+        "response_snapshot_id": response_snapshot,
+    }
+
+
+def mixed_throughput(
+    records: list[dict], phase_started_s: float, phase_finished_s: float
+) -> dict:
+    phase_wall = max(0.0, phase_finished_s - phase_started_s)
+    if not records:
+        return {
+            "requests": 0,
+            "record_window_s": 0.0,
+            "requests_per_s": None,
+            "phase_wall_s": round(phase_wall, 6),
+            "phase_requests_per_s": None,
+        }
+    starts = [record["started_s"] for record in records]
+    ends = [record["completed_s"] for record in records]
+    window = max(0.0, max(ends) - min(starts))
+    return {
+        "requests": len(records),
+        "record_window_s": round(window, 6),
+        "requests_per_s": round(len(records) / window, 3) if window > 0 else None,
+        "phase_wall_s": round(phase_wall, 6),
+        "phase_requests_per_s": (
+            round(len(records) / phase_wall, 3) if phase_wall > 0 else None
+        ),
+    }
+
+
+def run_mixed_heavy_alone(
+    server: HttpServer,
+    snapshot_id: str,
+    heavy_query: str,
+    heavy_limit: int,
+    concurrency: int,
+    requests: int,
+) -> dict:
+    records = []
+    worker_errors = []
+    lock = threading.Lock()
+    next_index = [0]
+    barrier = threading.Barrier(concurrency + 1)
+    sampler = ProcessRssSampler(server.proc.pid if server.proc else None, DEFAULT_MIXED_RSS_INTERVAL_S)
+
+    def worker() -> None:
+        barrier.wait()
+        while True:
+            with lock:
+                if next_index[0] >= requests:
+                    return
+                next_index[0] += 1
+            try:
+                record = mixed_heavy_request(
+                    server, snapshot_id, heavy_query, heavy_limit
+                )
+            except Exception as exc:  # noqa: BLE001 - worker failures are counted
+                message = f"heavy search: {type(exc).__name__}: {exc}"
+                with lock:
+                    worker_errors.append(message)
+                now = time.perf_counter()
+                record = {
+                    "kind": "search",
+                    "endpoint": "/api/v1/search",
+                    "params": {
+                        "q": heavy_query,
+                        "limit": heavy_limit,
+                        "snapshot_id": snapshot_id,
+                    },
+                    "outcome": "error",
+                    "status": 0,
+                    "elapsed_ms": 0.0,
+                    "started_s": now,
+                    "completed_s": now,
+                    "body_bytes": 0,
+                    "error": f"worker exception: {message}",
+                    "validation_error": None,
+                    "hits_count": None,
+                    "complete": None,
+                    "truncated": None,
+                    "response_snapshot_id": None,
+                }
+            with lock:
+                records.append(record)
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(concurrency)]
+    phase_started = time.perf_counter()
+    sampler.start()
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join()
+    sampler.stop()
+    phase_finished = time.perf_counter()
+    summary = summarize_mixed_records(records, ["search"] * requests, worker_errors)
+    summary["throughput"] = mixed_throughput(records, phase_started, phase_finished)
+    summary["rss_kb"] = sampler.summary()
+    summary["concurrency"] = concurrency
+    summary["requests_requested"] = requests
+    return summary
+
+
+def mixed_overlap_evidence(
+    phase_started_s: float,
+    light_started_s: float,
+    light_finished_s: float,
+    heavy_records: list[dict],
+) -> dict:
+    before = 0
+    during = 0
+    after = 0
+    overlapping = 0
+    for record in heavy_records:
+        started = record.get("started_s")
+        completed = record.get("completed_s")
+        if started is None or completed is None:
+            continue
+        if completed < light_started_s:
+            before += 1
+        elif completed <= light_finished_s:
+            during += 1
+        else:
+            after += 1
+        if started < light_finished_s and completed > light_started_s:
+            overlapping += 1
+    return {
+        "light_window_start_rel_s": round(light_started_s - phase_started_s, 6),
+        "light_window_end_rel_s": round(light_finished_s - phase_started_s, 6),
+        "light_window_s": round(light_finished_s - light_started_s, 6),
+        "heavy_records_total": len(heavy_records),
+        "heavy_completed_before_light": before,
+        "heavy_completed_during_light": during,
+        "heavy_completed_after_light": after,
+        "heavy_overlapping_light": overlapping,
+        "overlap_observed": overlapping > 0,
+        "overlap_rule": (
+            "exact perf_counter intervals: heavy started_s < light_finished_s "
+            "and heavy completed_s > light_started_s"
+        ),
+    }
+
+
+def run_mixed_phase(
+    server: HttpServer,
+    snapshot_id: str,
+    task: dict,
+    symbol_id: int,
+    light_chains: int,
+    heavy_concurrency: int,
+    heavy_query: str,
+    heavy_limit: int,
+) -> dict:
+    heavy_records = []
+    heavy_worker_errors = []
+    lock = threading.Lock()
+    stop = threading.Event()
+    started = threading.Event()
+    barrier = threading.Barrier(heavy_concurrency + 1)
+    sampler = ProcessRssSampler(
+        server.proc.pid if server.proc else None, DEFAULT_MIXED_RSS_INTERVAL_S
+    )
+
+    def heavy_worker() -> None:
+        barrier.wait()
+        while not stop.is_set():
+            started.set()
+            try:
+                record = mixed_heavy_request(
+                    server, snapshot_id, heavy_query, heavy_limit
+                )
+            except Exception as exc:  # noqa: BLE001 - worker failures are counted
+                message = f"heavy search: {type(exc).__name__}: {exc}"
+                with lock:
+                    heavy_worker_errors.append(message)
+                now = time.perf_counter()
+                record = {
+                    "kind": "search",
+                    "endpoint": "/api/v1/search",
+                    "params": {
+                        "q": heavy_query,
+                        "limit": heavy_limit,
+                        "snapshot_id": snapshot_id,
+                    },
+                    "outcome": "error",
+                    "status": 0,
+                    "elapsed_ms": 0.0,
+                    "started_s": now,
+                    "completed_s": now,
+                    "body_bytes": 0,
+                    "error": f"worker exception: {message}",
+                    "validation_error": None,
+                    "hits_count": None,
+                    "complete": None,
+                    "truncated": None,
+                    "response_snapshot_id": None,
+                }
+            with lock:
+                heavy_records.append(record)
+
+    threads = [
+        threading.Thread(target=heavy_worker, daemon=True)
+        for _ in range(heavy_concurrency)
+    ]
+    phase_started = time.perf_counter()
+    sampler.start()
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    started.wait(timeout=5.0)
+    light_started = time.perf_counter()
+    light = run_mixed_light_chains(server, snapshot_id, task, symbol_id, light_chains)
+    light_finished = time.perf_counter()
+    stop.set()
+    for thread in threads:
+        thread.join()
+    phase_finished = time.perf_counter()
+    sampler.stop()
+    heavy = summarize_mixed_records(
+        heavy_records, ["search"] * len(heavy_records), heavy_worker_errors
+    )
+    heavy["throughput"] = mixed_throughput(heavy_records, phase_started, phase_finished)
+    overlap = mixed_overlap_evidence(
+        phase_started, light_started, light_finished, heavy_records
+    )
+    heavy["overlap_evidence"] = overlap
+    heavy["rss_kb"] = sampler.summary()
+    heavy["concurrency"] = heavy_concurrency
+    return {
+        "light": light,
+        "heavy": heavy,
+        "phase_wall_s": round(phase_finished - phase_started, 6),
+        "rss_kb": sampler.summary(),
+        "overlap_evidence": overlap,
+        "worker_errors": list(heavy_worker_errors),
+    }
+
+
+def run_mixed(args: argparse.Namespace) -> tuple[dict, dict]:
+    binary = os.path.abspath(os.path.expanduser(str(args.binary)))
+    if not os.path.isfile(binary):
+        raise RuntimeError(f"xref binary not found: {binary}")
+    if (
+        args.mixed_light_chains < 1
+        or args.mixed_heavy_concurrency < 1
+        or args.mixed_heavy_alone_requests < 1
+        or args.mixed_heavy_limit < 1
+    ):
+        raise RuntimeError(
+            "mixed counts/concurrency/limit must all be >= 1"
+        )
+    out_dir = args.out.resolve()
+    work_dir = args.work_dir.resolve() if args.work_dir else None
+    if work_dir is not None:
+        work_dir.mkdir(parents=True, exist_ok=True)
+    corpus = args.corpus.resolve()
+    corpus_manifest = verify_corpus(corpus)
+    if (
+        corpus_manifest["file_count"] != XNU_TRACKED_FILE_COUNT
+        or corpus_manifest["digest_sha256"] != XNU_CORPUS_DIGEST
+    ):
+        raise RuntimeError(
+            "XNU checkout does not match the accepted reading-baseline corpus "
+            f"(file_count={corpus_manifest['file_count']}, "
+            f"digest={corpus_manifest['digest_sha256']})"
+        )
+    tasks = build_tasks(corpus)
+    light_task = next(
+        (task for task in tasks if task["id"] == XNU_MIXED_LIGHT_TASK_ID), None
+    )
+    if light_task is None:
+        raise RuntimeError(f"missing pinned light task {XNU_MIXED_LIGHT_TASK_ID}")
+    binary_bytes = Path(binary).read_bytes()
+    build_proc = subprocess.run(
+        [binary, "build-info"], capture_output=True, text=True, timeout=30
+    )
+    if build_proc.returncode != 0:
+        raise RuntimeError(f"build-info failed: {build_proc.stderr}")
+    build_info = parse_build_info(build_proc.stdout)
+    env = os.environ.copy()
+    env["RAYON_NUM_THREADS"] = str(args.threads)
+
+    with tempfile.TemporaryDirectory(
+        prefix="openxref-xnu-mixed-", dir=str(work_dir) if work_dir is not None else None
+    ) as tmp:
+        index_dir = Path(tmp) / "index"
+        index_started = time.perf_counter()
+        index_proc = subprocess.run(
+            [binary, "index", str(corpus), "-o", str(index_dir), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=args.index_timeout,
+            env=env,
+        )
+        index_wall_s = round(time.perf_counter() - index_started, 3)
+        if index_proc.returncode != 0:
+            raise RuntimeError(
+                f"xref index failed with exit {index_proc.returncode}: "
+                f"{index_proc.stderr or index_proc.stdout}"
+            )
+        try:
+            index_summary = json.loads(index_proc.stdout)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"xref index --json did not emit JSON: {index_proc.stdout[:300]!r}"
+            ) from error
+        if (
+            not isinstance(index_summary, dict)
+            or index_summary.get("kind") != "openxref-index-summary"
+        ):
+            raise RuntimeError("xref index --json returned an unexpected summary shape")
+        if index_summary.get("noop") is not False:
+            raise RuntimeError("fresh XNU index build unexpectedly reported a no-op")
+        generation = index_summary.get("generation")
+        if not isinstance(generation, str) or not generation:
+            raise RuntimeError("xref index --json has no generation")
+        current = (index_dir / "CURRENT").read_text(encoding="utf-8").strip()
+        if current != generation:
+            raise RuntimeError(f"CURRENT {current!r} != summary generation {generation!r}")
+        manifest_path = index_dir / "generations" / generation / "manifest.json"
+        raw_manifest_bytes = manifest_path.read_bytes()
+        raw_manifest = json.loads(raw_manifest_bytes)
+        if raw_manifest.get("generation") != generation:
+            raise RuntimeError("index manifest generation does not match CURRENT")
+        index_manifest = select_manifest_fields(raw_manifest, raw_manifest_bytes)
+
+        with HttpServer(binary, index_dir, corpus, env=env) as server:
+            health = server.get_json("/api/v1/health")
+            stats = server.get_json("/api/v1/stats")
+            capabilities = server.get_json("/api/v1/capabilities")
+            snapshot_id = stats.get("snapshot_id")
+            if not isinstance(snapshot_id, str) or snapshot_id != generation:
+                raise RuntimeError(
+                    f"loaded snapshot {snapshot_id!r} != built generation {generation!r}"
+                )
+            if stats.get("files") != index_summary.get("files"):
+                raise RuntimeError(
+                    f"stats files {stats.get('files')!r} != index files "
+                    f"{index_summary.get('files')!r}"
+                )
+            preflight = workflow_once(server, snapshot_id, light_task)
+            symbol_id = preflight["meta"]["point"]["primary_symbol_id"]
+            if not isinstance(symbol_id, int):
+                raise RuntimeError("preflight xref did not return an integer symbol id")
+
+            light_alone = run_mixed_light_chains(
+                server, snapshot_id, light_task, symbol_id, args.mixed_light_chains
+            )
+            heavy_alone = run_mixed_heavy_alone(
+                server,
+                snapshot_id,
+                args.mixed_heavy_query,
+                args.mixed_heavy_limit,
+                args.mixed_heavy_concurrency,
+                args.mixed_heavy_alone_requests,
+            )
+            mixed = run_mixed_phase(
+                server,
+                snapshot_id,
+                light_task,
+                symbol_id,
+                args.mixed_light_chains,
+                args.mixed_heavy_concurrency,
+                args.mixed_heavy_query,
+                args.mixed_heavy_limit,
+            )
+
+    failed_reasons = []
+    for label, phase in (
+        ("light_alone", light_alone),
+        ("heavy_alone", heavy_alone),
+        ("mixed_light", mixed["light"]),
+        ("mixed_heavy", mixed["heavy"]),
+    ):
+        problems = mixed_accounting_problems(phase["accounting"])
+        if problems:
+            failed_reasons.append(
+                f"{label} request accounting incomplete: " + "; ".join(problems)
+            )
+        if phase.get("validation_failures", 0):
+            failed_reasons.append(
+                f"{label} had {phase['validation_failures']} golden/contract validation failure(s)"
+            )
+        if phase["counts"]["error"]:
+            failed_reasons.append(
+                f"{label} had {phase['counts']['error']} HTTP/transport error(s)"
+            )
+    if (
+        light_alone["counts"]["success"] != light_alone["requests"]
+        or light_alone["counts"]["busy"]
+        or light_alone["counts"]["partial"]
+    ):
+        failed_reasons.append("light_alone did not return all successes without busy/partial")
+    if heavy_alone["requests"] != args.mixed_heavy_alone_requests:
+        failed_reasons.append(
+            f"heavy_alone accounted {heavy_alone['requests']} != requested "
+            f"{args.mixed_heavy_alone_requests}"
+        )
+    if mixed["heavy"]["requests"] == 0:
+        failed_reasons.append("mixed phase completed zero heavy search requests")
+    if not mixed["overlap_evidence"]["overlap_observed"]:
+        failed_reasons.append(
+            "mixed phase observed no exact request-interval overlap between light and heavy"
+        )
+    if mixed["worker_errors"]:
+        failed_reasons.append(
+            f"mixed heavy phase had {len(mixed['worker_errors'])} worker exception(s)"
+        )
+    failed_reasons = list(dict.fromkeys(failed_reasons))
+    status = "success" if not failed_reasons else "failed"
+
+    rss_values = []
+    for phase in (light_alone, heavy_alone, mixed["light"], mixed["heavy"]):
+        rss = phase.get("rss_kb") or {}
+        if rss.get("max_kb") is not None:
+            rss_values.append(rss["max_kb"])
+    server_rss_peak_kb = max(rss_values) if rss_values else None
+    stats_summary = {
+        key: stats.get(key)
+        for key in (
+            "snapshot_id",
+            "generation",
+            "files",
+            "indexed_files",
+            "symbols",
+            "refs",
+            "languages",
+            "coverage",
+        )
+        if key in stats
+    }
+    manifest = {
+        "schema_version": 1,
+        "kind": "openxref-xnu-mixed-workload-manifest",
+        "tool": TOOL,
+        "corpus": corpus_manifest,
+        "golden": {
+            "source": "tools/bench-xnu-baseline.py:TASK_SPECS",
+            "light_task_id": light_task["id"],
+            "light_task": light_task,
+        },
+        "openxref": {
+            "binary_sha256": sha256_bytes(binary_bytes),
+            "build_info": build_info,
+            "index_summary": index_summary,
+            "index_manifest": index_manifest,
+            "index_build_wall_s": index_wall_s,
+            "snapshot_id": snapshot_id,
+            "stats_summary": stats_summary,
+            "health": health,
+            "capabilities": {
+                "api_version": capabilities.get("api_version"),
+                "index_format": capabilities.get("index_format"),
+                "endpoints": capabilities.get("endpoints"),
+                "features": capabilities.get("features"),
+            },
+            "endpoints_used": [
+                "/api/v1/health",
+                "/api/v1/stats",
+                "/api/v1/capabilities",
+                "/api/v1/search",
+                "/api/v1/file",
+                "/api/v1/xref",
+                "/api/v1/refs",
+            ],
+        },
+        "measurement": {
+            "light_task_id": light_task["id"],
+            "light_chain_steps": list(XNU_MIXED_LIGHT_STEPS),
+            "light_chains": args.mixed_light_chains,
+            "light_concurrency": 1,
+            "heavy_query": args.mixed_heavy_query,
+            "heavy_limit": args.mixed_heavy_limit,
+            "heavy_concurrency": args.mixed_heavy_concurrency,
+            "heavy_alone_requests": args.mixed_heavy_alone_requests,
+            "mixed_heavy_schedule": "workers loop until light chains finish; no fixed request count",
+            "percentile_method": "nearest-rank (ceil(p*n)-1) over stored request samples",
+            "latency_unit": "per HTTP request, Python perf_counter including JSON decode",
+            "overlap_rule": (
+                "exact perf_counter request intervals: heavy started_s < light_finished_s "
+                "and heavy completed_s > light_started_s"
+            ),
+            "rss_sample_interval_s": DEFAULT_MIXED_RSS_INTERVAL_S,
+            "rss_source": "/proc/<server-pid>/status VmRSS kB (None/available=false off Linux)",
+            "cancellation": {
+                "supported": False,
+                "tested": False,
+                "note": "Server exposes no request cancellation; cancellation is marked not tested.",
+            },
+            "threads_requested_rayon": args.threads,
+            "os_page_cache_dropped": False,
+        },
+        "command": [str(Path(sys.argv[0])), *sys.argv[1:]],
+        "environment": environment_snapshot(out_dir, work_dir, args.threads),
+        "limitations": [
+            "Single local isolated XNU WSL/cloud instance; not an online deployment or SLO.",
+            "L1 tree-sitter heuristic index only; no SCIP/semantic origin.",
+            "Fixed one light golden reading chain and one heavy search query; not a full matrix.",
+            "No request cancellation API exists; cancellation is explicitly not tested.",
+            "Latency includes Python client/HTTP/JSON overhead and is environment-specific.",
+        ],
+    }
+    results = {
+        "schema_version": 1,
+        "status": status,
+        "kind": "openxref-xnu-mixed-workload",
+        "tool": TOOL,
+        "failed_reasons": failed_reasons,
+        "corpus": {
+            "repository": corpus_manifest["repository"],
+            "commit": corpus_manifest["commit"],
+            "revision_subject": corpus_manifest["revision_subject"],
+            "file_count": corpus_manifest["file_count"],
+            "tracked_files": corpus_manifest["tracked_files"],
+            "total_bytes": corpus_manifest["total_bytes"],
+            "digest_sha256": corpus_manifest["digest_sha256"],
+        },
+        "openxref": {
+            "binary_sha256": manifest["openxref"]["binary_sha256"],
+            "build_info": build_info,
+            "snapshot_id": snapshot_id,
+            "index_format": index_manifest.get("format"),
+            "extractor_version": index_manifest.get("extractor_version"),
+            "index_summary": index_summary,
+            "stats_summary": stats_summary,
+            "workers": health.get("workers"),
+            "queue_timeout_ms": health.get("queue_timeout_ms"),
+            "server_rss_peak_kb": server_rss_peak_kb,
+        },
+        "measurement": manifest["measurement"],
+        "environment": manifest["environment"],
+        "golden_light_task_id": light_task["id"],
+        "preflight": {
+            "workflow_ms": preflight["workflow_ms"],
+            "primary_symbol_id": symbol_id,
+            "classifications": preflight["classifications"],
+        },
+        "phases": {
+            "light_alone": light_alone,
+            "heavy_alone": heavy_alone,
+            "mixed": mixed,
+        },
+        "cancellation": manifest["measurement"]["cancellation"],
+        "summary": {
+            "light_alone_p50_ms": light_alone["latency_ms"]["p50_ms"],
+            "light_alone_p95_ms": light_alone["latency_ms"]["p95_ms"],
+            "mixed_light_p50_ms": mixed["light"]["latency_ms"]["p50_ms"],
+            "mixed_light_p95_ms": mixed["light"]["latency_ms"]["p95_ms"],
+            "heavy_alone_requests": heavy_alone["requests"],
+            "heavy_alone_requests_per_s": heavy_alone["throughput"]["requests_per_s"],
+            "mixed_heavy_requests": mixed["heavy"]["requests"],
+            "mixed_heavy_requests_per_s": mixed["heavy"]["throughput"]["requests_per_s"],
+            "heavy_alone_classifications": heavy_alone["counts"],
+            "mixed_heavy_classifications": mixed["heavy"]["counts"],
+            "light_alone_classifications": light_alone["counts"],
+            "mixed_light_classifications": mixed["light"]["counts"],
+            "overlap_observed": mixed["overlap_evidence"]["overlap_observed"],
+            "heavy_overlapping_light": mixed["overlap_evidence"]["heavy_overlapping_light"],
+            "server_rss_peak_kb": server_rss_peak_kb,
+            "cancellation_tested": False,
+        },
+        "limitations": manifest["limitations"],
+    }
+    return manifest, results
+
+
 def run(args: argparse.Namespace) -> tuple[dict, dict]:
+    if getattr(args, "mixed", False):
+        return run_mixed(args)
     binary = os.path.abspath(os.path.expanduser(str(args.binary)))
     if not os.path.isfile(binary):
         raise RuntimeError(f"xref binary not found: {binary}")
@@ -1426,6 +2476,40 @@ def main() -> int:
         default=None,
         help="Optional parent directory for the temporary fresh index",
     )
+    parser.add_argument(
+        "--mixed",
+        action="store_true",
+        help="Run the fixed light reading-chain + heavy-search mixed workload (skips sequential baseline)",
+    )
+    parser.add_argument(
+        "--mixed-light-chains",
+        type=int,
+        default=DEFAULT_MIXED_LIGHT_CHAINS,
+        help="Fixed light reading chains per standalone/mixed phase",
+    )
+    parser.add_argument(
+        "--mixed-heavy-concurrency",
+        type=int,
+        default=DEFAULT_MIXED_HEAVY_CONCURRENCY,
+        help="Fixed heavy search worker concurrency",
+    )
+    parser.add_argument(
+        "--mixed-heavy-alone-requests",
+        type=int,
+        default=DEFAULT_MIXED_HEAVY_ALONE_REQUESTS,
+        help="Fixed heavy search request count in the heavy-alone phase",
+    )
+    parser.add_argument(
+        "--mixed-heavy-query",
+        default=DEFAULT_MIXED_HEAVY_QUERY,
+        help="Fixed heavy search query",
+    )
+    parser.add_argument(
+        "--mixed-heavy-limit",
+        type=int,
+        default=DEFAULT_MIXED_HEAVY_LIMIT,
+        help="Fixed heavy search limit",
+    )
     args = parser.parse_args()
     if args.repeats < 1:
         print("xnu baseline failed: --repeats must be >= 1", file=sys.stderr)
@@ -1446,6 +2530,24 @@ def main() -> int:
         json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     summary = results["summary"]
+    if results.get("kind") == "openxref-xnu-mixed-workload":
+        print(
+            f"light_alone_p50_ms={summary['light_alone_p50_ms']} "
+            f"light_alone_p95_ms={summary['light_alone_p95_ms']} "
+            f"mixed_light_p50_ms={summary['mixed_light_p50_ms']} "
+            f"mixed_light_p95_ms={summary['mixed_light_p95_ms']} "
+            f"heavy_alone={summary['heavy_alone_requests']} "
+            f"heavy_alone_rps={summary['heavy_alone_requests_per_s']} "
+            f"mixed_heavy={summary['mixed_heavy_requests']} "
+            f"mixed_heavy_rps={summary['mixed_heavy_requests_per_s']} "
+            f"overlap={summary['heavy_overlapping_light']} "
+            f"rss_peak_kb={summary['server_rss_peak_kb']} "
+            f"status={results['status']}"
+        )
+        if results["status"] != "success":
+            print("xnu mixed workload failed: " + "; ".join(results["failed_reasons"]), file=sys.stderr)
+            return 1
+        return 0
     print(
         f"tasks={summary['task_count']} samples={summary['workflow_samples']} "
         f"workflow_p50_ms={summary['workflow_ms']['p50_ms']} "
