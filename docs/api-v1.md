@@ -598,10 +598,17 @@ offset 硬上限。
 loaded snapshot、symbol_id 和 origin；过期 snapshot 返回 409，跨
 symbol/origin 或损坏返回 400。首屏之后带 `next_cursor` 继续，不再以
 OFFSET 丢弃已扫描前缀。默认 origin 视图使用 snapshot-local
-`ref_occurrence_keys(symbol_id,path,start,end)` 主键 seek，page work 不再随
-target posting 总量线性增长；显式 `origin` 仍走旧的 posting 扫描路径，后续
-per-origin postings 再优化。既有 `next_offset` 分页保持兼容；旧 `offset`
-上限仍适用，cursor 可跨过 10k offset 上限。
+`ref_occurrence_keys(symbol_id,path,start,end)` 主键 seek，显式 `origin` 视图
+使用 `ref_origin_occurrence_keys(origin,symbol_id,path,start,end)` 主键 seek
+（按 `origin + symbol_id` 前缀做有序 keyset；offset 与 cursor 深页都不重新
+分组全扫，alias 展开同时查询请求身份与 alias 身份并合并去重）。page work
+不再随 target posting 总量线性增长。兼容路径：缺少
+`meta.ref_origin_occurrence_keys="1"`/可选表的旧 format-22 快照、可变
+Store 以及无 refs/coverage 的未知 origin 走有界 fallback（未知 origin 的
+可见性等价于 L1 视图，从已物化的 `'l1'` keyset 服务）；无可见 ref 的原生
+origin 返回空。旧快照仍可读，下一次非 no-op `xref index` 会发布一代同时
+物化默认与显式 origin postings（不改变 `INDEX_FORMAT`）。既有 `next_offset`
+分页保持兼容；旧 `offset` 上限仍适用，cursor 可跨过 10k offset 上限。
 
 页级预算：aggregate ref/target evidence tuples 不超过
 `REFS_PAGE_EVIDENCE_BUDGET=4096`；ref rows 不超过

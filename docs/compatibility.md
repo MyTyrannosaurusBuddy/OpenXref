@@ -89,12 +89,15 @@ The previous generation remains available until retention removes it.
 ## Postings metadata migration
 
 A generation is considered no-op only when its SQLite metadata proves that
-occurrence postings were materialized (`meta.ref_occurrence_keys = "1"`). A
-same-format generation produced before that marker existed stays readable via
-the fallback scan, but the next unchanged `xref index` run publishes one new
-generation to materialize postings instead of silently claiming a no-op. After
-that, unchanged runs fast-path again. This does not change `INDEX_FORMAT` and
-does not rewrite the old generation.
+both occurrence postings keysets were materialized
+(`meta.ref_occurrence_keys = "1"` and
+`meta.ref_origin_occurrence_keys = "1"`). A same-format generation produced
+before a marker (or before the optional `ref_origin_occurrence_keys` table)
+existed stays readable via the exact fallback scan, but the next unchanged
+`xref index` run publishes one new generation to materialize both postings
+keysets instead of silently claiming a no-op. After that, unchanged runs
+fast-path again. This does not change `INDEX_FORMAT` and does not rewrite the
+old generation.
 
 ## Source revision provenance manifest block
 

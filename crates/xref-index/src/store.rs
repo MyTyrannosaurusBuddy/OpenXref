@@ -83,6 +83,18 @@ const REFS_POSTINGS_KEYS_SQL: &str = "SELECT path, file_id, start_byte, end_byte
      ORDER BY path, start_byte, end_byte
      LIMIT ?5";
 
+/// Explicit-origin keyset seek. The PK prefix `(origin, symbol_id)` and
+/// ordered suffix `(path,start_byte,end_byte)` make both offset and cursor
+/// pages bounded seeks without re-grouping all target postings.
+const REFS_ORIGIN_POSTINGS_KEYS_SQL: &str = "SELECT path, file_id, start_byte, end_byte,
+            line, col, end_line, end_col
+     FROM ref_origin_occurrence_keys
+     WHERE origin=?1
+       AND symbol_id=?2
+       AND (path, start_byte, end_byte) > (?3, ?4, ?5)
+     ORDER BY path, start_byte, end_byte
+     LIMIT ?6";
+
 /// Opaque keyset position for refs paging. The caller encodes ownership
 /// (snapshot/symbol/origin) alongside this last occurrence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,12 +290,31 @@ CREATE TABLE IF NOT EXISTS ref_occurrence_keys (
   PRIMARY KEY(symbol_id, path, start_byte, end_byte)
 ) WITHOUT ROWID;
 
+-- Explicit-origin ordered keysets. PK prefix (origin, symbol_id) plus the
+-- ordered range suffix gives a direct keyset seek for deep origin-filtered
+-- pages; origins absent from this table (old snapshots or unknown contexts)
+-- use the exact bounded fallback query.
+CREATE TABLE IF NOT EXISTS ref_origin_occurrence_keys (
+  origin     TEXT NOT NULL,
+  symbol_id  INTEGER NOT NULL,
+  file_id    INTEGER NOT NULL,
+  path       TEXT NOT NULL,
+  start_byte INTEGER NOT NULL,
+  end_byte   INTEGER NOT NULL,
+  line       INTEGER NOT NULL,
+  col        INTEGER NOT NULL,
+  end_line   INTEGER NOT NULL,
+  end_col    INTEGER NOT NULL,
+  PRIMARY KEY(origin, symbol_id, path, start_byte, end_byte)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS document_coverage (
   file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
   origin  TEXT NOT NULL,
   state   TEXT NOT NULL,
   PRIMARY KEY (file_id, origin)
 );
+CREATE INDEX IF NOT EXISTS idx_coverage_origin ON document_coverage(origin);
 
 CREATE TABLE IF NOT EXISTS includes (
   file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -3819,8 +3850,31 @@ impl Store {
         Ok(out)
     }
 
-    /// Rebuild ordered default-view occurrence keys after refs/targets change.
+    /// Rebuild ordered occurrence keys after refs/targets/coverage change:
+    /// default-view keys plus explicit-origin keysets (including L1 fallback
+    /// visibility per origin). Applied to staged copies only; old snapshots
+    /// without the origin marker stay on the bounded fallback query.
     pub fn rebuild_ref_occurrence_keys(&mut self) -> Result<()> {
+        // Staged copies of pre-origin-postings snapshots have the marker
+        // absent and may lack the optional cache table/index; create them only
+        // in the writable staging generation (never in read-only opens).
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ref_origin_occurrence_keys (
+               origin     TEXT NOT NULL,
+               symbol_id  INTEGER NOT NULL,
+               file_id    INTEGER NOT NULL,
+               path       TEXT NOT NULL,
+               start_byte INTEGER NOT NULL,
+               end_byte   INTEGER NOT NULL,
+               line       INTEGER NOT NULL,
+               col        INTEGER NOT NULL,
+               end_line   INTEGER NOT NULL,
+               end_col    INTEGER NOT NULL,
+               PRIMARY KEY(origin, symbol_id, path, start_byte, end_byte)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS idx_coverage_origin
+               ON document_coverage(origin);",
+        )?;
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM ref_occurrence_keys", [])?;
         tx.execute(
@@ -3836,8 +3890,43 @@ impl Store {
                     SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)",
             [],
         )?;
+        tx.execute("DELETE FROM ref_origin_occurrence_keys", [])?;
+        tx.execute(
+            "WITH origins(origin) AS (
+                 SELECT DISTINCT origin FROM refs
+                 UNION
+                 SELECT DISTINCT origin FROM document_coverage
+                 UNION
+                 SELECT 'l1'
+             )
+             INSERT OR IGNORE INTO ref_origin_occurrence_keys(
+                 origin,symbol_id,file_id,path,start_byte,end_byte,
+                 line,col,end_line,end_col)
+             SELECT o.origin, t.symbol_id, r.file_id, f.path,
+                    r.start_byte, r.end_byte,
+                    MIN(r.line), MIN(r.col), MIN(r.end_line), MIN(r.end_col)
+             FROM origins o
+             JOIN refs r ON r.origin=o.origin OR (
+                 r.origin='l1' AND NOT EXISTS (
+                     SELECT 1 FROM document_coverage dc
+                     WHERE dc.file_id=r.file_id AND dc.origin=o.origin))
+             JOIN ref_targets t ON t.ref_id=r.id
+             JOIN files f ON f.id=r.file_id
+             GROUP BY o.origin, t.symbol_id, r.file_id, f.path,
+                      r.start_byte, r.end_byte",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES('ref_occurrence_keys','1')
+             ON CONFLICT(key) DO UPDATE SET value='1'",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES('ref_origin_occurrence_keys','1')
+             ON CONFLICT(key) DO UPDATE SET value='1'",
+            [],
+        )?;
         tx.commit()?;
-        self.set_meta("ref_occurrence_keys", "1")?;
         Ok(())
     }
 
@@ -3982,85 +4071,160 @@ impl Store {
         let mut page_budget_reached = false;
         let mut budget_reason: Option<String> = None;
         let limit_arg = limit.map(|l| l as i64).unwrap_or(-1);
-        let postings_ready = self.read_only
-            && origin.is_none()
+        #[derive(Clone, Copy)]
+        enum PostingSource<'a> {
+            Default,
+            Origin(&'a str),
+            Fallback,
+        }
+        let default_postings_ready = self.read_only
             && limit.is_some()
             && self
                 .get_meta("ref_occurrence_keys")?
                 .is_some_and(|v| v == "1");
-        let keys = if postings_ready {
-            let need = limit.unwrap_or(100).saturating_add(offset);
-            let fetch = need.saturating_mul(2).min(i64::MAX as usize) as i64;
-            let mut stmt = self.conn.prepare(REFS_POSTINGS_KEYS_SQL)?;
-            let mut fetch_for = |sym: i64| -> Result<Vec<Key>> {
+        let origin_postings_ready = self.read_only
+            && limit.is_some()
+            && self
+                .get_meta("ref_origin_occurrence_keys")?
+                .is_some_and(|v| v == "1")
+            && self.has_table("ref_origin_occurrence_keys")?;
+        let posting_source = match origin {
+            None if default_postings_ready => PostingSource::Default,
+            Some(o) if origin_postings_ready => {
+                // An origin absent from both refs and coverage has the same
+                // visibility as 'l1' (every L1 ref is uncovered fallback in
+                // both cases); serve it from the materialized 'l1' keyset
+                // instead of falling back to a full scan.
+                let posting_origin = if o == "l1" {
+                    "l1"
+                } else {
+                    let known: i64 = self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM refs WHERE origin=?1)
+                             OR EXISTS(SELECT 1 FROM document_coverage WHERE origin=?1)",
+                        params![o],
+                        |r| r.get(0),
+                    )?;
+                    if known != 0 {
+                        o
+                    } else {
+                        "l1"
+                    }
+                };
+                PostingSource::Origin(posting_origin)
+            }
+            _ => PostingSource::Fallback,
+        };
+        let keys = match posting_source {
+            PostingSource::Default | PostingSource::Origin(_) => {
+                let origin_arg = match posting_source {
+                    PostingSource::Origin(o) => Some(o),
+                    _ => None,
+                };
+                let sql = if origin_arg.is_some() {
+                    REFS_ORIGIN_POSTINGS_KEYS_SQL
+                } else {
+                    REFS_POSTINGS_KEYS_SQL
+                };
+                let need = limit.unwrap_or(100).saturating_add(offset);
+                let fetch = need.saturating_mul(2).min(i64::MAX as usize) as i64;
+                let mut stmt = self.conn.prepare(sql)?;
+                let mut fetch_for = |sym: i64| -> Result<Vec<Key>> {
+                    if let Some(post_origin) = origin_arg {
+                        let rows = stmt.query_map(
+                            params![
+                                post_origin,
+                                sym,
+                                after.map(|c| c.path.as_str()).unwrap_or(""),
+                                after.map(|c| c.start_byte).unwrap_or(0),
+                                after.map(|c| c.end_byte).unwrap_or(0),
+                                fetch
+                            ],
+                            |r| {
+                                Ok(Key {
+                                    file_id: r.get(1)?,
+                                    start_byte: r.get(2)?,
+                                    end_byte: r.get(3)?,
+                                    line: r.get(4)?,
+                                    col: r.get(5)?,
+                                    end_line: r.get(6)?,
+                                    end_col: r.get(7)?,
+                                    path: r.get(0)?,
+                                })
+                            },
+                        )?;
+                        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                    } else {
+                        let rows = stmt.query_map(
+                            params![
+                                sym,
+                                after.map(|c| c.path.as_str()).unwrap_or(""),
+                                after.map(|c| c.start_byte).unwrap_or(0),
+                                after.map(|c| c.end_byte).unwrap_or(0),
+                                fetch
+                            ],
+                            |r| {
+                                Ok(Key {
+                                    file_id: r.get(1)?,
+                                    start_byte: r.get(2)?,
+                                    end_byte: r.get(3)?,
+                                    line: r.get(4)?,
+                                    col: r.get(5)?,
+                                    end_line: r.get(6)?,
+                                    end_col: r.get(7)?,
+                                    path: r.get(0)?,
+                                })
+                            },
+                        )?;
+                        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                    }
+                };
+                let mut merged = fetch_for(symbol_id)?;
+                if other != symbol_id {
+                    merged.extend(fetch_for(other)?);
+                }
+                merged.sort_by(|a, b| {
+                    a.path
+                        .cmp(&b.path)
+                        .then(a.start_byte.cmp(&b.start_byte))
+                        .then(a.end_byte.cmp(&b.end_byte))
+                });
+                merged.dedup_by(|a, b| {
+                    a.path == b.path && a.start_byte == b.start_byte && a.end_byte == b.end_byte
+                });
+                merged
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit.unwrap_or(100))
+                    .collect()
+            }
+            PostingSource::Fallback => {
+                let mut stmt = self.conn.prepare(REFS_PAGE_KEYS_SQL)?;
                 let rows = stmt.query_map(
                     params![
-                        sym,
-                        after.map(|c| c.path.as_str()).unwrap_or(""),
-                        after.map(|c| c.start_byte).unwrap_or(0),
-                        after.map(|c| c.end_byte).unwrap_or(0),
-                        fetch
+                        symbol_id,
+                        other,
+                        origin,
+                        limit_arg,
+                        offset as i64,
+                        after.map(|c| c.path.as_str()),
+                        after.map(|c| c.start_byte),
+                        after.map(|c| c.end_byte)
                     ],
                     |r| {
                         Ok(Key {
-                            file_id: r.get(1)?,
-                            start_byte: r.get(2)?,
-                            end_byte: r.get(3)?,
-                            line: r.get(4)?,
-                            col: r.get(5)?,
-                            end_line: r.get(6)?,
-                            end_col: r.get(7)?,
-                            path: r.get(0)?,
+                            file_id: r.get(0)?,
+                            start_byte: r.get(1)?,
+                            end_byte: r.get(2)?,
+                            line: r.get(3)?,
+                            col: r.get(4)?,
+                            end_line: r.get(5)?,
+                            end_col: r.get(6)?,
+                            path: r.get(7)?,
                         })
                     },
                 )?;
-                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-            };
-            let mut merged = fetch_for(symbol_id)?;
-            if other != symbol_id {
-                merged.extend(fetch_for(other)?);
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
             }
-            merged.sort_by(|a, b| {
-                a.path
-                    .cmp(&b.path)
-                    .then(a.start_byte.cmp(&b.start_byte))
-                    .then(a.end_byte.cmp(&b.end_byte))
-            });
-            merged.dedup_by(|a, b| {
-                a.path == b.path && a.start_byte == b.start_byte && a.end_byte == b.end_byte
-            });
-            merged
-                .into_iter()
-                .skip(offset)
-                .take(limit.unwrap_or(100))
-                .collect()
-        } else {
-            let mut stmt = self.conn.prepare(REFS_PAGE_KEYS_SQL)?;
-            let rows = stmt.query_map(
-                params![
-                    symbol_id,
-                    other,
-                    origin,
-                    limit_arg,
-                    offset as i64,
-                    after.map(|c| c.path.as_str()),
-                    after.map(|c| c.start_byte),
-                    after.map(|c| c.end_byte)
-                ],
-                |r| {
-                    Ok(Key {
-                        file_id: r.get(0)?,
-                        start_byte: r.get(1)?,
-                        end_byte: r.get(2)?,
-                        line: r.get(3)?,
-                        col: r.get(4)?,
-                        end_line: r.get(5)?,
-                        end_col: r.get(6)?,
-                        path: r.get(7)?,
-                    })
-                },
-            )?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         let mut out: Vec<XrefLocation> = Vec::with_capacity(keys.len());
@@ -4992,6 +5156,14 @@ mod tests {
             "tree-sitter",
         )
         .unwrap()
+    }
+
+    fn assert_same_ref_locations(actual: &[XrefLocation], expected: &[XrefLocation]) {
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected:?}"),
+            "postings result must match the exact fallback semantics field by field"
+        );
     }
 
     #[test]
@@ -8123,6 +8295,550 @@ mod tests {
         assert_eq!(rest.locations.len(), 1);
         assert_eq!(rest.locations[0].evidence.len(), 20);
         assert!(!rest.locations[0].evidence_partial);
+    }
+
+    #[test]
+    fn explicit_origin_postings_match_fallback_for_multi_origin_alias_and_empty_origin() {
+        let (_d, mut s) = tmp_store();
+        let fa = add_file_with_doc(&mut s, "a.c", 0);
+        let fb = add_file_with_doc(&mut s, "b.c", 1);
+        let l1 = add_symbol(&mut s, "c::foo", "foo", "function");
+        let scip = s
+            .upsert_symbol(
+                "scip",
+                "scip|foo",
+                Some("cxx foo"),
+                "c",
+                "foo",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "ctx-scip",
+            )
+            .unwrap();
+        // Bidirectional unique alias by exact location overlap.
+        s.insert_symbol_location(l1, fa, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.insert_symbol_location(scip, fa, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE symbol_locations SET origin='A' WHERE symbol_id=?1",
+                params![scip],
+            )
+            .unwrap();
+        // fc/fb visibility: A covers both; B covers only a.c (b.c L1 fallback
+        // is visible to B); empty covers both with no refs of its own (empty
+        // result); unknown origin sees exactly all L1 refs.
+        s.set_coverage(fa, "A", "covered").unwrap();
+        s.set_coverage(fa, "B", "covered").unwrap();
+        s.set_coverage(fb, "A", "covered").unwrap();
+        s.set_coverage(fa, "empty", "covered").unwrap();
+        s.set_coverage(fb, "empty", "covered").unwrap();
+        let add_ref =
+            |s: &mut Store, file: i64, start: u32, origin: &str, targets: &[(i64, i64)]| -> i64 {
+                let rid = s
+                    .insert_ref(
+                        file,
+                        start,
+                        start + 1,
+                        start / 10 + 1,
+                        1,
+                        start / 10 + 1,
+                        2,
+                        "foo",
+                        "function",
+                        None,
+                        STATUS_RESOLVED,
+                    )
+                    .unwrap();
+                s.conn
+                    .execute(
+                        "UPDATE refs SET origin=?1 WHERE id=?2",
+                        params![origin, rid],
+                    )
+                    .unwrap();
+                for (sym, rank) in targets {
+                    s.conn
+                        .execute(
+                            "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                         VALUES(?1,?2,?3,?4,'heuristic')",
+                            params![rid, sym, rank, origin],
+                        )
+                        .unwrap();
+                }
+                rid
+            };
+        add_ref(&mut s, fa, 10, "A", &[(l1, 0)]);
+        add_ref(&mut s, fa, 10, "B", &[(l1, 0)]);
+        // Alias-only occurrence: target is only the SCIP alias id.
+        add_ref(&mut s, fa, 20, "A", &[(scip, 0)]);
+        // Same occurrence linked to both identities (rank 0 + alias rank 1).
+        add_ref(&mut s, fa, 30, "A", &[(l1, 0), (scip, 1)]);
+        // Uncovered-by-B L1 fallback; hidden from A/default because a.c/b.c
+        // have coverage rows.
+        add_ref(&mut s, fb, 40, "l1", &[(l1, 0)]);
+
+        s.rebuild_ref_occurrence_keys().unwrap();
+        assert_eq!(
+            s.get_meta("ref_origin_occurrence_keys").unwrap().as_deref(),
+            Some("1")
+        );
+        let origin_rows: i64 = s
+            .conn()
+            .query_row("SELECT COUNT(*) FROM ref_origin_occurrence_keys", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(origin_rows > 0);
+        let ro = reopen_read_only(&s);
+        assert!(ro.is_read_only());
+
+        let origins: [Option<&str>; 6] = [
+            None,
+            Some("A"),
+            Some("B"),
+            Some("empty"),
+            Some("l1"),
+            Some("missing-origin"),
+        ];
+        let mut counts = Vec::new();
+        for origin in origins {
+            let ro_page = ro
+                .refs_for_symbol_page_with_origin(l1, 10, 0, origin)
+                .unwrap();
+            let fb_page = s
+                .refs_for_symbol_page_with_origin(l1, 10, 0, origin)
+                .unwrap();
+            assert_same_ref_locations(&ro_page.locations, &fb_page.locations);
+            counts.push(ro_page.locations.len());
+            assert_eq!(
+                ro_page.budget_reached, fb_page.budget_reached,
+                "origin {origin:?} budget flag must match fallback"
+            );
+            assert_eq!(
+                ro_page.budget_reason, fb_page.budget_reason,
+                "origin {origin:?} budget reason must match fallback"
+            );
+
+            // Keyset traversal from page 0 must agree item-by-item with the
+            // fallback on every page for every origin filter.
+            let page_len = 2usize;
+            let mut cursor: Option<RefOccurrenceCursor> = None;
+            let mut total = 0usize;
+            for _ in 0..10 {
+                let ro_next = match &cursor {
+                    Some(c) => ro
+                        .refs_for_symbol_page_after(l1, page_len, origin, c)
+                        .unwrap(),
+                    None => ro
+                        .refs_for_symbol_page_with_origin(l1, page_len, 0, origin)
+                        .unwrap(),
+                };
+                let fb_next = match &cursor {
+                    Some(c) => s
+                        .refs_for_symbol_page_after(l1, page_len, origin, c)
+                        .unwrap(),
+                    None => s
+                        .refs_for_symbol_page_with_origin(l1, page_len, 0, origin)
+                        .unwrap(),
+                };
+                assert_same_ref_locations(&ro_next.locations, &fb_next.locations);
+                if ro_next.locations.is_empty() {
+                    break;
+                }
+                total += ro_next.locations.len();
+                let last = ro_next.locations.last().unwrap();
+                cursor = Some(RefOccurrenceCursor {
+                    path: last.path.clone(),
+                    start_byte: last.start_byte,
+                    end_byte: last.end_byte,
+                });
+            }
+            assert_eq!(
+                total,
+                ro_page.locations.len(),
+                "origin {origin:?} keyset traversal count must equal single page"
+            );
+        }
+        assert_eq!(
+            counts,
+            vec![3, 3, 2, 0, 1, 1],
+            "default, A, B, empty, l1 and unknown-origin exact counts"
+        );
+
+        // Explicit A includes the alias-only and both-identity occurrences.
+        let a_page = ro
+            .refs_for_symbol_page_with_origin(l1, 10, 0, Some("A"))
+            .unwrap();
+        let alias_only = a_page
+            .locations
+            .iter()
+            .find(|l| l.start_byte == 20)
+            .expect("alias-only occurrence");
+        assert_eq!(alias_only.target_symbol_id, Some(scip));
+        assert_eq!(alias_only.relation.as_deref(), Some("alias_primary"));
+        assert!(
+            a_page
+                .locations
+                .iter()
+                .any(|l| l.evidence.iter().any(|e| e.via_alias)),
+            "origin A should canonicalize at least one L1 target through its navigable SCIP alias"
+        );
+        let combo = a_page
+            .locations
+            .iter()
+            .find(|l| l.start_byte == 30)
+            .expect("both-identity occurrence");
+        assert_eq!(combo.evidence.len(), 2);
+        // Explicit B sees its own a.c occurrence + uncovered L1 fallback only.
+        let b_page = ro
+            .refs_for_symbol_page_with_origin(l1, 10, 0, Some("B"))
+            .unwrap();
+        assert_eq!(
+            b_page
+                .locations
+                .iter()
+                .map(|l| (l.path.as_str(), l.start_byte, l.origins.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a.c", 10, vec!["B".to_string()]),
+                ("b.c", 40, vec!["l1".to_string()]),
+            ]
+        );
+        // Empty origin is a real known-origin empty result (postings, not
+        // fallback): no occurrence survives despite L1 refs elsewhere.
+        assert!(ro
+            .refs_for_symbol_page_with_origin(l1, 10, 0, Some("empty"))
+            .unwrap()
+            .is_empty());
+        // Default view merges A/B same-position refs through its own postings.
+        let default_page = ro.refs_for_symbol_page(l1, 10, 0).unwrap();
+        let same = default_page
+            .locations
+            .iter()
+            .find(|l| l.start_byte == 10)
+            .unwrap();
+        assert_eq!(same.origins, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn explicit_origin_postings_deep_keyset_is_bounded_and_alias_complete_over_10k_refs() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let l1 = add_symbol(&mut s, "c::foo", "foo", "function");
+        let scip = s
+            .upsert_symbol(
+                "scip",
+                "scip|foo",
+                Some("cxx foo"),
+                "c",
+                "foo",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "ctx-scip",
+            )
+            .unwrap();
+        s.insert_symbol_location(l1, fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.insert_symbol_location(scip, fid, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        s.set_coverage(fid, "ctx-a", "covered").unwrap();
+        s.set_coverage(fid, "ctx-b", "covered").unwrap();
+        const COUNT: u32 = 10_250;
+        s.conn
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<{COUNT}-1)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT {fid}, x*4, x*4+1, x+1, 1, x+1, 2,
+                        'foo', 'function', 'resolved', 'ctx-a' FROM n;
+                 -- Every 7th occurrence carries both identities; every 3rd
+                 -- carries only the alias identity; the rest target L1.
+                 INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT r.id, {l1}, 0, 'ctx-a', 'heuristic'
+                 FROM refs r
+                 WHERE r.file_id={fid} AND r.origin='ctx-a'
+                   AND (((r.start_byte/4) % 7 = 0) OR ((r.start_byte/4) % 3 != 0));
+                 INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT r.id, {scip},
+                        CASE WHEN (r.start_byte/4) % 7 = 0 THEN 1 ELSE 0 END,
+                        'ctx-a', 'heuristic'
+                 FROM refs r
+                 WHERE r.file_id={fid} AND r.origin='ctx-a'
+                   AND (((r.start_byte/4) % 7 = 0) OR ((r.start_byte/4) % 3 = 0));
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 VALUES({fid}, 900000, 900001, 999999, 1, 999999, 2,
+                        'foo', 'function', 'resolved', 'ctx-b');
+                 INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT id, {l1}, 0, 'ctx-b', 'heuristic'
+                 FROM refs WHERE origin='ctx-b';"
+            ))
+            .unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+        let ro = reopen_read_only(&s);
+        assert_eq!(
+            ro.get_meta("ref_origin_occurrence_keys")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        let origin_rows: i64 = ro
+            .conn()
+            .query_row("SELECT COUNT(*) FROM ref_origin_occurrence_keys", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(origin_rows > i64::from(COUNT));
+
+        // Query plan gates cover both the first (after=None) and deep cursor
+        // variants; both must seek the ordered origin postings PK without a
+        // TEMP B-TREE or full postings scan.
+        for (path, start, end, limit) in [
+            ("", 0u32, 0u32, 21i64),
+            ("a.c", 40_000u32, 40_001u32, 101i64),
+        ] {
+            let plan = ro
+                .conn()
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {REFS_ORIGIN_POSTINGS_KEYS_SQL}"
+                ))
+                .unwrap()
+                .query_map(params!["ctx-a", l1, path, start, end, limit], |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                plan.contains("ref_origin_occurrence_keys") && plan.contains("PRIMARY KEY"),
+                "origin postings seek must use the ordered PK: {plan}"
+            );
+            assert!(
+                !plan.contains("TEMP B-TREE"),
+                "origin postings seek must not sort: {plan}"
+            );
+            assert!(
+                !plan.contains("SCAN ref_origin_occurrence_keys"),
+                "origin postings must not full-scan the table: {plan}"
+            );
+        }
+
+        // Deep cursor page after occurrence #10000: only one page worth of
+        // evidence is materialized, not the 10k prefix.
+        let deep_cursor = RefOccurrenceCursor {
+            path: "a.c".into(),
+            start_byte: 40_000,
+            end_byte: 40_001,
+        };
+        let deep_ro = ro
+            .refs_for_symbol_page_after(l1, 100, Some("ctx-a"), &deep_cursor)
+            .unwrap();
+        let deep_fb = s
+            .refs_for_symbol_page_after(l1, 100, Some("ctx-a"), &deep_cursor)
+            .unwrap();
+        assert_eq!(deep_ro.locations.len(), 100);
+        assert_eq!(deep_ro.locations[0].start_byte, 10_001 * 4);
+        assert_eq!(deep_ro.locations[99].start_byte, 10_100 * 4);
+        assert_eq!(
+            deep_ro.ref_rows_scanned, 100,
+            "deep cursor page must only expand its 100 occurrences"
+        );
+        assert!(
+            deep_ro.target_rows_scanned >= 100 && deep_ro.target_rows_scanned <= 200,
+            "target lookups stay page-bounded: {}",
+            deep_ro.target_rows_scanned
+        );
+        assert_eq!(deep_ro.evidence_tuples_scanned, deep_ro.target_rows_scanned);
+        assert_same_ref_locations(&deep_ro.locations, &deep_fb.locations);
+        let alias_only = deep_ro
+            .locations
+            .iter()
+            .find(|l| l.start_byte == 10_002 * 4)
+            .expect("alias-only occurrence in deep page");
+        assert_eq!(alias_only.target_symbol_id, Some(scip));
+        assert_eq!(alias_only.relation.as_deref(), Some("alias_primary"));
+
+        // Deep offset page also materializes only the returned page, not the
+        // discarded prefix; exact rows match the fallback query.
+        let off_ro = ro
+            .refs_for_symbol_page_with_origin(l1, 100, 10_000, Some("ctx-a"))
+            .unwrap();
+        let off_fb = s
+            .refs_for_symbol_page_with_origin(l1, 100, 10_000, Some("ctx-a"))
+            .unwrap();
+        assert_eq!(off_ro.locations.len(), 100);
+        assert_eq!(off_ro.locations[0].start_byte, 10_000 * 4);
+        assert_eq!(off_ro.ref_rows_scanned, 100);
+        assert_eq!(off_ro.target_rows_scanned, deep_ro.target_rows_scanned);
+        assert_same_ref_locations(&off_ro.locations, &off_fb.locations);
+
+        // Full cursor traversal of >10k mixed L1/alias occurrences: no loss,
+        // no duplicate, and every page remains bounded.
+        let mut seen: HashSet<(u32, u32)> = HashSet::new();
+        let mut page = ro
+            .refs_for_symbol_page_with_origin(l1, 500, 0, Some("ctx-a"))
+            .unwrap();
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(
+                !page.budget_reached,
+                "clean page must not hit page evidence budget"
+            );
+            assert!(
+                page.ref_rows_scanned <= 500,
+                "page {} scanned {} ref rows",
+                pages,
+                page.ref_rows_scanned
+            );
+            assert!(page.target_rows_scanned <= 1_000);
+            for loc in &page.locations {
+                assert!(
+                    seen.insert((loc.start_byte, loc.end_byte)),
+                    "duplicate occurrence {}..{}",
+                    loc.start_byte,
+                    loc.end_byte
+                );
+            }
+            if page.locations.len() < 500 {
+                break;
+            }
+            let last = page.locations.last().unwrap();
+            let cursor = RefOccurrenceCursor {
+                path: last.path.clone(),
+                start_byte: last.start_byte,
+                end_byte: last.end_byte,
+            };
+            page = ro
+                .refs_for_symbol_page_after(l1, 500, Some("ctx-a"), &cursor)
+                .unwrap();
+            assert!(pages <= 30, "cursor traversal must terminate");
+        }
+        assert_eq!(pages, 21, "10250 occurrences / 500 per page");
+        assert_eq!(seen.len(), COUNT as usize);
+        // Origin B has a single independent occurrence and must not leak A.
+        let b_page = ro
+            .refs_for_symbol_page_with_origin(l1, 10, 0, Some("ctx-b"))
+            .unwrap();
+        assert_eq!(b_page.locations.len(), 1);
+        assert_eq!(b_page.locations[0].start_byte, 900_000);
+    }
+
+    #[test]
+    fn legacy_snapshot_without_origin_postings_falls_back_and_rebuild_clears_stale_keys() {
+        let (_d, mut s) = tmp_store();
+        let fa = add_file(&mut s, "a.c");
+        let a = add_symbol(&mut s, "c::a", "a", "function");
+        let r1 = s
+            .insert_ref(
+                fa,
+                10,
+                11,
+                2,
+                1,
+                2,
+                2,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='l1' WHERE id=?1", params![r1])
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 VALUES(?1,?2,0,'l1','heuristic')",
+                params![r1, a],
+            )
+            .unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+        let ro = reopen_read_only(&s);
+        assert_eq!(
+            ro.refs_for_symbol_page_with_origin(a, 10, 0, Some("ctx-a"))
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(ro);
+
+        // Mutable stores always use the fallback and see coverage/ref changes
+        // immediately, never stale materialized origin postings.
+        s.set_coverage(fa, "ctx-a", "covered").unwrap();
+        assert!(s
+            .refs_for_symbol_page_with_origin(a, 10, 0, Some("ctx-a"))
+            .unwrap()
+            .is_empty());
+        let r2 = s
+            .insert_ref(
+                fa,
+                20,
+                21,
+                3,
+                1,
+                3,
+                2,
+                "a",
+                "function",
+                None,
+                STATUS_RESOLVED,
+            )
+            .unwrap();
+        s.conn
+            .execute("UPDATE refs SET origin='ctx-a' WHERE id=?1", params![r2])
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 VALUES(?1,?2,0,'ctx-a','heuristic')",
+                params![r2, a],
+            )
+            .unwrap();
+        let mutable_page = s
+            .refs_for_symbol_page_with_origin(a, 10, 0, Some("ctx-a"))
+            .unwrap();
+        assert_eq!(mutable_page.len(), 1);
+        assert_eq!(mutable_page[0].start_byte, 20);
+        // Rebuild refreshes the snapshot keysets for subsequent read-only open.
+        s.rebuild_ref_occurrence_keys().unwrap();
+        let ro2 = reopen_read_only(&s);
+        let fresh = ro2
+            .refs_for_symbol_page_with_origin(a, 10, 0, Some("ctx-a"))
+            .unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].start_byte, 20);
+        drop(ro2);
+
+        // Old format-22 snapshot without the origin marker/table: explicit
+        // origin falls back to the exact bounded SQL (default postings marker
+        // alone does not authorize the origin table).
+        s.conn
+            .execute(
+                "DELETE FROM meta WHERE key='ref_origin_occurrence_keys'",
+                [],
+            )
+            .unwrap();
+        s.conn
+            .execute("DROP TABLE ref_origin_occurrence_keys", [])
+            .unwrap();
+        let legacy = reopen_read_only(&s);
+        let legacy_page = legacy
+            .refs_for_symbol_page_with_origin(a, 10, 0, Some("ctx-a"))
+            .unwrap();
+        assert_same_ref_locations(&legacy_page.locations, &fresh.locations);
+        assert_eq!(legacy.refs_for_symbol_page(a, 10, 0).unwrap().len(), 1);
     }
 
     #[test]

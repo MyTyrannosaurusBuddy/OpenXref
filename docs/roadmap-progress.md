@@ -9,7 +9,7 @@ slices.
 | #32 | Reproducible scale/quality/latency benchmarks | Fixed XNU reading baseline shipped | `tools/bench-xnu-baseline.py` + pinned clean XNU `f6217f8` 5,698-file checkout: 4 exact search→file→point→refs workflows, 80 warm samples (workflow p50 23.2 ms / p95 49.3 ms), cold-first pass, corpus/index identity, hardware and cache boundary; next mixed/concurrent load, OpenGrok task comparison and SLO |
 | #33 | Workspace/repository/revision identity | Two real `.repo` mount provenance shipped | `/api/v1/workspace` reports clean single-repo plus versioned per-mount `workspace_repositories` from two real Git mounts (same-name projects distinct by mount; clean/dirty/unknown; no live Git reads; same-bytes mount HEAD change publishes and reuses facts; legacy unknown); next AOSP repo override/filter, nested worktrees and history |
 | #34 | Retained immutable snapshots | Read-only GC dry-run with narrowed lock windows and hard read-only lock probe | `/api/v1/snapshots` + `xref serve --snapshot`; `xref gc-plan` opens builder lock `READ_ONLY|NO_MUTEX` (never immutable, no journal rollback), hot journal/READONLY_ROLLBACK fail closed, scans and computes dependency closure without holding locks, only short entry probe and final SHARED validation/output window using `diagnostic_plan_guarded`; final fingerprint compares CURRENT/generation set/manifest hashes/sqlite+dependency lengths; orphan cross-generation references visible (`orphan_dependencies`, per-candidate refs), `blocked_reasons` derived from report; verifiable no create/modify files (including read-only permissions test), no actionable delete list; next active-reader leases and managed GC/rollback |
-| #35 | Resumable bounded search/refs | Partial | Default-view refs keyset postings shipped; next per-origin postings, full-text/symbol/file continuation and completion/count contract |
+| #35 | Resumable bounded search/refs | Partial | Default-view + explicit-origin refs ordered postings keyset seek shipped (`ref_occurrence_keys`, `ref_origin_occurrence_keys`; alias both-id merge/dedupe, deep cursor/offset page work bounded, legacy/mutable/unknown-origin exact fallback, origin postings marker materialized once on old snapshots); next full-text/symbol/file continuation and completion/count contract |
 | #36 | Admission, budgets, latency isolation | Unified overlap evidence + spans-priority budgets + real health/degraded readiness + admission telemetry shipped | Refs row/target/byte budgets, strict HTTP limits, include/span cuts, page-boundary defer; point/refs/spans share one pure overlap evaluator, span is conservative point lower bound with 64-segment/131072-page caps, spans-priority strict 2 MiB total body budget, separate `spans_budget`/`includes_budget` flags, unified `candidate_count` `Some(0/1)` for observed evidence (definition span `Some(1)`/`Some(1)`; point unresolved 0-candidate intentional breaking change), UI `spanState` reads only `spans_truncated`; `/api/v1/health` stays HTTP 200 with `ready=true`/`failed_checks=[]` or `status/readiness=degraded` after checking loaded sqlite, content packs, configured static files (1s disk TTL) and live pool availability, `overloaded` covers permit-taken/active-not-incremented window, and exposes `admission` (`available_permits`, `in_flight_now`, queue timeout/cancel/closed durations, never-started/succeeded/errored/panicked outcomes, monotonic `Instant` timing, lifetime max/histogram caveats, disconnect semantics); non-candidate span status priority `unsupported` over `unresolved` when no resolved/ambiguous segment; next execution deadline/cancellation |
 | #37 | Composable query semantics | Opt-in AST parser + reference evaluator + conservative candidate planner shipped | `parse_query_ast` limits/typed errors/golden + `evaluate_query_ast` file-level semantics/oracle; `Searcher::plan_query_ast_candidates` reuses immutable trigram postings with Exact/Superset/All abstract domain: path branches exact, AND/OR/NOT conservative, short/NOT-text ⇒ explicit `full_scan=true` + all files (never unsafe empty), candidate superset vs actual evaluator oracle, incremental delete/rewrite hides stale postings via doc_states; library-only, no HTTP/CLI/postings format/query fields changes (see `docs/query-eval.md`) |
 | #38 | Metadata navigation and suggestions | Tree directory index + bounded direct-children pagination | Snapshot-shared immutable `PathDirectoryIndex` (depth=1 direct children visits only target dir, 100k build ~77 ms); opt-in `limit`/`cursor` depth=1 pagination via binary search on sorted vectors (page work O(limit+log N); 20k-child fixture max 64 scanned/page vs 20k), `tree1:` cursor bound to snapshot+normalized dir, dirs-first/path ordering, legacy response/depth>1 unchanged, paging concatenation equals full listing, 409 old snapshot pin; no recursive pagination/UI/autocomplete |
@@ -82,9 +82,19 @@ slices.
   multi-origin SCIP import keep postings exactly equal to default-visible
   targets.
 
-Known limitation: postings currently materialize the **default origin view**;
-explicit `origin=` requests still use the older target-posting scan. Per-origin
-seekable postings remain future work.
+Explicit-origin follow-up (2026-12-18): `ref_origin_occurrence_keys(
+origin,symbol_id,path,start_byte,end_byte)` materializes per-origin visible
+target occurrences (each known origin plus `'l1'`), with SQL
+`origin + 2 symbol ids` (alias expansion) ordered PK seek. Deep cursor/offset
+pages and the >10k mixed L1/alias fixture only expand the current page (work
+counters = page size), both `after=None` and `after=Some(cursor)` EXPLAIN
+gates require `ref_origin_occurrence_keys` PRIMARY KEY with no TEMP B-TREE or
+full scan. Old format-22 snapshots without the marker/table, mutable stores,
+and unknown origins use the exact bounded fallback; old unchanged builds
+publish one generation to materialize both postings markers (no
+`INDEX_FORMAT` change). Multi-origin A/B same-position, alias-only,
+alias+both-identity and empty-origin results are compared field-by-field
+against the fallback; HTTP cursor ownership remains symbol+origin bound.
 
 Not yet delivered: full-text/symbol/file keyset continuations, work-budget
 completion reasons, exact/at_least/unknown count units and cancellation

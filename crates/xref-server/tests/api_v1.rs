@@ -12,6 +12,7 @@ use tower::ServiceExt;
 
 use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::{Searcher, SearcherPool};
+use xref_index::store::Store;
 
 fn write(root: &Path, rel: &str, content: &str) {
     let p = root.join(rel);
@@ -1186,6 +1187,155 @@ async fn refs_cursor_traverses_more_than_ten_thousand_occurrences() {
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "cursor is snapshot-bound");
+}
+
+#[tokio::test]
+async fn refs_explicit_origin_cursor_uses_ordered_origin_postings() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int a(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let a = {
+        let mut store = Store::open_rw(&index_db_path(idx.path())).unwrap();
+        let fid: i64 = store
+            .conn()
+            .query_row("SELECT id FROM files WHERE path='a.c'", [], |r| r.get(0))
+            .unwrap();
+        let a: i64 = store
+            .conn()
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='a' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<29)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, 100000+x*4, 100000+x*4+1, x+1, 1, x+1, 2,
+                        'x', 'function', 'resolved', 'ctx-a' FROM n",
+                rusqlite::params![fid],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT id, ?1, 0, 'ctx-a', 'heuristic'
+                 FROM refs WHERE origin='ctx-a'",
+                rusqlite::params![a],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<9)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, 200000+x*4, 200000+x*4+1, x+100, 1, x+100, 2,
+                        'x', 'function', 'resolved', 'ctx-b' FROM n",
+                rusqlite::params![fid],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT id, ?1, 0, 'ctx-b', 'heuristic'
+                 FROM refs WHERE origin='ctx-b'",
+                rusqlite::params![a],
+            )
+            .unwrap();
+        store.rebuild_ref_occurrence_keys().unwrap();
+        let marker: String = store
+            .conn()
+            .query_row(
+                "SELECT value FROM meta WHERE key='ref_origin_occurrence_keys'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker, "1");
+        a
+    };
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+
+    let (s, first) = get(
+        &app,
+        &format!("/api/v1/refs?symbol_id={a}&limit=10&origin=ctx-a"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert_eq!(first["references"].as_array().unwrap().len(), 10);
+    assert!(first["next_cursor"].is_string());
+    assert_eq!(first["next_offset"], 10);
+    assert_eq!(
+        first["references"][0]["start_byte"], 100000,
+        "ctx-a occurrences start at its own origin offset"
+    );
+    let mut cursor = first["next_cursor"].as_str().unwrap().to_string();
+    let sample_cursor = cursor.clone();
+    let mut starts: Vec<u64> = first["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["start_byte"].as_u64().unwrap())
+        .collect();
+    while !cursor.is_empty() {
+        let uri = format!("/api/v1/refs?symbol_id={a}&limit=10&origin=ctx-a&cursor={cursor}");
+        let (s, page) = get(&app, &uri).await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+        starts.extend(
+            page["references"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["start_byte"].as_u64().unwrap()),
+        );
+        cursor = page["next_cursor"].as_str().unwrap_or("").to_string();
+        if page["complete"] == true {
+            break;
+        }
+    }
+    assert_eq!(starts.len(), 30, "origin ctx-a traversal complete");
+    let mut sorted = starts.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 30, "origin traversal has no duplicates");
+    assert!(
+        starts.iter().all(|b| (100_000..100_200).contains(b)),
+        "ctx-b occurrences must not leak into ctx-a: {starts:?}"
+    );
+
+    let (s, v) = get(
+        &app,
+        &format!("/api/v1/refs?symbol_id={a}&limit=10&origin=ctx-b"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["references"].as_array().unwrap().len(), 10);
+    assert_eq!(v["references"][0]["start_byte"], 200000);
+    assert_eq!(v["complete"], true);
+
+    let (s, v) = get(
+        &app,
+        &format!("/api/v1/refs?symbol_id={a}&limit=10&origin=ctx-b&cursor={sample_cursor}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "cursor is origin-bound: {v}");
+
+    let (s, v) = get(
+        &app,
+        &format!("/api/v1/refs?symbol_id={a}&limit=10&origin=empty-origin"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["references"].as_array().unwrap().is_empty());
+    assert_eq!(v["complete"], true);
 }
 
 #[tokio::test]

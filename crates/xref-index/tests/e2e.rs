@@ -77,6 +77,51 @@ fn assert_occurrence_postings_consistent(s: &Searcher, label: &str) {
         actual, expected,
         "{label}: postings must equal default-visible target occurrences"
     );
+    let origin_marker: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='ref_origin_occurrence_keys'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert_eq!(
+        origin_marker.as_deref(),
+        Some("1"),
+        "{label}: materialized explicit-origin postings marker"
+    );
+    let origin_actual: i64 = conn
+        .query_row("SELECT COUNT(*) FROM ref_origin_occurrence_keys", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let origin_expected: i64 = conn
+        .query_row(
+            "WITH origins(origin) AS (
+                 SELECT DISTINCT origin FROM refs
+                 UNION
+                 SELECT DISTINCT origin FROM document_coverage
+                 UNION
+                 SELECT 'l1'
+             )
+             SELECT COUNT(*) FROM (
+               SELECT o.origin, t.symbol_id, r.file_id, f.path, r.start_byte, r.end_byte
+               FROM origins o
+               JOIN refs r ON r.origin=o.origin OR (
+                   r.origin='l1' AND NOT EXISTS (
+                       SELECT 1 FROM document_coverage dc
+                       WHERE dc.file_id=r.file_id AND dc.origin=o.origin))
+               JOIN ref_targets t ON t.ref_id=r.id
+               JOIN files f ON f.id=r.file_id
+               GROUP BY o.origin, t.symbol_id, r.file_id, f.path,
+                        r.start_byte, r.end_byte)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        origin_actual, origin_expected,
+        "{label}: explicit-origin postings must equal per-origin visible target occurrences"
+    );
 }
 
 #[test]
@@ -1335,8 +1380,23 @@ fn db_dump(s: &Searcher) -> Vec<String> {
             11,
         ),
         (
+            "O",
+            "SELECT o.origin, s.name, s.kind, COALESCE(s.scope,''),
+                    f.path, o.start_byte, o.end_byte, o.line, o.col
+             FROM ref_origin_occurrence_keys o
+             JOIN symbols s ON s.id=o.symbol_id
+             JOIN files f ON f.id=o.file_id
+             ORDER BY 1,5,6,2,3,4",
+            9,
+        ),
+        (
             "M",
             "SELECT key, value FROM meta WHERE key='ref_occurrence_keys' ORDER BY 1",
+            2,
+        ),
+        (
+            "OM",
+            "SELECT key, value FROM meta WHERE key='ref_origin_occurrence_keys' ORDER BY 1",
             2,
         ),
     ];
@@ -1640,6 +1700,80 @@ fn legacy_generation_without_postings_marker_is_materialized_once() {
             .trim(),
         materialized
     );
+}
+
+#[test]
+fn legacy_generation_without_origin_postings_marker_is_materialized_once() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a.c", "int needle(void) { return 1; }\n");
+    write(
+        root.path(),
+        "b.c",
+        "int caller(void) { return needle(); }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let before = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let db = idx
+        .path()
+        .join("generations")
+        .join(&before)
+        .join("index.sqlite");
+    {
+        // Simulate a format-22 snapshot written before explicit-origin
+        // postings existed: no marker and no optional cache table.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "DELETE FROM meta WHERE key='ref_origin_occurrence_keys'",
+            [],
+        )
+        .unwrap();
+        conn.execute("DROP TABLE ref_origin_occurrence_keys", [])
+            .unwrap();
+    }
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let needle: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='l1' AND name='needle' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        s.store()
+            .refs_for_symbol_page_with_origin(needle, 10, 0, Some("l1"))
+            .unwrap()
+            .len(),
+        1,
+        "an old snapshot without origin postings is still readable via fallback"
+    );
+    drop(s);
+
+    // One unchanged build must materialize both keysets instead of no-op.
+    let report = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!report.noop, "missing origin marker must disable no-op");
+    assert_ne!(report.generation, before);
+    let materialized = report.generation.clone();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_occurrence_postings_consistent(&s, "legacy origin marker materialization");
+    assert_eq!(
+        s.store()
+            .refs_for_symbol_page_with_origin(needle, 10, 0, Some("l1"))
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(s);
+
+    // Only after both markers exist can unchanged input true no-op.
+    let report = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(report.noop, "second unchanged build is a true no-op");
+    assert_eq!(report.generation, materialized);
 }
 
 #[test]

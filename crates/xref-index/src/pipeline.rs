@@ -328,10 +328,10 @@ struct ParentState {
     /// Semantic versions recorded by the parent build.
     extractor_version: Option<u64>,
     facts_schema_version: Option<u64>,
-    /// False for a same-format generation produced before occurrence
-    /// postings were materialized (pre-postings format keys without the marker).
-    /// Such a parent is not a no-op: one unchanged rebuild must materialize
-    /// the postings before unchanged builds can fast-path again.
+    /// False for a same-format generation produced before occurrence postings
+    /// (or explicit-origin postings) were materialized. Such a parent is not a
+    /// no-op: one unchanged rebuild must materialize both keysets before
+    /// unchanged builds can fast-path again.
     postings_materialized: bool,
     segments: Vec<serde_json::Value>,
     doc_states: HashMap<u32, crate::segments::DocState>,
@@ -1488,7 +1488,10 @@ fn load_parent(out_dir: &Path) -> Result<Option<ParentState>> {
     let store = Store::open(&gen_dir.join("index.sqlite"))?;
     let postings_materialized = store
         .get_meta("ref_occurrence_keys")?
-        .is_some_and(|v| v == "1");
+        .is_some_and(|v| v == "1")
+        && store
+            .get_meta("ref_origin_occurrence_keys")?
+            .is_some_and(|v| v == "1");
     let mut files: HashMap<String, ParentFile> = HashMap::new();
     let mut stmt = store.conn().prepare(
         "SELECT path, hash, doc_id, content_pack, content_offset, content_length, lang, repo FROM files",
