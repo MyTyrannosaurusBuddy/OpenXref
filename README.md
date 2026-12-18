@@ -95,14 +95,27 @@ including over-size files) as the denominator and counts each skipped file once
 with priority `size > nul > encoding > other`; `counts_consistent` checks
 `captured_files + skipped_files_total == discovered_files`. Captured files with
 no L1 parser remain L0-searchable and count in `captured_l0_only_files`, not in
-any skip bucket. Walker pre-exclusions (hidden/ignored paths and
+any skip bucket; `captured_l1_files = captured_files - captured_l0_only_files`.
+L1 parse outcomes are mutually exclusive counts with priority
+`parse_failed > parse_degraded > zero_symbols > with_symbols`:
+`parse_failed_files` means no parser/extraction signal (`lang` absent),
+`parse_degraded_files` means tree-sitter reported a recoverable `ERROR`
+(`errors > 0`) and extraction still ran (never equated with whole-file
+failure), `parse_zero_symbols_files` is a clean parse with zero symbols
+(e.g. empty/comment-only), and `parse_with_symbols_files` is a clean parse
+with symbols. Outcome counts reconcile against `parsed_files`
+(`parse_outcome.counts_consistent`), while `counts_consistent` also checks
+`captured_l0_only_files + captured_l1_files == captured_files`; no parse
+paths are exposed. Walker pre-exclusions (hidden/ignored paths and
 `.git`/`.repo`/`out`/`node_modules`/`target`/`.gradle`/`.idea`/`.vscode`) are
 outside the denominator. `skip_examples` is capped at 3 paths per reason (never
 a full path list). The legacy `skipped_files` field keeps its pre-change
 meaning (`nul + encoding + other`, excluding over-size discoveries) and is
 repeated in diagnostics as `legacy_skipped_files`; use `skipped_files_total`
 for the full reason breakdown. A no-op build still returns the same summary
-shape with `noop: true` and `parsed_files: 0`.
+shape with `noop: true` and `parsed_files: 0`; since no files are parsed, all
+four parse-outcome counts are 0 while `captured_l0_only_files` /
+`captured_l1_files` keep their captured-file denominators.
 
 On Windows, set `CC=gcc` (or any working C compiler) if the MSVC C toolchain
 is not installed.

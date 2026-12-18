@@ -6891,3 +6891,85 @@ fn index_diagnostics_classify_real_discovered_files_and_stay_bounded() {
         .count();
     assert_eq!(gens, 1, "no-op must not publish a new generation");
 }
+
+#[test]
+fn index_diagnostics_distinguish_parse_outcomes_and_noop_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "normal.c", "int normal(void) { return 0; }\n");
+    write(root.path(), "empty.c", "/* comment only */\n");
+    // Tree-sitter returns a recoverable ERROR tree for the missing brace;
+    // extraction still runs, so this is degraded, not a whole-file failure.
+    write(root.path(), "broken.c", "int broken(void) { return 0;\n");
+    write(root.path(), "notes.txt", "l0 only marker\n");
+
+    let report = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let d = &report.diagnostics;
+    assert_eq!(d.discovered_files, 4);
+    assert_eq!(d.captured_files, 4);
+    assert_eq!(d.skipped_files_total, 0);
+    assert_eq!(d.captured_l0_only_files, 1);
+    assert_eq!(d.captured_l1_files, 3);
+    assert_eq!(d.parsed_files, 3);
+    assert_eq!(d.parse_failed_files, 0);
+    assert_eq!(d.parse_degraded_files, 1);
+    assert_eq!(d.parse_zero_symbols_files, 1);
+    assert_eq!(d.parse_with_symbols_files, 1);
+
+    let json = report.to_json();
+    let dj = &json["diagnostics"];
+    assert_eq!(dj["captured_l0_only_files"], 1);
+    assert_eq!(dj["captured_l1_files"], 3);
+    assert_eq!(dj["parse_failed_files"], 0);
+    assert_eq!(dj["parse_degraded_files"], 1);
+    assert_eq!(dj["parse_zero_symbols_files"], 1);
+    assert_eq!(dj["parse_with_symbols_files"], 1);
+    assert_eq!(dj["counts_consistent"], true);
+    assert_eq!(dj["parse_outcome"]["counts_consistent"], true);
+    assert_eq!(dj["parse_outcome"]["total"], 3);
+    assert_eq!(
+        dj["parse_outcome"]["priority"],
+        serde_json::json!([
+            "parse_failed",
+            "parse_degraded",
+            "zero_symbols",
+            "with_symbols"
+        ])
+    );
+    assert_eq!(
+        dj["parse_outcome"]["denominator"],
+        "parsed_files (0 on no-op); captured_l1_files = captured_files - captured_l0_only_files"
+    );
+    let parse_json = dj["parse_outcome"].to_string();
+    for leaked in ["normal.c", "empty.c", "broken.c", "notes.txt"] {
+        assert!(
+            !parse_json.contains(leaked),
+            "parse outcome diagnostics must not expose file paths: {parse_json}"
+        );
+    }
+
+    // No-op parses nothing: outcome counts are 0 while captured denominator
+    // stays stable and consistency still reconciles captured files.
+    let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let again = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(again.noop);
+    assert_eq!(again.diagnostics.parsed_files, 0);
+    assert_eq!(again.diagnostics.captured_l0_only_files, 1);
+    assert_eq!(again.diagnostics.captured_l1_files, 3);
+    assert_eq!(again.diagnostics.parse_failed_files, 0);
+    assert_eq!(again.diagnostics.parse_degraded_files, 0);
+    assert_eq!(again.diagnostics.parse_zero_symbols_files, 0);
+    assert_eq!(again.diagnostics.parse_with_symbols_files, 0);
+    let again_json = again.to_json();
+    assert_eq!(again_json["noop"], true);
+    assert_eq!(again_json["diagnostics"]["counts_consistent"], true);
+    assert_eq!(
+        again_json["diagnostics"]["parse_outcome"]["counts_consistent"],
+        true
+    );
+    assert_eq!(again_json["diagnostics"]["parse_outcome"]["total"], 0);
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        current
+    );
+}

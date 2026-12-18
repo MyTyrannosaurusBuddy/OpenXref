@@ -221,6 +221,15 @@ pub struct IndexDiagnostics {
     pub parsed_files: usize,
     /// Captured files with no L1 parser (L0-indexed, NOT skipped).
     pub captured_l0_only_files: usize,
+    /// Captured files with an L1 parser (`captured_files - captured_l0_only_files`).
+    pub captured_l1_files: usize,
+    /// L1 parse outcome for files parsed in this run (priority order):
+    /// hard parser failure, recoverable-error degradation, legal zero symbols,
+    /// or clean extraction with symbols.
+    pub parse_failed_files: usize,
+    pub parse_degraded_files: usize,
+    pub parse_zero_symbols_files: usize,
+    pub parse_with_symbols_files: usize,
     pub skip_by_reason: IndexSkipBreakdown,
     pub skip_examples: IndexSkipExamples,
     pub skip_examples_limit: usize,
@@ -230,6 +239,10 @@ pub struct IndexDiagnostics {
 impl IndexDiagnostics {
     pub fn to_json(&self) -> serde_json::Value {
         let total_skip = self.skip_by_reason.total();
+        let parse_total = self.parse_failed_files
+            + self.parse_degraded_files
+            + self.parse_zero_symbols_files
+            + self.parse_with_symbols_files;
         serde_json::json!({
             "schema_version": 1,
             "denominator": "walker_yielded_regular_files_after_pre_exclusions",
@@ -239,6 +252,30 @@ impl IndexDiagnostics {
             "legacy_skipped_files": self.legacy_skipped_files,
             "parsed_files": self.parsed_files,
             "captured_l0_only_files": self.captured_l0_only_files,
+            "captured_l1_files": self.captured_l1_files,
+            "parse_failed_files": self.parse_failed_files,
+            "parse_degraded_files": self.parse_degraded_files,
+            "parse_zero_symbols_files": self.parse_zero_symbols_files,
+            "parse_with_symbols_files": self.parse_with_symbols_files,
+            "parse_outcome": {
+                "scope": "files_parsed_in_this_run",
+                "denominator": "parsed_files (0 on no-op); captured_l1_files = captured_files - captured_l0_only_files",
+                "priority": ["parse_failed", "parse_degraded", "zero_symbols", "with_symbols"],
+                "parse_failed": self.parse_failed_files,
+                "parse_degraded": self.parse_degraded_files,
+                "zero_symbols": self.parse_zero_symbols_files,
+                "with_symbols": self.parse_with_symbols_files,
+                "total": parse_total,
+                "counts_consistent": parse_total == self.parsed_files,
+                "notes": {
+                    "parse_failed": "parser returned no tree/extraction signal (lang absent); never inferred from tree-sitter syntax errors",
+                    "parse_degraded": "tree-sitter reported a recoverable ERROR (errors > 0); extraction still ran and this is NOT whole-file parse failure",
+                    "zero_symbols": "parser succeeded without errors and extracted zero symbols (legal e.g. empty or comment-only file)",
+                    "with_symbols": "parser succeeded without errors and extracted at least one symbol",
+                    "noop": "no-op does not parse files: parsed_files and all four parse outcome counts are 0; captured_l0_only_files/captured_l1_files remain captured-file denominators",
+                    "paths": "counts only; no file paths are exposed for parse outcomes",
+                },
+            },
             "skip_by_reason": {
                 "size": self.skip_by_reason.size,
                 "nul": self.skip_by_reason.nul,
@@ -258,7 +295,9 @@ impl IndexDiagnostics {
                 "rules": "hidden/gitignored paths and directories .git/.repo/out/node_modules/target/.gradle/.idea/.vscode are filtered during discovery and are not in discovered_files or skip buckets",
             },
             "counts_consistent": self.captured_files + self.skipped_files_total == self.discovered_files
-                && self.skipped_files_total == total_skip,
+                && self.skipped_files_total == total_skip
+                && self.captured_l0_only_files + self.captured_l1_files == self.captured_files
+                && parse_total == self.parsed_files,
             "legacy_skipped_explanation": "IndexReport.skipped_files keeps the pre-existing field meaning (nul + encoding + other after the old discovery size filter); over-size files were previously omitted from discovery. Use skipped_files_total with discovered_files = captured_files + skipped_files_total.",
             "captured_l0_only_note": "Captured files without an L1 parser remain L0-searchable and are counted in captured_files; they are not in any skip bucket.",
             "other_reason": "vanished/non-regular/unnormalizable race files only; normal captures do not use it",
@@ -288,6 +327,51 @@ struct FileInput {
 struct FileWork {
     hash: String,
     parsed: ParsedFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParseOutcome {
+    Failed,
+    Degraded,
+    ZeroSymbols,
+    WithSymbols,
+}
+
+/// Mutually exclusive L1 outcome priority:
+/// parse_failed > parse_degraded > zero_symbols > with_symbols.
+/// A tree-sitter recoverable ERROR (`errors > 0`) is degraded, never failed;
+/// failure is a missing parser/extraction signal (`lang` absent).
+fn classify_parse_outcome(expected_lang: Language, parsed: &ParsedFile) -> ParseOutcome {
+    if parsed.lang != Some(expected_lang) {
+        ParseOutcome::Failed
+    } else if parsed.errors > 0 {
+        ParseOutcome::Degraded
+    } else if parsed.symbols.is_empty() {
+        ParseOutcome::ZeroSymbols
+    } else {
+        ParseOutcome::WithSymbols
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ParseOutcomeCounts {
+    parsed_files: usize,
+    failed: usize,
+    degraded: usize,
+    zero_symbols: usize,
+    with_symbols: usize,
+}
+
+impl ParseOutcomeCounts {
+    fn record(&mut self, expected_lang: Language, parsed: &ParsedFile) {
+        self.parsed_files += 1;
+        match classify_parse_outcome(expected_lang, parsed) {
+            ParseOutcome::Failed => self.failed += 1,
+            ParseOutcome::Degraded => self.degraded += 1,
+            ParseOutcome::ZeroSymbols => self.zero_symbols += 1,
+            ParseOutcome::WithSymbols => self.with_symbols += 1,
+        }
+    }
 }
 
 /// A captured tree: the content pack is written and immutable from here on.
@@ -655,13 +739,19 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     // Pre-change `skipped_files` excluded over-size files because discovery
     // omitted them. Keep that field compatible; full totals live in diagnostics.
     let legacy_skipped_files = skip_by_reason.nul + skip_by_reason.encoding + skip_by_reason.other;
-    let diagnostics_for = |parsed_files: usize| IndexDiagnostics {
+    let captured_l1_files = inputs.len().saturating_sub(captured_l0_only_files);
+    let diagnostics_for = |parse_outcomes: ParseOutcomeCounts| IndexDiagnostics {
         discovered_files,
         captured_files: inputs.len(),
         skipped_files_total: skip_by_reason.total(),
         legacy_skipped_files,
-        parsed_files,
+        parsed_files: parse_outcomes.parsed_files,
         captured_l0_only_files,
+        captured_l1_files,
+        parse_failed_files: parse_outcomes.failed,
+        parse_degraded_files: parse_outcomes.degraded,
+        parse_zero_symbols_files: parse_outcomes.zero_symbols,
+        parse_with_symbols_files: parse_outcomes.with_symbols,
         skip_by_reason: skip_by_reason.clone(),
         skip_examples: skip_examples.clone(),
         skip_examples_limit: SKIP_EXAMPLES_LIMIT,
@@ -693,7 +783,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 facts: FactsStats::default(),
                 elapsed_ms: started.elapsed().as_millis(),
                 trigram_bytes: 0,
-                diagnostics: diagnostics_for(0),
+                diagnostics: diagnostics_for(ParseOutcomeCounts::default()),
             });
         }
     }
@@ -787,7 +877,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
     // Stage timing is opt-in: no clock or env lookup per row by default.
     let timing = std::env::var_os("XREF_TIMING").is_some();
     let mut acc = [std::time::Duration::ZERO; 5];
-    let mut parsed_files = 0usize;
+    let mut parse_outcomes = ParseOutcomeCounts::default();
     let mut include_count = 0usize;
     let mut max_single_file = 0usize;
     let mut chunks = 0usize;
@@ -836,8 +926,8 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         // The works are dropped at the end of this iteration: the peak is
         // chunk_size parsed files plus the largest single file.
         for (inp, work) in chunk.iter().zip(&works) {
-            if work.parsed.lang.map(|l| l.is_parsed()).unwrap_or(false) {
-                parsed_files += 1;
+            if inp.lang.is_parsed() {
+                parse_outcomes.record(inp.lang, &work.parsed);
             }
             include_count += work.parsed.includes.len();
             max_single_file = max_single_file.max(
@@ -1352,7 +1442,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         noop: false,
         generation: gen_id,
         files: inputs.len(),
-        parsed_files,
+        parsed_files: parse_outcomes.parsed_files,
         skipped_files: legacy_skipped_files,
         symbols,
         refs,
@@ -1361,7 +1451,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         facts,
         elapsed_ms,
         trigram_bytes,
-        diagnostics: diagnostics_for(parsed_files),
+        diagnostics: diagnostics_for(parse_outcomes),
     })
 }
 
@@ -3754,5 +3844,95 @@ mod tests {
             .unwrap();
         assert_eq!(hash, blake3::hash(&content).to_hex().to_string());
         assert_eq!(size as u64, content.len() as u64);
+    }
+
+    #[test]
+    fn parse_outcome_classification_is_priority_ordered() {
+        use xref_core::SymbolKind;
+        use xref_parse::{ParsedFile, ParsedSymbol, Pos};
+
+        let c = Language::C;
+        let symbol = || ParsedSymbol {
+            name: "f".into(),
+            kind: SymbolKind::Function,
+            pos: Pos::default(),
+            container: None,
+            scope: Vec::new(),
+            signature: None,
+            params: None,
+            internal_linkage: false,
+            is_local: false,
+            declaration: false,
+        };
+        let failed = ParsedFile {
+            lang: None,
+            ..Default::default()
+        };
+        let wrong_lang = ParsedFile {
+            lang: Some(Language::Python),
+            ..Default::default()
+        };
+        let degraded_zero = ParsedFile {
+            lang: Some(c),
+            errors: 1,
+            ..Default::default()
+        };
+        let degraded_with_symbol = ParsedFile {
+            lang: Some(c),
+            errors: 1,
+            symbols: vec![symbol()],
+            ..Default::default()
+        };
+        let zero_symbols = ParsedFile {
+            lang: Some(c),
+            ..Default::default()
+        };
+        let with_symbols = ParsedFile {
+            lang: Some(c),
+            symbols: vec![symbol()],
+            ..Default::default()
+        };
+
+        assert_eq!(classify_parse_outcome(c, &failed), ParseOutcome::Failed);
+        assert_eq!(classify_parse_outcome(c, &wrong_lang), ParseOutcome::Failed);
+        assert_eq!(
+            classify_parse_outcome(c, &degraded_zero),
+            ParseOutcome::Degraded,
+            "recoverable tree-sitter ERROR must not become whole-file failure"
+        );
+        assert_eq!(
+            classify_parse_outcome(c, &degraded_with_symbol),
+            ParseOutcome::Degraded,
+            "degraded takes priority over with_symbols"
+        );
+        assert_eq!(
+            classify_parse_outcome(c, &zero_symbols),
+            ParseOutcome::ZeroSymbols
+        );
+        assert_eq!(
+            classify_parse_outcome(c, &with_symbols),
+            ParseOutcome::WithSymbols
+        );
+
+        let mut counts = ParseOutcomeCounts::default();
+        for parsed in [
+            &failed,
+            &wrong_lang,
+            &degraded_zero,
+            &degraded_with_symbol,
+            &zero_symbols,
+            &with_symbols,
+        ] {
+            counts.record(c, parsed);
+        }
+        assert_eq!(counts.parsed_files, 6);
+        assert_eq!(counts.failed, 2);
+        assert_eq!(counts.degraded, 2);
+        assert_eq!(counts.zero_symbols, 1);
+        assert_eq!(counts.with_symbols, 1);
+        assert_eq!(
+            counts.failed + counts.degraded + counts.zero_symbols + counts.with_symbols,
+            counts.parsed_files
+        );
     }
 }

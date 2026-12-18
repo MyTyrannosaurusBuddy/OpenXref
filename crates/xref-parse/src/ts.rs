@@ -15,26 +15,28 @@ pub fn parse_file(lang: Language, source: &[u8]) -> ParsedFile {
     if lang == Language::Mig {
         return crate::mig::parse(source);
     }
+    let Some(cfg) = config_for(lang) else {
+        // Parser unavailable: leave `lang` absent so the index summary can
+        // distinguish a hard parse failure from a legal zero-symbol file.
+        return ParsedFile::default();
+    };
     let mut out = ParsedFile {
         lang: Some(lang),
         ..Default::default()
     };
-    let Some(cfg) = config_for(lang) else {
-        return out;
-    };
     let mut parser = Parser::new();
     if parser.set_language(&cfg.ts).is_err() {
-        return out;
+        return ParsedFile::default();
     }
     let Some(tree) = parser.parse(source, None) else {
-        return out;
+        return ParsedFile::default();
     };
     let root = tree.root_node();
     if root.has_error() {
         out.errors = 1;
     }
     let Some(query) = query_for(lang) else {
-        return out;
+        return ParsedFile::default();
     };
 
     // C/C++ tags are not ordinary declarations: `struct S *p;` may introduce
