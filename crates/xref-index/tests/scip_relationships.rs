@@ -9,8 +9,9 @@ use scip::types::{
     Document, Index, Metadata, Occurrence, PositionEncoding, Relationship, SymbolInformation,
 };
 use xref_index::pipeline::{build_index, import_scip, IndexOptions, ScipImportOptions};
+use xref_index::retention::diagnostic_plan;
 use xref_index::search::Searcher;
-use xref_index::store::{ScipRelationshipRow, Store};
+use xref_index::store::{FileInsert, ScipRelationshipRow, Store};
 
 const FIXTURE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/scip-fixture-java");
 const JAVA_ORIGIN_A: &str = "scip-java@0.14.2+jdk21.0.13";
@@ -760,6 +761,20 @@ fn legacy_shared_local_relationship_endpoints_are_rebuilt_on_incremental_publish
         .trim()
         .to_string();
     assert_ne!(new_gen, legacy_generation);
+    let inherited_manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(&new_gen)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        inherited_manifest["import"]["relationship_endpoints_repaired"], 2,
+        "both legacy shared local endpoint rows must be counted as repaired"
+    );
     let new = Searcher::open(root.path(), idx.path()).unwrap();
     let new_a = new.store().scip_relationships(Some("A")).unwrap();
     let new_b = new.store().scip_relationships(Some("B")).unwrap();
@@ -991,6 +1006,24 @@ fn direct_import_scip_from_legacy_ab_repairs_other_origin_and_strict_failure_is_
     .unwrap();
     assert_eq!((report_a.covered, report_a.matched), (1, 1));
     assert_ne!(report_a.generation, legacy_generation);
+    assert_eq!(
+        report_a.relationship_endpoints_repaired, 1,
+        "direct import must report repaired legacy B relationship endpoints"
+    );
+    let import_manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(&report_a.generation)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        import_manifest["import"]["relationship_endpoints_repaired"],
+        1
+    );
     let after_a = Searcher::open(root.path(), idx.path()).unwrap();
     let a_rows = after_a.store().scip_relationships(Some("A")).unwrap();
     let b_rows = after_a.store().scip_relationships(Some("B")).unwrap();
@@ -1045,6 +1078,10 @@ fn direct_import_scip_from_legacy_ab_repairs_other_origin_and_strict_failure_is_
     })
     .unwrap();
     assert_eq!((report_b.covered, report_b.matched), (1, 1));
+    assert_eq!(
+        report_b.relationship_endpoints_repaired, 0,
+        "already canonical A stays repaired-free on a later B import"
+    );
     let after_b = Searcher::open(root.path(), idx.path()).unwrap();
     let a_rows = after_b.store().scip_relationships(Some("A")).unwrap();
     let b_rows = after_b.store().scip_relationships(Some("B")).unwrap();
@@ -1336,4 +1373,1132 @@ fn relationship_external_endpoint_and_full_flags_are_preserved() {
         )
         .unwrap();
     assert_eq!(external_left, 0, "orphan external endpoint should clean up");
+}
+
+fn one_edge_scip_index_bytes(
+    root: &Path,
+    relative_path: &str,
+    source_symbol: &str,
+    target_symbol: &str,
+    is_reference: bool,
+) -> Vec<u8> {
+    let doc = Document {
+        relative_path: relative_path.into(),
+        position_encoding: protobuf::EnumOrUnknown::new(
+            PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+        ),
+        symbols: vec![SymbolInformation {
+            symbol: source_symbol.into(),
+            relationships: vec![Relationship {
+                symbol: target_symbol.into(),
+                is_reference,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    index.write_to_bytes().unwrap()
+}
+
+fn generation_names(index_dir: &Path) -> BTreeSet<String> {
+    fs::read_dir(index_dir.join("generations"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn duplicate_relationship_edges_across_documents_store_one_row_with_min_source_file() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.c"), "int a;\n").unwrap();
+    fs::write(root.path().join("b.c"), "int b;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let source = "cxx . shared/ Src#";
+    let target = "cxx . external/ Tgt#";
+    let doc = |path: &str| Document {
+        relative_path: path.into(),
+        position_encoding: protobuf::EnumOrUnknown::new(
+            PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+        ),
+        symbols: vec![SymbolInformation {
+            symbol: source.into(),
+            relationships: vec![Relationship {
+                symbol: target.into(),
+                is_reference: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        // b.c first: the provenance strategy is minimum source_file_id, not
+        // whichever document happens to be streamed first.
+        documents: vec![doc("b.c"), doc("a.c")],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("dup.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+
+    let report = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: scip_path.clone(),
+        origin: "dup-origin".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows = s.store().scip_relationships(Some("dup-origin")).unwrap();
+    assert_eq!(rows.len(), 1, "same raw edge must be stored once: {rows:?}");
+    let file_a = s.store().file_by_path("a.c").unwrap().unwrap().id;
+    let file_b = s.store().file_by_path("b.c").unwrap().unwrap().id;
+    let min_path = if file_a < file_b { "a.c" } else { "b.c" };
+    assert_eq!(rows[0].source_file_id, Some(file_a.min(file_b)));
+    let null_count: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbol_relationships WHERE source_file_id IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(null_count, 0);
+    let mut stmt = s
+        .store()
+        .conn()
+        .prepare("PRAGMA table_info(symbol_relationships)")
+        .unwrap();
+    let columns: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        columns
+            .iter()
+            .any(|(name, notnull)| name == "source_file_id" && *notnull == 1),
+        "source_file_id must be NOT NULL in DDL: {columns:?}"
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(&report.generation)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["format"], 22);
+    drop(stmt);
+    drop(s);
+
+    // Unchanged documents inherit the single non-NULL row across builds.
+    fs::write(root.path().join("c.c"), "int c;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let inherited = s.store().scip_relationships(Some("dup-origin")).unwrap();
+    assert_eq!(inherited.len(), 1, "{inherited:?}");
+    let source_path: String = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT path FROM files WHERE id=?1",
+            [inherited[0].source_file_id.expect("non-NULL source file")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(source_path, min_path);
+    let null_count: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbol_relationships WHERE source_file_id IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(null_count, 0);
+    drop(s);
+
+    // Replacing the origin with no edges deletes the row cleanly.
+    let mut cleared = Index::parse_from_bytes(&index.write_to_bytes().unwrap()).unwrap();
+    for d in &mut cleared.documents {
+        for sym in &mut d.symbols {
+            sym.relationships.clear();
+        }
+    }
+    fs::write(&scip_path, cleared.write_to_bytes().unwrap()).unwrap();
+    import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "dup-origin".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert!(s
+        .store()
+        .scip_relationships(Some("dup-origin"))
+        .unwrap()
+        .is_empty());
+    let null_count: i64 = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbol_relationships WHERE source_file_id IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(null_count, 0);
+}
+
+#[test]
+fn merge_symbols_batch_remaps_relationship_endpoints_without_losing_edges() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.c"), "int a;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let s1 = "cxx . . . s1#";
+    let d = "cxx . . . d#";
+    let t1 = "cxx . . . T1#";
+    let t2 = "cxx . . . T2#";
+    let doc = Document {
+        relative_path: "a.c".into(),
+        position_encoding: protobuf::EnumOrUnknown::new(
+            PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+        ),
+        occurrences: vec![Occurrence {
+            range: vec![0, 0, 0, 1],
+            symbol: d.into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        symbols: vec![
+            SymbolInformation {
+                symbol: s1.into(),
+                relationships: vec![
+                    Relationship {
+                        symbol: t1.into(),
+                        is_reference: true,
+                        ..Default::default()
+                    },
+                    Relationship {
+                        symbol: t2.into(),
+                        is_implementation: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            SymbolInformation {
+                symbol: d.into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("merge.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    let report = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "merge-origin".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+
+    let src_db = generation_path(idx.path(), &report.generation);
+    let copy_dir = tempfile::tempdir().unwrap();
+    let copy_db = copy_dir.path().join("merge.sqlite");
+    fs::copy(&src_db, &copy_db).unwrap();
+    let mut store = Store::open_rw(&copy_db).unwrap();
+    let before = store.scip_relationships(Some("merge-origin")).unwrap();
+    assert_eq!(before.len(), 2, "{before:?}");
+    let id_of = |s: &Store, key: &str| -> i64 {
+        s.conn()
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let s1_id = id_of(&store, s1);
+    let d_id = id_of(&store, d);
+    let t1_id = before
+        .iter()
+        .find(|r| r.target_symbol == t1)
+        .unwrap()
+        .target_symbol_id;
+    let t2_id = before
+        .iter()
+        .find(|r| r.target_symbol == t2)
+        .unwrap()
+        .target_symbol_id;
+    assert_eq!(
+        before
+            .iter()
+            .filter(|r| r.source_symbol_id == s1_id)
+            .count(),
+        2
+    );
+
+    store
+        .merge_symbols_batch(&[(s1_id, d_id), (t1_id, d_id)])
+        .unwrap();
+    let after = store.scip_relationships(Some("merge-origin")).unwrap();
+    assert_eq!(
+        after.len(),
+        2,
+        "merging endpoints must not cascade-delete relationship edges: {after:?}"
+    );
+    for row in &after {
+        assert_eq!(row.source_symbol_id, d_id, "{row:?}");
+    }
+    let edge_t1 = after.iter().find(|r| r.target_symbol == t1).unwrap();
+    assert_eq!(edge_t1.target_symbol_id, d_id);
+    let edge_t2 = after.iter().find(|r| r.target_symbol == t2).unwrap();
+    assert_eq!(edge_t2.target_symbol_id, t2_id);
+    assert!(!store.symbol_exists(s1_id).unwrap());
+    assert!(!store.symbol_exists(t1_id).unwrap());
+    assert!(store.symbol_exists(d_id).unwrap());
+}
+
+#[test]
+fn relationship_endpoint_materialization_updates_origin_and_conflicts_fail_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.c"), "int foo;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+
+    let source = "cxx . . . src#";
+    let target = "cxx . . . Missing#";
+    let scip_a = root.path().join("a.scip");
+    fs::write(
+        &scip_a,
+        one_edge_scip_index_bytes(root.path(), "a.c", source, target, true),
+    )
+    .unwrap();
+    let import = |path: &Path, origin: &str| {
+        import_scip(&ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: path.to_path_buf(),
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+    };
+    import(&scip_a, "A").unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (target_id, target_origin, target_kind): (i64, String, String) = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id, origin, kind FROM symbols WHERE scheme='scip' AND key=?1",
+            [target],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(target_origin, "A");
+    assert_eq!(target_kind, "external");
+    drop(s);
+
+    // Origin B materializes the placeholder; the shared symbol keeps its id
+    // and takes the materializing descriptor's origin.
+    let doc_b = Document {
+        relative_path: "a.c".into(),
+        position_encoding: protobuf::EnumOrUnknown::new(
+            PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+        ),
+        occurrences: vec![Occurrence {
+            range: vec![0, 0, 0, 1],
+            symbol: target.into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index_b = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc_b],
+        ..Default::default()
+    };
+    let scip_b = root.path().join("b.scip");
+    fs::write(&scip_b, index_b.write_to_bytes().unwrap()).unwrap();
+    import(&scip_b, "B").unwrap();
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let (id_b, origin_b, kind_b, name_b): (i64, String, String, String) = s
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id, origin, kind, name FROM symbols WHERE scheme='scip' AND key=?1",
+            [target],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(id_b, target_id);
+    assert_eq!(kind_b, "class");
+    assert_eq!(name_b, "Missing");
+    assert_eq!(origin_b, "B", "materialized placeholder origin must update");
+    let rows_a = s.store().scip_relationships(Some("A")).unwrap();
+    assert_eq!(rows_a.len(), 1);
+    assert_eq!(rows_a[0].target_symbol_id, id_b);
+    let current_after_ab = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    drop(s);
+
+    let current_gen = current_after_ab.trim();
+    let db_path = generation_path(idx.path(), current_gen);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE symbols SET raw_symbol='conflicting-raw' WHERE scheme='scip' AND key=?1",
+            [target],
+        )
+        .unwrap();
+    }
+
+    // Origin C's relationship-only endpoint now conflicts with existing
+    // metadata on the relationship path (not the descriptor path).
+    let scip_c = root.path().join("c.scip");
+    fs::write(
+        &scip_c,
+        one_edge_scip_index_bytes(root.path(), "a.c", source, target, true),
+    )
+    .unwrap();
+    let generations_before = generation_names(idx.path());
+    let err = import(&scip_c, "C").unwrap_err().to_string();
+    assert!(err.contains("metadata conflict"), "{err}");
+    assert!(err.contains("(origin C)"), "{err}");
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        current_after_ab,
+        "conflicting import must not publish"
+    );
+    assert_eq!(generation_names(idx.path()), generations_before);
+    assert!(!idx.path().join("CURRENT.tmp").exists());
+}
+
+#[test]
+fn symbol_file_roles_excludes_scip_forward_definitions_and_keeps_edges() {
+    // Same lang/name/kind/scope: a SCIP ForwardDefinition declaration and an
+    // L1 definition must stay separate once SCIP symbols are excluded from
+    // symbol_file_roles. Old code would include both in merge_declarations
+    // and then drop/remap the SCIP symbol + relationship edge.
+    let scip_symbol = "cxx . . . foo.";
+    let target = "cxx . . . Missing#";
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("index.sqlite");
+    let mut store = Store::create(&db_path).unwrap();
+    let file_id = store
+        .insert_file(&FileInsert {
+            doc_id: 0,
+            path: "a.c",
+            repo: None,
+            lang: "c",
+            size: 1,
+            mtime: 1,
+            hash: "h",
+            is_ascii: true,
+            content_pack: "gen-1",
+            content_offset: 0,
+            content_length: 1,
+        })
+        .unwrap();
+    let l1_id = store
+        .upsert_symbol(
+            "l1",
+            "l1|a.c|foo",
+            None,
+            "c",
+            "foo",
+            "variable",
+            None,
+            None,
+            None,
+            None,
+            false,
+            "l1",
+        )
+        .unwrap();
+    store
+        .insert_symbol_location(l1_id, file_id, 0, 3, 1, 1, 1, 4, "definition")
+        .unwrap();
+    let facts = xref_scip::ScipDocumentFacts {
+        path: "a.c".into(),
+        encoding: xref_scip::Encoding::Utf8,
+        encoding_defaulted: false,
+        occurrences: vec![xref_scip::ScipOccurrenceFacts {
+            symbol_key: scip_symbol.into(),
+            raw_symbol: scip_symbol.into(),
+            start_byte: 4,
+            end_byte: 7,
+            line: 1,
+            col: 5,
+            end_line: 1,
+            end_col: 8,
+            // Apply maps Declaration to role='declaration'; ForwardDefinition
+            // is normalized to Declaration by occurrence_role.
+            role: xref_scip::OccurrenceRole::Declaration,
+        }],
+        symbols: vec![xref_scip::ScipSymbolFacts {
+            key: scip_symbol.into(),
+            raw_symbol: scip_symbol.into(),
+            name: "foo".into(),
+            kind: "variable".into(),
+            container: None,
+            document: None,
+        }],
+        relationships: vec![xref_scip::ScipRelationshipFacts {
+            source_symbol: scip_symbol.into(),
+            target_symbol: target.into(),
+            is_reference: true,
+            is_implementation: false,
+            is_type_definition: false,
+            is_definition: false,
+            typed_relations: vec![],
+        }],
+    };
+    store
+        .apply_scip_document(file_id, "fwd-origin", "heuristic", &facts)
+        .unwrap();
+    let scip_id: i64 = store
+        .conn()
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
+            [scip_symbol],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let (l1_lang, l1_name, l1_kind, l1_scope): (String, String, String, Option<String>) = store
+        .conn()
+        .query_row(
+            "SELECT lang, name, kind, scope FROM symbols WHERE id=?1",
+            [l1_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    let (scip_lang, scip_name, scip_kind, scip_scope): (String, String, String, Option<String>) =
+        store
+            .conn()
+            .query_row(
+                "SELECT lang, name, kind, scope FROM symbols WHERE id=?1",
+                [scip_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+    assert_ne!(l1_id, scip_id);
+    assert_eq!(
+        (l1_lang, l1_name, l1_kind, l1_scope),
+        (scip_lang, scip_name, scip_kind, scip_scope),
+        "fixture must share the L1 merge group to prove scheme filtering"
+    );
+    let roles = store.symbol_file_roles().unwrap();
+    assert!(roles.iter().any(|r| r.symbol_id == l1_id));
+    for role in &roles {
+        let scheme: String = store
+            .conn()
+            .query_row(
+                "SELECT scheme FROM symbols WHERE id=?1",
+                [role.symbol_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            scheme, "l1",
+            "SCIP symbols must not feed the L1 declaration/definition merge planner"
+        );
+    }
+    let decl_rows: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbol_locations
+             WHERE symbol_id=?1 AND origin='fwd-origin' AND role='declaration'",
+            [scip_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        decl_rows, 1,
+        "ForwardDefinition must persist as declaration"
+    );
+
+    // Running the resolver (the L1 merge planner) keeps the SCIP declaration
+    // distinct from the L1 definition and preserves the relationship edge.
+    xref_index::resolver::resolve_with_batch(&mut store, 100_000).unwrap();
+    assert!(store.symbol_exists(l1_id).unwrap());
+    assert!(store.symbol_exists(scip_id).unwrap());
+    let rows = store.scip_relationships(Some("fwd-origin")).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].source_symbol_id, scip_id);
+}
+
+#[test]
+fn format_22_constraints_and_old_format_is_rejected_by_loader_gc_import_and_rebuilt() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.c"), "int a;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("one.scip");
+    fs::write(
+        &scip_path,
+        one_edge_scip_index_bytes(
+            root.path(),
+            "a.c",
+            "cxx . a.c/ src#",
+            "cxx . external/ Missing#",
+            true,
+        ),
+    )
+    .unwrap();
+    let report = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: scip_path.clone(),
+        origin: "fmt-origin".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+    let manifest_path = idx
+        .path()
+        .join("generations")
+        .join(&report.generation)
+        .join("manifest.json");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["format"], 22);
+    let gen_db = generation_path(idx.path(), &report.generation);
+    let schema_dir = tempfile::tempdir().unwrap();
+    let schema_copy = schema_dir.path().join("schema.sqlite");
+    fs::copy(&gen_db, &schema_copy).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&schema_copy).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='symbol_relationships'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(ddl.to_ascii_uppercase().contains("UNIQUE"), "{ddl}");
+        let (origin, src_id, tgt_id, src_raw, tgt_raw, file_id, a, b, c, d): (
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT origin, source_symbol_id, target_symbol_id,
+                        source_raw_symbol, target_raw_symbol, source_file_id,
+                        is_reference, is_implementation, is_type_definition, is_definition
+                 FROM symbol_relationships LIMIT 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let dup = conn.execute(
+            "INSERT INTO symbol_relationships(
+               origin, source_symbol_id, target_symbol_id, source_raw_symbol, target_raw_symbol,
+               source_file_id, is_reference, is_implementation, is_type_definition, is_definition)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            rusqlite::params![origin, src_id, tgt_id, src_raw, tgt_raw, file_id, a, b, c, d],
+        );
+        let dup_err = dup.unwrap_err().to_string();
+        assert!(
+            dup_err.contains("UNIQUE constraint failed"),
+            "same edge must violate UNIQUE: {dup_err}"
+        );
+        let null = conn.execute(
+            "INSERT INTO symbol_relationships(
+               origin, source_symbol_id, target_symbol_id, source_raw_symbol, target_raw_symbol,
+               source_file_id, is_reference, is_implementation, is_type_definition, is_definition)
+             VALUES(?1,?2,?3,?4,?5,NULL,0,0,0,1)",
+            rusqlite::params![origin, src_id, tgt_id, "raw-a", "raw-b"],
+        );
+        let null_err = null.unwrap_err().to_string();
+        assert!(
+            null_err.contains("NOT NULL constraint failed"),
+            "NULL source_file_id must violate NOT NULL: {null_err}"
+        );
+    }
+
+    // Downgrade this generation to format 21 on disk: loader, GC and import
+    // must all reject it explicitly, without patching the schema.
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["format"] = serde_json::json!(21);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&gen_db).unwrap();
+        conn.execute("UPDATE meta SET value='21' WHERE key='format'", [])
+            .unwrap();
+    }
+    let current_before = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let generations_before = generation_names(idx.path());
+    let err = Searcher::open(root.path(), idx.path())
+        .err()
+        .expect("loader must reject format 21");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("incompatible index format 21")
+            && message.contains("expected 22")
+            && message.contains("rebuild"),
+        "{message}"
+    );
+    let err = match diagnostic_plan(idx.path(), &[]) {
+        Ok(_) => panic!("GC must reject format 21"),
+        Err(e) => e,
+    };
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("unsupported index format 21")
+            && message.contains("expected 22")
+            && message.contains("rebuild"),
+        "{message}"
+    );
+    let err = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: scip_path.clone(),
+        origin: "fmt-origin".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("unsupported index format 21")
+            && message.contains("expected 22")
+            && message.contains("rebuild"),
+        "{message}"
+    );
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        current_before
+    );
+    assert_eq!(generation_names(idx.path()), generations_before);
+    assert!(!idx.path().join("CURRENT.tmp").exists());
+
+    // A fresh build does not migrate or inherit the old format; it publishes
+    // a new format-22 generation and leaves the old directory untouched.
+    let old_manifest_bytes = fs::read(&manifest_path).unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let new_gen = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(new_gen, report.generation);
+    let new_manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(&new_gen)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(new_manifest["format"], 22);
+    assert_eq!(fs::read(&manifest_path).unwrap(), old_manifest_bytes);
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert!(s.store().scip_relationships(None).unwrap().is_empty());
+}
+
+#[test]
+fn canonicalization_failure_reports_counts_bounded_samples_and_cleans_import_staging() {
+    // Direct canonicalization summary: 12 dangling rows, at most 8 samples.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("index.sqlite");
+    {
+        let mut store = Store::create(&db_path).unwrap();
+        store
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "a.c",
+                repo: None,
+                lang: "c",
+                size: 1,
+                mtime: 1,
+                hash: "h",
+                is_ascii: true,
+                content_pack: "gen-1",
+                content_offset: 0,
+                content_length: 1,
+            })
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        let sym: i64 = conn
+            .query_row(
+                "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence)
+                 VALUES('scip','cxx . a.c/ g#','cxx . a.c/ g#','c','g','function','X','heuristic')
+                 RETURNING id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for i in 0..12 {
+            conn.execute(
+                "INSERT INTO symbol_relationships(
+                   origin, source_symbol_id, target_symbol_id, source_raw_symbol, target_raw_symbol,
+                   source_file_id, is_reference, is_implementation, is_type_definition, is_definition)
+                 VALUES(?1,?2,?2,?3,?4,999999,0,0,0,1)",
+                rusqlite::params![
+                    format!("origin-{i}"),
+                    sym,
+                    format!("src-{i}"),
+                    format!("tgt-{i}")
+                ],
+            )
+            .unwrap();
+        }
+    }
+    let mut store = Store::open_rw(&db_path).unwrap();
+    let err = store
+        .canonicalize_relationship_endpoints()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("12 affected edge(s)"), "{err}");
+    assert!(
+        err.contains("sample_limit=8") && err.contains("shown=8"),
+        "{err}"
+    );
+    assert!(
+        err.contains("relationship_id=1") && !err.contains("relationship_id=12"),
+        "{err}"
+    );
+    assert!(err.contains("origin=\"origin-0\""), "{err}");
+
+    // Import failure after partial stream application removes the staging
+    // generation and leaves CURRENT/old generations untouched.
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.c"), "int a;\n").unwrap();
+    fs::write(root.path().join("b.c"), "int b;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let simple_doc = |path: &str| Document {
+        relative_path: path.into(),
+        position_encoding: protobuf::EnumOrUnknown::new(
+            PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+        ),
+        occurrences: vec![Occurrence {
+            range: vec![0, 4, 0, 5],
+            symbol: "local 0".into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![simple_doc("a.c"), simple_doc("b.c")],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("two.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    let manifest_path = root.path().join("two.scip.source.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&serde_json::json!({
+            "format": 1,
+            "algorithm": "blake3",
+            "revision": "partial",
+            // Only a.c has a fingerprint; strict import applies a.c and then
+            // fails on b.c, exercising cleanup after staged writes.
+            "documents": {"a.c": blake3::hash(b"int a;\n").to_hex().to_string()}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let current_before = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let generations_before = generation_names(idx.path());
+    let err = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: scip_path.clone(),
+        origin: "partial-origin".into(),
+        strict: true,
+        trusted: false,
+        source_manifest: Some(manifest_path),
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("no fingerprint for b.c"), "{err}");
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        current_before
+    );
+    assert_eq!(generation_names(idx.path()), generations_before);
+    assert!(!idx.path().join("CURRENT.tmp").exists());
+
+    // Canonicalization failure during import is fail-closed, names the
+    // affected count/sample, removes staging, and keeps CURRENT/old rows.
+    let good_scip = root.path().join("good.scip");
+    fs::write(
+        &good_scip,
+        one_edge_scip_index_bytes(
+            root.path(),
+            "a.c",
+            "cxx . a.c/ src#",
+            "cxx . external/ Missing#",
+            true,
+        ),
+    )
+    .unwrap();
+    let report = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: good_scip.clone(),
+        origin: "good".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+    let current_after_good = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let db_path = generation_path(idx.path(), &report.generation);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        let row_id: i64 = conn
+            .query_row("SELECT id FROM symbol_relationships LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "UPDATE symbol_relationships SET origin='bad-origin', source_file_id=999999 WHERE id=?1",
+            [row_id],
+        )
+        .unwrap();
+    }
+    let generations_before = generation_names(idx.path());
+    let err = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: good_scip,
+        origin: "good".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("1 affected edge(s)"), "{err}");
+    assert!(err.contains("origin=\"bad-origin\""), "{err}");
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        current_after_good
+    );
+    assert_eq!(generation_names(idx.path()), generations_before);
+    assert!(!idx.path().join("CURRENT.tmp").exists());
+}
+
+#[test]
+fn build_inheritance_fails_closed_on_missing_relationship_source_document() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.c"), "int a;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("one.scip");
+    fs::write(
+        &scip_path,
+        one_edge_scip_index_bytes(
+            root.path(),
+            "a.c",
+            "cxx . a.c/ src#",
+            "cxx . external/ Missing#",
+            true,
+        ),
+    )
+    .unwrap();
+    let report = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "inherit-origin".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+    let db_path = generation_path(idx.path(), &report.generation);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        conn.execute("UPDATE symbol_relationships SET source_file_id=999999", [])
+            .unwrap();
+    }
+    let current_before = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    fs::write(root.path().join("b.c"), "int b;\n").unwrap();
+    let err = build_index(&IndexOptions::new(root.path(), idx.path()))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("1 affected edge(s)"), "{err}");
+    assert!(err.contains("origin=\"inherit-origin\""), "{err}");
+    assert!(err.contains("relationship_id="), "{err}");
+    assert!(err.contains("missing_source_document"), "{err}");
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        current_before,
+        "failed inheritance must not publish"
+    );
+}
+
+#[test]
+fn canonicalization_metadata_conflict_fails_closed_and_materializes_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("index.sqlite");
+    let (file_id, existing_id, old_target_id) = {
+        let mut store = Store::create(&db_path).unwrap();
+        let file_id = store
+            .insert_file(&FileInsert {
+                doc_id: 0,
+                path: "a.c",
+                repo: None,
+                lang: "c",
+                size: 1,
+                mtime: 1,
+                hash: "h",
+                is_ascii: true,
+                content_pack: "gen-1",
+                content_offset: 0,
+                content_length: 1,
+            })
+            .unwrap();
+        let existing_key = xref_scip::symbol_key_scoped("local 0", "a.c", "X");
+        let existing_id = store
+            .upsert_symbol(
+                "scip",
+                &existing_key,
+                Some("local 0"),
+                "c",
+                "conflicting-name",
+                "class",
+                Some("C"),
+                None,
+                None,
+                None,
+                false,
+                "Y",
+            )
+            .unwrap();
+        let old_target_id = store
+            .upsert_symbol(
+                "scip",
+                "legacy|a.c|local 0",
+                Some("local 0"),
+                "c",
+                "expected-name",
+                "class",
+                Some("C"),
+                None,
+                None,
+                None,
+                false,
+                "X",
+            )
+            .unwrap();
+        let src_id = store
+            .upsert_symbol(
+                "scip",
+                "cxx . a.c/ g#",
+                Some("cxx . a.c/ g#"),
+                "c",
+                "g",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "X",
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO symbol_relationships(
+                   origin, source_symbol_id, target_symbol_id, source_raw_symbol, target_raw_symbol,
+                   source_file_id, is_reference, is_implementation, is_type_definition, is_definition)
+                 VALUES('X',?1,?2,'cxx . a.c/ g#','local 0',?3,0,0,0,1)",
+                rusqlite::params![src_id, old_target_id, file_id],
+            )
+            .unwrap();
+        (file_id, existing_id, old_target_id)
+    };
+    let _ = (file_id, existing_id, old_target_id);
+    let mut store = Store::open_rw(&db_path).unwrap();
+    let err = store
+        .canonicalize_relationship_endpoints()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("1 affected edge(s)"), "{err}");
+    assert!(err.contains("origin=\"X\""), "{err}");
+    assert!(err.contains("endpoint_metadata_conflict"), "{err}");
 }

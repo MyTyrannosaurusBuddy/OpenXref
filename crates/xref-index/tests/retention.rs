@@ -110,7 +110,7 @@ fn fixture() -> (tempfile::TempDir, tempfile::TempDir, String, String, String) {
         "B must reference A's content pack: {manifest_b}"
     );
 
-    // An unrelated orphan generation with a valid format-21 manifest.
+    // An unrelated orphan generation with a valid current-format manifest.
     let orphan = "gen-orphan-fixture".to_string();
     let orphan_dir = idx.path().join("generations").join(&orphan);
     copy_dir(&idx.path().join("generations").join(&gen_a), &orphan_dir);
@@ -320,7 +320,12 @@ fn diagnostic_plan_fails_closed_on_incomplete_unsupported_or_publishing_index() 
     unsupported["format"] = serde_json::json!(999);
     write_manifest(idx.path(), &orphan, &unsupported);
     let err = diagnostic_plan(idx.path(), &[]).unwrap_err().to_string();
-    assert!(err.contains("unsupported index format 999"), "{err}");
+    assert!(
+        err.contains("unsupported index format 999")
+            && err.contains("expected 22")
+            && err.contains("rebuild"),
+        "{err}"
+    );
     fs::write(orphan_dir.join("manifest.json"), &orphan_manifest_bytes).unwrap();
 
     // Corrupt manifest JSON.

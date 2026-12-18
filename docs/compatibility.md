@@ -9,7 +9,7 @@ readable by every older binary.
 | Component | Current value | Where exposed |
 |---|---|---|
 | API | `v1` | `/api/v1/capabilities` |
-| On-disk index format | `21` | `build.index_format`, generation manifest |
+| On-disk index format | `22` | `build.index_format`, generation manifest |
 | Extractor rules | `21` | generation manifest |
 | Facts schema | `2` | internal facts cache key |
 | Snapshot identity | `gen-*` | `/api/v1/health`, `/api/v1/snapshots`, manifests |
@@ -58,8 +58,20 @@ SQLite `format` metadata). If it does not equal `INDEX_FORMAT`:
 
 - `xref serve` refuses to load that generation with an explicit
   `index format N is not supported (expected M); rebuild with xref index`.
+- `xref gc-plan` rejects the generation with `unsupported index format N
+  (expected M); rebuild with xref index`.
+- `xref import-scip` rejects format 21 and older (manifest or copied SQLite
+  metadata) with an explicit rebuild message and cleans up its staging
+  directory; it never patches an old schema.
 - `xref index` does not migrate the parent in place. It builds a fresh
   generation and leaves the previous generation directory untouched.
+
+Format 22 embeds the SCIP `symbol_relationships` constraints in `SCHEMA`
+(`UNIQUE(origin, source_raw_symbol, target_raw_symbol, is_reference,
+is_implementation, is_type_definition, is_definition)`,
+`source_file_id NOT NULL ... ON DELETE CASCADE`); `Store::open_rw` no longer
+adds tables or constraints to a copied parent DB. Format 21 generations must
+be rebuilt (and SCIP imported again) before serving with a format-22 binary.
 
 A format change therefore requires a rebuild. Rollback across a format change
 also requires the older binary that understands the older generation.
@@ -88,9 +100,10 @@ does not rewrite the old generation.
 
 New generations add an optional `source_revision` object to
 `generations/<gen>/manifest.json` (see `docs/source-provenance.md`). This is an
-additive manifest field: `INDEX_FORMAT` stays 21, old binaries can ignore the
-unknown JSON key, and new binaries still load old generations whose manifest
-lacks the field. `/api/v1/workspace` reports a legacy/unknown block for those
+additive manifest field: that change did not alter `INDEX_FORMAT` (it was 21
+at the time; format 22 is required separately by the relationship constraints
+above), old binaries can ignore the unknown JSON key, and new binaries still
+load same-format generations whose manifest lacks the field. `/api/v1/workspace` reports a legacy/unknown block for those
 old generations instead of failing or fabricating a commit. Existing
 generations are never rewritten in place; switching git HEAD after indexing
 does not change a loaded or retained generation's provenance. A later explicit

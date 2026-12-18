@@ -294,12 +294,12 @@ CREATE TABLE IF NOT EXISTS includes (
   col     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_includes_file ON includes(file_id);
-"#;
 
-/// Snapshot-local SCIP `SymbolInformation.relationships` evidence. Kept in a
-/// separate DDL constant so imports can create it in a copied parent DB that
-/// predates the table; the main schema also creates it on a fresh index.
-pub const RELATIONSHIP_SCHEMA: &str = r#"
+-- Snapshot-local SCIP SymbolInformation.relationships evidence. Every edge
+-- belongs to an existing source document (NOT NULL, cascades with that file)
+-- and is unique per origin/raw endpoints/four flags. The source_file_id
+-- provenance strategy is deterministic minimum file id (see
+-- apply_scip_document).
 CREATE TABLE IF NOT EXISTS symbol_relationships (
   id                    INTEGER PRIMARY KEY,
   origin                TEXT NOT NULL,
@@ -307,16 +307,207 @@ CREATE TABLE IF NOT EXISTS symbol_relationships (
   target_symbol_id      INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
   source_raw_symbol     TEXT NOT NULL,
   target_raw_symbol     TEXT NOT NULL,
-  source_file_id        INTEGER REFERENCES files(id) ON DELETE SET NULL,
+  source_file_id        INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
   is_reference          INTEGER NOT NULL,
   is_implementation     INTEGER NOT NULL,
   is_type_definition    INTEGER NOT NULL,
-  is_definition         INTEGER NOT NULL
+  is_definition         INTEGER NOT NULL,
+  UNIQUE(origin, source_raw_symbol, target_raw_symbol,
+         is_reference, is_implementation, is_type_definition, is_definition)
 );
 CREATE INDEX IF NOT EXISTS idx_relationships_origin ON symbol_relationships(origin);
 CREATE INDEX IF NOT EXISTS idx_relationships_source ON symbol_relationships(source_symbol_id);
 CREATE INDEX IF NOT EXISTS idx_relationships_target ON symbol_relationships(target_symbol_id);
 "#;
+
+/// Bounded sample limit used in relationship canonicalization/inheritance
+/// failures. Errors report the total number of affected edges plus at most
+/// this many origin/id/reason samples; never an unbounded row dump.
+pub(crate) const RELATIONSHIP_ISSUE_SAMPLE_LIMIT: usize = 8;
+
+#[derive(Debug, Clone)]
+pub(crate) struct RelationshipIssue {
+    pub origin: String,
+    pub relationship_id: i64,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RelationshipIssues {
+    pub total: usize,
+    pub samples: Vec<RelationshipIssue>,
+}
+
+impl RelationshipIssues {
+    pub(crate) fn record(&mut self, origin: &str, relationship_id: i64, reason: &'static str) {
+        self.total += 1;
+        if self.samples.len() < RELATIONSHIP_ISSUE_SAMPLE_LIMIT {
+            self.samples.push(RelationshipIssue {
+                origin: origin.to_string(),
+                relationship_id,
+                reason,
+            });
+        }
+    }
+
+    pub(crate) fn fail_if_any(&self, action: &str) -> Result<()> {
+        if self.total == 0 {
+            return Ok(());
+        }
+        let samples = self
+            .samples
+            .iter()
+            .map(|s| {
+                format!(
+                    "origin={:?} relationship_id={} reason={}",
+                    s.origin, s.relationship_id, s.reason
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        anyhow::bail!(
+            "{action}: {} affected edge(s) (sample_limit={}, shown={}): {samples}",
+            self.total,
+            RELATIONSHIP_ISSUE_SAMPLE_LIMIT,
+            self.samples.len()
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScipMetadataView<'a> {
+    pub(crate) raw_symbol: Option<&'a str>,
+    pub(crate) name: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) container: Option<&'a str>,
+}
+
+/// Shared metadata conflict rule for descriptor, relationship endpoint and
+/// canonicalization paths. Placeholders (`kind='external'`) may be
+/// materialized by a real descriptor, but explicit raw-symbol disagreements
+/// and conflicting real descriptors fail closed.
+pub(crate) fn scip_metadata_conflict(
+    existing: ScipMetadataView<'_>,
+    incoming: ScipMetadataView<'_>,
+) -> bool {
+    let existing_placeholder = existing.kind == "external";
+    let incoming_placeholder = incoming.kind == "external";
+    if existing_placeholder || incoming_placeholder {
+        return match (existing.raw_symbol, incoming.raw_symbol) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        };
+    }
+    existing.raw_symbol != incoming.raw_symbol
+        || existing.name != incoming.name
+        || existing.kind != incoming.kind
+        || existing.container != incoming.container
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScipSymbolMetaRow {
+    pub(crate) id: i64,
+    pub(crate) raw_symbol: Option<String>,
+    pub(crate) lang: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) container: Option<String>,
+    pub(crate) signature: Option<String>,
+    pub(crate) params: Option<String>,
+    pub(crate) scope: Option<String>,
+    pub(crate) confidence: String,
+    pub(crate) is_local: i64,
+    pub(crate) internal_linkage: i64,
+}
+
+impl ScipSymbolMetaRow {
+    pub(crate) fn view(&self) -> ScipMetadataView<'_> {
+        ScipMetadataView {
+            raw_symbol: self.raw_symbol.as_deref(),
+            name: &self.name,
+            kind: &self.kind,
+            container: self.container.as_deref(),
+        }
+    }
+}
+
+fn map_scip_symbol_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScipSymbolMetaRow> {
+    Ok(ScipSymbolMetaRow {
+        id: r.get(0)?,
+        raw_symbol: r.get(1)?,
+        lang: r.get(2)?,
+        name: r.get(3)?,
+        kind: r.get(4)?,
+        container: r.get(5)?,
+        signature: r.get(6)?,
+        params: r.get(7)?,
+        scope: r.get(8)?,
+        confidence: r.get(9)?,
+        is_local: r.get(10)?,
+        internal_linkage: r.get(11)?,
+    })
+}
+
+pub(crate) fn query_scip_symbol(conn: &Connection, key: &str) -> Result<Option<ScipSymbolMetaRow>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, raw_symbol, lang, name, kind, container, signature, params, scope,
+                    confidence, is_local, internal_linkage
+             FROM symbols WHERE scheme='scip' AND key=?1",
+            params![key],
+            map_scip_symbol_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn query_scip_symbol_by_id(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<ScipSymbolMetaRow>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, raw_symbol, lang, name, kind, container, signature, params, scope,
+                    confidence, is_local, internal_linkage
+             FROM symbols WHERE scheme='scip' AND id=?1",
+            params![id],
+            map_scip_symbol_row,
+        )
+        .optional()?)
+}
+
+/// Format-22 invariant check: a loaded/imported DB must carry the built-in
+/// relationship constraints, not a legacy table that silently lacks UNIQUE /
+/// NOT NULL. Failure is fail-closed and tells the operator to rebuild.
+pub(crate) fn verify_relationship_schema(conn: &Connection) -> Result<()> {
+    let ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='symbol_relationships'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(ddl) = ddl else {
+        anyhow::bail!("symbol_relationships table is missing; rebuild with `xref index`");
+    };
+    anyhow::ensure!(
+        ddl.to_ascii_uppercase().contains("UNIQUE"),
+        "symbol_relationships table is missing the UNIQUE edge constraint; rebuild with `xref index`"
+    );
+    let mut stmt = conn.prepare("PRAGMA table_info(symbol_relationships)")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?)))?;
+    let mut source_file_not_null = false;
+    for row in rows {
+        let (name, notnull) = row?;
+        if name == "source_file_id" {
+            source_file_not_null = notnull == 1;
+        }
+    }
+    anyhow::ensure!(
+        source_file_not_null,
+        "symbol_relationships.source_file_id must be NOT NULL; rebuild with `xref index`"
+    );
+    Ok(())
+}
 
 fn ensure_relationship_endpoint(
     tx: &rusqlite::Transaction<'_>,
@@ -329,15 +520,19 @@ fn ensure_relationship_endpoint(
     if let Some(id) = ids.get(key) {
         return Ok(*id);
     }
-    if let Some(id) = tx
-        .query_row(
-            "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
-            params![key],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-    {
-        return Ok(id);
+    if let Some(existing) = query_scip_symbol(tx, key)? {
+        let incoming = ScipMetadataView {
+            raw_symbol: Some(raw),
+            name: raw,
+            kind: "external",
+            container: None,
+        };
+        anyhow::ensure!(
+            !scip_metadata_conflict(existing.view(), incoming),
+            "SCIP symbol metadata conflict for {key} (origin {origin}); \
+             relationship endpoint {raw} conflicts with existing symbol metadata"
+        );
+        return Ok(existing.id);
     }
     // Preserve exact external endpoints even when no local document/occurrence
     // defines them. A later real descriptor may materialize this placeholder.
@@ -349,123 +544,92 @@ fn ensure_relationship_endpoint(
     Ok(tx.last_insert_rowid())
 }
 
+enum CanonicalEndpoint {
+    Resolved(i64),
+    Conflict,
+}
+
 /// Find or materialize a SCIP symbol under an exact canonical endpoint key.
-/// Existing canonical rows win (global identities stay shared); otherwise
-/// metadata is copied from the old endpoint row when available, with origin
-/// taken from the relationship being repaired.
+/// Existing canonical rows win when metadata is compatible (global identities
+/// stay shared); a placeholder is materialized by real old-row metadata and
+/// takes the repairing relationship's origin. Conflicting metadata fails
+/// closed through `CanonicalEndpoint::Conflict`.
 fn canonical_endpoint_symbol_id(
     tx: &rusqlite::Transaction<'_>,
     key: &str,
     raw: &str,
     origin: &str,
     fallback_old_id: i64,
-) -> Result<i64> {
-    if let Some(id) = tx
-        .query_row(
-            "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
-            params![key],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-    {
-        return Ok(id);
+) -> Result<CanonicalEndpoint> {
+    let existing = query_scip_symbol(tx, key)?;
+    let fallback = query_scip_symbol_by_id(tx, fallback_old_id)?;
+    let mut incoming = fallback.unwrap_or_else(|| ScipSymbolMetaRow {
+        id: 0,
+        raw_symbol: Some(raw.to_string()),
+        lang: String::new(),
+        name: raw.to_string(),
+        kind: "external".to_string(),
+        container: None,
+        signature: None,
+        params: None,
+        scope: None,
+        confidence: "heuristic".to_string(),
+        is_local: 0,
+        internal_linkage: 0,
+    });
+    if incoming.raw_symbol.is_none() {
+        incoming.raw_symbol = Some(raw.to_string());
     }
-    let metadata = tx
-        .query_row(
-            "SELECT raw_symbol, lang, name, kind, container, signature, params, scope,
-                    confidence, is_local, internal_linkage
-             FROM symbols WHERE id=?1",
-            params![fallback_old_id],
-            |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                ))
-            },
-        )
-        .optional()?;
-    let (
-        raw_symbol,
-        lang,
-        name,
-        kind,
-        container,
-        signature,
-        params,
-        scope,
-        confidence,
-        is_local,
-        internal_linkage,
-    ) = match metadata {
-        Some((
-            raw_symbol,
-            lang,
-            name,
-            kind,
-            container,
-            signature,
-            params,
-            scope,
-            confidence,
-            is_local,
-            internal_linkage,
-        )) => (
-            raw_symbol.unwrap_or_else(|| raw.to_string()),
-            lang,
-            name,
-            kind,
-            container,
-            signature,
-            params,
-            scope,
-            confidence,
-            is_local,
-            internal_linkage,
-        ),
-        None => (
-            raw.to_string(),
-            String::new(),
-            raw.to_string(),
-            "external".to_string(),
-            None,
-            None,
-            None,
-            None,
-            "heuristic".to_string(),
-            0,
-            0,
-        ),
-    };
+    if let Some(existing) = existing {
+        if scip_metadata_conflict(existing.view(), incoming.view()) {
+            return Ok(CanonicalEndpoint::Conflict);
+        }
+        if existing.kind == "external" && incoming.kind != "external" {
+            tx.execute(
+                "UPDATE symbols SET raw_symbol=?1, lang=?2, name=?3, kind=?4, container=?5,
+                        signature=?6, params=?7, scope=?8, origin=?9, confidence=?10,
+                        is_local=?11, internal_linkage=?12
+                 WHERE id=?13",
+                params![
+                    incoming.raw_symbol,
+                    incoming.lang,
+                    incoming.name,
+                    incoming.kind,
+                    incoming.container,
+                    incoming.signature,
+                    incoming.params,
+                    incoming.scope,
+                    origin,
+                    incoming.confidence,
+                    incoming.is_local,
+                    incoming.internal_linkage,
+                    existing.id
+                ],
+            )?;
+        }
+        return Ok(CanonicalEndpoint::Resolved(existing.id));
+    }
     tx.execute(
         "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
                              signature,params,scope,origin,confidence,is_local,internal_linkage)
          VALUES('scip',?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
         params![
             key,
-            raw_symbol,
-            lang,
-            name,
-            kind,
-            container,
-            signature,
-            params,
-            scope,
+            incoming.raw_symbol,
+            incoming.lang,
+            incoming.name,
+            incoming.kind,
+            incoming.container,
+            incoming.signature,
+            incoming.params,
+            incoming.scope,
             origin,
-            confidence,
-            is_local,
-            internal_linkage
+            incoming.confidence,
+            incoming.is_local,
+            incoming.internal_linkage
         ],
     )?;
-    Ok(tx.last_insert_rowid())
+    Ok(CanonicalEndpoint::Resolved(tx.last_insert_rowid()))
 }
 
 fn map_relationship_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScipRelationshipRow> {
@@ -643,7 +807,6 @@ impl Store {
              PRAGMA temp_store=MEMORY;",
         )?;
         conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(RELATIONSHIP_SCHEMA)?;
         Ok(Self {
             conn,
             db_path: path.to_path_buf(),
@@ -677,9 +840,9 @@ impl Store {
              PRAGMA busy_timeout=5000;
              PRAGMA temp_store=MEMORY;",
         )?;
-        // Staged imports may copy a parent generation created before the
-        // relationship table existed; create it in the copied snapshot only.
-        conn.execute_batch(RELATIONSHIP_SCHEMA)?;
+        // No schema patching here: format-22 databases already carry the
+        // symbol_relationships constraints. Callers must reject older formats
+        // explicitly instead of silently inheriting a table without UNIQUE.
         Ok(Self {
             conn,
             db_path: path.to_path_buf(),
@@ -1106,6 +1269,7 @@ impl Store {
                     MAX(CASE WHEN l.role='declaration' THEN 1 ELSE 0 END),
                     MAX(CASE WHEN l.role='definition' THEN 1 ELSE 0 END)
              FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id
+             WHERE s.scheme='l1'
              GROUP BY s.id, l.file_id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1143,6 +1307,111 @@ impl Store {
             for (decl, def) in merges {
                 if decl != def {
                     ins.execute(params![decl, def])?;
+                }
+            }
+        }
+        // Remap relationship endpoints BEFORE deleting declaration symbols:
+        // symbol_relationships cascades on symbol deletion, so leaving a
+        // merged endpoint in place would silently drop raw edges. Rows are
+        // reinserted with ON CONFLICT to keep the unique edge deterministic.
+        {
+            let mut plan: HashMap<i64, i64> = HashMap::new();
+            {
+                let mut stmt = tx.prepare("SELECT decl, def FROM merge_plan")?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+                for row in rows {
+                    let (decl, def) = row?;
+                    plan.insert(decl, def);
+                }
+            }
+            struct RelationshipToRemap {
+                id: i64,
+                origin: String,
+                source_symbol_id: i64,
+                target_symbol_id: i64,
+                source_raw_symbol: String,
+                target_raw_symbol: String,
+                source_file_id: i64,
+                is_reference: i64,
+                is_implementation: i64,
+                is_type_definition: i64,
+                is_definition: i64,
+            }
+            let mut rows = Vec::new();
+            if !plan.is_empty() {
+                let mut stmt = tx.prepare(
+                    "SELECT id, origin, source_symbol_id, target_symbol_id,
+                            source_raw_symbol, target_raw_symbol, source_file_id,
+                            is_reference, is_implementation, is_type_definition, is_definition
+                     FROM symbol_relationships
+                     WHERE source_symbol_id IN (SELECT decl FROM merge_plan)
+                        OR target_symbol_id IN (SELECT decl FROM merge_plan)
+                     ORDER BY id",
+                )?;
+                let mapped = stmt.query_map([], |r| {
+                    Ok(RelationshipToRemap {
+                        id: r.get(0)?,
+                        origin: r.get(1)?,
+                        source_symbol_id: r.get(2)?,
+                        target_symbol_id: r.get(3)?,
+                        source_raw_symbol: r.get(4)?,
+                        target_raw_symbol: r.get(5)?,
+                        source_file_id: r.get(6)?,
+                        is_reference: r.get(7)?,
+                        is_implementation: r.get(8)?,
+                        is_type_definition: r.get(9)?,
+                        is_definition: r.get(10)?,
+                    })
+                })?;
+                for row in mapped {
+                    rows.push(row?);
+                }
+            }
+            if !rows.is_empty() {
+                {
+                    let mut del = tx.prepare("DELETE FROM symbol_relationships WHERE id=?1")?;
+                    for row in &rows {
+                        del.execute(params![row.id])?;
+                    }
+                }
+                let mut ins = tx.prepare(
+                    "INSERT INTO symbol_relationships(
+                       origin, source_symbol_id, target_symbol_id,
+                       source_raw_symbol, target_raw_symbol, source_file_id,
+                       is_reference, is_implementation, is_type_definition, is_definition)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                     ON CONFLICT(origin, source_raw_symbol, target_raw_symbol,
+                                 is_reference, is_implementation, is_type_definition, is_definition)
+                     DO UPDATE SET
+                       source_symbol_id = CASE WHEN excluded.source_file_id < symbol_relationships.source_file_id
+                                               THEN excluded.source_symbol_id ELSE symbol_relationships.source_symbol_id END,
+                       target_symbol_id = CASE WHEN excluded.source_file_id < symbol_relationships.source_file_id
+                                               THEN excluded.target_symbol_id ELSE symbol_relationships.target_symbol_id END,
+                       source_file_id = CASE WHEN excluded.source_file_id < symbol_relationships.source_file_id
+                                             THEN excluded.source_file_id ELSE symbol_relationships.source_file_id END",
+                )?;
+                for row in rows {
+                    let new_source = plan
+                        .get(&row.source_symbol_id)
+                        .copied()
+                        .unwrap_or(row.source_symbol_id);
+                    let new_target = plan
+                        .get(&row.target_symbol_id)
+                        .copied()
+                        .unwrap_or(row.target_symbol_id);
+                    ins.execute(params![
+                        row.origin,
+                        new_source,
+                        new_target,
+                        row.source_raw_symbol,
+                        row.target_raw_symbol,
+                        row.source_file_id,
+                        row.is_reference,
+                        row.is_implementation,
+                        row.is_type_definition,
+                        row.is_definition
+                    ])?;
                 }
             }
         }
@@ -1241,6 +1510,8 @@ impl Store {
                              THEN excluded.kind ELSE symbols.kind END,
                    container=CASE WHEN symbols.kind='external' AND excluded.kind!='external'
                                   THEN excluded.container ELSE symbols.container END,
+                   origin=CASE WHEN symbols.kind='external' AND excluded.kind!='external'
+                               THEN excluded.origin ELSE symbols.origin END,
                    confidence=CASE WHEN symbols.confidence='exact' OR excluded.confidence='exact'
                                    THEN 'exact' ELSE 'heuristic' END",
             )?;
@@ -1251,7 +1522,9 @@ impl Store {
             )?;
             for s in &facts.symbols {
                 // Shared symbol metadata must not silently last-wins across
-                // origins: refuse a conflicting descriptor instead.
+                // origins: refuse a conflicting descriptor instead. A
+                // metadata-only placeholder may materialize into a real
+                // descriptor and takes that descriptor's origin.
                 if let Some((raw, name, kind, container)) = meta
                     .query_row(params![s.key], |r| {
                         Ok((
@@ -1263,19 +1536,20 @@ impl Store {
                     })
                     .optional()?
                 {
-                    // A metadata-only placeholder may materialize into a real
-                    // descriptor. A real descriptor always wins over a later
-                    // placeholder; two real descriptors still conflict.
-                    let existing_placeholder = kind == "external";
-                    let incoming_placeholder = s.kind == "external";
-                    let conflict = !existing_placeholder
-                        && !incoming_placeholder
-                        && (raw.as_deref() != Some(s.raw_symbol.as_str())
-                            || name != s.name
-                            || kind != s.kind
-                            || container != s.container);
+                    let existing = ScipMetadataView {
+                        raw_symbol: raw.as_deref(),
+                        name: &name,
+                        kind: &kind,
+                        container: container.as_deref(),
+                    };
+                    let incoming = ScipMetadataView {
+                        raw_symbol: Some(s.raw_symbol.as_str()),
+                        name: &s.name,
+                        kind: &s.kind,
+                        container: s.container.as_deref(),
+                    };
                     anyhow::ensure!(
-                        !conflict,
+                        !scip_metadata_conflict(existing, incoming),
                         "SCIP symbol metadata conflict for {} (origin {origin}); \
                          shared symbols cannot silently overwrite another origin",
                         s.key
@@ -1371,12 +1645,25 @@ impl Store {
         // spellings and all four flags. Endpoints without a local location
         // still get a stable external symbol placeholder and keep the edge.
         if !facts.relationships.is_empty() {
+            // Unique edge key: (origin, source_raw, target_raw, four flags).
+            // Duplicate reports from two documents keep one row; provenance
+            // is deterministic minimum source_file_id, with endpoints taken
+            // from that same source document row.
             let mut ins = tx.prepare(
                 "INSERT INTO symbol_relationships(
                    origin, source_symbol_id, target_symbol_id,
                    source_raw_symbol, target_raw_symbol, source_file_id,
                    is_reference, is_implementation, is_type_definition, is_definition)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                 ON CONFLICT(origin, source_raw_symbol, target_raw_symbol,
+                             is_reference, is_implementation, is_type_definition, is_definition)
+                 DO UPDATE SET
+                   source_symbol_id = CASE WHEN excluded.source_file_id < symbol_relationships.source_file_id
+                                           THEN excluded.source_symbol_id ELSE symbol_relationships.source_symbol_id END,
+                   target_symbol_id = CASE WHEN excluded.source_file_id < symbol_relationships.source_file_id
+                                           THEN excluded.target_symbol_id ELSE symbol_relationships.target_symbol_id END,
+                   source_file_id = CASE WHEN excluded.source_file_id < symbol_relationships.source_file_id
+                                         THEN excluded.source_file_id ELSE symbol_relationships.source_file_id END",
             )?;
             for rel in &facts.relationships {
                 // Endpoints without an occurrence/descriptor must use the
@@ -1461,13 +1748,18 @@ impl Store {
             source_raw: String,
             target_raw: String,
             path: Option<String>,
+            is_reference: i64,
+            is_implementation: i64,
+            is_type_definition: i64,
+            is_definition: i64,
         }
         let tx = self.conn.transaction()?;
         let mut rows: Vec<RelationshipRow> = Vec::new();
         {
             let mut stmt = tx.prepare(
                 "SELECT r.id, r.origin, r.source_symbol_id, r.target_symbol_id,
-                        r.source_raw_symbol, r.target_raw_symbol, f.path
+                        r.source_raw_symbol, r.target_raw_symbol, f.path,
+                        r.is_reference, r.is_implementation, r.is_type_definition, r.is_definition
                  FROM symbol_relationships r
                  LEFT JOIN files f ON f.id=r.source_file_id
                  ORDER BY r.id",
@@ -1481,6 +1773,10 @@ impl Store {
                     source_raw: r.get(4)?,
                     target_raw: r.get(5)?,
                     path: r.get(6)?,
+                    is_reference: r.get(7)?,
+                    is_implementation: r.get(8)?,
+                    is_type_definition: r.get(9)?,
+                    is_definition: r.get(10)?,
                 })
             })?;
             for row in mapped {
@@ -1488,6 +1784,7 @@ impl Store {
             }
         }
         let mut repaired = 0usize;
+        let mut issues = RelationshipIssues::default();
         for RelationshipRow {
             id,
             origin,
@@ -1496,34 +1793,102 @@ impl Store {
             source_raw,
             target_raw,
             path,
+            is_reference,
+            is_implementation,
+            is_type_definition,
+            is_definition,
         } in rows
         {
             let Some(path) = path else {
-                anyhow::bail!(
-                    "cannot canonicalize SCIP relationship {id} (origin {origin}): missing source document; rebuild the index or re-import each affected origin"
-                );
+                issues.record(&origin, id, "missing_source_document");
+                continue;
             };
             let source_key = xref_scip::symbol_key_scoped(&source_raw, &path, &origin);
             let target_key = xref_scip::symbol_key_scoped(&target_raw, &path, &origin);
-            let source_id =
-                canonical_endpoint_symbol_id(&tx, &source_key, &source_raw, &origin, source_old)?;
-            let target_id =
-                canonical_endpoint_symbol_id(&tx, &target_key, &target_raw, &origin, target_old)?;
+            let source_id = match canonical_endpoint_symbol_id(
+                &tx,
+                &source_key,
+                &source_raw,
+                &origin,
+                source_old,
+            )? {
+                CanonicalEndpoint::Resolved(id) => id,
+                CanonicalEndpoint::Conflict => {
+                    issues.record(&origin, id, "endpoint_metadata_conflict");
+                    continue;
+                }
+            };
+            let target_id = match canonical_endpoint_symbol_id(
+                &tx,
+                &target_key,
+                &target_raw,
+                &origin,
+                target_old,
+            )? {
+                CanonicalEndpoint::Resolved(id) => id,
+                CanonicalEndpoint::Conflict => {
+                    issues.record(&origin, id, "endpoint_metadata_conflict");
+                    continue;
+                }
+            };
             if source_id != source_old || target_id != target_old {
-                tx.execute(
-                    "UPDATE symbol_relationships SET source_symbol_id=?1, target_symbol_id=?2
-                     WHERE id=?3",
-                    params![source_id, target_id, id],
-                )?;
+                let duplicate: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM symbol_relationships
+                         WHERE origin=?1 AND source_raw_symbol=?2 AND target_raw_symbol=?3
+                           AND is_reference=?4 AND is_implementation=?5
+                           AND is_type_definition=?6 AND is_definition=?7 AND id<>?8
+                         LIMIT 1",
+                        params![
+                            origin,
+                            source_raw,
+                            target_raw,
+                            is_reference,
+                            is_implementation,
+                            is_type_definition,
+                            is_definition,
+                            id
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if duplicate.is_some() {
+                    tx.execute("DELETE FROM symbol_relationships WHERE id=?1", params![id])?;
+                } else {
+                    tx.execute(
+                        "UPDATE symbol_relationships SET source_symbol_id=?1, target_symbol_id=?2
+                         WHERE id=?3",
+                        params![source_id, target_id, id],
+                    )?;
+                }
                 repaired += 1;
             }
         }
+        issues.fail_if_any(
+            "cannot canonicalize SCIP relationships (rebuild the index or re-import each affected origin)",
+        )?;
         tx.commit()?;
         Ok(repaired)
     }
 
     /// Insert (or keep) an external symbol placeholder: no local location.
+    /// Validates raw-symbol metadata against an existing SCIP identity and
+    /// never overwrites a real descriptor's origin or metadata.
     pub fn upsert_external_symbol(&mut self, origin: &str, raw_symbol: &str) -> Result<i64> {
+        if let Some(existing) = query_scip_symbol(&self.conn, raw_symbol)? {
+            let incoming = ScipMetadataView {
+                raw_symbol: Some(raw_symbol),
+                name: raw_symbol,
+                kind: "external",
+                container: None,
+            };
+            anyhow::ensure!(
+                !scip_metadata_conflict(existing.view(), incoming),
+                "SCIP symbol metadata conflict for {raw_symbol} (origin {origin}); \
+                 external symbol conflicts with existing symbol metadata"
+            );
+            return Ok(existing.id);
+        }
         self.upsert_symbol(
             "scip",
             raw_symbol,

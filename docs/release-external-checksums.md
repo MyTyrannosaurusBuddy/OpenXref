@@ -1,5 +1,20 @@
 # Release dry-run 外部 SHA-256 清单（#46 切片）
 
+## 威胁模型：这道门禁证明什么、不证明什么
+
+本仓库的 provenance 门禁（`build.rs` / `package.sh` / `verify-archive.sh` /
+`verify-manifest.py` / cloud `write-manifest.sh`）范围严格限定为：
+
+| 这道门禁**证明** | 这道门禁**不证明** |
+|---|---|
+| 产物来自构建机外部验证过的 clean git checkout 的 HEAD（dirty 包含 untracked；`GITHUB_SHA` 必须等于 checkout HEAD） | 可复现构建（未固定工具链/环境/系统库的字节等价或 build-info 不可伪造） |
+| binary 自报的 commit/dirty 与外部 git 证据一致且 dirty=false | 构建机未被攻破、编译器/链接器/依赖链未被污染 |
+| 归档成员、内部 SHA256SUMS、RELEASE-INFO identity（version/platform/build_sha/index_format/binary hash）相互绑定，verify-archive 强制 identity，verify-manifest 不跟随符号链接 | 能覆盖 `target/.../release/xref` 并伪造匹配自报的本地攻击者 |
+| 部署 manifest 的 source 证据满足外部 clean + binary/live 一致，source 字段来源可复核 | 源码语义正确性、外部代码签名/attestation、供应链 SBOM 或第三方包仓可信度 |
+
+需要更强保证时必须另立隔离构建、可复现环境或签名/attestation 工作项；不要把
+本门禁当作“源码真实性证明”。
+
 对象：现有 `deploy/release/package.sh` 生成的按平台归档
 `openxref-<version>-<platform>.tar.gz` 的外部校验清单与可复跑校验。已有归档
 内部 `SHA256SUMS`/成员预检/安装 smoke 不返工；本切片不打 tag、不发布 GitHub
@@ -41,7 +56,7 @@ Release、不做签名服务或外部包仓。
     "platform": "linux",
     "build_sha": "5c5e5b085e4b8ab03a75c86ed5bf8d4b43c1928c",
     "build_version": "0.1.0",
-    "index_format": 21,
+    "index_format": 22,
     "binary": "xref",
     "binary_sha256": "34d3581b...",
     "dirty": false

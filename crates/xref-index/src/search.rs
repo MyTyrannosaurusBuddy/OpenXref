@@ -388,6 +388,7 @@ pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<Snapsho
             crate::pipeline::INDEX_FORMAT
         );
     }
+    crate::store::verify_relationship_schema(store.conn())?;
     let metas = store.all_files()?;
     let doc_to_file: HashMap<u32, i64> = metas.iter().map(|f| (f.doc_id, f.id)).collect();
     let files: HashMap<i64, FileMeta> = metas.into_iter().map(|f| (f.id, f)).collect();

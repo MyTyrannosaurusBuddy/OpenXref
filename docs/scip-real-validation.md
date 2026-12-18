@@ -399,9 +399,64 @@ import A（strict + 正确 manifest）后，A/B local endpoint 立即各自 cano
 manifest 失败时 CURRENT 不变且仍是旧 shape；随后逐 origin 重导 B 仍保持 A/B
 canonical；每一步旧 generation SQLite blake3 不变，重新打开旧代仍是旧 shape。
 
+### 格式 22 关系约束、合并保留与端点冲突 fail closed（#41 后续）
+
+`INDEX_FORMAT` 从 21 升到 22。`symbol_relationships` DDL 移入主 `SCHEMA` 并内建：
+
+- `UNIQUE(origin, source_raw_symbol, target_raw_symbol, is_reference,
+  is_implementation, is_type_definition, is_definition)`；同一 origin 下两文档
+  报告同 raw 端点/四 flags 只存一行，`source_file_id` 采用**最小 source_file_id**
+  的确定性 provenance 策略（端点 id 同取该行），不再依赖插入顺序。
+- `source_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE`；
+  不再产生 NULL 行，文档删除随边级联删除，re-import/继承后 `source_file_id IS NULL`
+  计数为 0。
+- `Store::open_rw` 不再为旧父库补表/补约束；loader、`gc-plan` 与 `import-scip`
+  对 format 21 明确报 `unsupported/incompatible index format 21 (expected 22);
+  rebuild with xref index`。`import-scip` 在复制前检查 manifest format、复制后
+  检查 SQLite meta format；`xref index` 对 format 21 父代按全量重建发布 22 代，
+  旧代目录字节不变。
+
+关系端点/合并/冲突：
+
+- `merge_symbols_batch` 在删除被合并 symbol 前读取受影响的 `symbol_relationships`
+  行并按 merge plan 重映射 `source_symbol_id`/`target_symbol_id`，再按唯一键确定性
+  重插；不依赖 `ON DELETE CASCADE`，合并前后关系边数不变、端点 id 正确。
+- descriptor、关系端点 `ensure_relationship_endpoint`、`canonical_endpoint_symbol_id`
+  与 canonicalization 共用同一元数据冲突规则（placeholder 可被真实 descriptor
+  物化；真实元数据/raw symbol 冲突 fail closed），真实 descriptor 物化 placeholder
+  时同步更新符号行 `origin` 为真实 descriptor 的 origin。
+- `symbol_file_roles()` 增加 `WHERE s.scheme='l1'`；SCIP ForwardDefinition 落入
+  SCIP declaration 后不会进入 L1 声明/定义合并规划，L1 定义与 SCIP 符号保持独立，
+  关系边保持。
+- canonicalization / build inheritance 失败统一 fail closed 并报告受影响边数与
+  最多 8 条有界样本（`origin`、`relationship_id`、`reason`）；`import_scip` 的
+  `canonicalize_relationship_endpoints` 修复计数不再丢弃，写入 report 字段与
+  manifest `import.relationship_endpoints_repaired`；build 继承把旧端点 key
+  不在 canonical key 上的边数记入 `import.relationship_endpoints_repaired`。
+- `import_scip` 在创建 staging generation 目录后任何失败（strict manifest
+  失败、canonicalization 失败、publish 检查失败等）都删除 staging 目录与自建的
+  `CURRENT.tmp`；CURRENT 和旧 generation 保持不变。
+
+`crates/xref-index/tests/scip_relationships.rs` 新增回归（该文件 14/14）：
+`duplicate_relationship_edges_across_documents_store_one_row_with_min_source_file`
+覆盖唯一/最小 source file/NOT NULL/继承/清空；
+`merge_symbols_batch_remaps_relationship_endpoints_without_losing_edges` 锁住合并
+前后边数与端点 ID；`relationship_endpoint_materialization_updates_origin_and_conflicts_fail_closed`
+覆盖 placeholder 物化 origin 与关系端点冲突；`symbol_file_roles_excludes_scip_forward_definitions_and_keeps_edges`
+覆盖 ForwardDefinition 不合并与边保持；
+`format_22_constraints_and_old_format_is_rejected_by_loader_gc_import_and_rebuilt`
+覆盖 DDL 约束、format 21 拒绝与全量重建；
+`canonicalization_failure_reports_counts_bounded_samples_and_cleans_import_staging`
+覆盖 12 边样本上限 8、partial import 清理与 canonicalization 失败清理；
+`build_inheritance_fails_closed_on_missing_relationship_source_document` 与
+`canonicalization_metadata_conflict_fails_closed_and_materializes_origin` 覆盖
+build/import 缺 source document、元数据冲突摘要；既有 direct-import legacy 测试
+同时断言 `relationship_endpoints_repaired` 为 1→0、无静默丢弃。
+
 未覆盖：generated/external symbols 的完整 producer 语义、多 build context；
 本切片仍不提供图查询/HTTP/UI，不宣称支持 calls/动态分派、全部
-override/interface 方向惯例或全量 producer。
+override/interface 方向惯例或全量 producer。跨文档同 raw `local N` 边在唯一键下
+折叠为最小 source file 的一行属于已声明存储语义；尚未实现多文件 provenance 表。
 
 ## 真实 scip-java Kotlin 验证（2026-12-16）
 

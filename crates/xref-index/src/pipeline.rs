@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use memmap2::Mmap;
 use rayon::prelude::*;
+use rusqlite::OptionalExtension;
 use xref_core::Language;
 use xref_parse::{parse_file, ParsedFile, ParsedSymbol};
 use xref_search::TrigramIndex;
@@ -21,7 +22,10 @@ use xref_search::TrigramIndex;
 use crate::docids::DocIdAllocator;
 use crate::facts::{FactsCache, FactsStats};
 use crate::resolver::{self, ResolveReport};
-use crate::store::{FileInsert, Store};
+use crate::store::{
+    query_scip_symbol, query_scip_symbol_by_id, scip_metadata_conflict, FileInsert,
+    RelationshipIssues, ScipSymbolMetaRow, Store,
+};
 
 /// Optional stage timing: set XREF_TIMING=1 to print per-stage durations and
 /// the process working set (real RSS, not a sample of a separate process).
@@ -47,7 +51,9 @@ macro_rules! mark {
 }
 
 /// Bump when the on-disk layout changes; old generations must be rebuilt.
-pub const INDEX_FORMAT: u32 = 21;
+/// Format 22 embeds symbol_relationships UNIQUE + NOT NULL constraints and
+/// requires relationship endpoints to carry source documents.
+pub const INDEX_FORMAT: u32 = 22;
 
 fn build_info_json() -> serde_json::Value {
     let b = crate::build_info();
@@ -323,7 +329,7 @@ struct ParentState {
     extractor_version: Option<u64>,
     facts_schema_version: Option<u64>,
     /// False for a same-format generation produced before occurrence
-    /// postings were materialized (format 21 keys without the marker).
+    /// postings were materialized (pre-postings format keys without the marker).
     /// Such a parent is not a no-op: one unchanged rebuild must materialize
     /// the postings before unchanged builds can fast-path again.
     postings_materialized: bool,
@@ -1696,19 +1702,30 @@ fn inherit_l2(
     // document drops its old edges just like its refs/locations. External
     // endpoints have no local locations and remain valid constraints-free
     // endpoints.
-    type ParentRelationship = (
-        String, // origin
-        i64,    // source_symbol_id
-        i64,    // target_symbol_id
-        String, // source_raw_symbol
-        String, // target_raw_symbol
-        i64,    // source_file_id
-        bool,   // is_reference
-        bool,   // is_implementation
-        bool,   // is_type_definition
-        bool,   // is_definition
-    );
+    #[derive(Clone)]
+    struct ParentRelationship {
+        id: i64,
+        origin: String,
+        source_symbol_id: i64,
+        target_symbol_id: i64,
+        source_raw_symbol: String,
+        target_raw_symbol: String,
+        source_file_id: i64,
+        is_reference: bool,
+        is_implementation: bool,
+        is_type_definition: bool,
+        is_definition: bool,
+    }
     let mut parent_relationships: Vec<ParentRelationship> = Vec::new();
+    let mut parent_symbol_keys: HashMap<i64, String> = HashMap::new();
+    {
+        let mut stmt = parent_db.prepare("SELECT id, key FROM symbols WHERE scheme='scip'")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, key) = row?;
+            parent_symbol_keys.insert(id, key);
+        }
+    }
     // Relationship endpoints participate in the same location-inheritance
     // fixed point as ref targets, but are kept separate from `doc_targets` so
     // relationship-only placeholders are rebuilt by canonical key instead of
@@ -1719,46 +1736,83 @@ fn inherit_l2(
         [],
         |r| r.get::<_, i64>(0),
     )? != 0;
-    if has_relationship_table {
+    anyhow::ensure!(
+        has_relationship_table,
+        "parent generation '{}' has no symbol_relationships table; rebuild with `xref index`",
+        parent.generation
+    );
+    {
         let mut stmt = parent_db.prepare(
-            "SELECT origin, source_symbol_id, target_symbol_id,
+            "SELECT id, origin, source_symbol_id, target_symbol_id,
                     source_raw_symbol, target_raw_symbol, source_file_id,
                     is_reference, is_implementation, is_type_definition, is_definition
-             FROM symbol_relationships",
+             FROM symbol_relationships ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
+                r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, i64>(6)? != 0,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<i64>>(6)?,
                 r.get::<_, i64>(7)? != 0,
                 r.get::<_, i64>(8)? != 0,
                 r.get::<_, i64>(9)? != 0,
+                r.get::<_, i64>(10)? != 0,
             ))
         })?;
+        let mut relationship_issues = RelationshipIssues::default();
         for row in rows {
-            let row = row?;
-            let Some(old_file) = row.5 else {
+            let (
+                id,
+                origin,
+                source_symbol_id,
+                target_symbol_id,
+                source_raw_symbol,
+                target_raw_symbol,
+                source_file_id,
+                is_reference,
+                is_implementation,
+                is_type_definition,
+                is_definition,
+            ) = row?;
+            let Some(old_file) = source_file_id else {
+                relationship_issues.record(&origin, id, "missing_source_document");
                 continue;
             };
-            if inherited.contains_key(&(old_file, row.0.clone())) {
+            if !parent_paths.contains_key(&old_file) {
+                relationship_issues.record(&origin, id, "missing_source_document");
+                continue;
+            }
+            if inherited.contains_key(&(old_file, origin.clone())) {
                 relation_targets
-                    .entry((old_file, row.0.clone()))
+                    .entry((old_file, origin.clone()))
                     .or_default()
-                    .insert(row.1);
+                    .insert(source_symbol_id);
                 relation_targets
-                    .entry((old_file, row.0.clone()))
+                    .entry((old_file, origin.clone()))
                     .or_default()
-                    .insert(row.2);
-                parent_relationships.push((
-                    row.0, row.1, row.2, row.3, row.4, old_file, row.6, row.7, row.8, row.9,
-                ));
+                    .insert(target_symbol_id);
+                parent_relationships.push(ParentRelationship {
+                    id,
+                    origin,
+                    source_symbol_id,
+                    target_symbol_id,
+                    source_raw_symbol,
+                    target_raw_symbol,
+                    source_file_id: old_file,
+                    is_reference,
+                    is_implementation,
+                    is_type_definition,
+                    is_definition,
+                });
             }
         }
+        relationship_issues.fail_if_any(
+            "cannot inherit SCIP relationships (rebuild with `xref index` or re-import each affected origin)",
+        )?;
     }
 
     // Fixed point per (file, origin): only locations from the same origin
@@ -1798,7 +1852,7 @@ fn inherit_l2(
     }
     let inherited_relationships: Vec<&ParentRelationship> = parent_relationships
         .iter()
-        .filter(|rel| inherited.contains_key(&(rel.5, rel.0.clone())))
+        .filter(|rel| inherited.contains_key(&(rel.source_file_id, rel.origin.clone())))
         .collect();
 
     // Canonical endpoint keys rebuilt from each relationship's own
@@ -1810,23 +1864,41 @@ fn inherit_l2(
         raw: String,
         origin: String,
         fallback_old_id: i64,
+        relationship_id: i64,
     }
     let mut canonical_endpoints: HashMap<String, CanonicalEndpoint> = HashMap::new();
+    let mut relationship_endpoints_repaired = 0usize;
+    let mut canonical_issues = RelationshipIssues::default();
     for rel in &inherited_relationships {
-        let Some(doc_path) = parent_paths.get(&rel.5) else {
+        let Some(doc_path) = parent_paths.get(&rel.source_file_id) else {
+            canonical_issues.record(&rel.origin, rel.id, "missing_source_document");
             continue;
         };
-        for (raw, old_id) in [(&rel.3, rel.1), (&rel.4, rel.2)] {
-            let key = xref_scip::symbol_key_scoped(raw, doc_path, &rel.0);
+        let mut changed = false;
+        for (raw, old_id) in [
+            (&rel.source_raw_symbol, rel.source_symbol_id),
+            (&rel.target_raw_symbol, rel.target_symbol_id),
+        ] {
+            let key = xref_scip::symbol_key_scoped(raw, doc_path, &rel.origin);
+            if parent_symbol_keys.get(&old_id).map(String::as_str) != Some(key.as_str()) {
+                changed = true;
+            }
             canonical_endpoints
                 .entry(key)
                 .or_insert_with(|| CanonicalEndpoint {
                     raw: raw.clone(),
-                    origin: rel.0.clone(),
+                    origin: rel.origin.clone(),
                     fallback_old_id: old_id,
+                    relationship_id: rel.id,
                 });
         }
+        if changed {
+            relationship_endpoints_repaired += 1;
+        }
     }
+    canonical_issues.fail_if_any(
+        "cannot inherit SCIP relationships (rebuild with `xref index` or re-import each affected origin)",
+    )?;
     let canonical_keys: HashSet<&str> = canonical_endpoints.keys().map(String::as_str).collect();
 
     // Documents are counted once; contexts separately.
@@ -1930,53 +2002,88 @@ fn inherit_l2(
     // 1b. Ensure every canonical relationship endpoint exists in the new
     // snapshot. Missing canonical symbols are materialized per origin/document
     // (preserving any parent endpoint descriptor metadata when available).
-    for (key, endpoint) in &canonical_endpoints {
-        if tx
-            .query_row(
-                "SELECT 1 FROM symbols WHERE scheme='scip' AND key=?1",
-                rusqlite::params![key],
-                |_| Ok(()),
-            )
-            .is_ok()
-        {
-            continue;
+    // Conflicting metadata fails closed with total + bounded origin/id samples.
+    {
+        let mut endpoint_issues = RelationshipIssues::default();
+        let mut keys: Vec<&String> = canonical_endpoints.keys().collect();
+        keys.sort();
+        for key in keys {
+            let endpoint = &canonical_endpoints[key];
+            let fallback = query_scip_symbol_by_id(&parent_db, endpoint.fallback_old_id)?;
+            let mut incoming = fallback.unwrap_or_else(|| ScipSymbolMetaRow {
+                id: 0,
+                raw_symbol: Some(endpoint.raw.clone()),
+                lang: String::new(),
+                name: endpoint.raw.clone(),
+                kind: "external".to_string(),
+                container: None,
+                signature: None,
+                params: None,
+                scope: None,
+                confidence: "heuristic".to_string(),
+                is_local: 0,
+                internal_linkage: 0,
+            });
+            if incoming.raw_symbol.is_none() {
+                incoming.raw_symbol = Some(endpoint.raw.clone());
+            }
+            if let Some(existing) = query_scip_symbol(&tx, key)? {
+                if scip_metadata_conflict(existing.view(), incoming.view()) {
+                    endpoint_issues.record(
+                        &endpoint.origin,
+                        endpoint.relationship_id,
+                        "endpoint_metadata_conflict",
+                    );
+                    continue;
+                }
+                if existing.kind == "external" && incoming.kind != "external" {
+                    tx.execute(
+                        "UPDATE symbols SET raw_symbol=?1, lang=?2, name=?3, kind=?4, container=?5,
+                                signature=?6, params=?7, scope=?8, origin=?9, confidence=?10,
+                                is_local=?11, internal_linkage=?12
+                         WHERE id=?13",
+                        rusqlite::params![
+                            incoming.raw_symbol,
+                            incoming.lang,
+                            incoming.name,
+                            incoming.kind,
+                            incoming.container,
+                            incoming.signature,
+                            incoming.params,
+                            incoming.scope,
+                            endpoint.origin,
+                            "heuristic",
+                            incoming.is_local,
+                            incoming.internal_linkage,
+                            existing.id
+                        ],
+                    )?;
+                }
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
+                                     signature,params,scope,origin,confidence,is_local,internal_linkage)
+                 VALUES('scip',?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                rusqlite::params![
+                    key,
+                    incoming.raw_symbol,
+                    incoming.lang,
+                    incoming.name,
+                    incoming.kind,
+                    incoming.container,
+                    incoming.signature,
+                    incoming.params,
+                    incoming.scope,
+                    endpoint.origin,
+                    "heuristic",
+                    incoming.is_local,
+                    incoming.internal_linkage
+                ],
+            )?;
         }
-        let metadata = parent_db
-            .query_row(
-                "SELECT raw_symbol, lang, name, kind, container FROM symbols WHERE id=?1",
-                rusqlite::params![endpoint.fallback_old_id],
-                |r| {
-                    Ok((
-                        r.get::<_, Option<String>>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                },
-            )
-            .ok();
-        let (raw, lang, name, kind, container) = match metadata {
-            Some((raw, lang, name, kind, container)) => (
-                raw.unwrap_or_else(|| endpoint.raw.clone()),
-                lang,
-                name,
-                kind,
-                container,
-            ),
-            None => (
-                endpoint.raw.clone(),
-                String::new(),
-                endpoint.raw.clone(),
-                "external".to_string(),
-                None,
-            ),
-        };
-        tx.execute(
-            "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
-                                 origin,confidence,is_local,internal_linkage)
-             VALUES('scip',?1,?2,?3,?4,?5,?6,?7,'heuristic',0,0)",
-            rusqlite::params![key, raw, lang, name, kind, container, endpoint.origin],
+        endpoint_issues.fail_if_any(
+            "cannot inherit SCIP relationships (rebuild with `xref index` or re-import each affected origin)",
         )?;
     }
 
@@ -2182,60 +2289,107 @@ fn inherit_l2(
 
     // 5. Raw SCIP relationship rows for inherited source documents, resolving
     // both endpoints by their canonical origin+document+raw keys in the new
-    // snapshot. No edge is inferred beyond what the parent stored.
-    for rel in &inherited_relationships {
-        let old_file = rel.5;
-        let Some(new_file) = inherited.get(&(old_file, rel.0.clone())) else {
-            continue;
-        };
-        let Some(doc_path) = parent_paths.get(&old_file) else {
-            continue;
-        };
-        let source_key = xref_scip::symbol_key_scoped(&rel.3, doc_path, &rel.0);
-        let target_key = xref_scip::symbol_key_scoped(&rel.4, doc_path, &rel.0);
-        let new_source: i64 = tx
-            .query_row(
-                "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
-                rusqlite::params![source_key],
-                |r| r.get(0),
-            )
-            .with_context(|| {
-                format!(
-                    "parent SCIP relationship source endpoint is not mappable: {}",
-                    rel.3
+    // snapshot. No edge is inferred beyond what the parent stored. Missing
+    // source documents / unmappable endpoints fail closed with affected count
+    // and bounded origin/id samples instead of silently dropping rows.
+    {
+        struct InheritedEdge {
+            origin: String,
+            new_file: i64,
+            new_source: i64,
+            new_target: i64,
+            source_raw: String,
+            target_raw: String,
+            is_reference: i64,
+            is_implementation: i64,
+            is_type_definition: i64,
+            is_definition: i64,
+        }
+        let mut relationship_issues = RelationshipIssues::default();
+        let mut edges = Vec::new();
+        for rel in &inherited_relationships {
+            let Some(new_file) = inherited.get(&(rel.source_file_id, rel.origin.clone())) else {
+                relationship_issues.record(&rel.origin, rel.id, "missing_source_document");
+                continue;
+            };
+            let Some(doc_path) = parent_paths.get(&rel.source_file_id) else {
+                relationship_issues.record(&rel.origin, rel.id, "missing_source_document");
+                continue;
+            };
+            let source_key =
+                xref_scip::symbol_key_scoped(&rel.source_raw_symbol, doc_path, &rel.origin);
+            let target_key =
+                xref_scip::symbol_key_scoped(&rel.target_raw_symbol, doc_path, &rel.origin);
+            let new_source: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
+                    rusqlite::params![source_key],
+                    |r| r.get(0),
                 )
-            })?;
-        let new_target: i64 = tx
-            .query_row(
-                "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
-                rusqlite::params![target_key],
-                |r| r.get(0),
-            )
-            .with_context(|| {
-                format!(
-                    "parent SCIP relationship target endpoint is not mappable: {}",
-                    rel.4
+                .optional()?;
+            let new_target: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
+                    rusqlite::params![target_key],
+                    |r| r.get(0),
                 )
-            })?;
-        tx.execute(
+                .optional()?;
+            let (Some(new_source), Some(new_target)) = (new_source, new_target) else {
+                let reason = match (new_source.is_some(), new_target.is_some()) {
+                    (false, false) => "endpoints_not_mappable",
+                    (false, true) => "source_endpoint_not_mappable",
+                    (true, false) => "target_endpoint_not_mappable",
+                    (true, true) => unreachable!(),
+                };
+                relationship_issues.record(&rel.origin, rel.id, reason);
+                continue;
+            };
+            edges.push(InheritedEdge {
+                origin: rel.origin.clone(),
+                new_file: *new_file,
+                new_source,
+                new_target,
+                source_raw: rel.source_raw_symbol.clone(),
+                target_raw: rel.target_raw_symbol.clone(),
+                is_reference: rel.is_reference as i64,
+                is_implementation: rel.is_implementation as i64,
+                is_type_definition: rel.is_type_definition as i64,
+                is_definition: rel.is_definition as i64,
+            });
+        }
+        relationship_issues.fail_if_any(
+            "cannot inherit SCIP relationships (rebuild with `xref index` or re-import each affected origin)",
+        )?;
+        let mut ins = tx.prepare(
             "INSERT INTO symbol_relationships(
                origin, source_symbol_id, target_symbol_id,
                source_raw_symbol, target_raw_symbol, source_file_id,
                is_reference, is_implementation, is_type_definition, is_definition)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            rusqlite::params![
-                rel.0,
-                new_source,
-                new_target,
-                rel.3,
-                rel.4,
-                new_file,
-                rel.6 as i32,
-                rel.7 as i32,
-                rel.8 as i32,
-                rel.9 as i32
-            ],
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(origin, source_raw_symbol, target_raw_symbol,
+                         is_reference, is_implementation, is_type_definition, is_definition)
+             DO UPDATE SET
+               source_symbol_id = CASE WHEN excluded.source_file_id < symbol_relationships.source_file_id
+                                       THEN excluded.source_symbol_id ELSE symbol_relationships.source_symbol_id END,
+               target_symbol_id = CASE WHEN excluded.source_file_id < symbol_relationships.source_file_id
+                                       THEN excluded.target_symbol_id ELSE symbol_relationships.target_symbol_id END,
+               source_file_id = CASE WHEN excluded.source_file_id < symbol_relationships.source_file_id
+                                     THEN excluded.source_file_id ELSE symbol_relationships.source_file_id END",
         )?;
+        for edge in edges {
+            ins.execute(rusqlite::params![
+                edge.origin,
+                edge.new_source,
+                edge.new_target,
+                edge.source_raw,
+                edge.target_raw,
+                edge.new_file,
+                edge.is_reference,
+                edge.is_implementation,
+                edge.is_type_definition,
+                edge.is_definition
+            ])?;
+        }
     }
     tx.commit()?;
 
@@ -2328,9 +2482,37 @@ fn inherit_l2(
             "inherited_contexts": inherited.len(),
             "invalidated_documents": invalidated_documents,
             "invalidated_contexts": invalidated_contexts,
+            "relationship_endpoints_repaired": relationship_endpoints_repaired,
+            "relationship_endpoints": inherited_relationships.len(),
             "sources": sources,
         }),
     }))
+}
+
+/// Cleanup owner for an unpublished staging generation created by
+/// `import_scip`. On any error before the CURRENT rename the directory is
+/// removed; publication disarms it so a published generation is never deleted.
+struct StagingGenerationGuard {
+    dir: PathBuf,
+    active: bool,
+}
+
+impl StagingGenerationGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StagingGenerationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
 }
 
 /// Create a brand-new generation directory. The name is unique: on a
@@ -2635,6 +2817,9 @@ pub struct ScipImportReport {
     /// Audit-only revision from the manifest; never a confidence input.
     pub revision: Option<String>,
     pub external_symbols: usize,
+    /// Remaining origins' relationship endpoints repaired during staging
+    /// canonicalization (never discarded silently).
+    pub relationship_endpoints_repaired: usize,
 }
 
 /// Import a SCIP index into a staged generation and publish it atomically.
@@ -2729,14 +2914,33 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     let parent_dir = opts.index_dir.join("generations").join(&current);
     let parent_manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(parent_dir.join("manifest.json"))?)?;
+    let parent_format = parent_manifest.get("format").and_then(|v| v.as_u64());
+    anyhow::ensure!(
+        parent_format == Some(INDEX_FORMAT as u64),
+        "generation '{current}' has unsupported index format {} (expected {INDEX_FORMAT}); \
+         rebuild with `xref index` before importing SCIP",
+        parent_format
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "missing".to_string())
+    );
 
     let (gen_id, gen_dir) = create_generation_dir(&opts.index_dir)?;
+    let mut staging = StagingGenerationGuard::new(gen_dir.clone());
     // Copy the parent DB; segments/content remain owned by the parent.
     fs::copy(
         parent_dir.join("index.sqlite"),
         gen_dir.join("index.sqlite"),
     )?;
     let store = Store::open_rw(&gen_dir.join("index.sqlite"))?;
+    let expected_format = INDEX_FORMAT.to_string();
+    let db_format = store.get_meta("format")?;
+    anyhow::ensure!(
+        db_format.as_deref() == Some(expected_format.as_str()),
+        "copied parent index format {} is not supported (expected {INDEX_FORMAT}); \
+         rebuild with `xref index` before importing SCIP",
+        db_format.as_deref().unwrap_or("missing")
+    );
+    crate::store::verify_relationship_schema(store.conn())?;
     let store = RefCell::new(store);
 
     // Read-only view of the parent snapshot for paths and content bytes.
@@ -2752,7 +2956,7 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     // of truth for this analysis context. Documents absent from the new
     // index must not keep stale coverage or facts. Other origins and L1 are
     // untouched.
-    {
+    let relationship_endpoints_repaired = {
         let mut s = store.borrow_mut();
         s.conn().execute(
             "DELETE FROM document_coverage WHERE origin=?1",
@@ -2774,13 +2978,15 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         // Legacy snapshots may still contain relationship-only local endpoints
         // keyed only by path. Repair every remaining origin's endpoints in the
         // staged copy before publication so a direct import-scip from an old
-        // generation cannot silently carry a bad shared local id forward.
-        s.canonicalize_relationship_endpoints()?;
+        // generation cannot silently carry a bad shared local id forward. The
+        // repaired row count is recorded in manifest/report, never discarded.
+        let repaired = s.canonicalize_relationship_endpoints()?;
         // The old descriptor set is gone with this origin's facts. Remove
         // descriptors that no other origin/l1 evidence still supports before
         // the new stream performs its metadata conflict check.
         cleanup_orphan_scip_symbols(s.conn())?;
-    }
+        repaired
+    };
 
     let mut covered = 0usize;
     let mut skipped = 0usize;
@@ -3001,6 +3207,7 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         "build_inputs": source_manifest
             .as_ref()
             .and_then(|m| m.build_inputs.as_deref()),
+        "relationship_endpoints_repaired": relationship_endpoints_repaired,
         "sources": sources,
     });
 
@@ -3024,15 +3231,23 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         "manifest self-check failed"
     );
     let tmp = opts.index_dir.join("CURRENT.tmp");
-    fs::write(&tmp, &gen_id)?;
-    // Concurrency assumption: one import per index at a time. If another
-    // build published a newer generation meanwhile, refuse to overwrite it.
-    let now_current = fs::read_to_string(&current_path)?.trim().to_string();
-    anyhow::ensure!(
-        now_current == current,
-        "index changed during import (CURRENT is {now_current}, expected {current}); retry"
-    );
-    fs::rename(&tmp, &current_path).context("publish CURRENT")?;
+    let publish_result: Result<()> = (|| {
+        fs::write(&tmp, &gen_id)?;
+        // Concurrency assumption: one import per index at a time. If another
+        // build published a newer generation meanwhile, refuse to overwrite it.
+        let now_current = fs::read_to_string(&current_path)?.trim().to_string();
+        anyhow::ensure!(
+            now_current == current,
+            "index changed during import (CURRENT is {now_current}, expected {current}); retry"
+        );
+        fs::rename(&tmp, &current_path).context("publish CURRENT")?;
+        Ok(())
+    })();
+    if let Err(error) = publish_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    staging.disarm();
 
     Ok(ScipImportReport {
         generation: gen_id,
@@ -3045,6 +3260,7 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
         manifest_source: manifest_source.to_string(),
         revision,
         external_symbols: meta.external_symbols,
+        relationship_endpoints_repaired,
     })
 }
 

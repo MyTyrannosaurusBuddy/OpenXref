@@ -98,7 +98,7 @@ fn parse_generation(index_dir: &Path, generation: &str) -> Result<ParsedGenerati
         })?;
     if format != INDEX_FORMAT as u64 {
         bail!(
-            "generation '{generation}' has unsupported index format {format} (expected {INDEX_FORMAT})"
+            "generation '{generation}' has unsupported index format {format} (expected {INDEX_FORMAT}); rebuild with `xref index`"
         );
     }
 

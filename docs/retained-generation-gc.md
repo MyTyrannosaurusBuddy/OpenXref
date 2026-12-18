@@ -31,7 +31,7 @@ xref gc-plan -i /path/to/index            # 人读摘要
    保持 SHARED 协调），从不写盘/回滚 journal；遇到 read-only rollback /
    recovery 错误同样 fail closed。probe 后立即释放锁，后续扫描不持锁。
 2. 读取并校验 `CURRENT`，要求所有 generation 目录均含合法 `manifest.json` 与
-   `index.sqlite`、generation 等于目录名、`format == INDEX_FORMAT (21)`、合法
+   `index.sqlite`、generation 等于目录名、`format == INDEX_FORMAT (22)`、合法
    `segments`/`doc_states`/`content.packs`；引用文件缺失、重复 pack id、不安全
    component、损坏 JSON 或缺失 generation 均 fail closed。整个 generation 扫描
    与依赖闭包计算**不持任何 SQLite 锁**，并发 `xref index`/`import-scip` 可正常
@@ -124,7 +124,8 @@ xref gc-plan -i /path/to/index            # 人读摘要
   锁窗口短；若需要更强一致性需单独立项讨论（如首尾块哈希），当前不提供。
 - 盘占用是 generation 目录逻辑文件长度求和，不计算文件系统块分配、sparse/
   hardlink 差异，也不包含 `generations/` 之外的文件。
-- 仅支持当前 `INDEX_FORMAT=21`；未知/未来 manifest 结构直接 fail closed。
+- 仅支持当前 `INDEX_FORMAT=22`；未知/旧/未来 manifest 结构直接 fail closed
+  （format 21 及更早报 unsupported index format 并提示重建）。
 - 不验证 SQLite/segment 内部内容损坏的全部可能（只校验结构和引用文件存在），
   不替代加载器校验，也不改变其它 retained serving 行为。
 - 最终锁内指纹只比较 `CURRENT`、generation 集合、manifest 原始哈希、

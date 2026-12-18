@@ -270,7 +270,7 @@ async fn explicit_generation_errors_never_fall_back_or_touch_current() {
     fs::write(
         mismatch.join("manifest.json"),
         serde_json::json!({
-            "format": 21,
+            "format": xref_index::pipeline::INDEX_FORMAT,
             "generation": gen.clone(),
         })
         .to_string(),

@@ -13,10 +13,25 @@
 - 行/字符：**0-based UTF-16 line/character**，范围是半开区间
   `[start, end)`。API 的 `line`、`character` 与 URL 的 1-based `line/char`
   不同，前端负责转换。
-- 当前索引格式：`INDEX_FORMAT=21`。旧格式在打开时明确拒绝并提示重建。
-  文件 path identity 保留原始大小写，固定 snapshot 的文件 API 只接受 exact path；
-  substring path search 是匹配策略，不是身份解析。显式 case-insensitive
-  resolve/quick-open 留给后续入口。
+- 当前索引格式：`INDEX_FORMAT=22`。旧格式（包括 21）在加载器、GC 和
+  `import-scip` 入口明确拒绝并提示重建；不做原地迁移，`xref index` 会发布全新的
+  22 代并保留旧代目录。文件 path identity 保留原始大小写，固定 snapshot 的文件
+  API 只接受 exact path；substring path search 是匹配策略，不是身份解析。
+  显式 case-insensitive resolve/quick-open 留给后续入口。
+- 关系证据（`symbol_relationships`）在格式 22 的 DDL 内建约束：
+  `UNIQUE(origin, source_raw_symbol, target_raw_symbol, is_reference,
+  is_implementation, is_type_definition, is_definition)`，且
+  `source_file_id NOT NULL REFERENCES files(id) ON DELETE CASCADE`。
+  同一 origin 下两文档报告相同 raw 端点与四个 flags 只保存一行，provenance 采用
+  **最小 source_file_id**（端点 id 取该 source document 的行）；因此跨文档同 raw
+  spelling 的 `local N` 边也会折叠为一行并归属最小文件，属于已声明边界。
+  关系端点与 descriptor 共用跨 origin 元数据冲突检查：冲突时 fail closed，
+  placeholder 被真实 descriptor 物化时符号行 `origin` 更新为真实 descriptor 的
+  origin；`merge_symbols_batch` 在删除被合并符号前重映射关系 source/target 端点，
+  不靠 CASCADE 静默丢边；`symbol_file_roles` 只返回 `scheme='l1'`，SCIP
+  ForwardDefinition 不进入 L1 合并。关系端点 canonicalization 失败报告受影响边数
+  与最多 8 条 `origin/relationship_id/reason` 样本；`import-scip` 修复的边数显式
+  写入 manifest 的 `import.relationship_endpoints_repaired` 与 CLI 报告。
 - `origin` 是 SCIP 导入上下文。缺省时按 coverage 合并所有有效 origin；
   未覆盖文件回退 L1。`origins` 字段列出该目标的有效证据来源。
 - `confidence` 是当前语义，不是原始导入值。导入时的 `exact` 统一输出为

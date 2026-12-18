@@ -24,7 +24,7 @@ xref serve -i /path/to/index --snapshot gen-1797418198581 -p 7892
   - `generations/GEN/manifest.json` 不存在 → `requested generation 'GEN' is
     not available`；
   - manifest 的 `generation` 与请求不一致 → `manifest mismatch`；
-  - manifest `format` 与当前 binary 的 `INDEX_FORMAT`（当前 21）不一致 →
+  - manifest `format` 与当前 binary 的 `INDEX_FORMAT`（当前 22）不一致 →
     `incompatible index format`；
   - segment/content pack/SQLite 损坏或引用缺失 → 沿用加载期校验错误；
   - 上述错误都发生在绑定/服务前，进程非零退出。
