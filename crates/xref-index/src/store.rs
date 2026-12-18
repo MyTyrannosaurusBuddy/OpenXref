@@ -2378,6 +2378,9 @@ impl Store {
             let mut segment_truncated = false;
             let mut all_resolved_same = segment_count > 0;
             let mut common_primary: Option<i64> = None;
+            let mut saw_resolved_segment = false;
+            let mut saw_ambiguous_segment = false;
+            let mut saw_unsupported_segment = false;
             for window in bounds.windows(2) {
                 let (a, b) = (window[0], window[1]);
                 if a >= b {
@@ -2396,15 +2399,28 @@ impl Store {
                     segment_raw = Some(segment_raw.map_or(raw, |old| old.max(raw)));
                 }
                 segment_ids.extend(evidence.candidate_ids);
-                if evidence.status != STATUS_RESOLVED || evidence.primary_symbol_id.is_none() {
-                    all_resolved_same = false;
-                } else {
-                    match common_primary {
-                        None => common_primary = evidence.primary_symbol_id,
-                        Some(primary) if Some(primary) != evidence.primary_symbol_id => {
-                            all_resolved_same = false;
+                match evidence.status {
+                    STATUS_RESOLVED if evidence.primary_symbol_id.is_some() => {
+                        saw_resolved_segment = true;
+                        match common_primary {
+                            None => common_primary = evidence.primary_symbol_id,
+                            Some(primary) if Some(primary) != evidence.primary_symbol_id => {
+                                all_resolved_same = false;
+                                saw_ambiguous_segment = true;
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                    }
+                    STATUS_AMBIGUOUS => {
+                        all_resolved_same = false;
+                        saw_ambiguous_segment = true;
+                    }
+                    STATUS_UNSUPPORTED => {
+                        all_resolved_same = false;
+                        saw_unsupported_segment = true;
+                    }
+                    _ => {
+                        all_resolved_same = false;
                     }
                 }
             }
@@ -2427,6 +2443,16 @@ impl Store {
                     draft.span.scheme = Some(meta.scheme.clone());
                     draft.span.confidence = meta.confidence.clone();
                 }
+            } else if saw_resolved_segment || saw_ambiguous_segment {
+                // Mixed resolved/non-resolved or candidate ambiguity stays
+                // clickable for point selection.
+                draft.span.status = STATUS_AMBIGUOUS.to_string();
+            } else if saw_unsupported_segment {
+                // Unsupported is more specific than unresolved and both are
+                // non-clickable; this matches point status where possible.
+                draft.span.status = STATUS_UNSUPPORTED.to_string();
+            } else if segment_count > 0 {
+                draft.span.status = STATUS_UNRESOLVED.to_string();
             } else {
                 draft.span.status = STATUS_AMBIGUOUS.to_string();
             }
@@ -6270,7 +6296,7 @@ mod tests {
             .iter()
             .find(|span| span.role == "reference")
             .unwrap();
-        assert_eq!(reference.status, STATUS_AMBIGUOUS);
+        assert_eq!(reference.status, STATUS_UNRESOLVED);
         assert_eq!(reference.symbol_id, None);
         assert_eq!(reference.candidate_count, Some(0));
         assert_eq!(reference.candidate_count_raw, Some(0));
@@ -6278,6 +6304,64 @@ mod tests {
         s.conn
             .execute("DELETE FROM refs WHERE id=?1", params![rid])
             .unwrap();
+    }
+
+    #[test]
+    fn span_non_candidate_status_priority_prefers_unsupported() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        // Base unresolved occurrence [0,10) overlaps an unsupported occurrence
+        // [5,10): segments are unresolved then unsupported (no resolved or
+        // ambiguous segment), so the span status is unsupported.
+        let unresolved = s
+            .insert_ref(
+                fid,
+                0,
+                10,
+                1,
+                1,
+                1,
+                11,
+                "a",
+                "function",
+                None,
+                STATUS_UNRESOLVED,
+            )
+            .unwrap();
+        let unsupported = s
+            .insert_ref(
+                fid,
+                5,
+                10,
+                1,
+                6,
+                1,
+                11,
+                "b",
+                "attribute",
+                None,
+                STATUS_UNSUPPORTED,
+            )
+            .unwrap();
+        let page = s.spans_in_file(fid, 0, 10, None, 100).unwrap();
+        let base = page
+            .spans
+            .iter()
+            .find(|span| span.start_byte == 0 && span.end_byte == 10)
+            .unwrap();
+        assert_eq!(base.status, STATUS_UNSUPPORTED);
+        assert_eq!(base.symbol_id, None);
+        assert_eq!(base.candidate_count, Some(0));
+        assert!(!base.incomplete);
+        let inner = page
+            .spans
+            .iter()
+            .find(|span| span.start_byte == 5 && span.end_byte == 10)
+            .unwrap();
+        assert_eq!(inner.status, STATUS_UNSUPPORTED);
+        assert_eq!(inner.symbol_id, None);
+        assert_eq!(inner.candidate_count, Some(0));
+        let _ = (unresolved, unsupported);
     }
 
     #[test]

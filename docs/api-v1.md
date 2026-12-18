@@ -340,8 +340,13 @@ span/point 统一证据求值与预算语义：
   内所有 overlapping occurrence 的 start/end 边界，按半开区间分段；每段取
   该段 active occurrence 集合调用同一纯函数。只有当**每一段**都是
   `resolved(P)` 且 primary 相同，span 才标 `resolved(P)` 并给出
-  `symbol_id=P`；任一段为 unresolved/ambiguous/多 primary 冲突或证据不完整，
-  整个 span 标 `ambiguous` 且 `symbol_id=null`（不新增字段）。
+  `symbol_id=P`。否则按可点性保守降级：只要存在 resolved 段或 ambiguous 段
+  （含多 primary 冲突、不同 resolved primary、resolved 与非 resolved 混合段），
+  span 标 `ambiguous` 且 `symbol_id=null`；若没有任何 resolved/ambiguous
+  段，则存在 unsupported 段时标 `unsupported`（同时存在 unresolved 段时
+  unsupported 优先，状态更具体），纯 unresolved 段才标 `unresolved`——两种
+  非候选状态都不可点，与 point 在这些位置的结果一致。证据不完整或 segment
+  cap/budget 命中时仍按下面的规则保守标 `ambiguous` + `incomplete`。
   `candidate_count` 是各段可见规范化候选的并集下界；`resolved` span 的
   `candidate_count` 可能大于某个单独位置点查的值。span 的
   `confidence`/`scheme` 只在唯一 primary 时给出；ambiguous span 为 `null`。

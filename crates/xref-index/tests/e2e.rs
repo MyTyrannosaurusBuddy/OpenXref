@@ -3957,13 +3957,12 @@ fn attribute_argument_macro_resolves_and_attribute_name_is_unsupported() {
         .iter()
         .find(|span| span.name == "aligned")
         .expect("attribute name span");
-    // Point evidence stays unsupported, while a span is only ever resolved
-    // when every byte is point-resolved to the same primary; any non-resolved
-    // segment is conservatively represented as ambiguous.
+    // Point evidence is unsupported; a span with no resolved/ambiguous
+    // segment preserves the more specific non-clickable status.
     let (attr_file, attr_line, attr_col) = ref_pos(&s, "a.c", "aligned");
     let attr_point = s.store().xref_at(attr_file, attr_line, attr_col).unwrap();
     assert_eq!(attr_point.status, "unsupported");
-    assert_eq!(attribute.status, "ambiguous");
+    assert_eq!(attribute.status, "unsupported");
     assert_eq!(attribute.symbol_id, None);
 
     let (nested_id, nested_line, nested_col) = ref_pos(&s, "a.c", "MAX_ALIGN");
