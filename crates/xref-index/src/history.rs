@@ -34,6 +34,11 @@ pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const RENAME_BOUNDARY_NOTE: &str = "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path";
 
+/// The adapter only invokes these read-only plumbing subcommands. Anything
+/// else (including `status`, `log`, `fetch`, `checkout`, `gc`, `commit`,
+/// `add`, `reset`, `clean`, `branch` or `tag`) is rejected before spawning.
+const ALLOWED_READ_ONLY_GIT_SUBCOMMANDS: &[&str] =
+    &["rev-parse", "cat-file", "ls-tree", "rev-list", "diff-tree"];
 const MAX_REV_LIST_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RAW_COMMIT_OBJECT_BYTES: usize = 1024 * 1024;
 const MAX_TREE_LOOKUP_BYTES: usize = 64 * 1024;
@@ -196,6 +201,15 @@ fn run_git(
     args: &[String],
     max_stdout: usize,
 ) -> Result<GitOutput, HistoryError> {
+    let subcommand = args.first().map(String::as_str).unwrap_or("");
+    if !ALLOWED_READ_ONLY_GIT_SUBCOMMANDS.contains(&subcommand) {
+        return Err(HistoryError::GitCommand {
+            operation,
+            message: format!(
+                "git subcommand {subcommand:?} is not in the read-only plumbing allowlist"
+            ),
+        });
+    }
     let mut command = Command::new("git");
     command
         .arg("--no-optional-locks")
