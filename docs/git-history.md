@@ -48,9 +48,12 @@ adapter 只调用 Git plumbing：`rev-parse --show-toplevel`、
   `GIT_OPTIONAL_LOCKS=0`、`GIT_TERMINAL_PROMPT=0`、`GIT_NO_REPLACE_OBJECTS=1`、
   `GIT_LITERAL_PATHSPECS=1`、`GIT_NO_LAZY_FETCH=1`、`GIT_PAGER=cat`、`LC_ALL=C`；
 - 启动先执行 `git --version`，要求 Git >= **2.45**（上游 v2.45.0 才引入
-  `GIT_NO_LAZY_FETCH` 环境变量处理，v2.36/v2.44 均没有）；低于或不识别版本返回
-  typed `UnsupportedGitVersion`，不静默执行；真实进程边界测试用 fake git
-  分别报告 2.44.0/2.45.0 验证拒绝与通过路径；
+  `GIT_NO_LAZY_FETCH` 环境变量处理，v2.36/v2.44 均没有；这是对 2.36–2.44 的
+  兼容性收窄，需升级 Git 才能使用文件历史）；低于或不识别版本返回 typed
+  `UnsupportedGitVersion`（错误文案包含升级到 >=2.45 的可操作提示），不静默
+  执行；真实进程边界测试用 fake git 分别报告 2.44.0/2.45.0 验证拒绝与通过路径；
+  版本号只是声明，若发行版 backport/裁剪构建在 2.45+ 上仍发生 fetch，请回报
+  并附 `git --version` 与 trace，以便评估改能力探测；
 - 查询前只读检查 `extensions.partialClone`（非空值即拒绝）与
   `remote.<name>.promisor`（用 `git config --type=bool` 按 Git 布尔语义解析：
   `false`/`no`/`off`/`0`/空串为 false 不拒绝，`true`/`yes`/`on`/`1` 及隐式

@@ -146,7 +146,7 @@ pub enum HistoryError {
     #[error("git object {object} is missing or unreadable: {reason}")]
     MissingObject { object: String, reason: String },
     #[error(
-        "git version {found} is not supported: require git >= {minimum} for GIT_NO_LAZY_FETCH"
+        "git version {found} is not supported: upgrade git to >= {minimum} (GIT_NO_LAZY_FETCH is available from git 2.45)"
     )]
     UnsupportedGitVersion { found: String, minimum: String },
     #[error("git repository is not supported for read-only history: {reason}")]
