@@ -51,7 +51,8 @@ let page = searcher.relationships_one_hop(
 - `source_symbol` / `target_symbol`（producer raw spelling）与
   `source_symbol_id` / `target_symbol_id`；
 - `source_file_id` 与 `source_file`（从现有 `files.path` 连接得到，缺失时为
-  `None`，不编造路径）；
+  `None`，不编造路径）；无论 Incoming 还是 Outgoing，它们都表示**关系边的来源
+  文档/声明所在文件**（Outgoing 时也是起点文档），不是目标 endpoint 所在文件；
 - `is_reference` / `is_implementation` / `is_type_definition` / `is_definition`
   四个已有 flag。
 
