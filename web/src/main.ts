@@ -563,8 +563,9 @@ let directoryPaginationMode: DirectoryPaginationMode = 'unknown'
 let directoryPageSizeMax = DIRECTORY_PAGE_SIZE
 let directoryCapabilityError: string | null = null
 
-/** Harmless UI-automation override (same spirit as __xrefView) so tests can
- * exercise the bounded DOM cap without rendering 1000 rows. Production uses
+/** Test-only automation hook (same spirit as __xrefView) so Playwright tests
+ * can exercise the bounded DOM cap without rendering 1000 rows. This is not a
+ * supported production configuration/API surface; production uses
  * DIRECTORY_ROW_LIMIT. */
 function directoryRowLimit(): number {
   const configured = (

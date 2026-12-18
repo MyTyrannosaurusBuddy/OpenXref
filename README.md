@@ -156,6 +156,12 @@ reaching the cap stops pagination, removes `Load more`, and shows an explicit
 "limit reached; narrow the directory or use search" notice instead of silently
 truncating.
 
+Test-only hook: `window.__OPENXREF_DIRECTORY_ROW_LIMIT__` exists solely so the
+automated Playwright tests can exercise the bounded DOM cap without rendering
+1000 rows. It is for automation tests only, is not a supported production
+configuration/API surface, and production defaults to
+`DIRECTORY_ROW_LIMIT=1000`.
+
 ## Query syntax
 
 ```
