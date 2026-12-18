@@ -1191,6 +1191,7 @@ def mixed_accounting(
         missing_ids: list = []
         extra_ids: list = []
         duplicate_ids: list = []
+        kind_mismatch_ids: list = []
         missing_by_kind: Counter = Counter()
         extra_by_kind: Counter = Counter()
         for record in records:
@@ -1201,13 +1202,23 @@ def mixed_accounting(
                 and request_id in planned_by_id
                 and seen[request_id] == 0
             ):
-                seen[request_id] += 1
-                continue
+                if kind == planned_by_id[request_id]:
+                    seen[request_id] += 1
+                    continue
+                kind_mismatch_ids.append(request_id)
+                # A wrong-kind terminal record is not accepted for the
+                # registered ID: it is reported as an extra record below and
+                # the registered ID remains missing unless a correct terminal
+                # record arrives.
             extra_ids.append(
                 request_id if request_id is not None else "<missing>"
             )
             extra_by_kind[kind] += 1
-            if request_id is not None and request_id in planned_by_id:
+            if (
+                request_id is not None
+                and request_id in planned_by_id
+                and seen[request_id] > 0
+            ):
                 duplicate_ids.append(request_id)
                 seen[request_id] += 1
         for request_id, kind in planned_by_id.items():
@@ -1226,6 +1237,10 @@ def mixed_accounting(
             ),
             "duplicate_request_ids": sorted(
                 (str(value) for value in duplicate_ids), key=str
+            ),
+            "kind_mismatch_requests": len(kind_mismatch_ids),
+            "kind_mismatch_request_ids": sorted(
+                {str(value) for value in kind_mismatch_ids}, key=str
             ),
             "missing_request_ids": sorted(
                 (str(value) for value in missing_ids), key=str
@@ -1266,6 +1281,8 @@ def mixed_accounting(
         "extra_requests": max(0, accounted - planned_count),
         "duplicate_registered_request_ids": [],
         "duplicate_request_ids": [],
+        "kind_mismatch_requests": 0,
+        "kind_mismatch_request_ids": [],
         "missing_request_ids": [],
         "extra_request_ids": [],
         "planned_by_endpoint": dict(sorted(planned_by_kind.items())),
@@ -1291,6 +1308,13 @@ def mixed_accounting_problems(accounting: dict) -> list[str]:
         value for value in accounting["extra_by_endpoint"].values()
     ):
         problems.append(f"extra requests: {accounting['extra_by_endpoint']}")
+    if accounting.get("kind_mismatch_requests") or accounting.get(
+        "kind_mismatch_request_ids"
+    ):
+        problems.append(
+            "request id kind mismatch: "
+            f"{accounting.get('kind_mismatch_request_ids', [])}"
+        )
     if accounting.get("duplicate_request_ids"):
         problems.append(
             f"duplicate terminal request ids: {accounting['duplicate_request_ids']}"

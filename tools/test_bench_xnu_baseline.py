@@ -857,6 +857,50 @@ class MixedWorkloadFixtureTest(unittest.TestCase):
         self.assertTrue(any("missing requests" in p for p in swapped_problems))
         self.assertTrue(any("extra requests" in p for p in swapped_problems))
 
+    def test_mixed_accounting_rejects_swapped_kinds_for_registered_ids(self):
+        registered = [
+            {"request_id": "a", "kind": "file"},
+            {"request_id": "b", "kind": "spans"},
+        ]
+        swapped_records = [
+            {
+                "request_id": "a",
+                "kind": "spans",
+                "outcome": "success",
+                "elapsed_ms": 1.0,
+                "validation_error": None,
+            },
+            {
+                "request_id": "b",
+                "kind": "file",
+                "outcome": "success",
+                "elapsed_ms": 2.0,
+                "validation_error": None,
+            },
+        ]
+        swapped = module.mixed_accounting(registered, swapped_records, [])
+        self.assertEqual(
+            (
+                swapped["planned_requests"],
+                swapped["accounted_requests"],
+            ),
+            (2, 2),
+        )
+        self.assertEqual(swapped["missing_requests"], 2)
+        self.assertEqual(swapped["extra_requests"], 2)
+        self.assertEqual(swapped["kind_mismatch_requests"], 2)
+        self.assertEqual(swapped["kind_mismatch_request_ids"], ["a", "b"])
+        self.assertEqual(
+            swapped["missing_by_endpoint"], {"file": 1, "spans": 1}
+        )
+        self.assertEqual(
+            swapped["extra_by_endpoint"], {"file": 1, "spans": 1}
+        )
+        problems = module.mixed_accounting_problems(swapped)
+        self.assertTrue(any("kind mismatch" in p for p in problems))
+        self.assertTrue(any("missing requests" in p for p in problems))
+        self.assertTrue(any("extra requests" in p for p in problems))
+
     def test_mixed_request_ledger_registers_before_terminal_records(self):
         ledger = module.MixedRequestLedger()
         first_id = ledger.register("search")

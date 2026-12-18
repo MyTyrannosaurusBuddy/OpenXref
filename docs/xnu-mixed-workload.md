@@ -49,13 +49,15 @@ XNU 固定 checkout（commit `f6217f8`，5,698 tracked / 5,683 indexed，digest
 - 吞吐：`requests / (max(completed_s) - min(started_s))`（并记录 phase wall）；
   不把预热/收尾混成近似 rate。
 - 逐请求对账：每个 HTTP 请求在发起前由阶段 `MixedRequestLedger` 独立登记
-  `request_id`，终态记录按同一 `request_id` 回填，完成后按 ID 对账（而不是用
-  终态列表长度当计划数）。每阶段记录
+  `request_id` 与 `kind`，终态记录按同一 `request_id` 回填并校验 `kind` 一致；
+  完成后按 ID 对账（而不是用终态列表长度当计划数）。每阶段记录
   `planned/accounted/missing/extra`、`missing_request_ids`、
-  `extra_request_ids`、`duplicate_request_ids`、按端点计数、`worker_errors`、
-  `validation_failures`、`error_samples`；任何丢失/多计/重复/worker 异常/
-  golden 校验失败/请求级无重叠都会使 harness 非零退出。动态重搜索请求也在发起
-  前登记；若终态记录丢失，`planned_requests` 仍保持登记数并报告 missing。
+  `extra_request_ids`、`duplicate_request_ids`、`kind_mismatch_requests`/
+  `kind_mismatch_request_ids`、按端点计数、`worker_errors`、
+  `validation_failures`、`error_samples`；任何丢失/多计/重复/ID kind 对调/
+  worker 异常/golden 校验失败/请求级无重叠都会使 harness 非零退出。动态重搜索
+  请求也在发起前登记；若终态记录丢失，`planned_requests` 仍保持登记数并报告
+  missing。
 - RSS：20ms 采样本地 `xref serve` 的 `/proc/<pid>/status VmRSS`，记录各阶段
   min/max/first/last/samples 及全阶段峰值；非 Linux 环境标记 `available=false`。
 - 取消：服务端没有取消接口，harness 不发送取消；manifest/results 明确记录
@@ -128,10 +130,14 @@ python3 /tmp/bench-xnu-baseline-rework.py \
 
 ## 夹具单测
 
-`tools/test_bench_xnu_baseline.py` 共 **17 项**（原 14 项更新 + 3 项新增）：
+`tools/test_bench_xnu_baseline.py` 共 **18 项**（原 14 项更新 + 4 项新增）：
 - `test_mixed_accounting_reconciles_independent_request_ids_for_missing_and_extra`：
   独立登记 2 条只给 1 条终态 → `planned=2/accounted=1/missing=1`；重复终态 →
   `extra=1 + duplicate_request_ids`；未知 ID 与缺失 ID 同时报告；
+- `test_mixed_accounting_rejects_swapped_kinds_for_registered_ids`：登记
+  `a→file, b→spans`、终态对调成 `a→spans, b→file` 时按 ID 校验 kind，报告
+  `kind_mismatch_requests=2`/`kind_mismatch_request_ids=["a","b"]`、missing/extra
+  与 gate problems，不再因计数相等假通过；
 - `test_mixed_request_ledger_registers_before_terminal_records`：发起前登记
   `request_id`，终态之前 `planned` 已存在；
 - `test_mixed_phase_registers_dynamic_heavy_before_dispatch_and_detects_lost_terminal`：
