@@ -707,6 +707,71 @@ fn partial_promisor_clone_is_rejected_without_fetch_or_object_store_change() {
 }
 
 #[test]
+fn promisor_config_uses_git_boolean_semantics_on_complete_clone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    init_repo(&origin);
+    write(
+        &origin,
+        "src/bool.c",
+        "int bool_value(void) { return 1; }\n",
+    );
+    let commit = commit_all(&origin, "add bool.c");
+
+    let clone = tmp.path().join("complete-clone");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    for value in ["false", "no", "off", "0", ""] {
+        git(&clone, &["config", "remote.origin.promisor", value]);
+        let history =
+            recent_file_history(&clone, &commit, "src/bool.c", FileHistoryOptions::default())
+                .unwrap_or_else(|error| {
+                    panic!("explicit boolean false value {value:?} must not be rejected: {error:?}")
+                });
+        assert!(history.complete);
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.entries[0].commit, commit);
+    }
+
+    for value in ["true", "yes", "on", "1"] {
+        git(&clone, &["config", "remote.origin.promisor", value]);
+        let result =
+            recent_file_history(&clone, &commit, "src/bool.c", FileHistoryOptions::default());
+        assert!(
+            matches!(
+                result,
+                Err(HistoryError::UnsupportedRepository { ref reason })
+                    if reason.contains("promisor")
+            ),
+            "boolean true value {value:?} must be rejected, got {result:?}"
+        );
+    }
+
+    git(&clone, &["config", "--unset", "remote.origin.promisor"]);
+    let config_path = clone.join(".git").join("config");
+    let mut config = fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[remote \"implicit\"]\n\tpromisor\n");
+    fs::write(&config_path, config).unwrap();
+    let implicit_result =
+        recent_file_history(&clone, &commit, "src/bool.c", FileHistoryOptions::default());
+    assert!(
+        matches!(
+            implicit_result,
+            Err(HistoryError::UnsupportedRepository { ref reason })
+                if reason.contains("promisor")
+        ),
+        "implicit boolean true promisor config must be rejected, got {implicit_result:?}"
+    );
+}
+
+#[test]
 fn same_filename_in_two_repos_and_literal_special_paths_do_not_mix() {
     let tmp = tempfile::tempdir().unwrap();
     let repo_one = tmp.path().join("repo-one");

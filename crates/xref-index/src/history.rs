@@ -53,8 +53,8 @@ const ALLOWED_READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
 ];
 const READ_ONLY_CONFIG_KEYS: &[&str] = &["extensions.partialClone"];
 const PROMISOR_CONFIG_PATTERN: &str = r"^remote\..*\.promisor$";
-const GIT_NO_LAZY_FETCH_MIN_VERSION: (u32, u32) = (2, 36);
-const GIT_NO_LAZY_FETCH_MIN_VERSION_LABEL: &str = "2.36";
+const GIT_NO_LAZY_FETCH_MIN_VERSION: (u32, u32) = (2, 45);
+const GIT_NO_LAZY_FETCH_MIN_VERSION_LABEL: &str = "2.45";
 const MAX_REV_LIST_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RAW_COMMIT_OBJECT_BYTES: usize = 1024 * 1024;
 const MAX_TREE_LOOKUP_BYTES: usize = 64 * 1024;
@@ -242,31 +242,32 @@ fn validate_read_only_git_args(args: &[String]) -> Result<(), String> {
         ));
     }
     if subcommand == "config" {
-        if args.len() != 3 {
+        let valid_key = |key: &str| {
+            !key.is_empty()
+                && key.len() <= 1024
+                && !key.starts_with('-')
+                && !key.contains('=')
+                && !key.chars().any(char::is_control)
+        };
+        let allowed = match args {
+            [_, flag, key] if flag == "--get" || flag == "--get-all" => {
+                valid_key(key)
+                    && (READ_ONLY_CONFIG_KEYS.contains(&key.as_str())
+                        || (key.starts_with("remote.") && key.ends_with(".promisor")))
+            }
+            [_, flag, key] if flag == "--get-regexp" => {
+                valid_key(key) && key == PROMISOR_CONFIG_PATTERN
+            }
+            [_, query_type, flag, key] if query_type == "--type=bool" && flag == "--get-regexp" => {
+                valid_key(key) && key == PROMISOR_CONFIG_PATTERN
+            }
+            _ => false,
+        };
+        if !allowed {
             return Err(
-                "git config is allowed only as read-only --get/--get-all <key> or --get-regexp <fixed promisor pattern>"
+                "git config is allowed only as read-only --get/--get-all <key>, --get-regexp <fixed promisor pattern>, or --type=bool --get-regexp <fixed promisor pattern>"
                     .to_string(),
             );
-        }
-        let flag = args[1].as_str();
-        let key = args[2].as_str();
-        if key.is_empty()
-            || key.len() > 1024
-            || key.starts_with('-')
-            || key.contains('=')
-            || key.chars().any(char::is_control)
-        {
-            return Err("git config key/pattern must be a single safe argument".to_string());
-        }
-        match flag {
-            "--get" | "--get-all" if READ_ONLY_CONFIG_KEYS.contains(&key) => {}
-            "--get" | "--get-all" if key.starts_with("remote.") && key.ends_with(".promisor") => {}
-            "--get-regexp" if key == PROMISOR_CONFIG_PATTERN => {}
-            _ => {
-                return Err(format!(
-                    "git config flag {flag:?} with key {key:?} is not an allowed read-only config query"
-                ));
-            }
         }
     }
     Ok(())
@@ -527,9 +528,10 @@ fn ensure_not_partial_clone(repo_root: &Path) -> Result<(), HistoryError> {
 
     let promisor = run_git(
         repo_root,
-        "config --get-regexp remote.*.promisor",
+        "config --type=bool --get-regexp remote.*.promisor",
         &[
             "config".to_string(),
+            "--type=bool".to_string(),
             "--get-regexp".to_string(),
             PROMISOR_CONFIG_PATTERN.to_string(),
         ],
@@ -537,20 +539,33 @@ fn ensure_not_partial_clone(repo_root: &Path) -> Result<(), HistoryError> {
     )?;
     if promisor.stdout_truncated {
         return Err(HistoryError::GitCommand {
-            operation: "config --get-regexp remote.*.promisor",
+            operation: "config --type=bool --get-regexp remote.*.promisor",
             message: "git config output exceeded bound".to_string(),
         });
     }
     if promisor.success {
         let text = String::from_utf8_lossy(&promisor.stdout);
-        if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
-            return Err(HistoryError::UnsupportedRepository {
-                reason: format!("promisor remote configured ({line})"),
-            });
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            let mut fields = line.split_whitespace();
+            let key = fields.next().unwrap_or("");
+            match fields.next() {
+                Some("true") => {
+                    return Err(HistoryError::UnsupportedRepository {
+                        reason: format!("promisor remote configured ({key})"),
+                    });
+                }
+                Some("false") => continue,
+                _ => {
+                    return Err(HistoryError::GitCommand {
+                        operation: "config --type=bool --get-regexp remote.*.promisor",
+                        message: format!("unexpected boolean git config output: {line:?}"),
+                    });
+                }
+            }
         }
     } else if !config_query_absent(&promisor) {
         return Err(git_output_failure(
-            "config --get-regexp remote.*.promisor",
+            "config --type=bool --get-regexp remote.*.promisor",
             &promisor,
         ));
     }
@@ -1058,6 +1073,12 @@ mod tests {
             vec!["config", "--get", "extensions.partialClone"],
             vec!["config", "--get-all", "remote.origin.promisor"],
             vec!["config", "--get-regexp", PROMISOR_CONFIG_PATTERN],
+            vec![
+                "config",
+                "--type=bool",
+                "--get-regexp",
+                PROMISOR_CONFIG_PATTERN,
+            ],
             vec!["rev-parse", "--show-toplevel"],
             vec!["ls-tree", "-z", "HEAD", "--", "a.c"],
         ] {
@@ -1083,6 +1104,14 @@ mod tests {
             vec!["config", "--get"],
             vec!["config", "--get", "extensions.partialClone", "extra"],
             vec!["config", "--get-regexp", "^.*$"],
+            vec!["config", "--type=bool", "--get", PROMISOR_CONFIG_PATTERN],
+            vec!["config", "--type=bool", "--get-regexp", "^.*$"],
+            vec![
+                "config",
+                "--type=int",
+                "--get-regexp",
+                PROMISOR_CONFIG_PATTERN,
+            ],
             vec!["fetch"],
             vec!["status"],
             vec!["checkout"],
@@ -1123,23 +1152,29 @@ mod tests {
         assert!(envs.contains(&("GIT_NO_LAZY_FETCH".to_string(), Some("1".to_string()))));
         assert!(envs.contains(&("GIT_OPTIONAL_LOCKS".to_string(), Some("0".to_string()))));
 
-        assert_eq!(parse_git_version("git version 2.36.0"), Some((2, 36)));
+        assert_eq!(parse_git_version("git version 2.45.0"), Some((2, 45)));
         assert_eq!(
-            parse_git_version("git version 2.43.0.windows.1"),
-            Some((2, 43))
+            parse_git_version("git version 2.53.0.windows.2"),
+            Some((2, 53))
         );
         assert_eq!(
-            parse_git_version("git version 2.39.3 (Apple Git-146)"),
-            Some((2, 39))
+            parse_git_version("git version 2.45.0 (Apple Git-155)"),
+            Some((2, 45))
         );
         assert!(parse_git_version("not a git version").is_none());
-        assert!(check_supported_git_version("git version 2.36.0").is_ok());
-        match check_supported_git_version("git version 2.35.1") {
-            Err(HistoryError::UnsupportedGitVersion { found, minimum }) => {
-                assert!(found.contains("2.35.1"));
-                assert_eq!(minimum, "2.36");
+        assert!(check_supported_git_version("git version 2.45.0").is_ok());
+        for old in [
+            "git version 2.44.0",
+            "git version 2.36.0",
+            "git version 2.35.1",
+        ] {
+            match check_supported_git_version(old) {
+                Err(HistoryError::UnsupportedGitVersion { found, minimum }) => {
+                    assert!(found.contains(old.trim_start_matches("git version ")));
+                    assert_eq!(minimum, "2.45");
+                }
+                other => panic!("expected UnsupportedGitVersion for {old}, got {other:?}"),
             }
-            other => panic!("expected UnsupportedGitVersion, got {other:?}"),
         }
         assert!(matches!(
             check_supported_git_version("malformed"),
