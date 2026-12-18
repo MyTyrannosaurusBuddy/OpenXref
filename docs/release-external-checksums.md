@@ -210,3 +210,116 @@ D 切片新增/扩展：
   SHA 绑定、dirty=false，以及独立 `verify-manifest.py` 拒绝 symlink；
 - `deploy/cloud/test-source-match.sh`：新增 expected dirty true/unknown 不匹配
   用例。CI Release gate unit tests 运行这些测试。
+
+## 本地发布包升级/回退兼容门禁（#46 review 切片）
+
+对象：两个固定、本地已构建的 release bundle（`.tar.gz`）。本切片只改
+`deploy/release`、测试和兼容说明；不改核心索引格式、不做自动迁移、不签名、
+不打 tag、不发布 GitHub Release。
+
+- `deploy/release/upgrade-rollback-smoke.sh`（bash 入口）和
+  `deploy/release/upgrade-rollback-smoke.py`（实现）：
+  1. 对旧/新两个归档都先调用 `verify-archive.sh`（成员预检、必选文件、
+     `SHA256SUMS` 精确覆盖、`RELEASE-INFO.json` 闭集 schema、打包 binary
+     SHA-256 绑定）再解包；要求两包同一 `platform`、归档 SHA-256 不同、
+     `build_sha` 不同。随后用各自的 `build-info` 校验 binary 自报
+     commit/version/dirty/index_format 与 `RELEASE-INFO.json` 一致。
+  2. 用旧包 binary 在一个私有临时目录生成小型索引（`a.c` 的 `f`）。
+  3. 同格式（`same-format-read`）：新包必须能通过 `xref search --json` 和
+     `xref serve` 读取旧索引；serve 检查 health `ready=true` /
+     `failed_checks=[]` / `snapshot_id`、capabilities 与 stats 的 build
+     commit/dirty/index_format/snapshot、HTTP search/file、bundled web 根资产
+     （`assets/`）。读取前后对保留索引树做 SHA-256 对比，要求旧代 payload
+     字节不变；随后用旧包 binary 回退执行 CLI search + serve，确认仍打开原代
+     （`old_generation`）且树不变。
+  4. 格式不支持（`unsupported-format-reject`）：新包 CLI search 与 serve 必须
+     都非零退出，错误文本必须包含 `format`、明确的不支持/incompatible 语义、
+     `rebuild` 以及旧/新两个 format 数字；拒绝前后做**严格**树对比（连 SQLite
+     sidecar 也计入），证明 `CURRENT` 与旧文件未变；随后旧包回退仍打开原代。
+  5. `--dry-run` 只做归档校验、解包和 bundle identity/format 检查，**不执行**
+     包内 binary，extractor 与 generation 输出为 `not-executed (dry-run)`。
+- 树对比会对 `CURRENT`、manifest、`index.sqlite` 主库、content packs、
+  segments 及其它所有文件做 SHA-256；唯一忽略的路径是 SQLite 只读 WAL 打开
+  可能创建/刷新的临时 sidecar `index.sqlite-wal` / `index.sqlite-shm`（真
+  `xref serve`/`search` 实测会生成），主库与其它遗留文件仍逐字节比较；
+  不支持格式的拒绝检查不接受任何 sidecar 变化。
+- 输出字段：`mode`、旧/新 `archive` 路径与 `archive_sha256`、`build_sha`、
+  `platform`、`index_format`、`extractor_version`、`old_generation`、
+  `checks`、`dry_run`、`host_platform`。
+- `verify-archive.sh` 在存在 `cygpath` 时也把 tarball 路径转换为 POSIX 路径，
+  使 Windows Git Bash 下 `--dry-run` 能通过 Python 传入的 native 路径完成
+  解包/校验（Linux/WSL 行为不变）。
+
+### 固定 bundle（本地 Linux 归档）
+
+均用各 commit 对应的 clean git worktree + 匹配 build commit 的 musl Linux
+binary 与同 commit web 构建，通过该 commit 的 `deploy/release/package.sh`
+打出（`package.sh` 已校验外部 git HEAD、clean 与 binary 自报一致）：
+
+| 角色 | 归档 | archive SHA-256 | build SHA | format | extractor |
+|---|---|---|---|---|---|
+| 旧包（format 21） | `openxref-ci-89b9297-linux.tar.gz` | `2cf74b050c0f33c80c686702c6357529a1965b6d98547b0678cd3d1206208547` | `89b9297136df453f8e68260beae228bc852c9f08` | 21 | 实际运行 43 |
+| 旧包（format 22） | `openxref-ci-c2fad54-linux.tar.gz` | `26f3930544a1303ca0474a44dcdafbf7a4602f1c57ff46a205fbc4d745f9a38e` | `c2fad5449f14003ec95d00125d267972d1fdf599` | 22 | 实际运行 43 |
+| 新包（format 22） | `openxref-ci-25a86c7-linux.tar.gz` | `7c41131cdff9ba036744d75bf1c637095f121e480e4e45cd257bbc9b422de425` | `25a86c791f2e1ecdd0427e72d20341a4b58012fb` | 22 | 实际运行 43 |
+
+说明：本门禁切片不改 runtime/索引格式，因此新包固定使用当前已发布/已部署的
+`25a86c7` release；未为门禁单独重建 `#46` 提交的 binary。
+
+### 实跑命令与结果
+
+hermetic 测试（假 release bundle + 假 binary 模拟 build-info/index/search/
+serve，覆盖 dry-run 不执行 binary、同格式读取/回退、SQLite wal/shm sidecar
+容忍、不支持格式拒绝/不改旧代/回退、遗留代被改写检测、错误接受不支持格式
+检测、配对/归档篡改拒绝）：
+
+```bash
+python3 deploy/release/test-upgrade-rollback.py -v
+# Ran 6 tests ... OK
+```
+
+固定 bundle 真二进制命令：
+
+```bash
+# 旧 format 21 -> 新 format 22（不支持格式拒绝 + 回退原包）
+bash deploy/release/upgrade-rollback-smoke.sh \
+  /tmp/openxref-46/dist/openxref-ci-89b9297-linux.tar.gz \
+  /tmp/openxref-46/dist/openxref-ci-25a86c7-linux.tar.gz
+
+# 旧 format 22 -> 新 format 22（同格式新版读取 + 回退原包）
+bash deploy/release/upgrade-rollback-smoke.sh \
+  /tmp/openxref-46/dist/openxref-ci-c2fad54-linux.tar.gz \
+  /tmp/openxref-46/dist/openxref-ci-25a86c7-linux.tar.gz
+
+# cross-platform dry-run（不执行包内 binary）
+bash deploy/release/upgrade-rollback-smoke.sh --dry-run \
+  /tmp/openxref-46/dist/openxref-ci-89b9297-linux.tar.gz \
+  /tmp/openxref-46/dist/openxref-ci-25a86c7-linux.tar.gz
+```
+
+平台记录（**实跑**与**只做 dry-run** 分开，不把未跑平台报绿）：
+
+- **实跑（Linux x86_64）**：WSL2 Linux x86_64，Python 3.12.3。上述两条真二进制
+  命令均退出 0，`host_platform: linux/x86_64`：
+  - 不支持格式：`mode: unsupported-format-reject`，旧/新 format `21/22`，
+    extractor `43/43`，`checks: archive-verify, old-index,
+    new-format-rejected, old-index-unchanged, rollback-old-read,
+    rollback-index-unchanged`；旧 generation 由旧包新建（测试临时目录）。
+  - 同格式：`mode: same-format-read`，旧/新 format `22/22`，extractor `43/43`，
+    `checks: archive-verify, old-index, new-read, old-index-unchanged,
+    rollback-old-read, rollback-index-unchanged`。
+  - 本地 `--dry-run` 同样通过（`extractor_version: not-executed (dry-run)`）。
+- **只做 dry-run（Windows）**：Windows x86_64 + Git Bash + Python 3.12.10，
+  对同一对 Linux 归档执行 `--dry-run`（上述 89b9297→25a86c7 与
+  c2fad54→25a86c7 两条）均退出 0，`host_platform: windows/amd64`，
+  `dry_run: true`，`extractor_version`/`old_generation` 为
+  `not-executed (dry-run)`；**未执行**归档内 Linux binary，因此不声称 Windows
+  真二进制升级/回退通过。
+- **macOS**：未实跑（无 macOS 主机与固定 macOS bundle）；`--dry-run` 逻辑平台
+  无关但未在 macOS 上执行，不报绿。
+
+限制：门禁只验证给定两个同平台 package 的读取/拒绝/回退，不验证新包对旧索引
+执行 `xref index`/迁移、跨平台打包矩阵或签名/发布；真实运行要求宿主可执行包内
+binary；身份信任锚仍是当前仓库的 `verify-archive.sh`/`verify-manifest.py` 和
+`RELEASE-INFO.json`（同 D 切片威胁模型，不是可复现构建或签名证明）。CI 的
+`Release gate unit tests` 运行 hermetic 测试；未改 package/install dry-run 或
+release workflow 主干。

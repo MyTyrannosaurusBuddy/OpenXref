@@ -99,6 +99,18 @@ keysets instead of silently claiming a no-op. After that, unchanged runs
 fast-path again. This does not change `INDEX_FORMAT` and does not rewrite the
 old generation.
 
+The format number alone therefore does not identify the postings capability
+state: the two markers plus the optional `ref_origin_occurrence_keys` table
+do. Explicit `origin=` reads use the ordered origin keyset (requested symbol
+id and its alias id merged and deduplicated) when materialized, and the
+bounded exact fallback otherwise; the default union view keeps its keyset and
+the same fallback rule. A single-origin index (XNU only has `l1`) still
+materializes an origin keyset with the same row count as the default keyset
+(about 2.08M rows; the current XNU generation SQLite file is about 909.8 MB),
+so capacity baselines must count that extra postings storage. Skipping
+single-origin origin materialization while preserving fallback semantics is
+a later independent optimization.
+
 ## Source revision provenance manifest block
 
 New generations add an optional `source_revision` object to
@@ -150,6 +162,50 @@ packs remain reusable across that provenance-only generation.
 Do not rewrite an existing generation in place. Do not edit `CURRENT` while a
 server is running: it reads the generation at startup.
 
+## Local release-bundle upgrade/rollback gate
+
+`deploy/release/upgrade-rollback-smoke.sh <old-tarball> <new-tarball>` is the
+local compatibility gate between two fixed, already-built release bundles of
+the same platform. It first verifies both archives with `verify-archive.sh`
+(canonical members, exact `SHA256SUMS`, closed `RELEASE-INFO.json` identity
+and packaged binary SHA-256), requires distinct archive and build SHAs, and
+then executes the packaged binaries:
+
+- If both bundles declare the same `index_format`, the old bundle builds a
+  tiny index; the new package must read it through `xref search --json` and
+  `xref serve` (health ready with `failed_checks=[]`, capabilities/stats
+  build commit/format and snapshot id, HTTP search/file, and bundled web root
+  assets), the retained index payload must be byte-identical afterwards, and
+  the old bundle must still open and serve the original generation
+  (rollback).
+- If the formats differ, the new package must reject the old index through
+  both CLI and serve with an explicit format/rebuild error naming both the
+  old and expected format numbers, with a strict tree check proving `CURRENT`
+  and all old files are unchanged; the old bundle must still open and serve
+  the original generation.
+
+`--dry-run` performs archive verification and bundle identity/format checks
+without executing either packaged binary, reporting extractor and generation
+as `not-executed (dry-run)`. A normal run reports archive SHA-256, build SHA,
+platform, index format and extractor version for both bundles, the old
+generation id, checks performed, `dry_run`, and the host platform.
+
+Tree comparison hashes `CURRENT`, generation manifests, `index.sqlite`,
+content packs, segments and all other files. The only ignored paths are
+SQLite's transient `index.sqlite-wal` / `index.sqlite-shm` sidecars, which a
+normal read-only WAL open can create or refresh; the main database and every
+other legacy payload file are still compared byte-for-byte. After an
+unsupported-format rejection even those sidecars are included in the strict
+comparison.
+
+This is a local read/rollback gate only. It does not run `xref index` with
+the new binary against the old index, does not test automatic migration,
+does not tag/sign/publish, and covers only the exact pair of bundles passed
+on the command line. Actual execution requires a host that can run the
+bundles' packaged binary; a cross-platform `--dry-run` verifies bundle
+identity only. Fixed bundle SHAs, commands, and the Linux actual-run versus
+Windows dry-run evidence are recorded in `docs/release-external-checksums.md`.
+
 ## Source and user data
 
 - Indexing reads the source tree; it never writes source files.
@@ -185,9 +241,11 @@ server is running: it reads the generation at startup.
   Refs continuation resumes after the last included occurrence.
 - The deployed XNU snapshot is L1 tree-sitter only; SCIP multi-origin behavior
   is covered by hermetic fixtures, not a real SCIP XNU corpus.
-- Refs default union view supports opaque keyset cursors and remains
-  offset-compatible. Explicit `origin=` still uses the target-posting scan
-  (correct, but not the ordered postings seek); per-origin postings are future
-  work. Other paginated endpoints still use bounded offset paging.
+- Refs default union view and explicit `origin=` view support opaque keyset
+  cursors and remain offset-compatible. Explicit `origin=` uses the ordered
+  origin postings keyset (requested symbol plus alias id merged and
+  deduplicated) when materialized; legacy format-22 snapshots missing the
+  origin marker/table and mutable stores use the bounded exact fallback scan.
+  Other paginated endpoints still use bounded offset paging.
 - `exact` confidence is an import-audit value, not a claim that macros,
   generated inputs and compiler flags were reproduced.

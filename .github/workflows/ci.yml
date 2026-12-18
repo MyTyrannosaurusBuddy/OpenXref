@@ -112,6 +112,7 @@ jobs:
           bash deploy/release/test-package-args.sh
           bash deploy/release/test-package-provenance.sh
           python3 deploy/release/test-external-manifest.py -v
+          python3 deploy/release/test-upgrade-rollback.py -v
           bash deploy/cloud/test-source-match.sh
           python3 tools/test_compare_extractor_snapshots.py
       - name: Package dry-run

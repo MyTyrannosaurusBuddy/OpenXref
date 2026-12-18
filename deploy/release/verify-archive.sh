@@ -7,10 +7,11 @@ set -euo pipefail
 
 tarball="${1:?usage: $0 <tarball> <output-dir>}"
 out="${2:?usage: $0 <tarball> <output-dir>}"
-name="$(basename "$tarball" .tar.gz)"
 if command -v cygpath >/dev/null 2>&1; then
+    tarball="$(cygpath -u "$tarball")"
     out="$(cygpath -u "$out")"
 fi
+name="$(basename "$tarball" .tar.gz)"
 root="$out/$name"
 
 if [ -n "${PYTHON:-}" ]; then
