@@ -189,6 +189,35 @@ header {
   margin-left: 4px;
 }
 
+.file-permalink {
+  margin-left: 10px;
+  text-decoration: none;
+}
+
+.file-permalink:hover {
+  text-decoration: underline;
+}
+
+.file-permalink-status {
+  margin-left: 6px;
+  color: var(--muted);
+}
+
+.file-permalink-status.error {
+  color: var(--error);
+}
+
+.snapshot-unavailable {
+  max-width: 720px;
+  margin: 24px auto;
+  padding: 0 16px;
+}
+
+.snapshot-unavailable-note {
+  margin-top: 8px;
+  color: var(--muted);
+}
+
 mark {
   background: #fff8c5;
   color: inherit;

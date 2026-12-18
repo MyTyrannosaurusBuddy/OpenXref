@@ -1228,6 +1228,123 @@ test('search, file and line survive URL refresh and history', async ({ page }) =
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
 })
 
+test('legacy unpinned file URL remains readable and canonicalizes to current pin', async ({
+  page,
+}) => {
+  await installMocks(page)
+  await page.goto('./?path=src/systemcalls.c&line=4')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const url = new URL(page.url())
+  expect(url.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(url.searchParams.get('line')).toBe('4')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  const href = await page.locator('.file-permalink').getAttribute('href')
+  expect(href).not.toBeNull()
+  const permalink = new URL(href!)
+  expect(permalink.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(permalink.searchParams.get('line')).toBe('4')
+  expect(permalink.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  const line3 = page
+    .locator('.cm-lineNumbers .cm-gutterElement')
+    .filter({ hasText: /^3$/ })
+    .first()
+  await line3.click()
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get('line'))
+    .toBe('3')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  const updatedHref = new URL(
+    (await page.locator('.file-permalink').getAttribute('href'))!,
+  )
+  expect(updatedHref.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(updatedHref.searchParams.get('line')).toBe('3')
+  expect(updatedHref.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('pinned snapshot permalink preserves nested base, unicode path, copy and refresh', async ({
+  page,
+}) => {
+  await installMocks(page)
+  await page.addInitScript(() => {
+    ;(window as unknown as { __copiedPermalinks: string[] }).__copiedPermalinks = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          ;(window as unknown as { __copiedPermalinks: string[] }).__copiedPermalinks.push(text)
+        },
+      },
+    })
+  })
+  const pinned = new URL('http://127.0.0.1:4173/openxref/nested/project/')
+  pinned.searchParams.set('path', 'src/中文 名.c')
+  pinned.searchParams.set('line', '2')
+  pinned.searchParams.set('snapshot_id', SNAPSHOT)
+  await page.goto(pinned.toString())
+  await expect(page.locator('#filebar')).toContainText('中文 名.c')
+  await expect(page.locator('.cm-activeLineGutter').first()).toContainText('2')
+  await expect(page.locator('.file-permalink')).toHaveText('Copy permalink')
+  const current = new URL(page.url())
+  expect(current.pathname).toBe('/openxref/nested/project/')
+  expect(current.searchParams.get('path')).toBe('src/中文 名.c')
+  expect(current.searchParams.get('line')).toBe('2')
+  expect(current.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  const href = await page.locator('.file-permalink').getAttribute('href')
+  expect(href).not.toBeNull()
+  const linkUrl = new URL(href!)
+  expect(linkUrl.pathname).toBe('/openxref/nested/project/')
+  expect(linkUrl.searchParams.get('path')).toBe('src/中文 名.c')
+  expect(linkUrl.searchParams.get('line')).toBe('2')
+  expect(linkUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.locator('.file-permalink').click()
+  await expect(page.locator('.file-permalink-status')).toHaveText('Copied')
+  const copied = await page.evaluate(
+    () => (window as unknown as { __copiedPermalinks: string[] }).__copiedPermalinks,
+  )
+  expect(copied).toHaveLength(1)
+  const copiedUrl = new URL(copied[0])
+  expect(copiedUrl.pathname).toBe('/openxref/nested/project/')
+  expect(copiedUrl.searchParams.get('path')).toBe('src/中文 名.c')
+  expect(copiedUrl.searchParams.get('line')).toBe('2')
+  expect(copiedUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.reload()
+  await expect(page.locator('#filebar')).toContainText('中文 名.c')
+  const refreshed = new URL(page.url())
+  expect(refreshed.pathname).toBe('/openxref/nested/project/')
+  expect(refreshed.searchParams.get('path')).toBe('src/中文 名.c')
+  expect(refreshed.searchParams.get('line')).toBe('2')
+  expect(refreshed.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('pinned permalink reports unavailable snapshot instead of opening current version', async ({
+  page,
+}) => {
+  await installMocks(page)
+  const fileRequests: string[] = []
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file?')) fileRequests.push(request.url())
+  })
+  const stale = new URL('http://127.0.0.1:4173/openxref/')
+  stale.searchParams.set('path', 'src/systemcalls.c')
+  stale.searchParams.set('line', '4')
+  stale.searchParams.set('snapshot_id', 'old-snapshot-0')
+  await page.goto(stale.toString())
+  const unavailable = page.locator('.snapshot-unavailable')
+  await expect(unavailable).toBeVisible()
+  await expect(unavailable).toContainText('Pinned snapshot old-snapshot-0 is unavailable')
+  await expect(unavailable).toContainText(SNAPSHOT)
+  await expect(unavailable).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('#filebar')).toBeHidden()
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('#stats')).toContainText('Pinned snapshot unavailable')
+  expect(fileRequests).toHaveLength(0)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe('old-snapshot-0')
+})
+
 test('include paths are clickable navigation targets', async ({ page }) => {
   const includeSpans = {
     ...defaultSpans,

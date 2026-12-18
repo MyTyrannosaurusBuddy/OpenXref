@@ -336,6 +336,31 @@ async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
 }
 
 let snapshotErrorShown = false
+function showPinnedSnapshotUnavailable(pinned: string, current: string) {
+  currentPath = null
+  clearXref()
+  clearSpanDecorations()
+  show('results')
+  resultsEl.replaceChildren()
+  const box = el('div', 'snapshot-unavailable')
+  box.setAttribute('role', 'alert')
+  box.appendChild(
+    el(
+      'div',
+      'error',
+      `Pinned snapshot ${pinned} is unavailable. This server only serves the currently loaded snapshot ${current}; this permalink cannot open the original snapshot.`,
+    ),
+  )
+  box.appendChild(
+    el(
+      'div',
+      'snapshot-unavailable-note',
+      'No fallback to the current snapshot was performed; open this permalink on a server serving its pinned snapshot.',
+    ),
+  )
+  resultsEl.appendChild(box)
+}
+
 function showSnapshotError(error: unknown) {
   if (snapshotErrorShown) return
   snapshotErrorShown = true
@@ -386,6 +411,8 @@ interface UrlState {
   line?: number
   /** 1-based UTF-16 character in the URL. */
   char?: number
+  /** Explicit pinned snapshot for a file permalink (loaded snapshot id). */
+  snapshot?: string
 }
 
 function normalizeSearchMode(value: string | null | undefined): SearchMode {
@@ -410,6 +437,78 @@ function readUrlState(): UrlState {
     path: params.get('path') || undefined,
     line: positiveInt(params.get('line')),
     char: positiveInt(params.get('char')),
+    snapshot: params.get('snapshot_id') || undefined,
+  }
+}
+
+let filePermalinkEl: HTMLAnchorElement | null = null
+let filePermalinkStatusEl: HTMLSpanElement | null = null
+
+function buildFilePermalink(path: string, line1: number, char1?: number): string {
+  const url = new URL(location.href)
+  const params = new URLSearchParams()
+  params.set('path', path)
+  params.set('line', String(line1 >= 1 ? line1 : 1))
+  if (char1 !== undefined && char1 >= 1) params.set('char', String(char1))
+  if (snapshotId) params.set('snapshot_id', snapshotId)
+  url.search = params.toString()
+  url.hash = ''
+  return url.toString()
+}
+
+function currentFilePermalink(): string {
+  const url = new URL(location.href)
+  const path = currentPath ?? url.searchParams.get('path') ?? ''
+  const lineRaw = url.searchParams.get('line')
+  const line = lineRaw && /^[1-9]\d*$/.test(lineRaw) ? Number(lineRaw) : 1
+  const charRaw = url.searchParams.get('char')
+  const char = charRaw && /^[1-9]\d*$/.test(charRaw) ? Number(charRaw) : undefined
+  return buildFilePermalink(path, line, char)
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fall through to the legacy selection copy below.
+  }
+  try {
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.select()
+    const copied =
+      typeof document.execCommand === 'function' && document.execCommand('copy')
+    textarea.remove()
+    return copied
+  } catch {
+    return false
+  }
+}
+
+function fileUrlState(path: string, line1: number, char1?: number): UrlState {
+  const state: UrlState = { path, line: line1 }
+  if (char1 !== undefined) state.char = char1
+  if (snapshotId) state.snapshot = snapshotId
+  return state
+}
+
+function syncFilePermalink(state: UrlState): void {
+  if (!filePermalinkEl || !state.path) return
+  filePermalinkEl.href = buildFilePermalink(
+    state.path,
+    state.line && state.line >= 1 ? state.line : 1,
+    state.char,
+  )
+  if (filePermalinkStatusEl) {
+    filePermalinkStatusEl.textContent = ''
+    filePermalinkStatusEl.classList.remove('error')
   }
 }
 
@@ -421,10 +520,12 @@ function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
   if (state.path) params.set('path', state.path)
   if (state.line) params.set('line', String(state.line))
   if (state.char) params.set('char', String(state.char))
+  if (state.snapshot) params.set('snapshot_id', state.snapshot)
   const suffix = params.toString()
   const url = `${location.pathname}${suffix ? `?${suffix}` : ''}`
   if (mode === 'replace') history.replaceState(state, '', url)
   else history.pushState(state, '', url)
+  syncFilePermalink(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -808,7 +909,7 @@ view.dom.addEventListener('click', (event) => {
   event.preventDefault()
   event.stopPropagation()
   scrollToAbsolute(line1 - 1, true)
-  recordState({ path: currentPath, line: line1 }, 'push')
+  recordState(fileUrlState(currentPath, line1), 'push')
 })
 
 // Debug handle for UI automation (harmless in production).
@@ -1696,6 +1797,28 @@ function renderFilebar(path: string, start: number, end: number, total: number) 
   filebarEl.appendChild(
     el('span', 'filebar-meta', `lines ${start + 1}–${end} of ${total}`),
   )
+  const permalink = document.createElement('a')
+  permalink.className = 'file-link file-permalink'
+  permalink.textContent = 'Copy permalink'
+  permalink.title = 'Copy a snapshot-pinned link to this file and line'
+  permalink.setAttribute('aria-label', 'Copy snapshot permalink for this file and line')
+  permalink.href = buildFilePermalink(path, 1)
+  permalink.addEventListener('click', (event) => {
+    event.preventDefault()
+    const url = currentFilePermalink()
+    permalink.href = url
+    void copyTextToClipboard(url).then((copied) => {
+      if (!filePermalinkStatusEl) return
+      filePermalinkStatusEl.textContent = copied ? 'Copied' : 'Copy failed'
+      filePermalinkStatusEl.classList.toggle('error', !copied)
+    })
+  })
+  filebarEl.appendChild(permalink)
+  const permalinkStatus = el('span', 'file-permalink-status', '')
+  permalinkStatus.setAttribute('role', 'status')
+  filebarEl.appendChild(permalinkStatus)
+  filePermalinkEl = permalink
+  filePermalinkStatusEl = permalinkStatus
 }
 
 function clearSpanDecorations() {
@@ -2015,11 +2138,11 @@ async function openFile(
       effects: langCompartment.reconfigure(langExt(res.lang)),
     })
     const urlChar = opts.recordChar ?? targetChar
-    const state: UrlState = {
+    const state = fileUrlState(
       path,
-      line: (targetLine !== undefined ? targetLine : 0) + 1,
-    }
-    if (urlChar !== undefined) state.char = urlChar + 1
+      (targetLine !== undefined ? targetLine : 0) + 1,
+      urlChar !== undefined ? urlChar + 1 : undefined,
+    )
     if (opts.recordHistory !== false) {
       recordState(state, 'push')
     } else {
@@ -2317,7 +2440,7 @@ function selectCommitted(path: string, line0: number, char0: number): boolean {
     selection: { anchor: pos },
     effects: EditorView.scrollIntoView(pos, { y: 'center' }),
   })
-  recordState({ path, line: line0 + 1, char: char0 + 1 }, 'push')
+  recordState(fileUrlState(path, line0 + 1, char0 + 1), 'push')
   return true
 }
 
@@ -2792,6 +2915,13 @@ async function bootstrap() {
     showSnapshotError(new SnapshotError('index returned an empty snapshot id'))
     return
   }
+  const initial = readUrlState()
+  if (initial.snapshot && initial.snapshot !== stats.snapshot_id) {
+    snapshotId = ''
+    statsEl.textContent = `Pinned snapshot unavailable · server currently serves ${stats.snapshot_id}`
+    showPinnedSnapshotUnavailable(initial.snapshot, stats.snapshot_id)
+    return
+  }
   snapshotId = stats.snapshot_id
   await loadDirectoryPaginationCapability()
   let text = `${stats.indexed_files} files · ${stats.symbols} symbols · ${stats.refs} refs · ${stats.generation}`
@@ -2811,7 +2941,6 @@ async function bootstrap() {
   } catch (e) {
     treeEl.appendChild(el('div', 'error', String(e)))
   }
-  const initial = readUrlState()
   if (initial.q || initial.path || initial.dir !== undefined) {
     await applyUrlState(initial)
   } else {

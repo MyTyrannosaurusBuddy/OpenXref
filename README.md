@@ -162,6 +162,15 @@ automated Playwright tests can exercise the bounded DOM cap without rendering
 configuration/API surface, and production defaults to
 `DIRECTORY_ROW_LIMIT=1000`.
 
+File views expose a snapshot-pinned permalink: file URLs include `snapshot_id`
+alongside `path`, `line` (and optional `char`), and the **Copy permalink**
+control copies that URL while preserving any nested deployment base and
+non-ASCII paths. Opening a pinned URL against a server whose loaded snapshot
+differs shows an explicit `Pinned snapshot ... is unavailable` state and does
+not fall back to the current snapshot or try to load an absent retained
+snapshot. Legacy unpinned file URLs remain readable and open on the currently
+loaded snapshot, canonicalized with its `snapshot_id`.
+
 ## Query syntax
 
 ```
