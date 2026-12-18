@@ -2831,3 +2831,104 @@ fn one_hop_relationship_query_is_pinned_bounded_and_tracks_origin_replace() {
             if requested == new_gen && loaded == old_generation
     ));
 }
+
+#[test]
+fn old_format_22_snapshot_without_origin_indexes_fails_closed_for_explicit_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("demo.c"), "int g; int x; int y;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("locals.scip");
+    fs::write(&scip_path, local_scopres_scip_index(root.path(), false)).unwrap();
+    let report = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "A".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+    let gen = report.generation;
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows = s.store().scip_relationships(Some("A")).unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row.source_symbol == "cxx . demo.c/ g#" && row.target_symbol == "local 0")
+        .or_else(|| rows.first())
+        .expect("imported relationship row");
+    let source_id = row.source_symbol_id;
+    let target_id = row.target_symbol_id;
+    drop(s);
+
+    // Simulate a pre-index format-22 snapshot: drop only the two new
+    // explicit-origin composite indexes, leaving the old format-22 schema.
+    let db_path = idx
+        .path()
+        .join("generations")
+        .join(&gen)
+        .join("index.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "DROP INDEX idx_relationships_source_origin;
+         DROP INDEX idx_relationships_target_origin;",
+    )
+    .unwrap();
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (
+               'idx_relationships_source_origin', 'idx_relationships_target_origin')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+    drop(conn);
+
+    // The old snapshot still opens and unfiltered queries still work, but
+    // explicit-origin queries fail closed instead of silently scanning.
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(s.snapshot_id(), gen);
+    let outgoing = s
+        .relationships_one_hop(
+            &gen,
+            source_id,
+            RelationshipDirection::Outgoing,
+            Some("A"),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            outgoing,
+            RelationshipQueryError::MissingOriginIndex {
+                index: "idx_relationships_source_origin"
+            }
+        ),
+        "{outgoing:?}"
+    );
+    assert!(outgoing.to_string().contains("rebuild"));
+    let incoming = s
+        .relationships_one_hop(
+            &gen,
+            target_id,
+            RelationshipDirection::Incoming,
+            Some("A"),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            incoming,
+            RelationshipQueryError::MissingOriginIndex {
+                index: "idx_relationships_target_origin"
+            }
+        ),
+        "{incoming:?}"
+    );
+    let all = s
+        .relationships_one_hop(&gen, source_id, RelationshipDirection::Outgoing, None, None)
+        .unwrap();
+    assert_eq!(all.edges.len(), rows.len());
+}

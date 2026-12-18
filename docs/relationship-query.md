@@ -25,8 +25,10 @@ let page = searcher.relationships_one_hop(
 `Searcher` 已加载的句柄 + 显式 `snapshot_id` pin 共同确定查询代；pin 不匹配
 返回 typed `SnapshotMismatch { requested, loaded }`，不读取别的代。`symbol_id`
 不存在返回 typed `UnknownSymbol { snapshot_id, symbol_id }`；`limit` 为 0 或
-大于 `MAX_RELATIONSHIP_LIMIT=100` 返回 typed `InvalidLimit`；其他存储错误包装为
-`RelationshipQueryError::Store`。
+大于 `MAX_RELATIONSHIP_LIMIT=100` 返回 typed `InvalidLimit`；旧 format-22 快照
+缺少显式 origin 所需复合索引时返回 typed
+`MissingOriginIndex { index }` 并提示用 `xref index` 重建（不会静默退回逐行
+过滤的慢路径）；其他存储错误包装为 `RelationshipQueryError::Store`。
 
 ## 查询层限制与顺序
 
@@ -38,8 +40,11 @@ let page = searcher.relationships_one_hop(
   `idx_relationships_target_origin(target_symbol_id, origin, id)`，在查询层
   同时 seek endpoint 与 origin 并直接按 `id` 顺序取 `LIMIT limit+1`；不会
   先扫描 endpoint 的全部 origin 扇出再逐行过滤。索引只新增在新建快照的
-  `SCHEMA` 中，`INDEX_FORMAT` 仍为 22；既有 format-22 快照没有这两个索引时
-  查询仍保持原语义与顺序（按原索引执行；如需该有界执行计划需重建索引）。
+  `SCHEMA` 中，`INDEX_FORMAT` 仍为 22。既有未重建的 format-22 快照（包括
+  本次变更前生成的 generation/pinned 代）缺少这两个索引时，显式 origin 查询
+  在查询层 **fail closed** 返回 typed `MissingOriginIndex { index }` 并提示
+  `xref index` 重建；不会静默执行旧的逐行过滤路径。不带 origin 的查询以及
+  其他功能仍可读取该快照。
 - SQL 直接带 `LIMIT ?` 只取 `limit + 1` 行：多出的第 1 行仅用于设置
   `truncated=true` 并丢弃；不会先用无界查询取出全部边再截断。
 - 稳定顺序按不可变 snapshot 内的 `symbol_relationships.id` 升序；同一代重复
@@ -92,7 +97,11 @@ cargo test -p xref-index --test scip_relationships one_hop_relationship_query --
 - 替换 A 关系为空后，新代只查询到 B 的边；旧 pinned 代用
   `Searcher::open_generation` + 旧 pin 仍查询到旧 A/B 边，且用新 pin 查询旧代
   返回 typed `SnapshotMismatch`。
+- `old_format_22_snapshot_without_origin_indexes_fails_closed_for_explicit_origin`：
+  模拟移除两个新复合索引的旧 format-22 快照后，仍可 `Searcher::open` 且
+  不带 origin 的查询继续工作；显式 origin 的 Outgoing/Incoming 均返回对应
+  typed `MissingOriginIndex`（含 `rebuild` 提示），不会静默走慢路径。
 
 限制：仅 library 单跳查询；不提供多跳/图 API/HTTP/UI/MCP/refs；不改变
-`symbol_relationships` 表/格式（format 22 不变，仅新增两个查询复合索引）；
-未做真实大语料查询延迟基准。
+`symbol_relationships` 表/格式（format 22 不变，仅新增两个查询复合索引，
+旧快照显式 origin 需重建才能获得该查询）；未做真实大语料查询延迟基准。

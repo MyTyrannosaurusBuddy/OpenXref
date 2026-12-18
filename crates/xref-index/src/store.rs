@@ -747,6 +747,10 @@ pub enum RelationshipQueryError {
     InvalidLimit { limit: usize, max: usize },
     #[error("unknown symbol handle {symbol_id} in snapshot {snapshot_id:?}")]
     UnknownSymbol { snapshot_id: String, symbol_id: i64 },
+    #[error(
+        "snapshot lacks required relationship origin index {index}; rebuild it with `xref index`"
+    )]
+    MissingOriginIndex { index: &'static str },
     #[error(transparent)]
     Store(#[from] anyhow::Error),
 }
@@ -2074,6 +2078,14 @@ impl Store {
         )? != 0)
     }
 
+    pub(crate) fn has_index(&self, name: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+            params![name],
+            |r| r.get::<_, i64>(0),
+        )? != 0)
+    }
+
     /// Read persisted SCIP relationship rows for the current snapshot,
     /// optionally restricted to one origin. Raw endpoint identities, every
     /// flag and origin are returned; ordering is deterministic. This is a
@@ -2173,6 +2185,18 @@ impl Store {
     ) -> Result<(Vec<RelationshipEdge>, bool)> {
         if !self.has_table("symbol_relationships")? {
             return Ok((Vec::new(), false));
+        }
+        if origin.is_some() {
+            let index = match direction {
+                RelationshipDirection::Outgoing => "idx_relationships_source_origin",
+                RelationshipDirection::Incoming => "idx_relationships_target_origin",
+            };
+            if !self.has_index(index)? {
+                anyhow::bail!(
+                    "snapshot lacks required relationship origin index {index}; \
+                     rebuild it with `xref index`"
+                );
+            }
         }
         let fetch_limit = limit.saturating_add(1).min(i64::MAX as usize) as i64;
         let mut out = Vec::new();
@@ -10265,5 +10289,51 @@ mod tests {
                  small={small_missing}, large={large_missing}"
             );
         }
+    }
+
+    #[test]
+    fn one_hop_origin_query_fails_closed_without_composite_index() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let source = add_symbol(&mut s, "c::source", "source", "function");
+        let target = add_symbol(&mut s, "c::target", "target", "function");
+        s.conn
+            .execute(
+                "INSERT INTO symbol_relationships(
+                    origin, source_symbol_id, target_symbol_id,
+                    source_raw_symbol, target_raw_symbol, source_file_id,
+                    is_reference, is_implementation, is_type_definition, is_definition
+                 ) VALUES('A', ?1, ?2, 'source', 'target', ?3, 0, 0, 0, 0)",
+                params![source, target, fid],
+            )
+            .unwrap();
+        s.conn
+            .execute_batch(
+                "DROP INDEX idx_relationships_source_origin;
+                 DROP INDEX idx_relationships_target_origin;",
+            )
+            .unwrap();
+
+        let outgoing = s
+            .relationships_one_hop_for_symbol(source, RelationshipDirection::Outgoing, Some("A"), 5)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            outgoing.contains("idx_relationships_source_origin") && outgoing.contains("rebuild"),
+            "{outgoing}"
+        );
+        let incoming = s
+            .relationships_one_hop_for_symbol(target, RelationshipDirection::Incoming, Some("A"), 5)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            incoming.contains("idx_relationships_target_origin") && incoming.contains("rebuild"),
+            "{incoming}"
+        );
+        // The unfiltered path does not need the origin composite indexes.
+        let (all, _) = s
+            .relationships_one_hop_for_symbol(source, RelationshipDirection::Outgoing, None, 5)
+            .unwrap();
+        assert_eq!(all.len(), 1);
     }
 }

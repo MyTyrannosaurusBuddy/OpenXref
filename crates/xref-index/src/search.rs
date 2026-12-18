@@ -599,6 +599,19 @@ impl Searcher {
                 symbol_id,
             });
         }
+        if origin.is_some() {
+            let index = match direction {
+                RelationshipDirection::Outgoing => "idx_relationships_source_origin",
+                RelationshipDirection::Incoming => "idx_relationships_target_origin",
+            };
+            if !self
+                .store
+                .has_index(index)
+                .map_err(RelationshipQueryError::Store)?
+            {
+                return Err(RelationshipQueryError::MissingOriginIndex { index });
+            }
+        }
         let (edges, truncated) = self
             .store
             .relationships_one_hop_for_symbol(symbol_id, direction, origin, limit)
