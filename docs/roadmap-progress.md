@@ -157,6 +157,22 @@ semantics.
 Not yet delivered: early 434,529 config reconstruction, 100k/1M runs, mixed
 concurrency latency/SLOs and OpenGrok task comparison.
 
+### CI flake follow-up: Windows `docids` SQLite lock (tracked, uninvestigated)
+
+- Failure observed on commit `084ed2f4cae187f3aaa8bb2810368faf18a0df39`, CI run
+  [50244528914](https://github.com/MyTyrannosaurusBuddy/OpenXref/actions/runs/50244528914),
+  job `rust (windows-latest)`: `docids::tests::ids_are_unique_under_concurrency`
+  at `crates/xref-index/src/docids.rs:184` / `:193` panicked with
+  `Err(database is locked)` (`145 passed; 1 failed` in `xref-index --lib`).
+- Same test passed on Windows in subsequent runs: `a2f0cd1` run `50246202903`,
+  `6f3059f` run `50252110144`, `d3fd954` run `50252981446`; Linux/macOS jobs
+  were green throughout.
+- Status: recorded follow-up only; not yet reproduced/diagnosed, so no core
+  behavior changed. Next step is to distinguish a test-concurrency/timing
+  failure from real SQLite lock contention (e.g. run the test repeatedly on
+  Windows or inspect docids write/read lock behavior) before any fix; do not
+  dismiss as "just rerun".
+
 ### #39 (commit `1986176`, fixture `tools/scip-fixture-cpp`)
 
 - Real C++20 fixture with shared header/3 TUs, two overloads,
