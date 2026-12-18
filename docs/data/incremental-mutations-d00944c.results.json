@@ -1,0 +1,896 @@
+{
+  "comparison": {
+    "clean_logical_digest": {
+      "combined": "df70d5b467b8536450f89aaca72625c2d0708da8ff9621a5d18f69e570ef7ff4",
+      "rows": {
+        "files": 15,
+        "ref_targets": 15,
+        "refs": 15,
+        "symbol_locations": 30,
+        "symbols": 30
+      },
+      "tables": {
+        "files": "7fb91b2eac58b398feb43b2d3bf0800ac62056468006a184adb5852bd5bd7853",
+        "ref_targets": "b21b4d3b624bb4afb4d27642aa82472e524a37bbe11ad150d3d64466a5626a6b",
+        "refs": "195bd1e06a62b9935b0faff5b5d3bcda401517220cdf3c7f505410ed7c649dd0",
+        "symbol_locations": "d2cf24fdb84cb0377e00f2bd5a7cf297ad2a2fbbad6045b5166edb5601e46539",
+        "symbols": "8bbbb45a954f312f14cc48fa13d5d89b928093ba251f39db42ee2bcd01f8a011"
+      }
+    },
+    "disk_bytes": {
+      "clean_generation": 271282,
+      "clean_index_dir": 310220,
+      "clean_minus_incremental_generation_bytes": 4561,
+      "clean_minus_incremental_index_dir_bytes": -301383,
+      "full_generation": 271282,
+      "incremental_generation": 266721,
+      "incremental_index_dir": 611603
+    },
+    "facts": {
+      "clean_rebuild": {
+        "hits": 0,
+        "misses": 15
+      },
+      "full": {
+        "hits": 0,
+        "misses": 15
+      },
+      "incremental_mutations": {
+        "hits": 13,
+        "misses": 2
+      }
+    },
+    "incremental_logical_digest": {
+      "combined": "df70d5b467b8536450f89aaca72625c2d0708da8ff9621a5d18f69e570ef7ff4",
+      "rows": {
+        "files": 15,
+        "ref_targets": 15,
+        "refs": 15,
+        "symbol_locations": 30,
+        "symbols": 30
+      },
+      "tables": {
+        "files": "7fb91b2eac58b398feb43b2d3bf0800ac62056468006a184adb5852bd5bd7853",
+        "ref_targets": "b21b4d3b624bb4afb4d27642aa82472e524a37bbe11ad150d3d64466a5626a6b",
+        "refs": "195bd1e06a62b9935b0faff5b5d3bcda401517220cdf3c7f505410ed7c649dd0",
+        "symbol_locations": "d2cf24fdb84cb0377e00f2bd5a7cf297ad2a2fbbad6045b5166edb5601e46539",
+        "symbols": "8bbbb45a954f312f14cc48fa13d5d89b928093ba251f39db42ee2bcd01f8a011"
+      }
+    },
+    "incremental_vs_clean_logical_digest_equal": true,
+    "incremental_vs_clean_manifest_equal": true,
+    "peak_rss_kb": {
+      "clean_minus_incremental": -680,
+      "clean_rebuild": 16560,
+      "full": 16788,
+      "incremental_mutations": 17240
+    },
+    "point_mismatches": [],
+    "query_mismatches": [],
+    "query_payload_normalization": "snapshot_id and generation removed; all hit/count/evidence fields compared",
+    "wall_s": {
+      "clean_minus_incremental_s": 0.0217,
+      "clean_rebuild": 0.2258,
+      "full": 0.2383,
+      "incremental_mutations": 0.2041
+    }
+  },
+  "corpus": {
+    "after": {
+      "bytes": 2135,
+      "digest_sha256": "d90e9b14392c54eb7688f917b86ffd3a5bd88bc2b56633061f90cea037977be3",
+      "files": 15,
+      "paths": [
+        "src/added_a.c",
+        "src/added_b.c",
+        "src/keep.c",
+        "src/mod_00.c",
+        "src/mod_01.c",
+        "src/mod_02.c",
+        "src/mod_03.c",
+        "src/mod_04.c",
+        "src/mod_05.c",
+        "src/mod_06.c",
+        "src/mod_07.c",
+        "src/mod_08.c",
+        "src/mod_09.c",
+        "src/rename_after_a.c",
+        "src/rename_after_b.c"
+      ]
+    },
+    "before": {
+      "bytes": 2147,
+      "digest_sha256": "95443dc36182623fbfa3ae121f7ff2724149219b0e9c427562b32ae14132d8e4",
+      "files": 15,
+      "paths": [
+        "src/delete_a.c",
+        "src/delete_b.c",
+        "src/keep.c",
+        "src/mod_00.c",
+        "src/mod_01.c",
+        "src/mod_02.c",
+        "src/mod_03.c",
+        "src/mod_04.c",
+        "src/mod_05.c",
+        "src/mod_06.c",
+        "src/mod_07.c",
+        "src/mod_08.c",
+        "src/mod_09.c",
+        "src/rename_before_a.c",
+        "src/rename_before_b.c"
+      ]
+    }
+  },
+  "extractor_bump_record": {
+    "commit": "46b13056d8d9065776ff19dabe71af40801befb6",
+    "from_extractor_version": 42,
+    "reason": "Extractor 43 stops unnamed C/C++ parameter type identifiers (for example `void f(thread_t)` and `thread_t *`) from being published as variable definitions; removing those bogus variables stops suppressing the type occurrence as a definition position and stops them shadowing the real type, which explains the symbol and reference redistribution.",
+    "refs_delta_by_kind_status": {
+      "call": {
+        "ambiguous": -191,
+        "resolved": -160,
+        "unresolved": 347,
+        "unsupported": 4
+      },
+      "reference": {
+        "ambiguous": -8712,
+        "resolved": 6327,
+        "unresolved": 2583,
+        "unsupported": 1
+      },
+      "type": {
+        "ambiguous": 11786,
+        "resolved": -2402,
+        "unresolved": 3726,
+        "unsupported": 4
+      }
+    },
+    "refs_delta_by_status": {
+      "ambiguous": 2883,
+      "resolved": 3765,
+      "unresolved": 6656,
+      "unsupported": 9
+    },
+    "symbols_delta_by_kind": {
+      "class": 0,
+      "enum": 0,
+      "field": 0,
+      "function": 0,
+      "macro": 0,
+      "namespace": 0,
+      "struct": 0,
+      "type_alias": 0,
+      "union": 0,
+      "variable": -6184
+    },
+    "to_extractor_version": 43
+  },
+  "file_set_checks": {
+    "clean_files": [
+      "src/added_a.c",
+      "src/added_b.c",
+      "src/keep.c",
+      "src/mod_00.c",
+      "src/mod_01.c",
+      "src/mod_02.c",
+      "src/mod_03.c",
+      "src/mod_04.c",
+      "src/mod_05.c",
+      "src/mod_06.c",
+      "src/mod_07.c",
+      "src/mod_08.c",
+      "src/mod_09.c",
+      "src/rename_after_a.c",
+      "src/rename_after_b.c"
+    ],
+    "errors": [],
+    "expected_final": [
+      "src/added_a.c",
+      "src/added_b.c",
+      "src/keep.c",
+      "src/mod_00.c",
+      "src/mod_01.c",
+      "src/mod_02.c",
+      "src/mod_03.c",
+      "src/mod_04.c",
+      "src/mod_05.c",
+      "src/mod_06.c",
+      "src/mod_07.c",
+      "src/mod_08.c",
+      "src/mod_09.c",
+      "src/rename_after_a.c",
+      "src/rename_after_b.c"
+    ],
+    "expected_initial": [
+      "src/delete_a.c",
+      "src/delete_b.c",
+      "src/keep.c",
+      "src/mod_00.c",
+      "src/mod_01.c",
+      "src/mod_02.c",
+      "src/mod_03.c",
+      "src/mod_04.c",
+      "src/mod_05.c",
+      "src/mod_06.c",
+      "src/mod_07.c",
+      "src/mod_08.c",
+      "src/mod_09.c",
+      "src/rename_before_a.c",
+      "src/rename_before_b.c"
+    ],
+    "incremental_files": [
+      "src/added_a.c",
+      "src/added_b.c",
+      "src/keep.c",
+      "src/mod_00.c",
+      "src/mod_01.c",
+      "src/mod_02.c",
+      "src/mod_03.c",
+      "src/mod_04.c",
+      "src/mod_05.c",
+      "src/mod_06.c",
+      "src/mod_07.c",
+      "src/mod_08.c",
+      "src/mod_09.c",
+      "src/rename_after_a.c",
+      "src/rename_after_b.c"
+    ],
+    "old_generation_files": [
+      "src/delete_a.c",
+      "src/delete_b.c",
+      "src/keep.c",
+      "src/mod_00.c",
+      "src/mod_01.c",
+      "src/mod_02.c",
+      "src/mod_03.c",
+      "src/mod_04.c",
+      "src/mod_05.c",
+      "src/mod_06.c",
+      "src/mod_07.c",
+      "src/mod_08.c",
+      "src/mod_09.c",
+      "src/rename_before_a.c",
+      "src/rename_before_b.c"
+    ]
+  },
+  "generator_version": 1,
+  "golden_checks": {
+    "failures": [],
+    "old_files": [
+      {
+        "errors": [],
+        "expected": "readable",
+        "ok": true,
+        "path": "src/delete_a.c",
+        "snapshot_id": "gen-1797577692555",
+        "status": 200
+      },
+      {
+        "errors": [],
+        "expected": "readable",
+        "ok": true,
+        "path": "src/delete_b.c",
+        "snapshot_id": "gen-1797577692555",
+        "status": 200
+      },
+      {
+        "errors": [],
+        "expected": "readable",
+        "ok": true,
+        "path": "src/rename_before_a.c",
+        "snapshot_id": "gen-1797577692555",
+        "status": 200
+      },
+      {
+        "errors": [],
+        "expected": "readable",
+        "ok": true,
+        "path": "src/keep.c",
+        "snapshot_id": "gen-1797577692555",
+        "status": 200
+      },
+      {
+        "code": "not_found",
+        "errors": [],
+        "expected": "absent",
+        "ok": true,
+        "path": "src/added_a.c",
+        "status": 404
+      },
+      {
+        "code": "not_found",
+        "errors": [],
+        "expected": "absent",
+        "ok": true,
+        "path": "src/added_b.c",
+        "status": 404
+      },
+      {
+        "code": "not_found",
+        "errors": [],
+        "expected": "absent",
+        "ok": true,
+        "path": "src/rename_after_a.c",
+        "status": 404
+      },
+      {
+        "code": "not_found",
+        "errors": [],
+        "expected": "absent",
+        "ok": true,
+        "path": "src/rename_after_b.c",
+        "status": 404
+      }
+    ],
+    "points": [
+      {
+        "character": 31,
+        "definitions": [
+          {
+            "path": "src/keep.c",
+            "start_character": 4,
+            "start_line": 0,
+            "target_kind": "function",
+            "target_name": "mutation_keep_symbol"
+          }
+        ],
+        "errors": [],
+        "generation": "gen-1797577692555",
+        "id": "keep_point_old",
+        "line": 1,
+        "ok": true,
+        "path": "src/keep.c",
+        "snapshot": "old",
+        "status": 200,
+        "transport": "retained_snapshot_http"
+      },
+      {
+        "character": 31,
+        "clean_status": 0,
+        "definitions": [
+          {
+            "path": "src/keep.c",
+            "start_character": 4,
+            "start_line": 0,
+            "target_kind": "function",
+            "target_name": "mutation_keep_symbol"
+          }
+        ],
+        "errors": [],
+        "generation": "gen-1797577692787",
+        "id": "keep_point_new",
+        "incremental_status": 0,
+        "line": 1,
+        "ok": true,
+        "path": "src/keep.c",
+        "snapshot": "new",
+        "transport": "cli_json"
+      },
+      {
+        "character": 36,
+        "definitions": [
+          {
+            "path": "src/delete_a.c",
+            "start_character": 4,
+            "start_line": 0,
+            "target_kind": "function",
+            "target_name": "mutation_deleted_a"
+          }
+        ],
+        "errors": [],
+        "generation": "gen-1797577692555",
+        "id": "delete_point_old",
+        "line": 1,
+        "ok": true,
+        "path": "src/delete_a.c",
+        "snapshot": "old",
+        "status": 200,
+        "transport": "retained_snapshot_http"
+      },
+      {
+        "character": 35,
+        "definitions": [
+          {
+            "path": "src/rename_before_a.c",
+            "start_character": 4,
+            "start_line": 0,
+            "target_kind": "function",
+            "target_name": "mutation_rename_a"
+          }
+        ],
+        "errors": [],
+        "generation": "gen-1797577692555",
+        "id": "rename_point_old",
+        "line": 1,
+        "ok": true,
+        "path": "src/rename_before_a.c",
+        "snapshot": "old",
+        "status": 200,
+        "transport": "retained_snapshot_http"
+      },
+      {
+        "character": 35,
+        "clean_status": 0,
+        "definitions": [
+          {
+            "path": "src/rename_after_a.c",
+            "start_character": 4,
+            "start_line": 0,
+            "target_kind": "function",
+            "target_name": "mutation_rename_a"
+          }
+        ],
+        "errors": [],
+        "generation": "gen-1797577692787",
+        "id": "rename_point_new",
+        "incremental_status": 0,
+        "line": 1,
+        "ok": true,
+        "path": "src/rename_after_a.c",
+        "snapshot": "new",
+        "transport": "cli_json"
+      },
+      {
+        "character": 34,
+        "clean_status": 0,
+        "definitions": [
+          {
+            "path": "src/added_a.c",
+            "start_character": 4,
+            "start_line": 0,
+            "target_kind": "function",
+            "target_name": "mutation_added_a"
+          }
+        ],
+        "errors": [],
+        "generation": "gen-1797577692787",
+        "id": "added_point_new",
+        "incremental_status": 0,
+        "line": 1,
+        "ok": true,
+        "path": "src/added_a.c",
+        "snapshot": "new",
+        "transport": "cli_json"
+      },
+      {
+        "character": 36,
+        "clean_status": 1,
+        "clean_stderr": "Error: file not found: src/delete_a.c",
+        "errors": [],
+        "expected": "missing",
+        "generation": "gen-1797577692787",
+        "id": "deleted_point_new_absent",
+        "incremental_status": 1,
+        "incremental_stderr": "Error: file not found: src/delete_a.c",
+        "line": 1,
+        "ok": true,
+        "path": "src/delete_a.c",
+        "snapshot": "new",
+        "transport": "cli_json_error"
+      },
+      {
+        "character": 35,
+        "clean_status": 1,
+        "clean_stderr": "Error: file not found: src/rename_before_a.c",
+        "errors": [],
+        "expected": "missing",
+        "generation": "gen-1797577692787",
+        "id": "rename_before_point_new_absent",
+        "incremental_status": 1,
+        "incremental_stderr": "Error: file not found: src/rename_before_a.c",
+        "line": 1,
+        "ok": true,
+        "path": "src/rename_before_a.c",
+        "snapshot": "new",
+        "transport": "cli_json_error"
+      },
+      {
+        "character": 34,
+        "code": "not_found",
+        "errors": [],
+        "expected": "missing",
+        "generation": "gen-1797577692555",
+        "id": "added_point_old_absent",
+        "line": 1,
+        "ok": true,
+        "path": "src/added_a.c",
+        "snapshot": "old",
+        "status": 404,
+        "transport": "retained_snapshot_http"
+      }
+    ],
+    "queries": [
+      {
+        "errors": [],
+        "generation": "gen-1797577692555",
+        "id": "deleted_search_old",
+        "ok": true,
+        "query": "mutation_deleted_a",
+        "snapshot": "old",
+        "status": 200,
+        "summary": {
+          "complete": true,
+          "hit_count": 2,
+          "paths": [
+            "src/delete_a.c"
+          ],
+          "truncated": false
+        },
+        "transport": "retained_snapshot_http"
+      },
+      {
+        "clean_status": 0,
+        "clean_wall_s": 0.0041,
+        "errors": [],
+        "generation": "gen-1797577692787",
+        "id": "deleted_search_new",
+        "incremental_status": 0,
+        "incremental_wall_s": 0.0054,
+        "ok": true,
+        "query": "mutation_deleted_a",
+        "snapshot": "new",
+        "summary": {
+          "complete": true,
+          "hit_count": 0,
+          "paths": [],
+          "truncated": false
+        },
+        "transport": "cli_json"
+      },
+      {
+        "errors": [],
+        "generation": "gen-1797577692555",
+        "id": "deleted_caller_search_old",
+        "ok": true,
+        "query": "deleted_a_caller",
+        "snapshot": "old",
+        "status": 200,
+        "summary": {
+          "complete": true,
+          "hit_count": 1,
+          "paths": [
+            "src/delete_a.c"
+          ],
+          "truncated": false
+        },
+        "transport": "retained_snapshot_http"
+      },
+      {
+        "clean_status": 0,
+        "clean_wall_s": 0.0043,
+        "errors": [],
+        "generation": "gen-1797577692787",
+        "id": "deleted_caller_search_new",
+        "incremental_status": 0,
+        "incremental_wall_s": 0.0047,
+        "ok": true,
+        "query": "deleted_a_caller",
+        "snapshot": "new",
+        "summary": {
+          "complete": true,
+          "hit_count": 0,
+          "paths": [],
+          "truncated": false
+        },
+        "transport": "cli_json"
+      },
+      {
+        "errors": [],
+        "generation": "gen-1797577692555",
+        "id": "rename_search_old",
+        "ok": true,
+        "query": "mutation_rename_a",
+        "snapshot": "old",
+        "status": 200,
+        "summary": {
+          "complete": true,
+          "hit_count": 2,
+          "paths": [
+            "src/rename_before_a.c"
+          ],
+          "truncated": false
+        },
+        "transport": "retained_snapshot_http"
+      },
+      {
+        "clean_status": 0,
+        "clean_wall_s": 0.0039,
+        "errors": [],
+        "generation": "gen-1797577692787",
+        "id": "rename_search_new",
+        "incremental_status": 0,
+        "incremental_wall_s": 0.0045,
+        "ok": true,
+        "query": "mutation_rename_a",
+        "snapshot": "new",
+        "summary": {
+          "complete": true,
+          "hit_count": 2,
+          "paths": [
+            "src/rename_after_a.c"
+          ],
+          "truncated": false
+        },
+        "transport": "cli_json"
+      },
+      {
+        "errors": [],
+        "generation": "gen-1797577692555",
+        "id": "added_search_old",
+        "ok": true,
+        "query": "mutation_added_a",
+        "snapshot": "old",
+        "status": 200,
+        "summary": {
+          "complete": true,
+          "hit_count": 0,
+          "paths": [],
+          "truncated": false
+        },
+        "transport": "retained_snapshot_http"
+      },
+      {
+        "clean_status": 0,
+        "clean_wall_s": 0.004,
+        "errors": [],
+        "generation": "gen-1797577692787",
+        "id": "added_search_new",
+        "incremental_status": 0,
+        "incremental_wall_s": 0.0039,
+        "ok": true,
+        "query": "mutation_added_a",
+        "snapshot": "new",
+        "summary": {
+          "complete": true,
+          "hit_count": 2,
+          "paths": [
+            "src/added_a.c"
+          ],
+          "truncated": false
+        },
+        "transport": "cli_json"
+      },
+      {
+        "errors": [],
+        "generation": "gen-1797577692555",
+        "id": "keep_search_old",
+        "ok": true,
+        "query": "mutation_keep_symbol",
+        "snapshot": "old",
+        "status": 200,
+        "summary": {
+          "complete": true,
+          "hit_count": 2,
+          "paths": [
+            "src/keep.c"
+          ],
+          "truncated": false
+        },
+        "transport": "retained_snapshot_http"
+      },
+      {
+        "clean_status": 0,
+        "clean_wall_s": 0.0035,
+        "errors": [],
+        "generation": "gen-1797577692787",
+        "id": "keep_search_new",
+        "incremental_status": 0,
+        "incremental_wall_s": 0.0042,
+        "ok": true,
+        "query": "mutation_keep_symbol",
+        "snapshot": "new",
+        "summary": {
+          "complete": true,
+          "hit_count": 2,
+          "paths": [
+            "src/keep.c"
+          ],
+          "truncated": false
+        },
+        "transport": "cli_json"
+      }
+    ]
+  },
+  "index_after_clean": {
+    "builder": {
+      "commit": "d00944cf68c3b0f105be2aae8050d99e1ec0c9d2",
+      "dirty": "false",
+      "index_format": 22,
+      "version": "0.1.0"
+    },
+    "bytes": 271282,
+    "extractor_version": 43,
+    "files": 15,
+    "format": 22,
+    "generation": "gen-1797577692989",
+    "index_dir_bytes": 310220,
+    "languages": null,
+    "refs": 15,
+    "symbols": 30
+  },
+  "index_after_full": {
+    "builder": {
+      "commit": "d00944cf68c3b0f105be2aae8050d99e1ec0c9d2",
+      "dirty": "false",
+      "index_format": 22,
+      "version": "0.1.0"
+    },
+    "bytes": 271282,
+    "extractor_version": 43,
+    "files": 15,
+    "format": 22,
+    "generation": "gen-1797577692555",
+    "index_dir_bytes": 310248,
+    "languages": null,
+    "refs": 15,
+    "symbols": 30
+  },
+  "index_after_incremental": {
+    "builder": {
+      "commit": "d00944cf68c3b0f105be2aae8050d99e1ec0c9d2",
+      "dirty": "false",
+      "index_format": 22,
+      "version": "0.1.0"
+    },
+    "bytes": 266721,
+    "extractor_version": 43,
+    "files": 15,
+    "format": 22,
+    "generation": "gen-1797577692787",
+    "index_dir_bytes": 611603,
+    "languages": null,
+    "refs": 15,
+    "symbols": 30
+  },
+  "limitations": [
+    "small synthetic fixture only; not AOSP/XNU/10k/100k rerun evidence",
+    "CLI process startup is included in per-query timings; not a warm-server SLO",
+    "golden is bound to the recorded index format and extractor version; update deliberately when those versions change",
+    "read-only old pinned generation check uses a temporary loopback `xref serve --snapshot` process",
+    "old-generation payload digest covers manifest/index/content/segments and ignores only SQLite index.sqlite-wal/index.sqlite-shm sidecars"
+  ],
+  "mutations": {
+    "added_files": [
+      "src/added_a.c",
+      "src/added_b.c"
+    ],
+    "deleted_files": [
+      "src/delete_a.c",
+      "src/delete_b.c"
+    ],
+    "operations": [
+      {
+        "op": "add",
+        "path": "src/added_a.c"
+      },
+      {
+        "op": "add",
+        "path": "src/added_b.c"
+      },
+      {
+        "op": "delete",
+        "path": "src/delete_a.c"
+      },
+      {
+        "op": "delete",
+        "path": "src/delete_b.c"
+      },
+      {
+        "new_path": "src/rename_after_a.c",
+        "old_path": "src/rename_before_a.c",
+        "op": "rename"
+      },
+      {
+        "new_path": "src/rename_after_b.c",
+        "old_path": "src/rename_before_b.c",
+        "op": "rename"
+      }
+    ],
+    "renamed_files": [
+      {
+        "new_path": "src/rename_after_a.c",
+        "old_path": "src/rename_before_a.c"
+      },
+      {
+        "new_path": "src/rename_after_b.c",
+        "old_path": "src/rename_before_b.c"
+      }
+    ]
+  },
+  "old_generation": {
+    "current_after": "gen-1797577692787",
+    "current_generation_after_clean": "gen-1797577692989",
+    "current_generation_after_incremental": "gen-1797577692787",
+    "current_unchanged_by_retained_serve": true,
+    "generation": "gen-1797577692555",
+    "manifest_sha256_after": "830112f2057d1f63c42ddbd289d04bbe50277ca2beca48d651e0430ff437c698",
+    "manifest_sha256_before": "830112f2057d1f63c42ddbd289d04bbe50277ca2beca48d651e0430ff437c698",
+    "manifest_unchanged": true,
+    "payload_ignored_files": [
+      "index.sqlite-wal",
+      "index.sqlite-shm"
+    ],
+    "payload_sha256_after": "1a0d15277ed2d56c48fd5464fdb84d8ebe1347ddc9b04cbd07bcd6526ca11c8e",
+    "payload_sha256_after_mutation_build": "1a0d15277ed2d56c48fd5464fdb84d8ebe1347ddc9b04cbd07bcd6526ca11c8e",
+    "payload_sha256_before": "1a0d15277ed2d56c48fd5464fdb84d8ebe1347ddc9b04cbd07bcd6526ca11c8e",
+    "payload_unchanged": true,
+    "retained_serve_started": true,
+    "transport": "retained_snapshot_http"
+  },
+  "phases": {
+    "index_clean_rebuild": {
+      "cmd": [
+        "/mnt/c/Users/wxj/Desktop/AI_NATIVE/aosp_xref/target/x86_64-unknown-linux-musl/release/xref",
+        "index",
+        "/home/wxj/openxref-bench/incremental-mutations-d00944c/corpus",
+        "-o",
+        "/home/wxj/openxref-bench/incremental-mutations-d00944c/index-clean"
+      ],
+      "exit": 0,
+      "facts": {
+        "hits": 0,
+        "misses": 15
+      },
+      "peak_rss_kb": 16560,
+      "wall_s": 0.2258
+    },
+    "index_full": {
+      "cmd": [
+        "/mnt/c/Users/wxj/Desktop/AI_NATIVE/aosp_xref/target/x86_64-unknown-linux-musl/release/xref",
+        "index",
+        "/home/wxj/openxref-bench/incremental-mutations-d00944c/corpus",
+        "-o",
+        "/home/wxj/openxref-bench/incremental-mutations-d00944c/index-incremental"
+      ],
+      "exit": 0,
+      "facts": {
+        "hits": 0,
+        "misses": 15
+      },
+      "peak_rss_kb": 16788,
+      "wall_s": 0.2383
+    },
+    "index_incremental_mutations": {
+      "cmd": [
+        "/mnt/c/Users/wxj/Desktop/AI_NATIVE/aosp_xref/target/x86_64-unknown-linux-musl/release/xref",
+        "index",
+        "/home/wxj/openxref-bench/incremental-mutations-d00944c/corpus",
+        "-o",
+        "/home/wxj/openxref-bench/incremental-mutations-d00944c/index-incremental"
+      ],
+      "exit": 0,
+      "facts": {
+        "hits": 13,
+        "misses": 2
+      },
+      "peak_rss_kb": 17240,
+      "wall_s": 0.2041
+    }
+  },
+  "schema_version": 1,
+  "seed": 20261218,
+  "status": "success",
+  "versions": {
+    "clean": {
+      "extractor_version": 43,
+      "index_format": 22
+    },
+    "errors": [],
+    "golden": {
+      "extractor_version": 43,
+      "index_format": 22
+    },
+    "incremental": {
+      "extractor_version": 43,
+      "index_format": 22
+    },
+    "matches_golden": true,
+    "tool_build_info": {
+      "binary_sha256": "d84ffab055f8067ee6928f3892e18d3f0024b55524db028404479651b07079b6",
+      "commit": "d00944cf68c3b0f105be2aae8050d99e1ec0c9d2",
+      "dirty": "false",
+      "index_format": "22",
+      "version": "0.1.0"
+    }
+  }
+}

@@ -6,7 +6,7 @@ slices.
 
 | Issue | Theme | State | Next concrete slice |
 |---|---|---|---|
-| #32 | Reproducible scale/quality/latency benchmarks | Fixed XNU reading baseline shipped | `tools/bench-xnu-baseline.py` + pinned clean XNU `f6217f8` 5,698-file checkout: 4 exact search→file→point→refs workflows, 80 warm samples (workflow p50 23.2 ms / p95 49.3 ms), cold-first pass, corpus/index identity, hardware and cache boundary; next mixed/concurrent load, OpenGrok task comparison and SLO |
+| #32 | Reproducible scale/quality/latency benchmarks | Fixed XNU reading baseline + mixed add/delete/rename semantic benchmark shipped | `tools/bench-xnu-baseline.py` + pinned clean XNU `f6217f8` 5,698-file checkout: 4 exact search→file→point→refs workflows, 80 warm samples (workflow p50 23.2 ms / p95 49.3 ms), cold-first pass, corpus/index identity, hardware and cache boundary; mixed add/delete/rename semantic benchmark (`tools/bench-incremental-semantics.py` + `tools/test_bench_incremental_semantics.py`): fixed seed 20261218 small fixture, independent golden with format 22/extractor 43, expected files/old paths/search/point results, old pinned generation readable/unchanged via retained `--snapshot` serve, incremental vs clean manifest/logical-digest/query/point parity, 13-hit/2-miss fact reuse, wall/RSS/disk records, and extractor 42→43 per-kind/per-status delta + reason in golden (see `docs/incremental-mutations.md`); next mixed/concurrent load, OpenGrok task comparison and SLO |
 | #33 | Workspace/repository/revision identity | Two real `.repo` mount provenance shipped | `/api/v1/workspace` reports clean single-repo plus versioned per-mount `workspace_repositories` from two real Git mounts (same-name projects distinct by mount; clean/dirty/unknown; no live Git reads; same-bytes mount HEAD change publishes and reuses facts; legacy unknown); next AOSP repo override/filter, nested worktrees and history |
 | #34 | Retained immutable snapshots | Read-only GC dry-run with narrowed lock windows and hard read-only lock probe | `/api/v1/snapshots` + `xref serve --snapshot`; `xref gc-plan` opens builder lock `READ_ONLY|NO_MUTEX` (never immutable, no journal rollback), hot journal/READONLY_ROLLBACK fail closed, scans and computes dependency closure without holding locks, only short entry probe and final SHARED validation/output window using `diagnostic_plan_guarded`; final fingerprint compares CURRENT/generation set/manifest hashes/sqlite+dependency lengths; orphan cross-generation references visible (`orphan_dependencies`, per-candidate refs), `blocked_reasons` derived from report; verifiable no create/modify files (including read-only permissions test), no actionable delete list; next active-reader leases and managed GC/rollback |
 | #35 | Resumable bounded search/refs | Partial | Default-view + explicit-origin refs ordered postings keyset seek shipped (`ref_occurrence_keys`, `ref_origin_occurrence_keys`; alias both-id merge/dedupe, deep cursor/offset page work bounded, legacy/mutable/unknown-origin exact fallback, origin postings marker materialized once on old snapshots); next full-text/symbol/file continuation and completion/count contract |
@@ -139,6 +139,20 @@ semantics.
   resolved / -917 ambiguous / +1,023 unresolved. Early 434,529 is **not**
   assumed comparable: same source/files but builder/extractor unknown (nearest
   commit extractor 2).
+
+- Mixed add/delete/rename semantic equivalence (`tools/bench-incremental-semantics.py`,
+  `docs/data/incremental-mutations.golden.json`,
+  `docs/data/incremental-mutations-d00944c.{manifest,results}.json`): small
+  fixed-seed fixture with 2 adds / 2 deletes / 2 renames, incremental vs clean
+  rebuild on the same final tree produce equal normalized manifests and logical
+  SQLite digests (`df70d5b4…`), 10 search + 9 point golden checks all pass, old
+  pinned generation remains readable and its manifest/payload digest unchanged
+  (ignoring only SQLite wal/shm sidecars), 13 fact hits / 2 misses. Golden also
+  records extractor 42→43 per-kind/per-status deltas (-6,184 variables; refs
+  +3,765 resolved/+2,883 ambiguous/+6,656 unresolved/+9 unsupported) and the
+  unnamed-parameter reason (commit `46b1305`), validated by arithmetic checks.
+  Tests: `XREF_BIN=... python3 tools/test_bench_incremental_semantics.py -v`
+  (6 tests including real-binary smoke; wired into CI package job).
 
 Not yet delivered: early 434,529 config reconstruction, 100k/1M runs, mixed
 concurrency latency/SLOs and OpenGrok task comparison.

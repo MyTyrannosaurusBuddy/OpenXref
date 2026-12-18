@@ -1,0 +1,136 @@
+{
+  "cache_clause": "initial and incremental builds reuse index-incremental/facts content-addressed parse facts; clean rebuild uses an empty output directory on the same final source tree; old pinned generation is retained in index-incremental and served read-only via --snapshot",
+  "command": [
+    "tools/bench-incremental-semantics.py",
+    "--out",
+    "/home/wxj/openxref-bench/incremental-mutations-d00944c",
+    "--binary",
+    "/mnt/c/Users/wxj/Desktop/AI_NATIVE/aosp_xref/target/x86_64-unknown-linux-musl/release/xref",
+    "--seed",
+    "20261218",
+    "--threads",
+    "4",
+    "--force"
+  ],
+  "corpus": {
+    "bytes": 2147,
+    "digest_sha256": "95443dc36182623fbfa3ae121f7ff2724149219b0e9c427562b32ae14132d8e4",
+    "files": 15,
+    "paths": [
+      "src/delete_a.c",
+      "src/delete_b.c",
+      "src/keep.c",
+      "src/mod_00.c",
+      "src/mod_01.c",
+      "src/mod_02.c",
+      "src/mod_03.c",
+      "src/mod_04.c",
+      "src/mod_05.c",
+      "src/mod_06.c",
+      "src/mod_07.c",
+      "src/mod_08.c",
+      "src/mod_09.c",
+      "src/rename_before_a.c",
+      "src/rename_before_b.c"
+    ]
+  },
+  "corpus_after": {
+    "bytes": 2135,
+    "digest_sha256": "d90e9b14392c54eb7688f917b86ffd3a5bd88bc2b56633061f90cea037977be3",
+    "files": 15,
+    "paths": [
+      "src/added_a.c",
+      "src/added_b.c",
+      "src/keep.c",
+      "src/mod_00.c",
+      "src/mod_01.c",
+      "src/mod_02.c",
+      "src/mod_03.c",
+      "src/mod_04.c",
+      "src/mod_05.c",
+      "src/mod_06.c",
+      "src/mod_07.c",
+      "src/mod_08.c",
+      "src/mod_09.c",
+      "src/rename_after_a.c",
+      "src/rename_after_b.c"
+    ]
+  },
+  "environment": {
+    "cpu_count": 16,
+    "cpu_model": "Intel(R) Core(TM) Ultra 7 255H",
+    "disk_free_bytes": 955714621440,
+    "disk_total_bytes": 1081101176832,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "ram_total_kb": 8132468,
+    "threads_requested_rayon": 4
+  },
+  "generator": {
+    "base_mod_files": 10,
+    "final_file_count": 15,
+    "initial_file_count": 15,
+    "mutations": [
+      {
+        "op": "add",
+        "path": "src/added_a.c"
+      },
+      {
+        "op": "add",
+        "path": "src/added_b.c"
+      },
+      {
+        "op": "delete",
+        "path": "src/delete_a.c"
+      },
+      {
+        "op": "delete",
+        "path": "src/delete_b.c"
+      },
+      {
+        "new_path": "src/rename_after_a.c",
+        "old_path": "src/rename_before_a.c",
+        "op": "rename"
+      },
+      {
+        "new_path": "src/rename_after_b.c",
+        "old_path": "src/rename_before_b.c",
+        "op": "rename"
+      }
+    ],
+    "name": "tools/bench-incremental-semantics.py",
+    "seed": 20261218,
+    "version": 1
+  },
+  "golden": {
+    "expected_versions": {
+      "extractor_version": 43,
+      "index_format": 22
+    },
+    "extractor_bump": {
+      "commit": "46b13056d8d9065776ff19dabe71af40801befb6",
+      "from_extractor_version": 42,
+      "refs_delta_total": 13313,
+      "symbols_delta_total": -6184,
+      "to_extractor_version": 43
+    },
+    "path": "/mnt/c/Users/wxj/Desktop/AI_NATIVE/aosp_xref/docs/data/incremental-mutations.golden.json",
+    "schema_version": 1,
+    "sha256": "3d8a2e6f09e8a424080792d91fcffc5fb89b054bbe0ae504dfa73405945480ab"
+  },
+  "kind": "openxref-incremental-mutations-benchmark",
+  "measurement": {
+    "peak_rss": "/usr/bin/time -v Maximum resident set size (kbytes)",
+    "time_bin": "/usr/bin/time",
+    "wall": "Python time.perf_counter around each child process"
+  },
+  "schema_version": 1,
+  "tool": {
+    "binary_sha256": "d84ffab055f8067ee6928f3892e18d3f0024b55524db028404479651b07079b6",
+    "commit": "d00944cf68c3b0f105be2aae8050d99e1ec0c9d2",
+    "dirty": "false",
+    "index_format": "22",
+    "version": "0.1.0"
+  }
+}

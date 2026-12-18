@@ -3,6 +3,11 @@
 Harness：`tools/bench-scale.py`，对应测试 `tools/test_bench_scale.py`。
 本基准是可复现的合成规模回归，**不是 AOSP/OpenGrok 等价或真实检索质量证明**。
 
+混合 add/delete/rename 阶段、独立 golden、旧 pinned generation 只读检查与
+extractor 42→43 差分记录见 `docs/incremental-mutations.md`
+（`tools/bench-incremental-semantics.py`，复用本 harness 的测量/摘要 helper；
+不替代本文件的 10k/100k 规模基线）。
+
 ## 固定基线与环境
 
 - 基线 binary commit `a374965e7393c0721e0e9fbb4825e5aea1a73e58`，extractor 36，

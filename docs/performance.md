@@ -257,3 +257,17 @@ facts 943KB / docids 78KB / total 3.07MB`(旧代不回收,GC 属 M6)。
   `panic` 搜索返回 200 hits，客户端耗时约 262ms；stats、tree、file、
   xref 请求均为 200。真实 Chrome 中搜索、打开
   `bsd/dev/arm/systemcalls.c`、显示 xref 候选均正常。
+
+## 混合 add/delete/rename 语义等价（2026-12-18，issue #32）
+
+小规模可复现语义基准见 `docs/incremental-mutations.md`（脚本
+`tools/bench-incremental-semantics.py`，golden
+`docs/data/incremental-mutations.golden.json`，归档结果
+`docs/data/incremental-mutations-d00944c.{manifest,results}.json`）。
+固定 seed `20261218` 的 15 文件 fixture 执行 2 新增 / 2 删除 / 2 重命名后，
+增量构建（facts 13 hit / 2 miss，wall 0.2041s，峰值 RSS 17,240 KB）与空目录
+clean rebuild（0 hit / 15 miss，wall 0.2258s，峰值 RSS 16,560 KB）在同一最终
+源树上 normalized manifest 与逻辑 SQLite digest 完全一致；旧 pinned generation
+只读检查后 manifest/payload digest 与 CURRENT 不变；10 条搜索与 9 条点引用
+golden 全通过。这只是一次小规模语义对拍记录，不设门槛，也不替代 XNU/10k/100k
+规模结果或 warm-server SLO。

@@ -88,6 +88,9 @@ jobs:
       - name: Benchmark harness tests and 50-file smoke
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_scale.py -v
+      - name: Incremental mutation semantics harness tests and smoke
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_incremental_semantics.py -v
       - name: Mixed workload harness tests and smoke
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_mixed_workload.py -v
