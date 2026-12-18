@@ -379,11 +379,17 @@ class MixedArchiveTest(unittest.TestCase):
         self.assertEqual(measurement["light_task_id"], module.XNU_MIXED_LIGHT_TASK_ID)
         self.assertEqual(measurement["light_chain_steps"], list(module.XNU_MIXED_LIGHT_STEPS))
         self.assertEqual(measurement["light_chains"], 40)
+        self.assertEqual(measurement["light_chains"], module.DEFAULT_MIXED_LIGHT_CHAINS)
         self.assertEqual(measurement["light_concurrency"], 1)
-        self.assertEqual(measurement["heavy_query"], "panic")
-        self.assertEqual(measurement["heavy_limit"], 50)
-        self.assertEqual(measurement["heavy_concurrency"], 16)
+        self.assertEqual(measurement["heavy_query"], module.DEFAULT_MIXED_HEAVY_QUERY)
+        self.assertEqual(measurement["heavy_limit"], module.DEFAULT_MIXED_HEAVY_LIMIT)
+        self.assertEqual(
+            measurement["heavy_concurrency"], module.DEFAULT_MIXED_HEAVY_CONCURRENCY
+        )
         self.assertEqual(measurement["heavy_alone_requests"], 64)
+        self.assertEqual(
+            measurement["heavy_alone_requests"], module.DEFAULT_MIXED_HEAVY_ALONE_REQUESTS
+        )
         self.assertFalse(measurement["cancellation"]["tested"])
         self.assertFalse(results["cancellation"]["tested"])
         self.assertEqual(results["measurement"], measurement)
