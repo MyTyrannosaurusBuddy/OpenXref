@@ -217,12 +217,16 @@ concurrency latency/SLOs and OpenGrok task comparison.
 - Fixed (2026-12-18, commit `f43653441453332cbcd0245d9b6477ae531fde2e`,
   `fix(index): retry concurrent docids WAL journal mode switch`):
   - `DocIdAllocator::open` now reads `PRAGMA journal_mode` first and skips the
-    switch when already WAL; a non-WAL database retries `PRAGMA
-    journal_mode=WAL` on `SQLITE_BUSY`/`SQLITE_LOCKED` up to **10 attempts**
-    with bounded exponential backoff (5/10/20/40/80/160ms capped), then
-    returns typed `DocIdOpenError::JournalModeSwitch { path, attempts,
-    last_error }` instead of panicking. Other open failures are typed
-    `DocIdOpenError::{Io, Sqlite, JournalModeRead, JournalModeNotWal}`.
+    switch when already WAL; both that read and a non-WAL switch retry
+    `SQLITE_BUSY`/`SQLITE_LOCKED` up to **10 attempts** with bounded
+    exponential backoff (5/10/20/40/80/160ms capped), then return typed
+    `DocIdOpenError::JournalModeReadBusy` / `JournalModeSwitch { path,
+    attempts, last_error }` instead of panicking. A non-busy read error is
+    `JournalModeRead`; other open failures are typed
+    `DocIdOpenError::{Io, Sqlite, JournalModeNotWal}`. The read-path retry
+    was added in follow-up `6c0cfbda6b36f5285dff95531f53227d1b98669d` so the
+    new concurrency test's "all succeed" expectation does not rely on the
+    initial read never seeing BUSY.
   - Allocation path is unchanged: `BEGIN IMMEDIATE` + `busy_timeout=5000`
     remain as before; sequential production `capture_tree`/`capture_files`
     opens keep the same behavior.
