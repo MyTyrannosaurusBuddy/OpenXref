@@ -31,9 +31,25 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
+DEFAULT_GOLDEN_NAME = "upgrade-rollback.golden.json"
+SQLITE_SIDECAR_NAMES = ("index.sqlite-wal", "index.sqlite-shm")
+SEARCH_HIT_FIELDS = (
+    "path",
+    "kind",
+    "text",
+    "start_line",
+    "end_line",
+    "start_byte",
+    "end_byte",
+    "start_character",
+    "end_character",
+    "highlight_start",
+    "highlight_end",
+)
 REPORT_ORDER = (
     "mode",
     "old_archive",
@@ -49,6 +65,8 @@ REPORT_ORDER = (
     "new_index_format",
     "new_extractor_version",
     "old_generation",
+    "golden_sha256",
+    "sqlite_sidecars",
     "checks",
     "dry_run",
     "host_platform",
@@ -65,6 +83,236 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def normalize_eol(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def normalize_text_field(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return normalize_eol(value).rstrip("\n")
+
+
+def validate_golden(golden: object) -> None:
+    if not isinstance(golden, dict):
+        fail("golden must be a JSON object")
+    if golden.get("schema_version") != 1:
+        fail("golden schema_version must be 1")
+    if golden.get("kind") != "openxref-upgrade-rollback-golden":
+        fail("golden kind must be openxref-upgrade-rollback-golden")
+    versions = golden.get("versions")
+    if not isinstance(versions, dict) or not versions:
+        fail("golden versions must be a non-empty object")
+    for key, entry in versions.items():
+        if not isinstance(entry, dict):
+            fail(f"golden versions.{key} must be an object")
+        if not isinstance(entry.get("index_format"), int):
+            fail(f"golden versions.{key}.index_format must be an integer")
+        if not isinstance(entry.get("extractor_version"), int):
+            fail(f"golden versions.{key}.extractor_version must be an integer")
+    fixture = golden.get("fixture")
+    if not isinstance(fixture, dict):
+        fail("golden fixture must be an object")
+    fixture_path = fixture.get("path")
+    fixture_content = fixture.get("content")
+    if not isinstance(fixture_path, str) or not fixture_path:
+        fail("golden fixture.path must be non-empty")
+    if (
+        fixture_path.startswith("/")
+        or fixture_path.endswith("/")
+        or ".." in fixture_path.split("/")
+        or "\\" in fixture_path
+    ):
+        fail(f"golden fixture.path must be normalized repo-relative: {fixture_path!r}")
+    if not isinstance(fixture_content, str) or not fixture_content:
+        fail("golden fixture.content must be non-empty")
+    if not isinstance(fixture.get("eol_normalization"), str) or not fixture["eol_normalization"]:
+        fail("golden fixture.eol_normalization must explain the comparison rule")
+
+    search = golden.get("search")
+    if not isinstance(search, dict):
+        fail("golden search must be an object")
+    if not isinstance(search.get("query"), str) or not search["query"]:
+        fail("golden search.query must be non-empty")
+    for key in (
+        "expected_snapshot_required",
+        "expected_complete",
+        "expected_truncated",
+    ):
+        if not isinstance(search.get(key), bool):
+            fail(f"golden search.{key} must be a boolean")
+    for key in ("expected_candidate_files", "expected_scanned_files"):
+        if not isinstance(search.get(key), int):
+            fail(f"golden search.{key} must be an integer")
+    hits = search.get("hits")
+    if not isinstance(hits, list) or not hits:
+        fail("golden search.hits must be a non-empty list")
+    for index, hit in enumerate(hits):
+        if not isinstance(hit, dict):
+            fail(f"golden search.hits[{index}] must be an object")
+        for field in SEARCH_HIT_FIELDS:
+            if field not in hit:
+                fail(f"golden search.hits[{index}] missing {field}")
+        for field in SEARCH_HIT_FIELDS:
+            if field in ("path", "kind", "text"):
+                if not isinstance(hit[field], str):
+                    fail(f"golden search.hits[{index}].{field} must be a string")
+            elif not isinstance(hit[field], int):
+                fail(f"golden search.hits[{index}].{field} must be an integer")
+
+    file_spec = golden.get("file")
+    if not isinstance(file_spec, dict):
+        fail("golden file must be an object")
+    for key in ("request_query", "path", "lang", "encoding"):
+        if not isinstance(file_spec.get(key), str) or not file_spec[key]:
+            fail(f"golden file.{key} must be a non-empty string")
+    for key in ("start_line", "end_line", "total_lines"):
+        if not isinstance(file_spec.get(key), int):
+            fail(f"golden file.{key} must be an integer")
+    lines = file_spec.get("lines")
+    if not isinstance(lines, list) or not lines or not all(
+        isinstance(line, str) for line in lines
+    ):
+        fail("golden file.lines must be a non-empty list of strings")
+    if file_spec["end_line"] - file_spec["start_line"] != len(lines):
+        fail(
+            "golden file line window length must equal len(file.lines): "
+            f"{file_spec['end_line'] - file_spec['start_line']} != {len(lines)}"
+        )
+    fixture_lines = [normalize_text_field(line) for line in normalize_eol(fixture_content).splitlines()]
+    if fixture_lines != [normalize_text_field(line) for line in lines]:
+        fail("golden file.lines must match golden fixture.content lines")
+
+
+def load_golden(path: Path) -> dict:
+    try:
+        golden = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"cannot read golden {path}: {exc}")
+    validate_golden(golden)
+    return golden
+
+
+def golden_version_entry(golden: dict, key: str, actual_format: int) -> int:
+    entry = golden["versions"].get(key)
+    if not isinstance(entry, dict):
+        fail(f"golden has no versions.{key} expectation for format {actual_format}")
+    if entry.get("index_format") != actual_format:
+        fail(
+            f"golden versions.{key}.index_format {entry.get('index_format')!r} != "
+            f"actual bundle format {actual_format}"
+        )
+    extractor = entry.get("extractor_version")
+    if not isinstance(extractor, int):
+        fail(f"golden versions.{key}.extractor_version must be an integer")
+    return extractor
+
+
+def compare_scalar(label: str, scope: str, expected: object, actual: object) -> None:
+    if expected != actual:
+        fail(f"{label}: {scope} mismatch: expected {expected!r}, got {actual!r}")
+
+
+def validate_search_payload(
+    payload: object, expected_gen: str, golden: dict, label: str
+) -> None:
+    if not isinstance(payload, dict):
+        fail(f"{label}: search response must be a JSON object, got {payload!r}")
+    search = golden["search"]
+    query = search["query"]
+    actual_snapshot = payload.get("snapshot_id")
+    if actual_snapshot != expected_gen:
+        fail(
+            f"{label}: search snapshot_id mismatch for query {query!r}: "
+            f"expected {expected_gen!r}, got {actual_snapshot!r}"
+        )
+    for field, golden_key in (
+        ("complete", "expected_complete"),
+        ("truncated", "expected_truncated"),
+        ("candidate_files", "expected_candidate_files"),
+        ("scanned_files", "expected_scanned_files"),
+    ):
+        expected = search[golden_key]
+        actual = payload.get(field)
+        if actual != expected:
+            fail(
+                f"{label}: search field {field} mismatch for query {query!r}: "
+                f"expected {expected!r}, got {actual!r}"
+            )
+    actual_hits = payload.get("hits")
+    expected_hits = search["hits"]
+    if not isinstance(actual_hits, list):
+        fail(
+            f"{label}: search hits mismatch for query {query!r}: "
+            f"expected list of {len(expected_hits)}, got {actual_hits!r}"
+        )
+    if len(actual_hits) != len(expected_hits):
+        fail(
+            f"{label}: search hits count mismatch for query {query!r}: "
+            f"expected {len(expected_hits)}, got {len(actual_hits)}"
+        )
+    for index, (expected_hit, actual_hit) in enumerate(zip(expected_hits, actual_hits)):
+        if not isinstance(actual_hit, dict):
+            fail(
+                f"{label}: search hit[{index}] mismatch for path "
+                f"{expected_hit.get('path')!r}: expected object, got {actual_hit!r}"
+            )
+        for field in SEARCH_HIT_FIELDS:
+            expected = expected_hit[field]
+            actual = actual_hit.get(field)
+            if field == "text":
+                matched = normalize_text_field(actual) == normalize_text_field(expected)
+            else:
+                matched = actual == expected
+            if not matched:
+                fail(
+                    f"{label}: search hit[{index}] field {field} mismatch for path "
+                    f"{expected_hit.get('path')!r} line {expected_hit.get('start_line')!r}: "
+                    f"expected {expected!r}, got {actual!r}"
+                )
+
+
+def validate_file_payload(
+    payload: object, expected_gen: str, golden: dict, label: str
+) -> None:
+    if not isinstance(payload, dict):
+        fail(f"{label}: file response must be a JSON object, got {payload!r}")
+    file_spec = golden["file"]
+    path = file_spec["path"]
+    actual_snapshot = payload.get("snapshot_id")
+    if actual_snapshot != expected_gen:
+        fail(
+            f"{label}: file {path!r} snapshot_id mismatch: "
+            f"expected {expected_gen!r}, got {actual_snapshot!r}"
+        )
+    for field in ("path", "start_line", "end_line", "total_lines", "lang", "encoding"):
+        expected = file_spec[field]
+        actual = payload.get(field)
+        if actual != expected:
+            fail(
+                f"{label}: file {path!r} field {field} mismatch: "
+                f"expected {expected!r}, got {actual!r}"
+            )
+    actual_lines = payload.get("lines")
+    expected_lines = file_spec["lines"]
+    if not isinstance(actual_lines, list):
+        fail(
+            f"{label}: file {path!r} lines mismatch: "
+            f"expected list of {len(expected_lines)}, got {actual_lines!r}"
+        )
+    if len(actual_lines) != len(expected_lines):
+        fail(
+            f"{label}: file {path!r} lines count mismatch: "
+            f"expected {len(expected_lines)}, got {len(actual_lines)}"
+        )
+    for index, (expected_line, actual_line) in enumerate(zip(expected_lines, actual_lines)):
+        if normalize_text_field(actual_line) != normalize_text_field(expected_line):
+            fail(
+                f"{label}: file {path!r} field lines[{index}] mismatch: "
+                f"expected {expected_line!r}, got {actual_line!r}"
+            )
 
 
 def run_checked(
@@ -225,6 +473,34 @@ def tree_state(
     return state
 
 
+def validate_sqlite_sidecars(index_dir: Path, expected_generation: str, label: str) -> str:
+    entries: list[tuple[str, int]] = []
+    for path in sorted(index_dir.rglob("*")):
+        if path.is_file() and path.name in SQLITE_SIDECAR_NAMES:
+            rel = path.relative_to(index_dir).as_posix()
+            parts = rel.split("/")
+            if (
+                len(parts) != 3
+                or parts[0] != "generations"
+                or parts[1] != expected_generation
+                or parts[2] not in SQLITE_SIDECAR_NAMES
+            ):
+                fail(
+                    f"{label}: unexpected SQLite sidecar path {rel!r}; only "
+                    f"generations/{expected_generation}/index.sqlite-wal or -shm may appear"
+                )
+            size = path.stat().st_size
+            if path.name == "index.sqlite-wal" and size != 0:
+                fail(
+                    f"{label}: SQLite WAL {rel!r} must be 0 bytes or absent, "
+                    f"got {size} bytes"
+                )
+            entries.append((rel, size))
+    if not entries:
+        return "none"
+    return ";".join(f"{rel}={size}" for rel, size in sorted(entries))
+
+
 def assert_tree_unchanged(
     before: dict[str, str], after: dict[str, str], label: str
 ) -> None:
@@ -242,9 +518,18 @@ def assert_tree_unchanged(
     fail(f"{label}: retained index tree changed: {', '.join(changed[:20])}")
 
 
-def run_cli_search(binary: Path, index_dir: Path, expected_gen: str, label: str) -> None:
+def run_cli_search(
+    binary: Path, index_dir: Path, expected_gen: str, label: str, golden: dict
+) -> None:
     completed = run_checked(
-        [str(binary), "search", "f", "-i", str(index_dir), "--json"],
+        [
+            str(binary),
+            "search",
+            golden["search"]["query"],
+            "-i",
+            str(index_dir),
+            "--json",
+        ],
         timeout=60,
         what=f"{label} CLI search",
     )
@@ -257,13 +542,7 @@ def run_cli_search(binary: Path, index_dir: Path, expected_gen: str, label: str)
         payload = json.loads(completed.stdout)
     except json.JSONDecodeError as exc:
         fail(f"{label}: CLI search returned invalid JSON: {exc}: {completed.stdout!r}")
-    if payload.get("snapshot_id") != expected_gen:
-        fail(
-            f"{label}: CLI search snapshot_id {payload.get('snapshot_id')!r} != "
-            f"expected {expected_gen!r}"
-        )
-    if not payload.get("hits"):
-        fail(f"{label}: CLI search returned no hits for the tiny fixture")
+    validate_search_payload(payload, expected_gen, golden, f"{label} CLI")
 
 
 def free_port() -> int:
@@ -306,6 +585,7 @@ def run_serve_checks(
     expected_gen: str,
     log_path: Path,
     label: str,
+    golden: dict,
 ) -> None:
     port = free_port()
     argv = [
@@ -396,22 +676,15 @@ def run_serve_checks(
                     f"{label}: stats build.index_format {stats.get('build', {}).get('index_format')!r} "
                     f"!= expected {expected_format}"
                 )
-            _, search = http_json(f"http://127.0.0.1:{port}/api/v1/search?q=f")
-            if search.get("snapshot_id") != expected_gen:
-                fail(
-                    f"{label}: HTTP search snapshot_id {search.get('snapshot_id')!r} != "
-                    f"expected {expected_gen!r}"
-                )
-            if not search.get("hits"):
-                fail(f"{label}: HTTP search returned no hits")
-            _, file_body = http_json(f"http://127.0.0.1:{port}/api/v1/file?path=a.c")
-            if file_body.get("path") != "a.c":
-                fail(f"{label}: HTTP file response path mismatch: {file_body!r}")
-            if file_body.get("snapshot_id") not in (None, expected_gen):
-                fail(
-                    f"{label}: HTTP file snapshot_id {file_body.get('snapshot_id')!r} != "
-                    f"expected {expected_gen!r}"
-                )
+            search_query = urllib.parse.urlencode({"q": golden["search"]["query"]})
+            _, search = http_json(
+                f"http://127.0.0.1:{port}/api/v1/search?{search_query}"
+            )
+            validate_search_payload(search, expected_gen, golden, f"{label} HTTP")
+            _, file_body = http_json(
+                f"http://127.0.0.1:{port}/api/v1/file?{golden['file']['request_query']}"
+            )
+            validate_file_payload(file_body, expected_gen, golden, f"{label} HTTP")
             _, root_html = http_text(f"http://127.0.0.1:{port}/")
             if "assets/" not in root_html:
                 fail(f"{label}: bundled web root did not serve index assets: {root_html!r}")
@@ -487,11 +760,25 @@ def main() -> int:
         action="store_true",
         help="verify/extract bundles and report planned mode without executing binaries",
     )
+    parser.add_argument(
+        "--golden",
+        type=Path,
+        help=f"content/version golden (default: {DEFAULT_GOLDEN_NAME} beside this script)",
+    )
     parser.add_argument("old_archive", type=Path)
     parser.add_argument("new_archive", type=Path)
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
+    golden_path = (
+        args.golden.resolve()
+        if args.golden is not None
+        else (script_dir / DEFAULT_GOLDEN_NAME).resolve()
+    )
+    if not golden_path.is_file():
+        fail(f"golden file missing: {golden_path}")
+    golden = load_golden(golden_path)
+    golden_sha = sha256_file(golden_path)
     old_archive = args.old_archive.resolve()
     new_archive = args.new_archive.resolve()
     if not old_archive.is_file():
@@ -523,6 +810,12 @@ def main() -> int:
             )
         old_format = int(old_id["index_format"])
         new_format = int(new_id["index_format"])
+        old_expected_extractor = golden_version_entry(
+            golden, f"old_format_{old_format}", old_format
+        )
+        new_expected_extractor = golden_version_entry(
+            golden, f"new_format_{new_format}", new_format
+        )
         mode = (
             "same-format-read"
             if old_format == new_format
@@ -543,7 +836,9 @@ def main() -> int:
             "new_index_format": str(new_format),
             "new_extractor_version": "not-executed (dry-run)",
             "old_generation": "not-executed (dry-run)",
-            "checks": "archive-verify, bundle-identity",
+            "golden_sha256": golden_sha,
+            "sqlite_sidecars": "not-executed (dry-run)",
+            "checks": "archive-verify, bundle-identity, golden-versions",
             "dry_run": "true" if args.dry_run else "false",
             "host_platform": f"{platform.system().lower()}/{platform.machine().lower()}",
         }
@@ -570,10 +865,9 @@ def main() -> int:
 
         source_dir = tmp / "src"
         source_dir.mkdir()
-        (source_dir / "a.c").write_text(
-            "int f(void) { return 0; }\nint use(void) { return f(); }\n",
-            encoding="utf-8",
-        )
+        fixture_path = source_dir / golden["fixture"]["path"]
+        fixture_path.parent.mkdir(parents=True, exist_ok=True)
+        fixture_path.write_bytes(golden["fixture"]["content"].encode("utf-8"))
 
         old_index = tmp / "index-old"
         old_generation, old_manifest = build_index(
@@ -594,6 +888,11 @@ def main() -> int:
         old_extractor = old_manifest.get("extractor_version")
         if not isinstance(old_extractor, int):
             fail(f"old index manifest has no integer extractor_version: {old_extractor!r}")
+        if old_extractor != old_expected_extractor:
+            fail(
+                f"old index manifest extractor_version {old_extractor!r} != "
+                f"golden expected {old_expected_extractor} for format {old_format}"
+            )
 
         # Derive the new binary's extractor version in an independent temp index
         # so the retained old snapshot/CURRENT are never touched by a build.
@@ -616,6 +915,11 @@ def main() -> int:
         new_extractor = new_manifest.get("extractor_version")
         if not isinstance(new_extractor, int):
             fail(f"new index manifest has no integer extractor_version: {new_extractor!r}")
+        if new_extractor != new_expected_extractor:
+            fail(
+                f"new index manifest extractor_version {new_extractor!r} != "
+                f"golden expected {new_expected_extractor} for format {new_format}"
+            )
 
         report["old_extractor_version"] = str(old_extractor)
         report["new_extractor_version"] = str(new_extractor)
@@ -623,7 +927,7 @@ def main() -> int:
 
         before = tree_state(old_index, "old index before new-package checks")
         if mode == "same-format-read":
-            run_cli_search(new_bin, old_index, old_generation, "new package")
+            run_cli_search(new_bin, old_index, old_generation, "new package", golden)
             run_serve_checks(
                 new_bin,
                 new_root / "web",
@@ -633,13 +937,19 @@ def main() -> int:
                 old_generation,
                 tmp / "serve-new.log",
                 "new package",
+                golden,
+            )
+            validate_sqlite_sidecars(
+                old_index, old_generation, "new package read"
             )
             assert_tree_unchanged(
                 before,
                 tree_state(old_index, "old index after new-package read"),
                 "same-format new-package read",
             )
-            run_cli_search(old_bin, old_index, old_generation, "old package rollback")
+            run_cli_search(
+                old_bin, old_index, old_generation, "old package rollback", golden
+            )
             run_serve_checks(
                 old_bin,
                 old_root / "web",
@@ -649,6 +959,10 @@ def main() -> int:
                 old_generation,
                 tmp / "serve-old.log",
                 "old package rollback",
+                golden,
+            )
+            report["sqlite_sidecars"] = validate_sqlite_sidecars(
+                old_index, old_generation, "old package rollback"
             )
             assert_tree_unchanged(
                 before,
@@ -656,8 +970,9 @@ def main() -> int:
                 "same-format rollback",
             )
             report["checks"] = (
-                "archive-verify, old-index, new-read, "
-                "old-index-unchanged, rollback-old-read, rollback-index-unchanged"
+                "archive-verify, old-index, content-golden, sidecars-validated, "
+                "new-read, old-index-unchanged, rollback-old-read, "
+                "rollback-index-unchanged"
             )
         else:
             strict_before = tree_state(
@@ -675,7 +990,9 @@ def main() -> int:
                 ),
                 "unsupported-format rejection",
             )
-            run_cli_search(old_bin, old_index, old_generation, "old package rollback")
+            run_cli_search(
+                old_bin, old_index, old_generation, "old package rollback", golden
+            )
             run_serve_checks(
                 old_bin,
                 old_root / "web",
@@ -685,6 +1002,10 @@ def main() -> int:
                 old_generation,
                 tmp / "serve-old.log",
                 "old package rollback",
+                golden,
+            )
+            report["sqlite_sidecars"] = validate_sqlite_sidecars(
+                old_index, old_generation, "old package rollback"
             )
             assert_tree_unchanged(
                 before,
@@ -692,8 +1013,9 @@ def main() -> int:
                 "unsupported-format rollback",
             )
             report["checks"] = (
-                "archive-verify, old-index, new-format-rejected, "
-                "old-index-unchanged, rollback-old-read, rollback-index-unchanged"
+                "archive-verify, old-index, content-golden, sidecars-validated, "
+                "new-format-rejected, old-index-unchanged, rollback-old-read, "
+                "rollback-index-unchanged"
             )
         # Keep references alive/used for clarity.
         del new_generation

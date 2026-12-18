@@ -224,28 +224,47 @@ D 切片新增/扩展：
      SHA-256 绑定）再解包；要求两包同一 `platform`、归档 SHA-256 不同、
      `build_sha` 不同。随后用各自的 `build-info` 校验 binary 自报
      commit/version/dirty/index_format 与 `RELEASE-INFO.json` 一致。
-  2. 用旧包 binary 在一个私有临时目录生成小型索引（`a.c` 的 `f`）。
-  3. 同格式（`same-format-read`）：新包必须能通过 `xref search --json` 和
+  2. 读取独立 golden `deploy/release/upgrade-rollback.golden.json`
+     （sha256 `89b8602f1ec876f48f289f65db71a1de5c9324df56006a1d7904754c38ac46b9`）：
+     写死 `versions.old_format_21/old_format_22/new_format_22` 的
+     `index_format` 与 `extractor_version`、固定 `a.c` fixture 内容、预期
+     search 命中（2 条、精确 path/kind/text/行/字节/UTF-16 点位/highlight）及
+     file 响应期望（`path=a.c&start_line=0&end_line=2`、`path`、行窗、
+     `total_lines=3`、`lang`/`encoding`、两行文本、`snapshot_id`）。支持
+     `--golden` 覆盖路径；执行前校验 golden 结构与差分（旧/新 manifest 的
+     format 与 extractor 必须匹配 golden 对应角色，否则失败）。
+  3. 用旧包 binary 在私有临时目录生成 golden 固定 fixture 索引。
+  4. 同格式（`same-format-read`）：新包必须通过 `xref search --json` 和
      `xref serve` 读取旧索引；serve 检查 health `ready=true` /
      `failed_checks=[]` / `snapshot_id`、capabilities 与 stats 的 build
-     commit/dirty/index_format/snapshot、HTTP search/file、bundled web 根资产
-     （`assets/`）。读取前后对保留索引树做 SHA-256 对比，要求旧代 payload
-     字节不变；随后用旧包 binary 回退执行 CLI search + serve，确认仍打开原代
-     （`old_generation`）且树不变。
-  4. 格式不支持（`unsupported-format-reject`）：新包 CLI search 与 serve 必须
+     commit/dirty/index_format/snapshot、bundled web 根资产（`assets/`），
+     以及 HTTP search **内容期望**与 HTTP file **内容期望**（path/行窗/逐行
+     文本/`snapshot_id` 均逐项比对，`snapshot_id` 必须存在且等于旧代，不接
+     受缺失/None）。文本/行内容比较前统一把 CRLF/CR 规范成 LF 并去掉尾部
+     EOL（path/行窗/length 仍精确比较）；任何不一致都打印具体 scope
+     （如 `file 'a.c' field lines[0]`）与 expected/actual 后非零退出。随后用
+     旧包回退执行 CLI search + serve，同样逐项校验 golden 内容；读取前后对
+     保留索引树做 SHA-256 对比，要求旧代 payload 字节不变。
+  5. 格式不支持（`unsupported-format-reject`）：新包 CLI search 与 serve 必须
      都非零退出，错误文本必须包含 `format`、明确的不支持/incompatible 语义、
      `rebuild` 以及旧/新两个 format 数字；拒绝前后做**严格**树对比（连 SQLite
-     sidecar 也计入），证明 `CURRENT` 与旧文件未变；随后旧包回退仍打开原代。
-  5. `--dry-run` 只做归档校验、解包和 bundle identity/format 检查，**不执行**
-     包内 binary，extractor 与 generation 输出为 `not-executed (dry-run)`。
+     sidecar 也计入），证明 `CURRENT` 与旧文件未变；随后旧包回退仍打开原代并
+     通过同一 golden 搜索/文件内容校验。
+  6. `--dry-run` 只做归档校验、解包、bundle identity/format 与 golden 版本键
+     检查，**不执行**包内 binary，extractor/generation/sidecar 输出为
+     `not-executed (dry-run)`。
 - 树对比会对 `CURRENT`、manifest、`index.sqlite` 主库、content packs、
   segments 及其它所有文件做 SHA-256；唯一忽略的路径是 SQLite 只读 WAL 打开
   可能创建/刷新的临时 sidecar `index.sqlite-wal` / `index.sqlite-shm`（真
   `xref serve`/`search` 实测会生成），主库与其它遗留文件仍逐字节比较；
-  不支持格式的拒绝检查不接受任何 sidecar 变化。
+  不支持格式的拒绝检查不接受任何 sidecar 变化。sidecar 不再被无条件跳过：
+  校验只允许 `generations/<old_generation>/index.sqlite-wal`（必须 0 字节或
+  不存在）与同目录 `index.sqlite-shm`，其它位置或非空 WAL 失败，并在报告的
+  `sqlite_sidecars` 字段记录实际存在性与大小。
 - 输出字段：`mode`、旧/新 `archive` 路径与 `archive_sha256`、`build_sha`、
   `platform`、`index_format`、`extractor_version`、`old_generation`、
-  `checks`、`dry_run`、`host_platform`。
+  `golden_sha256`、`sqlite_sidecars`、`checks`、`dry_run`、`host_platform`。
+  `checks` 执行模式包含 `content-golden`、`sidecars-validated`。
 - `verify-archive.sh` 在存在 `cygpath` 时也把 tarball 路径转换为 POSIX 路径，
   使 Windows Git Bash 下 `--dry-run` 能通过 Python 传入的 native 路径完成
   解包/校验（Linux/WSL 行为不变）。
@@ -267,14 +286,18 @@ binary 与同 commit web 构建，通过该 commit 的 `deploy/release/package.s
 
 ### 实跑命令与结果
 
-hermetic 测试（假 release bundle + 假 binary 模拟 build-info/index/search/
-serve，覆盖 dry-run 不执行 binary、同格式读取/回退、SQLite wal/shm sidecar
-容忍、不支持格式拒绝/不改旧代/回退、遗留代被改写检测、错误接受不支持格式
-检测、配对/归档篡改拒绝）：
+hermetic 测试（假 release bundle 从同一 golden 注入期望搜索/文件响应，覆盖
+dry-run 不执行 binary、同格式读取/回退、SQLite wal/shm sidecar 容忍与非法
+WAL/越界 sidecar 拒绝、不支持格式拒绝/不改旧代/回退、遗留代被改写检测、错误
+接受不支持格式检测、配对/归档篡改拒绝、golden 版本不匹配拒绝、HTTP 200 但
+文件内容被改（`return 0`→`return 999`）在**新包读取与旧包回退**都非零退出并
+打印 `file 'a.c' field lines[0] mismatch: expected ..., got ...`、搜索命中
+文本被改打印 `search hit[0] field text mismatch ... path 'a.c' line 0`、
+缺失 `snapshot_id` 失败、CRLF 内容规范化后通过）：
 
 ```bash
 python3 deploy/release/test-upgrade-rollback.py -v
-# Ran 6 tests ... OK
+# Ran 15 tests ... OK
 ```
 
 固定 bundle 真二进制命令：
@@ -298,28 +321,40 @@ bash deploy/release/upgrade-rollback-smoke.sh --dry-run \
 
 平台记录（**实跑**与**只做 dry-run** 分开，不把未跑平台报绿）：
 
-- **实跑（Linux x86_64）**：WSL2 Linux x86_64，Python 3.12.3。上述两条真二进制
-  命令均退出 0，`host_platform: linux/x86_64`：
+- **实跑（Linux x86_64，返工后）**：WSL2 Linux x86_64，Python 3.12.3。
+  上述两条真二进制命令均退出 0，`host_platform: linux/x86_64`，
+  `golden_sha256: 89b8602f1ec876f48f289f65db71a1de5c9324df56006a1d7904754c38ac46b9`：
   - 不支持格式：`mode: unsupported-format-reject`，旧/新 format `21/22`，
-    extractor `43/43`，`checks: archive-verify, old-index,
-    new-format-rejected, old-index-unchanged, rollback-old-read,
-    rollback-index-unchanged`；旧 generation 由旧包新建（测试临时目录）。
+    extractor `43/43`，`checks: archive-verify, old-index, content-golden,
+    sidecars-validated, new-format-rejected, old-index-unchanged,
+    rollback-old-read, rollback-index-unchanged`；旧包回退通过 golden 搜索
+    （2 hits）与文件窗口（`lines[0]`/`lines[1]`、`snapshot_id`）逐项校验；
+    `sqlite_sidecars: generations/<old>/index.sqlite-shm=32768;
+    generations/<old>/index.sqlite-wal=0`（旧 generation 由旧包在临时目录新建）。
   - 同格式：`mode: same-format-read`，旧/新 format `22/22`，extractor `43/43`，
-    `checks: archive-verify, old-index, new-read, old-index-unchanged,
-    rollback-old-read, rollback-index-unchanged`。
-  - 本地 `--dry-run` 同样通过（`extractor_version: not-executed (dry-run)`）。
+    `checks: archive-verify, old-index, content-golden, sidecars-validated,
+    new-read, old-index-unchanged, rollback-old-read,
+    rollback-index-unchanged`；新包读取与旧包回退均通过同一 golden 搜索/文件
+    内容校验，`sqlite_sidecars` 记录 `shm=32768`、`wal=0`。
+  - 本地 `--dry-run` 同样通过（`extractor_version`/`old_generation`/
+    `sqlite_sidecars` 为 `not-executed (dry-run)`，`checks` 含
+    `golden-versions`）。
 - **只做 dry-run（Windows）**：Windows x86_64 + Git Bash + Python 3.12.10，
   对同一对 Linux 归档执行 `--dry-run`（上述 89b9297→25a86c7 与
   c2fad54→25a86c7 两条）均退出 0，`host_platform: windows/amd64`，
-  `dry_run: true`，`extractor_version`/`old_generation` 为
-  `not-executed (dry-run)`；**未执行**归档内 Linux binary，因此不声称 Windows
-  真二进制升级/回退通过。
+  `dry_run: true`，`golden_sha256` 同上，`extractor_version`/`old_generation`/
+  `sqlite_sidecars` 为 `not-executed (dry-run)`；**未执行**归档内 Linux binary，
+  因此不声称 Windows 真二进制升级/回退通过。
 - **macOS**：未实跑（无 macOS 主机与固定 macOS bundle）；`--dry-run` 逻辑平台
   无关但未在 macOS 上执行，不报绿。
 
 限制：门禁只验证给定两个同平台 package 的读取/拒绝/回退，不验证新包对旧索引
 执行 `xref index`/迁移、跨平台打包矩阵或签名/发布；真实运行要求宿主可执行包内
-binary；身份信任锚仍是当前仓库的 `verify-archive.sh`/`verify-manifest.py` 和
-`RELEASE-INFO.json`（同 D 切片威胁模型，不是可复现构建或签名证明）。CI 的
-`Release gate unit tests` 运行 hermetic 测试；未改 package/install dry-run 或
-release workflow 主干。
+binary；golden 绑定 `old_format_21/old_format_22/new_format_22` 的 format 与
+extractor 版本及固定 fixture 内容，版本或内容变化须显式更新 golden 与 hermetic
+测试期望；文件/命中文本按 CRLF/CR→LF 规范化比较（path/行窗/snapshot_id 精确），
+不验证行尾字节本身；身份信任锚仍是当前仓库的 `verify-archive.sh`/
+`verify-manifest.py` 和 `RELEASE-INFO.json`（同 D 切片威胁模型，不是可复现构建或
+签名证明）。真实实跑仅在 Linux x86_64 WSL2；Windows 仅 Git Bash dry-run；
+macOS 未运行。CI 的 `Release gate unit tests` 运行 15 项 hermetic 测试；未改
+package/install dry-run 或 release workflow 主干。

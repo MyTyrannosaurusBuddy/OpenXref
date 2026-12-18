@@ -21,6 +21,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 WRAPPER = ROOT / "upgrade-rollback-smoke.sh"
+GOLDEN = ROOT / "upgrade-rollback.golden.json"
+GOLDEN_DATA = json.loads(GOLDEN.read_text(encoding="utf-8"))
+FILE_TEMPLATE_KEYS = (
+    "path",
+    "start_line",
+    "end_line",
+    "total_lines",
+    "lang",
+    "encoding",
+    "lines",
+)
 FAKE_BINARY_TEMPLATE = r'''#!/usr/bin/env python3
 import json
 import os
@@ -34,7 +45,11 @@ INDEX_FORMAT = __INDEX_FORMAT__
 EXTRACTOR = __EXTRACTOR__
 MUTATE_ON_READ = __MUTATE_ON_READ__
 ACCEPT_ANY_FORMAT = __ACCEPT_ANY_FORMAT__
-SIDECARS_ON_READ = __SIDECARS_ON_READ__
+SIDECAR_MODE = "__SIDECAR_MODE__"
+TAMPER_READ = "__TAMPER_READ__"
+CRLF_ON_READ = __CRLF_ON_READ__
+SEARCH_HITS = json.loads(__SEARCH_HITS_JSON__)
+FILE_TEMPLATE = json.loads(__FILE_TEMPLATE_JSON__)
 
 marker = os.environ.get("OPENXREF_FAKE_EXEC_MARKER")
 if marker:
@@ -97,7 +112,7 @@ def cmd_index(args):
         "extractor_version": EXTRACTOR,
         "root": src,
         "files": 1,
-        "symbols": 1,
+        "symbols": 2,
         "refs": 1,
     }
     (gen_dir / "manifest.json").write_text(
@@ -111,10 +126,43 @@ def cmd_index(args):
 
 
 def add_sidecars(index, gen):
-    if SIDECARS_ON_READ:
-        gen_dir = Path(index) / "generations" / gen
+    gen_dir = Path(index) / "generations" / gen
+    if SIDECAR_MODE == "empty":
         (gen_dir / "index.sqlite-wal").write_bytes(b"")
         (gen_dir / "index.sqlite-shm").write_bytes(b"sidecar")
+    elif SIDECAR_MODE == "nonzero_wal":
+        (gen_dir / "index.sqlite-wal").write_bytes(b"not-empty")
+        (gen_dir / "index.sqlite-shm").write_bytes(b"sidecar")
+    elif SIDECAR_MODE == "stray":
+        (Path(index) / "index.sqlite-wal").write_bytes(b"")
+
+
+def search_payload(gen):
+    hits = json.loads(json.dumps(SEARCH_HITS))
+    if CRLF_ON_READ:
+        for hit in hits:
+            hit["text"] = hit["text"] + "\r"
+    if TAMPER_READ == "search_text":
+        hits[0]["text"] = hits[0]["text"].replace("return 0", "return 999")
+    return {
+        "snapshot_id": gen,
+        "hits": hits,
+        "complete": True,
+        "truncated": False,
+        "candidate_files": 1,
+        "scanned_files": 1,
+    }
+
+
+def file_payload(gen):
+    body = json.loads(json.dumps(FILE_TEMPLATE))
+    if TAMPER_READ == "file_return_999":
+        body["lines"][0] = body["lines"][0].replace("return 0", "return 999")
+    if CRLF_ON_READ:
+        body["lines"] = [line + "\r" for line in body["lines"]]
+    if TAMPER_READ != "omit_file_snapshot_id":
+        body["snapshot_id"] = gen
+    return body
 
 
 def cmd_search(args):
@@ -122,20 +170,7 @@ def cmd_search(args):
     gen, manifest = load_index(index)
     check_readable(manifest)
     add_sidecars(index, gen)
-    print(
-        json.dumps(
-            {
-                "snapshot_id": gen,
-                "hits": [
-                    {
-                        "path": "a.c",
-                        "kind": "content",
-                        "text": "int f(void) { return 0; }",
-                    }
-                ],
-            }
-        )
-    )
+    print(json.dumps(search_payload(gen)))
 
 
 def cmd_serve(args):
@@ -208,20 +243,9 @@ def cmd_serve(args):
                     }
                 )
             elif path == "/api/v1/search":
-                self.send_json({"snapshot_id": gen, "hits": [{"path": "a.c"}]})
+                self.send_json(search_payload(gen))
             elif path == "/api/v1/file":
-                self.send_json(
-                    {
-                        "snapshot_id": gen,
-                        "path": "a.c",
-                        "lang": "c",
-                        "encoding": "utf-8-lossy",
-                        "start_line": 0,
-                        "end_line": 1,
-                        "total_lines": 1,
-                        "lines": ["int f(void) { return 0; }"],
-                    }
-                )
+                self.send_json(file_payload(gen))
             elif path == "/":
                 data = (
                     b'<!doctype html><html><body><script src="assets/app.js">'
@@ -279,6 +303,9 @@ def make_bundle(
     mutate: bool = False,
     accept_any: bool = False,
     sidecars: bool = False,
+    sidecar_mode: str | None = None,
+    tamper: str = "none",
+    crlf: bool = False,
 ) -> Path:
     root_name = f"openxref-{version}-{platform}"
     root = dist / root_name
@@ -287,6 +314,10 @@ def make_bundle(
     (root / "web").mkdir(parents=True)
     binary_name = "xref.exe" if platform == "windows" else "xref"
     binary = FAKE_BINARY_TEMPLATE
+    effective_sidecar_mode = (
+        sidecar_mode if sidecar_mode is not None else ("empty" if sidecars else "none")
+    )
+    file_template = {key: GOLDEN_DATA["file"][key] for key in FILE_TEMPLATE_KEYS}
     for key, value in {
         "__BUILD_SHA__": build_sha,
         "__VERSION__": "0.1.0",
@@ -294,7 +325,11 @@ def make_bundle(
         "__EXTRACTOR__": str(extractor),
         "__MUTATE_ON_READ__": "True" if mutate else "False",
         "__ACCEPT_ANY_FORMAT__": "True" if accept_any else "False",
-        "__SIDECARS_ON_READ__": "True" if sidecars else "False",
+        "__SIDECAR_MODE__": effective_sidecar_mode,
+        "__TAMPER_READ__": tamper,
+        "__CRLF_ON_READ__": "True" if crlf else "False",
+        "__SEARCH_HITS_JSON__": repr(json.dumps(GOLDEN_DATA["search"]["hits"])),
+        "__FILE_TEMPLATE_JSON__": repr(json.dumps(file_template)),
     }.items():
         binary = binary.replace(key, value)
     binary_bytes = binary.encode("utf-8")
@@ -372,6 +407,9 @@ class UpgradeRollbackTest(unittest.TestCase):
         mutate: bool = False,
         accept_any: bool = False,
         sidecars: bool = False,
+        sidecar_mode: str | None = None,
+        tamper: str = "none",
+        crlf: bool = False,
     ) -> Path:
         return make_bundle(
             self.dist,
@@ -383,6 +421,9 @@ class UpgradeRollbackTest(unittest.TestCase):
             mutate=mutate,
             accept_any=accept_any,
             sidecars=sidecars,
+            sidecar_mode=sidecar_mode,
+            tamper=tamper,
+            crlf=crlf,
         )
 
     def run_gate(
@@ -415,12 +456,18 @@ class UpgradeRollbackTest(unittest.TestCase):
         self.assertEqual(report["new_index_format"], "22")
         self.assertEqual(report["old_extractor_version"], "not-executed (dry-run)")
         self.assertEqual(report["new_extractor_version"], "not-executed (dry-run)")
-        self.assertEqual(report["checks"], "archive-verify, bundle-identity")
+        self.assertEqual(
+            report["golden_sha256"], sha256_bytes(GOLDEN.read_bytes())
+        )
+        self.assertEqual(report["sqlite_sidecars"], "not-executed (dry-run)")
+        self.assertEqual(
+            report["checks"], "archive-verify, bundle-identity, golden-versions"
+        )
         self.assertTrue(report["host_platform"].startswith("linux/"))
         self.assertIn("upgrade rollback smoke ok (dry-run)", ok.stdout)
         self.assertFalse(self.marker.exists())
 
-        old21 = self.make("old21", fmt=21, sha="c" * 40, extractor=42)
+        old21 = self.make("old21", fmt=21, sha="c" * 40, extractor=43)
         unsupported = self.run_gate(old21, new22, "--dry-run")
         self.assertEqual(unsupported.returncode, 0, unsupported.stderr)
         report = parse_report(unsupported.stdout)
@@ -446,15 +493,19 @@ class UpgradeRollbackTest(unittest.TestCase):
         self.assertEqual(report["old_extractor_version"], "43")
         self.assertEqual(report["new_extractor_version"], "43")
         self.assertEqual(report["old_generation"], f"gen-{'a' * 7}-43")
+        self.assertIn("content-golden", report["checks"])
+        self.assertIn("sidecars-validated", report["checks"])
         self.assertIn("new-read", report["checks"])
         self.assertIn("old-index-unchanged", report["checks"])
         self.assertIn("rollback-old-read", report["checks"])
         self.assertIn("rollback-index-unchanged", report["checks"])
+        self.assertIn("index.sqlite-wal=0", report["sqlite_sidecars"])
+        self.assertIn("index.sqlite-shm=7", report["sqlite_sidecars"])
         self.assertIn("upgrade rollback smoke ok", result.stdout)
         self.assertTrue(self.marker.exists())
 
     def test_unsupported_format_rejects_and_preserves_old_index_then_rollback(self) -> None:
-        old = self.make("old", fmt=21, sha="a" * 40, extractor=42)
+        old = self.make("old", fmt=21, sha="a" * 40, extractor=43)
         new = self.make("new", fmt=22, sha="b" * 40, extractor=43)
         result = self.run_gate(old, new)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -462,9 +513,11 @@ class UpgradeRollbackTest(unittest.TestCase):
         self.assertEqual(report["mode"], "unsupported-format-reject")
         self.assertEqual(report["old_index_format"], "21")
         self.assertEqual(report["new_index_format"], "22")
-        self.assertEqual(report["old_extractor_version"], "42")
+        self.assertEqual(report["old_extractor_version"], "43")
         self.assertEqual(report["new_extractor_version"], "43")
-        self.assertEqual(report["old_generation"], f"gen-{'a' * 7}-42")
+        self.assertEqual(report["old_generation"], f"gen-{'a' * 7}-43")
+        self.assertIn("content-golden", report["checks"])
+        self.assertIn("sidecars-validated", report["checks"])
         self.assertIn("new-format-rejected", report["checks"])
         self.assertIn("old-index-unchanged", report["checks"])
         self.assertIn("rollback-old-read", report["checks"])
@@ -518,6 +571,117 @@ class UpgradeRollbackTest(unittest.TestCase):
         result = self.run_gate(tampered, new, "--dry-run")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("verify-archive.sh rejected", result.stderr)
+
+    def test_golden_fixture_versions_and_content_are_explicit(self) -> None:
+        self.assertEqual(GOLDEN_DATA["schema_version"], 1)
+        self.assertEqual(
+            GOLDEN_DATA["kind"], "openxref-upgrade-rollback-golden"
+        )
+        self.assertEqual(
+            GOLDEN_DATA["versions"]["old_format_21"],
+            {"index_format": 21, "extractor_version": 43},
+        )
+        self.assertEqual(
+            GOLDEN_DATA["versions"]["old_format_22"],
+            {"index_format": 22, "extractor_version": 43},
+        )
+        self.assertEqual(
+            GOLDEN_DATA["versions"]["new_format_22"],
+            {"index_format": 22, "extractor_version": 43},
+        )
+        self.assertEqual(GOLDEN_DATA["fixture"]["path"], "a.c")
+        self.assertIn("return f()", GOLDEN_DATA["fixture"]["content"])
+        self.assertEqual(len(GOLDEN_DATA["search"]["hits"]), 2)
+        self.assertEqual(
+            GOLDEN_DATA["file"]["lines"][0], "int f(void) { return 0; }"
+        )
+        self.assertEqual(GOLDEN_DATA["file"]["total_lines"], 3)
+
+    def test_extractor_mismatch_against_golden_fails_closed(self) -> None:
+        old = self.make("old", fmt=21, sha="a" * 40, extractor=42)
+        new = self.make("new", fmt=22, sha="b" * 40, extractor=43)
+        result = self.run_gate(old, new)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "old index manifest extractor_version 42", result.stderr
+        )
+        self.assertIn("golden expected 43", result.stderr)
+
+    def test_wrong_file_content_http_200_fails_with_specific_diff(self) -> None:
+        old = self.make("old", fmt=22, sha="a" * 40)
+        new = self.make(
+            "new", fmt=22, sha="b" * 40, tamper="file_return_999"
+        )
+        result = self.run_gate(old, new)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("upgrade-rollback gate FAILED", result.stderr)
+        self.assertIn("file 'a.c' field lines[0] mismatch", result.stderr)
+        self.assertIn("int f(void) { return 0; }", result.stderr)
+        self.assertIn("int f(void) { return 999; }", result.stderr)
+        self.assertIn("expected", result.stderr)
+        self.assertIn("got", result.stderr)
+
+    def test_rollback_wrong_file_content_fails_with_specific_diff(self) -> None:
+        old = self.make(
+            "old", fmt=22, sha="a" * 40, tamper="file_return_999"
+        )
+        new = self.make("new", fmt=22, sha="b" * 40)
+        result = self.run_gate(old, new)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("old package rollback", result.stderr)
+        self.assertIn("file 'a.c' field lines[0] mismatch", result.stderr)
+        self.assertIn("expected 'int f(void) { return 0; }'", result.stderr)
+        self.assertIn("got 'int f(void) { return 999; }'", result.stderr)
+
+    def test_wrong_search_content_fails_with_specific_diff(self) -> None:
+        old = self.make("old", fmt=22, sha="a" * 40)
+        new = self.make("new", fmt=22, sha="b" * 40, tamper="search_text")
+        result = self.run_gate(old, new)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("search hit[0] field text mismatch", result.stderr)
+        self.assertIn("path 'a.c' line 0", result.stderr)
+        self.assertIn("expected 'int f(void) { return 0; }'", result.stderr)
+        self.assertIn("got 'int f(void) { return 999; }'", result.stderr)
+
+    def test_missing_snapshot_id_fails_closed(self) -> None:
+        old = self.make("old", fmt=22, sha="a" * 40)
+        new = self.make(
+            "new", fmt=22, sha="b" * 40, tamper="omit_file_snapshot_id"
+        )
+        result = self.run_gate(old, new)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("file 'a.c' snapshot_id mismatch", result.stderr)
+        self.assertIn("expected 'gen-", result.stderr)
+        self.assertIn("got None", result.stderr)
+
+    def test_crlf_content_is_normalized_before_comparison(self) -> None:
+        old = self.make("old", fmt=22, sha="a" * 40)
+        new = self.make("new", fmt=22, sha="b" * 40, crlf=True)
+        result = self.run_gate(old, new)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = parse_report(result.stdout)
+        self.assertIn("content-golden", report["checks"])
+        self.assertIn("upgrade rollback smoke ok", result.stdout)
+
+    def test_nonzero_wal_sidecar_fails_closed(self) -> None:
+        old = self.make("old", fmt=22, sha="a" * 40)
+        new = self.make(
+            "new", fmt=22, sha="b" * 40, sidecar_mode="nonzero_wal"
+        )
+        result = self.run_gate(old, new)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SQLite WAL", result.stderr)
+        self.assertIn("must be 0 bytes or absent", result.stderr)
+        self.assertIn("got 9 bytes", result.stderr)
+
+    def test_stray_sidecar_path_fails_closed(self) -> None:
+        old = self.make("old", fmt=22, sha="a" * 40)
+        new = self.make(
+            "new", fmt=22, sha="b" * 40, sidecar_mode="stray"
+        )
+        result = self.run_gate(old, new)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected SQLite sidecar path", result.stderr)
 
 
 if __name__ == "__main__":
