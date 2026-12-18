@@ -38,17 +38,28 @@ let history = recent_file_history(
 
 adapter 只调用 Git plumbing：`rev-parse --show-toplevel`、
 `rev-parse --is-shallow-repository`、`cat-file -t/commit`、`ls-tree -z`、
-`rev-list`、`diff-tree`；不会调用 `log`/`status`/`fetch`/`checkout`/任何写命令。
-每条命令都强制：
+`rev-list`、`diff-tree`，以及严格受限的只读 `config` 查询（仅允许
+`--get`/`--get-all` 单个 key 或固定 `--get-regexp '^remote\..*\.promisor$'`；
+`--add`/`--unset`/`--file`/`--global`/赋值等写入或其它形状在 spawn 前拒绝）；
+不会调用 `log`/`status`/`fetch`/`checkout`/任何写命令。每条命令都强制：
 
 - `git --no-optional-locks --literal-pathspecs -C <repo> ...`，并设置
   `GIT_OPTIONAL_LOCKS=0`、`GIT_TERMINAL_PROMPT=0`、`GIT_NO_REPLACE_OBJECTS=1`、
-  `GIT_LITERAL_PATHSPECS=1`、`GIT_PAGER=cat`、`LC_ALL=C`；
+  `GIT_LITERAL_PATHSPECS=1`、`GIT_NO_LAZY_FETCH=1`、`GIT_PAGER=cat`、`LC_ALL=C`；
+- 启动先执行 `git --version`，要求 Git >= **2.36**（支持 `GIT_NO_LAZY_FETCH`）；
+  低于或不识别版本返回 typed `UnsupportedGitVersion`，不静默执行；
+- 查询前只读检查 `extensions.partialClone` 与 `remote.<name>.promisor`；命中
+  partial/promisor clone 返回 typed `UnsupportedRepository`，绝不按需 fetch 后
+  返回 `complete=true`；
+- 缺对象导致 `ls-tree`/`rev-list`/`diff-tree`/`cat-file` 失败时映射为 typed
+  `MissingObject`（`cat-file -t` 无法读取 recorded commit 仍为 `CommitUnavailable`）；
 - 路径参数一律放在 `--` 之后；commit/path 不进入任何选项位或 `-c`/`--upload-pack`；
 - 不读取 live worktree 文件作为历史内容；历史始终从 recorded commit 的 Git
   对象库出发，忽略当前 HEAD/脏工作树/未跟踪文件；
 - 真实 fixture 测试在查询前后对仓库目录（含 `.git` 与 worktree 文件）逐文件
-  哈希对比，断言字节与目录结构不变、无 `index.lock`、不改变 checkout。
+  哈希对比，断言字节与目录结构不变、无 `index.lock`、不改变 checkout；
+  partial clone 测试还用 `GIT_TRACE` 断言无 fetch/remote-helper 行，并断言
+  pack 文件与 `.git` 逐字节不变。
 
 ## 有界扫描与结果
 
@@ -96,10 +107,14 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
 
 - `HistoryError` 变体：`InvalidLimit`、`InvalidCommitScanCap`、
   `InvalidOutputByteCap`、`InvalidCommitId`、`InvalidPath`、`NotGitRepository`、
-  `CommitUnavailable`、`PathUnavailable`、`MissingObject`、`MalformedCommit`、
+  `CommitUnavailable`、`PathUnavailable`、`MissingObject`、
+  `UnsupportedGitVersion`、`UnsupportedRepository`、`MalformedCommit`、
   `GitCommand`、`SnapshotRevisionUnavailable`。
 - 缺对象测试：删除 recorded commit 对象 -> `CommitUnavailable`；删除祖先对象
-  -> `HistoryError`（`rev-list`/`cat-file` fail closed），不会是完整空历史。
+  -> `MissingObject`；删除普通仓库 tree 对象 -> `MissingObject`（`ls-tree` fail
+  closed，不会完整空历史）。真实 `file://` partial clone（`--filter=tree:0`，
+  缺 tree）-> `UnsupportedRepository`，无 fetch、pack 和 `.git` 逐字节不变；
+  `extensions.partialClone` 标记单独出现也同样拒绝。
 - shallow 测试：手工 shallow 边界使更早历史隐藏，结果带 `shallow=true`、
   `complete=false`、`ShallowRepository`，不声称完整。
 - 默认 scan cap 256：在很长的无关历史中查找一个旧文件变更时可能提前触发
@@ -116,9 +131,12 @@ cargo test -p xref-index --test git_history -- --nocapture
 cargo test -p xref-index --lib history
 ```
 
-`crates/xref-index/tests/git_history.rs` 共 7 个真实临时 Git fixture 用例：
+`crates/xref-index/tests/git_history.rs` 共 8 个真实临时 Git fixture 用例：
 clean 快照 metadata/limit；新 HEAD + 脏工作树 + `.git`/worktree 逐字节不变；
 limit/scan/output cap 与 shallow；rename 边界 + dirty/legacy 快照拒绝；无 Git/
-缺 commit/缺对象/坏参数 typed error；同名文件两仓与 `a[1].txt`/`-dash.txt`
-literal pathspec；merge fixture parents 与 cap。`history.rs` 单测覆盖 options/
-path 校验与 commit header 解析。
+缺 commit/缺 tree/祖先缺对象、坏参数 typed error；真实 partial/promisor clone
+（`--filter=tree:0`）与 `extensions.partialClone` 标记拒绝、`GIT_TRACE` 无 fetch、
+pack/`.git` 逐字节不变；同名文件两仓与 `a[1].txt`/`-dash.txt` literal pathspec；
+merge fixture parents 与 cap。`history.rs` 单测 3 项覆盖 options/path 校验、
+commit header 解析、只读 config 参数形状（写入型 config 调用在 spawn 前拒绝、
+测试工作区不存在仍被拒绝）、`GIT_NO_LAZY_FETCH` env 与 Git 版本解析/拒绝。

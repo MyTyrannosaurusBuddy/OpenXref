@@ -6,8 +6,12 @@
 //!   automatic history index);
 //! - history starts at the recorded clean snapshot commit, never at live HEAD;
 //! - only read-only Git plumbing (`rev-parse`, `rev-list`, `diff-tree`,
-//!   `cat-file`, `ls-tree`) with optional locks disabled, literal pathspecs,
-//!   no fetch/checkout, and no writes to the worktree, index, refs or objects;
+//!   `cat-file`, `ls-tree`, plus strictly shaped read-only `config --get`)
+//!   with optional locks disabled, literal pathspecs, lazy fetch disabled
+//!   (`GIT_NO_LAZY_FETCH=1`), no fetch/checkout, and no writes to the
+//!   worktree, index, refs or objects;
+//! - partial/promisor clones are rejected explicitly (`UnsupportedRepository`)
+//!   rather than allowed to lazily fetch missing objects and report complete;
 //! - bounded commit scan count, returned entry count and returned metadata
 //!   bytes, with explicit `truncated`/`complete`/`incomplete_reasons`;
 //! - renames are not followed; the result carries an explicit boundary note.
@@ -37,8 +41,20 @@ pub const RENAME_BOUNDARY_NOTE: &str = "file history is for this literal repo-re
 /// The adapter only invokes these read-only plumbing subcommands. Anything
 /// else (including `status`, `log`, `fetch`, `checkout`, `gc`, `commit`,
 /// `add`, `reset`, `clean`, `branch` or `tag`) is rejected before spawning.
-const ALLOWED_READ_ONLY_GIT_SUBCOMMANDS: &[&str] =
-    &["rev-parse", "cat-file", "ls-tree", "rev-list", "diff-tree"];
+/// `config` is accepted only in the strictly validated read-only shapes in
+/// `validate_read_only_git_args`.
+const ALLOWED_READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
+    "rev-parse",
+    "cat-file",
+    "ls-tree",
+    "rev-list",
+    "diff-tree",
+    "config",
+];
+const READ_ONLY_CONFIG_KEYS: &[&str] = &["extensions.partialClone"];
+const PROMISOR_CONFIG_PATTERN: &str = r"^remote\..*\.promisor$";
+const GIT_NO_LAZY_FETCH_MIN_VERSION: (u32, u32) = (2, 36);
+const GIT_NO_LAZY_FETCH_MIN_VERSION_LABEL: &str = "2.36";
 const MAX_REV_LIST_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RAW_COMMIT_OBJECT_BYTES: usize = 1024 * 1024;
 const MAX_TREE_LOOKUP_BYTES: usize = 64 * 1024;
@@ -129,6 +145,12 @@ pub enum HistoryError {
     },
     #[error("git object {object} is missing or unreadable: {reason}")]
     MissingObject { object: String, reason: String },
+    #[error(
+        "git version {found} is not supported: require git >= {minimum} for GIT_NO_LAZY_FETCH"
+    )]
+    UnsupportedGitVersion { found: String, minimum: String },
+    #[error("git repository is not supported for read-only history: {reason}")]
+    UnsupportedRepository { reason: String },
     #[error("malformed commit object {commit}: {reason}")]
     MalformedCommit { commit: String, reason: String },
     #[error("git history operation {operation} failed: {message}")]
@@ -177,8 +199,10 @@ pub struct FileHistory {
     pub incomplete_reasons: Vec<HistoryIncompleteReason>,
 }
 
+#[derive(Debug)]
 struct GitOutput {
     success: bool,
+    exit_code: Option<i32>,
     stdout: Vec<u8>,
     stdout_truncated: bool,
     stderr: String,
@@ -195,36 +219,130 @@ fn git_output_failure(operation: &'static str, output: &GitOutput) -> HistoryErr
     }
 }
 
-fn run_git(
-    repo_root: &Path,
+fn missing_object_failure(
+    object: &str,
     operation: &'static str,
-    args: &[String],
-    max_stdout: usize,
-) -> Result<GitOutput, HistoryError> {
+    output: &GitOutput,
+) -> HistoryError {
+    HistoryError::MissingObject {
+        object: object.to_string(),
+        reason: if output.stderr.is_empty() {
+            format!("git {operation} could not read a required object")
+        } else {
+            output.stderr.clone()
+        },
+    }
+}
+
+fn validate_read_only_git_args(args: &[String]) -> Result<(), String> {
     let subcommand = args.first().map(String::as_str).unwrap_or("");
     if !ALLOWED_READ_ONLY_GIT_SUBCOMMANDS.contains(&subcommand) {
-        return Err(HistoryError::GitCommand {
-            operation,
-            message: format!(
-                "git subcommand {subcommand:?} is not in the read-only plumbing allowlist"
-            ),
-        });
+        return Err(format!(
+            "git subcommand {subcommand:?} is not in the read-only plumbing allowlist"
+        ));
     }
+    if subcommand == "config" {
+        if args.len() != 3 {
+            return Err(
+                "git config is allowed only as read-only --get/--get-all <key> or --get-regexp <fixed promisor pattern>"
+                    .to_string(),
+            );
+        }
+        let flag = args[1].as_str();
+        let key = args[2].as_str();
+        if key.is_empty()
+            || key.len() > 1024
+            || key.starts_with('-')
+            || key.contains('=')
+            || key.chars().any(char::is_control)
+        {
+            return Err("git config key/pattern must be a single safe argument".to_string());
+        }
+        match flag {
+            "--get" | "--get-all" if READ_ONLY_CONFIG_KEYS.contains(&key) => {}
+            "--get" | "--get-all" if key.starts_with("remote.") && key.ends_with(".promisor") => {}
+            "--get-regexp" if key == PROMISOR_CONFIG_PATTERN => {}
+            _ => {
+                return Err(format!(
+                    "git config flag {flag:?} with key {key:?} is not an allowed read-only config query"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn new_git_command() -> Command {
     let mut command = Command::new("git");
     command
-        .arg("--no-optional-locks")
-        .arg("--literal-pathspecs")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    command
+}
+
+fn parse_git_version(text: &str) -> Option<(u32, u32)> {
+    let rest = text.trim().strip_prefix("git version ")?;
+    let version = rest.split_whitespace().next()?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+fn check_supported_git_version(text: &str) -> Result<(), HistoryError> {
+    match parse_git_version(text) {
+        Some(version) if version >= GIT_NO_LAZY_FETCH_MIN_VERSION => Ok(()),
+        _ => Err(HistoryError::UnsupportedGitVersion {
+            found: text.trim().to_string(),
+            minimum: GIT_NO_LAZY_FETCH_MIN_VERSION_LABEL.to_string(),
+        }),
+    }
+}
+
+fn ensure_supported_git_version() -> Result<(), HistoryError> {
+    let mut command = new_git_command();
+    command.arg("--version");
+    let output = command.output().map_err(|error| HistoryError::GitCommand {
+        operation: "git --version",
+        message: format!("failed to start git: {error}"),
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(HistoryError::GitCommand {
+            operation: "git --version",
+            message: if stderr.is_empty() {
+                "git --version exited unsuccessfully".to_string()
+            } else {
+                stderr
+            },
+        });
+    }
+    check_supported_git_version(&stdout)
+}
+
+fn run_git(
+    repo_root: &Path,
+    operation: &'static str,
+    args: &[String],
+    max_stdout: usize,
+) -> Result<GitOutput, HistoryError> {
+    validate_read_only_git_args(args)
+        .map_err(|message| HistoryError::GitCommand { operation, message })?;
+    let mut command = new_git_command();
+    command
+        .arg("--no-optional-locks")
+        .arg("--literal-pathspecs")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| HistoryError::GitCommand {
@@ -274,6 +392,7 @@ fn run_git(
         .unwrap_or_default();
     Ok(GitOutput {
         success: status.success(),
+        exit_code: status.code(),
         stdout: buffer,
         stdout_truncated,
         stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
@@ -368,6 +487,76 @@ fn verify_repo_root(repo_root: &Path) -> Result<(), HistoryError> {
     Ok(())
 }
 
+fn config_query_absent(output: &GitOutput) -> bool {
+    !output.success
+        && output.exit_code == Some(1)
+        && output.stdout.is_empty()
+        && output.stderr.is_empty()
+}
+
+fn ensure_not_partial_clone(repo_root: &Path) -> Result<(), HistoryError> {
+    let partial = run_git(
+        repo_root,
+        "config --get extensions.partialClone",
+        &[
+            "config".to_string(),
+            "--get".to_string(),
+            "extensions.partialClone".to_string(),
+        ],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+    )?;
+    if partial.stdout_truncated {
+        return Err(HistoryError::GitCommand {
+            operation: "config --get extensions.partialClone",
+            message: "git config output exceeded bound".to_string(),
+        });
+    }
+    if partial.success {
+        let value = String::from_utf8_lossy(&partial.stdout).trim().to_string();
+        if !value.is_empty() {
+            return Err(HistoryError::UnsupportedRepository {
+                reason: format!("partial clone configured (extensions.partialClone={value})"),
+            });
+        }
+    } else if !config_query_absent(&partial) {
+        return Err(git_output_failure(
+            "config --get extensions.partialClone",
+            &partial,
+        ));
+    }
+
+    let promisor = run_git(
+        repo_root,
+        "config --get-regexp remote.*.promisor",
+        &[
+            "config".to_string(),
+            "--get-regexp".to_string(),
+            PROMISOR_CONFIG_PATTERN.to_string(),
+        ],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+    )?;
+    if promisor.stdout_truncated {
+        return Err(HistoryError::GitCommand {
+            operation: "config --get-regexp remote.*.promisor",
+            message: "git config output exceeded bound".to_string(),
+        });
+    }
+    if promisor.success {
+        let text = String::from_utf8_lossy(&promisor.stdout);
+        if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
+            return Err(HistoryError::UnsupportedRepository {
+                reason: format!("promisor remote configured ({line})"),
+            });
+        }
+    } else if !config_query_absent(&promisor) {
+        return Err(git_output_failure(
+            "config --get-regexp remote.*.promisor",
+            &promisor,
+        ));
+    }
+    Ok(())
+}
+
 fn repository_is_shallow(repo_root: &Path) -> Result<bool, HistoryError> {
     let output = run_git(
         repo_root,
@@ -433,8 +622,14 @@ fn verify_path_at_commit(repo_root: &Path, commit: &str, path: &str) -> Result<(
         ],
         MAX_TREE_LOOKUP_BYTES,
     )?;
-    if !output.success || output.stdout_truncated {
-        return Err(git_output_failure("ls-tree", &output));
+    if output.stdout_truncated {
+        return Err(HistoryError::GitCommand {
+            operation: "ls-tree",
+            message: "git output exceeded bound".to_string(),
+        });
+    }
+    if !output.success {
+        return Err(missing_object_failure(commit, "ls-tree", &output));
     }
     let mut saw_path = false;
     for record in output.stdout.split(|byte| *byte == 0) {
@@ -493,8 +688,14 @@ fn list_ancestors(
         ],
         MAX_REV_LIST_OUTPUT_BYTES,
     )?;
-    if !output.success || output.stdout_truncated {
-        return Err(git_output_failure("rev-list", &output));
+    if output.stdout_truncated {
+        return Err(HistoryError::GitCommand {
+            operation: "rev-list",
+            message: "git output exceeded bound".to_string(),
+        });
+    }
+    if !output.success {
+        return Err(missing_object_failure(commit, "rev-list", &output));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut commits = Vec::new();
@@ -538,8 +739,14 @@ fn commit_touches_path(repo_root: &Path, commit: &str, path: &str) -> Result<boo
         ],
         MAX_DIFF_TREE_OUTPUT_BYTES,
     )?;
-    if !output.success || output.stdout_truncated {
-        return Err(git_output_failure("diff-tree", &output));
+    if output.stdout_truncated {
+        return Err(HistoryError::GitCommand {
+            operation: "diff-tree",
+            message: "git output exceeded bound".to_string(),
+        });
+    }
+    if !output.success {
+        return Err(missing_object_failure(commit, "diff-tree", &output));
     }
     Ok(!output.stdout.is_empty())
 }
@@ -738,7 +945,9 @@ pub fn recent_file_history(
             value: recorded_commit.to_string(),
         })?;
     validate_path(path)?;
+    ensure_supported_git_version()?;
     verify_repo_root(repo_root)?;
+    ensure_not_partial_clone(repo_root)?;
     history_with_validated_root(repo_root, &recorded_commit, path, options)
 }
 
@@ -837,6 +1046,105 @@ mod tests {
                 Err(HistoryError::InvalidPath { .. })
             ));
         }
+    }
+
+    fn git_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn read_only_config_shapes_and_git_version_are_enforced() {
+        for allowed in [
+            vec!["config", "--get", "extensions.partialClone"],
+            vec!["config", "--get-all", "remote.origin.promisor"],
+            vec!["config", "--get-regexp", PROMISOR_CONFIG_PATTERN],
+            vec!["rev-parse", "--show-toplevel"],
+            vec!["ls-tree", "-z", "HEAD", "--", "a.c"],
+        ] {
+            assert!(
+                validate_read_only_git_args(&git_args(&allowed)).is_ok(),
+                "expected allowed: {allowed:?}"
+            );
+        }
+        for rejected in [
+            vec!["config", "user.email", "evil@example.test"],
+            vec!["config", "--add", "user.email", "evil@example.test"],
+            vec!["config", "--unset", "user.email"],
+            vec![
+                "config",
+                "--file",
+                "evil.cfg",
+                "--get",
+                "extensions.partialClone",
+            ],
+            vec!["config", "--global", "--get", "extensions.partialClone"],
+            vec!["config", "--get", "extensions.partialClone=evil"],
+            vec!["config", "--get", "--global", "extensions.partialClone"],
+            vec!["config", "--get"],
+            vec!["config", "--get", "extensions.partialClone", "extra"],
+            vec!["config", "--get-regexp", "^.*$"],
+            vec!["fetch"],
+            vec!["status"],
+            vec!["checkout"],
+        ] {
+            assert!(
+                validate_read_only_git_args(&git_args(&rejected)).is_err(),
+                "expected rejected: {rejected:?}"
+            );
+        }
+
+        // Rejections happen before spawning git, even for a nonexistent repo.
+        let error = run_git(
+            Path::new("definitely-not-a-directory"),
+            "config write attempt",
+            &git_args(&["config", "user.name", "Evil"]),
+            1024,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            HistoryError::GitCommand {
+                operation: "config write attempt",
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("read-only"));
+
+        let command = new_git_command();
+        let envs = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().to_string(),
+                    value.map(|value| value.to_string_lossy().to_string()),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(envs.contains(&("GIT_NO_LAZY_FETCH".to_string(), Some("1".to_string()))));
+        assert!(envs.contains(&("GIT_OPTIONAL_LOCKS".to_string(), Some("0".to_string()))));
+
+        assert_eq!(parse_git_version("git version 2.36.0"), Some((2, 36)));
+        assert_eq!(
+            parse_git_version("git version 2.43.0.windows.1"),
+            Some((2, 43))
+        );
+        assert_eq!(
+            parse_git_version("git version 2.39.3 (Apple Git-146)"),
+            Some((2, 39))
+        );
+        assert!(parse_git_version("not a git version").is_none());
+        assert!(check_supported_git_version("git version 2.36.0").is_ok());
+        match check_supported_git_version("git version 2.35.1") {
+            Err(HistoryError::UnsupportedGitVersion { found, minimum }) => {
+                assert!(found.contains("2.35.1"));
+                assert_eq!(minimum, "2.36");
+            }
+            other => panic!("expected UnsupportedGitVersion, got {other:?}"),
+        }
+        assert!(matches!(
+            check_supported_git_version("malformed"),
+            Err(HistoryError::UnsupportedGitVersion { .. })
+        ));
     }
 
     #[test]

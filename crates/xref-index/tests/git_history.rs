@@ -67,6 +67,25 @@ fn build_manifest(root: &Path, index: &Path) -> Value {
     .unwrap()
 }
 
+fn pack_snapshot(repo: &Path) -> Vec<(String, String)> {
+    let pack_dir = repo.join(".git").join("objects").join("pack");
+    let mut out = Vec::new();
+    if pack_dir.is_dir() {
+        for entry in fs::read_dir(&pack_dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let digest = blake3::hash(&fs::read(entry.path()).unwrap())
+                    .to_hex()
+                    .to_string();
+                out.push((name, digest));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn tree_snapshot(root: &Path) -> BTreeMap<String, String> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
         for entry in fs::read_dir(dir).unwrap() {
@@ -504,8 +523,8 @@ fn missing_commit_missing_object_non_git_and_invalid_inputs_are_typed_errors() {
         Err(HistoryError::CommitUnavailable { .. })
     ));
 
-    // Missing ancestor object also fails closed instead of returning a
-    // truncated "complete" empty history.
+    // Missing ancestor object also fails closed with a typed missing-object
+    // error instead of returning a truncated "complete" empty history.
     let repo2 = tmp.path().join("repo2");
     init_repo(&repo2);
     write(&repo2, "a.c", "one\n");
@@ -520,8 +539,171 @@ fn missing_commit_missing_object_non_git_and_invalid_inputs_are_typed_errors() {
     assert!(parent_object.is_file());
     fs::remove_file(&parent_object).unwrap();
     let result = recent_file_history(&repo2, &child, "a.c", FileHistoryOptions::default());
-    assert!(result.is_err(), "missing parent object must be typed error");
+    assert!(
+        matches!(result, Err(HistoryError::MissingObject { ref object, .. }) if object == &child),
+        "missing parent object must map to MissingObject, got {result:?}"
+    );
     assert!(first_object.is_file());
+
+    // Missing tree object in an ordinary repository fails closed as a typed
+    // MissingObject (GIT_NO_LAZY_FETCH prevents any speculative replacement).
+    let repo3 = tmp.path().join("repo3");
+    init_repo(&repo3);
+    write(&repo3, "src/tree.c", "int tree_value(void) { return 1; }\n");
+    let tree_commit = commit_all(&repo3, "add tree.c");
+    let tree_oid = git(&repo3, &["rev-parse", &format!("{tree_commit}^{{tree}}")]);
+    let tree_object = repo3
+        .join(".git")
+        .join("objects")
+        .join(&tree_oid[..2])
+        .join(&tree_oid[2..]);
+    assert!(tree_object.is_file(), "expected loose tree object");
+    fs::remove_file(&tree_object).unwrap();
+    let tree_result = recent_file_history(
+        &repo3,
+        &tree_commit,
+        "src/tree.c",
+        FileHistoryOptions::default(),
+    );
+    assert!(
+        matches!(tree_result, Err(HistoryError::MissingObject { ref object, .. }) if object == &tree_commit),
+        "missing tree must map to MissingObject, got {tree_result:?}"
+    );
+}
+
+#[test]
+fn partial_promisor_clone_is_rejected_without_fetch_or_object_store_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    init_repo(&origin);
+    write(&origin, "src/a.c", "int alpha(void) { return 0; }\n");
+    let _first = commit_all(&origin, "add a.c");
+    write(&origin, "src/a.c", "int alpha(void) { return 1; }\n");
+    let recorded = commit_all(&origin, "edit a.c");
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+
+    let origin_path = origin
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let origin_path = origin_path
+        .strip_prefix("//?/")
+        .unwrap_or(&origin_path)
+        .to_string();
+    let origin_url = if origin_path.starts_with('/') {
+        format!("file://{origin_path}")
+    } else {
+        format!("file:///{origin_path}")
+    };
+    let partial = tmp.path().join("partial");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=tree:0",
+            &origin_url,
+            partial.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        git(&partial, &["config", "--get", "remote.origin.promisor"]),
+        "true"
+    );
+    assert_eq!(
+        git(
+            &partial,
+            &["config", "--get", "remote.origin.partialclonefilter"]
+        ),
+        "tree:0"
+    );
+
+    // Confirm the tree object really is absent while GIT_NO_LAZY_FETCH blocks
+    // any on-demand fetch.
+    let probe = Command::new("git")
+        .current_dir(&partial)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["ls-tree", recorded.as_str()])
+        .output()
+        .unwrap();
+    assert!(
+        !probe.status.success(),
+        "partial clone should lack the commit tree: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+
+    let packs_before = pack_snapshot(&partial);
+    assert!(!packs_before.is_empty(), "partial clone should have packs");
+    let git_tree_before = tree_snapshot(&partial.join(".git"));
+    let trace_path = tmp.path().join("git-trace.log");
+    let previous_trace = std::env::var_os("GIT_TRACE");
+    std::env::set_var("GIT_TRACE", &trace_path);
+    let result = recent_file_history(
+        &partial,
+        &recorded,
+        "src/a.c",
+        FileHistoryOptions::default(),
+    );
+    let traced = fs::read_to_string(&trace_path).unwrap_or_default();
+    match previous_trace {
+        Some(value) => std::env::set_var("GIT_TRACE", value),
+        None => std::env::remove_var("GIT_TRACE"),
+    }
+    assert!(
+        matches!(result, Err(HistoryError::UnsupportedRepository { ref reason }) if reason.contains("partialClone") || reason.contains("promisor")),
+        "partial clone must be rejected with typed UnsupportedRepository, got {result:?}"
+    );
+    assert!(
+        trace_path.is_file(),
+        "expected read-only config probes to produce git trace output"
+    );
+    let lower_trace = traced.to_ascii_lowercase();
+    assert!(
+        lower_trace.contains("config"),
+        "trace should include read-only config probes: {traced}"
+    );
+    assert!(
+        !lower_trace.contains("fetch"),
+        "partial clone check must not invoke fetch: {traced}"
+    );
+    assert!(
+        !lower_trace.contains("git-remote-"),
+        "partial clone check must not invoke a remote helper: {traced}"
+    );
+    assert_eq!(
+        pack_snapshot(&partial),
+        packs_before,
+        "pack files must remain byte-identical"
+    );
+    assert_eq!(
+        tree_snapshot(&partial.join(".git")),
+        git_tree_before,
+        "partial clone git directory must remain byte-identical"
+    );
+
+    // Also reject the extensions.partialClone marker even without a promisor
+    // remote entry (both partial-clone signals are checked explicitly).
+    let marked = tmp.path().join("marked-partial");
+    init_repo(&marked);
+    write(&marked, "src/marked.c", "int marked(void) { return 0; }\n");
+    let marked_commit = commit_all(&marked, "add marked.c");
+    git(&marked, &["config", "extensions.partialClone", "origin"]);
+    let marked_result = recent_file_history(
+        &marked,
+        &marked_commit,
+        "src/marked.c",
+        FileHistoryOptions::default(),
+    );
+    assert!(
+        matches!(
+            marked_result,
+            Err(HistoryError::UnsupportedRepository { ref reason })
+                if reason.contains("extensions.partialClone")
+        ),
+        "extensions.partialClone must be rejected, got {marked_result:?}"
+    );
 }
 
 #[test]
