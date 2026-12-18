@@ -172,6 +172,21 @@ concurrency latency/SLOs and OpenGrok task comparison.
   failure from real SQLite lock contention (e.g. run the test repeatedly on
   Windows or inspect docids write/read lock behavior) before any fix; do not
   dismiss as "just rerun".
+- Read-only follow-up analysis (2026-12-18, hypothesis not yet reproduced):
+  `ids_are_unique_under_concurrency` runs 3 rounds x 8 threads; each thread
+  calls `DocIdAllocator::open(&dir)` then allocates 25 ids. `open` runs
+  `PRAGMA journal_mode=WAL; synchronous=NORMAL; foreign_keys=ON;
+  busy_timeout=5000;`, while allocation uses `BEGIN IMMEDIATE`. Allocation
+  should wait up to 5s, so the more suspicious path is the
+  `PRAGMA journal_mode=WAL` switch in concurrent `open`: switching journal
+  mode needs an exclusive lock and SQLite can return `SQLITE_BUSY` immediately
+  without invoking the busy handler (known behavior), with heavier locking on
+  Windows. Candidate investigation steps (no core change until confirmed):
+  check `PRAGMA journal_mode` first and skip the switch when already WAL, or
+  bounded backoff retry on `SQLITE_BUSY` during the switch; determine whether
+  production has concurrent `open` or only the test; reproduce on Windows by
+  looping the single test with
+  `cargo test -p xref-index --lib docids::tests::ids_are_unique_under_concurrency -- --exact --nocapture`.
 
 ### #39 (commit `1986176`, fixture `tools/scip-fixture-cpp`)
 
