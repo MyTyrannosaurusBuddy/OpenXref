@@ -187,6 +187,14 @@ concurrency latency/SLOs and OpenGrok task comparison.
   production has concurrent `open` or only the test; reproduce on Windows by
   looping the single test with
   `cargo test -p xref-index --lib docids::tests::ids_are_unique_under_concurrency -- --exact --nocapture`.
+- Local Windows reproduction attempt (2026-12-18, read-only test, no core
+  change): ran the exact command above with `RUST_BACKTRACE=1` in a loop for
+  **50 iterations** on the local Windows x86_64 host: **50 passed / 0 failed**
+  (no failure stage observed). This negative result is consistent with a
+  low-probability timing/lock race rather than a deterministic defect; the
+  single CI failure remains unexplained and tracked until reproduced (or until
+  the concurrency behavior of `PRAGMA journal_mode=WAL` in `open` is addressed
+  by a separately reviewed change).
 
 ### #39 (commit `1986176`, fixture `tools/scip-fixture-cpp`)
 
