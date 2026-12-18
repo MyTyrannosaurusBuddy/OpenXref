@@ -89,7 +89,10 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
 现有不可变 trigram postings 与 path 列表，仅库内返回候选文件；候选不直接当结果，
 不接 HTTP/CLI，不新增查询字段，不改 postings 格式。`plan_query_ast_candidates_with_budget`
 允许测试/调用方传入 `AstPlannerBudget`；默认 `DEFAULT_AST_PLANNER_BUDGET` 只用于库内，
-不等同于生产请求准入/调度预算。
+不等同于生产请求准入/调度预算。**默认预算只是安全网而非生产准入预算**：AOSP 规模
+（约 200 万文件）会几乎每次查询都命中 `max_universe_files=100_000` 而恒定降级为
+全文件标记（`full_scan=true, budget_hit=true`）；这保证绝不丢匹配，但 planner 在该
+规模下没有收窄收益，需由 #36 调优预算后才接入生产入口。
 
 - `AstCandidatePlan` 一次性定型，调用方不需要从 `full_scan` 猜原因：
   - `files: Option<Vec<String>>`：`Some(paths)` 是有限、排序去重的候选超集
