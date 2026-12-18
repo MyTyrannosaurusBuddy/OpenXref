@@ -338,6 +338,125 @@ fn ensure_relationship_endpoint(
     Ok(tx.last_insert_rowid())
 }
 
+/// Find or materialize a SCIP symbol under an exact canonical endpoint key.
+/// Existing canonical rows win (global identities stay shared); otherwise
+/// metadata is copied from the old endpoint row when available, with origin
+/// taken from the relationship being repaired.
+fn canonical_endpoint_symbol_id(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    raw: &str,
+    origin: &str,
+    fallback_old_id: i64,
+) -> Result<i64> {
+    if let Some(id) = tx
+        .query_row(
+            "SELECT id FROM symbols WHERE scheme='scip' AND key=?1",
+            params![key],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
+    }
+    let metadata = tx
+        .query_row(
+            "SELECT raw_symbol, lang, name, kind, container, signature, params, scope,
+                    confidence, is_local, internal_linkage
+             FROM symbols WHERE id=?1",
+            params![fallback_old_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (
+        raw_symbol,
+        lang,
+        name,
+        kind,
+        container,
+        signature,
+        params,
+        scope,
+        confidence,
+        is_local,
+        internal_linkage,
+    ) = match metadata {
+        Some((
+            raw_symbol,
+            lang,
+            name,
+            kind,
+            container,
+            signature,
+            params,
+            scope,
+            confidence,
+            is_local,
+            internal_linkage,
+        )) => (
+            raw_symbol.unwrap_or_else(|| raw.to_string()),
+            lang,
+            name,
+            kind,
+            container,
+            signature,
+            params,
+            scope,
+            confidence,
+            is_local,
+            internal_linkage,
+        ),
+        None => (
+            raw.to_string(),
+            String::new(),
+            raw.to_string(),
+            "external".to_string(),
+            None,
+            None,
+            None,
+            None,
+            "heuristic".to_string(),
+            0,
+            0,
+        ),
+    };
+    tx.execute(
+        "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,
+                             signature,params,scope,origin,confidence,is_local,internal_linkage)
+         VALUES('scip',?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![
+            key,
+            raw_symbol,
+            lang,
+            name,
+            kind,
+            container,
+            signature,
+            params,
+            scope,
+            origin,
+            confidence,
+            is_local,
+            internal_linkage
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
 fn map_relationship_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScipRelationshipRow> {
     Ok(ScipRelationshipRow {
         origin: r.get(0)?,
@@ -1312,6 +1431,84 @@ impl Store {
             params![file_id, origin, state],
         )?;
         Ok(())
+    }
+
+    /// Repair legacy relationship endpoint identities in a staged snapshot:
+    /// every row's source/target symbol id is rebuilt from its own
+    /// `origin + source document path + raw symbol` canonical key. Rows whose
+    /// source document cannot be resolved fail closed instead of silently
+    /// carrying an unscoped legacy endpoint into a published generation.
+    pub fn canonicalize_relationship_endpoints(&mut self) -> Result<usize> {
+        if !self.has_table("symbol_relationships")? {
+            return Ok(0);
+        }
+        struct RelationshipRow {
+            id: i64,
+            origin: String,
+            source_old: i64,
+            target_old: i64,
+            source_raw: String,
+            target_raw: String,
+            path: Option<String>,
+        }
+        let tx = self.conn.transaction()?;
+        let mut rows: Vec<RelationshipRow> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT r.id, r.origin, r.source_symbol_id, r.target_symbol_id,
+                        r.source_raw_symbol, r.target_raw_symbol, f.path
+                 FROM symbol_relationships r
+                 LEFT JOIN files f ON f.id=r.source_file_id
+                 ORDER BY r.id",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok(RelationshipRow {
+                    id: r.get(0)?,
+                    origin: r.get(1)?,
+                    source_old: r.get(2)?,
+                    target_old: r.get(3)?,
+                    source_raw: r.get(4)?,
+                    target_raw: r.get(5)?,
+                    path: r.get(6)?,
+                })
+            })?;
+            for row in mapped {
+                rows.push(row?);
+            }
+        }
+        let mut repaired = 0usize;
+        for RelationshipRow {
+            id,
+            origin,
+            source_old,
+            target_old,
+            source_raw,
+            target_raw,
+            path,
+        } in rows
+        {
+            let Some(path) = path else {
+                anyhow::bail!(
+                    "cannot canonicalize SCIP relationship {id} (origin {origin}): missing source document; rebuild the index or re-import each affected origin"
+                );
+            };
+            let source_key = xref_scip::symbol_key_scoped(&source_raw, &path, &origin);
+            let target_key = xref_scip::symbol_key_scoped(&target_raw, &path, &origin);
+            let source_id =
+                canonical_endpoint_symbol_id(&tx, &source_key, &source_raw, &origin, source_old)?;
+            let target_id =
+                canonical_endpoint_symbol_id(&tx, &target_key, &target_raw, &origin, target_old)?;
+            if source_id != source_old || target_id != target_old {
+                tx.execute(
+                    "UPDATE symbol_relationships SET source_symbol_id=?1, target_symbol_id=?2
+                     WHERE id=?3",
+                    params![source_id, target_id, id],
+                )?;
+                repaired += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(repaired)
     }
 
     /// Insert (or keep) an external symbol placeholder: no local location.

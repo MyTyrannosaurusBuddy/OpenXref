@@ -859,6 +859,233 @@ fn find_edge(rows: &[ScipRelationshipRow], source: &str, target: &str) -> ScipRe
         .clone()
 }
 
+fn legacy_ab_fixture(root: &Path, idx: &Path) -> (PathBuf, String, String, i64) {
+    fs::write(root.join("demo.c"), "int g; int x;\n").unwrap();
+    build_index(&IndexOptions::new(root, idx)).unwrap();
+    let scip_path = root.join("legacy-direct.scip");
+    fs::write(&scip_path, legacy_local_scip_index(root)).unwrap();
+    let import = |origin: &str| {
+        import_scip(&ScipImportOptions {
+            index_dir: idx.to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+    import("A");
+    let report_b = import("B");
+    let legacy_generation = report_b.generation;
+    let demo_file_id = Searcher::open(root, idx)
+        .unwrap()
+        .store()
+        .file_by_path("demo.c")
+        .unwrap()
+        .unwrap()
+        .id;
+    rewrite_to_legacy_bd7edea_shape(idx, &legacy_generation, demo_file_id);
+    let old_hash = blake3::hash(&fs::read(generation_path(idx, &legacy_generation)).unwrap())
+        .to_hex()
+        .to_string();
+    (scip_path, legacy_generation, old_hash, demo_file_id)
+}
+
+#[test]
+fn direct_import_scip_from_legacy_ab_repairs_other_origin_and_strict_failure_is_safe() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let (scip_path, legacy_generation, old_hash, _demo_file_id) =
+        legacy_ab_fixture(root.path(), idx.path());
+    let old_db = generation_path(idx.path(), &legacy_generation);
+
+    // Truly start from the unrepaired legacy A+B snapshot; no new index build
+    // has run before this direct import path.
+    let old = Searcher::open_generation(root.path(), idx.path(), &legacy_generation).unwrap();
+    let old_key: String = old
+        .store()
+        .conn()
+        .query_row(
+            "SELECT key FROM symbols WHERE scheme='scip' AND id=(
+               SELECT target_symbol_id FROM symbol_relationships
+               WHERE origin='A' AND target_raw_symbol='local 0')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_key, "scip|demo.c|local 0");
+    drop(old);
+
+    let stale_manifest = root.path().join("stale.source.json");
+    fs::write(
+        &stale_manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "format": 1,
+            "algorithm": "blake3",
+            "revision": "legacy-direct",
+            "documents": {"demo.c": "0".repeat(64)}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let current_before = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
+    let err = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: scip_path.clone(),
+        origin: "A".into(),
+        strict: true,
+        trusted: true,
+        source_manifest: Some(stale_manifest),
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("fingerprint mismatch for demo.c"), "{err}");
+    assert_eq!(
+        fs::read_to_string(idx.path().join("CURRENT")).unwrap(),
+        current_before,
+        "strict failure must not publish"
+    );
+    assert_eq!(
+        blake3::hash(&fs::read(&old_db).unwrap())
+            .to_hex()
+            .to_string(),
+        old_hash
+    );
+    let still_legacy = Searcher::open(root.path(), idx.path()).unwrap();
+    let legacy_local = find_edge(
+        &still_legacy.store().scip_relationships(Some("B")).unwrap(),
+        "cxx . demo.c/ g#",
+        "local 0",
+    );
+    assert_eq!(
+        relationship_source_key(&still_legacy, legacy_local.target_symbol_id).0,
+        "scip|demo.c|local 0",
+        "failed strict import leaves the legacy CURRENT untouched"
+    );
+    drop(still_legacy);
+
+    // Correct strict manifest: direct import-scip of A from the legacy A+B
+    // snapshot must repair B in staging before publication (no build_index).
+    let good_manifest = root.path().join("good.source.json");
+    fs::write(
+        &good_manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "format": 1,
+            "algorithm": "blake3",
+            "revision": "legacy-direct",
+            "build_inputs": "direct-import regression fixture",
+            "documents": {"demo.c": blake3::hash(b"int g; int x;\n").to_hex().to_string()}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let report_a = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: scip_path.clone(),
+        origin: "A".into(),
+        strict: true,
+        trusted: true,
+        source_manifest: Some(good_manifest.clone()),
+    })
+    .unwrap();
+    assert_eq!((report_a.covered, report_a.matched), (1, 1));
+    assert_ne!(report_a.generation, legacy_generation);
+    let after_a = Searcher::open(root.path(), idx.path()).unwrap();
+    let a_rows = after_a.store().scip_relationships(Some("A")).unwrap();
+    let b_rows = after_a.store().scip_relationships(Some("B")).unwrap();
+    assert_eq!(a_rows.len(), 2, "{a_rows:?}");
+    assert_eq!(b_rows.len(), 2, "{b_rows:?}");
+    let a_local = find_edge(&a_rows, "cxx . demo.c/ g#", "local 0");
+    let b_local = find_edge(&b_rows, "cxx . demo.c/ g#", "local 0");
+    assert_ne!(a_local.target_symbol_id, b_local.target_symbol_id);
+    assert_eq!(
+        relationship_source_key(&after_a, a_local.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "A")
+    );
+    assert_eq!(
+        relationship_source_key(&after_a, b_local.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "B"),
+        "B must be canonical immediately after direct import of A"
+    );
+    let a_ext = find_edge(&a_rows, "cxx . demo.c/ g#", "cxx . external/ Missing#");
+    let b_ext = find_edge(&b_rows, "cxx . demo.c/ g#", "cxx . external/ Missing#");
+    assert_eq!(a_ext.target_symbol_id, b_ext.target_symbol_id);
+    assert_eq!(a_local.source_symbol_id, b_local.source_symbol_id);
+    assert!(a_local.is_type_definition && !a_local.is_reference);
+    assert!(a_ext.is_reference && !a_ext.is_type_definition);
+    let legacy_key_left: i64 = after_a
+        .store()
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM symbols WHERE scheme='scip' AND key='scip|demo.c|local 0'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_key_left, 0);
+    drop(after_a);
+    assert_eq!(
+        blake3::hash(&fs::read(&old_db).unwrap())
+            .to_hex()
+            .to_string(),
+        old_hash,
+        "direct import publication must not rewrite the legacy snapshot"
+    );
+
+    // Restore/re-import B individually as well; both origins stay canonical,
+    // global/external IDs and raw flags stay intact, old snapshot is untouched.
+    let report_b = import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path: scip_path.clone(),
+        origin: "B".into(),
+        strict: true,
+        trusted: true,
+        source_manifest: Some(good_manifest),
+    })
+    .unwrap();
+    assert_eq!((report_b.covered, report_b.matched), (1, 1));
+    let after_b = Searcher::open(root.path(), idx.path()).unwrap();
+    let a_rows = after_b.store().scip_relationships(Some("A")).unwrap();
+    let b_rows = after_b.store().scip_relationships(Some("B")).unwrap();
+    assert_eq!(a_rows.len(), 2);
+    assert_eq!(b_rows.len(), 2);
+    let a_local = find_edge(&a_rows, "cxx . demo.c/ g#", "local 0");
+    let b_local = find_edge(&b_rows, "cxx . demo.c/ g#", "local 0");
+    assert_ne!(a_local.target_symbol_id, b_local.target_symbol_id);
+    assert_eq!(a_local.source_symbol_id, b_local.source_symbol_id);
+    assert_eq!(
+        find_edge(&a_rows, "cxx . demo.c/ g#", "cxx . external/ Missing#").target_symbol_id,
+        find_edge(&b_rows, "cxx . demo.c/ g#", "cxx . external/ Missing#").target_symbol_id
+    );
+    assert_eq!(
+        relationship_source_key(&after_b, a_local.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "A")
+    );
+    assert_eq!(
+        relationship_source_key(&after_b, b_local.target_symbol_id).0,
+        xref_scip::symbol_key_scoped("local 0", "demo.c", "B")
+    );
+    drop(after_b);
+    assert_eq!(
+        blake3::hash(&fs::read(&old_db).unwrap())
+            .to_hex()
+            .to_string(),
+        old_hash,
+        "per-origin recovery must not rewrite the legacy snapshot"
+    );
+    let old_again = Searcher::open_generation(root.path(), idx.path(), &legacy_generation).unwrap();
+    let old_a = find_edge(
+        &old_again.store().scip_relationships(Some("A")).unwrap(),
+        "cxx . demo.c/ g#",
+        "local 0",
+    );
+    assert_eq!(
+        relationship_source_key(&old_again, old_a.target_symbol_id).0,
+        "scip|demo.c|local 0"
+    );
+}
+
 #[test]
 fn relationships_follow_l1_rebuild_inheritance_and_invalidation() {
     let root = tempfile::tempdir().unwrap();

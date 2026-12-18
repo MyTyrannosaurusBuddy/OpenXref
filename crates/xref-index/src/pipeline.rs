@@ -2753,7 +2753,7 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
     // index must not keep stale coverage or facts. Other origins and L1 are
     // untouched.
     {
-        let s = store.borrow_mut();
+        let mut s = store.borrow_mut();
         s.conn().execute(
             "DELETE FROM document_coverage WHERE origin=?1",
             rusqlite::params![opts.origin],
@@ -2771,6 +2771,11 @@ pub fn import_scip(opts: &ScipImportOptions) -> Result<ScipImportReport> {
             "DELETE FROM symbol_relationships WHERE origin=?1",
             rusqlite::params![opts.origin],
         )?;
+        // Legacy snapshots may still contain relationship-only local endpoints
+        // keyed only by path. Repair every remaining origin's endpoints in the
+        // staged copy before publication so a direct import-scip from an old
+        // generation cannot silently carry a bad shared local id forward.
+        s.canonicalize_relationship_endpoints()?;
         // The old descriptor set is gone with this origin's facts. Remove
         // descriptors that no other origin/l1 evidence still supports before
         // the new stream performs its metadata conflict check.

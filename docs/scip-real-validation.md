@@ -332,7 +332,7 @@ fixed-point 校验，但不会再把旧 path-only 共享占位符盲目带入新
 
 `crates/xref-index/tests/scip_relationships.rs` 新增
 `legacy_shared_local_relationship_endpoints_are_rebuilt_on_incremental_publish`
-（该文件 **5/5 通过**）：构造与旧二进制 `bd7edea` 一致的稳定旧库 shape（A/B
+（该文件当时 5/5，现总 6/6）：构造与旧二进制 `bd7edea` 一致的稳定旧库 shape（A/B
 两 origin 的关系端点共用 `scip|demo.c|local 0` 同 id、全局 source/external
 保持），保存旧代 SQLite blake3；新版加无关文件增量发布后，新代按 A/B 各自
 canonical key 分开 local endpoint ID、旧 path-only key 不再存在、全局 source
@@ -340,6 +340,27 @@ canonical key 分开 local endpoint ID、旧 path-only key 不再存在、全局
 正确 canonical endpoint；旧代文件哈希前后不变，重新打开旧代仍保留旧 shape
 （不回写）。既有当前导入的 local/全局/外部/flags、单 origin replace、strict
 失败、真实 Java fixture 与 L1 文档失效回归全部保留。
+
+### 旧关系库直接 import-scip 发布门槛（#41 后续）
+
+`Store::canonicalize_relationship_endpoints` 在 `import_scip` 的 staged copy 内、
+删除当前 origin 旧事实之后调用：对全部剩余 origin 的 `symbol_relationships`
+逐行按自身 `origin + source document path + raw endpoint` 重新计算 canonical
+key，已有 canonical symbol 复用其 ID，缺失时按该 origin 复制旧端点元数据或
+物化 external placeholder；随后 `cleanup_orphan_scip_symbols` 清理旧 path-only
+占位符。若关系缺少 source document（无法证明 document scope）则 fail closed
+并提示重建索引或逐 origin 重导；staging 失败不替换 CURRENT，旧 generation 文件
+不回写，strict fingerprint 失败仍不发布。这样即使绕过 `xref index` 增量 build、
+直接从未修复 legacy 库 `import-scip` 单一 origin，其他 origin 也在发布前被修复
+为独立 canonical local endpoint。
+
+`crates/xref-index/tests/scip_relationships.rs` 新增
+`direct_import_scip_from_legacy_ab_repairs_other_origin_and_strict_failure_is_safe`
+（该文件 **6/6 通过**）：从未执行新版 index 的 legacy A+B 共享 key 起点直接
+import A（strict + 正确 manifest）后，A/B local endpoint 立即各自 canonical、
+旧 key 在新代不存在；全局 source/external 仍共用、原始 flags 保持；strict 错误
+manifest 失败时 CURRENT 不变且仍是旧 shape；随后逐 origin 重导 B 仍保持 A/B
+canonical；每一步旧 generation SQLite blake3 不变，重新打开旧代仍是旧 shape。
 
 未覆盖：generated/external symbols 的完整 producer 语义、多 build context；
 本切片仍不提供图查询/HTTP/UI，不宣称支持 calls/动态分派、全部
