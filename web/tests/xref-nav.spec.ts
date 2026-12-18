@@ -1756,6 +1756,9 @@ test('old backend without pagination capability keeps the legacy directory path'
   await page.goto('./?dir=src')
   await expect(page.locator('.dir-row')).toHaveCount(2)
   await expect(page.locator('.dir-more')).toHaveCount(0)
+  await expect(page.locator('.dir-legacy-note')).toContainText(
+    'results may be incomplete',
+  )
   const dirRequests = treeRequests.filter(
     (url) => url.searchParams.get('path') === 'src',
   )
@@ -1765,6 +1768,456 @@ test('old backend without pagination capability keeps the legacy directory path'
   expect(treeRequests.every((url) => url.searchParams.get('limit') === null)).toBe(true)
   await page.locator('.dir-row', { hasText: 'systemcalls.c' }).click()
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+})
+
+test('missing pagination capability field keeps the legacy path with a notice', async ({
+  page,
+}) => {
+  await installMocks(page)
+  await page.route('**/api/v1/capabilities**', async (route) => {
+    await route.fulfill({ json: { snapshot_id: SNAPSHOT, limits: {} } })
+  })
+  const treeRequests: URL[] = []
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    treeRequests.push(url)
+    const entries =
+      url.searchParams.get('path') === 'src'
+        ? [{ path: 'src/only.c', dir: false, lang: 'c' }]
+        : []
+    await route.fulfill({ json: { snapshot_id: SNAPSHOT, entries } })
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(1)
+  await expect(page.locator('.dir-legacy-note')).toContainText(
+    'results may be incomplete',
+  )
+  await expect(page.locator('.dir-more')).toHaveCount(0)
+  const dirRequests = treeRequests.filter(
+    (url) => url.searchParams.get('path') === 'src',
+  )
+  expect(dirRequests).toHaveLength(1)
+  expect(dirRequests[0].searchParams.get('limit')).toBeNull()
+  expect(dirRequests[0].searchParams.get('cursor')).toBeNull()
+})
+
+test('transient capabilities failure is explicit and retryable without unbounded tree fallback', async ({
+  page,
+}) => {
+  await installMocks(page)
+  let capabilityCalls = 0
+  await page.route('**/api/v1/capabilities**', async (route) => {
+    capabilityCalls += 1
+    if (capabilityCalls === 1) {
+      await route.fulfill({ status: 500, json: { error: 'capabilities down' } })
+      return
+    }
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        limits: { tree_page_size_max: 500 },
+        features: { tree_direct_children_pagination: true },
+      },
+    })
+  })
+  const treeRequests: URL[] = []
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    treeRequests.push(url)
+    const entries =
+      url.searchParams.get('path') === 'src'
+        ? [
+            { path: 'src/nested', dir: true, lang: null },
+            { path: 'src/only.c', dir: false, lang: 'c' },
+          ]
+        : []
+    await route.fulfill({
+      json: { snapshot_id: SNAPSHOT, entries, complete: true, next_cursor: null },
+    })
+  })
+  const directoryRequests = () =>
+    treeRequests.filter((url) => url.searchParams.get('path') === 'src')
+
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-capability-error')).toContainText(
+    'capabilities down',
+  )
+  await expect(page.locator('.dir-capability-retry')).toBeVisible()
+  await expect(page.locator('.dir-row')).toHaveCount(0)
+  await expect(page.locator('.dir-legacy-note')).toHaveCount(0)
+  expect(directoryRequests()).toHaveLength(0)
+
+  await page.locator('.dir-capability-retry').focus()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  expect(capabilityCalls).toBe(2)
+  expect(directoryRequests()).toHaveLength(1)
+  expect(directoryRequests()[0].searchParams.get('limit')).toBe('50')
+  expect(directoryRequests()[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await expect(page.locator('.dir-capability-error')).toHaveCount(0)
+  await expect(page.locator('.dir-legacy-note')).toHaveCount(0)
+})
+
+test('directory final page with zero new rows or an empty directory keeps tab focus in the directory', async ({
+  page,
+}) => {
+  await installMocks(page)
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = url.searchParams.get('path') ?? ''
+    const cursor = url.searchParams.get('cursor')
+    if (path === 'zero') {
+      if (cursor === null) {
+        await route.fulfill({
+          json: {
+            snapshot_id: SNAPSHOT,
+            entries: Array.from({ length: 50 }, (_, i) => ({
+              path: `zero/item_${i}`,
+              dir: true,
+              lang: null,
+            })),
+            complete: false,
+            next_cursor: 'z50',
+          },
+        })
+      } else {
+        await route.fulfill({
+          json: { snapshot_id: SNAPSHOT, entries: [], complete: true, next_cursor: null },
+        })
+      }
+      return
+    }
+    if (path === 'empty') {
+      if (cursor === null) {
+        await route.fulfill({
+          json: {
+            snapshot_id: SNAPSHOT,
+            entries: [],
+            complete: false,
+            next_cursor: 'e50',
+          },
+        })
+      } else {
+        await route.fulfill({
+          json: { snapshot_id: SNAPSHOT, entries: [], complete: true, next_cursor: null },
+        })
+      }
+      return
+    }
+    await route.fulfill({
+      json: { snapshot_id: SNAPSHOT, entries: [], complete: true, next_cursor: null },
+    })
+  })
+
+  await page.goto('./?dir=zero')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  await page.locator('.dir-more').focus()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(50)
+  await expect(page.locator('.dir-more')).toHaveCount(0)
+  await expect(page.locator('.dir-row').nth(0)).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.dir-row').nth(1)).toBeFocused()
+  await expect(page.locator('#xref-resizer')).not.toBeFocused()
+
+  await page.goto('./?dir=empty')
+  await expect(page.locator('.dir-more')).toBeVisible()
+  await page.locator('.dir-more').focus()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-more')).toHaveCount(0)
+  expect(
+    await page.evaluate(() => {
+      const active = document.activeElement
+      return active === null || active === document.body || active === document.documentElement
+    }),
+  ).toBe(false)
+  await page.keyboard.press('Tab')
+  await expect(page.locator('#xref-resizer')).not.toBeFocused()
+})
+
+test('directory cursor protocol errors are explicit, retryable, and never append bad pages', async ({
+  page,
+}) => {
+  await installMocks(page)
+  const requestedCursors: (string | null)[] = []
+  let p1Calls = 0
+  let p2Calls = 0
+  const entry = (name: string) => ({
+    path: `cursors/${name}.c`,
+    dir: false,
+    lang: 'c',
+  })
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    if ((url.searchParams.get('path') ?? '') !== 'cursors') {
+      await route.fulfill({
+        json: { snapshot_id: SNAPSHOT, entries: [], complete: true, next_cursor: null },
+      })
+      return
+    }
+    const cursor = url.searchParams.get('cursor')
+    requestedCursors.push(cursor)
+    if (cursor === null) {
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          entries: [entry('a'), entry('b')],
+          complete: false,
+          next_cursor: 'p1',
+        },
+      })
+      return
+    }
+    if (cursor === 'p1') {
+      p1Calls += 1
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          entries: [entry('c')],
+          complete: false,
+          next_cursor: p1Calls === 1 ? 'p1' : 'p2',
+        },
+      })
+      return
+    }
+    p2Calls += 1
+    if (p2Calls === 1) {
+      // Points back to an already consumed cursor (loop).
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          entries: [entry('d')],
+          complete: false,
+          next_cursor: 'p1',
+        },
+      })
+      return
+    }
+    if (p2Calls === 2) {
+      // complete:false with no cursor must not silently stop half-way.
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          entries: [entry('d')],
+          complete: false,
+          next_cursor: null,
+        },
+      })
+      return
+    }
+    if (p2Calls === 3) {
+      // Same cursor as requested (non-advancing).
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          entries: [entry('d')],
+          complete: false,
+          next_cursor: 'p2',
+        },
+      })
+      return
+    }
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        entries: [entry('d')],
+        complete: true,
+        next_cursor: null,
+      },
+    })
+  })
+  const activateMore = async () => {
+    await page.locator('.dir-more').focus()
+    await page.keyboard.press('Enter')
+  }
+  await page.goto('./?dir=cursors')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+
+  await activateMore()
+  await expect(page.locator('.dir-more')).toHaveText('Retry load more')
+  await expect(page.locator('.dir-more')).toBeEnabled()
+  await expect(page.locator('.dir-more-error')).toContainText('did not advance or repeated')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(3)
+  await expect(page.locator('.dir-more')).toHaveText('Load more')
+  await expect(page.locator('.dir-more')).toBeFocused()
+
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-more')).toHaveText('Retry load more')
+  await expect(page.locator('.dir-more-error')).toContainText('did not advance or repeated')
+  await expect(page.locator('.dir-row')).toHaveCount(3)
+
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-more')).toHaveText('Retry load more')
+  await expect(page.locator('.dir-more-error')).toContainText('incomplete')
+  await expect(page.locator('.dir-more')).toBeEnabled()
+  await expect(page.locator('.dir-row')).toHaveCount(3)
+
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-more')).toHaveText('Retry load more')
+  await expect(page.locator('.dir-more-error')).toContainText('did not advance or repeated')
+  await expect(page.locator('.dir-row')).toHaveCount(3)
+
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(4)
+  await expect(page.locator('.dir-more')).toHaveCount(0)
+  expect(requestedCursors).toEqual([null, 'p1', 'p1', 'p2', 'p2', 'p2', 'p2'])
+  expect(await page.locator('.dir-name').allTextContents()).toEqual([
+    'a.c',
+    'b.c',
+    'c.c',
+    'd.c',
+  ])
+})
+
+test('directory appends dedupe repeated rows by path and kind', async ({ page }) => {
+  await installMocks(page)
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    if ((url.searchParams.get('path') ?? '') !== 'dup') {
+      await route.fulfill({
+        json: { snapshot_id: SNAPSHOT, entries: [], complete: true, next_cursor: null },
+      })
+      return
+    }
+    const cursor = url.searchParams.get('cursor')
+    if (cursor === null) {
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          entries: [
+            { path: 'dup/same', dir: true, lang: null },
+            { path: 'dup/same', dir: false, lang: 'c' },
+            { path: 'dup/a.c', dir: false, lang: 'c' },
+            { path: 'dup/a.c', dir: false, lang: 'c' },
+          ],
+          complete: false,
+          next_cursor: 'p1',
+        },
+      })
+      return
+    }
+    if (cursor === 'p1') {
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          entries: [
+            { path: 'dup/a.c', dir: false, lang: 'c' },
+            { path: 'dup/b.c', dir: false, lang: 'c' },
+            { path: 'dup/b.c', dir: false, lang: 'c' },
+          ],
+          complete: false,
+          next_cursor: 'p2',
+        },
+      })
+      return
+    }
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        entries: [{ path: 'dup/c.c', dir: false, lang: 'c' }],
+        complete: true,
+        next_cursor: null,
+      },
+    })
+  })
+  await page.goto('./?dir=dup')
+  await expect(page.locator('.dir-row')).toHaveCount(3)
+  await page.locator('.dir-more').focus()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(4)
+  await expect(page.locator('.dir-more')).toHaveText('Load more')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(5)
+  await expect(page.locator('.dir-more')).toHaveCount(0)
+  expect(await page.locator('.dir-row .dir-name').allTextContents()).toEqual([
+    'same',
+    'same',
+    'a.c',
+    'b.c',
+    'c.c',
+  ])
+})
+
+test('directory row limit stops appending and explains the cap', async ({ page }) => {
+  await installMocks(page)
+  await page.addInitScript(() => {
+    ;(window as unknown as { __OPENXREF_DIRECTORY_ROW_LIMIT__: number }).__OPENXREF_DIRECTORY_ROW_LIMIT__ = 6
+  })
+  const treeRequests: URL[] = []
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    treeRequests.push(url)
+    if ((url.searchParams.get('path') ?? '') !== 'cap') {
+      await route.fulfill({
+        json: { snapshot_id: SNAPSHOT, entries: [], complete: true, next_cursor: null },
+      })
+      return
+    }
+    const cursor = url.searchParams.get('cursor')
+    if (cursor === null) {
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          entries: Array.from({ length: 4 }, (_, i) => ({
+            path: `cap/f${i}.c`,
+            dir: false,
+            lang: 'c',
+          })),
+          complete: false,
+          next_cursor: 'p1',
+        },
+      })
+      return
+    }
+    if (cursor === 'p1') {
+      await route.fulfill({
+        json: {
+          snapshot_id: SNAPSHOT,
+          entries: Array.from({ length: 6 }, (_, i) => ({
+            path: `cap/f${i + 4}.c`,
+            dir: false,
+            lang: 'c',
+          })),
+          complete: false,
+          next_cursor: 'p2',
+        },
+      })
+      return
+    }
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        entries: [{ path: 'cap/should_not_load.c', dir: false, lang: 'c' }],
+        complete: true,
+        next_cursor: null,
+      },
+    })
+  })
+  await page.goto('./?dir=cap')
+  await expect(page.locator('.dir-row')).toHaveCount(4)
+  await page.locator('.dir-more').focus()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.dir-more')).toHaveCount(0)
+  await expect(page.locator('.dir-more-cap')).toBeVisible()
+  await expect(page.locator('.dir-more-cap')).toContainText('Loaded 6 entries (limit 6 reached)')
+  await expect(page.locator('.dir-more-cap')).toContainText('narrow the directory or use search')
+  await expect(page.locator('.dir-row').nth(4)).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.dir-row').nth(5)).toBeFocused()
+  await expect(page.locator('#xref-resizer')).not.toBeFocused()
+  const dirRequests = treeRequests.filter(
+    (url) => url.searchParams.get('path') === 'cap',
+  )
+  expect(dirRequests).toHaveLength(2)
+  await page.waitForTimeout(100)
+  expect(
+    treeRequests.filter((url) => url.searchParams.get('path') === 'cap'),
+  ).toHaveLength(2)
+  await expect(page.locator('.dir-table')).not.toContainText('should_not_load')
 })
 
 test('directory load more keeps keyboard focus through slow page, retry failure, and final page', async ({

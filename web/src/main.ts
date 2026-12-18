@@ -271,6 +271,15 @@ class SnapshotError extends Error {
   }
 }
 
+class ApiError extends Error {
+  readonly status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
 interface ApiOptions {
   /** Stats is the bootstrap call; every other snapshot API must be pinned. */
   requireSnapshot?: boolean
@@ -293,11 +302,13 @@ async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
   }
   const r = await fetch(`${API_BASE}${requestUrl}`)
   if (!r.ok) {
-    const body = await r.json().catch(() => ({ error: r.statusText }))
+    const body = (await r.json().catch(() => ({ error: r.statusText }))) as {
+      error?: string
+    }
     if (r.status === 409) {
       throw new SnapshotError(body.error || 'index snapshot changed')
     }
-    throw new Error(body.error || r.statusText)
+    throw new ApiError(body.error || r.statusText, r.status)
   }
   const body = (await r.json()) as T & {
     snapshot_id?: unknown
@@ -545,23 +556,53 @@ let snapshotId = ''
 let currentPath: string | null = null
 /** Directory page size when the backend advertises #38 pagination. */
 const DIRECTORY_PAGE_SIZE = 50
-let directoryPaginationAvailable = false
+/** Hard client cap on rendered directory rows; reaching it stops pagination. */
+const DIRECTORY_ROW_LIMIT = 1000
+type DirectoryPaginationMode = 'unknown' | 'paged' | 'legacy' | 'error'
+let directoryPaginationMode: DirectoryPaginationMode = 'unknown'
 let directoryPageSizeMax = DIRECTORY_PAGE_SIZE
+let directoryCapabilityError: string | null = null
+
+/** Harmless UI-automation override (same spirit as __xrefView) so tests can
+ * exercise the bounded DOM cap without rendering 1000 rows. Production uses
+ * DIRECTORY_ROW_LIMIT. */
+function directoryRowLimit(): number {
+  const configured = (
+    window as unknown as { __OPENXREF_DIRECTORY_ROW_LIMIT__?: unknown }
+  ).__OPENXREF_DIRECTORY_ROW_LIMIT__
+  return typeof configured === 'number' &&
+    Number.isFinite(configured) &&
+    configured >= 1
+    ? Math.floor(configured)
+    : DIRECTORY_ROW_LIMIT
+}
 
 async function loadDirectoryPaginationCapability() {
-  directoryPaginationAvailable = false
+  directoryPaginationMode = 'unknown'
   directoryPageSizeMax = DIRECTORY_PAGE_SIZE
+  directoryCapabilityError = null
   try {
     const caps = await api<CapabilitiesResponse>('/api/v1/capabilities')
     if (caps.features?.tree_direct_children_pagination === true) {
-      directoryPaginationAvailable = true
+      directoryPaginationMode = 'paged'
       const max = caps.limits?.tree_page_size_max
       if (typeof max === 'number' && Number.isFinite(max) && max >= 1) {
         directoryPageSizeMax = Math.max(1, Math.min(DIRECTORY_PAGE_SIZE, Math.floor(max)))
       }
+    } else {
+      // Missing or false feature field: old backend. Keep the legacy
+      // no-limit path, but the directory view marks it as possibly incomplete.
+      directoryPaginationMode = 'legacy'
     }
-  } catch {
-    // Older backend without capabilities/pagination: retain the legacy path.
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) {
+      directoryPaginationMode = 'legacy'
+      return
+    }
+    // Transient failure (5xx/network/parse): never silently downgrade to the
+    // unbounded legacy directory request; expose an explicit retryable error.
+    directoryPaginationMode = 'error'
+    directoryCapabilityError = String(e)
   }
 }
 /** Absolute source line (0-based) of the first line in the editor. */
@@ -1074,6 +1115,79 @@ function paginationNote(complete: boolean, nextOffset: number | null): string {
     : ' · more available'
 }
 
+type CursorPageFailureReason =
+  | 'loop'
+  | 'missing_cursor'
+  | 'complete_with_next'
+  | 'offset_regression'
+
+type CursorPageCheck =
+  | { ok: true; nextCursor: string | null; next: string | number | null }
+  | { ok: false; reason: CursorPageFailureReason }
+
+interface CursorGuardState {
+  consumed: Set<string>
+  cursorMode: boolean
+  offset: number
+}
+
+function parseNextCursor(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+/** Shared cursor/offset continuation guard used by the refs panel and
+ * directory pagination. Rejects repeated/looping/non-advancing cursors,
+ * missing mid-stream cursors, complete pages that still carry continuation,
+ * and backward offset cursors; keeps the caller's already shown rows intact. */
+function validateCursorPage(
+  state: CursorGuardState,
+  page: { complete: boolean; next_cursor?: unknown; next_offset?: number | null },
+  options: { cursorOnly: boolean; requestedCursor: string | null },
+): CursorPageCheck {
+  const nextCursor = parseNextCursor(page.next_cursor)
+  const nextOffset = typeof page.next_offset === 'number' ? page.next_offset : null
+  const next = options.cursorOnly ? nextCursor : nextCursor ?? nextOffset
+  if (
+    nextCursor != null &&
+    (nextCursor === options.requestedCursor || state.consumed.has(nextCursor))
+  ) {
+    return { ok: false, reason: 'loop' }
+  }
+  if (
+    (options.cursorOnly || state.cursorMode) &&
+    !page.complete &&
+    nextCursor == null
+  ) {
+    return { ok: false, reason: 'missing_cursor' }
+  }
+  if (
+    !options.cursorOnly &&
+    !state.cursorMode &&
+    nextCursor == null &&
+    nextOffset != null &&
+    (!Number.isSafeInteger(nextOffset) || nextOffset <= state.offset)
+  ) {
+    return { ok: false, reason: 'offset_regression' }
+  }
+  if (page.complete && next != null) {
+    return { ok: false, reason: 'complete_with_next' }
+  }
+  return { ok: true, nextCursor, next }
+}
+
+function directoryCursorErrorMessage(reason: CursorPageFailureReason): string {
+  switch (reason) {
+    case 'loop':
+      return 'Directory cursor did not advance or repeated an earlier page; keeping the entries already shown. You can retry.'
+    case 'missing_cursor':
+      return 'Directory pagination is incomplete (server reported more entries without a next cursor); keeping the entries already shown. You can retry.'
+    case 'complete_with_next':
+      return 'Directory pagination is inconsistent (a complete page still returned a cursor); keeping the entries already shown. You can retry.'
+    case 'offset_regression':
+      return 'Directory pagination offset did not advance; keeping the entries already shown. You can retry.'
+  }
+}
+
 function renderFullResults(res: SearchResponse, append: boolean) {
   searchShown += res.hits.length
   const moreNote = paginationNote(res.complete, res.next_offset)
@@ -1220,7 +1334,6 @@ async function showDirectory(path: string, record = true) {
     return
   }
   const epoch = ++viewEpoch
-  const viewSnapshot = snapshotId
   ++detailEpoch
   currentPath = null
   clearXref()
@@ -1228,8 +1341,40 @@ async function showDirectory(path: string, record = true) {
   show('results')
   if (record) recordState({ dir: path }, 'push')
   resultsEl.replaceChildren(el('div', 'loading', 'Loading directory…'))
-  const paginate = directoryPaginationAvailable
+  if (directoryPaginationMode === 'unknown') {
+    await loadDirectoryPaginationCapability()
+    if (epoch !== viewEpoch) return
+  }
+  if (directoryPaginationMode === 'error') {
+    resultsEl.replaceChildren()
+    resultsEl.appendChild(directoryBar(path))
+    const box = el('div', 'dir-capability-error')
+    box.appendChild(
+      el(
+        'div',
+        'error',
+        `Directory pagination capability check failed: ${directoryCapabilityError ?? 'unknown error'}`,
+      ),
+    )
+    const retry = el('button', 'file-link dir-capability-retry', 'Retry')
+    retry.type = 'button'
+    retry.onclick = () => {
+      if (epoch !== viewEpoch) return
+      retry.disabled = true
+      retry.textContent = 'Retrying…'
+      void (async () => {
+        await loadDirectoryPaginationCapability()
+        if (epoch !== viewEpoch) return
+        void showDirectory(path, false)
+      })()
+    }
+    box.appendChild(retry)
+    resultsEl.appendChild(box)
+    return
+  }
+  const paginate = directoryPaginationMode === 'paged'
   const pageSize = Math.max(1, Math.min(DIRECTORY_PAGE_SIZE, directoryPageSizeMax))
+  const rowLimit = directoryRowLimit()
   const treeUrl = (limit?: number, cursor?: string): string => {
     let url = `/api/v1/tree?path=${qs(path)}&depth=1`
     if (limit !== undefined) url += `&limit=${limit}`
@@ -1237,17 +1382,43 @@ async function showDirectory(path: string, record = true) {
     return url
   }
   try {
-    const res = await api<TreeResponse>(
-      paginate ? treeUrl(pageSize) : treeUrl(),
-    )
-    if (epoch !== viewEpoch || snapshotId !== viewSnapshot) return
+    const res = await api<TreeResponse>(paginate ? treeUrl(pageSize) : treeUrl())
+    if (epoch !== viewEpoch) return
     resultsEl.replaceChildren()
     resultsEl.appendChild(directoryBar(path))
+    if (!paginate) {
+      const note = el(
+        'div',
+        'dir-legacy-note',
+        'Directory pagination is unavailable; results may be incomplete.',
+      )
+      note.setAttribute('role', 'status')
+      resultsEl.appendChild(note)
+    }
     const table = el('div', 'dir-table')
     resultsEl.appendChild(table)
-    const appendEntries = (entries: TreeEntry[]): HTMLButtonElement[] => {
+    const capNote = el('div', 'dir-more-cap')
+    capNote.hidden = true
+    capNote.setAttribute('role', 'status')
+    resultsEl.appendChild(capNote)
+    const consumedCursors = new Set<string>()
+    const seenEntryKeys = new Set<string>()
+    let renderedRows = 0
+    const appendEntries = (
+      entries: TreeEntry[],
+    ): { appended: HTMLButtonElement[]; dropped: number } => {
       const appended: HTMLButtonElement[] = []
+      let dropped = 0
       for (const entry of entries) {
+        // Stable row identity includes the kind: legal same-path different
+        // kind entries are distinct, only identical repeated rows are skipped.
+        const key = `${entry.dir ? 'dir' : 'file'}\n${entry.path}`
+        if (seenEntryKeys.has(key)) continue
+        if (renderedRows >= rowLimit) {
+          dropped += 1
+          continue
+        }
+        seenEntryKeys.add(key)
         const row = el('button', entry.dir ? 'dir-row dir-link' : 'dir-row file-link')
         const name = el('span', 'dir-name', entry.path.split('/').pop() ?? entry.path)
         const meta = el(
@@ -1265,23 +1436,60 @@ async function showDirectory(path: string, record = true) {
         }
         table.appendChild(row)
         appended.push(row)
+        renderedRows += 1
       }
-      return appended
+      return { appended, dropped }
     }
-    appendEntries(res.entries)
-    const initialNext =
-      typeof res.next_cursor === 'string' && res.next_cursor.length > 0
-        ? res.next_cursor
+    const showCapNotice = () => {
+      capNote.hidden = false
+      capNote.textContent = `Loaded ${renderedRows} entries (limit ${rowLimit} reached); narrow the directory or use search to find more.`
+    }
+    const initialResult = appendEntries(res.entries)
+    const initialValidation = paginate
+      ? validateCursorPage(
+          { consumed: consumedCursors, cursorMode: true, offset: 0 },
+          {
+            complete: res.complete === true,
+            next_cursor: res.next_cursor,
+            next_offset: null,
+          },
+          { cursorOnly: true, requestedCursor: null },
+        )
+      : null
+    if (initialValidation && !initialValidation.ok) {
+      const error = el(
+        'div',
+        'error dir-more-error',
+        directoryCursorErrorMessage(initialValidation.reason),
+      )
+      const retry = el('button', 'file-link dir-more', 'Retry load more')
+      retry.type = 'button'
+      retry.onclick = () => {
+        if (epoch === viewEpoch) void showDirectory(path, false)
+      }
+      resultsEl.appendChild(retry)
+      resultsEl.appendChild(error)
+      return
+    }
+    const initialNextCursor =
+      initialValidation?.ok && res.complete === false
+        ? initialValidation.nextCursor
         : null
-    let cursor: string | null =
-      paginate && res.complete === false && initialNext ? initialNext : null
+    let cursor: string | null = initialNextCursor
+    const capStopped =
+      renderedRows >= rowLimit &&
+      (initialResult.dropped > 0 || (paginate && cursor !== null))
+    if (capStopped) {
+      cursor = null
+      showCapNotice()
+    }
     let loadingMore = false
     const moreError = el('div', 'error dir-more-error')
     moreError.hidden = true
     const moreButton = el('button', 'file-link dir-more', 'Load more')
     moreButton.type = 'button'
-    const hasMore = cursor !== null
-    if (res.entries.length === 0 && !hasMore) {
+    const hasMore = cursor !== null && !capStopped
+    if (renderedRows === 0 && !hasMore && !capStopped) {
       table.appendChild(el('div', 'loading', 'Empty directory.'))
     }
     if (hasMore) {
@@ -1320,13 +1528,9 @@ async function showDirectory(path: string, record = true) {
         firstRow.focus()
         return
       }
-      // Directory controls always include Home; focusing it keeps the next
-      // Tab inside the directory view instead of jumping to #xref-resizer.
-      const home = resultsEl.querySelector<HTMLButtonElement>('.dirbar .file-link')
-      if (home) {
-        home.focus()
-        return
-      }
+      // No row has a following Tab stop (0 or 1 rendered rows): focus the
+      // results container (tabindex=-1) so the next Tab enters the directory
+      // controls instead of jumping to #xref-resizer.
       resultsEl.tabIndex = -1
       resultsEl.focus()
     }
@@ -1348,23 +1552,41 @@ async function showDirectory(path: string, record = true) {
       moreError.textContent = ''
       try {
         const next = await api<TreeResponse>(treeUrl(pageSize, requestedCursor))
-        if (
-          epoch !== viewEpoch ||
-          snapshotId !== viewSnapshot ||
-          currentPath !== null
-        ) {
+        if (epoch !== viewEpoch) return
+        const validation = validateCursorPage(
+          { consumed: consumedCursors, cursorMode: true, offset: 0 },
+          {
+            complete: next.complete === true,
+            next_cursor: next.next_cursor,
+            next_offset: null,
+          },
+          { cursorOnly: true, requestedCursor },
+        )
+        if (!validation.ok) {
+          moreButton.disabled = false
+          moreButton.textContent = 'Retry load more'
+          moreError.hidden = false
+          moreError.textContent = directoryCursorErrorMessage(validation.reason)
+          if (ownsFocus()) moreButton.focus()
           return
         }
-        const appended = appendEntries(next.entries)
-        const nextCursor =
-          typeof next.next_cursor === 'string' && next.next_cursor.length > 0
-            ? next.next_cursor
-            : null
-        cursor =
-          paginate && next.complete === false && nextCursor ? nextCursor : null
-        loadingMore = false
+        consumedCursors.add(requestedCursor)
+        const appendedResult = appendEntries(next.entries)
+        const nextCursor = validation.nextCursor
+        const nextCapStopped =
+          renderedRows >= rowLimit &&
+          (appendedResult.dropped > 0 || nextCursor !== null)
+        if (nextCapStopped) {
+          cursor = null
+          showCapNotice()
+          if (ownsFocus()) handOffFinalPageFocus(appendedResult.appended)
+          moreButton.remove()
+          moreError.remove()
+          return
+        }
+        cursor = nextCursor
         if (cursor === null) {
-          if (ownsFocus()) handOffFinalPageFocus(appended)
+          if (ownsFocus()) handOffFinalPageFocus(appendedResult.appended)
           moreButton.remove()
           moreError.remove()
         } else {
@@ -1373,14 +1595,7 @@ async function showDirectory(path: string, record = true) {
           if (ownsFocus()) moreButton.focus()
         }
       } catch (e) {
-        if (
-          epoch !== viewEpoch ||
-          snapshotId !== viewSnapshot ||
-          currentPath !== null
-        ) {
-          return
-        }
-        loadingMore = false
+        if (epoch !== viewEpoch) return
         if (isSnapshotError(e)) {
           moreButton.disabled = true
           moreButton.textContent = 'Reload required'
@@ -1392,11 +1607,13 @@ async function showDirectory(path: string, record = true) {
         moreError.hidden = false
         moreError.textContent = `Failed to load more: ${String(e)}`
         if (ownsFocus()) moreButton.focus()
+      } finally {
+        loadingMore = false
       }
     }
     moreButton.onclick = () => void loadMore()
   } catch (e) {
-    if (epoch !== viewEpoch || snapshotId !== viewSnapshot) return
+    if (epoch !== viewEpoch) return
     if (isSnapshotError(e)) {
       showSnapshotError(e)
       return
@@ -2264,32 +2481,24 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
       )
       if (detail !== detailEpoch || !box.isConnected) return
-      const nextCursor =
-        typeof res.next_cursor === 'string' && res.next_cursor.length > 0
-          ? res.next_cursor
-          : null
-      const next = nextCursor ?? res.next_offset
-      const cursorLoop =
-        nextCursor != null &&
-        (nextCursor === cursor || consumedCursors.has(nextCursor))
-      const missingCursor =
-        cursorMode && !res.complete && nextCursor == null
-      const offsetRegression =
-        !cursorMode &&
-        nextCursor == null &&
-        typeof next === 'number' &&
-        (!Number.isSafeInteger(next) || next <= offset)
-      if (cursorLoop || missingCursor || offsetRegression || (res.complete && next != null)) {
+      const validation = validateCursorPage(
+        { consumed: consumedCursors, cursorMode, offset },
+        res,
+        { cursorOnly: false, requestedCursor: cursor },
+      )
+      if (!validation.ok) {
         box.querySelector('.loading')?.remove()
         oldMore?.remove()
         showError(
-          cursorLoop || missingCursor
+          validation.reason === 'loop' || validation.reason === 'missing_cursor'
             ? 'Reference cursor protocol is inconsistent; keeping the results already shown.'
             : 'Reference pagination is inconsistent; keeping the results already shown.',
           false,
         )
         return
       }
+      const nextCursor = validation.nextCursor
+      const next = validation.next
       const occurrenceKey = (r: RefLocation) =>
         typeof r.start_byte === 'number' && typeof r.end_byte === 'number'
           ? `${r.path}\n${r.start_byte}\n${r.end_byte}`
