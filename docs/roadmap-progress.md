@@ -157,7 +157,7 @@ semantics.
 Not yet delivered: early 434,529 config reconstruction, 100k/1M runs, mixed
 concurrency latency/SLOs and OpenGrok task comparison.
 
-### CI flake follow-up: Windows `docids` SQLite lock (tracked, uninvestigated)
+### CI flake follow-up: Windows `docids` SQLite lock (fixed, commit `f436534`)
 
 - Failure observed on commit `084ed2f4cae187f3aaa8bb2810368faf18a0df39`, CI run
   [50244528914](https://github.com/MyTyrannosaurusBuddy/OpenXref/actions/runs/50244528914),
@@ -167,11 +167,9 @@ concurrency latency/SLOs and OpenGrok task comparison.
 - Same test passed on Windows in subsequent runs: `a2f0cd1` run `50246202903`,
   `6f3059f` run `50252110144`, `d3fd954` run `50252981446`; Linux/macOS jobs
   were green throughout.
-- Status: recorded follow-up only; not yet reproduced/diagnosed, so no core
-  behavior changed. Next step is to distinguish a test-concurrency/timing
-  failure from real SQLite lock contention (e.g. run the test repeatedly on
-  Windows or inspect docids write/read lock behavior) before any fix; do not
-  dismiss as "just rerun".
+- Status (historical, before fix): recorded follow-up only; failure was later
+  pinned to the concurrent `open` path (see below) and fixed in commit
+  `f43653441453332cbcd0245d9b6477ae531fde2e`; do not dismiss as "just rerun".
 - Read-only follow-up analysis (2026-12-18, hypothesis not yet reproduced):
   `ids_are_unique_under_concurrency` runs 3 rounds x 8 threads; each thread
   calls `DocIdAllocator::open(&dir)` then allocates 25 ids. `open` runs
@@ -216,6 +214,28 @@ concurrency latency/SLOs and OpenGrok task comparison.
   because `pub mod docids` exposes `DocIdAllocator::open`. Keep core behavior
   unchanged until a separately reviewed fix covers concurrent `open` (and adds
   an open-failure regression test).
+- Fixed (2026-12-18, commit `f43653441453332cbcd0245d9b6477ae531fde2e`,
+  `fix(index): retry concurrent docids WAL journal mode switch`):
+  - `DocIdAllocator::open` now reads `PRAGMA journal_mode` first and skips the
+    switch when already WAL; a non-WAL database retries `PRAGMA
+    journal_mode=WAL` on `SQLITE_BUSY`/`SQLITE_LOCKED` up to **10 attempts**
+    with bounded exponential backoff (5/10/20/40/80/160ms capped), then
+    returns typed `DocIdOpenError::JournalModeSwitch { path, attempts,
+    last_error }` instead of panicking. Other open failures are typed
+    `DocIdOpenError::{Io, Sqlite, JournalModeRead, JournalModeNotWal}`.
+  - Allocation path is unchanged: `BEGIN IMMEDIATE` + `busy_timeout=5000`
+    remain as before; sequential production `capture_tree`/`capture_files`
+    opens keep the same behavior.
+  - Regression tests: `cargo test -p xref-index --lib docids::tests` **10/10**
+    including new `concurrent_open_on_fresh_directory_is_panic_free_and_succeeds`
+    (10 rounds x 8 threads opening fresh same directory: no panic, all open
+    succeed); existing `ids_are_unique_under_concurrency` passed and was
+    looped **20/20** times with 0 failures on Windows. Full `cargo test
+    --workspace --quiet`, clippy `-D warnings`, fmt check passed.
+  - Evidence chain retained: CI failure run `50244528914` at
+    `docids.rs:184` concurrent `open`; pre-fix local Windows loop 50/50 passed
+    negative result explains low probability; post-fix concurrency regression
+    makes open deterministic.
 
 ### #39 (commit `1986176`, fixture `tools/scip-fixture-cpp`)
 
