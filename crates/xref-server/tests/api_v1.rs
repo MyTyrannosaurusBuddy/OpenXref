@@ -82,16 +82,22 @@ async fn get_raw(app: &axum::Router, uri: &str) -> (StatusCode, Vec<u8>, Option<
 }
 
 async fn post_json_raw(app: &axum::Router, uri: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+    post_raw_with_content_type(app, uri, Some("application/json"), body).await
+}
+
+async fn post_raw_with_content_type(
+    app: &axum::Router,
+    uri: &str,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, Vec<u8>) {
+    let mut builder = Request::builder().method("POST").uri(uri);
+    if let Some(content_type) = content_type {
+        builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
+    }
     let res = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
+        .oneshot(builder.body(Body::from(body)).unwrap())
         .await
         .unwrap();
     let status = res.status();
@@ -4267,4 +4273,142 @@ async fn context_batch_pin_does_not_cross_generations() {
     assert_eq!(err["code"], "snapshot_mismatch");
     // B data was never read on A: no cross-generation mixing.
     assert!(ok_a["snapshot_id"] == gen_a);
+}
+
+#[tokio::test]
+async fn context_content_type_is_required_with_415_unsupported_media_type() {
+    let f = fixture(&[("a.c", "int a(void) { return 0; }\n")]);
+    let snap = f.snapshot.as_str();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "snapshot_id": snap,
+        "items": [{"kind": "file", "path": "a.c"}]
+    }))
+    .unwrap();
+    for content_type in [
+        None,
+        Some(""),
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+        Some("application/json-patch+json"),
+    ] {
+        let (s, raw) =
+            post_raw_with_content_type(&f.app, "/api/v1/context", content_type, body.clone()).await;
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{content_type:?}");
+        let err: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(err["code"], "unsupported_media_type");
+        assert_eq!(err["retryable"], false);
+    }
+    // Content-Type is checked before reading a huge body.
+    let huge = vec![b'x'; 256 * 1024 + 10];
+    let (s, raw) =
+        post_raw_with_content_type(&f.app, "/api/v1/context", Some("text/plain"), huge).await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let err: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(err["code"], "unsupported_media_type");
+
+    for content_type in [
+        "application/json",
+        "APPLICATION/JSON; charset=UTF-8",
+        "application/json;charset=utf-8",
+    ] {
+        let (s, raw) =
+            post_raw_with_content_type(&f.app, "/api/v1/context", Some(content_type), body.clone())
+                .await;
+        assert_eq!(s, StatusCode::OK, "{content_type}: {raw:?}");
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["complete"], true);
+        assert_eq!(
+            v["response_bytes"].as_u64().unwrap() as usize,
+            raw.len(),
+            "response_bytes must equal serialized response bytes"
+        );
+        assert_eq!(v["items"][0]["ok"], true);
+    }
+}
+
+#[tokio::test]
+async fn context_limit_accounting_partitions_items_and_matches_response_bytes() {
+    let huge_line = "y".repeat(100);
+    let huge_file = format!("{}\n", vec![huge_line.as_str(); 5000].join("\n"));
+    let f = fixture(&[
+        ("huge.txt", &huge_file),
+        ("a.c", "int a(void) { return 0; }\n"),
+    ]);
+    let snap = f.snapshot.as_str();
+
+    // Normal batch: successful + failed + skipped partitions requested and
+    // response_bytes equals the actual response JSON length.
+    let body = serde_json::to_vec(&serde_json::json!({
+        "snapshot_id": snap,
+        "items": [
+            {"kind": "file", "path": "a.c"},
+            {"kind": "file", "path": "missing.c"},
+            {"kind": "xref", "path": "a.c", "line": 0, "character": 4}
+        ]
+    }))
+    .unwrap();
+    let (s, raw) =
+        post_raw_with_content_type(&f.app, "/api/v1/context", Some("application/json"), body).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(v["response_bytes"].as_u64().unwrap() as usize, raw.len());
+    assert_eq!(v["work"]["successful_items"], 2);
+    assert_eq!(v["work"]["failed_items"], 1);
+    assert_eq!(v["work"]["skipped_items"], 0);
+    assert_eq!(v["work"]["items_processed"], 3);
+    assert_eq!(v["items"][1]["error"]["code"], "not_found");
+
+    // Output-byte limit: triggering item is attempted/failed, later items are
+    // skipped, every item is still present/order-preserving, response is 200.
+    let items: Vec<Value> = (0..6)
+        .map(|_| {
+            serde_json::json!({
+                "kind": "file", "path": "huge.txt", "start_line": 0, "end_line": 5000
+            })
+        })
+        .collect();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "snapshot_id": snap,
+        "items": items
+    }))
+    .unwrap();
+    let (s, raw) =
+        post_raw_with_content_type(&f.app, "/api/v1/context", Some("application/json"), body).await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "limit partial must stay 200: {:?}",
+        String::from_utf8_lossy(&raw)
+    );
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(v["complete"], false);
+    assert_eq!(v["limit_status"]["hit"], true);
+    assert_eq!(v["limit_status"]["kind"], "response_bytes");
+    assert_eq!(v["items"].as_array().unwrap().len(), 6);
+    for (index, item) in v["items"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(item["index"], index as u64);
+    }
+    let successful = v["work"]["successful_items"].as_u64().unwrap();
+    let failed = v["work"]["failed_items"].as_u64().unwrap();
+    let skipped = v["work"]["skipped_items"].as_u64().unwrap();
+    assert!(successful >= 1 && failed >= 1 && skipped >= 1, "{v}");
+    assert_eq!(successful + failed + skipped, 6, "{v}");
+    assert_eq!(v["work"]["items_requested"], 6);
+    assert_eq!(v["work"]["items_processed"], successful + failed);
+    assert!(
+        v["work"]["items_processed"].as_u64().unwrap() < 6,
+        "skipped items must not be counted as processed: {v}"
+    );
+    assert_eq!(v["response_bytes"].as_u64().unwrap() as usize, raw.len());
+    assert!(raw.len() <= 2 * 1024 * 1024);
+    for item in v["items"].as_array().unwrap() {
+        if item["ok"] == false {
+            let error = &item["error"];
+            assert_eq!(error["code"], "batch_limit_exceeded");
+            assert_eq!(error["retryable"], false);
+            assert_eq!(error["limit"]["kind"], "response_bytes");
+            assert!(error["limit"]["limit"].as_u64().is_some());
+            assert!(error["limit"]["used"].as_u64().is_some());
+        }
+    }
 }

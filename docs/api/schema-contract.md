@@ -80,6 +80,11 @@ only independent booleans:
 - health response readiness/admission telemetry validates against
   `health-response.schema.json`, and a degraded body claiming `ready=true` is
   rejected;
+- `/api/v1/context` Content-Type 415 `unsupported_media_type` validates against
+  the top-level error schema; failed context item error objects validate
+  against the independent closed `context-item-error.schema.json` (including
+  `batch_limit_exceeded`/`batch_deadline_exceeded` limit objects) and batch
+  accounting partitions successful+failed+skipped items;
 - deliberate mismatches (missing `hits`, wrong field type, invalid span
   `status`) must raise `ValidationError`;
 - spans contradictory flags (e.g. `complete=true, partial_reason=null` while
@@ -104,6 +109,6 @@ envelope, snapshot pin semantics, and the spans/search completeness flags.
 Uncovered in this slice: `/api/v1/xref`, `/refs`, `/symbols`, `/files`,
 `/file/symbols`, `/include`, `/tree`, `/stats`, `/workspace`,
 `/snapshots`, `/capabilities`; response headers other than `Retry-After`
-documentation; CLI JSON, Agent Context, MCP and full-schema generation. No
-compatible v1 response or handler was changed to fit a schema and no endpoint
-was added.
+documentation; CLI JSON, the Agent Context response-envelope schema, MCP and
+full-schema generation. No compatible v1 response or handler was changed to
+fit a schema and no endpoint was added.

@@ -15,6 +15,7 @@
         "snapshot_mismatch",
         "response_too_large",
         "request_too_large",
+        "unsupported_media_type",
         "internal",
         "busy"
       ]

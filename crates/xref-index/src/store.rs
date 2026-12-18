@@ -65,6 +65,10 @@ pub const INCLUDES_PAGE_BYTES_MAX: usize = 2 * 1024 * 1024;
 /// scan.
 pub const REFS_PAGE_LIMIT_MAX: usize = 1_000;
 pub const REFS_PAGE_OFFSET_MAX: usize = 10_000;
+/// Hard row cap for materializing one symbol's declaration/definition
+/// locations in any origin view. Exceeding it fails closed instead of
+/// returning a silently truncated location list.
+pub const SYMBOL_LOCATIONS_ROW_LIMIT: usize = 4_096;
 
 /// Must remain index-driven from `ref_targets(symbol_id)`: only after a rare
 /// requested/alias target selects occurrence keys do we expand complete
@@ -2800,9 +2804,11 @@ impl Store {
              FROM symbol_locations l JOIN files f ON f.id=l.file_id
              WHERE l.symbol_id=?1 AND (?2 IS NULL OR l.role=?2)
              ORDER BY CASE l.role WHEN 'definition' THEN 0 ELSE 1 END,
-                      f.path, l.start_byte, l.end_byte, l.id",
+                      f.path, l.start_byte, l.end_byte, l.id
+             LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![symbol_id, role], |r| {
+        let row_limit = SYMBOL_LOCATIONS_ROW_LIMIT.saturating_add(1) as i64;
+        let rows = stmt.query_map(params![symbol_id, role, row_limit], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, u32>(1)?,
@@ -2818,7 +2824,14 @@ impl Store {
         })?;
         let mut out: Vec<DefinitionLoc> = Vec::new();
         let mut by_key: HashMap<(String, String, u32, u32), usize> = HashMap::new();
+        let mut scanned = 0usize;
         for row in rows {
+            scanned += 1;
+            if scanned > SYMBOL_LOCATIONS_ROW_LIMIT {
+                anyhow::bail!(
+                    "symbol {symbol_id} has more than {SYMBOL_LOCATIONS_ROW_LIMIT} locations; refusing to return a truncated list"
+                );
+            }
             let (
                 path,
                 line,
@@ -6861,6 +6874,41 @@ mod tests {
         assert_eq!(definition.candidate_count, Some(1));
         assert_eq!(definition.candidate_count_raw, Some(1));
         assert!(!definition.incomplete);
+    }
+
+    #[test]
+    fn symbol_location_materialization_is_explicitly_row_limited() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let sym = add_symbol(&mut s, "c::many", "many", "function");
+        let rows = SYMBOL_LOCATIONS_ROW_LIMIT + 1;
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x < ?2)
+                 INSERT INTO symbol_locations(
+                   symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,
+                   role,origin,confidence)
+                 SELECT ?1, ?3, x, x+1, 1, 1, 1, 2, 'reference', 'l1', 'heuristic'
+                 FROM n",
+                params![sym, (rows - 1) as i64, fid],
+            )
+            .unwrap();
+        let err = s
+            .locations_for_symbol_in_origins(sym, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("more than") && err.contains("locations"),
+            "row limit must fail closed instead of truncating: {err}"
+        );
+        s.conn
+            .execute(
+                "DELETE FROM symbol_locations WHERE symbol_id=?1 AND start_byte=0",
+                params![sym],
+            )
+            .unwrap();
+        let locs = s.locations_for_symbol_in_origins(sym, None).unwrap();
+        assert_eq!(locs.len(), SYMBOL_LOCATIONS_ROW_LIMIT);
     }
 
     #[test]

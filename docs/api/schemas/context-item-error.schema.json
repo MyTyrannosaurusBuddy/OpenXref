@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/context-item-error.schema.json",
+  "title": "OpenXref API v1 context item error object",
+  "description": "Schema of the 'error' object inside one failed /api/v1/context item (not the top-level error envelope).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["error", "code", "retryable"],
+  "properties": {
+    "error": { "type": "string" },
+    "code": {
+      "type": "string",
+      "enum": [
+        "bad_request",
+        "not_found",
+        "internal",
+        "busy",
+        "snapshot_mismatch",
+        "response_too_large",
+        "request_too_large",
+        "batch_limit_exceeded",
+        "batch_deadline_exceeded"
+      ]
+    },
+    "retryable": { "type": "boolean" },
+    "limit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "limit", "used"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["request_work_bytes", "response_bytes", "deadline"]
+        },
+        "limit": { "type": "integer", "minimum": 0 },
+        "used": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "code": { "const": "batch_limit_exceeded" } },
+        "required": ["code"]
+      },
+      "then": {
+        "properties": {
+          "retryable": { "const": false },
+          "limit": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "limit", "used"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["request_work_bytes", "response_bytes"] },
+              "limit": { "type": "integer", "minimum": 0 },
+              "used": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "required": ["limit"]
+      }
+    },
+    {
+      "if": {
+        "properties": { "code": { "const": "batch_deadline_exceeded" } },
+        "required": ["code"]
+      },
+      "then": {
+        "properties": {
+          "retryable": { "const": true },
+          "limit": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "limit", "used"],
+            "properties": {
+              "kind": { "const": "deadline" },
+              "limit": { "type": "integer", "minimum": 1 },
+              "used": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "required": ["limit"]
+      }
+    }
+  ]
+}

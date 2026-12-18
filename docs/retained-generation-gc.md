@@ -100,10 +100,28 @@ xref gc-plan -i /path/to/index            # 人读摘要
   为空且非零、索引文件（含 journal）逐字节不变；CLI 输出期间持有最终 SHARED
   锁直到打印完成。
 
+## 保证边界（三档）
+
+1. **写者遵守 `.lock.sqlite` 协议且锁文件存在**：入口短 probe 后释放；扫描和
+   依赖闭包不持锁；最终 SHARED 验证到 CLI stdout 打印结束（`DiagnosticPlanGuard`
+   未 drop）期间持锁，因此输出结论与最终验证窗口一致，写者无法在复验与输出
+   之间发布。写者在扫描期间可正常取锁，但若在最终窗口冲突或诊断期间完成了
+   发布，诊断 fail closed（stdout 为空、非零退出），不输出过期结论。
+2. **扫描开始时没有 `.lock.sqlite`**：诊断绝不创建锁文件；途中出现锁文件、
+   `CURRENT.tmp` 或 CURRENT/generation/manifest/长度变化会 fail closed，但在最终
+   存在性检查到 stdout 输出之间仍存在无法锁定的窗口（无锁可持）。
+3. **外部写者不遵守 lock 协议**：只能依赖最终检查发现 CURRENT 字节、generation
+   集合、manifest 原始哈希、`index.sqlite` 与依赖文件长度的变化；其它文件的
+   原地修改不在保护范围。
+
 ## 限制
 
 - 只做诊断，不执行删除、不提供租约/活跃读者保护、不做热切换、不创建自动 GC
   任务；由于没有活跃读者信息，任何 orphan 候选都不能当作安全删除集合。
+- **锁内指纹盲区**：最终验证只比较 manifest 原始哈希、`index.sqlite` 和依赖
+  文件长度，不比较 sqlite/content pack/segment 内容哈希；因此**原地等长改写**
+  （内容变了但长度与 manifest 不变）不会被发现。不做内容哈希是为了保持 SHARED
+  锁窗口短；若需要更强一致性需单独立项讨论（如首尾块哈希），当前不提供。
 - 盘占用是 generation 目录逻辑文件长度求和，不计算文件系统块分配、sparse/
   hardlink 差异，也不包含 `generations/` 之外的文件。
 - 仅支持当前 `INDEX_FORMAT=21`；未知/未来 manifest 结构直接 fail closed。

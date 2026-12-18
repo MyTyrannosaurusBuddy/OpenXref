@@ -88,6 +88,11 @@ const MAX_CONTEXT_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_CONTEXT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONTEXT_WORK_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const CONTEXT_ENVELOPE_RESERVE_BYTES: usize = 8 * 1024;
+/// Independent bounded body-read timeout (applies before admission).
+const CONTEXT_BODY_READ_TIMEOUT_MS: u64 = 5_000;
+/// Fixed cooperative per-batch deadline checked at item boundaries and
+/// between/after source reads (cannot interrupt an in-flight syscall).
+const CONTEXT_BATCH_DEADLINE_MS: u64 = 5_000;
 
 fn json_size(value: &Value) -> usize {
     serde_json::to_vec(value)
@@ -101,9 +106,28 @@ fn json_size(value: &Value) -> usize {
 #[derive(Debug, Default)]
 struct ContextWorkBudget {
     used: u64,
+    deadline: Option<Instant>,
 }
 
 impl ContextWorkBudget {
+    fn with_deadline(deadline: Instant) -> Self {
+        Self {
+            used: 0,
+            deadline: Some(deadline),
+        }
+    }
+
+    fn check_deadline(&self) -> Result<(), SourceReadError> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Err(SourceReadError::DeadlineExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
     fn check_before_read(&self, size: u64) -> Result<(), u64> {
         if self.used.saturating_add(size) > MAX_CONTEXT_WORK_FILE_BYTES {
             Err(self.used)
@@ -120,6 +144,7 @@ impl ContextWorkBudget {
 enum SourceReadError {
     Point(PointXrefError),
     WorkLimit(u64),
+    DeadlineExceeded,
 }
 
 impl From<PointXrefError> for SourceReadError {
@@ -139,6 +164,9 @@ fn read_file_with_budget(
     path: &str,
     budget: Option<&mut ContextWorkBudget>,
 ) -> Result<(FileMeta, Vec<u8>), SourceReadError> {
+    if let Some(budget) = budget.as_deref() {
+        budget.check_deadline()?;
+    }
     let meta = searcher
         .store()
         .file_by_path(path)
@@ -146,7 +174,7 @@ fn read_file_with_budget(
         .ok_or_else(|| {
             SourceReadError::Point(PointXrefError::NotFound(format!("file not found: {path}")))
         })?;
-    if let Some(budget) = budget.as_ref() {
+    if let Some(budget) = budget.as_deref() {
         budget
             .check_before_read(meta.content_length)
             .map_err(SourceReadError::WorkLimit)?;
@@ -156,6 +184,7 @@ fn read_file_with_budget(
         .map_err(|error| SourceReadError::Point(PointXrefError::from(error)))?;
     if let Some(budget) = budget {
         budget.charge_after_read(bytes.len() as u64);
+        budget.check_deadline()?;
     }
     Ok((meta, bytes))
 }
@@ -169,6 +198,9 @@ fn file_text_budgeted<'a>(
     path: &str,
     budget: Option<&mut ContextWorkBudget>,
 ) -> Result<&'a str, SourceReadError> {
+    if let Some(budget) = budget.as_deref() {
+        budget.check_deadline()?;
+    }
     if !cache.contains_key(path) {
         let (_meta, bytes) = read_file_with_budget(searcher, path, budget)?;
         cache.insert(
@@ -1029,6 +1061,9 @@ fn source_read_api_error(error: SourceReadError) -> ApiError {
         SourceReadError::WorkLimit(_) => {
             ApiError::internal("context work budget used outside a context batch".into())
         }
+        SourceReadError::DeadlineExceeded => {
+            ApiError::internal("context deadline used outside a context batch".into())
+        }
     }
 }
 
@@ -1647,6 +1682,9 @@ pub fn point_xref_json(
             SourceReadError::WorkLimit(_) => PointXrefError::Internal(anyhow::anyhow!(
                 "context work budget used outside a context batch"
             )),
+            SourceReadError::DeadlineExceeded => PointXrefError::Internal(anyhow::anyhow!(
+                "context deadline used outside a context batch"
+            )),
         }
     })
 }
@@ -1688,6 +1726,9 @@ fn point_xref_json_budgeted(
         .xref_at_with_origin(meta.id, line + 1, byte_col, origin)?;
     let mut targets: Vec<Value> = Vec::new();
     for t in &x.targets {
+        if let Some(budget) = budget.as_deref() {
+            budget.check_deadline()?;
+        }
         let location = match &t.location {
             Some(l) => {
                 let text =
@@ -1711,10 +1752,16 @@ fn point_xref_json_budgeted(
         let mut definitions: Vec<Value> = Vec::new();
         let mut locations: Vec<Value> = Vec::new();
         if !evidence_origins.is_empty() {
+            if let Some(budget) = budget.as_deref() {
+                budget.check_deadline()?;
+            }
             for l in searcher
                 .store()
                 .locations_for_symbol_in_origins(t.symbol_id, Some(&evidence_origins))?
             {
+                if let Some(budget) = budget.as_deref() {
+                    budget.check_deadline()?;
+                }
                 let text =
                     file_text_budgeted(searcher, &mut cache, &l.path, budget.as_deref_mut())?;
                 let (sl, sc) = byte_to_utf16_position(text, l.start_byte as usize);
@@ -1845,26 +1892,98 @@ fn context_limit_item(
     })
 }
 
+fn context_deadline_item(index: usize, kind: &str, message: &str, elapsed_ms: u64) -> Value {
+    json!({
+        "index": index,
+        "kind": kind,
+        "ok": false,
+        "error": {
+            "error": message,
+            "code": "batch_deadline_exceeded",
+            "retryable": true,
+            "limit": {
+                "kind": "deadline",
+                "limit": CONTEXT_BATCH_DEADLINE_MS,
+                "used": elapsed_ms,
+            },
+        },
+    })
+}
+
+fn context_content_type_supported(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        raw.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    })
+}
+
+async fn read_context_body(
+    body: axum::body::Body,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, ApiError> {
+    match tokio::time::timeout(timeout, axum::body::to_bytes(body, limit + 1)).await {
+        Err(_) => Err(ApiError::bad_request(format!(
+            "context request body read timed out after {} ms; no items were read",
+            timeout.as_millis()
+        ))),
+        Ok(Err(_)) => Err(ApiError::request_too_large(format!(
+            "context request body exceeds {} bytes; no items were read",
+            limit
+        ))),
+        Ok(Ok(bytes)) => {
+            if bytes.len() > limit {
+                Err(ApiError::request_too_large(format!(
+                    "context request body exceeds {} bytes; no items were read",
+                    limit
+                )))
+            } else {
+                Ok(bytes.to_vec())
+            }
+        }
+    }
+}
+
 async fn v1_context(
     State(st): State<Shared>,
     request: axum::extract::Request,
 ) -> Result<Json<Value>, ApiError> {
-    // Validate body size before parsing/reading anything. Reading at most
-    // limit+1 bytes guarantees a huge entity cannot be buffered unbounded.
-    let body = axum::body::to_bytes(request.into_body(), MAX_CONTEXT_REQUEST_BYTES + 1)
-        .await
-        .map_err(|_| {
-            ApiError::request_too_large(format!(
-                "context request body exceeds {} bytes; no items were read",
-                MAX_CONTEXT_REQUEST_BYTES
-            ))
-        })?;
-    if body.len() > MAX_CONTEXT_REQUEST_BYTES {
-        return Err(ApiError::request_too_large(format!(
-            "context request body exceeds {} bytes; no items were read",
-            MAX_CONTEXT_REQUEST_BYTES
-        )));
+    let content_type = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    if !context_content_type_supported(content_type) {
+        return Err(ApiError::unsupported_media_type(
+            "Content-Type must be application/json (case-insensitive; optional parameters such as charset are allowed)"
+                .into(),
+        ));
     }
+    if let Some(raw_length) = request
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Ok(length) = raw_length.trim().parse::<u64>() {
+            if length > MAX_CONTEXT_REQUEST_BYTES as u64 {
+                return Err(ApiError::request_too_large(format!(
+                    "context request body exceeds {} bytes; no items were read",
+                    MAX_CONTEXT_REQUEST_BYTES
+                )));
+            }
+        }
+    }
+    // Body read is independent of admission (does not hold a worker permit)
+    // but is bounded by both MAX_CONTEXT_REQUEST_BYTES and a fixed read
+    // timeout, so slow or oversized clients cannot hang connections.
+    let body = read_context_body(
+        request.into_body(),
+        MAX_CONTEXT_REQUEST_BYTES,
+        Duration::from_millis(CONTEXT_BODY_READ_TIMEOUT_MS),
+    )
+    .await?;
     let p: V1ContextRequest = serde_json::from_slice(&body)
         .map_err(|error| ApiError::bad_request(format!("invalid context JSON body: {error}")))?;
     if p.snapshot_id.trim().is_empty() {
@@ -1888,16 +2007,47 @@ async fn v1_context(
 }
 
 fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>, ApiError> {
+    let deadline = Instant::now() + Duration::from_millis(CONTEXT_BATCH_DEADLINE_MS);
+    v1_context_in_with_deadline(searcher, p, deadline)
+}
+
+fn finalize_context_response_bytes(mut response: Value) -> (Value, usize) {
+    response["response_bytes"] = json!(0u64);
+    let base_without_digits = json_size(&response).saturating_sub(1);
+    let mut size = base_without_digits.saturating_add(1);
+    for _ in 0..8 {
+        let next = base_without_digits.saturating_add(size.to_string().len());
+        if next == size {
+            break;
+        }
+        size = next;
+    }
+    response["response_bytes"] = json!(size);
+    let actual = json_size(&response);
+    if actual != size {
+        response["response_bytes"] = json!(actual);
+        size = actual;
+    }
+    (response, size)
+}
+
+fn v1_context_in_with_deadline(
+    searcher: &Searcher,
+    p: V1ContextRequest,
+    deadline: Instant,
+) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, Some(&p.snapshot_id))?;
+    let started = Instant::now();
     let requested = p.items.len();
     let mut results: Vec<Value> = Vec::with_capacity(requested);
     let mut items_processed = 0usize;
     let mut successful_items = 0usize;
     let mut failed_items = 0usize;
+    let mut skipped_items = 0usize;
     let mut file_ok = 0usize;
     let mut xref_ok = 0usize;
-    let mut work_budget = ContextWorkBudget::default();
-    let mut used_output: usize = 0;
+    let mut work_budget = ContextWorkBudget::with_deadline(deadline);
+    let mut used_items: usize = 0;
     let mut limit_hit = false;
     let mut limit_kind: Option<&'static str> = None;
     let mut limit_limit: u64 = 0;
@@ -1909,20 +2059,50 @@ fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>
             ContextItem::Xref { .. } => "xref",
         };
         if limit_hit {
-            results.push(context_limit_item(
+            skipped_items += 1;
+            let item_value = if limit_kind == Some("deadline") {
+                context_deadline_item(
+                    index,
+                    kind,
+                    "not processed: context batch deadline was reached at an earlier item",
+                    elapsed_ms(started),
+                )
+            } else {
+                context_limit_item(
+                    index,
+                    kind,
+                    "not processed: context batch limit was reached at an earlier item",
+                    limit_kind.unwrap_or("unknown"),
+                    limit_limit,
+                    limit_used,
+                )
+            };
+            used_items = used_items.saturating_add(json_size(&item_value));
+            results.push(item_value);
+            continue;
+        }
+        if Instant::now() >= deadline {
+            let elapsed = elapsed_ms(started);
+            limit_hit = true;
+            limit_kind = Some("deadline");
+            limit_limit = CONTEXT_BATCH_DEADLINE_MS;
+            limit_used = elapsed;
+            skipped_items += 1;
+            let item_value = context_deadline_item(
                 index,
                 kind,
-                "not processed: context batch limit was reached at an earlier item",
-                limit_kind.unwrap_or("unknown"),
-                limit_limit,
-                limit_used,
-            ));
+                "context batch deadline reached before item was processed",
+                elapsed,
+            );
+            used_items = used_items.saturating_add(json_size(&item_value));
+            results.push(item_value);
             continue;
         }
         items_processed += 1;
         // Every actual source-file content read for this item (input file and
         // cross-file target/definition coordinate reads) goes through the one
-        // shared batch budget before `read_file` runs.
+        // shared batch budget before `read_file` runs and checks the batch
+        // deadline cooperatively at read boundaries.
         let outcome = match item {
             ContextItem::File {
                 path,
@@ -1958,7 +2138,7 @@ fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>
                     "data": data,
                 });
                 let item_size = json_size(&item_value);
-                if used_output
+                if used_items
                     .saturating_add(item_size)
                     .saturating_add(CONTEXT_ENVELOPE_RESERVE_BYTES)
                     > MAX_CONTEXT_RESPONSE_BYTES
@@ -1966,18 +2146,21 @@ fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>
                     limit_hit = true;
                     limit_kind = Some("response_bytes");
                     limit_limit = MAX_CONTEXT_RESPONSE_BYTES as u64;
-                    limit_used = used_output as u64;
-                    results.push(context_limit_item(
+                    limit_used = used_items as u64;
+                    let item_value = context_limit_item(
                         index,
                         kind,
                         "cumulative output byte budget would be exceeded by this item",
                         "response_bytes",
                         MAX_CONTEXT_RESPONSE_BYTES as u64,
-                        used_output as u64,
-                    ));
+                        used_items as u64,
+                    );
+                    used_items = used_items.saturating_add(json_size(&item_value));
+                    failed_items += 1;
+                    results.push(item_value);
                     continue;
                 }
-                used_output = used_output.saturating_add(item_size);
+                used_items = used_items.saturating_add(item_size);
                 successful_items += 1;
                 if kind == "file" {
                     file_ok += 1;
@@ -1999,13 +2182,30 @@ fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>
                     MAX_CONTEXT_WORK_FILE_BYTES,
                     used,
                 );
-                used_output = used_output.saturating_add(json_size(&item_value));
+                used_items = used_items.saturating_add(json_size(&item_value));
+                failed_items += 1;
+                results.push(item_value);
+            }
+            Err(SourceReadError::DeadlineExceeded) => {
+                let elapsed = elapsed_ms(started);
+                limit_hit = true;
+                limit_kind = Some("deadline");
+                limit_limit = CONTEXT_BATCH_DEADLINE_MS;
+                limit_used = elapsed;
+                let item_value = context_deadline_item(
+                    index,
+                    kind,
+                    "context batch deadline exceeded during item processing",
+                    elapsed,
+                );
+                used_items = used_items.saturating_add(json_size(&item_value));
+                failed_items += 1;
                 results.push(item_value);
             }
             Err(SourceReadError::Point(error)) => {
                 let error = point_xref_api_error(error);
                 let item_value = context_error_item(index, kind, &error);
-                used_output = used_output.saturating_add(json_size(&item_value));
+                used_items = used_items.saturating_add(json_size(&item_value));
                 failed_items += 1;
                 results.push(item_value);
             }
@@ -2038,12 +2238,13 @@ fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>
             Value::Null
         },
         "limit_status": limit_status,
-        "response_bytes": used_output,
+        "response_bytes": 0u64,
         "work": {
             "items_requested": requested,
             "items_processed": items_processed,
             "successful_items": successful_items,
             "failed_items": failed_items,
+            "skipped_items": skipped_items,
             "file_items_ok": file_ok,
             "xref_items_ok": xref_ok,
             "file_bytes_read": work_budget.used,
@@ -2052,18 +2253,21 @@ fn v1_context_in(searcher: &Searcher, p: V1ContextRequest) -> Result<Json<Value>
                 "request_bytes": MAX_CONTEXT_REQUEST_BYTES,
                 "response_bytes": MAX_CONTEXT_RESPONSE_BYTES,
                 "work_file_bytes": MAX_CONTEXT_WORK_FILE_BYTES,
+                "deadline_ms": CONTEXT_BATCH_DEADLINE_MS,
             },
         },
     });
-    // Defensive final boundary check (the reserve above keeps normal batches
-    // below this; a violation is a server-side invariant failure, never a
-    // silently oversized success).
-    if json_size(&response) > MAX_CONTEXT_RESPONSE_BYTES {
-        return Err(ApiError::too_large(format!(
-            "context batch response exceeds {} bytes",
-            MAX_CONTEXT_RESPONSE_BYTES
+    let (response, response_bytes) = finalize_context_response_bytes(response);
+    if response_bytes > MAX_CONTEXT_RESPONSE_BYTES {
+        return Err(ApiError::internal(format!(
+            "context response byte invariant exceeded: {response_bytes} > {MAX_CONTEXT_RESPONSE_BYTES}"
         )));
     }
+    debug_assert_eq!(
+        successful_items + failed_items + skipped_items,
+        requested,
+        "context item accounting must partition every requested item"
+    );
     Ok(Json(response))
 }
 
@@ -2513,6 +2717,8 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "context_request_bytes_max": MAX_CONTEXT_REQUEST_BYTES,
             "context_response_bytes_max": MAX_CONTEXT_RESPONSE_BYTES,
             "context_work_file_bytes_max": MAX_CONTEXT_WORK_FILE_BYTES,
+            "context_body_read_timeout_ms": CONTEXT_BODY_READ_TIMEOUT_MS,
+            "context_batch_deadline_ms": CONTEXT_BATCH_DEADLINE_MS,
         },
         "features": {
             "full_text": true,
@@ -2995,6 +3201,13 @@ impl ApiError {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code: "busy",
+            message,
+        }
+    }
+    fn unsupported_media_type(message: String) -> Self {
+        Self {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code: "unsupported_media_type",
             message,
         }
     }
@@ -3639,6 +3852,122 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let recovered = v1_health(State(Arc::clone(&st))).await.0;
         assert_eq!(recovered["ready"], true, "{recovered}");
+    }
+
+    #[test]
+    fn context_content_type_accepts_json_case_and_parameters_only() {
+        assert!(!context_content_type_supported(None));
+        assert!(!context_content_type_supported(Some("")));
+        assert!(!context_content_type_supported(Some("text/plain")));
+        assert!(!context_content_type_supported(Some(
+            "application/json-patch+json"
+        )));
+        assert!(context_content_type_supported(Some("application/json")));
+        assert!(context_content_type_supported(Some(
+            "Application/JSON; charset=UTF-8"
+        )));
+        assert!(context_content_type_supported(Some(
+            "application/json;charset=utf-8"
+        )));
+    }
+
+    #[tokio::test]
+    async fn context_body_reader_enforces_timeout_and_byte_cap() {
+        let slow = axum::body::Body::from_stream(futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok::<Vec<u8>, std::io::Error>(vec![b'{'])
+        }));
+        let started = Instant::now();
+        let err = read_context_body(slow, 1024, Duration::from_millis(30))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "bad_request");
+        assert!(err.message.contains("timed out"));
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "body timeout must not hang the connection"
+        );
+
+        let ok = axum::body::Body::from(vec![b'a'; 16]);
+        assert_eq!(
+            read_context_body(ok, 16, Duration::from_secs(1))
+                .await
+                .unwrap()
+                .len(),
+            16
+        );
+        let too_big = axum::body::Body::from(vec![b'a'; 17]);
+        let err = read_context_body(too_big, 16, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code, "request_too_large");
+    }
+
+    #[tokio::test]
+    async fn context_deadline_returns_typed_partial_and_checks_read_boundaries() {
+        let (_root, idx) = build_test_index();
+        let searcher = Searcher::open(Path::new(""), idx.path()).unwrap();
+        let p = V1ContextRequest {
+            snapshot_id: searcher.snapshot_id().to_string(),
+            items: vec![
+                ContextItem::File {
+                    path: "a.c".into(),
+                    start_line: None,
+                    end_line: None,
+                },
+                ContextItem::Xref {
+                    path: "a.c".into(),
+                    line: 0,
+                    character: 0,
+                    origin: None,
+                },
+            ],
+        };
+        let Json(v) =
+            v1_context_in_with_deadline(&searcher, p, Instant::now() - Duration::from_millis(1))
+                .unwrap();
+        assert_eq!(v["complete"], false);
+        assert_eq!(v["limit_status"]["hit"], true);
+        assert_eq!(v["limit_status"]["kind"], "deadline");
+        assert_eq!(v["limit_status"]["limit"], CONTEXT_BATCH_DEADLINE_MS);
+        assert_eq!(v["work"]["items_requested"], 2);
+        assert_eq!(v["work"]["successful_items"], 0);
+        assert_eq!(v["work"]["failed_items"], 0);
+        assert_eq!(v["work"]["skipped_items"], 2);
+        assert_eq!(v["work"]["items_processed"], 0);
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for (index, item) in items.iter().enumerate() {
+            assert_eq!(item["index"], index);
+            assert_eq!(item["ok"], false);
+            assert_eq!(item["error"]["code"], "batch_deadline_exceeded");
+            assert_eq!(item["error"]["retryable"], true);
+            assert_eq!(item["error"]["limit"]["kind"], "deadline");
+            assert_eq!(item["error"]["limit"]["limit"], CONTEXT_BATCH_DEADLINE_MS);
+        }
+        assert_eq!(
+            v["response_bytes"].as_u64().unwrap() as usize,
+            json_size(&v),
+            "response_bytes must equal the serialized response length"
+        );
+
+        // Cooperative read-boundary checks return DeadlineExceeded.
+        let mut budget = ContextWorkBudget {
+            used: 0,
+            deadline: Some(Instant::now() - Duration::from_millis(1)),
+        };
+        let err =
+            point_xref_json_budgeted(&searcher, "a.c", 0, 0, None, Some(&mut budget)).unwrap_err();
+        assert!(matches!(err, SourceReadError::DeadlineExceeded));
+        let mut budget = ContextWorkBudget {
+            used: 0,
+            deadline: Some(Instant::now() - Duration::from_millis(1)),
+        };
+        let err =
+            file_window_json_budgeted(&searcher, "a.c", None, None, Some(&mut budget)).unwrap_err();
+        assert!(matches!(err, SourceReadError::DeadlineExceeded));
     }
 
     #[test]

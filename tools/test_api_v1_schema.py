@@ -35,6 +35,7 @@ SCHEMAS = {
     "file": load_schema("file-response.schema.json"),
     "spans": load_schema("spans-response.schema.json"),
     "health": load_schema("health-response.schema.json"),
+    "context_item_error": load_schema("context-item-error.schema.json"),
 }
 VALIDATORS = {
     name: Draft202012Validator(schema) for name, schema in SCHEMAS.items()
@@ -409,6 +410,15 @@ class ApiSchemaTest(unittest.TestCase):
         self.assertNotIn("data", batch["items"][2])
         self.assertEqual(batch["work"]["successful_items"], 2)
         self.assertEqual(batch["work"]["failed_items"], 1)
+        self.assertEqual(batch["work"]["skipped_items"], 0)
+        self.assertEqual(
+            batch["work"]["successful_items"] + batch["work"]["failed_items"]
+            + batch["work"]["skipped_items"],
+            batch["work"]["items_requested"],
+        )
+        for item in batch["items"]:
+            if item["ok"] is False:
+                VALIDATORS["context_item_error"].validate(item["error"])
 
         # Real cross-file declaration/definition xref: work must charge the
         # input file plus the cross-file a.h/a.c source reads, not just input.
@@ -482,6 +492,73 @@ class ApiSchemaTest(unittest.TestCase):
                 for item in limited["items"]
             )
         )
+        for item in limited["items"]:
+            if item["ok"] is False:
+                VALIDATORS["context_item_error"].validate(item["error"])
+        self.assertEqual(
+            limited["work"]["successful_items"] + limited["work"]["failed_items"]
+            + limited["work"]["skipped_items"],
+            limited["work"]["items_requested"],
+        )
+        self.assertEqual(
+            limited["work"]["items_processed"],
+            limited["work"]["successful_items"] + limited["work"]["failed_items"],
+        )
+
+    def test_context_content_type_415_and_item_error_schema(self) -> None:
+        payload = {
+            "snapshot_id": self.snapshot,
+            "items": [{"kind": "file", "path": "a.c"}],
+        }
+        url = f"http://127.0.0.1:{self.port}/api/v1/context"
+
+        def post_raw(content_type: str | None) -> tuple[int, object]:
+            headers = {}
+            if content_type is not None:
+                headers["Content-Type"] = content_type
+            request = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    return response.status, json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                return error.code, json.loads(error.read())
+
+        for content_type in (None, "", "text/plain", "application/json-patch+json"):
+            status, error = post_raw(content_type)
+            self.assertEqual(status, 415, (content_type, error))
+            validate("error", error)
+            self.assertEqual(error["code"], "unsupported_media_type")
+            self.assertFalse(error["retryable"])
+        status, accepted = post_raw("APPLICATION/JSON; charset=UTF-8")
+        self.assertEqual(status, 200, accepted)
+        self.assertEqual(accepted["items"][0]["ok"], True)
+
+        # Item error schema accepts batch deadline errors and rejects wrong
+        # retryability/limit kinds; top-level error schema stays closed.
+        deadline_error = {
+            "error": "context batch deadline exceeded",
+            "code": "batch_deadline_exceeded",
+            "retryable": True,
+            "limit": {"kind": "deadline", "limit": 5000, "used": 12},
+        }
+        VALIDATORS["context_item_error"].validate(deadline_error)
+        bad = json.loads(json.dumps(deadline_error))
+        bad["retryable"] = False
+        with self.assertRaises(ValidationError):
+            VALIDATORS["context_item_error"].validate(bad)
+        bad = json.loads(json.dumps(deadline_error))
+        bad["limit"]["kind"] = "response_bytes"
+        with self.assertRaises(ValidationError):
+            VALIDATORS["context_item_error"].validate(bad)
+        with self.assertRaises(ValidationError):
+            VALIDATORS["error"].validate(
+                {"error": "x", "code": "batch_deadline_exceeded", "retryable": True}
+            )
 
     def test_context_batch_real_http_does_not_cross_generations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

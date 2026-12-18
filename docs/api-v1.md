@@ -431,7 +431,8 @@ identity 数；只有完全没有 occurrence 的空白位置或证据完全不�
 - `locations[]`：该 identity 在有效 origins 下的**所有** declaration 和
   definition，每项额外带 `role`（`definition`/`declaration`）。C 头文件原型
   与 `.c` 实现共享同一个 symbol id，因此两个位置会同时返回；UI 不应只显示
-  自动选中的 definition 而隐藏声明。
+  自动选中的 definition 而隐藏声明。底层 location 查询有显式硬行数上限
+  `SYMBOL_LOCATIONS_ROW_LIMIT=4096`；超过时 fail closed（不静默截断）。
 
 UI 契约：
 
@@ -462,18 +463,38 @@ UI 契约：
 }
 ```
 
+- **Content-Type**：缺失或不支持的 `Content-Type` 在读取 body 前返回
+  `415 unsupported_media_type`（typed error，`retryable=false`）；接受
+  `application/json`（大小写不敏感）以及带 `; charset=...` 等参数形式，拒绝
+  `application/json-patch+json`、`text/plain` 等。
+- **有界 body 读取**：body 读取独立于 admission（不占 worker permit），但受
+  固定字节上限 256 KiB 与固定总读超时 `CONTEXT_BODY_READ_TIMEOUT_MS=5000`
+  约束；`Content-Length` 预先超过上限直接在读取前 `413 request_too_large`，
+  流式/实际读取超限也 `413`，读超时返回 `400 bad_request`（typed error，不挂住
+  连接）；这些请求级检查都不读取任何 item。
 - `snapshot_id` 必须是当前 loaded snapshot，缺失/空串为 `400 bad_request`，
   不匹配为 `409 snapshot_mismatch`（在任何 item 读取前拒绝，不跨代）。
-- `items` 长度必须为 `1..=16`；请求体上限 256 KiB，超限在解析/读取前返回
-  `413 request_too_large` 且不读取任何 item。JSON 非法同样在读取前 `400`。
+- `items` 长度必须为 `1..=16`；JSON 非法同样在读取前 `400`。
 - 每个 item 复用单路由语义：`file` 与 `GET /api/v1/file` 同一窗口/行数上限
   （默认 2000、硬上限 5000、空末页/反向范围语义一致）；`xref` 与
   `GET /api/v1/xref` 共用 `point_xref_json`（0-based UTF-16、origin 过滤、
   targets/ranges/evidence 一致）。没有提高单路由上限的批量参数。
 - 响应 `items[]` 与输入顺序/长度一致：成功项为
   `{"index":0,"kind":"file","ok":true,"data":{...GET file/xref JSON...}}`；
-  失败项为 `{"index":1,"kind":"file","ok":false,"error":{"error":"...","code":"not_found"|"bad_request"|"internal"|...,"retryable":false}}`，
+  失败项为 `{"index":1,"kind":"file","ok":false,"error":{...}}`，
   绝不把失败值成空 `lines`/空 `targets` 的成功项。单项失败不阻止后续项。
+  item error 对象使用独立闭集 schema
+  `docs/api/schemas/context-item-error.schema.json`（含 `code`、`retryable` 与
+  可选 `limit:{kind,limit,used}`，支持 `batch_limit_exceeded` /
+  `batch_deadline_exceeded`），不改变顶层 `error.schema.json`（后者只新增
+  `unsupported_media_type` 允许 code，不包含 batch item code）。
+- **固定 per-batch deadline**：`CONTEXT_BATCH_DEADLINE_MS=5000` 从批次开始
+  计起，在 item 边界以及每次实际源码读取前后、target/location 循环内做协作式
+  检查（不声称能中断正在执行的单次 read 系统调用）。超时仍返回 **HTTP 200
+  typed partial**：已完成 item 保持顺序与结果，未执行或超时 item 返回
+  `code="batch_deadline_exceeded"`、`retryable=true`、`limit={"kind":"deadline",
+  "limit":5000,"used":elapsed_ms}`；顶层 `complete=false`、`partial_reason` 非空、
+  `limit_status={"hit":true,"kind":"deadline","limit":5000,"used":elapsed_ms}`。
 - 累计预算：`MAX_CONTEXT_WORK_FILE_BYTES=8 MiB` 是整批**实际源码文件读取**
   的统一预算：`file` item 读取目标文件，`xref` item 读取输入文件以及解析
   跨文件 `location`/`definition` 坐标所需的每个目标文件，全部在真正
@@ -486,17 +507,28 @@ UI 契约：
   `batch_limit_exceeded`。`MAX_CONTEXT_RESPONSE_BYTES=2 MiB`（item results 的
   JSON 字节和 + envelope 预留）达到预算时同样以 typed `batch_limit_exceeded`
   收尾。响应顶层 `complete=false`、`partial_reason` 非空，并给出机器可读：
-  `limit_status: {"hit":true,"kind":"response_bytes"|"request_work_bytes","limit":N,"used":M}`
-  （未命中时 `hit=false` 且其余为 null）。`work.file_bytes_read` 只统计实际
-  完成的源码读取字节，不把因预算不足而拒绝的读取或缓存命中计入。
+  `limit_status: {"hit":true,"kind":"response_bytes"|"request_work_bytes"|"deadline","limit":N,"used":M}`
+  （未命中时 `hit=false` 且其余为 null；`response_bytes` 限额的 `used` 是限额
+  前已用 item 字节，`request_work_bytes` 的 `used` 是实际读取字节，`deadline`
+  的 `used` 是已用毫秒）。`work.file_bytes_read` 只统计实际完成的源码读取
+  字节，不把因预算不足而拒绝的读取或缓存命中计入。
+- **计账口径**：`successful_items` + `failed_items` + `skipped_items` 必须等于
+  `items_requested`；`items_processed = successful_items + failed_items`（真正
+  尝试执行的 item 数），限额命中后未尝试的 item 计入 `skipped_items` 并仍返回
+  有序 typed error 项。`failed_items` 覆盖所有已尝试的 item 级错误（point error、
+  work/output 限额中止、deadline）；输出限额拒绝的 item 和所有 skipped item 的
+  真实响应字节也计入预算。顶层 `response_bytes` 等于最终响应 JSON 的实际字节数
+  （含 envelope、items 及 skipped item 错误项）。除请求级 Content-Type/body/
+  item 数超限外，200 partial 不再被最终检查改写成 `413`。
 - 顶层还包含 `schema_version=1`、`snapshot_id`、`response_bytes`、
   `work:{items_requested,items_processed,successful_items,failed_items,
-  file_items_ok,xref_items_ok,file_bytes_read,budget:{items,request_bytes,
-  response_bytes,work_file_bytes}}`。`/api/v1/capabilities` 暴露对应 limits 与
-  `features.context_batch=true`。
-- 具名限制：请求体/item 数超限是请求级 4xx；累计 output/work 是 200 内可
-  机器识别的 `limit_status` + item typed error；不包含 search、refs、graph
-  或 MCP。
+  skipped_items,file_items_ok,xref_items_ok,file_bytes_read,budget:{items,
+  request_bytes,response_bytes,work_file_bytes,deadline_ms}}`。
+  `/api/v1/capabilities` 暴露对应 limits（含 `context_body_read_timeout_ms`、
+  `context_batch_deadline_ms`）与 `features.context_batch=true`。
+- 具名限制：请求体/item 数/Content-Type 是请求级 4xx（415/413/400）；累计
+  output/work/deadline 是 200 内可机器识别的 `limit_status` + item typed error；
+  不包含 search、refs、graph 或 MCP。
 
 ## 7. `GET /api/v1/symbols`
 
