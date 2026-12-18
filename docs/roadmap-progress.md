@@ -195,6 +195,27 @@ concurrency latency/SLOs and OpenGrok task comparison.
   single CI failure remains unexplained and tracked until reproduced (or until
   the concurrency behavior of `PRAGMA journal_mode=WAL` in `open` is addressed
   by a separately reviewed change).
+- Confirmed failure stage from the original CI log (`50244528914`): the panic
+  message is at `crates\xref-index\src\docids.rs:184:64` with
+  `called Result::unwrap() on an Err value: database is locked`; line 184 is
+  `let mut a = DocIdAllocator::open(&dir).unwrap()` inside the
+  `std::thread::spawn` closure of `ids_are_unique_under_concurrency`. The
+  failure is therefore in concurrent **open** (`PRAGMA journal_mode=WAL`
+  switching can return SQLITE_BUSY immediately without the busy handler),
+  not in allocation `BEGIN IMMEDIATE`; do not "fix" this by only raising
+  `busy_timeout`. Candidate fixes remain (check journal_mode before switching,
+  bounded backoff retry on switch BUSY, or process-local serialization of open)
+  pending production concurrency review.
+- Production concurrency check (read-only code scan): `DocIdAllocator`
+  is used only in `pipeline.rs`: `capture_tree` validates the parent through
+  one `DocIdAllocator::open` at `:434`, then `capture_files` opens the allocator
+  at `:1391` sequentially later; `build_index` acquires the per-index exclusive
+  `BuildLock` at `:2781` before calling `capture_tree`. No concurrent production
+  open path is currently exercised by `xref index`; the concurrent-open path is
+  exercised by the unit test and remains possible for direct library callers
+  because `pub mod docids` exposes `DocIdAllocator::open`. Keep core behavior
+  unchanged until a separately reviewed fix covers concurrent `open` (and adds
+  an open-failure regression test).
 
 ### #39 (commit `1986176`, fixture `tools/scip-fixture-cpp`)
 
