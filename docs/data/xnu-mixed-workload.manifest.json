@@ -1,13 +1,13 @@
 {
   "command": [
-    "/tmp/bench-xnu-baseline.py",
+    "/tmp/bench-xnu-baseline-rework.py",
     "--mixed",
     "--corpus",
     "/home/wangxiaojian3/openxref/src/xnu",
     "--binary",
     "/home/wangxiaojian3/openxref/bin/xref",
     "--out",
-    "/home/wangxiaojian3/openxref-bench/xnu-mixed-d00944c-final",
+    "/home/wangxiaojian3/openxref-bench/xnu-mixed-d00944c-rework55",
     "--work-dir",
     "/home/wangxiaojian3/openxref-bench",
     "--threads",
@@ -41,14 +41,14 @@
   "environment": {
     "cpu_count": 256,
     "cpu_model": "AMD EPYC 7763 64-Core Processor",
-    "disk_free_bytes": 2761335934976,
+    "disk_free_bytes": 2761457385472,
     "disk_path": "/home/wangxiaojian3/openxref-bench",
     "disk_total_bytes": 22822030147584,
     "kernel": "5.4.0-148-generic",
     "load_average_start": [
-      15.89,
-      16.31,
-      17.65
+      15.31,
+      14.35,
+      14.74
     ],
     "machine": "x86_64",
     "platform": "Linux-5.4.0-148-generic-x86_64-with-glibc2.29",
@@ -146,9 +146,11 @@
     "L1 tree-sitter heuristic index only; no SCIP/semantic origin.",
     "Fixed one light golden reading chain and one heavy search query; not a full matrix.",
     "No request cancellation API exists; cancellation is explicitly not tested.",
-    "Latency includes Python client/HTTP/JSON overhead and is environment-specific."
+    "Latency includes Python client/HTTP/JSON overhead and is environment-specific.",
+    "Overlap uses client-observed HTTP request intervals; it does not prove server-side execution simultaneity."
   ],
   "measurement": {
+    "accounting_reconciliation": "each request is registered in the phase ledger with a request_id before HTTP dispatch and terminal records are reconciled by request_id",
     "cancellation": {
       "note": "Server exposes no request cancellation; cancellation is marked not tested.",
       "supported": false,
@@ -170,8 +172,10 @@
     "light_task_id": "throttle_lowpri_io_call_to_definition",
     "mixed_heavy_schedule": "workers loop until light chains finish; no fixed request count",
     "os_page_cache_dropped": false,
-    "overlap_rule": "exact perf_counter request intervals: heavy started_s < light_finished_s and heavy completed_s > light_started_s",
+    "overlap_rule": "exact perf_counter HTTP request intervals with strict inequality: light.started_s < heavy.completed_s and heavy.started_s < light.completed_s (touching boundaries do not overlap)",
+    "overlap_scope_note": "Client-observed HTTP request intervals only; neither request-pair overlap nor coarse phase overlap proves simultaneous server-side execution.",
     "percentile_method": "nearest-rank (ceil(p*n)-1) over stored request samples",
+    "phase_overlap_rule": "coarse phase window (not a single light HTTP request): heavy started_s < light_finished_s and heavy completed_s > light_started_s",
     "rss_sample_interval_s": 0.02,
     "rss_source": "/proc/<server-pid>/status VmRSS kB (None/available=false off Linux)",
     "threads_requested_rayon": 4
@@ -269,16 +273,16 @@
       },
       "failed_checks": [],
       "liveness": "ok",
-      "loaded_generation": "gen-1797586809779",
+      "loaded_generation": "gen-1797590860012",
       "overloaded": false,
       "queue_timeout_ms": 10000,
       "readiness": "loaded_snapshot",
       "ready": true,
-      "snapshot_id": "gen-1797586809779",
+      "snapshot_id": "gen-1797590860012",
       "status": "ok",
       "workers": 64
     },
-    "index_build_wall_s": 130.039,
+    "index_build_wall_s": 129.564,
     "index_manifest": {
       "builder": {
         "commit": "d00944cf68c3b0f105be2aae8050d99e1ec0c9d2",
@@ -286,12 +290,12 @@
         "index_format": 22,
         "version": "0.1.0"
       },
-      "created_ms": 1797586939800,
+      "created_ms": 1797590989558,
       "extractor_version": 43,
       "facts_schema_version": 2,
       "files": 5683,
       "format": 22,
-      "manifest_sha256": "8f58ab1d9f92da0c1f704813288a2f025475d7fae23effbfd5a57925732d075c",
+      "manifest_sha256": "a15b4c2f980489c779f38ab44d08da5bdc32ed6b2421353a0543c544b1aefe69",
       "refs": 2215111,
       "symbols": 399018
     },
@@ -339,13 +343,13 @@
           "rules": "hidden/gitignored paths and directories .git/.repo/out/node_modules/target/.gradle/.idea/.vscode are filtered during discovery and are not in discovered_files or skip buckets"
         }
       },
-      "elapsed_ms": 130033,
+      "elapsed_ms": 129557,
       "facts": {
         "hits": 28,
         "misses": 4319
       },
       "files": 5683,
-      "generation": "gen-1797586809779",
+      "generation": "gen-1797590860012",
       "includes": 33603,
       "kind": "openxref-index-summary",
       "noop": false,
@@ -364,7 +368,7 @@
       "symbols": 399018,
       "trigram_bytes": 11188070
     },
-    "snapshot_id": "gen-1797586809779",
+    "snapshot_id": "gen-1797590860012",
     "stats_summary": {
       "coverage": {
         "active_origin": null,
@@ -373,7 +377,7 @@
         "uncovered_snapshot_files": 5683
       },
       "files": 5683,
-      "generation": "gen-1797586809779",
+      "generation": "gen-1797590860012",
       "indexed_files": 5683,
       "languages": [
         {
@@ -414,7 +418,7 @@
         }
       ],
       "refs": 2215111,
-      "snapshot_id": "gen-1797586809779",
+      "snapshot_id": "gen-1797590860012",
       "symbols": 399018
     }
   },

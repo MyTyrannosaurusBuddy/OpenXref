@@ -9,6 +9,8 @@ import importlib.util
 import json
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -393,6 +395,16 @@ class MixedArchiveTest(unittest.TestCase):
         self.assertFalse(measurement["cancellation"]["tested"])
         self.assertFalse(results["cancellation"]["tested"])
         self.assertEqual(results["measurement"], measurement)
+        self.assertIn(
+            "light.started_s < heavy.completed_s", measurement["overlap_rule"]
+        )
+        self.assertIn("coarse phase window", measurement["phase_overlap_rule"])
+        self.assertIn(
+            "simultaneous server-side execution", measurement["overlap_scope_note"]
+        )
+        self.assertIn(
+            "request_id", measurement["accounting_reconciliation"]
+        )
 
         light_alone = results["phases"]["light_alone"]
         heavy_alone = results["phases"]["heavy_alone"]
@@ -406,6 +418,11 @@ class MixedArchiveTest(unittest.TestCase):
             ("mixed_heavy", mixed_heavy, None),
         ):
             self.assertEqual(module.mixed_accounting_problems(phase["accounting"]), [], name)
+            self.assertEqual(
+                phase["accounting"]["reconciliation"],
+                "request_id_registered_before_dispatch",
+                name,
+            )
             self.assertEqual(phase["counts"]["error"], 0, name)
             self.assertEqual(phase["counts"]["busy"], 0, name)
             self.assertEqual(phase["validation_failures"], 0, name)
@@ -414,10 +431,26 @@ class MixedArchiveTest(unittest.TestCase):
                 self.assertEqual(phase["accounting"]["planned_requests"], expected_requests)
             self.assertEqual(phase["accounting"]["missing_requests"], 0, name)
             self.assertEqual(phase["accounting"]["extra_requests"], 0, name)
+            self.assertEqual(phase["accounting"]["missing_request_ids"], [], name)
+            self.assertEqual(phase["accounting"]["extra_request_ids"], [], name)
+            self.assertEqual(phase["accounting"]["duplicate_request_ids"], [], name)
             self.assertEqual(phase["accounting"]["worker_errors"], [], name)
             self.assertTrue(phase["latency_ms"]["count"] == phase["requests"], name)
             self.assertTrue(phase["rss_kb"]["available"], name)
             self.assertGreater(phase["rss_kb"]["max_kb"], 0, name)
+            intervals = phase["request_intervals"]
+            self.assertEqual(len(intervals), phase["requests"], name)
+            ids = [entry["request_id"] for entry in intervals]
+            self.assertEqual(len(ids), len(set(ids)), name)
+            self.assertTrue(
+                all(
+                    isinstance(entry["started_s"], (int, float))
+                    and isinstance(entry["completed_s"], (int, float))
+                    and entry["started_s"] <= entry["completed_s"]
+                    for entry in intervals
+                ),
+                name,
+            )
         self.assertEqual(light_alone["counts"]["success"], 160)
         self.assertEqual(mixed_light["counts"]["success"], 160)
         self.assertEqual(light_alone["chain_latency_ms"]["count"], 40)
@@ -431,6 +464,13 @@ class MixedArchiveTest(unittest.TestCase):
         overlap = mixed_heavy["overlap_evidence"]
         self.assertTrue(overlap["overlap_observed"])
         self.assertGreater(overlap["heavy_overlapping_light"], 0)
+        self.assertGreater(overlap["light_overlapping_heavy"], 0)
+        self.assertGreater(overlap["overlapping_request_pairs"], 0)
+        self.assertTrue(overlap["phase_overlap_observed"])
+        self.assertIn("strict inequality", overlap["overlap_rule"])
+        self.assertIn("coarse phase window", overlap["phase_overlap_rule"])
+        self.assertFalse(overlap["server_execution_simultaneity_measured"])
+        self.assertIn("server-side execution", overlap["server_execution_simultaneity_note"])
         self.assertEqual(
             overlap["heavy_records_total"],
             overlap["heavy_completed_before_light"]
@@ -438,6 +478,23 @@ class MixedArchiveTest(unittest.TestCase):
             + overlap["heavy_completed_after_light"],
         )
         self.assertEqual(overlap["heavy_records_total"], mixed_heavy["requests"])
+        self.assertEqual(overlap["light_requests_total"], mixed_light["requests"])
+        recomputed = module.mixed_overlap_evidence(
+            0.0,
+            0.0,
+            0.0,
+            mixed_light["request_intervals"],
+            mixed_heavy["request_intervals"],
+        )
+        for key in (
+            "light_requests_total",
+            "heavy_records_total",
+            "light_overlapping_heavy",
+            "heavy_overlapping_light",
+            "overlapping_request_pairs",
+            "overlap_observed",
+        ):
+            self.assertEqual(recomputed[key], overlap[key], key)
         summary = results["summary"]
         self.assertEqual(summary["light_alone_p50_ms"], light_alone["latency_ms"]["p50_ms"])
         self.assertEqual(summary["light_alone_p95_ms"], light_alone["latency_ms"]["p95_ms"])
@@ -670,15 +727,37 @@ class ArchiveTest(unittest.TestCase):
 
 class MixedWorkloadFixtureTest(unittest.TestCase):
     def test_mixed_accounting_detects_missing_extra_and_worker_errors(self):
-        planned = list(module.XNU_MIXED_LIGHT_STEPS) * 2
+        planned = [
+            {"request_id": f"light-{index}", "kind": kind}
+            for index, kind in enumerate(list(module.XNU_MIXED_LIGHT_STEPS) * 2)
+        ]
         records = [
-            {"kind": "search", "outcome": "success", "elapsed_ms": 1.0, "validation_error": None},
-            {"kind": "file", "outcome": "success", "elapsed_ms": 2.0, "validation_error": None},
+            {
+                "request_id": "light-0",
+                "kind": "search",
+                "outcome": "success",
+                "elapsed_ms": 1.0,
+                "validation_error": None,
+            },
+            {
+                "request_id": "light-1",
+                "kind": "file",
+                "outcome": "success",
+                "elapsed_ms": 2.0,
+                "validation_error": None,
+            },
         ]
         accounting = module.mixed_accounting(planned, records, ["worker boom"])
+        self.assertEqual(
+            accounting["reconciliation"], "request_id_registered_before_dispatch"
+        )
         self.assertEqual(accounting["planned_requests"], 8)
         self.assertEqual(accounting["accounted_requests"], 2)
         self.assertEqual(accounting["missing_requests"], 6)
+        self.assertEqual(
+            accounting["missing_request_ids"],
+            ["light-2", "light-3", "light-4", "light-5", "light-6", "light-7"],
+        )
         self.assertEqual(
             accounting["missing_by_endpoint"],
             {"file": 1, "refs": 2, "search": 1, "xref": 2},
@@ -688,6 +767,8 @@ class MixedWorkloadFixtureTest(unittest.TestCase):
         self.assertTrue(any("missing requests" in problem for problem in problems))
         self.assertTrue(any("worker exception" in problem for problem in problems))
 
+        # Legacy kind-only callers remain count-reconciled and still detect an
+        # extra endpoint record.
         extra = module.mixed_accounting(
             ["search", "search"],
             [
@@ -697,26 +778,174 @@ class MixedWorkloadFixtureTest(unittest.TestCase):
             ],
             [],
         )
+        self.assertEqual(extra["reconciliation"], "kind_counts_legacy")
         self.assertEqual(extra["extra_requests"], 1)
         self.assertEqual(extra["extra_by_endpoint"], {"file": 1, "search": 0})
         self.assertTrue(any("extra requests" in p for p in module.mixed_accounting_problems(extra)))
 
-    def test_mixed_overlap_classifies_exact_intersections_and_no_overlap(self):
-        records = [
-            {"started_s": 0.0, "completed_s": 9.0},   # before
-            {"started_s": 9.0, "completed_s": 11.0},  # overlaps at start
-            {"started_s": 12.0, "completed_s": 19.0}, # inside
-            {"started_s": 19.5, "completed_s": 21.0}, # overlaps at end
-            {"started_s": 20.0, "completed_s": 22.0}, # starts at boundary: not overlap
-            {"started_s": 30.0, "completed_s": 31.0}, # after
+    def test_mixed_accounting_reconciles_independent_request_ids_for_missing_and_extra(self):
+        registered = [
+            {"request_id": "req-1", "kind": "search"},
+            {"request_id": "req-2", "kind": "file"},
         ]
-        evidence = module.mixed_overlap_evidence(0.0, 10.0, 20.0, records)
-        self.assertEqual(evidence["heavy_records_total"], 6)
-        self.assertEqual(evidence["heavy_completed_before_light"], 1)
-        self.assertEqual(evidence["heavy_completed_during_light"], 2)
-        self.assertEqual(evidence["heavy_completed_after_light"], 3)
-        self.assertEqual(evidence["heavy_overlapping_light"], 3)
+        first = {
+            "request_id": "req-1",
+            "kind": "search",
+            "outcome": "success",
+            "elapsed_ms": 1.0,
+            "validation_error": None,
+        }
+
+        # Independently registered 2 requests, only one terminal record: the
+        # planned count must not shrink to len(records).
+        missing = module.mixed_accounting(registered, [first], [])
+        self.assertEqual(
+            (
+                missing["planned_requests"],
+                missing["accounted_requests"],
+                missing["missing_requests"],
+                missing["extra_requests"],
+            ),
+            (2, 1, 1, 0),
+        )
+        self.assertEqual(missing["missing_request_ids"], ["req-2"])
+        self.assertEqual(missing["missing_by_endpoint"], {"file": 1, "search": 0})
+        missing_problems = module.mixed_accounting_problems(missing)
+        self.assertTrue(any("missing requests" in p for p in missing_problems))
+
+        # One duplicated terminal record is an extra, not a second accounted
+        # request.
+        duplicate = module.mixed_accounting(registered[:1], [first, dict(first)], [])
+        self.assertEqual(
+            (
+                duplicate["planned_requests"],
+                duplicate["accounted_requests"],
+                duplicate["missing_requests"],
+                duplicate["extra_requests"],
+            ),
+            (1, 2, 0, 1),
+        )
+        self.assertEqual(duplicate["duplicate_request_ids"], ["req-1"])
+        self.assertEqual(duplicate["extra_request_ids"], ["req-1"])
+        self.assertEqual(duplicate["extra_by_endpoint"], {"search": 1})
+        duplicate_problems = module.mixed_accounting_problems(duplicate)
+        self.assertTrue(any("extra requests" in p for p in duplicate_problems))
+        self.assertTrue(any("duplicate terminal" in p for p in duplicate_problems))
+
+        # Unknown terminal ID with a missing registered ID is both missing and
+        # extra even though the raw counts happen to match.
+        unknown = {
+            "request_id": "req-3",
+            "kind": "file",
+            "outcome": "success",
+            "elapsed_ms": 1.0,
+            "validation_error": None,
+        }
+        swapped = module.mixed_accounting(registered, [first, unknown], [])
+        self.assertEqual(
+            (
+                swapped["planned_requests"],
+                swapped["accounted_requests"],
+                swapped["missing_requests"],
+                swapped["extra_requests"],
+            ),
+            (2, 2, 1, 1),
+        )
+        self.assertEqual(swapped["missing_request_ids"], ["req-2"])
+        self.assertEqual(swapped["extra_request_ids"], ["req-3"])
+        swapped_problems = module.mixed_accounting_problems(swapped)
+        self.assertTrue(any("missing requests" in p for p in swapped_problems))
+        self.assertTrue(any("extra requests" in p for p in swapped_problems))
+
+    def test_mixed_request_ledger_registers_before_terminal_records(self):
+        ledger = module.MixedRequestLedger()
+        first_id = ledger.register("search")
+        second_id = ledger.register("file")
+        registered, records, errors = ledger.snapshot()
+        self.assertEqual(len(registered), 2)
+        self.assertEqual(records, [])
+        self.assertEqual(errors, [])
+        self.assertTrue(
+            all(
+                isinstance(entry["registered_s"], float)
+                for entry in registered
+            )
+        )
+        self.assertEqual([entry["request_id"] for entry in registered], [first_id, second_id])
+
+        ledger.finish(
+            first_id,
+            {
+                "kind": "search",
+                "outcome": "success",
+                "elapsed_ms": 1.0,
+                "validation_error": None,
+                "started_s": 1.0,
+                "completed_s": 2.0,
+            },
+        )
+        registered, records, errors = ledger.snapshot()
+        accounting = module.mixed_accounting(registered, records, errors)
+        self.assertEqual(accounting["planned_requests"], 2)
+        self.assertEqual(accounting["accounted_requests"], 1)
+        self.assertEqual(accounting["missing_request_ids"], [second_id])
+
+        ledger.finish(
+            first_id,
+            {
+                "kind": "search",
+                "outcome": "success",
+                "elapsed_ms": 1.0,
+                "validation_error": None,
+                "started_s": 1.0,
+                "completed_s": 2.0,
+            },
+        )
+        registered, records, errors = ledger.snapshot()
+        duplicate = module.mixed_accounting(registered, records, errors)
+        self.assertEqual(duplicate["duplicate_request_ids"], [first_id])
+        self.assertEqual(duplicate["missing_request_ids"], [second_id])
+
+    def test_mixed_overlap_uses_real_light_request_gaps_and_true_overlap(self):
+        light = [
+            {"request_id": "light-1", "kind": "search", "started_s": 0.0, "completed_s": 1.0},
+            {"request_id": "light-2", "kind": "file", "started_s": 3.0, "completed_s": 4.0},
+        ]
+        gap_heavy = [{"request_id": "heavy-1", "started_s": 1.4, "completed_s": 2.6}]
+        gap = module.mixed_overlap_evidence(0.0, 0.0, 4.0, light, gap_heavy)
+        self.assertEqual(gap["light_requests_total"], 2)
+        self.assertEqual(gap["heavy_records_total"], 1)
+        self.assertEqual(gap["heavy_completed_during_light"], 1)
+        # The coarse light phase window overlaps the heavy request, but no
+        # individual light HTTP request has an interval intersection.
+        self.assertEqual(gap["phase_heavy_overlapping_light"], 1)
+        self.assertTrue(gap["phase_overlap_observed"])
+        self.assertEqual(gap["heavy_overlapping_light"], 0)
+        self.assertEqual(gap["light_overlapping_heavy"], 0)
+        self.assertEqual(gap["overlapping_request_pairs"], 0)
+        self.assertFalse(gap["overlap_observed"])
+        self.assertFalse(gap["server_execution_simultaneity_measured"])
+        self.assertIn("strict inequality", gap["overlap_rule"])
+        self.assertIn("coarse phase window", gap["phase_overlap_rule"])
+        self.assertIn("server-side execution", gap["server_execution_simultaneity_note"])
+
+        heavy = [
+            {"request_id": "heavy-1", "started_s": 0.5, "completed_s": 1.5},  # overlaps light-1
+            {"request_id": "heavy-2", "started_s": 1.0, "completed_s": 1.5},  # touches light-1 end
+            {"request_id": "heavy-3", "started_s": 2.5, "completed_s": 2.9},  # inside gap
+            {"request_id": "heavy-4", "started_s": 3.5, "completed_s": 4.5},  # overlaps light-2
+            {"request_id": "heavy-5", "started_s": 4.0, "completed_s": 5.0},  # touches light-2 end
+        ]
+        evidence = module.mixed_overlap_evidence(0.0, 0.0, 4.0, light, heavy)
+        self.assertEqual(evidence["light_overlapping_heavy"], 2)
+        self.assertEqual(evidence["heavy_overlapping_light"], 2)
+        self.assertEqual(evidence["overlapping_request_pairs"], 2)
         self.assertTrue(evidence["overlap_observed"])
+        self.assertEqual(evidence["heavy_completed_before_light"], 0)
+        self.assertEqual(evidence["heavy_completed_during_light"], 3)
+        self.assertEqual(evidence["heavy_completed_after_light"], 2)
+        self.assertEqual(evidence["phase_heavy_overlapping_light"], 4)
+        self.assertTrue(evidence["phase_overlap_observed"])
         self.assertEqual(
             evidence["heavy_records_total"],
             evidence["heavy_completed_before_light"]
@@ -724,20 +953,104 @@ class MixedWorkloadFixtureTest(unittest.TestCase):
             + evidence["heavy_completed_after_light"],
         )
 
+        # Completely outside the coarse phase window and outside detail
+        # requests: neither phase nor request overlap is observed.
         no_overlap = module.mixed_overlap_evidence(
             0.0,
             10.0,
             20.0,
+            [{"started_s": 10.0, "completed_s": 15.0}],
             [
                 {"started_s": 0.0, "completed_s": 5.0},
                 {"started_s": 30.0, "completed_s": 35.0},
             ],
         )
+        self.assertEqual(no_overlap["light_overlapping_heavy"], 0)
         self.assertEqual(no_overlap["heavy_overlapping_light"], 0)
         self.assertFalse(no_overlap["overlap_observed"])
+        self.assertFalse(no_overlap["phase_overlap_observed"])
         self.assertEqual(no_overlap["heavy_completed_before_light"], 1)
         self.assertEqual(no_overlap["heavy_completed_after_light"], 1)
         self.assertEqual(no_overlap["heavy_completed_during_light"], 0)
+
+    def test_mixed_phase_registers_dynamic_heavy_before_dispatch_and_detects_lost_terminal(self):
+        heavy_started = threading.Event()
+        dropped = {"done": False}
+        original_finish = module.MixedRequestLedger.finish
+
+        def drop_first_finish(ledger, request_id, record):
+            if not dropped["done"]:
+                dropped["done"] = True
+                return
+            original_finish(ledger, request_id, record)
+
+        def fake_heavy(server, snapshot_id, query, limit):
+            heavy_started.set()
+            time.sleep(0.003)
+            now = time.perf_counter()
+            return {
+                "kind": "search",
+                "endpoint": "/api/v1/search",
+                "params": {"q": query, "limit": limit, "snapshot_id": snapshot_id},
+                "outcome": "success",
+                "status": 200,
+                "elapsed_ms": 1.0,
+                "started_s": now,
+                "completed_s": now + 0.001,
+                "body_bytes": 1,
+                "error": None,
+                "validation_error": None,
+                "hits_count": 1,
+                "complete": True,
+                "truncated": False,
+                "response_snapshot_id": snapshot_id,
+            }
+
+        def fake_light(server, snapshot_id, task, symbol_id, chains):
+            self.assertTrue(heavy_started.wait(2.0))
+            time.sleep(0.02)
+            now = time.perf_counter()
+            return {
+                "request_intervals": [
+                    {
+                        "request_id": "light-1",
+                        "kind": "search",
+                        "started_s": now,
+                        "completed_s": now + 0.001,
+                    }
+                ]
+            }
+
+        dummy_server = type("DummyServer", (), {"proc": None})()
+        with mock.patch.object(
+            module.MixedRequestLedger, "finish", new=drop_first_finish
+        ), mock.patch.object(
+            module, "mixed_heavy_request", side_effect=fake_heavy
+        ), mock.patch.object(
+            module, "run_mixed_light_chains", side_effect=fake_light
+        ):
+            result = module.run_mixed_phase(
+                dummy_server, SNAPSHOT, sample_task(), 7, 1, 1, "panic", 50
+            )
+        accounting = result["heavy"]["accounting"]
+        self.assertTrue(dropped["done"])
+        self.assertEqual(
+            accounting["reconciliation"], "request_id_registered_before_dispatch"
+        )
+        self.assertGreaterEqual(accounting["planned_requests"], 1)
+        self.assertEqual(accounting["missing_requests"], 1)
+        self.assertEqual(len(accounting["missing_request_ids"]), 1)
+        self.assertEqual(accounting["extra_requests"], 0)
+        self.assertEqual(
+            accounting["accounted_requests"], accounting["planned_requests"] - 1
+        )
+        self.assertTrue(
+            any(
+                "missing requests" in problem
+                for problem in module.mixed_accounting_problems(accounting)
+            )
+        )
+        self.assertEqual(result["worker_errors"], [])
 
     def test_mixed_classification_summary_and_validation_errors(self):
         self.assertEqual(
@@ -764,19 +1077,49 @@ class MixedWorkloadFixtureTest(unittest.TestCase):
             ),
             "error",
         )
+        registered = [
+            {"request_id": f"req-{index}", "kind": "search"} for index in range(4)
+        ]
         records = [
-            {"kind": "search", "outcome": "success", "elapsed_ms": 10.0, "validation_error": None},
-            {"kind": "search", "outcome": "partial", "elapsed_ms": 20.0, "validation_error": None},
-            {"kind": "search", "outcome": "busy", "elapsed_ms": 30.0, "validation_error": None},
             {
+                "request_id": "req-0",
+                "kind": "search",
+                "outcome": "success",
+                "elapsed_ms": 10.0,
+                "validation_error": None,
+                "started_s": 1.0,
+                "completed_s": 1.01,
+            },
+            {
+                "request_id": "req-1",
+                "kind": "search",
+                "outcome": "partial",
+                "elapsed_ms": 20.0,
+                "validation_error": None,
+                "started_s": 1.02,
+                "completed_s": 1.04,
+            },
+            {
+                "request_id": "req-2",
+                "kind": "search",
+                "outcome": "busy",
+                "elapsed_ms": 30.0,
+                "validation_error": None,
+                "started_s": 1.05,
+                "completed_s": 1.08,
+            },
+            {
+                "request_id": "req-3",
                 "kind": "search",
                 "outcome": "error",
                 "elapsed_ms": 40.0,
                 "error": "boom",
                 "validation_error": "golden mismatch",
+                "started_s": 1.09,
+                "completed_s": 1.13,
             },
         ]
-        summary = module.summarize_mixed_records(records, ["search"] * 4, [])
+        summary = module.summarize_mixed_records(records, registered, [])
         self.assertEqual(summary["requests"], 4)
         self.assertEqual(
             summary["counts"],
@@ -786,6 +1129,7 @@ class MixedWorkloadFixtureTest(unittest.TestCase):
         self.assertEqual(summary["latency_ms"]["p95_ms"], 40.0)
         self.assertEqual(summary["validation_failures"], 1)
         self.assertEqual(summary["error_samples"], ["boom"])
+        self.assertEqual(len(summary["request_intervals"]), 4)
         self.assertEqual(module.mixed_accounting_problems(summary["accounting"]), [])
 
         # A fixture light request with a mismatched response records a

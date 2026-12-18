@@ -1112,11 +1112,140 @@ def classify_mixed_kind(kind: str, record: dict) -> str:
     return outcome if outcome in ("success", "partial") else "error"
 
 
+class MixedRequestLedger:
+    """Independent request registration and terminal reconciliation by ID.
+
+    `register()` is called before the HTTP request is dispatched; `finish()`
+    attaches the returned request_id to the terminal record. The planned list
+    therefore exists before and independently of the terminal records, so a
+    dropped or duplicated terminal record cannot hide behind len(records).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_id = 0
+        self._registered: list[dict] = []
+        self._records: list[dict] = []
+        self._worker_errors: list[str] = []
+
+    def register(self, kind: str, **metadata: object) -> str:
+        with self._lock:
+            self._next_id += 1
+            request_id = f"req-{self._next_id}"
+            entry = {
+                "request_id": request_id,
+                "kind": kind,
+                "registered_s": time.perf_counter(),
+            }
+            entry.update(metadata)
+            self._registered.append(entry)
+            return request_id
+
+    def record_worker_error(self, message: str) -> None:
+        with self._lock:
+            self._worker_errors.append(message)
+
+    def finish(self, request_id: str, record: dict) -> None:
+        with self._lock:
+            terminal = dict(record)
+            terminal["request_id"] = request_id
+            self._records.append(terminal)
+
+    def snapshot(self) -> tuple[list[dict], list[dict], list[str]]:
+        with self._lock:
+            return (
+                [dict(entry) for entry in self._registered],
+                [dict(record) for record in self._records],
+                list(self._worker_errors),
+            )
+
+
 def mixed_accounting(
-    planned_kinds: list[str],
+    planned: list,
     records: list[dict],
     worker_errors: list[str],
 ) -> dict:
+    id_mode = any(isinstance(entry, dict) for entry in planned) or any(
+        "request_id" in record for record in records
+    )
+    if id_mode:
+        planned_by_id: dict = {}
+        planned_by_kind: Counter = Counter()
+        duplicate_planned_ids: list = []
+        for entry in planned:
+            if isinstance(entry, dict):
+                request_id = entry.get("request_id")
+                kind = entry.get("kind", "unknown")
+            else:
+                request_id = None
+                kind = str(entry)
+            planned_by_kind[kind] += 1
+            if request_id is None or request_id in planned_by_id:
+                duplicate_planned_ids.append(request_id)
+            else:
+                planned_by_id[request_id] = kind
+        accounted_by_kind = Counter(
+            record.get("kind", "unknown") for record in records
+        )
+        seen = Counter()
+        missing_ids: list = []
+        extra_ids: list = []
+        duplicate_ids: list = []
+        missing_by_kind: Counter = Counter()
+        extra_by_kind: Counter = Counter()
+        for record in records:
+            request_id = record.get("request_id")
+            kind = record.get("kind", "unknown")
+            if (
+                request_id is not None
+                and request_id in planned_by_id
+                and seen[request_id] == 0
+            ):
+                seen[request_id] += 1
+                continue
+            extra_ids.append(
+                request_id if request_id is not None else "<missing>"
+            )
+            extra_by_kind[kind] += 1
+            if request_id is not None and request_id in planned_by_id:
+                duplicate_ids.append(request_id)
+                seen[request_id] += 1
+        for request_id, kind in planned_by_id.items():
+            if seen[request_id] == 0:
+                missing_ids.append(request_id)
+                missing_by_kind[kind] += 1
+        all_kinds = sorted(set(planned_by_kind) | set(accounted_by_kind))
+        return {
+            "reconciliation": "request_id_registered_before_dispatch",
+            "planned_requests": len(planned),
+            "accounted_requests": len(records),
+            "missing_requests": len(missing_ids),
+            "extra_requests": len(extra_ids),
+            "duplicate_registered_request_ids": sorted(
+                (str(value) for value in duplicate_planned_ids), key=str
+            ),
+            "duplicate_request_ids": sorted(
+                (str(value) for value in duplicate_ids), key=str
+            ),
+            "missing_request_ids": sorted(
+                (str(value) for value in missing_ids), key=str
+            ),
+            "extra_request_ids": sorted(
+                (str(value) for value in extra_ids), key=str
+            ),
+            "planned_by_endpoint": dict(sorted(planned_by_kind.items())),
+            "accounted_by_endpoint": dict(sorted(accounted_by_kind.items())),
+            "missing_by_endpoint": {
+                kind: missing_by_kind.get(kind, 0) for kind in all_kinds
+            },
+            "extra_by_endpoint": {
+                kind: extra_by_kind.get(kind, 0) for kind in all_kinds
+            },
+            "worker_errors": list(worker_errors),
+        }
+
+    # Legacy count-only reconciliation for callers with plain kind lists.
+    planned_kinds = [entry if isinstance(entry, str) else entry.get("kind", "unknown") for entry in planned]
     planned_by_kind = Counter(planned_kinds)
     accounted_by_kind = Counter(record.get("kind", "unknown") for record in records)
     missing_by_kind = {
@@ -1127,13 +1256,18 @@ def mixed_accounting(
         kind: max(0, accounted_by_kind.get(kind, 0) - planned_by_kind.get(kind, 0))
         for kind in sorted(accounted_by_kind)
     }
-    planned = len(planned_kinds)
+    planned_count = len(planned_kinds)
     accounted = len(records)
     return {
-        "planned_requests": planned,
+        "reconciliation": "kind_counts_legacy",
+        "planned_requests": planned_count,
         "accounted_requests": accounted,
-        "missing_requests": max(0, planned - accounted),
-        "extra_requests": max(0, accounted - planned),
+        "missing_requests": max(0, planned_count - accounted),
+        "extra_requests": max(0, accounted - planned_count),
+        "duplicate_registered_request_ids": [],
+        "duplicate_request_ids": [],
+        "missing_request_ids": [],
+        "extra_request_ids": [],
         "planned_by_endpoint": dict(sorted(planned_by_kind.items())),
         "accounted_by_endpoint": dict(sorted(accounted_by_kind.items())),
         "missing_by_endpoint": missing_by_kind,
@@ -1157,6 +1291,15 @@ def mixed_accounting_problems(accounting: dict) -> list[str]:
         value for value in accounting["extra_by_endpoint"].values()
     ):
         problems.append(f"extra requests: {accounting['extra_by_endpoint']}")
+    if accounting.get("duplicate_request_ids"):
+        problems.append(
+            f"duplicate terminal request ids: {accounting['duplicate_request_ids']}"
+        )
+    if accounting.get("duplicate_registered_request_ids"):
+        problems.append(
+            "duplicate registered request ids: "
+            f"{accounting['duplicate_registered_request_ids']}"
+        )
     if accounting["worker_errors"]:
         problems.append(
             f"{len(accounting['worker_errors'])} worker exception(s)"
@@ -1164,15 +1307,30 @@ def mixed_accounting_problems(accounting: dict) -> list[str]:
     return problems
 
 
+def compact_request_intervals(records: list[dict]) -> list[dict]:
+    return [
+        {
+            "request_id": record.get("request_id"),
+            "kind": record.get("kind", "unknown"),
+            "started_s": record.get("started_s"),
+            "completed_s": record.get("completed_s"),
+        }
+        for record in records
+    ]
+
+
 def summarize_mixed_records(
     records: list[dict],
-    planned_kinds: list[str],
+    planned: list,
     worker_errors: list[str],
 ) -> dict:
     counts = Counter(record["outcome"] for record in records)
     latencies = [record["elapsed_ms"] for record in records]
     by_endpoint = {}
-    kinds = sorted(set(planned_kinds) | {record.get("kind", "unknown") for record in records})
+    kinds = sorted(
+        {entry if isinstance(entry, str) else entry.get("kind", "unknown") for entry in planned}
+        | {record.get("kind", "unknown") for record in records}
+    )
     for kind in kinds:
         subset = [record for record in records if record.get("kind") == kind]
         by_endpoint[kind] = {
@@ -1210,7 +1368,8 @@ def summarize_mixed_records(
         "validation_failures": len(validation_errors),
         "validation_error_samples": validation_errors[:5],
         "error_samples": errors[:5],
-        "accounting": mixed_accounting(planned_kinds, records, worker_errors),
+        "request_intervals": compact_request_intervals(records),
+        "accounting": mixed_accounting(planned, records, worker_errors),
     }
 
 
@@ -1409,9 +1568,7 @@ def run_mixed_light_chains(
     chains: int,
 ) -> dict:
     specs = mixed_light_request_specs(task, snapshot_id, symbol_id)
-    planned_kinds = [spec["kind"] for _ in range(chains) for spec in specs]
-    records = []
-    worker_errors = []
+    ledger = MixedRequestLedger()
     sampler = ProcessRssSampler(
         server.proc.pid if getattr(server, "proc", None) else None,
         DEFAULT_MIXED_RSS_INTERVAL_S,
@@ -1420,6 +1577,11 @@ def run_mixed_light_chains(
     sampler.start()
     for chain_index in range(chains):
         for step_index, step in enumerate(specs):
+            request_id = ledger.register(
+                step["kind"],
+                chain_index=chain_index,
+                step_index=step_index,
+            )
             try:
                 record = mixed_light_request(
                     server,
@@ -1432,7 +1594,7 @@ def run_mixed_light_chains(
                 )
             except Exception as exc:  # noqa: BLE001 - worker failures are counted
                 message = f"{step['kind']}: {type(exc).__name__}: {exc}"
-                worker_errors.append(message)
+                ledger.record_worker_error(message)
                 now = time.perf_counter()
                 record = {
                     "kind": step["kind"],
@@ -1449,10 +1611,11 @@ def run_mixed_light_chains(
                     "error": f"worker exception: {message}",
                     "validation_error": None,
                 }
-            records.append(record)
+            ledger.finish(request_id, record)
     finished = time.perf_counter()
     sampler.stop()
-    summary = summarize_mixed_records(records, planned_kinds, worker_errors)
+    registered, records, worker_errors = ledger.snapshot()
+    summary = summarize_mixed_records(records, registered, worker_errors)
     summary["light_window_s"] = round(finished - started, 6)
     chain_groups = {}
     for record in records:
@@ -1555,8 +1718,7 @@ def run_mixed_heavy_alone(
     concurrency: int,
     requests: int,
 ) -> dict:
-    records = []
-    worker_errors = []
+    ledger = MixedRequestLedger()
     lock = threading.Lock()
     next_index = [0]
     barrier = threading.Barrier(concurrency + 1)
@@ -1569,14 +1731,14 @@ def run_mixed_heavy_alone(
                 if next_index[0] >= requests:
                     return
                 next_index[0] += 1
+            request_id = ledger.register("search")
             try:
                 record = mixed_heavy_request(
                     server, snapshot_id, heavy_query, heavy_limit
                 )
             except Exception as exc:  # noqa: BLE001 - worker failures are counted
                 message = f"heavy search: {type(exc).__name__}: {exc}"
-                with lock:
-                    worker_errors.append(message)
+                ledger.record_worker_error(message)
                 now = time.perf_counter()
                 record = {
                     "kind": "search",
@@ -1599,8 +1761,7 @@ def run_mixed_heavy_alone(
                     "truncated": None,
                     "response_snapshot_id": None,
                 }
-            with lock:
-                records.append(record)
+            ledger.finish(request_id, record)
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(concurrency)]
     phase_started = time.perf_counter()
@@ -1612,7 +1773,8 @@ def run_mixed_heavy_alone(
         thread.join()
     sampler.stop()
     phase_finished = time.perf_counter()
-    summary = summarize_mixed_records(records, ["search"] * requests, worker_errors)
+    registered, records, worker_errors = ledger.snapshot()
+    summary = summarize_mixed_records(records, registered, worker_errors)
     summary["throughput"] = mixed_throughput(records, phase_started, phase_finished)
     summary["rss_kb"] = sampler.summary()
     summary["concurrency"] = concurrency
@@ -1624,17 +1786,20 @@ def mixed_overlap_evidence(
     phase_started_s: float,
     light_started_s: float,
     light_finished_s: float,
+    light_records: list[dict],
     heavy_records: list[dict],
 ) -> dict:
     before = 0
     during = 0
     after = 0
-    overlapping = 0
+    phase_overlapping = 0
+    heavy_intervals: list[tuple[float, float]] = []
     for record in heavy_records:
         started = record.get("started_s")
         completed = record.get("completed_s")
         if started is None or completed is None:
             continue
+        heavy_intervals.append((started, completed))
         if completed < light_started_s:
             before += 1
         elif completed <= light_finished_s:
@@ -1642,20 +1807,60 @@ def mixed_overlap_evidence(
         else:
             after += 1
         if started < light_finished_s and completed > light_started_s:
-            overlapping += 1
+            phase_overlapping += 1
+    light_intervals: list[tuple[float, float]] = []
+    for record in light_records:
+        started = record.get("started_s")
+        completed = record.get("completed_s")
+        if started is None or completed is None:
+            continue
+        light_intervals.append((started, completed))
+
+    light_overlap_flags = [False] * len(light_intervals)
+    heavy_overlap_flags = [False] * len(heavy_intervals)
+    overlapping_pairs = 0
+    for light_index, (light_start, light_end) in enumerate(light_intervals):
+        for heavy_index, (heavy_start, heavy_end) in enumerate(heavy_intervals):
+            # Strict inequality: a request touching another at its boundary is
+            # not an overlap.
+            if light_start < heavy_end and heavy_start < light_end:
+                light_overlap_flags[light_index] = True
+                heavy_overlap_flags[heavy_index] = True
+                overlapping_pairs += 1
+    light_overlapping_heavy = sum(1 for flag in light_overlap_flags if flag)
+    heavy_overlapping_light = sum(1 for flag in heavy_overlap_flags if flag)
     return {
         "light_window_start_rel_s": round(light_started_s - phase_started_s, 6),
         "light_window_end_rel_s": round(light_finished_s - phase_started_s, 6),
         "light_window_s": round(light_finished_s - light_started_s, 6),
+        "light_requests_total": len(light_records),
+        "light_interval_records_used": len(light_intervals),
         "heavy_records_total": len(heavy_records),
+        "heavy_interval_records_used": len(heavy_intervals),
         "heavy_completed_before_light": before,
         "heavy_completed_during_light": during,
         "heavy_completed_after_light": after,
-        "heavy_overlapping_light": overlapping,
-        "overlap_observed": overlapping > 0,
+        "phase_heavy_overlapping_light": phase_overlapping,
+        "phase_overlap_observed": phase_overlapping > 0,
+        "phase_overlap_rule": (
+            "coarse phase window (not a single light HTTP request): heavy "
+            "started_s < light_finished_s and heavy completed_s > "
+            "light_started_s"
+        ),
+        "light_overlapping_heavy": light_overlapping_heavy,
+        "heavy_overlapping_light": heavy_overlapping_light,
+        "overlapping_request_pairs": overlapping_pairs,
+        "overlap_observed": overlapping_pairs > 0,
         "overlap_rule": (
-            "exact perf_counter intervals: heavy started_s < light_finished_s "
-            "and heavy completed_s > light_started_s"
+            "exact perf_counter HTTP request intervals with strict inequality: "
+            "light.started_s < heavy.completed_s and heavy.started_s < "
+            "light.completed_s (touching boundaries do not overlap)"
+        ),
+        "server_execution_simultaneity_measured": False,
+        "server_execution_simultaneity_note": (
+            "Client-observed HTTP request intervals only; neither request-pair "
+            "overlap nor coarse phase overlap proves simultaneous server-side "
+            "execution (worker queueing/scheduling is not observed)."
         ),
     }
 
@@ -1670,9 +1875,7 @@ def run_mixed_phase(
     heavy_query: str,
     heavy_limit: int,
 ) -> dict:
-    heavy_records = []
-    heavy_worker_errors = []
-    lock = threading.Lock()
+    ledger = MixedRequestLedger()
     stop = threading.Event()
     started = threading.Event()
     barrier = threading.Barrier(heavy_concurrency + 1)
@@ -1684,14 +1887,14 @@ def run_mixed_phase(
         barrier.wait()
         while not stop.is_set():
             started.set()
+            request_id = ledger.register("search")
             try:
                 record = mixed_heavy_request(
                     server, snapshot_id, heavy_query, heavy_limit
                 )
             except Exception as exc:  # noqa: BLE001 - worker failures are counted
                 message = f"heavy search: {type(exc).__name__}: {exc}"
-                with lock:
-                    heavy_worker_errors.append(message)
+                ledger.record_worker_error(message)
                 now = time.perf_counter()
                 record = {
                     "kind": "search",
@@ -1714,8 +1917,7 @@ def run_mixed_phase(
                     "truncated": None,
                     "response_snapshot_id": None,
                 }
-            with lock:
-                heavy_records.append(record)
+            ledger.finish(request_id, record)
 
     threads = [
         threading.Thread(target=heavy_worker, daemon=True)
@@ -1735,12 +1937,17 @@ def run_mixed_phase(
         thread.join()
     phase_finished = time.perf_counter()
     sampler.stop()
+    heavy_registered, heavy_records, heavy_worker_errors = ledger.snapshot()
     heavy = summarize_mixed_records(
-        heavy_records, ["search"] * len(heavy_records), heavy_worker_errors
+        heavy_records, heavy_registered, heavy_worker_errors
     )
     heavy["throughput"] = mixed_throughput(heavy_records, phase_started, phase_finished)
     overlap = mixed_overlap_evidence(
-        phase_started, light_started, light_finished, heavy_records
+        phase_started,
+        light_started,
+        light_finished,
+        light["request_intervals"],
+        heavy["request_intervals"],
     )
     heavy["overlap_evidence"] = overlap
     heavy["rss_kb"] = sampler.summary()
@@ -1995,9 +2202,23 @@ def run_mixed(args: argparse.Namespace) -> tuple[dict, dict]:
             "mixed_heavy_schedule": "workers loop until light chains finish; no fixed request count",
             "percentile_method": "nearest-rank (ceil(p*n)-1) over stored request samples",
             "latency_unit": "per HTTP request, Python perf_counter including JSON decode",
+            "accounting_reconciliation": (
+                "each request is registered in the phase ledger with a request_id before "
+                "HTTP dispatch and terminal records are reconciled by request_id"
+            ),
             "overlap_rule": (
-                "exact perf_counter request intervals: heavy started_s < light_finished_s "
-                "and heavy completed_s > light_started_s"
+                "exact perf_counter HTTP request intervals with strict inequality: "
+                "light.started_s < heavy.completed_s and heavy.started_s < "
+                "light.completed_s (touching boundaries do not overlap)"
+            ),
+            "phase_overlap_rule": (
+                "coarse phase window (not a single light HTTP request): heavy "
+                "started_s < light_finished_s and heavy completed_s > light_started_s"
+            ),
+            "overlap_scope_note": (
+                "Client-observed HTTP request intervals only; neither request-pair "
+                "overlap nor coarse phase overlap proves simultaneous server-side "
+                "execution."
             ),
             "rss_sample_interval_s": DEFAULT_MIXED_RSS_INTERVAL_S,
             "rss_source": "/proc/<server-pid>/status VmRSS kB (None/available=false off Linux)",
@@ -2017,6 +2238,7 @@ def run_mixed(args: argparse.Namespace) -> tuple[dict, dict]:
             "Fixed one light golden reading chain and one heavy search query; not a full matrix.",
             "No request cancellation API exists; cancellation is explicitly not tested.",
             "Latency includes Python client/HTTP/JSON overhead and is environment-specific.",
+            "Overlap uses client-observed HTTP request intervals; it does not prove server-side execution simultaneity.",
         ],
     }
     results = {
