@@ -56,6 +56,33 @@ occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过�
 snapshot + admission telemetry，不表示磁盘 CURRENT 检查、资源配额或所有
 origin 都完整；`overloaded=true` 说明当前活跃 job 已达到 worker 上限。
 
+服务端同时在进程内维护无查询文本、无路径、无 snapshot 内容的
+`AdmissionStats`（`AppState::admission_stats()`，保持 `/api/v1/health` 旧
+响应字段不变，当前不新增 HTTP 字段）：
+
+- `queue_entries_total`：进入 admission 等待的 `run()` 次数；
+  `waiting_now`：当前等待 permit 的请求数。
+- `queue_acquired_total`：获得 permit 的次数；`queue_wait_ms_total/max`：这些
+  成功入队等待的排队耗时（从进入 `run` 到获得 permit，ms）。
+- `queue_timeouts_total` / `queue_timeout_wait_ms_total/max`：超过
+  `queue_timeout` 返回 typed `busy` 的次数与等待耗时；排队超时不会启动
+  blocking work。
+- `queue_cancelled_total` / `queue_cancelled_wait_ms_total/max`：在等待
+  permit 期间 future 被 drop/abort 的次数与等待耗时；同样不会启动 blocking
+  work。`queue_closed_total`：等待时 semaphore 已关闭（shutdown）。
+- `executing_now` 取自 `/health` 同一 `active_jobs` gauge；
+  `executions_started_total` 只在实际 blocking closure 开始
+  时递增，`executions_finished_total` 在 closure 正常返回、错误返回或 unwind
+  时递增；`execution_ms_total/max` 是这些已结束 closure 的执行耗时，与排队
+  耗时分开统计。
+- 采样限制：所有字段是独立的 relaxed atomic，`admission_stats()` 不是一致性
+  快照；并发更新时可能短暂观察到例如 `queue_acquired` 与
+  `executions_started` 不一致、`executions_finished` 与 `executing_now` 跨事件
+  错位，或 max 与 total 的读取代际差。耗时是 wall-clock 毫秒向下取整，只看
+  已完成/已终止的等待或执行样本；排队等待从 `run()` 入口到 permit 获取，
+  执行耗时从 blocking closure 开始到结束（不含获得 permit 到 closure 被调度
+  之间的调度延迟，也不提供执行期强制取消）。
+
 ## 2.2 `GET /api/v1/workspace`
 
 返回当前加载快照的 workspace/repository 第一层身份与**索引时捕获的不可变源码

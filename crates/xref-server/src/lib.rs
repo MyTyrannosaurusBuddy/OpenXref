@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -212,11 +212,109 @@ fn fit_json_array(value: &mut Value, key: &str, items: Vec<Value>, max_bytes: us
 /// Upper bound on concurrently executing blocking workers.
 const MAX_WORKERS: usize = 64;
 
+/// Process-local structured admission telemetry (no query text, paths or
+/// snapshot data). Fields are sampled independently from atomics; see
+/// `docs/api-v1.md` for the counter definitions and sampling caveats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdmissionStats {
+    /// `run()` calls that entered the admission wait.
+    pub queue_entries_total: u64,
+    /// Calls currently waiting for a worker permit.
+    pub waiting_now: usize,
+    /// Waits that exceeded `queue_timeout` and returned typed `busy`.
+    pub queue_timeouts_total: u64,
+    /// Waiting futures dropped/cancelled before admission (no blocking work).
+    pub queue_cancelled_total: u64,
+    /// Waits that ended because the semaphore closed during shutdown.
+    pub queue_closed_total: u64,
+    /// Calls that acquired a worker permit.
+    pub queue_acquired_total: u64,
+    /// Sum of wait durations for admitted calls (milliseconds).
+    pub queue_wait_ms_total: u64,
+    pub queue_wait_ms_max: u64,
+    /// Sum of wait durations for timed-out calls (milliseconds).
+    pub queue_timeout_wait_ms_total: u64,
+    pub queue_timeout_wait_ms_max: u64,
+    /// Sum of wait durations for calls cancelled while waiting (milliseconds).
+    pub queue_cancelled_wait_ms_total: u64,
+    pub queue_cancelled_wait_ms_max: u64,
+    /// Blocking workers currently executing (mirrors `/health active_jobs`).
+    pub executing_now: usize,
+    /// Blocking closures that actually began execution.
+    pub executions_started_total: u64,
+    /// Blocking closures that ended (success, error, or unwind/panic).
+    pub executions_finished_total: u64,
+    /// Sum of completed blocking-closure durations (milliseconds).
+    pub execution_ms_total: u64,
+    pub execution_ms_max: u64,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionMetrics {
+    queue_entries: AtomicU64,
+    waiting: AtomicUsize,
+    queue_timeouts: AtomicU64,
+    queue_cancelled: AtomicU64,
+    queue_closed: AtomicU64,
+    queue_acquired: AtomicU64,
+    queue_wait_ms_total: AtomicU64,
+    queue_wait_ms_max: AtomicU64,
+    queue_timeout_wait_ms_total: AtomicU64,
+    queue_timeout_wait_ms_max: AtomicU64,
+    queue_cancelled_wait_ms_total: AtomicU64,
+    queue_cancelled_wait_ms_max: AtomicU64,
+    executions_started: AtomicU64,
+    executions_finished: AtomicU64,
+    execution_ms_total: AtomicU64,
+    execution_ms_max: AtomicU64,
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn update_max(counter: &AtomicU64, value: u64) {
+    let mut current = counter.load(Ordering::Relaxed);
+    while value > current {
+        match counter.compare_exchange_weak(current, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(next) => current = next,
+        }
+    }
+}
+
+impl AdmissionMetrics {
+    fn snapshot(&self, active_jobs: usize) -> AdmissionStats {
+        AdmissionStats {
+            queue_entries_total: self.queue_entries.load(Ordering::Relaxed),
+            waiting_now: self.waiting.load(Ordering::Relaxed),
+            queue_timeouts_total: self.queue_timeouts.load(Ordering::Relaxed),
+            queue_cancelled_total: self.queue_cancelled.load(Ordering::Relaxed),
+            queue_closed_total: self.queue_closed.load(Ordering::Relaxed),
+            queue_acquired_total: self.queue_acquired.load(Ordering::Relaxed),
+            queue_wait_ms_total: self.queue_wait_ms_total.load(Ordering::Relaxed),
+            queue_wait_ms_max: self.queue_wait_ms_max.load(Ordering::Relaxed),
+            queue_timeout_wait_ms_total: self.queue_timeout_wait_ms_total.load(Ordering::Relaxed),
+            queue_timeout_wait_ms_max: self.queue_timeout_wait_ms_max.load(Ordering::Relaxed),
+            queue_cancelled_wait_ms_total: self
+                .queue_cancelled_wait_ms_total
+                .load(Ordering::Relaxed),
+            queue_cancelled_wait_ms_max: self.queue_cancelled_wait_ms_max.load(Ordering::Relaxed),
+            executing_now: active_jobs,
+            executions_started_total: self.executions_started.load(Ordering::Relaxed),
+            executions_finished_total: self.executions_finished.load(Ordering::Relaxed),
+            execution_ms_total: self.execution_ms_total.load(Ordering::Relaxed),
+            execution_ms_max: self.execution_ms_max.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub struct AppState {
     pool: Arc<SearcherPool>,
     sem: Arc<Semaphore>,
     workers: usize,
     active_jobs: Arc<AtomicUsize>,
+    admission: Arc<AdmissionMetrics>,
     queue_timeout: Duration,
     cors_enabled: bool,
 }
@@ -249,17 +347,116 @@ impl AppState {
             sem: Arc::new(Semaphore::new(workers)),
             workers,
             active_jobs: Arc::new(AtomicUsize::new(0)),
+            admission: Arc::new(AdmissionMetrics::default()),
             queue_timeout,
             cors_enabled,
         })
     }
+
+    /// Snapshot the process-local admission counters. This is a diagnostic
+    /// read of independent atomics, not a linearizable point-in-time view.
+    pub fn admission_stats(&self) -> AdmissionStats {
+        self.admission
+            .snapshot(self.active_jobs.load(Ordering::Relaxed))
+    }
 }
 
-/// Decrements the active-job gauge even if the blocking closure unwinds.
-struct ActiveGuard(Arc<AtomicUsize>);
-impl Drop for ActiveGuard {
+struct WaitGuard {
+    metrics: Arc<AdmissionMetrics>,
+    started: Instant,
+    settled: bool,
+}
+
+impl WaitGuard {
+    fn start(metrics: Arc<AdmissionMetrics>) -> Self {
+        metrics.queue_entries.fetch_add(1, Ordering::Relaxed);
+        metrics.waiting.fetch_add(1, Ordering::Relaxed);
+        Self {
+            metrics,
+            started: Instant::now(),
+            settled: false,
+        }
+    }
+
+    fn record_wait(&self, total: &AtomicU64, max: &AtomicU64) -> u64 {
+        let ms = elapsed_ms(self.started);
+        total.fetch_add(ms, Ordering::Relaxed);
+        update_max(max, ms);
+        ms
+    }
+
+    fn acquired(mut self) {
+        self.settled = true;
+        self.metrics.waiting.fetch_sub(1, Ordering::Relaxed);
+        self.metrics.queue_acquired.fetch_add(1, Ordering::Relaxed);
+        self.record_wait(
+            &self.metrics.queue_wait_ms_total,
+            &self.metrics.queue_wait_ms_max,
+        );
+    }
+
+    fn timeout(mut self) {
+        self.settled = true;
+        self.metrics.waiting.fetch_sub(1, Ordering::Relaxed);
+        self.metrics.queue_timeouts.fetch_add(1, Ordering::Relaxed);
+        self.record_wait(
+            &self.metrics.queue_timeout_wait_ms_total,
+            &self.metrics.queue_timeout_wait_ms_max,
+        );
+    }
+
+    fn closed(mut self) {
+        self.settled = true;
+        self.metrics.waiting.fetch_sub(1, Ordering::Relaxed);
+        self.metrics.queue_closed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for WaitGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if !self.settled {
+            // The async `run` future was dropped/cancelled while waiting for
+            // a permit; no blocking work has been spawned yet.
+            self.metrics.waiting.fetch_sub(1, Ordering::Relaxed);
+            self.metrics.queue_cancelled.fetch_add(1, Ordering::Relaxed);
+            self.record_wait(
+                &self.metrics.queue_cancelled_wait_ms_total,
+                &self.metrics.queue_cancelled_wait_ms_max,
+            );
+        }
+    }
+}
+
+/// Tracks an actually-started blocking closure, including unwinds/panics.
+struct ExecutionGuard {
+    active: Arc<AtomicUsize>,
+    metrics: Arc<AdmissionMetrics>,
+    started: Instant,
+}
+
+impl ExecutionGuard {
+    fn start(active: Arc<AtomicUsize>, metrics: Arc<AdmissionMetrics>) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        metrics.executions_started.fetch_add(1, Ordering::Relaxed);
+        Self {
+            active,
+            metrics,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for ExecutionGuard {
+    fn drop(&mut self) {
+        let ms = elapsed_ms(self.started);
+        self.metrics
+            .executions_finished
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .execution_ms_total
+            .fetch_add(ms, Ordering::Relaxed);
+        update_max(&self.metrics.execution_ms_max, ms);
+        self.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -269,23 +466,31 @@ where
     T: Send + 'static,
     F: FnOnce(&Searcher) -> Result<T, ApiError> + Send + 'static,
 {
+    let wait = WaitGuard::start(Arc::clone(&st.admission));
     let permit = match tokio::time::timeout(st.queue_timeout, st.sem.clone().acquire_owned()).await
     {
-        Ok(Ok(permit)) => permit,
-        Ok(Err(_)) => return Err(ApiError::internal("server shutting down".into())),
+        Ok(Ok(permit)) => {
+            wait.acquired();
+            permit
+        }
+        Ok(Err(_)) => {
+            wait.closed();
+            return Err(ApiError::internal("server shutting down".into()));
+        }
         Err(_) => {
+            wait.timeout();
             return Err(ApiError::busy(format!(
                 "query queue exceeded {} ms",
                 st.queue_timeout.as_millis()
-            )))
+            )));
         }
     };
     let pool = Arc::clone(&st.pool);
     let active = Arc::clone(&st.active_jobs);
+    let metrics = Arc::clone(&st.admission);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        active.fetch_add(1, Ordering::Relaxed);
-        let _active = ActiveGuard(active);
+        let _execution = ExecutionGuard::start(active, metrics);
         let searcher = pool
             .acquire()
             .ok_or_else(|| ApiError::internal("no idle connection".into()))?;
@@ -2673,9 +2878,35 @@ mod tests {
         });
         entered_rx.await.expect("first worker entered");
 
-        let busy = run(&st, |_| Ok(())).await.unwrap_err();
+        let busy_work_ran = Arc::new(AtomicUsize::new(0));
+        let busy_counter = Arc::clone(&busy_work_ran);
+        let busy = run(&st, move |_| {
+            busy_counter.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
         assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(busy.code, "busy");
+        assert_eq!(
+            busy_work_ran.load(Ordering::Relaxed),
+            0,
+            "queue timeout must never start blocking work"
+        );
+        let stats = st.admission_stats();
+        assert_eq!(stats.queue_entries_total, 2);
+        assert_eq!(stats.queue_acquired_total, 1);
+        assert_eq!(stats.queue_timeouts_total, 1);
+        assert_eq!(stats.queue_cancelled_total, 0);
+        assert_eq!(stats.queue_closed_total, 0);
+        assert_eq!(stats.waiting_now, 0);
+        assert_eq!(stats.executing_now, 1);
+        assert_eq!(stats.executions_started_total, 1);
+        assert_eq!(stats.executions_finished_total, 0);
+        assert!(
+            stats.queue_timeout_wait_ms_total >= 1,
+            "timeout wait duration should be recorded: {stats:?}"
+        );
         let response = ApiError::busy("busy".into()).into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
@@ -2692,6 +2923,163 @@ mod tests {
         first.await.unwrap().unwrap();
         // After the gate releases, a normal query works and the gauge is clean.
         run(&st, |_| Ok(())).await.unwrap();
+        assert_eq!(st.active_jobs.load(Ordering::Relaxed), 0);
+        let stats = st.admission_stats();
+        assert_eq!(stats.waiting_now, 0);
+        assert_eq!(stats.executing_now, 0);
+        assert_eq!(stats.queue_entries_total, 3);
+        assert_eq!(stats.queue_acquired_total, 2);
+        assert_eq!(stats.queue_timeouts_total, 1);
+        assert_eq!(stats.queue_cancelled_total, 0);
+        assert_eq!(stats.executions_started_total, 2);
+        assert_eq!(stats.executions_finished_total, 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_while_queued_never_starts_blocking_work_and_cleans_gauges() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+        use xref_index::search::SearcherPool;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.c"), "int x(void) { return 0; }\n").unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let pool = SearcherPool::open(idx.path(), 1).unwrap();
+        let st = AppState::with_timeout(pool, 1, Duration::from_secs(5));
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move {
+                run(&st, move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+            }
+        });
+        entered_rx.await.expect("first worker entered");
+
+        let cancelled_work_ran = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&cancelled_work_ran);
+        let second = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move {
+                run(&st, move |_| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })
+                .await
+            }
+        });
+        let mut observed_waiting = false;
+        for _ in 0..200 {
+            if st.admission_stats().waiting_now == 1 {
+                observed_waiting = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(observed_waiting, "second call must be visibly queued");
+        second.abort();
+        assert!(second.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            cancelled_work_ran.load(Ordering::Relaxed),
+            0,
+            "cancellation while queued must not start blocking work"
+        );
+        let stats = st.admission_stats();
+        assert_eq!(stats.queue_entries_total, 2);
+        assert_eq!(stats.waiting_now, 0);
+        assert_eq!(stats.queue_cancelled_total, 1);
+        assert_eq!(stats.queue_timeouts_total, 0);
+        assert_eq!(stats.queue_acquired_total, 1);
+        assert_eq!(stats.executions_started_total, 1);
+        assert_eq!(stats.executions_finished_total, 0);
+        assert_eq!(stats.executing_now, 1);
+        assert_eq!(st.active_jobs.load(Ordering::Relaxed), 1);
+
+        release_tx.send(()).unwrap();
+        first.await.unwrap().unwrap();
+        run(&st, |_| Ok(())).await.unwrap();
+        let stats = st.admission_stats();
+        assert_eq!(stats.waiting_now, 0);
+        assert_eq!(stats.executing_now, 0);
+        assert_eq!(stats.queue_entries_total, 3);
+        assert_eq!(stats.queue_acquired_total, 2);
+        assert_eq!(stats.queue_cancelled_total, 1);
+        assert_eq!(stats.executions_started_total, 2);
+        assert_eq!(stats.executions_finished_total, 2);
+        assert_eq!(st.active_jobs.load(Ordering::Relaxed), 0);
+        assert_eq!(cancelled_work_ran.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn admission_stats_separate_queue_wait_from_execution_time_and_end_states() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+        use xref_index::search::SearcherPool;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.c"), "int x(void) { return 0; }\n").unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let pool = SearcherPool::open(idx.path(), 1).unwrap();
+        let st = AppState::with_timeout(pool, 1, Duration::from_secs(5));
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move {
+                run(&st, move |_| {
+                    let _ = entered_tx.send(());
+                    std::thread::sleep(Duration::from_millis(60));
+                    Ok(())
+                })
+                .await
+            }
+        });
+        entered_rx.await.expect("first worker entered");
+        let second = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move { run(&st, |_| Ok(())).await }
+        });
+        let mut observed_waiting = false;
+        for _ in 0..200 {
+            if st.admission_stats().waiting_now == 1 {
+                observed_waiting = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(observed_waiting, "second call must wait behind the first");
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let stats = st.admission_stats();
+        assert_eq!(stats.waiting_now, 0);
+        assert_eq!(stats.executing_now, 0);
+        assert_eq!(stats.queue_acquired_total, 2);
+        assert_eq!(stats.executions_started_total, 2);
+        assert_eq!(stats.executions_finished_total, 2);
+        assert!(
+            stats.queue_wait_ms_total >= 20 && stats.queue_wait_ms_max >= 20,
+            "queued wait must be accounted separately: {stats:?}"
+        );
+        assert!(
+            stats.execution_ms_total >= 20 && stats.execution_ms_max >= 20,
+            "blocking execution time must be accounted: {stats:?}"
+        );
+
+        // A closure returning an error still reaches execution_finished and
+        // releases the active gauge.
+        let error = run(&st, |_| Err::<(), _>(ApiError::bad_request("boom".into()))).await;
+        assert!(error.is_err());
+        let stats = st.admission_stats();
+        assert_eq!(stats.executions_started_total, 3);
+        assert_eq!(stats.executions_finished_total, 3);
+        assert_eq!(stats.executing_now, 0);
+        assert_eq!(stats.waiting_now, 0);
         assert_eq!(st.active_jobs.load(Ordering::Relaxed), 0);
     }
 
