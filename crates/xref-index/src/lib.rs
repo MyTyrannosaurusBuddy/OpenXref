@@ -19,7 +19,10 @@ pub use search::{
     AstPlanDegradedReason, AstPlannerBudget, QueryError, SearchHit, SearchOutcome, Searcher,
     DEFAULT_AST_PLANNER_BUDGET,
 };
-pub use store::Store;
+pub use store::{
+    RelationshipDirection, RelationshipEdge, RelationshipPage, RelationshipQueryError, Store,
+    DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
+};
 pub use xref_parse::{language_capabilities, LanguageCapability};
 
 /// Build provenance baked in by `build.rs`. `unknown` is explicit when git

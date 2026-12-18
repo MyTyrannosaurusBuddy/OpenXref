@@ -1,0 +1,81 @@
+# 有界 SCIP 单跳关系查询（#63）
+
+本切片只新增库内只读的一跳关系查询：从已保存的 `symbol_relationships`
+读取一个 symbol handle 的直接入边或出边，不修改存储格式、不迁移、不做图
+遍历/推断调用边，也不接 HTTP/UI/MCP/refs。
+
+## API
+
+```rust
+use xref_index::store::{
+    RelationshipDirection, RelationshipQueryError, DEFAULT_RELATIONSHIP_LIMIT,
+    MAX_RELATIONSHIP_LIMIT,
+};
+use xref_index::Searcher;
+
+let page = searcher.relationships_one_hop(
+    &snapshot_id,              // 显式 pin，必须等于该 Searcher handle 的 loaded snapshot
+    symbol_id,                 // 该 snapshot 中已存在的 symbol handle
+    RelationshipDirection::Outgoing, // 或 Incoming
+    Some("scip-java@0.14.2"),  // 可选：仅返回该已有 origin
+    None,                      // None 使用默认 20；硬上限 100
+)?;
+```
+
+`Searcher` 已加载的句柄 + 显式 `snapshot_id` pin 共同确定查询代；pin 不匹配
+返回 typed `SnapshotMismatch { requested, loaded }`，不读取别的代。`symbol_id`
+不存在返回 typed `UnknownSymbol { snapshot_id, symbol_id }`；`limit` 为 0 或
+大于 `MAX_RELATIONSHIP_LIMIT=100` 返回 typed `InvalidLimit`；其他存储错误包装为
+`RelationshipQueryError::Store`。
+
+## 查询层限制与顺序
+
+- 四个固定 SQL 形状（Incoming/Outgoing × origin 有无）都以
+  `WHERE source_symbol_id=?` 或 `WHERE target_symbol_id=?` 从已有索引
+  `idx_relationships_source` / `idx_relationships_target` 出发。
+- SQL 直接带 `LIMIT ?` 只取 `limit + 1` 行：多出的第 1 行仅用于设置
+  `truncated=true` 并丢弃；不会先用无界查询取出全部边再截断。
+- 稳定顺序按不可变 snapshot 内的 `symbol_relationships.id` 升序；同一代重复
+  查询结果逐字段一致。
+- 单测 `store::tests::one_hop_relationship_query_is_sql_limited_indexed_and_ordered`
+  插入 120 条边验证 `limit=5` 只返回 5 条 + `truncated=true`，并断言
+  `EXPLAIN QUERY PLAN` 使用 `idx_relationships_source`/`idx_relationships_target`
+  且没有 `SCAN r` 或 `TEMP B-TREE`。
+
+## 返回值（只含已有证据）
+
+`RelationshipPage { snapshot_id, symbol_id, direction, origin, limit, edges, truncated }`；
+`RelationshipEdge` 只暴露存储中已有的：
+
+- `relationship_id`、`origin`；
+- `source_symbol` / `target_symbol`（producer raw spelling）与
+  `source_symbol_id` / `target_symbol_id`；
+- `source_file_id` 与 `source_file`（从现有 `files.path` 连接得到，缺失时为
+  `None`，不编造路径）；
+- `is_reference` / `is_implementation` / `is_type_definition` / `is_definition`
+  四个已有 flag。
+
+不输出/不伪造 span、line/column、candidate 或推断边；外部/关系占位 endpoint 若
+是现有 symbol handle 也可查询，但其缺失的 location 不会被补造。
+
+## 回归覆盖
+
+```bash
+cargo test -p xref-index --lib one_hop_relationship_query -- --nocapture
+cargo test -p xref-index --test scip_relationships one_hop_relationship_query -- --nocapture
+```
+
+`scip_relationships.rs` 新增
+`one_hop_relationship_query_is_pinned_bounded_and_tracks_origin_replace`：
+
+- 两个 origin（A/B）含同 raw 名 `local 0`（含重名 local）和共享 external
+  endpoint；分别验证 Outgoing/Incoming、origin 过滤、flag/source_file 证据、
+  A/B local handle 不同且不会跨 origin 误查。
+- `limit=2` 返回稳定前缀且 `truncated=true`；pin mismatch、unknown handle、
+  limit 0/`MAX+1` 返回对应 typed error。
+- 替换 A 关系为空后，新代只查询到 B 的边；旧 pinned 代用
+  `Searcher::open_generation` + 旧 pin 仍查询到旧 A/B 边，且用新 pin 查询旧代
+  返回 typed `SnapshotMismatch`。
+
+限制：仅 library 单跳查询；不提供多跳/图 API/HTTP/UI/MCP/refs；不改变
+`symbol_relationships` schema/indexes/migration；未做真实大语料查询延迟基准。

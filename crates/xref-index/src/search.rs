@@ -16,7 +16,10 @@ use xref_search::{
     trigram::{Header, TrigramIndex},
 };
 
-use crate::store::{FileMeta, Store};
+use crate::store::{
+    FileMeta, RelationshipDirection, RelationshipPage, RelationshipQueryError, Store,
+    DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
+};
 pub use crate::tree_index::{
     DirectoryIndexStats, PathDirectoryIndex, TreeEntry, TreePageCursor, TreeQueryWork,
 };
@@ -553,6 +556,62 @@ impl Searcher {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Bounded one-hop SCIP relationship query over an already-loaded
+    /// `Searcher` handle. `snapshot_id` is a required explicit pin and must
+    /// equal this handle's loaded snapshot; `symbol_id` must be an existing
+    /// handle in that snapshot. `origin` optionally filters to one stored
+    /// origin. `limit` defaults to [`DEFAULT_RELATIONSHIP_LIMIT`] and is
+    /// strictly capped at [`MAX_RELATIONSHIP_LIMIT`]. The query is directional
+    /// (`Incoming` or `Outgoing`), bounded in SQL before truncation, ordered
+    /// deterministically by relationship row id, and reports truncation. It
+    /// returns only stored evidence fields (origin, endpoints, source file,
+    /// four flags); no span/location is fabricated.
+    pub fn relationships_one_hop(
+        &self,
+        snapshot_id: &str,
+        symbol_id: i64,
+        direction: RelationshipDirection,
+        origin: Option<&str>,
+        limit: Option<usize>,
+    ) -> std::result::Result<RelationshipPage, RelationshipQueryError> {
+        if snapshot_id != self.snapshot_id() {
+            return Err(RelationshipQueryError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id().to_string(),
+            });
+        }
+        let limit = limit.unwrap_or(DEFAULT_RELATIONSHIP_LIMIT);
+        if !(1..=MAX_RELATIONSHIP_LIMIT).contains(&limit) {
+            return Err(RelationshipQueryError::InvalidLimit {
+                limit,
+                max: MAX_RELATIONSHIP_LIMIT,
+            });
+        }
+        if !self
+            .store
+            .symbol_exists(symbol_id)
+            .map_err(RelationshipQueryError::Store)?
+        {
+            return Err(RelationshipQueryError::UnknownSymbol {
+                snapshot_id: self.snapshot_id().to_string(),
+                symbol_id,
+            });
+        }
+        let (edges, truncated) = self
+            .store
+            .relationships_one_hop_for_symbol(symbol_id, direction, origin, limit)
+            .map_err(RelationshipQueryError::Store)?;
+        Ok(RelationshipPage {
+            snapshot_id: self.snapshot_id().to_string(),
+            symbol_id,
+            direction,
+            origin: origin.map(str::to_string),
+            limit,
+            edges,
+            truncated,
+        })
     }
 
     /// Manifest import metadata (origin, documents, skipped, trusted_exact).

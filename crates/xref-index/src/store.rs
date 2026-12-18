@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use thiserror::Error;
 
 use xref_core::path::path_lookup_key;
 
@@ -675,6 +676,128 @@ fn map_relationship_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScipRelations
         is_implementation: r.get::<_, i64>(7)? != 0,
         is_type_definition: r.get::<_, i64>(8)? != 0,
         is_definition: r.get::<_, i64>(9)? != 0,
+    })
+}
+
+/// Default one-hop relationship page size.
+pub const DEFAULT_RELATIONSHIP_LIMIT: usize = 20;
+/// Hard cap for one-hop relationship queries; larger requests are rejected.
+pub const MAX_RELATIONSHIP_LIMIT: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationshipDirection {
+    Incoming,
+    Outgoing,
+}
+
+impl RelationshipDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Incoming => "incoming",
+            Self::Outgoing => "outgoing",
+        }
+    }
+}
+
+/// One stored one-hop relationship edge. Only persisted evidence is exposed:
+/// origin, raw endpoint identities, stored symbol ids, source document
+/// provenance and the four stored SCIP flags. No span/location is fabricated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationshipEdge {
+    pub relationship_id: i64,
+    pub origin: String,
+    pub source_symbol: String,
+    pub target_symbol: String,
+    pub source_symbol_id: i64,
+    pub target_symbol_id: i64,
+    pub source_file_id: Option<i64>,
+    /// Existing source-document path from `files` (None if the row is legacy/corrupt).
+    pub source_file: Option<String>,
+    pub is_reference: bool,
+    pub is_implementation: bool,
+    pub is_type_definition: bool,
+    pub is_definition: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationshipPage {
+    pub snapshot_id: String,
+    pub symbol_id: i64,
+    pub direction: RelationshipDirection,
+    pub origin: Option<String>,
+    pub limit: usize,
+    pub edges: Vec<RelationshipEdge>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum RelationshipQueryError {
+    #[error(
+        "relationship query snapshot pin {requested:?} does not match loaded snapshot {loaded:?}"
+    )]
+    SnapshotMismatch { requested: String, loaded: String },
+    #[error("relationship limit {limit} must be between 1 and {max}")]
+    InvalidLimit { limit: usize, max: usize },
+    #[error("unknown symbol handle {symbol_id} in snapshot {snapshot_id:?}")]
+    UnknownSymbol { snapshot_id: String, symbol_id: i64 },
+    #[error(transparent)]
+    Store(#[from] anyhow::Error),
+}
+
+const RELATIONSHIP_ONE_HOP_OUTGOING_SQL: &str =
+    "SELECT r.id, r.origin, r.source_raw_symbol, r.target_raw_symbol,
+        r.source_symbol_id, r.target_symbol_id, r.source_file_id, f.path,
+        r.is_reference, r.is_implementation, r.is_type_definition, r.is_definition
+ FROM symbol_relationships r
+ LEFT JOIN files f ON f.id = r.source_file_id
+ WHERE r.source_symbol_id=?1
+ ORDER BY r.id
+ LIMIT ?2";
+
+const RELATIONSHIP_ONE_HOP_OUTGOING_ORIGIN_SQL: &str =
+    "SELECT r.id, r.origin, r.source_raw_symbol, r.target_raw_symbol,
+        r.source_symbol_id, r.target_symbol_id, r.source_file_id, f.path,
+        r.is_reference, r.is_implementation, r.is_type_definition, r.is_definition
+ FROM symbol_relationships r
+ LEFT JOIN files f ON f.id = r.source_file_id
+ WHERE r.source_symbol_id=?1 AND r.origin=?2
+ ORDER BY r.id
+ LIMIT ?3";
+
+const RELATIONSHIP_ONE_HOP_INCOMING_SQL: &str =
+    "SELECT r.id, r.origin, r.source_raw_symbol, r.target_raw_symbol,
+        r.source_symbol_id, r.target_symbol_id, r.source_file_id, f.path,
+        r.is_reference, r.is_implementation, r.is_type_definition, r.is_definition
+ FROM symbol_relationships r
+ LEFT JOIN files f ON f.id = r.source_file_id
+ WHERE r.target_symbol_id=?1
+ ORDER BY r.id
+ LIMIT ?2";
+
+const RELATIONSHIP_ONE_HOP_INCOMING_ORIGIN_SQL: &str =
+    "SELECT r.id, r.origin, r.source_raw_symbol, r.target_raw_symbol,
+        r.source_symbol_id, r.target_symbol_id, r.source_file_id, f.path,
+        r.is_reference, r.is_implementation, r.is_type_definition, r.is_definition
+ FROM symbol_relationships r
+ LEFT JOIN files f ON f.id = r.source_file_id
+ WHERE r.target_symbol_id=?1 AND r.origin=?2
+ ORDER BY r.id
+ LIMIT ?3";
+
+fn map_relationship_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<RelationshipEdge> {
+    Ok(RelationshipEdge {
+        relationship_id: r.get(0)?,
+        origin: r.get(1)?,
+        source_symbol: r.get(2)?,
+        target_symbol: r.get(3)?,
+        source_symbol_id: r.get(4)?,
+        target_symbol_id: r.get(5)?,
+        source_file_id: r.get(6)?,
+        source_file: r.get(7)?,
+        is_reference: r.get::<_, i64>(8)? != 0,
+        is_implementation: r.get::<_, i64>(9)? != 0,
+        is_type_definition: r.get::<_, i64>(10)? != 0,
+        is_definition: r.get::<_, i64>(11)? != 0,
     })
 }
 
@@ -2028,6 +2151,71 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Bounded one-hop directional relationship lookup. The SQL `LIMIT` is
+    /// applied at the query layer to `limit + 1` rows (used only to detect
+    /// truncation); no unbounded edge list is materialized and then truncated.
+    /// Deterministic order is the immutable snapshot's relationship rowid.
+    pub(crate) fn relationships_one_hop_for_symbol(
+        &self,
+        symbol_id: i64,
+        direction: RelationshipDirection,
+        origin: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<RelationshipEdge>, bool)> {
+        if !self.has_table("symbol_relationships")? {
+            return Ok((Vec::new(), false));
+        }
+        let fetch_limit = limit.saturating_add(1).min(i64::MAX as usize) as i64;
+        let mut out = Vec::new();
+        match (direction, origin) {
+            (RelationshipDirection::Outgoing, None) => {
+                let mut stmt = self.conn.prepare(RELATIONSHIP_ONE_HOP_OUTGOING_SQL)?;
+                let rows =
+                    stmt.query_map(params![symbol_id, fetch_limit], map_relationship_edge)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (RelationshipDirection::Outgoing, Some(origin)) => {
+                let mut stmt = self
+                    .conn
+                    .prepare(RELATIONSHIP_ONE_HOP_OUTGOING_ORIGIN_SQL)?;
+                let rows = stmt.query_map(
+                    params![symbol_id, origin, fetch_limit],
+                    map_relationship_edge,
+                )?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (RelationshipDirection::Incoming, None) => {
+                let mut stmt = self.conn.prepare(RELATIONSHIP_ONE_HOP_INCOMING_SQL)?;
+                let rows =
+                    stmt.query_map(params![symbol_id, fetch_limit], map_relationship_edge)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (RelationshipDirection::Incoming, Some(origin)) => {
+                let mut stmt = self
+                    .conn
+                    .prepare(RELATIONSHIP_ONE_HOP_INCOMING_ORIGIN_SQL)?;
+                let rows = stmt.query_map(
+                    params![symbol_id, origin, fetch_limit],
+                    map_relationship_edge,
+                )?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+        }
+        let truncated = out.len() > limit;
+        if truncated {
+            out.truncate(limit);
+        }
+        Ok((out, truncated))
     }
 
     /// (origin, state, count) coverage summary.
@@ -9829,5 +10017,121 @@ mod tests {
             "union and struct in the type group may alias"
         );
         assert_eq!(s.alias_of(scip).unwrap(), Some(l1));
+    }
+
+    #[test]
+    fn one_hop_relationship_query_is_sql_limited_indexed_and_ordered() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let source = add_symbol(&mut s, "c::source", "source", "function");
+        let target = add_symbol(&mut s, "c::target", "target", "function");
+        for index in 0..120 {
+            s.conn
+                .execute(
+                    "INSERT INTO symbol_relationships(
+                        origin, source_symbol_id, target_symbol_id,
+                        source_raw_symbol, target_raw_symbol, source_file_id,
+                        is_reference, is_implementation, is_type_definition, is_definition
+                     ) VALUES('A', ?1, ?2, 'source', ?3, ?4, 0, 0, 0, 0)",
+                    params![source, target, format!("target_{index:03}"), fid],
+                )
+                .unwrap();
+        }
+
+        let (outgoing, truncated) = s
+            .relationships_one_hop_for_symbol(source, RelationshipDirection::Outgoing, None, 5)
+            .unwrap();
+        assert_eq!(outgoing.len(), 5);
+        assert!(truncated);
+        assert!(outgoing
+            .windows(2)
+            .all(|pair| pair[0].relationship_id < pair[1].relationship_id));
+        assert_eq!(outgoing[0].origin, "A");
+        assert_eq!(outgoing[0].source_symbol, "source");
+        assert_eq!(outgoing[0].source_file.as_deref(), Some("a.c"));
+        assert_eq!(outgoing[0].source_file_id, Some(fid));
+        assert!(!outgoing[0].is_reference && !outgoing[0].is_implementation);
+        assert!(!outgoing[0].is_type_definition && !outgoing[0].is_definition);
+        assert!(outgoing.iter().all(|edge| edge.source_file_id == Some(fid)));
+
+        let (incoming, incoming_truncated) = s
+            .relationships_one_hop_for_symbol(
+                target,
+                RelationshipDirection::Incoming,
+                Some("A"),
+                10,
+            )
+            .unwrap();
+        assert_eq!(incoming.len(), 10);
+        assert!(incoming_truncated);
+        assert!(incoming
+            .windows(2)
+            .all(|pair| pair[0].relationship_id < pair[1].relationship_id));
+        let (filtered, filtered_truncated) = s
+            .relationships_one_hop_for_symbol(
+                source,
+                RelationshipDirection::Outgoing,
+                Some("missing-origin"),
+                5,
+            )
+            .unwrap();
+        assert!(filtered.is_empty());
+        assert!(!filtered_truncated);
+
+        let outgoing_plan: String = s
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {RELATIONSHIP_ONE_HOP_OUTGOING_SQL}"
+            ))
+            .unwrap()
+            .query_map(params![source, 6i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            outgoing_plan.contains("idx_relationships_source"),
+            "one-hop outgoing must seek source index: {outgoing_plan}"
+        );
+        assert!(
+            !outgoing_plan.contains("SCAN r") && !outgoing_plan.contains("TEMP B-TREE"),
+            "one-hop outgoing must not scan/sort all edges: {outgoing_plan}"
+        );
+        let incoming_plan: String = s
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {RELATIONSHIP_ONE_HOP_INCOMING_SQL}"
+            ))
+            .unwrap()
+            .query_map(params![target, 6i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            incoming_plan.contains("idx_relationships_target"),
+            "one-hop incoming must seek target index: {incoming_plan}"
+        );
+        assert!(
+            !incoming_plan.contains("SCAN r") && !incoming_plan.contains("TEMP B-TREE"),
+            "one-hop incoming must not scan/sort all edges: {incoming_plan}"
+        );
+        let origin_plan: String = s
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {RELATIONSHIP_ONE_HOP_OUTGOING_ORIGIN_SQL}"
+            ))
+            .unwrap()
+            .query_map(params![source, "A", 6i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            origin_plan.contains("idx_relationships_")
+                && !origin_plan.contains("SCAN r")
+                && !origin_plan.contains("TEMP B-TREE"),
+            "origin-filtered one-hop must stay index-bounded: {origin_plan}"
+        );
     }
 }

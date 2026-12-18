@@ -11,7 +11,10 @@ use scip::types::{
 use xref_index::pipeline::{build_index, import_scip, IndexOptions, ScipImportOptions};
 use xref_index::retention::diagnostic_plan;
 use xref_index::search::Searcher;
-use xref_index::store::{FileInsert, ScipRelationshipRow, Store};
+use xref_index::store::{
+    FileInsert, RelationshipDirection, RelationshipQueryError, ScipRelationshipRow, Store,
+    DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
+};
 
 const FIXTURE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/scip-fixture-java");
 const JAVA_ORIGIN_A: &str = "scip-java@0.14.2+jdk21.0.13";
@@ -2501,4 +2504,330 @@ fn canonicalization_metadata_conflict_fails_closed_and_materializes_origin() {
     assert!(err.contains("1 affected edge(s)"), "{err}");
     assert!(err.contains("origin=\"X\""), "{err}");
     assert!(err.contains("endpoint_metadata_conflict"), "{err}");
+}
+
+#[test]
+fn one_hop_relationship_query_is_pinned_bounded_and_tracks_origin_replace() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("demo.c"), "int g; int x; int y;\n").unwrap();
+    fs::write(root.path().join("other.c"), "int h; int z;\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let scip_path = root.path().join("locals.scip");
+    fs::write(&scip_path, local_scopres_scip_index(root.path(), false)).unwrap();
+    let import = |origin: &str| {
+        import_scip(&ScipImportOptions {
+            index_dir: idx.path().to_path_buf(),
+            scip_path: scip_path.clone(),
+            origin: origin.into(),
+            strict: false,
+            trusted: false,
+            source_manifest: None,
+        })
+        .unwrap()
+    };
+    let _report_a = import("A");
+    let report_b = import("B");
+    let old_generation = report_b.generation.clone();
+    let src_g = "cxx . demo.c/ g#";
+    let external = "cxx . external/ Missing#";
+
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let gen = s.snapshot_id().to_string();
+    assert_eq!(gen, old_generation);
+    let rows_a = s.store().scip_relationships(Some("A")).unwrap();
+    let rows_b = s.store().scip_relationships(Some("B")).unwrap();
+    let row_a_local0 = rows_a
+        .iter()
+        .find(|r| r.source_symbol == src_g && r.target_symbol == "local 0")
+        .unwrap();
+    let row_b_local0 = rows_b
+        .iter()
+        .find(|r| r.source_symbol == src_g && r.target_symbol == "local 0")
+        .unwrap();
+    let source_g_id = row_a_local0.source_symbol_id;
+    assert_eq!(source_g_id, row_b_local0.source_symbol_id);
+    assert_ne!(row_a_local0.target_symbol_id, row_b_local0.target_symbol_id);
+    let external_id = rows_a
+        .iter()
+        .find(|r| r.source_symbol == src_g && r.target_symbol == external)
+        .unwrap()
+        .target_symbol_id;
+
+    let out_a = s
+        .relationships_one_hop(
+            &gen,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            Some("A"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_a.snapshot_id, gen);
+    assert_eq!(out_a.symbol_id, source_g_id);
+    assert_eq!(out_a.direction, RelationshipDirection::Outgoing);
+    assert_eq!(out_a.origin.as_deref(), Some("A"));
+    assert_eq!(out_a.limit, DEFAULT_RELATIONSHIP_LIMIT);
+    assert!(!out_a.truncated);
+    assert_eq!(out_a.edges.len(), 4);
+    assert!(out_a
+        .edges
+        .windows(2)
+        .all(|pair| pair[0].relationship_id < pair[1].relationship_id));
+    for edge in &out_a.edges {
+        assert_eq!(edge.origin, "A");
+        assert_eq!(edge.source_symbol, src_g);
+        assert_eq!(edge.source_file.as_deref(), Some("demo.c"));
+        assert_eq!(edge.source_symbol_id, source_g_id);
+    }
+    let out_a_again = s
+        .relationships_one_hop(
+            &gen,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            Some("A"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_a, out_a_again, "stable order must be repeatable");
+
+    let out_b = s
+        .relationships_one_hop(
+            &gen,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            Some("B"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_b.edges.len(), 4);
+    assert!(out_b.edges.iter().all(|edge| edge.origin == "B"));
+    assert_ne!(
+        out_a
+            .edges
+            .iter()
+            .find(|edge| edge.target_symbol == "local 0")
+            .unwrap()
+            .target_symbol_id,
+        out_b
+            .edges
+            .iter()
+            .find(|edge| edge.target_symbol == "local 0")
+            .unwrap()
+            .target_symbol_id
+    );
+    let out_all = s
+        .relationships_one_hop(
+            &gen,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_all.edges.len(), 8);
+    assert!(out_all.edges.iter().any(|edge| edge.origin == "A"));
+    assert!(out_all.edges.iter().any(|edge| edge.origin == "B"));
+    assert_eq!(
+        out_all
+            .edges
+            .iter()
+            .filter(|edge| edge.origin == "A")
+            .cloned()
+            .collect::<Vec<_>>(),
+        out_a.edges
+    );
+    assert_eq!(
+        out_all
+            .edges
+            .iter()
+            .filter(|edge| edge.origin == "B")
+            .cloned()
+            .collect::<Vec<_>>(),
+        out_b.edges
+    );
+
+    let in_a = s
+        .relationships_one_hop(
+            &gen,
+            row_a_local0.target_symbol_id,
+            RelationshipDirection::Incoming,
+            Some("A"),
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(in_a.edges.len(), 1);
+    assert!(!in_a.truncated);
+    assert_eq!(in_a.edges[0].source_symbol_id, source_g_id);
+    assert_eq!(in_a.edges[0].origin, "A");
+    assert_eq!(in_a.edges[0].source_file.as_deref(), Some("demo.c"));
+    assert!(in_a.edges[0].is_type_definition);
+    assert!(!in_a.edges[0].is_reference);
+    assert!(!in_a.edges[0].is_implementation);
+    assert!(!in_a.edges[0].is_definition);
+    let in_b_wrong_origin = s
+        .relationships_one_hop(
+            &gen,
+            row_b_local0.target_symbol_id,
+            RelationshipDirection::Incoming,
+            Some("A"),
+            None,
+        )
+        .unwrap();
+    assert!(in_b_wrong_origin.edges.is_empty());
+    assert!(!in_b_wrong_origin.truncated);
+
+    let in_external = s
+        .relationships_one_hop(
+            &gen,
+            external_id,
+            RelationshipDirection::Incoming,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(in_external.edges.len(), 2);
+    assert!(in_external
+        .edges
+        .iter()
+        .all(|edge| edge.source_file.as_deref() == Some("demo.c")));
+    assert!(in_external.edges.iter().all(|edge| edge.is_reference));
+    assert!(in_external.edges.iter().all(|edge| !edge.is_implementation));
+    assert!(in_external
+        .edges
+        .iter()
+        .all(|edge| !edge.is_type_definition));
+    assert!(in_external.edges.iter().all(|edge| !edge.is_definition));
+
+    let limited = s
+        .relationships_one_hop(
+            &gen,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            Some("A"),
+            Some(2),
+        )
+        .unwrap();
+    assert_eq!(limited.limit, 2);
+    assert_eq!(limited.edges.len(), 2);
+    assert!(limited.truncated);
+    assert_eq!(limited.edges, out_a.edges[..2].to_vec());
+
+    let wrong_pin = s
+        .relationships_one_hop(
+            "gen-not-loaded",
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            None,
+            None,
+        )
+        .unwrap_err();
+    match wrong_pin {
+        RelationshipQueryError::SnapshotMismatch { requested, loaded } => {
+            assert_eq!(requested, "gen-not-loaded");
+            assert_eq!(loaded, gen);
+        }
+        other => panic!("expected SnapshotMismatch, got {other:?}"),
+    }
+    assert!(matches!(
+        s.relationships_one_hop(
+            &gen,
+            i64::MAX / 2,
+            RelationshipDirection::Outgoing,
+            None,
+            None,
+        ),
+        Err(RelationshipQueryError::UnknownSymbol { symbol_id, .. }) if symbol_id == i64::MAX / 2
+    ));
+    for invalid in [0usize, MAX_RELATIONSHIP_LIMIT + 1] {
+        assert!(matches!(
+            s.relationships_one_hop(
+                &gen,
+                source_g_id,
+                RelationshipDirection::Outgoing,
+                None,
+                Some(invalid),
+            ),
+            Err(RelationshipQueryError::InvalidLimit { limit, max })
+                if limit == invalid && max == MAX_RELATIONSHIP_LIMIT
+        ));
+    }
+    drop(s);
+
+    fs::write(&scip_path, local_scopres_scip_index(root.path(), true)).unwrap();
+    let replaced = import("A");
+    assert_ne!(replaced.generation, old_generation);
+    let s = Searcher::open(root.path(), idx.path()).unwrap();
+    let new_gen = s.snapshot_id().to_string();
+    assert_eq!(new_gen, replaced.generation);
+    assert!(s
+        .relationships_one_hop(
+            &new_gen,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            Some("A"),
+            None,
+        )
+        .unwrap()
+        .edges
+        .is_empty());
+    let out_b_after = s
+        .relationships_one_hop(
+            &new_gen,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            Some("B"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_b_after.edges.len(), 4);
+    assert_eq!(out_b_after.edges, out_b.edges);
+    assert_eq!(
+        s.relationships_one_hop(
+            &new_gen,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            None,
+            None,
+        )
+        .unwrap()
+        .edges,
+        out_b.edges
+    );
+    drop(s);
+
+    let old = Searcher::open_generation(root.path(), idx.path(), &old_generation).unwrap();
+    let old_out_a = old
+        .relationships_one_hop(
+            &old_generation,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            Some("A"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(old_out_a.edges, out_a.edges);
+    assert_eq!(
+        old.relationships_one_hop(
+            &old_generation,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            Some("B"),
+            None,
+        )
+        .unwrap()
+        .edges,
+        out_b.edges
+    );
+    assert!(matches!(
+        old.relationships_one_hop(
+            &new_gen,
+            source_g_id,
+            RelationshipDirection::Outgoing,
+            None,
+            None,
+        ),
+        Err(RelationshipQueryError::SnapshotMismatch { requested, loaded })
+            if requested == new_gen && loaded == old_generation
+    ));
 }
