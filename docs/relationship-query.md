@@ -33,6 +33,13 @@ let page = searcher.relationships_one_hop(
 - 四个固定 SQL 形状（Incoming/Outgoing × origin 有无）都以
   `WHERE source_symbol_id=?` 或 `WHERE target_symbol_id=?` 从已有索引
   `idx_relationships_source` / `idx_relationships_target` 出发。
+- 显式 origin 的两个形状使用复合索引
+  `idx_relationships_source_origin(source_symbol_id, origin, id)` 与
+  `idx_relationships_target_origin(target_symbol_id, origin, id)`，在查询层
+  同时 seek endpoint 与 origin 并直接按 `id` 顺序取 `LIMIT limit+1`；不会
+  先扫描 endpoint 的全部 origin 扇出再逐行过滤。索引只新增在新建快照的
+  `SCHEMA` 中，`INDEX_FORMAT` 仍为 22；既有 format-22 快照没有这两个索引时
+  查询仍保持原语义与顺序（按原索引执行；如需该有界执行计划需重建索引）。
 - SQL 直接带 `LIMIT ?` 只取 `limit + 1` 行：多出的第 1 行仅用于设置
   `truncated=true` 并丢弃；不会先用无界查询取出全部边再截断。
 - 稳定顺序按不可变 snapshot 内的 `symbol_relationships.id` 升序；同一代重复
@@ -40,7 +47,15 @@ let page = searcher.relationships_one_hop(
 - 单测 `store::tests::one_hop_relationship_query_is_sql_limited_indexed_and_ordered`
   插入 120 条边验证 `limit=5` 只返回 5 条 + `truncated=true`，并断言
   `EXPLAIN QUERY PLAN` 使用 `idx_relationships_source`/`idx_relationships_target`
-  且没有 `SCAN r` 或 `TEMP B-TREE`。
+  （显式 origin 分别使用 `idx_relationships_source_origin`/
+  `idx_relationships_target_origin`）且没有 `SCAN r` 或 `TEMP B-TREE`。
+- 扇出放大对照 `store::tests::one_hop_origin_filter_work_is_bounded_under_endpoint_fanout`
+  在同一 endpoint 上分别插入 100 与 100,000 条 origin A 边、末尾放 1 条
+  origin B 边，用 `StatementStatus::VmStep` 直接统计 SQLite VM 指令：两方向
+  origin B `LIMIT 6` 查询均返回 1 条且 VM 步骤在 100 与 100,000 扇出下都为
+  **36**；不存在 origin 返回 0 条且都为 **15**（不随扇出增长；旧逐行过滤
+  计划在 100,000 扇出下会达到数十万步）。这是 SQLite 查询工作量上界证明，
+  不是生产延迟测量。
 
 ## 返回值（只含已有证据）
 
@@ -79,4 +94,5 @@ cargo test -p xref-index --test scip_relationships one_hop_relationship_query --
   返回 typed `SnapshotMismatch`。
 
 限制：仅 library 单跳查询；不提供多跳/图 API/HTTP/UI/MCP/refs；不改变
-`symbol_relationships` schema/indexes/migration；未做真实大语料查询延迟基准。
+`symbol_relationships` 表/格式（format 22 不变，仅新增两个查询复合索引）；
+未做真实大语料查询延迟基准。

@@ -350,6 +350,13 @@ CREATE TABLE IF NOT EXISTS symbol_relationships (
 CREATE INDEX IF NOT EXISTS idx_relationships_origin ON symbol_relationships(origin);
 CREATE INDEX IF NOT EXISTS idx_relationships_source ON symbol_relationships(source_symbol_id);
 CREATE INDEX IF NOT EXISTS idx_relationships_target ON symbol_relationships(target_symbol_id);
+-- Explicit-origin one-hop queries seek both endpoint and origin and preserve
+-- row-id order directly in the index, so LIMIT bounds the scanned rows rather
+-- than filtering an unbounded endpoint fan-out.
+CREATE INDEX IF NOT EXISTS idx_relationships_source_origin
+  ON symbol_relationships(source_symbol_id, origin, id);
+CREATE INDEX IF NOT EXISTS idx_relationships_target_origin
+  ON symbol_relationships(target_symbol_id, origin, id);
 "#;
 
 /// Bounded sample limit used in relationship canonicalization/inheritance
@@ -10128,10 +10135,135 @@ mod tests {
             .unwrap()
             .join("\n");
         assert!(
-            origin_plan.contains("idx_relationships_")
+            origin_plan.contains("idx_relationships_source_origin")
                 && !origin_plan.contains("SCAN r")
                 && !origin_plan.contains("TEMP B-TREE"),
-            "origin-filtered one-hop must stay index-bounded: {origin_plan}"
+            "origin-filtered one-hop outgoing must seek the composite index: {origin_plan}"
         );
+        let incoming_origin_plan: String = s
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {RELATIONSHIP_ONE_HOP_INCOMING_ORIGIN_SQL}"
+            ))
+            .unwrap()
+            .query_map(params![target, "A", 6i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            incoming_origin_plan.contains("idx_relationships_target_origin")
+                && !incoming_origin_plan.contains("SCAN r")
+                && !incoming_origin_plan.contains("TEMP B-TREE"),
+            "origin-filtered one-hop incoming must seek the composite index: {incoming_origin_plan}"
+        );
+    }
+
+    #[test]
+    fn one_hop_origin_filter_work_is_bounded_under_endpoint_fanout() {
+        let (_d, mut s) = tmp_store();
+        let fid = add_file(&mut s, "a.c");
+        let source = add_symbol(&mut s, "c::source", "source", "function");
+        let target = add_symbol(&mut s, "c::target", "target", "function");
+        fn insert_fanout(
+            conn: &Connection,
+            origin: &str,
+            source: i64,
+            target: i64,
+            fid: i64,
+            start: usize,
+            count: usize,
+        ) {
+            let mut stmt = conn
+                .prepare(
+                    "INSERT INTO symbol_relationships(
+                        origin, source_symbol_id, target_symbol_id,
+                        source_raw_symbol, target_raw_symbol, source_file_id,
+                        is_reference, is_implementation, is_type_definition, is_definition
+                     ) VALUES(?1, ?2, ?3, 'source', ?4, ?5, 0, 0, 0, 0)",
+                )
+                .unwrap();
+            for index in start..start + count {
+                stmt.execute(params![
+                    origin,
+                    source,
+                    target,
+                    format!("target_{index:06}"),
+                    fid
+                ])
+                .unwrap();
+            }
+        }
+        fn vm_steps(
+            conn: &Connection,
+            sql: &str,
+            symbol_id: i64,
+            origin: &str,
+            limit: i64,
+        ) -> (usize, i32) {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let rows = stmt
+                .query_map(params![symbol_id, origin, limit], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+            (rows.len(), steps)
+        }
+
+        s.conn.execute_batch("BEGIN").unwrap();
+        insert_fanout(&s.conn, "A", source, target, fid, 0, 100);
+        s.conn
+            .execute(
+                "INSERT INTO symbol_relationships(
+                    origin, source_symbol_id, target_symbol_id,
+                    source_raw_symbol, target_raw_symbol, source_file_id,
+                    is_reference, is_implementation, is_type_definition, is_definition
+                 ) VALUES('B', ?1, ?2, 'source', 'target_B', ?3, 0, 0, 0, 0)",
+                params![source, target, fid],
+            )
+            .unwrap();
+        s.conn.execute_batch("COMMIT").unwrap();
+
+        let measure = |label: &str| {
+            let mut result = Vec::new();
+            for (direction, sql, symbol_id) in [
+                ("outgoing", RELATIONSHIP_ONE_HOP_OUTGOING_ORIGIN_SQL, source),
+                ("incoming", RELATIONSHIP_ONE_HOP_INCOMING_ORIGIN_SQL, target),
+            ] {
+                let (rows, steps) = vm_steps(&s.conn, sql, symbol_id, "B", 6);
+                assert_eq!(rows, 1, "{label} {direction} origin B row");
+                let (missing_rows, missing_steps) =
+                    vm_steps(&s.conn, sql, symbol_id, "missing-origin", 6);
+                assert_eq!(missing_rows, 0, "{label} {direction} missing origin");
+                result.push((direction, steps, missing_steps));
+            }
+            result
+        };
+
+        let small = measure("fanout=100");
+        s.conn.execute_batch("BEGIN").unwrap();
+        insert_fanout(&s.conn, "A", source, target, fid, 100, 99_900);
+        s.conn.execute_batch("COMMIT").unwrap();
+        let large = measure("fanout=100000");
+
+        for ((direction, small_steps, small_missing), (_, large_steps, large_missing)) in
+            small.iter().zip(large.iter())
+        {
+            let (small_steps, small_missing, large_steps, large_missing) =
+                (*small_steps, *small_missing, *large_steps, *large_missing);
+            assert!(
+                large_steps <= small_steps + 100 && large_steps < 2_000,
+                "{direction} origin B VM steps must not grow with endpoint fan-out: \
+                 small={small_steps}, large={large_steps}"
+            );
+            assert!(
+                large_missing <= small_missing + 100 && large_missing < 2_000,
+                "{direction} missing origin VM steps must not grow with endpoint fan-out: \
+                 small={small_missing}, large={large_missing}"
+            );
+        }
     }
 }
