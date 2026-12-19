@@ -84,9 +84,10 @@
   升序（Rust `String` 顺序，即 UTF-8 字节字典序；路径唯一）取前 `limit` 个。
   它是**字节前缀**而非路径段边界：`a` 也会匹配 `ab`，`project/src` 也会匹配
   `project/src2/other.c`；`prefix` 恰好等于某文件路径时也包含共享该字节前缀
-  的更长路径。相似前缀不匹配（`ab` 不会被 `a` 匹配）、大小写精确
-  （`Project` 不匹配 `project/`）、Unicode 原样按字节比较；不同目录的重复
-  basename 是不同完整路径，各自按完整路径排序出现。
+  的更长路径。与 `/api/v1/tree` 直接孩子查询（按目录段对齐）不同，这里按
+  完整路径字节前缀匹配；大小写精确（`Project` 不匹配 `project/`）、Unicode
+  原样按字节比较；不同目录的重复 basename 是不同完整路径，各自按完整路径
+  排序出现。
 - 明确未覆盖：本切片不提供 basename-only 查询（`dup.c`、`文件.c` 不会匹配
   `a/dup.c`，返回空）、substring/suffix 查询（`src/dup.c`、`deep/z.c` 不
   匹配）、按路径段/目录递归的 tree 查询、symbol 搜索、fuzzy/autocomplete/
