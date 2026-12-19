@@ -150,6 +150,9 @@ impl ContextWorkBudget {
 
 enum SourceReadError {
     Point(PointXrefError),
+    /// One bounded refs item cannot be represented within the existing refs
+    /// item/page byte caps (an item-local error, not a batch budget).
+    TooLarge(String),
     WorkLimit(u64),
     DeadlineExceeded,
 }
@@ -394,7 +397,8 @@ pub struct AppState {
     cors_enabled: bool,
     static_dir: Option<PathBuf>,
     /// Fixed operator-authorized local repository root for the history API.
-    /// `None` falls back to the immutable generation manifest's `root`.
+    /// `None` falls back only to a non-empty `root` explicitly recorded in the
+    /// immutable generation manifest (never cwd or another inferred path).
     history_repo_root: Option<PathBuf>,
     readiness_cache: Mutex<Option<ReadinessCache>>,
 }
@@ -1176,6 +1180,7 @@ fn file_window_json(
 fn source_read_api_error(error: SourceReadError) -> ApiError {
     match error {
         SourceReadError::Point(error) => point_xref_api_error(error),
+        SourceReadError::TooLarge(message) => ApiError::too_large(message),
         SourceReadError::WorkLimit(_) => {
             ApiError::internal("context work budget used outside a context batch".into())
         }
@@ -1797,6 +1802,9 @@ pub fn point_xref_json(
     point_xref_json_budgeted(searcher, path, line, character, origin, None).map_err(|error| {
         match error {
             SourceReadError::Point(error) => error,
+            SourceReadError::TooLarge(message) => {
+                PointXrefError::Internal(anyhow::anyhow!(message))
+            }
             SourceReadError::WorkLimit(_) => PointXrefError::Internal(anyhow::anyhow!(
                 "context work budget used outside a context batch"
             )),
@@ -1971,6 +1979,15 @@ enum ContextItem {
         path: String,
         line: u32,
         character: u32,
+        #[serde(default)]
+        origin: Option<String>,
+    },
+    /// First page of refs for an existing symbol in the batch's pinned
+    /// snapshot. No offset/cursor: continuation stays on GET /api/v1/refs.
+    Refs {
+        symbol_id: i64,
+        #[serde(default)]
+        limit: Option<usize>,
         #[serde(default)]
         origin: Option<String>,
     },
@@ -2164,6 +2181,7 @@ fn v1_context_in_with_deadline(
     let mut skipped_items = 0usize;
     let mut file_ok = 0usize;
     let mut xref_ok = 0usize;
+    let mut refs_ok = 0usize;
     let mut work_budget = ContextWorkBudget::with_deadline(deadline);
     let mut used_items: usize = 0;
     let mut limit_hit = false;
@@ -2175,6 +2193,7 @@ fn v1_context_in_with_deadline(
         let kind = match item {
             ContextItem::File { .. } => "file",
             ContextItem::Xref { .. } => "xref",
+            ContextItem::Refs { .. } => "refs",
         };
         if limit_hit {
             skipped_items += 1;
@@ -2246,6 +2265,17 @@ fn v1_context_in_with_deadline(
                 origin.as_deref(),
                 Some(&mut work_budget),
             ),
+            ContextItem::Refs {
+                symbol_id,
+                limit,
+                origin,
+            } => context_refs_item_json(
+                searcher,
+                *symbol_id,
+                *limit,
+                origin.as_deref(),
+                &mut work_budget,
+            ),
         };
         match outcome {
             Ok(data) => {
@@ -2280,10 +2310,11 @@ fn v1_context_in_with_deadline(
                 }
                 used_items = used_items.saturating_add(item_size);
                 successful_items += 1;
-                if kind == "file" {
-                    file_ok += 1;
-                } else {
-                    xref_ok += 1;
+                match kind {
+                    "file" => file_ok += 1,
+                    "xref" => xref_ok += 1,
+                    "refs" => refs_ok += 1,
+                    _ => {}
                 }
                 results.push(item_value);
             }
@@ -2327,6 +2358,13 @@ fn v1_context_in_with_deadline(
                 failed_items += 1;
                 results.push(item_value);
             }
+            Err(SourceReadError::TooLarge(message)) => {
+                let error = ApiError::too_large(message);
+                let item_value = context_error_item(index, kind, &error);
+                used_items = used_items.saturating_add(json_size(&item_value));
+                failed_items += 1;
+                results.push(item_value);
+            }
         }
     }
 
@@ -2365,6 +2403,7 @@ fn v1_context_in_with_deadline(
             "skipped_items": skipped_items,
             "file_items_ok": file_ok,
             "xref_items_ok": xref_ok,
+            "refs_items_ok": refs_ok,
             "file_bytes_read": work_budget.used,
             "budget": {
                 "items": MAX_CONTEXT_ITEMS,
@@ -2580,74 +2619,31 @@ fn decode_refs_cursor(raw: &str) -> Result<RefsCursorPayload, ApiError> {
     Ok(payload)
 }
 
-async fn v1_refs(
-    State(st): State<Shared>,
-    ApiQuery(p): ApiQuery<V1Refs>,
-) -> Result<Json<Value>, ApiError> {
-    run(&st, move |s| v1_refs_in(s, p)).await
-}
-
-fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
-    check_snapshot(searcher, p.snapshot_id.as_deref())?;
-    let limit = p.limit.unwrap_or(100).clamp(1, 1000);
-    if p.cursor.is_some() && p.offset.is_some() {
-        return Err(ApiError::bad_request(
-            "cursor and offset are mutually exclusive".to_string(),
-        ));
+/// Build the bounded one-page refs JSON shared by `GET /api/v1/refs` and the
+/// context `refs` item. `offset_for_next` is `Some(offset)` for offset/first
+/// page requests and `None` when a keyset cursor was supplied. When a context
+/// work budget is present, every actual source-file read used for UTF-16
+/// coordinate conversion goes through the same per-item cache and shared
+/// batch work/deadline budget as file/xref items.
+fn build_refs_page_json(
+    searcher: &Searcher,
+    symbol_id: i64,
+    origin: Option<&str>,
+    limit: usize,
+    page: &xref_index::store::RefsPage,
+    offset_for_next: Option<usize>,
+    mut work_budget: Option<&mut ContextWorkBudget>,
+) -> Result<Value, SourceReadError> {
+    if let Some(budget) = work_budget.as_deref() {
+        budget.check_deadline()?;
     }
-    let cursor = p.cursor.as_deref().map(decode_refs_cursor).transpose()?;
-    let offset = if cursor.is_some() {
-        0
-    } else {
-        paged_offset(p.offset)?
-    };
-    if let Some(c) = &cursor {
-        if c.snapshot_id != searcher.snapshot_id() {
-            return Err(ApiError::conflict(format!(
-                "cursor represents snapshot {} but loaded snapshot is {}",
-                c.snapshot_id,
-                searcher.snapshot_id()
-            )));
-        }
-        if c.symbol_id != p.symbol_id || c.origin != p.origin {
-            return Err(ApiError::bad_request(
-                "cursor does not belong to this symbol/origin query".to_string(),
-            ));
-        }
-    }
-    if !searcher.store().symbol_exists(p.symbol_id)? {
-        return Err(ApiError::not_found(format!(
-            "symbol {} does not exist in this snapshot",
-            p.symbol_id
-        )));
-    }
-    // Bounded in SQL: read limit+1 rows to know whether more remain.
-    let page = if let Some(c) = &cursor {
-        searcher.store().refs_for_symbol_page_after(
-            p.symbol_id,
-            limit + 1,
-            p.origin.as_deref(),
-            &xref_index::store::RefOccurrenceCursor {
-                path: c.path.clone(),
-                start_byte: c.start_byte,
-                end_byte: c.end_byte,
-            },
-        )?
-    } else {
-        searcher.store().refs_for_symbol_page_with_origin(
-            p.symbol_id,
-            limit + 1,
-            offset,
-            p.origin.as_deref(),
-        )?
-    };
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut references: Vec<Value> = Vec::new();
     let mut response_bytes = 0usize;
     let mut byte_budget_hit = false;
     let mut item_budget_hit = false;
     for r in page.locations.iter().take(limit) {
-        let text = file_text(searcher, &mut cache, &r.path)?;
+        let text = file_text_budgeted(searcher, &mut cache, &r.path, work_budget.as_deref_mut())?;
         let (sl, sc) = byte_to_utf16_position(text, r.start_byte as usize);
         let (el, ec) = byte_to_utf16_position(text, r.end_byte as usize);
         let mut value = json!({
@@ -2709,14 +2705,14 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
         }
         let size = json_size(&value);
         if size > MAX_REF_ITEM_BYTES {
-            return Err(ApiError::too_large(format!(
+            return Err(SourceReadError::TooLarge(format!(
                 "reference occurrence at {}:{}-{} cannot be represented within {} bytes; narrow the request or split the source",
                 r.path, r.start_byte, r.end_byte, MAX_REF_ITEM_BYTES
             )));
         }
         if response_bytes.saturating_add(size) > MAX_REFS_RESPONSE_BYTES {
             if references.is_empty() {
-                return Err(ApiError::too_large(format!(
+                return Err(SourceReadError::TooLarge(format!(
                     "one reference occurrence exceeds the {} byte page budget",
                     MAX_REFS_RESPONSE_BYTES
                 )));
@@ -2734,8 +2730,8 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
         json!(encode_refs_cursor(&RefsCursorPayload {
             v: 1,
             snapshot_id: searcher.snapshot_id().to_string(),
-            symbol_id: p.symbol_id,
-            origin: p.origin.clone(),
+            symbol_id,
+            origin: origin.map(str::to_string),
             path: last.path.clone(),
             start_byte: last.start_byte,
             end_byte: last.end_byte,
@@ -2747,15 +2743,14 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
         || byte_budget_hit
         || item_budget_hit
         || references.iter().any(|r| r["evidence_partial"] == true);
-    Ok(Json(json!({
+    Ok(json!({
         "snapshot_id": searcher.snapshot_id(),
-        "requested_symbol_id": p.symbol_id,
+        "requested_symbol_id": symbol_id,
         "references": references,
         "next_cursor": next_cursor,
-        "next_offset": if cursor.is_some() {
-            Value::Null
-        } else {
-            next_page(offset, references.len(), !complete)
+        "next_offset": match offset_for_next {
+            Some(offset) => next_page(offset, references.len(), !complete),
+            None => Value::Null,
         },
         "complete": complete,
         "evidence_budget_reached": evidence_budget_reached,
@@ -2779,7 +2774,114 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
             "target_rows": page.target_rows_scanned,
             "evidence_rows": page.evidence_tuples_scanned,
         },
-    })))
+    }))
+}
+
+/// Context `refs` item: first page only (no offset/cursor), same refs limit
+/// clamping and page limits as `/api/v1/refs`, but source-file reads for UTF-16
+/// coordinates are charged to the shared context work/deadline budget.
+fn context_refs_item_json(
+    searcher: &Searcher,
+    symbol_id: i64,
+    limit: Option<usize>,
+    origin: Option<&str>,
+    budget: &mut ContextWorkBudget,
+) -> Result<Value, SourceReadError> {
+    budget.check_deadline()?;
+    let limit = limit.unwrap_or(100).clamp(1, 1000);
+    let exists = searcher.store().symbol_exists(symbol_id)?;
+    if !exists {
+        return Err(SourceReadError::Point(PointXrefError::NotFound(format!(
+            "symbol {symbol_id} does not exist in this snapshot"
+        ))));
+    }
+    let page =
+        searcher
+            .store()
+            .refs_for_symbol_page_with_origin(symbol_id, limit + 1, 0, origin)?;
+    build_refs_page_json(
+        searcher,
+        symbol_id,
+        origin,
+        limit,
+        &page,
+        Some(0),
+        Some(budget),
+    )
+}
+
+async fn v1_refs(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1Refs>,
+) -> Result<Json<Value>, ApiError> {
+    run(&st, move |s| v1_refs_in(s, p)).await
+}
+
+fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    let limit = p.limit.unwrap_or(100).clamp(1, 1000);
+    if p.cursor.is_some() && p.offset.is_some() {
+        return Err(ApiError::bad_request(
+            "cursor and offset are mutually exclusive".to_string(),
+        ));
+    }
+    let cursor = p.cursor.as_deref().map(decode_refs_cursor).transpose()?;
+    let offset = if cursor.is_some() {
+        0
+    } else {
+        paged_offset(p.offset)?
+    };
+    if let Some(c) = &cursor {
+        if c.snapshot_id != searcher.snapshot_id() {
+            return Err(ApiError::conflict(format!(
+                "cursor represents snapshot {} but loaded snapshot is {}",
+                c.snapshot_id,
+                searcher.snapshot_id()
+            )));
+        }
+        if c.symbol_id != p.symbol_id || c.origin != p.origin {
+            return Err(ApiError::bad_request(
+                "cursor does not belong to this symbol/origin query".to_string(),
+            ));
+        }
+    }
+    if !searcher.store().symbol_exists(p.symbol_id)? {
+        return Err(ApiError::not_found(format!(
+            "symbol {} does not exist in this snapshot",
+            p.symbol_id
+        )));
+    }
+    // Bounded in SQL: read limit+1 rows to know whether more remain.
+    let page = if let Some(c) = &cursor {
+        searcher.store().refs_for_symbol_page_after(
+            p.symbol_id,
+            limit + 1,
+            p.origin.as_deref(),
+            &xref_index::store::RefOccurrenceCursor {
+                path: c.path.clone(),
+                start_byte: c.start_byte,
+                end_byte: c.end_byte,
+            },
+        )?
+    } else {
+        searcher.store().refs_for_symbol_page_with_origin(
+            p.symbol_id,
+            limit + 1,
+            offset,
+            p.origin.as_deref(),
+        )?
+    };
+    let response = build_refs_page_json(
+        searcher,
+        p.symbol_id,
+        p.origin.as_deref(),
+        limit,
+        &page,
+        if cursor.is_some() { None } else { Some(offset) },
+        None,
+    )
+    .map_err(source_read_api_error)?;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]

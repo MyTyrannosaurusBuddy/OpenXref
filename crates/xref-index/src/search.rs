@@ -646,7 +646,9 @@ impl Searcher {
         self.snapshot.source_revision.as_ref()
     }
 
-    /// Source root recorded in this generation's immutable manifest.
+    /// Source root explicitly recorded (non-empty `root`) in this
+    /// generation's immutable manifest. `None` when absent/empty; callers must
+    /// not infer cwd or another writable path.
     pub fn source_root(&self) -> Option<&Path> {
         self.snapshot.source_root.as_deref()
     }

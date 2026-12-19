@@ -296,8 +296,10 @@ snapshot_mismatch`。未知扩展参数按全局约定忽略，不能覆盖仓�
   返回 `409 snapshot_revision_unavailable`，不是空 200 历史。
 - 本地仓来源是服务端启动时固定的授权路径：`ServerOptions.root`（CLI
   `xref serve --root` 或启动时从所选 generation manifest 解析的 root）；
-  程序化构造未显式传 root 时仅回退到该 generation immutable manifest 的
-  `root`。HTTP 请求没有任何 `repo`/`root`/`commit` 参数可改变它。仓库必须是
+  程序化构造未显式传 root 时**仅当该 generation immutable manifest 明确
+  记录了非空 `root`** 才回退到该值，绝不从 cwd 或任何可写路径推断，缺失时
+  返回 `409 history_repository_unavailable`。HTTP 请求没有任何
+  `repo`/`root`/`commit` 参数可改变它。仓库必须是
   单个 Git worktree top-level 且非 partial/promisor clone；底层仍只调用只读
   Git plumbing、设置 `GIT_NO_LAZY_FETCH=1`、要求 Git >=2.45，不
   fetch/checkout/写对象库。
@@ -547,7 +549,8 @@ UI 契约：
 
 ## 6.1 `POST /api/v1/context`
 
-最小 bounded Agent context 批量读取（只组合既有 file window 与 point xref）。
+最小 bounded Agent context 批量读取（组合既有 file window、point xref 与
+pinned refs 第一页）。
 
 请求体（JSON，强制显式 `snapshot_id`；未知字段/未知 `kind` 返回 400）：
 
@@ -556,7 +559,8 @@ UI 契约：
   "snapshot_id": "gen-...",
   "items": [
     {"kind": "file", "path": "src/a.c", "start_line": 0, "end_line": 50},
-    {"kind": "xref", "path": "src/a.c", "line": 0, "character": 13, "origin": "l1"}
+    {"kind": "xref", "path": "src/a.c", "line": 0, "character": 13, "origin": "l1"},
+    {"kind": "refs", "symbol_id": 42, "limit": 100, "origin": "l1"}
   ]
 }
 ```
@@ -576,7 +580,32 @@ UI 契约：
 - 每个 item 复用单路由语义：`file` 与 `GET /api/v1/file` 同一窗口/行数上限
   （默认 2000、硬上限 5000、空末页/反向范围语义一致）；`xref` 与
   `GET /api/v1/xref` 共用 `point_xref_json`（0-based UTF-16、origin 过滤、
-  targets/ranges/evidence 一致）。没有提高单路由上限的批量参数。
+  targets/ranges/evidence 一致）；`refs`（#66）仅支持 pinned snapshot 中
+  已存在 symbol 的**第一页**，字段仅 `symbol_id`（必填）、可选 `limit`、
+  可选 `origin`，不接受 `offset`/`cursor`（含这些未知字段的 item 在请求解析
+  阶段 400，不读取任何 item；无 batch continuation）。其 `data` 与同
+  snapshot 的 `GET /api/v1/refs?symbol_id=...&limit=...&origin=...` 首屏响应
+  逐字段一致（含 `requested_symbol_id`/`references`/`next_cursor`/
+  `next_offset`/`complete`/`evidence_budget_reached`/`evidence_complete`/
+  `response_bytes`/`partial_reason`/`work`），复用 refs 的 limit 默认 100/
+  clamp 到 1..1000、每页 row/target-row/evidence 预算与 256 KiB 单项 / 2 MiB
+  页面字节上限。`refs` item 的 `data.complete=false`/`next_cursor` 是 refs
+  单页 partial，由调用方用 `GET /api/v1/refs` 继续翻页；不使 batch 顶层
+  `complete` 变 false（顶层 `complete` 只表示 batch 是否因累计预算而中止）。
+- **合并计账（refs 不绕开批次预算）**：`refs` item 为计算 UTF-16 坐标实际
+  读取的每个源文件（按 item 内路径缓存，命中不重复读取/计费）都进入与
+  `file`/`xref` 相同的 8 MiB `MAX_CONTEXT_WORK_FILE_BYTES` 批次实际源码读取
+  预算和 5 s batch deadline，计入 `work.file_bytes_read`；不同 `refs` item
+  各自重新读取并计费。若读取触发 work 预算，该 item 返回 typed
+  `batch_limit_exceeded`（`limit.kind="request_work_bytes"`，不含 `data`），
+  后续 item 按序短路；触发该 item 在失败前已实际读取的字节仍计入
+  `file_bytes_read`/`limit.used`。`refs` item 完整 `data`（含其 `work` 计数）
+  同样计入批次 2 MiB `MAX_CONTEXT_RESPONSE_BYTES` 累计输出字节；多个 refs
+  items 触发累计输出预算时该 item 返回 typed `batch_limit_exceeded`
+  （`limit.kind="response_bytes"`），后续 item 变为 typed `not processed`。
+  refs 单页自身的 row/target/evidence/byte 预算 partial 保留在成功 item 的
+  `data` 中；单个 refs item 本身超过 refs 单项/页面字节硬上限时作为独立
+  item error `response_too_large` 隔离，不伪装成空成功。
 - 响应 `items[]` 与输入顺序/长度一致：成功项为
   `{"index":0,"kind":"file","ok":true,"data":{...GET file/xref JSON...}}`；
   失败项为 `{"index":1,"kind":"file","ok":false,"error":{...}}`，
@@ -620,13 +649,23 @@ UI 契约：
   item 数超限外，200 partial 不再被最终检查改写成 `413`。
 - 顶层还包含 `schema_version=1`、`snapshot_id`、`response_bytes`、
   `work:{items_requested,items_processed,successful_items,failed_items,
-  skipped_items,file_items_ok,xref_items_ok,file_bytes_read,budget:{items,
-  request_bytes,response_bytes,work_file_bytes,deadline_ms}}`。
+  skipped_items,file_items_ok,xref_items_ok,refs_items_ok,file_bytes_read,budget:{items,
+  request_bytes,response_bytes,work_file_bytes,deadline_ms}}`；旧字段名称/
+  含义与 `schema_version=1` 保持不变，`refs_items_ok` 为新增计数（旧客户端可
+  忽略）。`context-item-error.schema.json` 闭集与既有 `limit.kind`
+  （`request_work_bytes`/`response_bytes`/`deadline`）不变。
   `/api/v1/capabilities` 暴露对应 limits（含 `context_body_read_timeout_ms`、
-  `context_batch_deadline_ms`）与 `features.context_batch=true`。
+  `context_batch_deadline_ms`）与 `features.context_batch=true`；refs 限额复用
+  `/api/v1/refs` 的 capabilities/文档口径。
 - 具名限制：请求体/item 数/Content-Type 是请求级 4xx（415/413/400）；累计
   output/work/deadline 是 200 内可机器识别的 `limit_status` + item typed error；
-  不包含 search、refs、graph 或 MCP。
+  包含 file/xref/refs 第一页，不包含 search、graph、refs continuation/MCP。
+- 测试：`crates/xref-server/tests/context_refs.rs` 4 项 HTTP fixture 用例覆盖
+  混合 file/xref/refs 顺序/独立错误/单路由逐字段对拍、跨 origin 与 limit
+  clamp、密集未定向 refs 行预算 partial 原样保留、多个 refs items 触发共享
+  8 MiB work 预算与 2 MiB output 预算（typed `batch_limit_exceeded` 与
+  skipped），以及首屏字段/未知 `cursor`/`offset` 400 与旧 top-level 字段兼容。
+  复现：`cargo test -p xref-server --test context_refs -- --nocapture`。
 - 部署可达性：当前公开 Tomcat proxy 只放行 GET 与 `POST /api/v1/search`，对
   `POST /api/v1/context` 有意返回 `405`；context batch 仅限 loopback/受信任
   调用方（MCP stdio 等直接访问 `127.0.0.1` 后端）。公开暴露需单独设计 proxy
