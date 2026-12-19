@@ -6,7 +6,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use xref_index::pipeline::{build_index, IndexOptions};
-use xref_index::search::{Searcher, TreeEntry, TreePageCursor};
+use xref_index::search::{
+    PathPrefixEntry, PathPrefixWork, Searcher, TreeEntry, TreePageCursor,
+    DEFAULT_PATH_PREFIX_LIMIT, MAX_PATH_PREFIX_LIMIT,
+};
 use xref_index::store::FileMeta;
 use xref_index::tree_index::PathDirectoryIndex;
 
@@ -627,4 +630,429 @@ fn small_directory_query_work_is_invariant_at_10k_and_100k_paths() {
         hundred.index.stats(),
         work_100k
     );
+}
+
+const PATH_PREFIX_TARGETS: &[&str] = &[
+    "Project/case.c",
+    "project/src/a.c",
+    "project/src/dup.c",
+    "project/src/sub/dup.c",
+    "project/src/sub/deep/z.c",
+    "project/src/中文.c",
+    "project/src/😀.c",
+    "project/src2/other.c",
+    "project/z.c",
+    "project/中文/dup.c",
+    "project/中文/文件.c",
+    "project/中文/文件二.c",
+];
+
+fn naive_prefix_oracle(
+    files: &HashMap<i64, FileMeta>,
+    prefix: &str,
+    limit: usize,
+) -> (Vec<PathPrefixEntry>, bool) {
+    let mut matches: Vec<&FileMeta> = files
+        .values()
+        .filter(|meta| !meta.path.is_empty() && meta.path.starts_with(prefix))
+        .collect();
+    matches.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
+    let truncated = matches.len() > limit;
+    let entries = matches
+        .into_iter()
+        .take(limit)
+        .map(|meta| PathPrefixEntry {
+            file_id: meta.id,
+            path: meta.path.clone(),
+            lang: meta.lang.clone(),
+            size: meta.size,
+            mtime: meta.mtime,
+        })
+        .collect();
+    (entries, truncated)
+}
+
+fn prefix_test_meta(id: i64, path: String) -> FileMeta {
+    let mut meta = dummy_meta(id, path);
+    meta.lang = if id % 3 == 0 { "cpp" } else { "c" }.to_string();
+    meta.size = id as u64 * 11 + 7;
+    meta.mtime = 1_700_000_000 - id;
+    meta
+}
+
+fn assert_prefix_page_against_oracle(
+    files: &HashMap<i64, FileMeta>,
+    index: &PathDirectoryIndex,
+    prefix: &str,
+    limit: usize,
+    label: &str,
+) -> PathPrefixWork {
+    let (entries, truncated, work) = index.query_path_prefix(prefix, limit, files);
+    let (expected, expected_truncated) = naive_prefix_oracle(files, prefix, limit);
+    assert_eq!(entries, expected, "{label} prefix={prefix:?} limit={limit}");
+    assert_eq!(
+        truncated, expected_truncated,
+        "{label} truncated prefix={prefix:?} limit={limit}"
+    );
+    assert_eq!(work.algorithm, "sorted_path_prefix_binary_search");
+    assert_eq!(work.entries_returned, entries.len());
+    assert_eq!(
+        work.paths_accessed,
+        work.binary_search_probes + work.sequential_paths_checked
+    );
+    let max_probes = (usize::BITS - files.len().max(1).leading_zeros()) as usize;
+    assert!(
+        work.binary_search_probes <= max_probes,
+        "{label} probes exceed ceil(log2(N)): work={work:?} N={}",
+        files.len()
+    );
+    assert!(
+        work.sequential_paths_checked <= limit + 1,
+        "{label} sequential checks must be bounded by limit+1: work={work:?} limit={limit}"
+    );
+    assert!(
+        work.paths_accessed <= max_probes + limit + 1,
+        "{label} total access must be O(log N + limit): work={work:?} limit={limit}"
+    );
+    work
+}
+
+#[test]
+fn path_prefix_top_k_100k_matches_oracle_with_duplicates_unicode_and_bounded_work() {
+    #[derive(Debug)]
+    struct Built {
+        files: HashMap<i64, FileMeta>,
+        index: PathDirectoryIndex,
+        build_ms: f64,
+    }
+    fn build_corpus(total: usize) -> Built {
+        assert!(total > PATH_PREFIX_TARGETS.len() + 200);
+        let mut files = HashMap::new();
+        let mut id = 1i64;
+        for path in PATH_PREFIX_TARGETS {
+            files.insert(id, prefix_test_meta(id, (*path).to_string()));
+            id += 1;
+        }
+        let unrelated = total - PATH_PREFIX_TARGETS.len();
+        for index in 0..unrelated {
+            let dir = format!("unrelated/d{:03}", index / 1000);
+            let name = match index % 1000 {
+                0 => "dup.c".to_string(),
+                1 => "文件.c".to_string(),
+                _ => format!("f{index:06}.c"),
+            };
+            let path = format!("{dir}/{name}");
+            files.insert(id, prefix_test_meta(id, path));
+            id += 1;
+        }
+        assert_eq!(files.len(), total);
+        let started = Instant::now();
+        let index = PathDirectoryIndex::from_files(&files);
+        Built {
+            files,
+            index,
+            build_ms: started.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
+    let ten = build_corpus(10_000);
+    let hundred = build_corpus(100_000);
+    assert!(hundred.index.stats().estimated_heap_bytes > ten.index.stats().estimated_heap_bytes);
+    assert_eq!(hundred.index.stats().file_links, 100_000);
+
+    let prefixes = [
+        "",
+        "project/",
+        "project/src",
+        "project/src/",
+        "project/src2",
+        "project/中文",
+        "project/中文/",
+        "Project",
+        "unrelated/d009/",
+        "unrelated/d009/dup.c",
+        "nonexistent/",
+        "project/src/a.c",
+        "dup.c",
+        "src/dup.c",
+        "文件.c",
+        "project/中文/😀",
+    ];
+    let mut max_probes_100k = 0usize;
+    let mut max_accessed_100k = 0usize;
+    for prefix in prefixes {
+        for limit in [1usize, 7, 20, 100] {
+            assert!(
+                limit <= MAX_PATH_PREFIX_LIMIT,
+                "test limits must respect the hard cap"
+            );
+            let work_10k =
+                assert_prefix_page_against_oracle(&ten.files, &ten.index, prefix, limit, "10k");
+            let work_100k = assert_prefix_page_against_oracle(
+                &hundred.files,
+                &hundred.index,
+                prefix,
+                limit,
+                "100k",
+            );
+            assert_eq!(
+                work_100k.sequential_paths_checked, work_10k.sequential_paths_checked,
+                "sequential work depends only on prefix matches + lookahead, not unrelated paths: prefix={prefix:?} limit={limit}"
+            );
+            assert!(
+                work_100k.binary_search_probes <= work_10k.binary_search_probes + 4,
+                "10x unrelated paths must add only O(log N) probes: 10k={work_10k:?} 100k={work_100k:?}"
+            );
+            assert!(
+                work_100k.paths_accessed <= work_10k.paths_accessed + 4,
+                "10x unrelated paths must not cause linear access growth: 10k={work_10k:?} 100k={work_100k:?}"
+            );
+            max_probes_100k = max_probes_100k.max(work_100k.binary_search_probes);
+            max_accessed_100k = max_accessed_100k.max(work_100k.paths_accessed);
+        }
+    }
+
+    // Raw path-prefix semantics: similar names sharing a byte prefix match;
+    // case and Unicode bytes matter; basename-only/substring are not covered.
+    let (src_entries, _, _) = hundred
+        .index
+        .query_path_prefix("project/src", 100, &hundred.files);
+    assert!(src_entries
+        .iter()
+        .any(|entry| entry.path == "project/src2/other.c"));
+    let (upper_entries, _, _) = hundred
+        .index
+        .query_path_prefix("Project", 100, &hundred.files);
+    assert_eq!(
+        upper_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Project/case.c"]
+    );
+    let (unicode_entries, _, _) =
+        hundred
+            .index
+            .query_path_prefix("project/中文/", 100, &hundred.files);
+    let unicode_paths: Vec<&str> = unicode_entries
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(
+        unicode_paths,
+        vec![
+            "project/中文/dup.c",
+            "project/中文/文件.c",
+            "project/中文/文件二.c"
+        ]
+    );
+    for (prefix, label) in [
+        ("dup.c", "basename-only"),
+        ("文件.c", "unicode basename-only"),
+        ("src/dup.c", "substring path"),
+        ("deep/z.c", "suffix path"),
+    ] {
+        let (entries, truncated, work) =
+            hundred.index.query_path_prefix(prefix, 20, &hundred.files);
+        assert!(
+            entries.is_empty() && !truncated,
+            "{label} must not be covered by raw path-prefix query: prefix={prefix:?} entries={entries:?} work={work:?}"
+        );
+    }
+    eprintln!(
+        "path-prefix 100k diagnostic: 10k build_ms={:.3} 100k build_ms={:.3} max_probes={} max_paths_accessed={} target_prefix_truncated_limit_20={}",
+        ten.build_ms,
+        hundred.build_ms,
+        max_probes_100k,
+        max_accessed_100k,
+        hundred
+            .index
+            .query_path_prefix("project/中文/", 20, &hundred.files)
+            .1
+    );
+}
+
+#[test]
+fn path_prefix_top_k_incremental_rename_isolates_old_pinned_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a/old.c", "int old_fn(void) { return 1; }\n");
+    write(root.path(), "a/keep.c", "int keep_fn(void) { return 2; }\n");
+    write(root.path(), "a/dup.c", "int dup_a(void) { return 3; }\n");
+    write(root.path(), "b/dup.c", "int dup_b(void) { return 4; }\n");
+    write(
+        root.path(),
+        "中文/旧名.c",
+        "int unicode_old(void) { return 5; }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen_a = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let old = Searcher::open(root.path(), idx.path()).unwrap();
+
+    let assert_searcher_matches_oracle = |searcher: &Searcher,
+                                          prefix: &str,
+                                          limit: Option<usize>,
+                                          expected_limit: usize,
+                                          label: &str| {
+        let files: HashMap<i64, FileMeta> = searcher
+            .store()
+            .all_files()
+            .unwrap()
+            .into_iter()
+            .map(|meta| (meta.id, meta))
+            .collect();
+        let page = searcher
+            .file_path_prefix_top_k(prefix, limit)
+            .unwrap_or_else(|error| panic!("{label} prefix={prefix:?}: {error:#}"));
+        let (expected_entries, expected_truncated) =
+            naive_prefix_oracle(&files, prefix, expected_limit);
+        assert_eq!(page.prefix, prefix, "{label}");
+        assert_eq!(page.limit, expected_limit, "{label}");
+        assert_eq!(page.entries, expected_entries, "{label} prefix={prefix:?}");
+        assert_eq!(
+            page.truncated, expected_truncated,
+            "{label} truncated prefix={prefix:?}"
+        );
+        assert_eq!(page.work.entries_returned, page.entries.len());
+        assert_eq!(
+            page.work.paths_accessed,
+            page.work.binary_search_probes + page.work.sequential_paths_checked
+        );
+        page
+    };
+
+    for prefix in ["", "a/", "b/", "中文/", "a/old.c", "dup.c"] {
+        let page = assert_searcher_matches_oracle(&old, prefix, Some(10), 10, "old");
+        if prefix == "a/" {
+            assert_eq!(
+                page.entries
+                    .iter()
+                    .map(|entry| entry.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["a/dup.c", "a/keep.c", "a/old.c"]
+            );
+        }
+        if prefix == "中文/" {
+            assert_eq!(
+                page.entries
+                    .iter()
+                    .map(|entry| entry.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["中文/旧名.c"]
+            );
+        }
+    }
+    let default_page =
+        assert_searcher_matches_oracle(&old, "a/", None, DEFAULT_PATH_PREFIX_LIMIT, "default");
+    assert_eq!(default_page.entries.len(), 3);
+    let top1 = assert_searcher_matches_oracle(&old, "a/", Some(1), 1, "top1");
+    assert_eq!(
+        top1.entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c"]
+    );
+    assert!(top1.truncated);
+    assert!(old.file_path_prefix_top_k("a/", Some(0)).is_err());
+    assert!(old
+        .file_path_prefix_top_k("a/", Some(MAX_PATH_PREFIX_LIMIT + 1))
+        .is_err());
+    assert!(old
+        .file_path_prefix_top_k(&"x".repeat(4097), Some(10))
+        .is_err());
+
+    fs::rename(root.path().join("a/old.c"), root.path().join("a/new.c")).unwrap();
+    fs::rename(
+        root.path().join("中文/旧名.c"),
+        root.path().join("中文/新名.c"),
+    )
+    .unwrap();
+    let report = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(
+        !report.noop,
+        "rename must publish a real incremental change"
+    );
+    let gen_b = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(gen_a, gen_b);
+    let new = Searcher::open(root.path(), idx.path()).unwrap();
+
+    let new_a = assert_searcher_matches_oracle(&new, "a/", Some(10), 10, "new");
+    assert_eq!(
+        new_a
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c", "a/keep.c", "a/new.c"]
+    );
+    let new_unicode = assert_searcher_matches_oracle(&new, "中文/", Some(10), 10, "new unicode");
+    assert_eq!(
+        new_unicode
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["中文/新名.c"]
+    );
+    assert!(new
+        .file_path_prefix_top_k("a/old", Some(10))
+        .unwrap()
+        .entries
+        .is_empty());
+    assert!(new
+        .file_path_prefix_top_k("中文/旧", Some(10))
+        .unwrap()
+        .entries
+        .is_empty());
+
+    // Loaded A snapshot and its immutable sorted path index keep old names.
+    let old_a = assert_searcher_matches_oracle(&old, "a/", Some(10), 10, "old after rename");
+    assert_eq!(
+        old_a
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c", "a/keep.c", "a/old.c"]
+    );
+    assert_eq!(
+        old.file_path_prefix_top_k("中文/", Some(10))
+            .unwrap()
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["中文/旧名.c"]
+    );
+    assert!(old
+        .file_path_prefix_top_k("a/new", Some(10))
+        .unwrap()
+        .entries
+        .is_empty());
+
+    // Roll back CURRENT to A and reload: A/B prefix results stay isolated.
+    fs::write(idx.path().join("CURRENT"), &gen_a).unwrap();
+    let reloaded = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(
+        reloaded
+            .file_path_prefix_top_k("a/", Some(10))
+            .unwrap()
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c", "a/keep.c", "a/old.c"]
+    );
+    assert!(reloaded
+        .file_path_prefix_top_k("a/new", Some(10))
+        .unwrap()
+        .entries
+        .is_empty());
 }

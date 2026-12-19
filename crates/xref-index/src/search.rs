@@ -21,7 +21,8 @@ use crate::store::{
     DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
 };
 pub use crate::tree_index::{
-    DirectoryIndexStats, PathDirectoryIndex, TreeEntry, TreePageCursor, TreeQueryWork,
+    DirectoryIndexStats, PathDirectoryIndex, PathPrefixEntry, PathPrefixPage, PathPrefixWork,
+    TreeEntry, TreePageCursor, TreeQueryWork, DEFAULT_PATH_PREFIX_LIMIT, MAX_PATH_PREFIX_LIMIT,
 };
 
 /// Hard cap on matches considered per file (protects against pathological regexes).
@@ -1154,6 +1155,41 @@ impl Searcher {
     /// Build-time memory/count summary of the shared directory index.
     pub fn directory_index_stats(&self) -> DirectoryIndexStats {
         self.snapshot.tree_index.stats()
+    }
+
+    /// Bounded path-prefix Quick Open Top-K over the immutable path index.
+    ///
+    /// Matches normalized workspace file paths with a raw case-sensitive
+    /// prefix (no basename-only/substring/symbol/directory semantics), ranks
+    /// by path ascending, returns at most `limit` entries (default
+    /// [`DEFAULT_PATH_PREFIX_LIMIT`], hard cap [`MAX_PATH_PREFIX_LIMIT`]) and
+    /// reports bounded access work. A page is obtained without scanning or
+    /// sorting unrelated paths.
+    pub fn file_path_prefix_top_k(
+        &self,
+        prefix: &str,
+        limit: Option<usize>,
+    ) -> Result<PathPrefixPage> {
+        let limit = limit.unwrap_or(DEFAULT_PATH_PREFIX_LIMIT);
+        if !(1..=MAX_PATH_PREFIX_LIMIT).contains(&limit) {
+            anyhow::bail!(
+                "path prefix limit {limit} must be between 1 and {MAX_PATH_PREFIX_LIMIT}"
+            );
+        }
+        if prefix.len() > 4096 {
+            anyhow::bail!("path prefix exceeds 4096 bytes");
+        }
+        let (entries, truncated, work) =
+            self.snapshot
+                .tree_index
+                .query_path_prefix(prefix, limit, &self.snapshot.files);
+        Ok(PathPrefixPage {
+            prefix: prefix.to_string(),
+            limit,
+            entries,
+            truncated,
+            work,
+        })
     }
 }
 

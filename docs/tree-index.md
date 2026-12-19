@@ -1,9 +1,10 @@
-# Tree 直接子项目录索引与大目录有界分页（#38）
+# Tree 直接子项目录索引、路径前缀 Top-K 与大目录有界分页（#38/#60）
 
-本文件包含已验收的 `PathDirectoryIndex` 直接孩子索引，以及后续“大目录的有界
-直接孩子分页”切片。旧 `/api/v1/tree` 请求（无 `limit`/`cursor`）响应与行为
-保持兼容；显式 opt-in 分页只支持 `depth=1`，不做递归分页、autocomplete、
-substring 或 UI 改造。更深 `depth` 仍支持且与旧实现逐项一致。
+本文件包含已验收的 `PathDirectoryIndex` 直接孩子索引、“大目录的有界直接孩子
+分页”切片，以及库内“规范化路径前缀 Quick Open 有界 Top-K”切片（#60）。
+旧 `/api/v1/tree` 请求（无 `limit`/`cursor`）响应与行为保持兼容；显式 opt-in
+分页只支持 `depth=1`，不做递归分页、autocomplete、substring 或 UI 改造。
+更深 `depth` 仍支持且与旧实现逐项一致。
 
 ## 实现
 
@@ -64,9 +65,83 @@ substring 或 UI 改造。更深 `depth` 仍支持且与旧实现逐项一致。
   与旧 snapshot pin 均 409 `snapshot_mismatch`、已加载 A 快照仍可用旧 cursor、
   B 分页读取新内容。
 
+## 路径前缀 Quick Open 有界 Top-K（#60）
+
+- 范围仅限库内查询：在既有不可变 `PathDirectoryIndex` 内增加一份按完整
+  规范化路径升序排列的 `path_order: Vec<i64>`（只含非空路径，id 仅作同路径
+  的确定性 tie-break），随每个不可变 snapshot 构建一次并放入共享
+  `Arc<SnapshotData>`；`PathPrefixWork` 是诊断计数，不修改 SQLite schema /
+  `INDEX_FORMAT` / 清单，不新增数据库、HTTP/API/CLI/UI、缓存或后台任务。
+- API：`PathDirectoryIndex::query_path_prefix(prefix, limit, files)` 与
+  `Searcher::file_path_prefix_top_k(prefix, limit)`；默认
+  `DEFAULT_PATH_PREFIX_LIMIT=20`，硬上限 `MAX_PATH_PREFIX_LIMIT=100`，
+  非法 limit（0 或 >100）或超过 4096 字节的 prefix 在 `Searcher` 层返回错误。
+  返回 `PathPrefixPage { prefix, limit, entries, truncated, work }`；
+  `entries` 含 `file_id/path/lang/size/mtime`；不提供分页 cursor/total count，
+  当且仅当至少还有一个匹配路径时 `truncated=true`（一次 lookahead）。
+- 匹配与排序语义：对规范化工作区完整文件路径做原始、大小写敏感的
+  `path.starts_with(prefix)` 前缀匹配（空 prefix 匹配全部路径），按完整路径
+  升序（Rust `String` 顺序，即 UTF-8 字节字典序；路径唯一）取前 `limit` 个。
+  它是**字节前缀**而非路径段边界：例如 `project/src` 也会匹配
+  `project/src2/other.c`；`prefix` 恰好等于某文件路径时也包含共享该字节前缀
+  的更长路径。相似前缀不匹配（`ab` 不会被 `a` 匹配）、大小写精确
+  （`Project` 不匹配 `project/`）、Unicode 原样按字节比较；不同目录的重复
+  basename 是不同完整路径，各自按完整路径排序出现。
+- 明确未覆盖：本切片不提供 basename-only 查询（`dup.c`、`文件.c` 不会匹配
+  `a/dup.c`，返回空）、substring/suffix 查询（`src/dup.c`、`deep/z.c` 不
+  匹配）、按路径段/目录递归的 tree 查询、symbol 搜索、fuzzy/autocomplete/
+  热度排序、HTTP/API/UI 暴露或新磁盘索引。调用方要搜索 basename/substring
+  需另开票设计，不能把本接口当 autocomplete 使用。
+- 访问量：`PathPrefixWork { algorithm="sorted_path_prefix_binary_search",
+  binary_search_probes, sequential_paths_checked, paths_accessed,
+  entries_returned }`。先用二分查找第一个 `path >= prefix` 的 lower bound
+  （最多 `ceil(log2 F)` 次路径访问，F 为 snapshot 文件数），随后顺序检查至多
+  `limit + 1` 条路径（当页条目 + 截断 lookahead/首个非匹配终止）。因此查询
+  访问量为 `O(log F + limit)`，不扫描或排序无关路径；`paths_accessed` 是路径
+  访问次数，不含字符串比较的字节成本或 `HashMap` 内部探测。索引构建期对
+  `path_order` 排序为 `O(F log F)` 一次，估算堆字节包含该 vector 容量。
+- 不可变代隔离：每次增量重建（含改名/删除）生成新 generation 的新 snapshot
+  和新的 `path_order`；已加载的旧 snapshot / retained generation 保留旧
+  `path_order` 与旧 `FileMeta`，不受新代改名影响；回滚 `CURRENT` 重新打开即
+  恢复旧代路径。测试同样覆盖了真实 `build_index` 增量改名及旧/新代隔离。
+
+### #60 测试与实测
+
+`crates/xref-index/tests/tree_index.rs` 共 9 项，其中新增 2 项覆盖本切片：
+
+- `path_prefix_top_k_100k_matches_oracle_with_duplicates_unicode_and_bounded_work`：
+  确定性合成 10,000 / 100,000 路径（含重复 basename `dup.c` / `文件.c`、
+  Unicode `中文/文件.c` / `😀`、大小写 `Project` 与 `project/`、相似前缀
+  `project/src` 与 `project/src2`、目标嵌套路径及约 10 万条无关目录路径），
+  对所有 16 个 prefix × `limit=1/7/20/100` 用**独立排序 oracle**（直接遍历
+  全量 `HashMap`，过滤 `starts_with` 后按完整路径排序取前 K，不调用索引）逐
+  字段核对 `entries`、`truncated` 与访问量上界。断言 10k vs 100k 同 prefix/
+  limit 的 `sequential_paths_checked` 完全相等，且 100k 的二分探测与总路径
+  访问量不超过 10k 的对应值 + 4（10 倍无关路径只多 O(log N)）；同时验证
+  `binary_search_probes <= ceil(log2 F)`、
+  `sequential_paths_checked <= limit+1`、
+  `paths_accessed == probes + sequential`。本地 debug 运行诊断：
+  `10k build_ms=87.539, 100k build_ms=1054.382, max_probes=17,
+  max_paths_accessed=118`（max_paths_accessed 来自 `limit=100` 的查询；build_ms
+  仅为本机 debug 单次观测，不是 release benchmark）。显式 spot check：
+  `project/src` 命中 `project/src2/other.c`，`Project` 只命中
+  `Project/case.c`，Unicode 前缀完整；basename-only `dup.c`/`文件.c` 与
+  substring/suffix `src/dup.c`/`deep/z.c` 均返回空且 `truncated=false`。
+- `path_prefix_top_k_incremental_rename_isolates_old_pinned_snapshot`：真实索引
+  `a/old.c → a/new.c`、`中文/旧名.c → 中文/新名.c` 增量重建发布新 generation；
+  新 Searcher 返回新路径，已加载旧 Searcher 与回滚 `CURRENT` 后重新打开仍返回
+  旧路径且看不到新路径；每个前缀/limit 都用 `store().all_files()` 上的独立
+  排序 oracle 对拍；覆盖默认 limit=20、limit=1 截断、0/101 与 4097 字节
+  prefix 的错误、basename-only 查询为空。
+
+可复现命令：
+`cargo test -p xref-index --test tree_index path_prefix_top_k -- --nocapture`。
+限制：100k 是合成内存路径索引测试，未做 1M/AOSP 或 release 延迟对比；只覆盖
+库内原始路径前缀，不覆盖 basename-only/substring/symbol/目录递归/HTTP/UI。
+
 ## 对拍与隔离测试
 
-`crates/xref-index/tests/tree_index.rs`（7 项，含分页 3 项）：
+`crates/xref-index/tests/tree_index.rs`（9 项，含 #60 新增 2 项、分页 3 项）：
 
 - `tree_matches_naive_scan_for_unicode_case_prefix_and_duplicates`：真实小样本
   index（Unicode 目录、大小写 `Case`、相似前缀 `a`/`ab`、重复 basename
@@ -125,8 +200,10 @@ HTTP 大语料服务；更深深度的访问量按请求子树增长（测试仅
 
 ## 限制
 
-- 只针对已有 tree 直接子项（含 opt-in depth=1 分页）；其他 API
-  （files/search/symbols/autocomplete）未改变，也未新增。
+- 只针对已有 tree 直接子项（含 opt-in depth=1 分页）与库内完整路径原始前缀
+  Top-K（#60）；其他 API（files/search/symbols/autocomplete）未改变，也未新增。
+  #60 不做 basename-only、substring、symbol、递归目录、fuzzy/autocomplete、
+  HTTP/UI 或新磁盘索引。
 - 不做递归分页、autocomplete、substring、UI 改造或 cursor 签名鉴权（cursor
   只绑定 snapshot/目录/边界并做结构校验，不是安全 token）；未引入 SQLite
   目录表，不改 on-disk format。

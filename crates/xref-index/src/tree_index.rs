@@ -45,6 +45,44 @@ pub struct DirectoryIndexStats {
     pub estimated_heap_bytes: usize,
 }
 
+/// Default and hard cap for bounded path-prefix Quick Open Top-K.
+pub const DEFAULT_PATH_PREFIX_LIMIT: usize = 20;
+pub const MAX_PATH_PREFIX_LIMIT: usize = 100;
+
+/// One file entry returned by bounded path-prefix Top-K. Ranking is exact
+/// normalized workspace path ascending (case-sensitive UTF-8/Unicode order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathPrefixEntry {
+    pub file_id: i64,
+    pub path: String,
+    pub lang: String,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PathPrefixWork {
+    pub algorithm: &'static str,
+    /// Path comparisons performed by the lower-bound binary search.
+    pub binary_search_probes: usize,
+    /// Candidate paths checked sequentially after the lower bound (at most
+    /// `limit + 1`; includes one lookahead solely to detect truncation).
+    pub sequential_paths_checked: usize,
+    /// Total path accesses: binary-search probes + sequential candidate checks.
+    pub paths_accessed: usize,
+    pub entries_returned: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathPrefixPage {
+    pub prefix: String,
+    pub limit: usize,
+    pub entries: Vec<PathPrefixEntry>,
+    /// True when at least one additional file path starts with `prefix`.
+    pub truncated: bool,
+    pub work: PathPrefixWork,
+}
+
 #[derive(Debug, Default)]
 struct DirChildren {
     /// Direct child directory segments, sorted and deduplicated.
@@ -57,6 +95,10 @@ struct DirChildren {
 pub struct PathDirectoryIndex {
     /// Key is the normalized directory path ("" is the workspace root).
     children: HashMap<String, DirChildren>,
+    /// All non-empty file ids sorted by full normalized path. This gives
+    /// path-prefix Top-K a binary-search lower bound plus a K+1 lookahead
+    /// without touching unrelated paths.
+    path_order: Vec<i64>,
     stats: DirectoryIndexStats,
 }
 
@@ -91,11 +133,24 @@ impl PathDirectoryIndex {
             }
         }
 
+        let mut path_order: Vec<i64> = files
+            .iter()
+            .filter(|(_, meta)| !meta.path.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        path_order.sort_by(|a, b| {
+            files
+                .get(a)
+                .map(|meta| meta.path.as_str())
+                .cmp(&files.get(b).map(|meta| meta.path.as_str()))
+                .then_with(|| a.cmp(b))
+        });
         let mut directory_nodes = 0usize;
         let mut child_dir_links = 0usize;
         let mut file_links = 0usize;
         let mut estimated_heap_bytes = children.capacity()
             * (std::mem::size_of::<String>() + std::mem::size_of::<DirChildren>() + 1);
+        estimated_heap_bytes += path_order.capacity() * std::mem::size_of::<i64>();
         for (key, node) in children.iter_mut() {
             node.dirs.sort();
             node.dirs.dedup();
@@ -117,6 +172,7 @@ impl PathDirectoryIndex {
         }
         Self {
             children,
+            path_order,
             stats: DirectoryIndexStats {
                 directory_nodes,
                 child_dir_links,
@@ -124,6 +180,72 @@ impl PathDirectoryIndex {
                 estimated_heap_bytes,
             },
         }
+    }
+
+    /// Bounded path-prefix Top-K over the immutable sorted path index.
+    ///
+    /// Matching is raw, case-sensitive `path.starts_with(prefix)` on
+    /// normalized workspace file paths (no basename-only, substring, symbol
+    /// or directory-recursion semantics). Ranking is path ascending
+    /// (byte/UTF-8 lexical order; paths are unique; id breaks ties). Work is
+    /// O(log F + limit): lower-bound binary search plus at most limit entries
+    /// and one truncation lookahead, independent of unrelated path count.
+    pub fn query_path_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+        files: &HashMap<i64, FileMeta>,
+    ) -> (Vec<PathPrefixEntry>, bool, PathPrefixWork) {
+        let limit = limit.max(1);
+        let mut work = PathPrefixWork {
+            algorithm: "sorted_path_prefix_binary_search",
+            ..Default::default()
+        };
+        // First sorted path >= prefix.
+        let mut lo = 0usize;
+        let mut hi = self.path_order.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            work.binary_search_probes += 1;
+            let path = files
+                .get(&self.path_order[mid])
+                .map(|meta| meta.path.as_str())
+                .unwrap_or("");
+            if path < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut entries = Vec::with_capacity(limit);
+        let mut truncated = false;
+        let mut index = lo;
+        while index < self.path_order.len() {
+            let id = self.path_order[index];
+            work.sequential_paths_checked += 1;
+            let Some(meta) = files.get(&id) else {
+                index += 1;
+                continue;
+            };
+            if !meta.path.starts_with(prefix) {
+                break;
+            }
+            if entries.len() == limit {
+                truncated = true;
+                break;
+            }
+            entries.push(PathPrefixEntry {
+                file_id: id,
+                path: meta.path.clone(),
+                lang: meta.lang.clone(),
+                size: meta.size,
+                mtime: meta.mtime,
+            });
+            index += 1;
+        }
+        work.paths_accessed = work.binary_search_probes + work.sequential_paths_checked;
+        work.entries_returned = entries.len();
+        (entries, truncated, work)
     }
 
     pub fn stats(&self) -> DirectoryIndexStats {
