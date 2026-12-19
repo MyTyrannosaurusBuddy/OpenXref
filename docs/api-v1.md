@@ -46,6 +46,9 @@
   未知文件/路径或未知 symbol 返回 `404 code=not_found`，不是空 `200`。
   `503` 表示 admission 队列超过 `OPENXREF_QUEUE_TIMEOUT_MS`（默认
   10000ms），带 `Retry-After: 1`；客户端应退避重试，而不是把 503 当成空结果。
+  `504 code=search_deadline_exceeded` 表示已开始执行的 HTTP 全文搜索在合作式
+  检查点超过 5 s 执行期限（`retryable=false`），与未开始排队的 `503 busy`
+  区分；错误码已加入 `error.schema.json`。
 - 未知的额外 query 参数为向前兼容而忽略；改变检索/身份语义的已知 filter
   仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
   是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
@@ -200,7 +203,7 @@ dry-run、自动 rollback）仍是后续工作。
 
 返回 version/limits/feature negotiation：
 `api_version`、`snapshot_id`、`index_format`、`build`、`endpoints[]`、
-`limits`（search/offset/file lines/file symbols/refs/relationships/file history/symbols/files/spans）、
+`limits`（search/search execution deadline/offset/file lines/file symbols/refs/relationships/file history/symbols/files/spans）、
 `features`（full text、definition/symbol/file search、refs、relationships、
 refs keyset cursor、include、workspace/snapshot catalog、file outline、
 file history）以及 `languages[]`。关系端点限额为
@@ -225,6 +228,28 @@ viewer 有可用 grammar（Kotlin 复用 Java fallback）。该字段是编译�
 ## 3. `GET /api/v1/search`
 
 请求：`q`、`limit`（服务端上限 200）、`offset`、`snapshot_id`。
+
+**执行期限（#56）**：该全文搜索路径从 worker 实际开始执行起有固定
+`DEFAULT_SEARCH_EXECUTION_DEADLINE_MS=5000` 合作式执行期限（与 admission
+队列等待的 `OPENXREF_QUEUE_TIMEOUT_MS` 分开；未进入 worker 的排队超时仍返回
+`503 busy`）。每个候选文件开始前和每次 regex match 迭代之间检查期限；期限
+耗尽时搜索在检查点停止并返回 typed `504 {"code":"search_deadline_exceeded",
+"retryable":false}`，不返回 partial hits，也不依靠外层响应 timeout 伪造终止。
+单个 regex 调用与候选 posting 求值本身不可抢占（会在下一个检查点停止）；仅
+HTTP 全文搜索接入该期限，CLI `xref search` 与其它 route 不变。`/api/v1/capabilities`
+的 `limits.search_execution_deadline_ms` 暴露该值；admission 复用既有
+`executions_started/finished/errored`、`active_jobs` 与 `queue_timeouts`
+计数证明 started worker 结束及未开始请求超时。测试：
+`crates/xref-index/src/search.rs` 单测 `search_checkpoint_deadline_stops_mid_scan_and_normal_search_is_unchanged`
+（确定性第 4 检查点停止于第 2 个文件、`candidate_files=5`、正常结果不变）；
+server 单测 `search_deadline_checkpoint_stops_worker_recovers_slot_and_preserves_normal_result`
+与 `search_queued_request_times_out_before_start_and_slot_recovers`（1 worker
+slot 恢复/轻请求成功，未开始排队请求 503 `busy` 且 `executions_started` 不增）；
+真实 HTTP `crates/xref-server/tests/search_deadline.rs` 覆盖 504 JSON +
+`active_jobs=0`/轻 file 请求/默认期限结果与 `full_search_json` 对拍。复现：
+`cargo test -p xref-index --lib search_checkpoint_deadline`、
+`cargo test -p xref-server --lib search_`、
+`cargo test -p xref-server --test search_deadline -- --nocapture`。
 
 `lang:typescript` 保持旧的语言族语义，同时匹配 `.ts` 和 `.tsx`；
 `lang:plain-ts` 只匹配 `.ts/.mts/.cts`，`lang:tsx` 只匹配 `.tsx`。其它语言

@@ -16,8 +16,8 @@ pub mod tree_index;
 pub use pipeline::{build_index, IndexOptions, IndexReport};
 pub use search::{
     byte_to_utf16_position, utf16_to_byte_col, AstCandidatePlan, AstPlanBudgetKind,
-    AstPlanDegradedReason, AstPlannerBudget, QueryError, SearchHit, SearchOutcome, Searcher,
-    DEFAULT_AST_PLANNER_BUDGET,
+    AstPlanDegradedReason, AstPlannerBudget, QueryError, SearchDeadlineExceeded, SearchHit,
+    SearchOutcome, Searcher, DEFAULT_AST_PLANNER_BUDGET,
 };
 pub use store::{
     RelationshipDirection, RelationshipEdge, RelationshipPage, RelationshipQueryError, Store,

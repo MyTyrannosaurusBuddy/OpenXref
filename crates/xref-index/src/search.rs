@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use memmap2::Mmap;
@@ -291,6 +292,18 @@ pub struct AstPlanDegradedReason {
     pub kind: AstPlanBudgetKind,
     pub limit: usize,
     pub used: usize,
+}
+
+/// Typed cooperative execution-deadline error for full-text search. Returned
+/// instead of a partial `SearchOutcome`; the worker stops at a file or match
+/// checkpoint (a single regex invocation is not preemptible).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "full-text search execution deadline exceeded after scanning {scanned_files} of {candidate_files} candidate files"
+)]
+pub struct SearchDeadlineExceeded {
+    pub scanned_files: usize,
+    pub candidate_files: usize,
 }
 
 impl std::fmt::Display for AstPlanDegradedReason {
@@ -674,6 +687,34 @@ impl Searcher {
 
     /// Execute a query, returning up to `limit` hits.
     pub fn search(&self, q: &Query, limit: usize) -> Result<SearchOutcome> {
+        self.search_with_deadline(q, limit, None)
+    }
+
+    /// Execute a query with an optional cooperative execution deadline.
+    /// Deadline checks occur before each candidate file and between regex
+    /// match iterations; a single regex invocation and candidate-posting
+    /// evaluation are not preemptible. On expiry this returns typed
+    /// [`SearchDeadlineExceeded`], never a partial outcome.
+    pub fn search_with_deadline(
+        &self,
+        q: &Query,
+        limit: usize,
+        deadline: Option<Instant>,
+    ) -> Result<SearchOutcome> {
+        self.search_with_checkpoint(q, limit, &mut || {
+            deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        })
+    }
+
+    /// Execute a query with a caller-supplied cooperative checkpoint predicate
+    /// (true means stop now). Used by `search_with_deadline` and deterministic
+    /// controlled-cancellation tests; returns typed [`SearchDeadlineExceeded`].
+    pub fn search_with_checkpoint(
+        &self,
+        q: &Query,
+        limit: usize,
+        check_deadline: &mut dyn FnMut() -> bool,
+    ) -> Result<SearchOutcome> {
         if q.symbols().next().is_some() {
             return Err(QueryError(
                 "sym: is not supported by full-text search; use the symbol endpoint".into(),
@@ -791,6 +832,13 @@ impl Searcher {
         let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
 
         'files: for id in ids {
+            if check_deadline() {
+                return Err(SearchDeadlineExceeded {
+                    scanned_files: scanned,
+                    candidate_files,
+                }
+                .into());
+            }
             let Some(meta) = self.snapshot.files.get(&id) else {
                 continue;
             };
@@ -837,6 +885,13 @@ impl Searcher {
             for re in &compiled {
                 let mut count = 0usize;
                 for m in re.find_iter(&text) {
+                    if check_deadline() {
+                        return Err(SearchDeadlineExceeded {
+                            scanned_files: scanned,
+                            candidate_files,
+                        }
+                        .into());
+                    }
                     // Probe one past the cap: only a real extra match marks
                     // this file as truncated.
                     if count >= PER_FILE_MATCH_CAP {
@@ -1545,6 +1600,68 @@ fn snippet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_checkpoint_deadline_stops_mid_scan_and_normal_search_is_unchanged() {
+        use crate::pipeline::{build_index, IndexOptions};
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        for index in 0..5 {
+            std::fs::write(
+                root.path().join(format!("f{index}.txt")),
+                format!("needle {index}\n"),
+            )
+            .unwrap();
+        }
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let query = xref_search::parse_query("needle");
+        let baseline: Vec<(String, u32, u32, String)> = searcher
+            .search(&query, 10)
+            .unwrap()
+            .hits
+            .iter()
+            .map(|h| (h.path.clone(), h.line, h.col, h.text.clone()))
+            .collect();
+        assert_eq!(baseline.len(), 5);
+
+        // Deterministic controlled checkpoint: stop on the 4th cooperative
+        // check, after file0 completed and while scanning file1's matches.
+        let mut checks = 0usize;
+        let error = searcher
+            .search_with_checkpoint(&query, 10, &mut || {
+                checks += 1;
+                checks == 4
+            })
+            .expect_err("checkpoint must stop search with a typed deadline error");
+        assert_eq!(checks, 4);
+        let stopped = error
+            .downcast_ref::<SearchDeadlineExceeded>()
+            .expect("typed SearchDeadlineExceeded");
+        assert_eq!(stopped.scanned_files, 2);
+        assert_eq!(stopped.candidate_files, 5);
+
+        // Real expired wall-clock deadline stops at the first checkpoint, and
+        // the normal non-deadline path returns the exact unchanged result.
+        let expired = Instant::now() - Duration::from_millis(1);
+        let error = searcher
+            .search_with_deadline(&query, 10, Some(expired))
+            .expect_err("expired deadline must stop at checkpoint");
+        let stopped = error
+            .downcast_ref::<SearchDeadlineExceeded>()
+            .expect("typed SearchDeadlineExceeded");
+        assert_eq!(stopped.scanned_files, 0);
+        let after: Vec<(String, u32, u32, String)> = searcher
+            .search(&query, 10)
+            .unwrap()
+            .hits
+            .iter()
+            .map(|h| (h.path.clone(), h.line, h.col, h.text.clone()))
+            .collect();
+        assert_eq!(after, baseline);
+    }
 
     #[test]
     fn snippet_centers_and_truncates() {

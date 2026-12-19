@@ -39,8 +39,8 @@ use xref_index::history::{
     MAX_COMMITS_SCANNED, MAX_HISTORY_LIMIT, MAX_OUTPUT_BYTES,
 };
 use xref_index::search::{
-    byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher, SearcherPool, TreeEntry,
-    TreePageCursor,
+    byte_to_utf16_position, utf16_to_byte_col, QueryError, SearchDeadlineExceeded, Searcher,
+    SearcherPool, TreeEntry, TreePageCursor,
 };
 use xref_index::store::{
     FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
@@ -74,6 +74,9 @@ const MAX_FILE_LINES: usize = 5_000;
 const DEFAULT_FILE_LINES: usize = 2_000;
 const MAX_SPANS: usize = 20_000;
 const MAX_TREE_DEPTH: usize = 3;
+/// Cooperative full-text search execution deadline (from worker start, not
+/// admission queue wait). Queue waiting remains governed by queue_timeout.
+const DEFAULT_SEARCH_EXECUTION_DEADLINE_MS: u64 = 5_000;
 /// Opt-in direct-children pagination limit for `/api/v1/tree` (`depth=1`).
 const MAX_TREE_PAGE_SIZE: usize = 500;
 /// Independent response-body budget. Store row/tuple budgets bound query
@@ -394,6 +397,9 @@ pub struct AppState {
     active_jobs: Arc<AtomicUsize>,
     admission: Arc<AdmissionMetrics>,
     queue_timeout: Duration,
+    /// Cooperative full-text search execution deadline, distinct from queue
+    /// waiting. Only `GET /api/v1/search` uses it in this slice.
+    search_deadline: Duration,
     cors_enabled: bool,
     static_dir: Option<PathBuf>,
     /// Fixed operator-authorized local repository root for the history API.
@@ -408,7 +414,25 @@ type Shared = Arc<AppState>;
 impl AppState {
     #[cfg(test)]
     fn with_timeout(pool: Arc<SearcherPool>, workers: usize, queue_timeout: Duration) -> Arc<Self> {
-        Self::with_options(pool, workers, Some(queue_timeout), false, None, None)
+        Self::with_options(pool, workers, Some(queue_timeout), false, None, None, None)
+    }
+
+    #[cfg(test)]
+    fn with_limits(
+        pool: Arc<SearcherPool>,
+        workers: usize,
+        queue_timeout: Duration,
+        search_deadline: Duration,
+    ) -> Arc<Self> {
+        Self::with_options(
+            pool,
+            workers,
+            Some(queue_timeout),
+            false,
+            None,
+            None,
+            Some(search_deadline),
+        )
     }
 
     fn with_options(
@@ -418,6 +442,7 @@ impl AppState {
         cors_enabled: bool,
         static_dir: Option<PathBuf>,
         history_repo_root: Option<PathBuf>,
+        search_deadline: Option<Duration>,
     ) -> Arc<Self> {
         let queue_timeout = queue_timeout.unwrap_or_else(|| {
             let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
@@ -435,6 +460,8 @@ impl AppState {
             active_jobs: Arc::new(AtomicUsize::new(0)),
             admission: Arc::new(AdmissionMetrics::default()),
             queue_timeout,
+            search_deadline: search_deadline
+                .unwrap_or_else(|| Duration::from_millis(DEFAULT_SEARCH_EXECUTION_DEADLINE_MS)),
             cors_enabled,
             static_dir,
             history_repo_root,
@@ -723,7 +750,7 @@ pub fn router_with_workers(
     workers: usize,
     cors_origins: Vec<String>,
 ) -> Router {
-    router_with_workers_and_history_root(pool, static_dir, workers, cors_origins, None)
+    router_with_workers_and_limits(pool, static_dir, workers, cors_origins, None, None)
 }
 
 /// Build the axum app with an explicit fixed local repository root authorized
@@ -735,6 +762,26 @@ pub fn router_with_workers_and_history_root(
     workers: usize,
     cors_origins: Vec<String>,
     history_repo_root: Option<PathBuf>,
+) -> Router {
+    router_with_workers_and_limits(
+        pool,
+        static_dir,
+        workers,
+        cors_origins,
+        history_repo_root,
+        None,
+    )
+}
+
+/// Build the axum app with explicit optional per-process limits. `None` keeps
+/// the defaults (`OPENXREF_QUEUE_TIMEOUT_MS` / 5 s search deadline).
+pub fn router_with_workers_and_limits(
+    pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    history_repo_root: Option<PathBuf>,
+    search_deadline: Option<Duration>,
 ) -> Router {
     let workers = effective_workers(workers, pool.workers());
     let valid_origins: Vec<axum::http::HeaderValue> = cors_origins
@@ -756,6 +803,7 @@ pub fn router_with_workers_and_history_root(
         !valid_origins.is_empty(),
         static_dir.clone(),
         history_repo_root,
+        search_deadline,
     );
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
@@ -814,12 +862,13 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
         None => SearcherPool::open(&opts.index_dir, workers)?,
     };
     let workers = effective_workers(workers, pool.workers());
-    let app = router_with_workers_and_history_root(
+    let app = router_with_workers_and_limits(
         pool,
         opts.static_dir.clone(),
         workers,
         opts.cors_origins.clone(),
         Some(opts.root.clone()),
+        None,
     );
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
@@ -924,7 +973,11 @@ async fn v1_search(
     State(st): State<Shared>,
     ApiQuery(p): ApiQuery<V1Search>,
 ) -> Result<Json<Value>, ApiError> {
-    run(&st, move |s| v1_search_in(s, p)).await
+    let search_deadline = st.search_deadline;
+    run(&st, move |s| {
+        v1_search_in_with_deadline(s, p, search_deadline)
+    })
+    .await
 }
 
 /// Shared text-search response used by HTTP and the structured CLI. `limit`
@@ -934,6 +987,19 @@ pub fn full_search_json(
     q: &str,
     limit: usize,
     offset: usize,
+) -> anyhow::Result<Value> {
+    full_search_json_with_deadline(searcher, q, limit, offset, None)
+}
+
+/// Full-text search response with an optional cooperative execution deadline.
+/// Deadline expiry returns typed `SearchDeadlineExceeded` mapped by the HTTP
+/// boundary to 504 `search_deadline_exceeded`; the CLI path passes `None`.
+pub fn full_search_json_with_deadline(
+    searcher: &Searcher,
+    q: &str,
+    limit: usize,
+    offset: usize,
+    deadline: Option<Instant>,
 ) -> anyhow::Result<Value> {
     if limit == 0 || limit > MAX_SEARCH_LIMIT {
         return Err(QueryError(format!("limit must be between 1 and {MAX_SEARCH_LIMIT}")).into());
@@ -949,10 +1015,17 @@ pub fn full_search_json(
         .and_then(|v| v.checked_add(1))
         .ok_or_else(|| QueryError("limit + offset overflows usize".into()))?;
     let query = parse_query(q);
-    let out = searcher.search(&query, want)?;
+    let out = searcher.search_with_deadline(&query, want, deadline)?;
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut hits = Vec::new();
     for h in out.hits.iter().skip(offset).take(limit) {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(SearchDeadlineExceeded {
+                scanned_files: out.scanned_files,
+                candidate_files: out.candidate_files,
+            }
+            .into());
+        }
         let text = file_text(searcher, &mut cache, &h.path)?;
         let (sl, sc) = byte_to_utf16_position(text, h.start_byte as usize);
         let (el, ec) = byte_to_utf16_position(text, h.end_byte as usize);
@@ -981,11 +1054,18 @@ pub fn full_search_json(
     }))
 }
 
-fn v1_search_in(searcher: &Searcher, p: V1Search) -> Result<Json<Value>, ApiError> {
+fn v1_search_in_with_deadline(
+    searcher: &Searcher,
+    p: V1Search,
+    search_deadline: Duration,
+) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
     let offset = paged_offset(p.offset)?;
-    Ok(Json(full_search_json(searcher, &p.q, limit, offset)?))
+    let deadline = Instant::now().checked_add(search_deadline);
+    Ok(Json(full_search_json_with_deadline(
+        searcher, &p.q, limit, offset, deadline,
+    )?))
 }
 
 #[derive(Deserialize)]
@@ -3019,6 +3099,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
         "limits": {
             "search_limit_max": MAX_SEARCH_LIMIT,
             "offset_max": MAX_OFFSET,
+            "search_execution_deadline_ms": DEFAULT_SEARCH_EXECUTION_DEADLINE_MS,
             "file_lines_max": MAX_FILE_LINES,
             "file_symbols_max": 2_000,
             "refs_limit_max": 1_000,
@@ -3580,6 +3661,13 @@ impl ApiError {
             message,
         }
     }
+    fn search_deadline_exceeded(message: String) -> Self {
+        Self {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            code: "search_deadline_exceeded",
+            message,
+        }
+    }
 }
 
 fn history_api_error(error: HistoryError) -> ApiError {
@@ -3620,6 +3708,9 @@ impl From<anyhow::Error> for ApiError {
         // Typed errors first: never guess the status from message text.
         if let Some(q) = e.downcast_ref::<QueryError>() {
             return ApiError::bad_request(q.0.clone());
+        }
+        if let Some(deadline) = e.downcast_ref::<SearchDeadlineExceeded>() {
+            return ApiError::search_deadline_exceeded(deadline.to_string());
         }
         if let Some(io) = e.downcast_ref::<std::io::Error>() {
             if io.kind() == std::io::ErrorKind::NotFound {
@@ -3978,6 +4069,226 @@ mod tests {
         assert_eq!(st.active_jobs.load(Ordering::Relaxed), 0);
     }
 
+    fn build_search_fixture() -> (tempfile::TempDir, tempfile::TempDir, String) {
+        use xref_index::pipeline::{build_index, IndexOptions};
+        use xref_index::search::SearcherPool;
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        for index in 0..5 {
+            std::fs::write(
+                root.path().join(format!("f{index}.c")),
+                format!("int needle_{index}(void) {{ return 0; }}\n"),
+            )
+            .unwrap();
+        }
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let pool = SearcherPool::open(idx.path(), 1).unwrap();
+        let snapshot = pool.snapshot_id().to_string();
+        (root, idx, snapshot)
+    }
+
+    #[tokio::test]
+    async fn search_deadline_checkpoint_stops_worker_recovers_slot_and_preserves_normal_result() {
+        use xref_index::search::{Searcher, SearcherPool};
+
+        let (root, idx, snapshot) = build_search_fixture();
+        let pool = SearcherPool::open(idx.path(), 1).unwrap();
+        let st = AppState::with_limits(pool, 1, Duration::from_secs(5), Duration::from_secs(5));
+
+        // Controlled slow fixture: deterministic checkpoint predicate stops
+        // the actual search worker after file0 completed and while scanning
+        // file1, without relying on wall-clock sleeps or outer cancellation.
+        let stopped = run(&st, move |s| {
+            let query = xref_search::parse_query("needle");
+            let mut checks = 0usize;
+            let error = s
+                .search_with_checkpoint(&query, 10, &mut || {
+                    checks += 1;
+                    checks == 4
+                })
+                .expect_err("checkpoint deadline must stop search");
+            assert_eq!(checks, 4);
+            let deadline = error
+                .downcast_ref::<SearchDeadlineExceeded>()
+                .expect("typed SearchDeadlineExceeded");
+            assert_eq!(deadline.scanned_files, 2);
+            assert_eq!(deadline.candidate_files, 5);
+            Err::<(), _>(ApiError::from(error))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(stopped.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(stopped.code, "search_deadline_exceeded");
+        assert!(stopped.message.contains("deadline exceeded"));
+
+        // Started worker ended cooperatively and released every slot/gauge.
+        let stats = st.admission_stats();
+        assert_eq!(stats.executions_started_total, 1);
+        assert_eq!(stats.executions_finished_total, 1);
+        assert_eq!(stats.executions_succeeded_total, 0);
+        assert_eq!(stats.executions_errored_total, 1);
+        assert_eq!(stats.executing_now, 0);
+        assert_eq!(stats.in_flight_now, 0);
+        assert_eq!(stats.available_permits, 1);
+        assert_eq!(st.active_jobs.load(Ordering::Relaxed), 0);
+
+        // The recovered worker slot serves a light request, then the actual
+        // HTTP search handler with an already-exhausted deadline maps typed.
+        let Json(light) = v1_file(
+            State(Arc::clone(&st)),
+            ApiQuery(V1File {
+                path: "f0.c".into(),
+                snapshot_id: Some(snapshot.clone()),
+                start_line: None,
+                end_line: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(light["lines"][0].as_str().unwrap().contains("needle_0"));
+        let handler_error = v1_search_in_with_deadline(
+            &Searcher::open(root.path(), idx.path()).unwrap(),
+            V1Search {
+                q: "needle".into(),
+                snapshot_id: Some(snapshot.clone()),
+                limit: None,
+                offset: None,
+            },
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(handler_error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(handler_error.code, "search_deadline_exceeded");
+
+        // A normal search with the default deadline returns the unchanged
+        // structured result.
+        let normal_pool = SearcherPool::open(idx.path(), 1).unwrap();
+        let normal = AppState::with_limits(
+            normal_pool,
+            1,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let Json(normal_response) = v1_search(
+            State(normal),
+            ApiQuery(V1Search {
+                q: "needle".into(),
+                snapshot_id: Some(snapshot),
+                limit: None,
+                offset: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let baseline = full_search_json(
+            &Searcher::open(root.path(), idx.path()).unwrap(),
+            "needle",
+            100,
+            0,
+        )
+        .unwrap();
+        assert_eq!(normal_response, baseline);
+        assert_eq!(normal_response["hits"].as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn search_queued_request_times_out_before_start_and_slot_recovers() {
+        use xref_index::search::SearcherPool;
+
+        let (_root, idx, snapshot) = build_search_fixture();
+        let pool = SearcherPool::open(idx.path(), 1).unwrap();
+        // Distinct queue deadline and execution deadline: this test proves
+        // the not-started search times out in admission without starting.
+        let st = AppState::with_limits(pool, 1, Duration::from_millis(150), Duration::from_secs(5));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move {
+                run(&st, move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+            }
+        });
+        entered_rx.await.expect("gate worker entered");
+        let queued = tokio::spawn({
+            let st = Arc::clone(&st);
+            let snapshot = snapshot.clone();
+            async move {
+                v1_search(
+                    State(st),
+                    ApiQuery(V1Search {
+                        q: "needle".into(),
+                        snapshot_id: Some(snapshot),
+                        limit: None,
+                        offset: None,
+                    }),
+                )
+                .await
+            }
+        });
+        let mut observed_waiting = false;
+        for _ in 0..500 {
+            if st.admission_stats().waiting_now == 1 {
+                observed_waiting = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            observed_waiting,
+            "search request must queue behind occupied worker"
+        );
+        let busy = queued.await.unwrap().unwrap_err();
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.code, "busy");
+        let stats = st.admission_stats();
+        assert_eq!(stats.queue_entries_total, 2);
+        assert_eq!(stats.queue_acquired_total, 1);
+        assert_eq!(stats.queue_timeouts_total, 1);
+        assert_eq!(stats.queue_cancelled_total, 0);
+        assert_eq!(stats.executions_started_total, 1);
+        assert_eq!(stats.executions_finished_total, 0);
+        assert_eq!(stats.executions_never_started_total, 0);
+        assert_eq!(stats.executing_now, 1);
+        assert_eq!(stats.waiting_now, 0);
+        release_tx.send(()).unwrap();
+        gate.await.unwrap().unwrap();
+        let stats = st.admission_stats();
+        assert_eq!(stats.executions_finished_total, 1);
+        assert_eq!(stats.executions_succeeded_total, 1);
+        assert_eq!(stats.executing_now, 0);
+        assert_eq!(stats.in_flight_now, 0);
+        assert_eq!(stats.available_permits, 1);
+        let Json(light) = v1_file(
+            State(Arc::clone(&st)),
+            ApiQuery(V1File {
+                path: "f0.c".into(),
+                snapshot_id: Some(snapshot.clone()),
+                start_line: None,
+                end_line: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(light["lines"][0].as_str().unwrap().contains("needle_0"));
+        let Json(search) = v1_search(
+            State(Arc::clone(&st)),
+            ApiQuery(V1Search {
+                q: "needle".into(),
+                snapshot_id: Some(snapshot),
+                limit: None,
+                offset: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(search["hits"].as_array().unwrap().len(), 5);
+    }
+
     fn test_state_with_static(
         idx: &Path,
         static_dir: Option<PathBuf>,
@@ -3990,6 +4301,7 @@ mod tests {
             Some(Duration::from_secs(5)),
             false,
             static_dir,
+            None,
             None,
         )
     }

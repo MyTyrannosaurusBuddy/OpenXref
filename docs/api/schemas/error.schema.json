@@ -13,6 +13,7 @@
         "bad_request",
         "not_found",
         "snapshot_mismatch",
+        "search_deadline_exceeded",
         "snapshot_revision_unavailable",
         "relationship_origin_index_missing",
         "history_repository_unavailable",
