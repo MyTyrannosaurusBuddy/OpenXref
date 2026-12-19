@@ -336,8 +336,16 @@ snapshot_mismatch`。未知扩展参数按全局约定忽略，不能覆盖仓�
   程序化构造未显式传 root 时**仅当该 generation immutable manifest 明确
   记录了非空 `root`** 才回退到该值，绝不从 cwd 或任何可写路径推断，缺失时
   返回 `409 history_repository_unavailable`。HTTP 请求没有任何
-  `repo`/`root`/`commit` 参数可改变它。仓库必须是
-  单个 Git worktree top-level 且非 partial/promisor clone；底层仍只调用只读
+  `repo`/`root`/`commit` 参数可改变它。
+  - **信任边界**：manifest 的 `root` 回退值继承索引目录/generation 文件的
+    信任边界；能改写索引目录或 manifest 的人可以把 history 仓库根改到别处。
+    因此索引目录与授权仓根必须同等保护，manifest 中的 `root` 不是独立签名
+    的可信配置。
+  - **启动校验**：`xref serve --root` 启动时只固定配置，不强制要求它当时是
+    Git 仓库、也不要求与 manifest `root` 一致；不匹配/非 Git/不可验证时在每次
+    history 查询按契约 fail closed（如 `409 history_repository_unavailable`/
+    `snapshot_revision_unavailable` 等），不是启动失败。仓库必须是
+    单个 Git worktree top-level 且非 partial/promisor clone；底层仍只调用只读
   Git plumbing、设置 `GIT_NO_LAZY_FETCH=1`、要求 Git >=2.45，不
   fetch/checkout/写对象库。
 
