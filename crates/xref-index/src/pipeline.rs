@@ -550,6 +550,11 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         }
     }
 
+    // Validate/load `.repo` mappings and supported local revision overrides
+    // before creating a staging generation: illegal overrides fail closed and
+    // leave CURRENT/old generations untouched.
+    let repo_workspace = crate::repo::load_workspace_projects(&root)?;
+    let projects = &repo_workspace.projects;
     let (gen_id, gen_dir) = create_generation_dir(&opts.out_dir)?;
 
     // 2. Capture each file exactly once into the immutable content pack.
@@ -557,7 +562,6 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     //    ignored when it lives inside the source root (e.g. `.xref`).
     let content_name = "content.bin";
     let ignore_prefix = output_ignore_prefix(&root, &opts.out_dir);
-    let projects = crate::repo::load_projects(&root)?;
     let mut mount_specs: Vec<(String, String, PathBuf, Option<String>)> = projects
         .iter()
         .map(|(mount, name)| {
@@ -592,7 +596,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         &opts.out_dir,
         &gen_id,
         parent.as_ref(),
-        &projects,
+        projects,
     )?;
     mark!("capture", t_capture);
     if inputs.is_empty() {
@@ -632,7 +636,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     let mut files_by_mount: HashMap<String, Vec<crate::source::CapturedSourceFile>> =
         HashMap::new();
     for input in &inputs {
-        if let Some((mount, _name)) = crate::repo::project_entry_for(&projects, &input.rel) {
+        if let Some((mount, _name)) = crate::repo::project_entry_for(projects, &input.rel) {
             let rel_in_mount = input
                 .rel
                 .strip_prefix(mount)
@@ -681,10 +685,22 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
             } else {
                 crate::source::build_source_revision(&mount_before[idx], &mount_after[idx], &files)
             };
+            let revision_override = repo_workspace
+                .revision_overrides
+                .get(project)
+                .map(|declared_revision| {
+                    serde_json::json!({
+                        "source": "local_manifest",
+                        "form": "extend_project",
+                        "declared_revision": declared_revision,
+                    })
+                })
+                .unwrap_or(serde_json::Value::Null);
             repositories.push(serde_json::json!({
                 "name": project,
                 "mount": mount,
                 "files": files_count,
+                "revision_override": revision_override,
                 "source_revision": provenance,
             }));
         }

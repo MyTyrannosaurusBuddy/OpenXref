@@ -125,7 +125,12 @@ does not change a loaded or retained generation's provenance. A later explicit
 in-place `xref index` publishes a new generation when the effective provenance
 changes even if captured bytes are identical (or when a legacy manifest lacks
 the block); identical bytes and provenance still no-op. Facts/parent content
-packs remain reusable across that provenance-only generation.
+packs remain reusable across that provenance-only generation. Per-mount
+`workspace_repositories.repositories[]` entries add an optional
+`revision_override` field (`null` or the supported local manifest declaration);
+old manifests without the field load and are reported as `null`, and HTTP
+`revision`/commit identity never uses it. Same-format additive field only; no
+`INDEX_FORMAT` change.
 
 ## Upgrade procedure
 

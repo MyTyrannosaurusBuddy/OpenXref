@@ -3199,6 +3199,7 @@ fn legacy_workspace_repositories(
                 "observed_head": null,
                 "dirty": null,
                 "reason": reason,
+                "revision_override": null,
                 "source_revision": unknown_source_revision(reason),
             })
         })
@@ -3240,6 +3241,26 @@ fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError
             "repository source_revision block is unsupported",
             "repository source_revision block is missing",
         );
+        let revision_override = match entry.get("revision_override") {
+            None | Some(Value::Null) => Value::Null,
+            Some(value)
+                if value.as_object().is_some_and(|object| object.len() == 3)
+                    && value.get("source").and_then(Value::as_str) == Some("local_manifest")
+                    && value.get("form").and_then(Value::as_str) == Some("extend_project")
+                    && value
+                        .get("declared_revision")
+                        .and_then(Value::as_str)
+                        .is_some_and(|revision| !revision.is_empty()) =>
+            {
+                value.clone()
+            }
+            Some(_) => {
+                return legacy_workspace_repositories(
+                    searcher,
+                    "generation manifest has an unsupported workspace_repositories revision_override block; rebuild to capture it",
+                );
+            }
+        };
         let status = source
             .get("status")
             .and_then(Value::as_str)
@@ -3261,6 +3282,7 @@ fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError
             "observed_head": source.get("observed_head").cloned().unwrap_or(Value::Null),
             "dirty": source.get("dirty").cloned().unwrap_or(Value::Null),
             "reason": source.get("reason").cloned().unwrap_or(Value::Null),
+            "revision_override": revision_override,
             "source_revision": source,
         }));
     }

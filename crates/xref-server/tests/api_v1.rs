@@ -672,6 +672,153 @@ async fn workspace_reports_two_mount_provenance_immutably_and_legacy_unknown() {
 }
 
 #[tokio::test]
+async fn workspace_reports_local_manifest_override_and_matches_manifest_item_by_item() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        ".repo/manifest.xml",
+        r#"<manifest>
+             <project name="project/one" path="mount-one" revision="declared/main-one"/>
+             <project name="project/two" path="mount-two" revision="declared/main-two"/>
+           </manifest>"#,
+    );
+    write(
+        root.path(),
+        ".repo/local_manifests/local.xml",
+        r#"<manifest>
+             <extend-project name="project/one" revision="local/override-one"/>
+           </manifest>"#,
+    );
+    fn init_mount(root: &Path, branch: &str, content: &str) -> String {
+        write(root, "src/same.c", content);
+        git_in(root, &["init", "-q"]);
+        git_in(root, &["config", "user.email", "openxref-test@example.com"]);
+        git_in(root, &["config", "user.name", "OpenXref Test"]);
+        git_in(root, &["config", "core.autocrlf", "false"]);
+        git_in(root, &["config", "commit.gpgsign", "false"]);
+        git_in(
+            root,
+            &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+        );
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-q", "-m", "initial"]);
+        git_in(root, &["rev-parse", "HEAD"])
+    }
+    let mount_one = root.path().join("mount-one");
+    let mount_two = root.path().join("mount-two");
+    let commit_one = init_mount(&mount_one, "actual-one", "int one_fn(void) { return 1; }\n");
+    let commit_two = init_mount(&mount_two, "actual-two", "int two_fn(void) { return 2; }\n");
+    assert_ne!(commit_one, commit_two);
+
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (old_app, old_snapshot) = app_for(idx.path());
+    let (status, ws) = get(&old_app, "/api/v1/workspace").await;
+    assert_eq!(status, StatusCode::OK, "{ws}");
+    let repos = ws["repositories"].as_array().unwrap();
+    assert_eq!(repos.len(), 2, "{ws}");
+    let one = repos.iter().find(|r| r["mount"] == "mount-one").unwrap();
+    let two = repos.iter().find(|r| r["mount"] == "mount-two").unwrap();
+    assert_eq!(
+        one["revision_override"],
+        serde_json::json!({
+            "source": "local_manifest",
+            "form": "extend_project",
+            "declared_revision": "local/override-one"
+        })
+    );
+    assert!(two["revision_override"].is_null());
+    // Actual mount HEAD remains the only identity; declarations never replace it.
+    assert_eq!(one["revision"], commit_one.as_str());
+    assert_eq!(one["observed_head"], commit_one.as_str());
+    assert_eq!(one["source_revision"]["commit"], commit_one.as_str());
+    assert_eq!(one["revision_status"], "clean");
+    assert_eq!(two["revision"], commit_two.as_str());
+    assert_eq!(two["observed_head"], commit_two.as_str());
+    assert_eq!(two["source_revision"]["commit"], commit_two.as_str());
+    assert_ne!(
+        one["revision_override"]["declared_revision"],
+        one["revision"]
+    );
+    let body = serde_json::to_string(&ws).unwrap();
+    for forbidden in ["declared/main-one", "declared/main-two"] {
+        assert!(
+            !body.contains(forbidden),
+            "main manifest declaration leaked into workspace: {body}"
+        );
+    }
+
+    // HTTP workspace corresponds item-by-item to the immutable generation
+    // manifest workspace_repositories entries.
+    let manifest_path = idx
+        .path()
+        .join("generations")
+        .join(&old_snapshot)
+        .join("manifest.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let manifest_repos = manifest["workspace_repositories"]["repositories"]
+        .as_array()
+        .unwrap();
+    assert_eq!(manifest_repos.len(), repos.len());
+    for m in manifest_repos {
+        let mount = m["mount"].as_str().unwrap();
+        let h = repos.iter().find(|r| r["mount"] == mount).unwrap();
+        assert_eq!(h["name"], m["name"]);
+        assert_eq!(h["mount"], m["mount"]);
+        assert_eq!(h["files"], m["files"]);
+        assert_eq!(h["source_revision"], m["source_revision"]);
+        assert_eq!(h["revision_override"], m["revision_override"]);
+    }
+
+    // Change only the local override declaration; old loaded snapshot stays
+    // unchanged and a new generation reflects the new declaration while the
+    // actual commit remains the real mount HEAD.
+    write(
+        root.path(),
+        ".repo/local_manifests/local.xml",
+        r#"<manifest>
+             <extend-project name="project/one" revision="local/override-one-v2"/>
+           </manifest>"#,
+    );
+    let report_b = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!report_b.noop);
+    let (new_app, new_snapshot) = app_for(idx.path());
+    assert_ne!(old_snapshot, new_snapshot);
+    let (status, old_again) = get(&old_app, "/api/v1/workspace").await;
+    assert_eq!(status, StatusCode::OK, "{old_again}");
+    assert_eq!(
+        old_again["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["mount"] == "mount-one")
+            .unwrap()["revision_override"]["declared_revision"],
+        "local/override-one"
+    );
+    let (status, ws_new) = get(&new_app, "/api/v1/workspace").await;
+    assert_eq!(status, StatusCode::OK, "{ws_new}");
+    let one_new = ws_new["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["mount"] == "mount-one")
+        .unwrap();
+    assert_eq!(
+        one_new["revision_override"]["declared_revision"],
+        "local/override-one-v2"
+    );
+    assert_eq!(one_new["revision"], commit_one.as_str());
+    assert_eq!(one_new["source_revision"]["commit"], commit_one.as_str());
+    let (status, mismatch) = get(
+        &new_app,
+        &format!("/api/v1/workspace?snapshot_id={old_snapshot}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{mismatch}");
+    assert_eq!(mismatch["code"], "snapshot_mismatch");
+}
+
+#[tokio::test]
 async fn snapshots_lists_the_loaded_generation_without_switching_to_it() {
     let f = fixture(&[("a.txt", "hello\n")]);
     let (s, v) = get(&f.app, "/api/v1/snapshots").await;

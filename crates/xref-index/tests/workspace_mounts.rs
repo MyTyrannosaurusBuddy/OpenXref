@@ -239,6 +239,176 @@ fn two_git_mounts_with_same_project_name_and_same_relative_file_are_distinct() {
 }
 
 #[test]
+fn local_manifest_revision_override_is_recorded_separately_from_actual_head() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        ".repo/manifest.xml",
+        r#"<manifest>
+             <project name="project/one" path="mount-one" revision="declared/main-one"/>
+             <project name="project/two" path="mount-two" revision="declared/main-two"/>
+           </manifest>"#,
+    );
+    write(
+        root.path(),
+        ".repo/local_manifests/local.xml",
+        r#"<manifest>
+             <extend-project name="project/one" revision="local/override-one"/>
+           </manifest>"#,
+    );
+    let mount_one = root.path().join("mount-one");
+    let mount_two = root.path().join("mount-two");
+    let commit_one = init_mount(
+        &mount_one,
+        "actual-one",
+        "int one_fn(void) { return 1; }\n",
+        "https://example.invalid/one.git",
+    );
+    let commit_two = init_mount(
+        &mount_two,
+        "actual-two",
+        "int two_fn(void) { return 2; }\n",
+        "https://example.invalid/two.git",
+    );
+    assert_ne!(commit_one, commit_two);
+
+    let report_a = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (gen_a, manifest_a) = manifest_for(idx.path());
+    assert_eq!(report_a.generation, gen_a);
+    let one = repository_by_mount(&manifest_a, "mount-one");
+    let two = repository_by_mount(&manifest_a, "mount-two");
+    assert_eq!(one["name"], "project/one");
+    assert_eq!(two["name"], "project/two");
+    assert_eq!(
+        one["revision_override"],
+        serde_json::json!({
+            "source": "local_manifest",
+            "form": "extend_project",
+            "declared_revision": "local/override-one"
+        })
+    );
+    assert!(two["revision_override"].is_null());
+    // Actual identity remains the real mount HEAD, never the declaration.
+    assert_eq!(one["source_revision"]["status"], "clean");
+    assert_eq!(one["source_revision"]["commit"], commit_one.as_str());
+    assert_eq!(one["source_revision"]["observed_head"], commit_one.as_str());
+    assert_eq!(two["source_revision"]["commit"], commit_two.as_str());
+    assert_ne!(
+        one["revision_override"]["declared_revision"],
+        commit_one.as_str()
+    );
+    let block_text = serde_json::to_string(&manifest_a["workspace_repositories"]).unwrap();
+    assert!(
+        !block_text.contains("declared/main-one") && !block_text.contains("declared/main-two"),
+        "main manifest declarations must not leak as identity: {block_text}"
+    );
+    let old_reader = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(
+        old_reader.workspace_repositories_metadata().unwrap()["repositories"][0]
+            ["revision_override"]["declared_revision"],
+        "local/override-one"
+    );
+
+    // Same bytes/HEADs but changed local override declaration publishes B;
+    // actual commit fields stay actual HEAD, old A stays immutable.
+    write(
+        root.path(),
+        ".repo/local_manifests/local.xml",
+        r#"<manifest>
+             <extend-project name="project/one" revision="local/override-one-v2"/>
+           </manifest>"#,
+    );
+    let report_b = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!report_b.noop, "override declaration change must publish");
+    let (gen_b, manifest_b) = manifest_for(idx.path());
+    assert_ne!(gen_a, gen_b);
+    let one_b = repository_by_mount(&manifest_b, "mount-one");
+    assert_eq!(
+        one_b["revision_override"]["declared_revision"],
+        "local/override-one-v2"
+    );
+    assert_eq!(one_b["source_revision"]["commit"], commit_one.as_str());
+    assert_eq!(
+        repository_by_mount(&manifest_b, "mount-two")["revision_override"],
+        Value::Null
+    );
+    assert_eq!(report_b.facts.hits, 2);
+    assert_eq!(report_b.facts.misses, 0);
+    let old_on_disk: Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(&gen_a)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        repository_by_mount(&old_on_disk, "mount-one")["revision_override"]["declared_revision"],
+        "local/override-one"
+    );
+    assert_eq!(
+        old_reader.workspace_repositories_metadata().unwrap()["repositories"][0]
+            ["revision_override"]["declared_revision"],
+        "local/override-one"
+    );
+    // Rollback to A keeps old declaration; B unchanged on disk.
+    fs::write(idx.path().join("CURRENT"), &gen_a).unwrap();
+    let rolled_back = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(
+        rolled_back.workspace_repositories_metadata().unwrap()["repositories"][0]
+            ["revision_override"]["declared_revision"],
+        "local/override-one"
+    );
+    fs::write(idx.path().join("CURRENT"), &gen_b).unwrap();
+    let current_before = fs::read(idx.path().join("CURRENT")).unwrap();
+    let manifest_b_before = fs::read(
+        idx.path()
+            .join("generations")
+            .join(&gen_b)
+            .join("manifest.json"),
+    )
+    .unwrap();
+    let noop = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(noop.noop);
+    assert_eq!(noop.generation, gen_b);
+
+    // Unsupported local override fails closed before publishing; CURRENT and
+    // the existing generation manifest stay byte-identical.
+    write(
+        root.path(),
+        ".repo/local_manifests/local.xml",
+        r#"<manifest><remove-project name="project/one"/></manifest>"#,
+    );
+    let error = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap_err();
+    assert!(
+        error.to_string().contains("only <extend-project"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(
+        fs::read(idx.path().join("CURRENT")).unwrap(),
+        current_before
+    );
+    assert_eq!(
+        fs::read(
+            idx.path()
+                .join("generations")
+                .join(&gen_b)
+                .join("manifest.json")
+        )
+        .unwrap(),
+        manifest_b_before
+    );
+    assert_eq!(
+        old_reader.workspace_repositories_metadata().unwrap()["repositories"][0]
+            ["revision_override"]["declared_revision"],
+        "local/override-one"
+    );
+}
+
+#[test]
 fn unverifiable_and_non_git_mounts_are_explicit_unknown_without_absolute_paths() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();

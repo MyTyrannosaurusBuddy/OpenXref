@@ -14,17 +14,241 @@ use quick_xml::Reader;
 
 /// Maximum include nesting.
 const MAX_DEPTH: usize = 16;
+const MAX_LOCAL_REVISION_BYTES: usize = 1024;
+
+/// `.repo` project mapping plus the one supported local-manifest override:
+/// `<extend-project name="..." revision="..."/>` for a single existing project.
+/// The declared revision is metadata only and never replaces the actual
+/// mount HEAD-based identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceProjects {
+    /// Normalized workspace-relative mount path -> project name.
+    pub projects: HashMap<String, String>,
+    /// Project name -> effective local-manifest declared revision override.
+    pub revision_overrides: HashMap<String, String>,
+}
 
 /// Load `path -> project name` for a checkout, empty if there is no manifest.
 pub fn load_projects(root: &Path) -> Result<HashMap<String, String>> {
+    Ok(load_workspace_projects(root)?.projects)
+}
+
+/// Load project mappings and supported local revision overrides. Main manifest
+/// `<project revision=...>` attributes remain ignored as identity declarations;
+/// only the documented local-manifest override form is recorded separately.
+pub fn load_workspace_projects(root: &Path) -> Result<WorkspaceProjects> {
     let manifest = root.join(".repo").join("manifest.xml");
     if !manifest.is_file() {
+        return Ok(WorkspaceProjects::default());
+    }
+    let mut projects = HashMap::new();
+    let mut visited = HashSet::new();
+    parse_manifest(&manifest, 0, &mut visited, &mut projects)?;
+    let revision_overrides = parse_local_manifests(root, &projects)?;
+    Ok(WorkspaceProjects {
+        projects,
+        revision_overrides,
+    })
+}
+
+fn parse_local_manifests(
+    root: &Path,
+    projects: &HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
+    let dir = root.join(".repo").join("local_manifests");
+    if !dir.exists() {
         return Ok(HashMap::new());
     }
-    let mut out = HashMap::new();
-    let mut visited = HashSet::new();
-    parse_manifest(&manifest, 0, &mut visited, &mut out)?;
-    Ok(out)
+    anyhow::ensure!(
+        dir.is_dir(),
+        "unsupported .repo/local_manifests layout: expected a directory"
+    );
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) == Some("xml") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    let mut mounts_by_name: HashMap<&str, usize> = HashMap::new();
+    for name in projects.values() {
+        *mounts_by_name.entry(name.as_str()).or_default() += 1;
+    }
+    let mut overrides = HashMap::new();
+    for path in files {
+        let display = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("<local manifest>")
+            .to_string();
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("read local manifest {display}"))?;
+        parse_local_manifest_text(&text, &display, projects, &mounts_by_name, &mut overrides)?;
+    }
+    Ok(overrides)
+}
+
+fn parse_local_manifest_text(
+    text: &str,
+    display: &str,
+    projects: &HashMap<String, String>,
+    mounts_by_name: &HashMap<&str, usize>,
+    overrides: &mut HashMap<String, String>,
+) -> Result<()> {
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().trim_text(true);
+    let mut saw_root = false;
+    let mut root_closed = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let tag = e.name().as_ref().to_string();
+                if !saw_root {
+                    anyhow::ensure!(
+                        tag == "manifest",
+                        "local manifest {display}: root element must be <manifest>, got <{tag}>"
+                    );
+                    anyhow::ensure!(
+                        e.attributes().next().is_none(),
+                        "local manifest {display}: unsupported <manifest> attributes"
+                    );
+                    saw_root = true;
+                } else {
+                    anyhow::bail!(
+                        "local manifest {display}: unsupported element <{tag}>; only <extend-project name=\"...\" revision=\"...\"/> is supported"
+                    );
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = e.name().as_ref().to_string();
+                if !saw_root {
+                    anyhow::ensure!(
+                        tag == "manifest",
+                        "local manifest {display}: root element must be <manifest>, got <{tag}>"
+                    );
+                    anyhow::ensure!(
+                        e.attributes().next().is_none(),
+                        "local manifest {display}: unsupported <manifest> attributes"
+                    );
+                    saw_root = true;
+                    root_closed = true;
+                } else {
+                    anyhow::ensure!(
+                        tag == "extend-project",
+                        "local manifest {display}: unsupported element <{tag}>; only <extend-project name=\"...\" revision=\"...\"/> is supported"
+                    );
+                    parse_extend_project(&e, display, projects, mounts_by_name, overrides)?;
+                }
+            }
+            Ok(Event::End(e)) => {
+                anyhow::ensure!(
+                    saw_root && !root_closed && e.name().as_ref() == "manifest",
+                    "local manifest {display}: unsupported local manifest structure"
+                );
+                root_closed = true;
+            }
+            Ok(Event::Text(e)) => {
+                anyhow::ensure!(
+                    e.as_ref().chars().all(|ch| ch.is_ascii_whitespace()),
+                    "local manifest {display}: unexpected text content"
+                );
+            }
+            Ok(Event::Comment(_) | Event::PI(_) | Event::Decl(_)) => {}
+            Ok(Event::CData(_)) => {
+                anyhow::bail!("local manifest {display}: unsupported CDATA content");
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {
+                anyhow::bail!(
+                    "local manifest {display}: unsupported XML construct; only <extend-project name=\"...\" revision=\"...\"/> is supported"
+                );
+            }
+            Err(error) => {
+                anyhow::bail!("parse local manifest {display}: {error}");
+            }
+        }
+    }
+    anyhow::ensure!(
+        saw_root && root_closed,
+        "local manifest {display}: expected a closed <manifest> root"
+    );
+    Ok(())
+}
+
+fn parse_extend_project(
+    e: &quick_xml::events::BytesStart,
+    display: &str,
+    projects: &HashMap<String, String>,
+    mounts_by_name: &HashMap<&str, usize>,
+    overrides: &mut HashMap<String, String>,
+) -> Result<()> {
+    let mut project_name: Option<String> = None;
+    let mut revision: Option<String> = None;
+    for attribute in e.attributes() {
+        let attribute = attribute
+            .with_context(|| format!("local manifest {display}: invalid attribute syntax"))?;
+        let key = attribute.key.as_ref().to_string();
+        let value = attribute
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .with_context(|| format!("local manifest {display}: invalid attribute value"))?
+            .trim()
+            .to_string();
+        match key.as_str() {
+            "name" if project_name.is_none() => project_name = Some(value),
+            "revision" if revision.is_none() => revision = Some(value),
+            "name" | "revision" => {
+                anyhow::bail!(
+                    "local manifest {display}: duplicate <extend-project> attribute {key:?}"
+                )
+            }
+            other => {
+                anyhow::bail!(
+                    "local manifest {display}: unsupported <extend-project> attribute {other:?}; only name and revision are supported"
+                )
+            }
+        }
+    }
+    let project_name = project_name
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("local manifest {display}: <extend-project> requires a non-empty name")
+        })?;
+    let revision = revision.filter(|value| !value.is_empty()).ok_or_else(|| {
+        anyhow::anyhow!("local manifest {display}: <extend-project> requires a non-empty revision")
+    })?;
+    anyhow::ensure!(
+        revision.len() <= MAX_LOCAL_REVISION_BYTES
+            && !revision.chars().any(char::is_control)
+            && !project_name.chars().any(char::is_control),
+        "local manifest {display}: invalid override name/revision value"
+    );
+    let mount_count = mounts_by_name
+        .get(project_name.as_str())
+        .copied()
+        .unwrap_or(0);
+    anyhow::ensure!(
+        mount_count > 0,
+        "local manifest {display}: override targets unknown project {project_name:?}"
+    );
+    anyhow::ensure!(
+        mount_count == 1,
+        "local manifest {display}: override for project {project_name:?} is ambiguous across multiple mounts; unsupported"
+    );
+    anyhow::ensure!(
+        projects.values().any(|name| name == &project_name),
+        "local manifest {display}: override targets unknown project {project_name:?}"
+    );
+    anyhow::ensure!(
+        !overrides.contains_key(&project_name),
+        "local manifest {display}: duplicate local manifest override for project {project_name:?}"
+    );
+    overrides.insert(project_name, revision);
+    Ok(())
 }
 
 fn parse_manifest(
@@ -142,6 +366,134 @@ mod tests {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn parses_single_supported_local_manifest_revision_override() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".repo/manifest.xml",
+            r#"<manifest>
+                 <project name="project/one" path="mount-one" revision="declared/main-one"/>
+                 <project name="project/two" path="mount-two" revision="declared/main-two"/>
+               </manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/local_manifests/local.xml",
+            r#"<manifest>
+                 <extend-project name="project/one" revision="local/override-one"/>
+               </manifest>"#,
+        );
+        let workspace = load_workspace_projects(dir.path()).unwrap();
+        assert_eq!(workspace.projects.len(), 2);
+        assert_eq!(workspace.projects["mount-one"], "project/one");
+        assert_eq!(workspace.projects["mount-two"], "project/two");
+        assert_eq!(workspace.revision_overrides.len(), 1);
+        assert_eq!(
+            workspace
+                .revision_overrides
+                .get("project/one")
+                .map(String::as_str),
+            Some("local/override-one")
+        );
+        assert!(!workspace.revision_overrides.contains_key("project/two"));
+        // Main manifest revision declarations remain ignored by load_projects.
+        assert_eq!(load_projects(dir.path()).unwrap(), workspace.projects);
+    }
+
+    #[test]
+    fn rejects_invalid_and_unsupported_local_manifest_overrides() {
+        let valid_main = r#"<manifest>
+             <project name="project/one" path="mount-one"/>
+             <project name="project/two" path="mount-two"/>
+           </manifest>"#;
+        let cases: Vec<(&str, &str, &str)> = vec![
+            (
+                "remove-project",
+                valid_main,
+                r#"<manifest><remove-project name="project/one"/></manifest>"#,
+            ),
+            (
+                "project element",
+                valid_main,
+                r#"<manifest><project name="project/one" path="mount-one" revision="x"/></manifest>"#,
+            ),
+            (
+                "include element",
+                valid_main,
+                r#"<manifest><include name="other.xml"/></manifest>"#,
+            ),
+            (
+                "missing revision",
+                valid_main,
+                r#"<manifest><extend-project name="project/one"/></manifest>"#,
+            ),
+            (
+                "unsupported path attribute",
+                valid_main,
+                r#"<manifest><extend-project name="project/one" revision="x" path="other"/></manifest>"#,
+            ),
+            (
+                "unknown project",
+                valid_main,
+                r#"<manifest><extend-project name="missing/project" revision="x"/></manifest>"#,
+            ),
+            (
+                "duplicate override",
+                valid_main,
+                r#"<manifest>
+                     <extend-project name="project/one" revision="x"/>
+                     <extend-project name="project/one" revision="y"/>
+                   </manifest>"#,
+            ),
+            (
+                "ambiguous duplicate project name",
+                r#"<manifest>
+                     <project name="shared/project" path="mount-one"/>
+                     <project name="shared/project" path="mount-two"/>
+                   </manifest>"#,
+                r#"<manifest><extend-project name="shared/project" revision="x"/></manifest>"#,
+            ),
+            (
+                "malformed xml",
+                valid_main,
+                r#"<manifest><extend-project name="project/one" revision="x"></manifest>"#,
+            ),
+            (
+                "empty revision",
+                valid_main,
+                r#"<manifest><extend-project name="project/one" revision=" "/></manifest>"#,
+            ),
+            (
+                "unexpected nested element",
+                valid_main,
+                r#"<manifest><manifest/></manifest>"#,
+            ),
+        ];
+        for (label, main, local) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), ".repo/manifest.xml", main);
+            write(dir.path(), ".repo/local_manifests/local.xml", local);
+            let error = load_workspace_projects(dir.path())
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected error"));
+            assert!(!error.to_string().is_empty(), "{label}");
+            assert!(load_projects(dir.path()).is_err(), "{label}");
+        }
+        // A valid empty local manifest is accepted with no overrides.
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), ".repo/manifest.xml", valid_main);
+        write(
+            dir.path(),
+            ".repo/local_manifests/local.xml",
+            "<manifest><!-- no local overrides --></manifest>",
+        );
+        assert!(load_workspace_projects(dir.path())
+            .unwrap()
+            .revision_overrides
+            .is_empty());
     }
 
     #[test]

@@ -14,8 +14,14 @@
 - `.repo` 映射的两个真实本地 Git mount（本切片）：对每个已映射 mount 单独
   观测实际 Git 状态，按 mount 区分同名项目，不把 manifest 的 branch 声明、
   父仓或 builder commit 当作子仓 revision。
-- 暂不覆盖：AOSP 全量多仓/嵌套 worktree、repo override/local manifest、
-  repo filter、历史导航、完整多仓库分布式模型。
+- `.repo/local_manifests/*.xml` 的**单一 local override 形式**（#58）：
+  `<manifest><extend-project name="<已存在且名称唯一项目>" revision="<非空声明>"/></manifest>`。
+  声明只作为 `revision_override` 元数据分别呈现；实际 `source_revision.commit`
+  / `observed_head` / HTTP `revision` 始终来自真实 mount HEAD。非法/不支持
+  形式 fail closed（构建报错，不发布/不改旧快照）。
+- 暂不覆盖：AOSP 全量多仓/嵌套 worktree、完整 repo manifest/local manifest 方言
+  （`remove-project`/`project`/`include` 等 local override、path override）、
+  远端同步、repo filter、历史导航、完整多仓库分布式模型。
 
 ## 多仓 `.repo` mount 的版本化元数据（#33 新切片）
 
@@ -53,6 +59,37 @@
   `repo_counts()` 列表，每项 `revision`/`revision_status` 均为 `unknown`
   并给 legacy reason（同名 mount 在旧存储中会合并计数）。不支持的
   `schema_version` 或畸形条目同样明确降级为 unknown，绝不查询时读 live Git。
+
+## Local manifest 单项目 revision override（#58）
+
+- 支持位置：`.repo/local_manifests/` 目录下按文件名排序的常规 `*.xml` 文件
+  （其它文件忽略；目录存在但不是目录或 XML 非法则报错）。
+- 支持且仅支持的元素形式：
+  `<manifest><extend-project name="project/name" revision="local/revision"/></manifest>`；
+  `<manifest/>`/注释/空文件合法但无 override。`extend-project` 只允许 `name`、
+  `revision` 两个必填非空属性（revision 上限 1024 字节、无控制字符），目标
+  项目必须存在于主 manifest 且名称只对应一个 mount。多个不同项目的
+  `extend-project` 合法；重复覆盖同一项目、未知项目、同名项目跨多个 mount
+  的歧义覆盖、`remove-project`、`project`、`include`、额外属性、畸形 XML、
+  非空文本/CDATA 等一律显式报错 fail closed（在任何 staging generation 创建
+  前校验，CURRENT/旧 generation 不变）。
+- 每个映射 mount 的 manifest `workspace_repositories.repositories[]` 新增：
+  - `revision_override`: `null`，或
+    `{"source":"local_manifest","form":"extend_project","declared_revision":"..."}`。
+  该字段只说明受支持 local manifest 的有效声明；**不参与** `source_revision`
+  的 commit 判定，不会把 branch/自定义 revision 冒充实际 mount HEAD。主
+  manifest 的 `<project revision=...>` 仍不记录、不泄漏、不参与身份。
+- 实际身份：`source_revision`、`observed_head`、`dirty`、HTTP `revision`/
+  `revision_status` 仍只由真实 mount 的 Git 观测和 HEAD blob 逐文件证明决定；
+  声明与 checkout HEAD 不同是合法情况，结果保持实际 commit（clean 时）或
+  unknown/dirty，并在 `revision_override` 中单独呈现声明。
+- HTTP `/api/v1/workspace` 的 `repositories[]` 与 generation manifest
+  `workspace_repositories.repositories[]` 逐项对应（含 `name`/`mount`/`files`/
+  `revision_override`/`source_revision`）；旧 manifest 缺 `revision_override`
+  字段时 HTTP 归一为 `null`，不读 live Git。`is_noop` 比较整个
+  `workspace_repositories` 区块：仅修改 local override 声明也会发布新
+  generation（复用内容 facts），旧 generation manifest 与已加载/回滚快照保持
+  原值，相同声明重跑仍 no-op。
 
 ## 捕获与 no-op 判定
 

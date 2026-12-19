@@ -48,7 +48,8 @@
   10000ms），带 `Retry-After: 1`；客户端应退避重试，而不是把 503 当成空结果。
   `504 code=search_deadline_exceeded` 表示已开始执行的 HTTP 全文搜索在合作式
   检查点超过 5 s 执行期限（`retryable=false`），与未开始排队的 `503 busy`
-  区分；错误码已加入 `error.schema.json`。
+  区分；这是服务端主动中止本次 worker 执行，不是上游网关故障。错误码已加入
+  `error.schema.json`。
 - 未知的额外 query 参数为向前兼容而忽略；改变检索/身份语义的已知 filter
   仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
   是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
@@ -148,8 +149,13 @@ provenance**：
 - `repositories[]`：`.repo/manifest.xml` 中的项目名 `name`、文件数 `files`、
   `revision`（仅 clean 捕获为完整 commit，否则 `"unknown"`）；本切片新增兼容
   字段 `mount`、`revision_status`、`observed_head`、`dirty`、`reason`、
-  `source_revision`。旧 manifest 无 `workspace_repositories` 时回退到
-  `repo_counts()` 且明确标 unknown；没有 `.repo` manifest 的普通 checkout
+  `revision_override`、`source_revision`。`revision_override` 始终为 `null`
+  或受支持的 local manifest 声明
+  `{"source":"local_manifest","form":"extend_project","declared_revision":"..."}`；
+  它只是声明元数据，**绝不是** `revision`/`commit`/`observed_head` 的来源，
+  实际身份永远取真实 mount HEAD（clean 证明通过时才是 commit）。旧 manifest
+  无 `workspace_repositories` 时回退到 `repo_counts()` 且明确标 unknown
+  并给 `revision_override=null`；没有 `.repo` manifest 的普通 checkout
   返回空数组
 - `source_revision`：保存在该 generation 的 `manifest.json` 中的捕获期区块，
   只读返回，不会读取 live worktree/Git HEAD：
@@ -180,8 +186,13 @@ provenance**：
 
 当前 `source_revision` 覆盖普通单仓根目录与非 Git 目录；`repositories[]` 另覆盖
 `.repo` 映射的两个真实本地 Git mount（按 mount 区分同名项目、manifest 有版本
-元数据 `workspace_repositories`、按 mount 固定捕获期 commit）。AOSP 全量多仓、
-repo override/filter、嵌套 worktree 和历史导航仍不在本切片。请求可带
+元数据 `workspace_repositories`、按 mount 固定捕获期 commit），以及 `.repo/
+local_manifests/*.xml` 中单一受支持形式 `<extend-project name="..." revision="..."/>`
+对单个已存在且名称唯一项目声明的 revision override（独立记录于
+`revision_override`，不冒充实际 commit；主 manifest 声明仍不入身份/不泄漏）。
+AOSP 全量多仓、完整 repo manifest 方言、`remove-project`/`<project>`/`include`
+local override、远端同步、repo filter、嵌套 worktree 和历史导航仍不在本切片。
+请求可带
 `snapshot_id`；不匹配返回 `409 snapshot_mismatch`，与其它快照 API 一致。更详细的
 抓取与证明规则见 `docs/source-provenance.md`。
 
@@ -234,7 +245,8 @@ viewer 有可用 grammar（Kotlin 复用 Java fallback）。该字段是编译�
 队列等待的 `OPENXREF_QUEUE_TIMEOUT_MS` 分开；未进入 worker 的排队超时仍返回
 `503 busy`）。每个候选文件开始前和每次 regex match 迭代之间检查期限；期限
 耗尽时搜索在检查点停止并返回 typed `504 {"code":"search_deadline_exceeded",
-"retryable":false}`，不返回 partial hits，也不依靠外层响应 timeout 伪造终止。
+"retryable":false}`，不返回 partial hits，也不依靠外层响应 timeout 伪造终止；
+504 在本路径表示服务端主动中止本次执行，不是上游网关故障。
 单个 regex 调用与候选 posting 求值本身不可抢占（会在下一个检查点停止）；仅
 HTTP 全文搜索接入该期限，CLI `xref search` 与其它 route 不变。`/api/v1/capabilities`
 的 `limits.search_execution_deadline_ms` 暴露该值；admission 复用既有
