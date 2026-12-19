@@ -119,4 +119,16 @@ async fn search_deadline_http_is_typed_worker_stops_slot_recovers_and_normal_is_
     .await;
     assert_eq!(status, StatusCode::OK, "{normal}");
     assert_eq!(normal, baseline);
+
+    // Empty-candidate queries also check the deadline: expired -> typed 504,
+    // unexpired -> normal empty 200.
+    let empty_uri = format!("/api/v1/search?q=zzzz_no_such_candidate_9f3a&snapshot_id={snapshot}");
+    let (status, error, _) = get(&app, &empty_uri).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{error}");
+    assert_eq!(error["code"], "search_deadline_exceeded");
+    let (status, empty, _) = get(&normal_app, &empty_uri).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["hits"], serde_json::json!([]));
+    assert_eq!(empty["candidate_files"], 0);
+    assert_eq!(empty["complete"], true);
 }

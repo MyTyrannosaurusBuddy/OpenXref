@@ -790,6 +790,16 @@ impl Searcher {
             .as_ref()
             .map(|s| s.len())
             .unwrap_or(self.snapshot.files.len());
+        // Also checkpoint after candidate planning: a query with an empty
+        // candidate set must not return a successful empty result after the
+        // deadline has expired.
+        if check_deadline() {
+            return Err(SearchDeadlineExceeded {
+                scanned_files: 0,
+                candidate_files,
+            }
+            .into());
+        }
 
         // 3. File-level filters.
         let file_res: Vec<Regex> = q
@@ -953,6 +963,13 @@ impl Searcher {
                 .then(a.line.cmp(&b.line))
                 .then(a.col.cmp(&b.col))
         });
+        if check_deadline() {
+            return Err(SearchDeadlineExceeded {
+                scanned_files: scanned,
+                candidate_files,
+            }
+            .into());
+        }
 
         Ok(SearchOutcome {
             hits,
@@ -1627,16 +1644,17 @@ mod tests {
             .collect();
         assert_eq!(baseline.len(), 5);
 
-        // Deterministic controlled checkpoint: stop on the 4th cooperative
-        // check, after file0 completed and while scanning file1's matches.
+        // Deterministic controlled checkpoint: check 1 is after candidate
+        // planning; stop on check 5, after file0 completed and while scanning
+        // file1's matches.
         let mut checks = 0usize;
         let error = searcher
             .search_with_checkpoint(&query, 10, &mut || {
                 checks += 1;
-                checks == 4
+                checks == 5
             })
             .expect_err("checkpoint must stop search with a typed deadline error");
-        assert_eq!(checks, 4);
+        assert_eq!(checks, 5);
         let stopped = error
             .downcast_ref::<SearchDeadlineExceeded>()
             .expect("typed SearchDeadlineExceeded");
@@ -1661,6 +1679,33 @@ mod tests {
             .map(|h| (h.path.clone(), h.line, h.col, h.text.clone()))
             .collect();
         assert_eq!(after, baseline);
+
+        // Empty candidate set: an expired deadline is still a typed deadline
+        // error (never a successful empty 200 equivalent), while unexpired
+        // searches return the normal empty outcome.
+        let empty_query = xref_search::parse_query("zzzz_no_such_candidate_9f3a");
+        let empty = searcher
+            .search_with_deadline(&empty_query, 10, None)
+            .expect("normal empty candidate result");
+        assert!(empty.hits.is_empty());
+        assert_eq!(empty.candidate_files, 0);
+        let future = searcher
+            .search_with_deadline(
+                &empty_query,
+                10,
+                Some(Instant::now() + Duration::from_secs(60)),
+            )
+            .expect("unexpired empty candidate result");
+        assert!(future.hits.is_empty());
+        assert_eq!(future.candidate_files, 0);
+        let error = searcher
+            .search_with_deadline(&empty_query, 10, Some(expired))
+            .expect_err("expired deadline must fail even with zero candidates");
+        let stopped = error
+            .downcast_ref::<SearchDeadlineExceeded>()
+            .expect("typed SearchDeadlineExceeded");
+        assert_eq!(stopped.scanned_files, 0);
+        assert_eq!(stopped.candidate_files, 0);
     }
 
     #[test]

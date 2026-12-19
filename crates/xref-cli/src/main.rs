@@ -563,9 +563,17 @@ fn main() -> Result<()> {
             static_dir,
             cors_origin,
         } => {
-            let root = resolve_root_for(root, &index, snapshot.as_deref());
+            // History authorization is only an explicit --root or a non-empty
+            // root recorded in the selected immutable generation manifest.
+            // Never synthesize "." when both are absent: history must fail
+            // closed with history_repository_unavailable without running Git,
+            // while serving/health/other routes keep their existing behavior.
+            let history_root = root.or_else(|| {
+                xref_server::manifest_root_for(&index, snapshot.as_deref())
+                    .filter(|path| !path.as_os_str().is_empty())
+            });
             xref_server::serve(&xref_server::ServerOptions {
-                root,
+                root: history_root,
                 index_dir: index,
                 static_dir,
                 port,

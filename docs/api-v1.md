@@ -243,7 +243,7 @@ viewer 有可用 grammar（Kotlin 复用 Java fallback）。该字段是编译�
 **执行期限（#56）**：该全文搜索路径从 worker 实际开始执行起有固定
 `DEFAULT_SEARCH_EXECUTION_DEADLINE_MS=5000` 合作式执行期限（与 admission
 队列等待的 `OPENXREF_QUEUE_TIMEOUT_MS` 分开；未进入 worker 的排队超时仍返回
-`503 busy`）。每个候选文件开始前和每次 regex match 迭代之间检查期限；期限
+`503 busy`）。候选规划完成后（含空候选路径）及返回成功前也检查期限，每个候选文件开始前和每次 regex match 迭代之间同样检查；期限
 耗尽时搜索在检查点停止并返回 typed `504 {"code":"search_deadline_exceeded",
 "retryable":false}`，不返回 partial hits，也不依靠外层响应 timeout 伪造终止；
 504 在本路径表示服务端主动中止本次执行，不是上游网关故障。
@@ -334,9 +334,10 @@ snapshot_mismatch`。未知扩展参数按全局约定忽略，不能覆盖仓�
 - 本地仓来源是服务端启动时固定的授权路径：`ServerOptions.root`（CLI
   `xref serve --root` 或启动时从所选 generation manifest 解析的 root）；
   程序化构造未显式传 root 时**仅当该 generation immutable manifest 明确
-  记录了非空 `root`** 才回退到该值，绝不从 cwd 或任何可写路径推断，缺失时
-  返回 `409 history_repository_unavailable`。HTTP 请求没有任何
-  `repo`/`root`/`commit` 参数可改变它。
+  记录了非空 `root`** 才回退到该值，绝不从 cwd/`.` 或任何可写路径推断；
+  两者皆缺时 CLI 不注入默认 `.`，history 查询在启动 Git 前直接返回
+  `409 history_repository_unavailable`（非 history 功能的启动/服务保持兼容）。
+  HTTP 请求没有任何 `repo`/`root`/`commit` 参数可改变它。
   - **信任边界**：manifest 的 `root` 回退值继承索引目录/generation 文件的
     信任边界；能改写索引目录或 manifest 的人可以把 history 仓库根改到别处。
     因此索引目录与授权仓根必须同等保护，manifest 中的 `root` 不是独立签名

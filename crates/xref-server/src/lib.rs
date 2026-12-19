@@ -721,9 +721,12 @@ pub fn effective_workers(requested: usize, available: usize) -> usize {
 }
 
 pub struct ServerOptions {
-    /// Fixed source/workspace root; also the operator-authorized local
-    /// repository root used by the read-only file history endpoint.
-    pub root: PathBuf,
+    /// Fixed operator-authorized local repository root for the read-only file
+    /// history endpoint. `None` means no explicit `--root` and no non-empty
+    /// manifest `root`: history queries fail closed with
+    /// `history_repository_unavailable` without running Git, while non-history
+    /// startup/serving stays compatible.
+    pub root: Option<PathBuf>,
     pub index_dir: PathBuf,
     pub static_dir: Option<PathBuf>,
     pub port: u16,
@@ -867,7 +870,7 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
         opts.static_dir.clone(),
         workers,
         opts.cors_origins.clone(),
-        Some(opts.root.clone()),
+        opts.root.clone(),
         None,
     );
     let rt = tokio::runtime::Runtime::new()?;
@@ -4126,10 +4129,10 @@ mod tests {
             let error = s
                 .search_with_checkpoint(&query, 10, &mut || {
                     checks += 1;
-                    checks == 4
+                    checks == 5
                 })
                 .expect_err("checkpoint deadline must stop search");
-            assert_eq!(checks, 4);
+            assert_eq!(checks, 5);
             let deadline = error
                 .downcast_ref::<SearchDeadlineExceeded>()
                 .expect("typed SearchDeadlineExceeded");

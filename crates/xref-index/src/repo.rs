@@ -139,6 +139,10 @@ fn parse_local_manifest_text(
                     root_closed = true;
                 } else {
                     anyhow::ensure!(
+                        !root_closed,
+                        "local manifest {display}: element <{tag}> is outside a closed <manifest> root"
+                    );
+                    anyhow::ensure!(
                         tag == "extend-project",
                         "local manifest {display}: unsupported element <{tag}>; only <extend-project name=\"...\" revision=\"...\"/> is supported"
                     );
@@ -470,6 +474,11 @@ mod tests {
                 "unexpected nested element",
                 valid_main,
                 r#"<manifest><manifest/></manifest>"#,
+            ),
+            (
+                "element after closed root",
+                valid_main,
+                r#"<manifest/><extend-project name="project/one" revision="x"/>"#,
             ),
         ];
         for (label, main, local) in cases {

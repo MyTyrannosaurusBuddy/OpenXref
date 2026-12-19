@@ -401,6 +401,35 @@ fn local_manifest_revision_override_is_recorded_separately_from_actual_head() {
         .unwrap(),
         manifest_b_before
     );
+
+    // A sibling element after an already-closed empty root must also fail and
+    // leave CURRENT/generation bytes untouched.
+    write(
+        root.path(),
+        ".repo/local_manifests/local.xml",
+        r#"<manifest/><extend-project name="project/one" revision="after-root"/>"#,
+    );
+    let error = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("outside a closed <manifest> root"),
+        "unexpected closed-root error: {error:#}"
+    );
+    assert_eq!(
+        fs::read(idx.path().join("CURRENT")).unwrap(),
+        current_before
+    );
+    assert_eq!(
+        fs::read(
+            idx.path()
+                .join("generations")
+                .join(&gen_b)
+                .join("manifest.json")
+        )
+        .unwrap(),
+        manifest_b_before
+    );
     assert_eq!(
         old_reader.workspace_repositories_metadata().unwrap()["repositories"][0]
             ["revision_override"]["declared_revision"],
