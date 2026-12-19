@@ -1,8 +1,9 @@
-# 只读 Git 文件历史 adapter（#45 切片）
+# 只读 Git 文件历史 adapter 与 HTTP 入口（#45/#70）
 
-本切片只新增库内只读 Git history adapter（`crates/xref-index/src/history.rs`）与
-真实临时 Git fixture 测试；不接 HTTP/UI/CLI/MCP，不改核心 workspace/refs/搜索逻辑，
-不做 blame/diff、仓间历史、自动 fetch 或历史索引。
+本文件覆盖库内只读 Git history adapter（`crates/xref-index/src/history.rs`，#45）
+与固定提交单文件历史的只读 HTTP 入口（`GET /api/v1/file/history`，#70，见
+`docs/api-v1.md` 第 4.2 节）。不做 blame/diff、UI、rename follow、跨项目历史、
+CLI/MCP 专用命令、自动 fetch 或历史索引；不改核心 workspace/refs/搜索逻辑。
 
 ## API
 
@@ -130,8 +131,19 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
 - 默认 scan cap 256：在很长的无关历史中查找一个旧文件变更时可能提前触发
   scan cap，此时显式 `CommitScanLimitReached`/`truncated=true`，调用方可调高
   或缩小查询范围；这是有界性的有意代价。
-- 仅库内文件历史；不证明 Git 对象签名/可信历史，不跟随 replace refs
-  （`GIT_NO_REPLACE_OBJECTS=1`），不提供 blame/diff 内容、跨仓或 HTTP/UI 入口。
+- 库内文件历史 + #70 最小只读 HTTP 入口；不证明 Git 对象签名/可信历史，
+  不跟随 replace refs（`GIT_NO_REPLACE_OBJECTS=1`），不提供 blame/diff 内容、
+  跨仓或 UI 入口。HTTP 入口（`GET /api/v1/file/history`，必填显式
+  `snapshot_id` + `path`，可选 `limit`/`max_commits_scanned`/
+  `max_output_bytes`）只读绑定服务端启动时固定的授权本地仓 root（或程序化
+  构造未传 root 时回退到 immutable manifest 的 `root`）；请求不能选择仓库
+  或 commit。dirty/legacy/非 Git 快照映射 `409 snapshot_revision_unavailable`，
+  缺对象映射 `409 history_object_missing`，partial clone 映射 `409
+  history_repository_unsupported`，非 Git root 映射 `409
+  history_repository_unavailable`；shallow 与 limit/scan/output cap 返回
+  `200` + `complete=false`/`incomplete_reasons`；错/旧 pin 为 `409
+  snapshot_mismatch`。详见 `docs/api-v1.md` 4.2 节，契约测试在
+  `crates/xref-server/tests/file_history.rs`。
 - 真实 Git fixture 依赖本机 `git` 命令（与索引 provenance 捕获一致）。
 
 ## 测试与复现
@@ -140,6 +152,7 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
 cargo test -p xref-index --test git_history -- --nocapture
 cargo test -p xref-index --test git_history_version -- --nocapture
 cargo test -p xref-index --lib history
+cargo test -p xref-server --test file_history -- --nocapture
 ```
 
 `crates/xref-index/tests/git_history.rs` 共 9 个真实临时 Git fixture 用例：

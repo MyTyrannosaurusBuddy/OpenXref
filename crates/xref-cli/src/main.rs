@@ -153,6 +153,7 @@ enum Cmd {
     Serve {
         #[arg(short, long, default_value = ".xref")]
         index: PathBuf,
+        /// Fixed source root; for /api/v1/file/history it is the authorized local repo root.
         #[arg(short, long)]
         root: Option<PathBuf>,
         #[arg(short, long, default_value_t = 7890)]

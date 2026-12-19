@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -77,6 +77,8 @@ pub struct SnapshotData {
     doc_to_file: HashMap<u32, i64>,
     generation: String,
     sqlite_path: std::path::PathBuf,
+    /// Source root recorded in the immutable generation manifest.
+    source_root: Option<PathBuf>,
     readiness: SnapshotReadinessFiles,
     import: Option<serde_json::Value>,
     /// Immutable capture-time source revision provenance from the manifest.
@@ -528,6 +530,11 @@ pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<Snapsho
         doc_to_file,
         generation: generation.to_string(),
         sqlite_path: sqlite_path.clone(),
+        source_root: manifest
+            .get("root")
+            .and_then(serde_json::Value::as_str)
+            .filter(|root| !root.is_empty())
+            .map(PathBuf::from),
         readiness: SnapshotReadinessFiles {
             sqlite_path,
             sqlite_len,
@@ -637,6 +644,11 @@ impl Searcher {
     /// immutable manifest. Legacy manifests return `None`.
     pub fn source_revision_metadata(&self) -> Option<&serde_json::Value> {
         self.snapshot.source_revision.as_ref()
+    }
+
+    /// Source root recorded in this generation's immutable manifest.
+    pub fn source_root(&self) -> Option<&Path> {
+        self.snapshot.source_root.as_deref()
     }
 
     /// Capture-time per-mount repository provenance recorded in this

@@ -33,6 +33,11 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
+use xref_index::history::{
+    recent_file_history_for_snapshot, FileHistoryEntry, FileHistoryOptions, HistoryError,
+    DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_COMMITS_SCANNED, DEFAULT_MAX_OUTPUT_BYTES,
+    MAX_COMMITS_SCANNED, MAX_HISTORY_LIMIT, MAX_OUTPUT_BYTES,
+};
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, QueryError, Searcher, SearcherPool, TreeEntry,
     TreePageCursor,
@@ -388,6 +393,9 @@ pub struct AppState {
     queue_timeout: Duration,
     cors_enabled: bool,
     static_dir: Option<PathBuf>,
+    /// Fixed operator-authorized local repository root for the history API.
+    /// `None` falls back to the immutable generation manifest's `root`.
+    history_repo_root: Option<PathBuf>,
     readiness_cache: Mutex<Option<ReadinessCache>>,
 }
 
@@ -396,7 +404,7 @@ type Shared = Arc<AppState>;
 impl AppState {
     #[cfg(test)]
     fn with_timeout(pool: Arc<SearcherPool>, workers: usize, queue_timeout: Duration) -> Arc<Self> {
-        Self::with_options(pool, workers, Some(queue_timeout), false, None)
+        Self::with_options(pool, workers, Some(queue_timeout), false, None, None)
     }
 
     fn with_options(
@@ -405,6 +413,7 @@ impl AppState {
         queue_timeout: Option<Duration>,
         cors_enabled: bool,
         static_dir: Option<PathBuf>,
+        history_repo_root: Option<PathBuf>,
     ) -> Arc<Self> {
         let queue_timeout = queue_timeout.unwrap_or_else(|| {
             let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
@@ -424,6 +433,7 @@ impl AppState {
             queue_timeout,
             cors_enabled,
             static_dir,
+            history_repo_root,
             readiness_cache: Mutex::new(None),
         })
     }
@@ -680,6 +690,8 @@ pub fn effective_workers(requested: usize, available: usize) -> usize {
 }
 
 pub struct ServerOptions {
+    /// Fixed source/workspace root; also the operator-authorized local
+    /// repository root used by the read-only file history endpoint.
     pub root: PathBuf,
     pub index_dir: PathBuf,
     pub static_dir: Option<PathBuf>,
@@ -707,6 +719,19 @@ pub fn router_with_workers(
     workers: usize,
     cors_origins: Vec<String>,
 ) -> Router {
+    router_with_workers_and_history_root(pool, static_dir, workers, cors_origins, None)
+}
+
+/// Build the axum app with an explicit fixed local repository root authorized
+/// for read-only file history. The HTTP request can never select or override
+/// this root; `None` uses the loaded generation manifest's captured `root`.
+pub fn router_with_workers_and_history_root(
+    pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    history_repo_root: Option<PathBuf>,
+) -> Router {
     let workers = effective_workers(workers, pool.workers());
     let valid_origins: Vec<axum::http::HeaderValue> = cors_origins
         .iter()
@@ -726,10 +751,12 @@ pub fn router_with_workers(
         None,
         !valid_origins.is_empty(),
         static_dir.clone(),
+        history_repo_root,
     );
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
         .route("/api/v1/file", get(v1_file))
+        .route("/api/v1/file/history", get(v1_file_history))
         .route("/api/v1/file/symbols", get(v1_file_symbols))
         .route("/api/v1/tree", get(v1_tree))
         .route("/api/v1/include", get(v1_include))
@@ -783,11 +810,12 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
         None => SearcherPool::open(&opts.index_dir, workers)?,
     };
     let workers = effective_workers(workers, pool.workers());
-    let app = router_with_workers(
+    let app = router_with_workers_and_history_root(
         pool,
         opts.static_dir.clone(),
         workers,
         opts.cors_origins.clone(),
+        Some(opts.root.clone()),
     );
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
@@ -1045,6 +1073,93 @@ async fn v1_file(
 fn v1_file_in(searcher: &Searcher, p: V1File) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     file_window_json(searcher, &p.path, p.start_line, p.end_line).map(Json)
+}
+
+#[derive(Deserialize)]
+struct V1FileHistory {
+    path: String,
+    snapshot_id: Option<String>,
+    limit: Option<usize>,
+    max_commits_scanned: Option<usize>,
+    max_output_bytes: Option<usize>,
+}
+
+async fn v1_file_history(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1FileHistory>,
+) -> Result<Json<Value>, ApiError> {
+    let configured_root = st.history_repo_root.clone();
+    run(&st, move |s| v1_file_history_in(s, p, configured_root)).await
+}
+
+fn history_entry_json(entry: &FileHistoryEntry) -> Value {
+    json!({
+        "commit": entry.commit,
+        "parents": entry.parents,
+        "author_name": entry.author_name,
+        "author_email": entry.author_email,
+        "author_time": entry.author_time,
+        "committer_time": entry.committer_time,
+        "subject": entry.subject,
+    })
+}
+
+/// `GET /api/v1/file/history` — bounded read-only recent history for one
+/// literal repo-relative path, starting at the clean commit recorded in the
+/// pinned immutable snapshot. The repository root is fixed by the server
+/// configuration (or the loaded generation manifest); no request parameter
+/// can select a repository or revision.
+fn v1_file_history_in(
+    searcher: &Searcher,
+    p: V1FileHistory,
+    configured_root: Option<PathBuf>,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().map(str::trim).unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/file/history and must be non-empty".to_string(),
+        ));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let repo_root = configured_root
+        .or_else(|| searcher.source_root().map(Path::to_path_buf))
+        .ok_or_else(|| {
+            ApiError::history_repository_unavailable(
+                "no fixed authorized local repository root is configured for history".to_string(),
+            )
+        })?;
+    let options = FileHistoryOptions {
+        limit: p.limit.unwrap_or(DEFAULT_HISTORY_LIMIT),
+        max_commits_scanned: p.max_commits_scanned.unwrap_or(DEFAULT_MAX_COMMITS_SCANNED),
+        max_output_bytes: p.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
+    };
+    let manifest = match searcher.source_revision_metadata() {
+        Some(source) => json!({ "source_revision": source }),
+        None => json!({}),
+    };
+    let history = recent_file_history_for_snapshot(&repo_root, &manifest, &p.path, options)
+        .map_err(history_api_error)?;
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "recorded_commit": history.recorded_commit,
+        "path": history.path,
+        "limit": history.limit,
+        "max_commits_scanned": history.max_commits_scanned,
+        "max_output_bytes": history.max_output_bytes,
+        "entries": history.entries.iter().map(history_entry_json).collect::<Vec<_>>(),
+        "commits_scanned": history.commits_scanned,
+        "output_bytes": history.output_bytes,
+        "complete": history.complete,
+        "truncated": history.truncated,
+        "shallow": history.shallow,
+        "renames_followed": history.renames_followed,
+        "rename_boundary_note": history.rename_boundary_note,
+        "incomplete_reasons": history
+            .incomplete_reasons
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect::<Vec<_>>(),
+    })))
 }
 
 /// Shared bounded file-window read used by GET /file and POST /context.
@@ -2785,6 +2900,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/stats",
             "/api/v1/search",
             "/api/v1/file",
+            "/api/v1/file/history",
             "/api/v1/file/symbols",
             "/api/v1/tree",
             "/api/v1/include",
@@ -2806,6 +2922,12 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "refs_limit_max": 1_000,
             "relationship_limit_default": xref_index::store::DEFAULT_RELATIONSHIP_LIMIT,
             "relationship_limit_max": xref_index::store::MAX_RELATIONSHIP_LIMIT,
+            "history_limit_default": DEFAULT_HISTORY_LIMIT,
+            "history_limit_max": MAX_HISTORY_LIMIT,
+            "history_commit_scan_default": DEFAULT_MAX_COMMITS_SCANNED,
+            "history_commit_scan_max": MAX_COMMITS_SCANNED,
+            "history_output_bytes_default": DEFAULT_MAX_OUTPUT_BYTES,
+            "history_output_bytes_max": MAX_OUTPUT_BYTES,
             "symbols_limit_max": 500,
             "files_limit_max": 500,
             "spans_max": MAX_SPANS,
@@ -2828,6 +2950,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "workspace_catalog": true,
             "snapshot_catalog": true,
             "file_outline": true,
+            "file_history": true,
             "tree_direct_children_pagination": true,
             "refs_keyset_cursor": true,
             "context_batch": true,
@@ -3320,6 +3443,66 @@ impl ApiError {
             ),
         }
     }
+    fn snapshot_revision_unavailable(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "snapshot_revision_unavailable",
+            message,
+        }
+    }
+    fn history_repository_unavailable(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "history_repository_unavailable",
+            message,
+        }
+    }
+    fn history_repository_unsupported(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "history_repository_unsupported",
+            message,
+        }
+    }
+    fn history_object_missing(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "history_object_missing",
+            message,
+        }
+    }
+    fn history_git_unsupported(message: String) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "history_git_unsupported",
+            message,
+        }
+    }
+}
+
+fn history_api_error(error: HistoryError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        HistoryError::InvalidLimit { .. }
+        | HistoryError::InvalidCommitScanCap { .. }
+        | HistoryError::InvalidOutputByteCap { .. }
+        | HistoryError::InvalidPath { .. } => ApiError::bad_request(message),
+        HistoryError::SnapshotRevisionUnavailable { .. } | HistoryError::InvalidCommitId { .. } => {
+            ApiError::snapshot_revision_unavailable(message)
+        }
+        HistoryError::PathUnavailable { .. } => ApiError::not_found(message),
+        HistoryError::NotGitRepository { .. } => ApiError::history_repository_unavailable(message),
+        HistoryError::UnsupportedRepository { .. } => {
+            ApiError::history_repository_unsupported(message)
+        }
+        HistoryError::UnsupportedGitVersion { .. } => ApiError::history_git_unsupported(message),
+        HistoryError::CommitUnavailable { .. } | HistoryError::MissingObject { .. } => {
+            ApiError::history_object_missing(message)
+        }
+        HistoryError::MalformedCommit { .. } | HistoryError::GitCommand { .. } => {
+            ApiError::internal(message)
+        }
+    }
 }
 
 impl std::fmt::Display for ApiError {
@@ -3705,6 +3888,7 @@ mod tests {
             Some(Duration::from_secs(5)),
             false,
             static_dir,
+            None,
         )
     }
 

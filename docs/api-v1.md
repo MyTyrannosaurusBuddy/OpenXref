@@ -200,11 +200,15 @@ dry-run、自动 rollback）仍是后续工作。
 
 返回 version/limits/feature negotiation：
 `api_version`、`snapshot_id`、`index_format`、`build`、`endpoints[]`、
-`limits`（search/offset/file lines/file symbols/refs/relationships/symbols/files/spans）、
+`limits`（search/offset/file lines/file symbols/refs/relationships/file history/symbols/files/spans）、
 `features`（full text、definition/symbol/file search、refs、relationships、
-refs keyset cursor、include、workspace/snapshot catalog、file outline）以及
-`languages[]`。关系端点限额为 `relationship_limit_default=20`、
-`relationship_limit_max=100`。
+refs keyset cursor、include、workspace/snapshot catalog、file outline、
+file history）以及 `languages[]`。关系端点限额为
+`relationship_limit_default=20`、`relationship_limit_max=100`；文件历史限额为
+`history_limit_default=20`/`history_limit_max=100`、
+`history_commit_scan_default=256`/`history_commit_scan_max=4096`、
+`history_output_bytes_default=262144`/`history_output_bytes_max=1048576`，
+且 `features.file_history=true`。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
 `filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
@@ -268,6 +272,81 @@ outline 面向导航，默认不返回 `kind=variable` 与 `kind=field`：函数
 临时变量和结构体成员会淹没函数、类型和宏。需要成员的数据型客户端显式传
 `include_variables=true` / `include_fields=true`；`truncated` 按过滤后的
 结果计算。
+
+## 4.2 `GET /api/v1/file/history`
+
+固定提交的单文件最近历史只读 HTTP 入口（#70），桥接库
+`xref-index::history::recent_file_history_for_snapshot`；不做 blame、diff、
+UI、rename follow、跨项目历史、自动 fetch 或历史索引，也不提供多文件/目录
+历史或分页 cursor。
+
+请求：**必填显式** `snapshot_id`、`path`（规范化 repo 相对路径：非空、`/`
+分隔、无绝对路径/`..`/`.`/空段/反斜杠/控制字符、长度 <=4096 字节），可选
+`limit`（默认 20，上限 100）、`max_commits_scanned`（默认 256，上限 4096）、
+`max_output_bytes`（默认 262144，上限 1048576）；`0`/超上限/非法数字返回
+`400 bad_request`，不静默 clamp。缺少/空 `snapshot_id` 返回 `400
+bad_request`；不匹配 loaded snapshot（含旧 pin）返回 `409
+snapshot_mismatch`。未知扩展参数按全局约定忽略，不能覆盖仓库/commit。
+
+固定提交与本地仓来源：
+
+- 历史起点 commit 只来自 pinned snapshot immutable manifest 的
+  `source_revision`（`kind=git`、`status=clean`、完整 commit）；绝不读取 live
+  HEAD、当前脏工作树或索引内容冒充旧版本。dirty/unknown/legacy/非 Git 快照
+  返回 `409 snapshot_revision_unavailable`，不是空 200 历史。
+- 本地仓来源是服务端启动时固定的授权路径：`ServerOptions.root`（CLI
+  `xref serve --root` 或启动时从所选 generation manifest 解析的 root）；
+  程序化构造未显式传 root 时仅回退到该 generation immutable manifest 的
+  `root`。HTTP 请求没有任何 `repo`/`root`/`commit` 参数可改变它。仓库必须是
+  单个 Git worktree top-level 且非 partial/promisor clone；底层仍只调用只读
+  Git plumbing、设置 `GIT_NO_LAZY_FETCH=1`、要求 Git >=2.45，不
+  fetch/checkout/写对象库。
+
+响应（200）：`snapshot_id`、`recorded_commit`、`path`、`limit`、
+`max_commits_scanned`、`max_output_bytes`、`entries[]`（与库
+`FileHistoryEntry` 一致：`commit`、`parents[]`、`author_name`、
+`author_email`、`author_time`、`committer_time`、`subject`）、
+`commits_scanned`、`output_bytes`、`complete`、`truncated`、`shallow`、
+`renames_followed=false`、`rename_boundary_note`、`incomplete_reasons[]`
+（`limit_reached`、`commit_scan_limit_reached`、`output_byte_limit_reached`、
+`shallow_repository`）。条目按 commit 从新到旧返回 literal 路径历史；merge
+commit 若相对任一 parent 改变该路径则计入；不跟随 rename。
+
+部分结果（200 partial）：达到 `limit`/`max_commits_scanned`/
+`max_output_bytes` 或 shallow 时仍返回 `200` 且显式带
+`complete=false`、`incomplete_reasons`；`truncated` 只反映 cap 类原因
+（limit/scan/output），`complete` 仅当 `incomplete_reasons` 为空。因此
+shallow 可以是 `truncated=false && complete=false`。partial 不是错误，也不能
+当作完整历史。
+
+错误映射：
+
+- `400 bad_request`：缺/空 `snapshot_id`、malformed query、非法
+  `path`/`limit`/`max_commits_scanned`/`max_output_bytes`
+  （`HistoryError::Invalid*`）。
+- `404 not_found`：路径在 recorded commit 不是 tracked blob
+  （`PathUnavailable`）。
+- `409 snapshot_mismatch`：`snapshot_id` 不是 loaded snapshot（含旧 pin）。
+- `409 snapshot_revision_unavailable`：dirty/unknown/legacy/非 Git 快照，
+  或 manifest 中 recorded commit 格式非法
+  （`SnapshotRevisionUnavailable`/`InvalidCommitId`）。
+- `409 history_repository_unavailable`：固定授权 root 不是单一 Git worktree
+  top-level（`NotGitRepository`）或未配置。
+- `409 history_repository_unsupported`：partial/promisor clone
+  （`UnsupportedRepository`）。
+- `409 history_object_missing`：recorded/祖先 commit 或 tree/object 缺失或
+  不可读（`CommitUnavailable`/`MissingObject`）。
+- `500 history_git_unsupported`：Git <2.45 或版本无法解析
+  （`UnsupportedGitVersion`）；`500 internal`：malformed commit 或 Git 命令
+  执行失败。
+
+测试：`crates/xref-server/tests/file_history.rs` 5 项真实临时 Git fixture +
+HTTP router 用例：pin B 只见 A、pin C 见 C/A、pin D 见 D/C/A，逐字段与独立
+`git log/show/cat-file` oracle 对拍；limit/scan/output cap 200 partial；旧/
+错 pin 409；shallow 200 partial；dirty/legacy/非 Git 快照 409；缺祖先/tree
+对象 409 `history_object_missing`；partial marker 409；非 Git 授权 root；请求
+附带 `repo`/`root`/`commit` 未知参数不改变固定来源；并核对 capabilities。
+复现：`cargo test -p xref-server --test file_history -- --nocapture`。
 
 ## 5. `GET /api/v1/xref/spans`
 
