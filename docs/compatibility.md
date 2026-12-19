@@ -208,8 +208,10 @@ the new binary against the old index, does not test automatic migration,
 does not tag/sign/publish, and covers only the exact pair of bundles passed
 on the command line. Actual execution requires a host that can run the
 bundles' packaged binary; a cross-platform `--dry-run` verifies bundle
-identity only. Fixed bundle SHAs, commands, and the Linux actual-run versus
-Windows dry-run evidence are recorded in `docs/release-external-checksums.md`.
+identity only. Fixed bundle SHAs, commands, and the Linux actual-run evidence
+plus native Windows x86_64 fixed-package actual-run (#69: 21→22
+reject/rollback-read and 22→22 read/rollback) are recorded in
+`docs/release-external-checksums.md`.
 
 ## Source and user data
 

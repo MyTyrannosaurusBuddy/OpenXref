@@ -339,12 +339,64 @@ bash deploy/release/upgrade-rollback-smoke.sh --dry-run \
   - 本地 `--dry-run` 同样通过（`extractor_version`/`old_generation`/
     `sqlite_sidecars` 为 `not-executed (dry-run)`，`checks` 含
     `golden-versions`）。
-- **只做 dry-run（Windows）**：Windows x86_64 + Git Bash + Python 3.12.10，
-  对同一对 Linux 归档执行 `--dry-run`（上述 89b9297→25a86c7 与
-  c2fad54→25a86c7 两条）均退出 0，`host_platform: windows/amd64`，
-  `dry_run: true`，`golden_sha256` 同上，`extractor_version`/`old_generation`/
-  `sqlite_sidecars` 为 `not-executed (dry-run)`；**未执行**归档内 Linux binary，
-  因此不声称 Windows 真二进制升级/回退通过。
+- **历史 cross-platform dry-run（Windows，仅验证归档身份）**：Windows x86_64 +
+  Git Bash + Python 3.12.10，对 Linux 归档执行 `--dry-run`（上述
+  89b9297→25a86c7 与 c2fad54→25a86c7 两条）均退出 0，
+  `host_platform: windows/amd64`，`dry_run: true`，`golden_sha256` 同上，
+  `extractor_version`/`old_generation`/`sqlite_sidecars` 为
+  `not-executed (dry-run)`；未执行归档内 Linux binary，不把该历史结果当作
+  Windows 真二进制升级/回退通过。
+- **原生 Windows x86_64 实跑（#69，Windows 11/64-bit + Git Bash 5.2.37 +
+  Python 3.12.10 + Rust 1.99.1 + Node 24.14.1）**：为同一组固定提交在本地
+  clean detached worktree 构建 Windows x86_64 包（web 用各自提交的源码
+  `npm run build`，binary `cargo build --release -p xref-cli`，再用各提交的
+  `deploy/release/package.sh ci-<short> windows dist` 打包；Windows Git Bash
+  下显式传 `XREF_BIN=target/release/xref.exe`，未修改 package/release 流程）。
+  本地固定包目录
+  `C:\Users\wxj\AppData\Local\Temp\opencode\openxref-69\dist\`，日志
+  `gate-old21-new22.log` / `gate-old22-new22.log`：
+
+  | 角色 | 归档 | archive SHA-256 | build SHA | format | extractor |
+  |---|---|---|---|---|---|
+  | 旧包（format 21） | `openxref-ci-89b9297-windows.tar.gz` | `8d2616451cdae0cd3360517e5029e13c192faf1668de1fd45630cdf415b1026b` | `89b9297136df453f8e68260beae228bc852c9f08` | 21 | 实际运行 43 |
+  | 旧包（format 22） | `openxref-ci-c2fad54-windows.tar.gz` | `4e0e204197897e4c9b6477207b040239de1130603aeb2d271f91d575a09b9390` | `c2fad5449f14003ec95d00125d267972d1fdf599` | 22 | 实际运行 43 |
+  | 新包（format 22） | `openxref-ci-25a86c7-windows.tar.gz` | `cdf96b9a9ca61f6f91ee3c328d924f0498146f0ace15aa0d7400e2c50dfb144a` | `25a86c791f2e1ecdd0427e72d20341a4b58012fb` | 22 | 实际运行 43 |
+
+  实跑命令与结果（均退出 0，`dry_run: false`，
+  `host_platform: windows/amd64`，`golden_sha256:
+  89b8602f1ec876f48f289f65db71a1de5c9324df56006a1d7904754c38ac46b9`）：
+
+  ```bash
+  bash deploy/release/upgrade-rollback-smoke.sh \
+    C:/Users/wxj/AppData/Local/Temp/opencode/openxref-69/dist/openxref-ci-89b9297-windows.tar.gz \
+    C:/Users/wxj/AppData/Local/Temp/opencode/openxref-69/dist/openxref-ci-25a86c7-windows.tar.gz
+  # exit 0; mode: unsupported-format-reject; old/new format 21/22;
+  # old_generation: gen-1797671942430;
+  # checks: archive-verify, old-index, content-golden, sidecars-validated,
+  #   new-format-rejected, old-index-unchanged, rollback-old-read,
+  #   rollback-index-unchanged
+  # sqlite_sidecars: generations/gen-1797671942430/index.sqlite-shm=32768;...-wal=0
+  # 新包 CLI/serve 均拒绝 format 21 且原创建 generation 文件逐字节未变；
+  # 旧包回退读取 golden 搜索 2 hits / 文件窗口 / snapshot_id 校验通过
+
+  bash deploy/release/upgrade-rollback-smoke.sh \
+    C:/Users/wxj/AppData/Local/Temp/opencode/openxref-69/dist/openxref-ci-c2fad54-windows.tar.gz \
+    C:/Users/wxj/AppData/Local/Temp/opencode/openxref-69/dist/openxref-ci-25a86c7-windows.tar.gz
+  # exit 0; mode: same-format-read; old/new format 22/22;
+  # old_generation: gen-1797671951025;
+  # checks: archive-verify, old-index, content-golden, sidecars-validated,
+  #   new-read, old-index-unchanged, rollback-old-read,
+  #   rollback-index-unchanged
+  # sqlite_sidecars: generations/gen-1797671951025/index.sqlite-shm=32768;...-wal=0
+  # 新包 CLI search + serve(health/capabilities/stats/search/file/web assets)
+  # 读取旧 generation 通过 golden 内容校验；旧包回退同样通过；
+  # 前后 CURRENT 与 retained generation 文件 SHA-256 对比未变
+  ```
+
+  `old_generation` 为每次实跑临时目录中旧包新建 generation 的实际值；
+  CURRENT 与旧 generation 树的逐字节不变由门禁的 `old-index-unchanged` /
+  `rollback-index-unchanged` 检查记录。该实跑只验证这两对本地 Windows 包，
+  未修改发布流程/tag/迁移，未重跑 Linux 或 macOS。
 - **macOS**：未实跑（无 macOS 主机与固定 macOS bundle）；`--dry-run` 逻辑平台
   无关但未在 macOS 上执行，不报绿。
 
@@ -355,6 +407,7 @@ extractor 版本及固定 fixture 内容，版本或内容变化须显式更新 
 测试期望；文件/命中文本按 CRLF/CR→LF 规范化比较（path/行窗/snapshot_id 精确），
 不验证行尾字节本身；身份信任锚仍是当前仓库的 `verify-archive.sh`/
 `verify-manifest.py` 和 `RELEASE-INFO.json`（同 D 切片威胁模型，不是可复现构建或
-签名证明）。真实实跑仅在 Linux x86_64 WSL2；Windows 仅 Git Bash dry-run；
+签名证明）。真实实跑已覆盖 Linux x86_64 WSL2（固定 Linux 包）与原生
+Windows x86_64（#69 固定 Windows 包：21→22 拒绝/旧包回读、22→22 读回/回退）；
 macOS 未运行。CI 的 `Release gate unit tests` 运行 15 项 hermetic 测试；未改
 package/install dry-run 或 release workflow 主干。
