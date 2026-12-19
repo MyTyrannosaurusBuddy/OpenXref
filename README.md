@@ -103,17 +103,20 @@ L1 parse outcomes are mutually exclusive counts with priority
 (`errors > 0`) and extraction still ran (never equated with whole-file
 failure), `parse_zero_symbols_files` is a clean parse with zero symbols
 (e.g. empty/comment-only), and `parse_with_symbols_files` is a clean parse
-with symbols. Outcome counts reconcile against `parsed_files`
-(`parse_outcome.counts_consistent`), while `counts_consistent` also checks
-`captured_l0_only_files + captured_l1_files == captured_files`; no parse
-paths are exposed. Walker pre-exclusions (hidden/ignored paths and
+with symbols. In a non-noop build these counts classify the L1 **facts** for
+all captured L1 files, **including facts-cache hits** (`parse_outcome.scope =
+"non_noop_build_l1_facts_including_cache_reuse"`); they are not a claim that
+the parser was invoked for every file. Outcome counts reconcile against
+`parsed_files` (`parse_outcome.counts_consistent`), while `counts_consistent`
+also checks `captured_l0_only_files + captured_l1_files == captured_files`;
+no parse paths are exposed. Walker pre-exclusions (hidden/ignored paths and
 `.git`/`.repo`/`out`/`node_modules`/`target`/`.gradle`/`.idea`/`.vscode`) are
 outside the denominator. `skip_examples` is capped at 3 paths per reason (never
 a full path list). The legacy `skipped_files` field keeps its pre-change
 meaning (`nul + encoding + other`, excluding over-size discoveries) and is
 repeated in diagnostics as `legacy_skipped_files`; use `skipped_files_total`
 for the full reason breakdown. A no-op build still returns the same summary
-shape with `noop: true` and `parsed_files: 0`; since no files are parsed, all
+shape with `noop: true` and `parsed_files: 0`; since no analysis runs, all
 four parse-outcome counts are 0 while `captured_l0_only_files` /
 `captured_l1_files` keep their captured-file denominators.
 

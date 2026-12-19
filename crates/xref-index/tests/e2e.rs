@@ -6937,9 +6937,17 @@ fn index_diagnostics_distinguish_parse_outcomes_and_noop_scope() {
         ])
     );
     assert_eq!(
-        dj["parse_outcome"]["denominator"],
-        "parsed_files (0 on no-op); captured_l1_files = captured_files - captured_l0_only_files"
+        dj["parse_outcome"]["scope"],
+        "non_noop_build_l1_facts_including_cache_reuse"
     );
+    assert_eq!(
+        dj["parse_outcome"]["denominator"],
+        "parsed_files (L1 facts classified in this non-noop build, including facts-cache hits; 0 on no-op); captured_l1_files = captured_files - captured_l0_only_files"
+    );
+    assert!(dj["parse_outcome"]["notes"]["cache_reuse"]
+        .as_str()
+        .unwrap()
+        .contains("facts-cache hits"));
     let parse_json = dj["parse_outcome"].to_string();
     for leaked in ["normal.c", "empty.c", "broken.c", "notes.txt"] {
         assert!(
@@ -6948,7 +6956,39 @@ fn index_diagnostics_distinguish_parse_outcomes_and_noop_scope() {
         );
     }
 
-    // No-op parses nothing: outcome counts are 0 while captured denominator
+    // Change only an L0 file: the build is non-noop, all three L1 facts come
+    // from the facts cache (hits=3/misses=0), yet parse outcome classification
+    // still covers those L1 facts and must not be described as re-parsing.
+    write(root.path(), "notes.txt", "l0 only marker changed\n");
+    let l0_changed = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!l0_changed.noop);
+    assert_eq!(l0_changed.facts.hits, 3);
+    assert_eq!(l0_changed.facts.misses, 0);
+    assert_eq!(l0_changed.diagnostics.captured_l1_files, 3);
+    assert_eq!(l0_changed.diagnostics.parsed_files, 3);
+    assert_eq!(l0_changed.diagnostics.parse_failed_files, 0);
+    assert_eq!(l0_changed.diagnostics.parse_degraded_files, 1);
+    assert_eq!(l0_changed.diagnostics.parse_zero_symbols_files, 1);
+    assert_eq!(l0_changed.diagnostics.parse_with_symbols_files, 1);
+    let changed_json = l0_changed.to_json();
+    assert_eq!(changed_json["noop"], false);
+    assert_eq!(
+        changed_json["diagnostics"]["parse_outcome"]["scope"],
+        "non_noop_build_l1_facts_including_cache_reuse"
+    );
+    assert!(
+        changed_json["diagnostics"]["parse_outcome"]["notes"]["cache_reuse"]
+            .as_str()
+            .unwrap()
+            .contains("facts-cache hits")
+    );
+    assert_eq!(changed_json["diagnostics"]["counts_consistent"], true);
+    assert_eq!(
+        changed_json["diagnostics"]["parse_outcome"]["counts_consistent"],
+        true
+    );
+
+    // No-op runs no analysis: outcome counts are 0 while captured denominator
     // stays stable and consistency still reconciles captured files.
     let current = fs::read_to_string(idx.path().join("CURRENT")).unwrap();
     let again = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
