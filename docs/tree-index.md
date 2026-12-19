@@ -82,7 +82,7 @@
 - 匹配与排序语义：对规范化工作区完整文件路径做原始、大小写敏感的
   `path.starts_with(prefix)` 前缀匹配（空 prefix 匹配全部路径），按完整路径
   升序（Rust `String` 顺序，即 UTF-8 字节字典序；路径唯一）取前 `limit` 个。
-  它是**字节前缀**而非路径段边界：例如 `project/src` 也会匹配
+  它是**字节前缀**而非路径段边界：`a` 也会匹配 `ab`，`project/src` 也会匹配
   `project/src2/other.c`；`prefix` 恰好等于某文件路径时也包含共享该字节前缀
   的更长路径。相似前缀不匹配（`ab` 不会被 `a` 匹配）、大小写精确
   （`Project` 不匹配 `project/`）、Unicode 原样按字节比较；不同目录的重复
@@ -95,11 +95,12 @@
 - 访问量：`PathPrefixWork { algorithm="sorted_path_prefix_binary_search",
   binary_search_probes, sequential_paths_checked, paths_accessed,
   entries_returned }`。先用二分查找第一个 `path >= prefix` 的 lower bound
-  （最多 `ceil(log2 F)` 次路径访问，F 为 snapshot 文件数），随后顺序检查至多
-  `limit + 1` 条路径（当页条目 + 截断 lookahead/首个非匹配终止）。因此查询
-  访问量为 `O(log F + limit)`，不扫描或排序无关路径；`paths_accessed` 是路径
-  访问次数，不含字符串比较的字节成本或 `HashMap` 内部探测。索引构建期对
-  `path_order` 排序为 `O(F log F)` 一次，估算堆字节包含该 vector 容量。
+  （最多 `ceil(log2(F + 1))` 次路径访问，F 为 snapshot 文件数；例如 F=1,024
+  时左端查询最多 11 次探测，而非 10），随后顺序检查至多 `limit + 1` 条路径
+  （当页条目 + 截断 lookahead/首个非匹配终止）。因此查询访问量为
+  `O(log F + limit)`，不扫描或排序无关路径；`paths_accessed` 是路径访问次数，
+  不含字符串比较的字节成本或 `HashMap` 内部探测。索引构建期对 `path_order`
+  排序为 `O(F log F)` 一次，估算堆字节包含该 vector 容量。
 - 不可变代隔离：每次增量重建（含改名/删除）生成新 generation 的新 snapshot
   和新的 `path_order`；已加载的旧 snapshot / retained generation 保留旧
   `path_order` 与旧 `FileMeta`，不受新代改名影响；回滚 `CURRENT` 重新打开即
@@ -113,19 +114,20 @@
   确定性合成 10,000 / 100,000 路径（含重复 basename `dup.c` / `文件.c`、
   Unicode `中文/文件.c` / `😀`、大小写 `Project` 与 `project/`、相似前缀
   `project/src` 与 `project/src2`、目标嵌套路径及约 10 万条无关目录路径），
-  对所有 16 个 prefix × `limit=1/7/20/100` 用**独立排序 oracle**（直接遍历
+  对所有 17 个 prefix × `limit=1/7/20/100` 用**独立排序 oracle**（直接遍历
   全量 `HashMap`，过滤 `starts_with` 后按完整路径排序取前 K，不调用索引）逐
   字段核对 `entries`、`truncated` 与访问量上界。断言 10k vs 100k 同 prefix/
   limit 的 `sequential_paths_checked` 完全相等，且 100k 的二分探测与总路径
   访问量不超过 10k 的对应值 + 4（10 倍无关路径只多 O(log N)）；同时验证
-  `binary_search_probes <= ceil(log2 F)`、
+  `binary_search_probes <= ceil(log2(F+1))`、
   `sequential_paths_checked <= limit+1`、
   `paths_accessed == probes + sequential`。本地 debug 运行诊断：
   `10k build_ms=87.539, 100k build_ms=1054.382, max_probes=17,
   max_paths_accessed=118`（max_paths_accessed 来自 `limit=100` 的查询；build_ms
   仅为本机 debug 单次观测，不是 release benchmark）。显式 spot check：
-  `project/src` 命中 `project/src2/other.c`，`Project` 只命中
-  `Project/case.c`，Unicode 前缀完整；basename-only `dup.c`/`文件.c` 与
+  `a` 命中 `ab/file.c`、`project/src` 命中 `project/src2/other.c`，
+  `Project` 只命中 `Project/case.c`，Unicode 前缀完整；basename-only
+  `dup.c`/`文件.c` 与
   substring/suffix `src/dup.c`/`deep/z.c` 均返回空且 `truncated=false`。
 - `path_prefix_top_k_incremental_rename_isolates_old_pinned_snapshot`：真实索引
   `a/old.c → a/new.c`、`中文/旧名.c → 中文/新名.c` 增量重建发布新 generation；

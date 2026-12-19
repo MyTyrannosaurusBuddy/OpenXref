@@ -1159,12 +1159,14 @@ impl Searcher {
 
     /// Bounded path-prefix Quick Open Top-K over the immutable path index.
     ///
-    /// Matches normalized workspace file paths with a raw case-sensitive
-    /// prefix (no basename-only/substring/symbol/directory semantics), ranks
-    /// by path ascending, returns at most `limit` entries (default
+    /// Matches normalized workspace file paths with a raw, non-segment
+    /// case-sensitive byte prefix (`a` also matches `ab`; no
+    /// basename-only/substring/symbol/directory semantics), ranks by path
+    /// ascending, returns at most `limit` entries (default
     /// [`DEFAULT_PATH_PREFIX_LIMIT`], hard cap [`MAX_PATH_PREFIX_LIMIT`]) and
-    /// reports bounded access work. A page is obtained without scanning or
-    /// sorting unrelated paths.
+    /// reports bounded access work: at most `ceil(log2(F + 1))` binary-search
+    /// probes plus at most `limit + 1` sequential path checks, without
+    /// scanning or sorting unrelated paths.
     pub fn file_path_prefix_top_k(
         &self,
         prefix: &str,

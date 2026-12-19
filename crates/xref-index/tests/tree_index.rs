@@ -634,6 +634,7 @@ fn small_directory_query_work_is_invariant_at_10k_and_100k_paths() {
 
 const PATH_PREFIX_TARGETS: &[&str] = &[
     "Project/case.c",
+    "ab/file.c",
     "project/src/a.c",
     "project/src/dup.c",
     "project/src/sub/dup.c",
@@ -700,10 +701,11 @@ fn assert_prefix_page_against_oracle(
         work.paths_accessed,
         work.binary_search_probes + work.sequential_paths_checked
     );
+    // For N >= 1, bit_width(N) == ceil(log2(N + 1)) lower-bound probes.
     let max_probes = (usize::BITS - files.len().max(1).leading_zeros()) as usize;
     assert!(
         work.binary_search_probes <= max_probes,
-        "{label} probes exceed ceil(log2(N)): work={work:?} N={}",
+        "{label} probes exceed ceil(log2(N+1)): work={work:?} N={}",
         files.len()
     );
     assert!(
@@ -762,6 +764,7 @@ fn path_prefix_top_k_100k_matches_oracle_with_duplicates_unicode_and_bounded_wor
 
     let prefixes = [
         "",
+        "a",
         "project/",
         "project/src",
         "project/src/",
@@ -814,6 +817,14 @@ fn path_prefix_top_k_100k_matches_oracle_with_duplicates_unicode_and_bounded_wor
 
     // Raw path-prefix semantics: similar names sharing a byte prefix match;
     // case and Unicode bytes matter; basename-only/substring are not covered.
+    let (a_entries, _, _) = hundred.index.query_path_prefix("a", 20, &hundred.files);
+    assert_eq!(
+        a_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ab/file.c"]
+    );
     let (src_entries, _, _) = hundred
         .index
         .query_path_prefix("project/src", 100, &hundred.files);

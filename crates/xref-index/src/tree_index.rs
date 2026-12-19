@@ -186,10 +186,13 @@ impl PathDirectoryIndex {
     ///
     /// Matching is raw, case-sensitive `path.starts_with(prefix)` on
     /// normalized workspace file paths (no basename-only, substring, symbol
-    /// or directory-recursion semantics). Ranking is path ascending
-    /// (byte/UTF-8 lexical order; paths are unique; id breaks ties). Work is
-    /// O(log F + limit): lower-bound binary search plus at most limit entries
-    /// and one truncation lookahead, independent of unrelated path count.
+    /// or directory-recursion semantics). It is a byte prefix, not a segment
+    /// boundary: `a` also matches `ab`, and `project/src` also matches
+    /// `project/src2/other.c`. Ranking is path ascending (byte/UTF-8 lexical
+    /// order; paths are unique; id breaks ties). Work is O(log F + limit):
+    /// lower-bound binary search (at most `ceil(log2(F + 1))` probes) plus at
+    /// most `limit + 1` sequential path checks (entries + one truncation
+    /// lookahead/nonmatch), independent of unrelated path count.
     pub fn query_path_prefix(
         &self,
         prefix: &str,
