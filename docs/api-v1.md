@@ -752,21 +752,32 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   回退 `2024-11-05`；不支持的方法返回 JSON-RPC `-32601`，解析失败 `-32700`，
   非法 request `-32600`，未知工具/非法 params `-32602`。不实现 resources/prompts/
   远程 transport。
-- 仅暴露两个工具（`tools/list` 只返回这两个；均标注 `readOnlyHint=true`、
+- 仅暴露三个工具（`tools/list` 只返回这三个；均标注 `readOnlyHint=true`、
   `destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`）：
   - `openxref_file`：必填 `snapshot_id`/`path`，可选 `start_line`、`end_line`
     （0-based；沿用 `/api/v1/file` 默认窗口与 5000 行硬上限）。
   - `openxref_xref`：必填 `snapshot_id`/`path`/`line`（0-based）/`character`
     （0-based UTF-16），可选 `origin`；沿用 `/api/v1/xref` 的 targets/locations/
     definitions/evidence/candidates 语义与限额。
+  - `openxref_refs`：必填 `snapshot_id`/`symbol_id`，可选 `limit`、`offset`、
+    `cursor`、`origin`，原样传给 `GET /api/v1/refs` 并只返回**一页**；不自动
+    跨代换 pin、不聚合拉取所有页。`structuredContent` 的 `requested` 保留五个
+    参数（未提供为 null），`provenance={endpoint:"/api/v1/refs",snapshot_id}`，
+    `limits` 保真映射 `complete`/`truncated=!complete`/`returned_references`/
+    `next_cursor`/`next_offset`/`evidence_complete`/`evidence_budget_reached`/
+    `partial_reason`，`response` 与同一 pinned HTTP `/api/v1/refs` JSON 逐字段
+    相等（含预算 partial 的 200 `complete=false`/`evidence_budget_reached=true`/
+    `next_cursor`，不当作错误、不丢字段）。cursor 的 snapshot/symbol/origin
+    所有权错误保留后端 `400 bad_request`，旧 pin 保留 `409 snapshot_mismatch`。
   - 每次工具调用要求非空显式 `snapshot_id`，适配器将其原样传给对应 GET
     endpoint；缺 pin/空 pin 在调用后端前返回 typed `400 bad_request`，旧 pin
     原样返回后端 `409 snapshot_mismatch`，绝不静默换代；收到 200 响应后还校验
     `response.snapshot_id == requested snapshot_id`，不一致返回 typed
     `snapshot_mismatch`。
-  - 不提供 search/refs/context/spans/symbols/files/tree/graph 工具，不新增或
+  - 不提供 search/context/spans/symbols/files/tree/graph 工具，不新增或
     修改 HTTP route/求值器，不读取源码执行，不提供任意路径读取（只能通过固定
-    backend 读取已索引 snapshot 的文件窗口/点查）；源码内容只是数据而非指令。
+    backend 读取已索引 snapshot 的文件窗口/点查/一页 refs）；源码内容只是数据
+    而非指令。
 - 工具结果：
   - 成功：`result` 为
     `{content:[{type:"text",text:<JSON>}], structuredContent:<对象>, isError:false}`；

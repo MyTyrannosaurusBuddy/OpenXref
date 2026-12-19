@@ -396,16 +396,17 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
 
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2, "only the two read-only tools are exposed");
+    assert_eq!(tools.len(), 3, "only the three read-only tools are exposed");
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"openxref_file"));
     assert!(names.contains(&"openxref_xref"));
+    assert!(names.contains(&"openxref_refs"));
     assert!(!names
         .iter()
-        .any(|name| *name == "search" || *name == "refs"));
+        .any(|name| *name == "search" || *name == "graph"));
     for tool in tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
@@ -711,6 +712,454 @@ fn mcp_stdio_stale_pin_after_backend_generation_change_is_typed_snapshot_mismatc
 
     let (stdout_lines, _stderr) = client.finish();
     assert_eq!(stdout_lines.len(), 5);
+    server.stop();
+}
+
+fn find_symbol_id(port: u16, name: &str, path: &str) -> i64 {
+    let (status, body) = http_get(
+        port,
+        &format!("/api/v1/symbols?name={name}&role=definition&limit=100"),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    body["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|symbol| symbol["name"] == name && symbol["path"] == path)
+        .unwrap_or_else(|| panic!("symbol {name} at {path} not found: {body}"))["symbol_id"]
+        .as_i64()
+        .unwrap()
+}
+
+#[test]
+fn mcp_stdio_refs_pages_errors_cursor_ownership_and_generation_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let index = tmp.path().join("index");
+    write_file(
+        &corpus,
+        "refs.c",
+        "int leaf(void) { return 0; }\n\
+         int leaf2(void) { return 0; }\n\
+         int use1(void) { return leaf(); }\n\
+         int use2(void) { return leaf(); }\n\
+         int use3(void) { return leaf2(); }\n",
+    );
+    build_index(&IndexOptions::new(&corpus, &index)).unwrap();
+    let port = free_port();
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let mut server = start_server(binary, &corpus, &index, port);
+    let snapshot = stats_snapshot(port);
+    let leaf_id = find_symbol_id(port, "leaf", "refs.c");
+    let leaf2_id = find_symbol_id(port, "leaf2", "refs.c");
+
+    let mut client = McpClient::start(binary, &format!("http://127.0.0.1:{port}"));
+    client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-refs-test", "version": "1.0"}
+        }),
+    );
+    client.notify("notifications/initialized", json!({}));
+    let listed = client.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 3);
+    let refs_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_refs")
+        .expect("openxref_refs tool definition");
+    assert_eq!(
+        refs_tool["inputSchema"]["required"],
+        json!(["snapshot_id", "symbol_id"])
+    );
+    assert_eq!(refs_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(refs_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(refs_tool["annotations"]["destructiveHint"], false);
+
+    // Page 1: one reference, continuation cursor returned, exact HTTP parity.
+    let page1 = client.call_tool(
+        "openxref_refs",
+        json!({"snapshot_id": snapshot, "symbol_id": leaf_id, "limit": 1}),
+    );
+    assert_eq!(page1["result"]["isError"], false, "{page1}");
+    let s1 = &page1["result"]["structuredContent"];
+    let (status, direct1) = http_get(
+        port,
+        &format!("/api/v1/refs?symbol_id={leaf_id}&limit=1&snapshot_id={snapshot}"),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{direct1}");
+    assert_eq!(s1["response"], direct1);
+    assert_eq!(s1["snapshot_id"], snapshot);
+    assert_eq!(s1["provenance"]["endpoint"], "/api/v1/refs");
+    assert_eq!(s1["provenance"]["snapshot_id"], snapshot);
+    assert_eq!(
+        s1["requested"],
+        json!({
+            "symbol_id": leaf_id,
+            "limit": 1,
+            "offset": null,
+            "cursor": null,
+            "origin": null
+        })
+    );
+    assert_eq!(s1["limits"]["complete"], false);
+    assert_eq!(s1["limits"]["truncated"], true);
+    assert_eq!(s1["limits"]["returned_references"], 1);
+    assert_eq!(s1["limits"]["next_cursor"], direct1["next_cursor"]);
+    assert_eq!(s1["limits"]["next_offset"], direct1["next_offset"]);
+    assert_eq!(
+        s1["limits"]["evidence_complete"],
+        direct1["evidence_complete"]
+    );
+    assert_eq!(
+        s1["limits"]["evidence_budget_reached"],
+        direct1["evidence_budget_reached"]
+    );
+    assert_eq!(s1["limits"]["partial_reason"], direct1["partial_reason"]);
+    let cursor1 = s1["limits"]["next_cursor"]
+        .as_str()
+        .expect("page 1 next_cursor")
+        .to_string();
+    assert_eq!(
+        s1["response"]["references"].as_array().unwrap().len(),
+        1,
+        "one stdio call maps to one bounded page, never aggregates"
+    );
+
+    // Page 2: use the returned cursor; compare against the same pinned HTTP
+    // query and ensure the two pages are distinct.
+    let page2 = client.call_tool(
+        "openxref_refs",
+        json!({
+            "snapshot_id": snapshot,
+            "symbol_id": leaf_id,
+            "limit": 1,
+            "cursor": cursor1
+        }),
+    );
+    assert_eq!(page2["result"]["isError"], false, "{page2}");
+    let s2 = &page2["result"]["structuredContent"];
+    let (status, direct2) = http_get(
+        port,
+        &format!(
+            "/api/v1/refs?symbol_id={leaf_id}&limit=1&cursor={cursor1}&snapshot_id={snapshot}"
+        ),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{direct2}");
+    assert_eq!(s2["response"], direct2);
+    assert_eq!(s2["requested"]["cursor"], cursor1);
+    assert_eq!(s2["limits"]["returned_references"], 1);
+    assert_eq!(s2["limits"]["complete"], direct2["complete"]);
+    assert_eq!(
+        s2["limits"]["truncated"],
+        !direct2["complete"].as_bool().unwrap()
+    );
+    assert_ne!(
+        s1["response"]["references"][0], s2["response"]["references"][0],
+        "cursor continuation must advance to a distinct reference"
+    );
+
+    // Cursor ownership: a cursor from leaf must not be accepted for leaf2;
+    // preserve the backend's exact typed 400 error and no `response`.
+    let wrong_symbol = client.call_tool(
+        "openxref_refs",
+        json!({
+            "snapshot_id": snapshot,
+            "symbol_id": leaf2_id,
+            "limit": 1,
+            "cursor": cursor1
+        }),
+    );
+    assert_eq!(wrong_symbol["result"]["isError"], true);
+    let (status, direct_wrong_symbol) = http_get(
+        port,
+        &format!(
+            "/api/v1/refs?symbol_id={leaf2_id}&limit=1&cursor={cursor1}&snapshot_id={snapshot}"
+        ),
+    )
+    .unwrap();
+    assert_eq!(status, 400, "{direct_wrong_symbol}");
+    assert_eq!(
+        wrong_symbol["result"]["structuredContent"],
+        direct_wrong_symbol
+    );
+    assert_eq!(wrong_symbol["result"]["_meta"]["http_status"], 400);
+    assert!(wrong_symbol["result"]["structuredContent"]
+        .get("response")
+        .is_none());
+
+    // Cursor origin ownership: a cursor created with origin=l1 must be
+    // rejected when reused on the unfiltered query.
+    let origin_page = client.call_tool(
+        "openxref_refs",
+        json!({
+            "snapshot_id": snapshot,
+            "symbol_id": leaf_id,
+            "limit": 1,
+            "origin": "l1"
+        }),
+    );
+    assert_eq!(origin_page["result"]["isError"], false, "{origin_page}");
+    let origin_cursor = origin_page["result"]["structuredContent"]["limits"]["next_cursor"]
+        .as_str()
+        .expect("origin cursor")
+        .to_string();
+    let wrong_origin = client.call_tool(
+        "openxref_refs",
+        json!({
+            "snapshot_id": snapshot,
+            "symbol_id": leaf_id,
+            "limit": 1,
+            "cursor": origin_cursor
+        }),
+    );
+    assert_eq!(wrong_origin["result"]["isError"], true);
+    let (status, direct_wrong_origin) = http_get(
+        port,
+        &format!(
+            "/api/v1/refs?symbol_id={leaf_id}&limit=1&cursor={origin_cursor}&snapshot_id={snapshot}"
+        ),
+    )
+    .unwrap();
+    assert_eq!(status, 400, "{direct_wrong_origin}");
+    assert_eq!(
+        wrong_origin["result"]["structuredContent"],
+        direct_wrong_origin
+    );
+    assert_eq!(wrong_origin["result"]["_meta"]["http_status"], 400);
+
+    // Missing/empty pin and unknown fields are local typed bad_request errors.
+    let missing_pin = client.call_tool("openxref_refs", json!({"symbol_id": leaf_id}));
+    assert_eq!(missing_pin["result"]["isError"], true);
+    assert_eq!(
+        missing_pin["result"]["structuredContent"]["code"],
+        "bad_request"
+    );
+    assert_eq!(missing_pin["result"]["_meta"]["http_status"], 400);
+    assert!(missing_pin["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("snapshot_id"));
+    let empty_pin = client.call_tool(
+        "openxref_refs",
+        json!({"snapshot_id": " ", "symbol_id": leaf_id}),
+    );
+    assert_eq!(empty_pin["result"]["isError"], true);
+    assert_eq!(
+        empty_pin["result"]["structuredContent"]["code"],
+        "bad_request"
+    );
+    let unknown_arg = client.call_tool(
+        "openxref_refs",
+        json!({"snapshot_id": snapshot, "symbol_id": leaf_id, "extra": true}),
+    );
+    assert_eq!(unknown_arg["result"]["isError"], true);
+    assert_eq!(
+        unknown_arg["result"]["structuredContent"]["code"],
+        "bad_request"
+    );
+
+    // Wrong generation: rebuild and restart on the new generation; old pin
+    // stays a typed 409 snapshot_mismatch with re-pin hint and no auto-switch.
+    write_file(
+        &corpus,
+        "refs.c",
+        "int leaf(void) { return 0; }\n\
+         int leaf2(void) { return 0; }\n\
+         int use1(void) { return leaf(); }\n\
+         int use2(void) { return leaf(); }\n\
+         int use3(void) { return leaf2(); }\n// changed\n",
+    );
+    let report = build_index(&IndexOptions::new(&corpus, &index)).unwrap();
+    let new_snapshot = report.generation;
+    assert_ne!(new_snapshot, snapshot);
+    server.stop();
+    let mut server = start_server(binary, &corpus, &index, port);
+    assert_eq!(stats_snapshot(port), new_snapshot);
+    let stale = client.call_tool(
+        "openxref_refs",
+        json!({"snapshot_id": snapshot, "symbol_id": leaf_id, "limit": 1}),
+    );
+    assert_eq!(stale["result"]["isError"], true);
+    let (status, direct_stale) = http_get(
+        port,
+        &format!("/api/v1/refs?symbol_id={leaf_id}&limit=1&snapshot_id={snapshot}"),
+    )
+    .unwrap();
+    assert_eq!(status, 409, "{direct_stale}");
+    assert_eq!(stale["result"]["structuredContent"], direct_stale);
+    assert_eq!(
+        stale["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    assert_eq!(stale["result"]["_meta"]["http_status"], 409);
+    assert!(stale["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+    assert!(stale["result"]["structuredContent"]
+        .get("response")
+        .is_none());
+    let fresh_leaf_id = find_symbol_id(port, "leaf", "refs.c");
+    let fresh = client.call_tool(
+        "openxref_refs",
+        json!({"snapshot_id": new_snapshot, "symbol_id": fresh_leaf_id, "limit": 1}),
+    );
+    assert_eq!(fresh["result"]["isError"], false, "{fresh}");
+    let (status, direct_fresh) = http_get(
+        port,
+        &format!("/api/v1/refs?symbol_id={fresh_leaf_id}&limit=1&snapshot_id={new_snapshot}"),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{direct_fresh}");
+    assert_eq!(
+        fresh["result"]["structuredContent"]["response"],
+        direct_fresh
+    );
+    assert_eq!(
+        fresh["result"]["structuredContent"]["snapshot_id"],
+        new_snapshot
+    );
+
+    let (stdout_lines, _stderr) = client.finish();
+    assert!(stdout_lines.len() >= 12);
+    server.stop();
+}
+
+#[test]
+fn mcp_stdio_refs_budget_partial_preserves_flags_and_http_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let index = tmp.path().join("index");
+    write_file(
+        &corpus,
+        "refs.c",
+        "int leaf(void) { return 0; }\nint use1(void) { return leaf(); }\n",
+    );
+    build_index(&IndexOptions::new(&corpus, &index)).unwrap();
+    let generation = fs::read_to_string(index.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let db_path = index
+        .join("generations")
+        .join(&generation)
+        .join("index.sqlite");
+    let (file_id, symbol_id) = {
+        let store = xref_index::Store::open_rw(&db_path).unwrap();
+        let file_id: i64 = store
+            .conn()
+            .query_row("SELECT id FROM files WHERE path='refs.c'", [], |r| r.get(0))
+            .unwrap();
+        let symbol_id: i64 = store
+            .conn()
+            .query_row(
+                "SELECT id FROM symbols WHERE scheme='l1' AND name='leaf' \
+                 AND kind='function' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // Add extra evidence endpoints and enough repeated call occurrences
+        // to exceed REFS_PAGE_EVIDENCE_BUDGET (4096 tuples) on a single page.
+        store
+            .conn()
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<7)
+                 INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence)
+                 SELECT 'scip','ev-'||x,'ev-'||x,'c','ev-'||x,'function','ctx','heuristic'
+                 FROM n;
+                 WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<499)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT {file_id}, 10000+x*10, 10004+x*10, 100+x, 1, 100+x, 5,
+                        'leaf', 'call', 'resolved', 'l1' FROM n;
+                 INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT r.id, {symbol_id}, 0, 'l1', 'heuristic'
+                 FROM refs r WHERE r.name='leaf' AND r.start_byte>=10000;
+                 INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT rid, sid, 1, 'l1', 'heuristic'
+                 FROM (
+                   SELECT r.id AS rid, s.id AS sid,
+                          ROW_NUMBER() OVER (PARTITION BY r.id ORDER BY s.id) AS rn
+                   FROM refs r JOIN symbols s ON s.key LIKE 'ev-%'
+                   WHERE r.name='leaf' AND r.start_byte>=10000
+                 ) WHERE rn <= 8;
+                 UPDATE meta SET value='0'
+                 WHERE key IN ('ref_occurrence_keys','ref_origin_occurrence_keys');
+                 PRAGMA wal_checkpoint(TRUNCATE);"
+            ))
+            .unwrap();
+        (file_id, symbol_id)
+    };
+    assert!(file_id > 0 && symbol_id > 0);
+
+    let port = free_port();
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let mut server = start_server(binary, &corpus, &index, port);
+    let snapshot = stats_snapshot(port);
+    let (status, direct) = http_get(
+        port,
+        &format!("/api/v1/refs?symbol_id={symbol_id}&limit=1000&snapshot_id={snapshot}"),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{direct}");
+    assert_eq!(direct["complete"], false, "{direct}");
+    assert_eq!(direct["evidence_budget_reached"], true, "{direct}");
+    assert!(
+        direct["next_cursor"].is_string(),
+        "partial page must carry a cursor: {direct}"
+    );
+    assert!(
+        direct["partial_reason"].is_string(),
+        "partial page must carry a reason: {direct}"
+    );
+    assert!(!direct["references"].as_array().unwrap().is_empty());
+
+    let mut client = McpClient::start(binary, &format!("http://127.0.0.1:{port}"));
+    client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-refs-budget-test", "version": "1.0"}
+        }),
+    );
+    client.notify("notifications/initialized", json!({}));
+    let result = client.call_tool(
+        "openxref_refs",
+        json!({"snapshot_id": snapshot, "symbol_id": symbol_id, "limit": 1000}),
+    );
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let structured = &result["result"]["structuredContent"];
+    assert_eq!(structured["response"], direct);
+    assert_eq!(structured["limits"]["complete"], direct["complete"]);
+    assert_eq!(structured["limits"]["truncated"], true);
+    assert_eq!(
+        structured["limits"]["evidence_budget_reached"],
+        direct["evidence_budget_reached"]
+    );
+    assert_eq!(
+        structured["limits"]["evidence_complete"],
+        direct["evidence_complete"]
+    );
+    assert_eq!(structured["limits"]["next_cursor"], direct["next_cursor"]);
+    assert_eq!(
+        structured["limits"]["partial_reason"],
+        direct["partial_reason"]
+    );
+    assert_eq!(structured["requested"]["limit"], 1000);
+    assert_eq!(
+        structured["limits"]["returned_references"],
+        direct["references"].as_array().unwrap().len()
+    );
+    let (stdout_lines, _stderr) = client.finish();
+    assert_eq!(stdout_lines.len(), 2);
     server.stop();
 }
 
