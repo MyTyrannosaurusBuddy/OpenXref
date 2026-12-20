@@ -563,17 +563,13 @@ fn main() -> Result<()> {
             static_dir,
             cors_origin,
         } => {
-            // History authorization is only an explicit --root or a non-empty
-            // root recorded in the selected immutable generation manifest.
-            // Never synthesize "." when both are absent: history must fail
-            // closed with history_repository_unavailable without running Git,
-            // while serving/health/other routes keep their existing behavior.
-            let history_root = root.or_else(|| {
-                xref_server::manifest_root_for(&index, snapshot.as_deref())
-                    .filter(|path| !path.as_os_str().is_empty())
-            });
+            // Pass only the explicit operator --root here. Never pre-read the
+            // generation manifest in the CLI: serve() loads the snapshot from
+            // one CURRENT read and the server falls back to that same loaded
+            // generation's non-empty manifest root, avoiding a CURRENT
+            // A->B TOCTOU and fail-closed 409 when both are absent (no Git).
             xref_server::serve(&xref_server::ServerOptions {
-                root: history_root,
+                root,
                 index_dir: index,
                 static_dir,
                 port,

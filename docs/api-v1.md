@@ -331,11 +331,12 @@ snapshot_mismatch`。未知扩展参数按全局约定忽略，不能覆盖仓�
   `source_revision`（`kind=git`、`status=clean`、完整 commit）；绝不读取 live
   HEAD、当前脏工作树或索引内容冒充旧版本。dirty/unknown/legacy/非 Git 快照
   返回 `409 snapshot_revision_unavailable`，不是空 200 历史。
-- 本地仓来源是服务端启动时固定的授权路径：`ServerOptions.root`（CLI
-  `xref serve --root` 或启动时从所选 generation manifest 解析的 root）；
-  程序化构造未显式传 root 时**仅当该 generation immutable manifest 明确
-  记录了非空 `root`** 才回退到该值，绝不从 cwd/`.` 或任何可写路径推断；
-  两者皆缺时 CLI 不注入默认 `.`，history 查询在启动 Git 前直接返回
+- 本地仓来源是服务端启动时固定的授权路径：`ServerOptions.root` 只来自显式
+  `xref serve --root`（或程序化构造传入 root）；未显式传 root 时，**每次
+  history 查询回退到已加载 generation immutable manifest 中明确记录的非空
+  `root`**。CLI 不在 `serve` 前预读 manifest root，root 与 pinned snapshot
+  必然来自同一次加载的 generation，避免 CURRENT A→B 换代 TOCTOU；也绝不从
+  cwd/`.` 或任何可写路径推断。两者皆缺时在启动 Git 前直接返回
   `409 history_repository_unavailable`（非 history 功能的启动/服务保持兼容）。
   HTTP 请求没有任何 `repo`/`root`/`commit` 参数可改变它。
   - **信任边界**：manifest 的 `root` 回退值继承索引目录/generation 文件的

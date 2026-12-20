@@ -721,11 +721,12 @@ pub fn effective_workers(requested: usize, available: usize) -> usize {
 }
 
 pub struct ServerOptions {
-    /// Fixed operator-authorized local repository root for the read-only file
-    /// history endpoint. `None` means no explicit `--root` and no non-empty
-    /// manifest `root`: history queries fail closed with
-    /// `history_repository_unavailable` without running Git, while non-history
-    /// startup/serving stays compatible.
+    /// Explicit operator-authorized local repository root (`--root`) for the
+    /// read-only file history endpoint. `None` means no explicit override:
+    /// each history request falls back to the **loaded generation's** non-empty
+    /// manifest `root` (same snapshot, no pre-read CURRENT), and fails closed
+    /// with `history_repository_unavailable` without running Git when absent.
+    /// Non-history startup/serving stays compatible.
     pub root: Option<PathBuf>,
     pub index_dir: PathBuf,
     pub static_dir: Option<PathBuf>,

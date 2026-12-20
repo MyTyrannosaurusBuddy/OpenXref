@@ -198,3 +198,67 @@ fn cli_serve_without_root_or_manifest_root_fails_history_closed_but_serves_other
         .unwrap()
         .contains("fixed authorized local repository root"));
 }
+
+#[test]
+fn cli_serve_does_not_use_old_generation_manifest_root_after_generation_switch() {
+    let root = tempfile::tempdir().unwrap();
+    let index = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.c"), "int a(void) { return 0; }\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), index.path())).unwrap();
+    let gen_a = fs::read_to_string(index.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    // Make a real second generation B (content change) while keeping A's
+    // manifest root intact.
+    fs::write(root.path().join("a.c"), "int a(void) { return 1; }\n").unwrap();
+    build_index(&IndexOptions::new(root.path(), index.path())).unwrap();
+    let gen_b = fs::read_to_string(index.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(gen_a, gen_b);
+    let manifest_a_path = index
+        .path()
+        .join("generations")
+        .join(&gen_a)
+        .join("manifest.json");
+    let manifest_a: Value = serde_json::from_slice(&fs::read(&manifest_a_path).unwrap()).unwrap();
+    assert!(manifest_a["root"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
+    // Remove only B's manifest root: the loaded generation has no history
+    // root even though the old retained generation still records one.
+    let manifest_b_path = index
+        .path()
+        .join("generations")
+        .join(&gen_b)
+        .join("manifest.json");
+    let mut manifest_b: Value =
+        serde_json::from_slice(&fs::read(&manifest_b_path).unwrap()).unwrap();
+    manifest_b.as_object_mut().unwrap().remove("root");
+    fs::write(
+        &manifest_b_path,
+        serde_json::to_vec_pretty(&manifest_b).unwrap(),
+    )
+    .unwrap();
+
+    let port = free_port();
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let _server = start_server(binary, index.path(), port);
+    // Loaded B has no root: must not borrow A's old manifest root to serve B.
+    let (status, error) = http_get(
+        port,
+        &format!("/api/v1/file/history?snapshot_id={gen_b}&path=a.c"),
+    )
+    .unwrap();
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(error["code"], "history_repository_unavailable");
+    let (status, error) = http_get(
+        port,
+        &format!("/api/v1/file/history?snapshot_id={gen_a}&path=a.c"),
+    )
+    .unwrap();
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(error["code"], "snapshot_mismatch");
+}
