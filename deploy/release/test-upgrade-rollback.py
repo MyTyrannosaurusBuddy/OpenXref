@@ -135,6 +135,10 @@ def add_sidecars(index, gen):
         (gen_dir / "index.sqlite-shm").write_bytes(b"sidecar")
     elif SIDECAR_MODE == "stray":
         (Path(index) / "index.sqlite-wal").write_bytes(b"")
+    elif SIDECAR_MODE == "lease":
+        lease_dir = Path(index) / ".reader-leases" / gen
+        lease_dir.mkdir(parents=True, exist_ok=True)
+        (lease_dir / "123-1-1-0.lease").write_text("lease\n", encoding="utf-8")
 
 
 def search_payload(gen):
@@ -682,6 +686,19 @@ class UpgradeRollbackTest(unittest.TestCase):
         result = self.run_gate(old, new)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unexpected SQLite sidecar path", result.stderr)
+
+    def test_reader_lease_metadata_is_not_treated_as_retained_payload(self) -> None:
+        old = self.make("old", fmt=22, sha="a" * 40)
+        new = self.make(
+            "new", fmt=22, sha="b" * 40, sidecar_mode="lease"
+        )
+        result = self.run_gate(old, new)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = parse_report(result.stdout)
+        self.assertIn("new-read", report["checks"])
+        self.assertIn("old-index-unchanged", report["checks"])
+        self.assertIn("rollback-index-unchanged", report["checks"])
+        self.assertIn("upgrade rollback smoke ok", result.stdout)
 
 
 if __name__ == "__main__":

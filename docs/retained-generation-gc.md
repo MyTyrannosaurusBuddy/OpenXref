@@ -6,11 +6,15 @@
 目录，不创建 `.lock.sqlite`，不回滚 journal），也不会产生可执行清理清单：
 结果始终标记 `diagnostic_only=true`、`safe_to_delete=false`、
 `actionable_cleanup_list=false`，不执行删除/自动 GC/热切换。显式 retained
-reader（`SearcherPool::open_generation` / `xref serve --snapshot <gen>`）会持有
-一个本地 advisory 只读租约；诊断读取活跃租约并把对应 generation 及其依赖
-闭包加入保护，正常释放后移除租约，异常退出后 OS 释放文件锁、遗留租约文件
-被视为 stale 而不保护任何代也不被诊断删除。租约仅限本机文件系统 OS 文件锁，
-不是分布式锁。
+reader（`SearcherPool::open_generation` / `xref serve --snapshot <gen>`）会尝试
+持有本地 advisory 只读租约；租约创建失败（例如索引目录只读）时 reader 仍正常
+只读服务但不持租约，不阻塞读路径。诊断读取活跃租约并把对应 generation 及其
+依赖闭包加入保护；租约目录不存在时如实报告
+`active_reader_information.available=false` 与
+`blocked_reasons=["active_reader_information_unavailable"]`，不声称已证明零
+活跃 reader。正常释放后移除租约，异常退出后 OS 释放文件锁、遗留租约文件被
+视为 stale 而不保护任何代，也不被诊断删除或自动清理。租约仅限本机文件系统
+OS 文件锁，不是分布式锁。
 
 ## 用法
 
@@ -52,15 +56,24 @@ xref gc-plan -i /path/to/index            # 人读摘要
    非零退出）。若扫描开始没有 `.lock.sqlite`，诊断绝不创建它，途中出现锁文件、
    `CURRENT.tmp` 或指纹变化即拒绝（无锁文件时无法阻止未遵守锁协议的写者，属于
    已声明边界）。
-4. 扫描 `.reader-leases/<generation>/*.lease`（只读；目录不存在视为零 reader；
-   不存在时不创建）：lease 文件由显式 retained reader 创建后立即持有 OS 独占
-   文件锁，路径/文件名编码 generation、pid、lease_id，诊断不读取锁定文件内容
-   （Windows 独占锁下另一句柄不可读）。`File::try_lock_shared` 返回
-   `WouldBlock` 视为活跃 reader；成功取得共享锁视为 stale（异常退出遗留，未持有
-   独占锁），计数 `stale_leases_ignored` 后释放；探测其他错误、非法目录/文件名
-   或活锁 lease 元数据结构错误均 fail closed。活跃 reader 的 generation 加入
-   保护集合，原因 `active_reader_lease`；正常 `ReaderLease` drop（含
-   `SearcherPool::open_generation` 释放）解锁并删除 lease 文件与空目录。
+4. 扫描 `.reader-leases/<generation>/*.lease`（只读，**不创建/不删除**）：
+   - 目录不存在：`active_reader_information.available=false`、`reason` 说明
+     无法证明活跃 reader、`blocked_reasons` 加
+     `active_reader_information_unavailable`（不假设零 reader）；
+   - 目录存在：lease 文件由显式 retained reader 创建后立即持有 OS 独占文件锁，
+     路径/文件名编码 generation、pid、lease_id，诊断不读取锁定文件内容
+     （Windows 独占锁下另一句柄不可读）。`File::try_lock_shared` 返回
+     `WouldBlock` 视为活跃 reader；成功取得共享锁视为 stale（异常退出遗留，未
+     持独占锁），计数 `stale_leases_ignored` 后释放；探测其他错误、非法目录/
+     文件名或活锁 lease 元数据结构错误均 fail closed。
+   - 活跃 reader 的 generation 加入保护集合，原因 `active_reader_lease`；
+     正常 `ReaderLease` drop（含 `SearcherPool::open_generation` 释放）解锁并
+     删除自己的 lease 文件与空目录。
+   - 租约是 advisory：`SearcherPool::open_generation` 建租约失败时降级为无租约
+     并照常只读服务（不拒绝 serve）；因此索引只读或目录无法写时，诊断在注册表
+     不存在的情况下保守报 unavailable。若 `.reader-leases` 已存在但个别 reader
+     建租约失败，诊断只能列出已注册的活跃 reader，不能证明所有 retained reader
+     都持租约——这是本地 advisory 机制的明确边界。
 5. 保护闭包根为 `CURRENT`、显式 `--retain` roots 与 `active_reader_lease`
    generation；沿每个受保护 generation 的 segments / content packs 传递跨代
    依赖（指向其他 generation 的 segment 文件或 pack 文件），将目标 generation
@@ -77,7 +90,8 @@ xref gc-plan -i /path/to/index            # 人读摘要
 
 机器 JSON 关键字段：`schema_version=1`、`kind=openxref-retained-gc-diagnostic`、
 `diagnostic_only`、`safe_to_delete=false`、`actionable_cleanup_list=false`、
-`blocked_reasons`（按实际报告推导，非硬编码：存在孤儿跨代引用时加
+`blocked_reasons`（按实际报告推导，非硬编码：lease 注册表不存在时加
+`active_reader_information_unavailable`；存在孤儿跨代引用时加
 `orphan_cross_generation_dependencies_present`；存在 orphan 候选时加
 `orphan_candidates_present`）、`current_generation`、`retained_roots`、
 `protected_generations[]`（`generation/reasons/bytes`，reasons 可含
@@ -86,17 +100,37 @@ xref gc-plan -i /path/to/index            # 人读摘要
 `dependencies.{segments,content_packs}[]`（`kind/generation/file/bytes/referenced_by`）、
 `orphan_candidates[]`（含 `cross_generation_dependencies[]`）、
 `orphan_dependencies[]`、`disk_estimate`、`active_reader_information`
-（`{available:true, active_readers, readers:[{generation,pid,lease_id}],
-stale_leases_ignored, reason:null}`）、`note`。文本输出显示
-`active_reader_information: available (active=N, stale_ignored=M, readers=[...])`。
+（注册表存在时 `{available:true, active_readers, readers:[{generation,pid,lease_id}],
+stale_leases_ignored, reason:null}`；不存在时
+`{available:false, active_readers:null, readers:null,
+stale_leases_ignored:null, reason:"..."}`）、`note`。文本输出对应显示
+`active_reader_information: available (active=N, stale_ignored=M, readers=[...])`
+或 `active_reader_information: unavailable (...)`。
+
+### stale 租约清理责任与 `.reader-leases` 身份
+
+- **谁清理、何时清理**：本切片没有自动清理（`gc-plan` 只读不删、reader 只清理
+  自己的 lease 文件）。异常退出遗留的 stale lease 文件不会自行消失；由运维或
+  后续受控 managed GC 在确认对应 generation 无活跃 reader 后清理（判断依据：
+  `gc-plan` 中该 lease 仅计入 `stale_leases_ignored` 而非活跃 reader，且对应
+  reader 进程已退出；活跃锁文件在 Windows 上也无法被正常删除）。观察
+  `stale_leases_ignored` 计数即可判断是否积累。清理 stale 文件不属于诊断命令
+  行为，也不得触碰仍被 OS 锁定的 lease 文件。
+- **`.reader-leases/**` 不是索引载荷**：它只保存本地 reader 租约元数据，不属于
+  任何 generation 的 manifest/content pack/segment，不参与 CURRENT 不变性或
+  旧代内容哈希。`deploy/release/upgrade-rollback-smoke.py` 的 `tree_state()`
+  已忽略 `.reader-leases/**`，retained reader 活跃期间不应把它误判为旧代被修改
+  （当前门禁只用 `-i` 启动、不传 `--snapshot`，本身不会产生该目录）。
 
 ## 测试与实测
 
-- `crates/xref-index/tests/retention.rs` **3/3 通过**（独立真实 fixture；含新增
+- `crates/xref-index/tests/retention.rs` **4/4 通过**（独立真实 fixture；含
   `reader_leases_protect_orphans_for_multiple_readers_and_ignore_stale_files`：
   多 reader 同代/跨代并存、lease 保护 orphan 及其依赖、逐个正常释放后候选
   恢复与字节清理、模拟异常退出 stale 文件被忽略且诊断不删除、CURRENT 字节
-  不变）：
+  不变；以及 `reader_lease_acquisition_failure_degrades_without_blocking_retained_read`：
+  `.reader-leases` 不可用时 `open_generation` 仍打开并读旧代内容、仓库零写入、
+  损坏注册表 fail closed、无注册表诊断报 `active_reader_information_unavailable`）：
   - A 建库 → 仅修改 `a.c` 建 B，验证 B manifest 引用 A 的未变内容 pack 和 A
     的 trigram segment；复制 A 为 `gen-orphan-fixture` 孤立代；
   - 默认计划保护 B（`current`）与 A（跨代 segment/content_pack 引用原因），
@@ -150,8 +184,14 @@ stale_leases_ignored, reason:null}`）、`note`。文本输出显示
 - 只做诊断，不执行删除、不做热切换、不创建自动 GC 任务；active reader lease
   仅保护显式 retained reader（`xref serve --snapshot` / `SearcherPool::open_generation`），
   普通 `serve`（CURRENT）不创建 lease；租约是本地 OS 文件锁 advisory 机制，
+  建租约失败时 retained reader 降级无租约继续只读服务（不阻塞读路径），
+  注册表不存在时诊断保守报 `active_reader_information_unavailable`；
   不适用于不持锁的外部进程/网络文件系统/分布式场景，任何 orphan 候选仍不是
   自动安全删除集合，删除仍需后续独立设计与保护。
+- stale lease 文件当前不自动清理（只读诊断不能删除；避免误删并发状态），
+  由运维/后续受控 GC 在确认无活跃持有者后手工清理；`stale_leases_ignored`
+  暴露累积量。租约目录只影响显式 retained reader 的本地进程保护，不改变
+  CURRENT/generation 字节，也不属于旧代载荷。
 - **锁内指纹盲区**：最终验证只比较 manifest 原始哈希、`index.sqlite` 和依赖
   文件长度，不比较 sqlite/content pack/segment 内容哈希；因此**原地等长改写**
   （内容变了但长度与 manifest 不变）不会被发现。不做内容哈希是为了保持 SHARED

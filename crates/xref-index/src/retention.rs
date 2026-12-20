@@ -161,19 +161,28 @@ pub struct ActiveReaderLease {
     pub lease_id: String,
 }
 
+const READER_LEASE_UNAVAILABLE_REASON: &str = "local reader lease registry is absent or unavailable; an explicit retained reader may be serving without a lease (for example on a read-only index), so active reader information cannot be proven";
+
 #[derive(Debug, Default)]
 struct ReaderLeaseScan {
+    registry_available: bool,
     active: Vec<ActiveReaderLease>,
     stale_ignored: usize,
 }
 
 /// Scan advisory local reader leases without creating/modifying anything.
-/// An unlocked lease file is stale (e.g. process crash); a locked file with
-/// malformed metadata fails closed rather than being ignored as reclaimable.
+/// A missing registry is reported as unavailable rather than as zero active
+/// readers: a retained reader whose advisory lease could not be created must
+/// not be silently treated as absent. An unlocked lease file is stale (e.g.
+/// process crash); a locked file with malformed path metadata fails closed
+/// rather than being ignored as reclaimable.
 fn scan_reader_leases(index_dir: &Path) -> Result<ReaderLeaseScan> {
     let leases_dir = index_dir.join(READER_LEASE_DIR);
     if !leases_dir.exists() {
-        return Ok(ReaderLeaseScan::default());
+        return Ok(ReaderLeaseScan {
+            registry_available: false,
+            ..ReaderLeaseScan::default()
+        });
     }
     if !leases_dir.is_dir() {
         bail!(
@@ -278,6 +287,7 @@ fn scan_reader_leases(index_dir: &Path) -> Result<ReaderLeaseScan> {
             .then_with(|| a.pid.cmp(&b.pid))
     });
     Ok(ReaderLeaseScan {
+        registry_available: true,
         active,
         stale_ignored,
     })
@@ -966,18 +976,31 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
         .sum();
 
     // Derived from the actual report rather than a hard-coded constant.
-    let active_reader_information = json!({
-        "available": true,
-        "active_readers": lease_scan.active.len(),
-        "readers": lease_scan.active.iter().map(|lease| json!({
-            "generation": lease.generation,
-            "pid": lease.pid,
-            "lease_id": lease.lease_id,
-        })).collect::<Vec<_>>(),
-        "stale_leases_ignored": lease_scan.stale_ignored,
-        "reason": Value::Null,
-    });
+    let active_reader_information = if lease_scan.registry_available {
+        json!({
+            "available": true,
+            "active_readers": lease_scan.active.len(),
+            "readers": lease_scan.active.iter().map(|lease| json!({
+                "generation": lease.generation,
+                "pid": lease.pid,
+                "lease_id": lease.lease_id,
+            })).collect::<Vec<_>>(),
+            "stale_leases_ignored": lease_scan.stale_ignored,
+            "reason": Value::Null,
+        })
+    } else {
+        json!({
+            "available": false,
+            "active_readers": Value::Null,
+            "readers": Value::Null,
+            "stale_leases_ignored": Value::Null,
+            "reason": READER_LEASE_UNAVAILABLE_REASON,
+        })
+    };
     let mut blocked_reasons: Vec<&str> = Vec::new();
+    if !lease_scan.registry_available {
+        blocked_reasons.push("active_reader_information_unavailable");
+    }
     if !orphan_dependencies.is_empty() {
         blocked_reasons.push("orphan_cross_generation_dependencies_present");
     }
@@ -992,7 +1015,7 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
         "safe_to_delete": false,
         "actionable_cleanup_list": false,
         "blocked_reasons": blocked_reasons,
-        "note": "Diagnostic dependency closure and disk estimate only. This command does not create, delete, or modify CURRENT, files, catalogs, or generations; it opens the builder lock read-only and never rolls back journals. Active local reader leases protect their generation and dependencies, but orphan candidates remain diagnostic only and are not an actionable cleanup list; no deletion is performed.",
+        "note": "Diagnostic dependency closure and disk estimate only. This command does not create, delete, or modify CURRENT, files, catalogs, or generations; it opens the builder lock read-only and never rolls back journals. Active local reader leases protect their generation and dependencies when the lease registry is available; an absent registry is reported as active_reader_information_unavailable rather than proven zero readers. Orphan candidates and stale lease files remain diagnostic only and are not an actionable cleanup list; no deletion is performed.",
         "current_generation": current,
         "retained_roots": requested_roots.into_iter().collect::<Vec<_>>(),
         "protected_generations": protected_generations,

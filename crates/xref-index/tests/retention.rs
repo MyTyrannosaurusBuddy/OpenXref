@@ -7,6 +7,7 @@ use std::path::Path;
 use serde_json::Value;
 use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::retention::{diagnostic_plan, ReaderLease};
+use xref_index::search::SearcherPool;
 use xref_index::segments::segment_refs;
 
 fn write(root: &Path, rel: &str, content: &str) {
@@ -137,18 +138,21 @@ fn diagnostic_plan_protects_shared_dependencies_and_never_modifies_files() {
     assert_eq!(
         plan["blocked_reasons"],
         serde_json::json!([
+            "active_reader_information_unavailable",
             "orphan_cross_generation_dependencies_present",
             "orphan_candidates_present"
         ])
     );
-    assert_eq!(plan["active_reader_information"]["available"], true);
-    assert_eq!(plan["active_reader_information"]["active_readers"], 0);
-    assert_eq!(
-        plan["active_reader_information"]["readers"],
-        serde_json::json!([])
-    );
-    assert_eq!(plan["active_reader_information"]["stale_leases_ignored"], 0);
-    assert!(plan["active_reader_information"]["reason"].is_null());
+    // No lease registry exists: diagnostics must not claim proven zero active
+    // readers, because an explicit retained reader may serve unleased.
+    assert_eq!(plan["active_reader_information"]["available"], false);
+    assert!(plan["active_reader_information"]["active_readers"].is_null());
+    assert!(plan["active_reader_information"]["readers"].is_null());
+    assert!(plan["active_reader_information"]["stale_leases_ignored"].is_null());
+    assert!(plan["active_reader_information"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be proven"));
 
     let protected = plan["protected_generations"].as_array().unwrap();
     let protected_by_gen: BTreeMap<&str, &Value> = protected
@@ -252,7 +256,7 @@ fn diagnostic_plan_protects_shared_dependencies_and_never_modifies_files() {
         .is_empty());
     assert_eq!(
         retained["blocked_reasons"],
-        serde_json::json!([]),
+        serde_json::json!(["active_reader_information_unavailable"]),
         "blocked_reasons must be derived from the actual report state"
     );
     assert_eq!(retained["safe_to_delete"], false);
@@ -331,7 +335,12 @@ fn reader_leases_protect_orphans_for_multiple_readers_and_ignore_stale_files() {
     assert_eq!(orphans[0]["generation"], orphan.as_str());
     drop(a_lease);
     let plan = diagnostic_plan(idx.path(), &[]).unwrap();
-    assert_eq!(plan["active_reader_information"]["active_readers"], 0);
+    assert_eq!(plan["active_reader_information"]["available"], false);
+    assert!(plan["active_reader_information"]["reason"].is_string());
+    assert!(plan["blocked_reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("active_reader_information_unavailable")));
     // After all leases are released, the index tree matches its original
     // bytes exactly (lease files and empty lease dir are cleaned up).
     assert_eq!(tree_snapshot(idx.path()), before);
@@ -357,6 +366,7 @@ fn reader_leases_protect_orphans_for_multiple_readers_and_ignore_stale_files() {
     .unwrap();
     let with_stale_before = tree_snapshot(idx.path());
     let plan = diagnostic_plan(idx.path(), &[]).unwrap();
+    assert_eq!(plan["active_reader_information"]["available"], true);
     assert_eq!(plan["active_reader_information"]["active_readers"], 0);
     assert_eq!(plan["active_reader_information"]["stale_leases_ignored"], 1);
     let orphans = plan["orphan_candidates"].as_array().unwrap();
@@ -371,6 +381,40 @@ fn reader_leases_protect_orphans_for_multiple_readers_and_ignore_stale_files() {
     fs::remove_file(&stale_path).unwrap();
     fs::remove_dir(&stale_gen_dir).unwrap();
     fs::remove_dir(&lease_dir).unwrap();
+}
+
+#[test]
+fn reader_lease_acquisition_failure_degrades_without_blocking_retained_read() {
+    let (_root, idx, gen_a, _gen_b, _orphan) = fixture();
+    let blocker = idx.path().join(".reader-leases");
+    fs::write(&blocker, b"lease registry unavailable").unwrap();
+
+    // The advisory lease cannot be created, but the explicit retained reader
+    // must still open and read its pinned generation instead of failing serve.
+    let pool = SearcherPool::open_generation(idx.path(), &gen_a, 1).unwrap();
+    assert_eq!(pool.snapshot_id(), gen_a);
+    let held = pool.acquire().expect("pooled searcher");
+    let bytes = held.read_file("a.c").unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("return 1"));
+    drop(held);
+    drop(pool);
+    assert_eq!(fs::read(&blocker).unwrap(), b"lease registry unavailable");
+
+    // A corrupt/unreadable lease registry fails diagnostics closed, never
+    // reporting it as a healthy empty reader set.
+    let err = diagnostic_plan(idx.path(), &[]).unwrap_err().to_string();
+    assert!(err.contains("not a directory"), "{err}");
+    fs::remove_file(&blocker).unwrap();
+
+    // With no registry present, diagnostics conservatively reports active
+    // reader information unavailable instead of claiming zero readers.
+    let plan = diagnostic_plan(idx.path(), &[]).unwrap();
+    assert_eq!(plan["active_reader_information"]["available"], false);
+    assert!(plan["active_reader_information"]["reason"].is_string());
+    assert!(plan["blocked_reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("active_reader_information_unavailable")));
 }
 
 #[test]

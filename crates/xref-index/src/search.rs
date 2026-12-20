@@ -108,17 +108,19 @@ impl SearcherPool {
         Self::from_snapshot(snapshot, workers)
     }
 
-    /// Open one explicitly selected retained generation read-only and hold an
-    /// advisory local reader lease for its lifetime. Never reads or writes
-    /// CURRENT; missing/incompatible generations fail here.
+    /// Open one explicitly selected retained generation read-only. A local
+    /// advisory reader lease is held for the pool lifetime when it can be
+    /// created; lease creation failure (for example a read-only index) degrades
+    /// to serving without a lease instead of blocking the read path. Never
+    /// reads or writes CURRENT; missing/incompatible generations fail here.
     pub fn open_generation(
         index_dir: &Path,
         generation: &str,
         workers: usize,
     ) -> Result<Arc<Self>> {
         let snapshot = load_generation(index_dir, generation)?;
-        let lease = crate::retention::ReaderLease::acquire(index_dir, generation)?;
-        Self::from_snapshot_with_lease(snapshot, workers, Some(lease))
+        let lease = crate::retention::ReaderLease::acquire(index_dir, generation).ok();
+        Self::from_snapshot_with_lease(snapshot, workers, lease)
     }
 
     fn from_snapshot(snapshot: Arc<SnapshotData>, workers: usize) -> Result<Arc<Self>> {

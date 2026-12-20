@@ -453,6 +453,18 @@ def is_sqlite_wal_sidecar(rel: str) -> bool:
     return bool(parts) and parts[-1] in ("index.sqlite-wal", "index.sqlite-shm")
 
 
+def is_reader_lease_metadata(rel: str) -> bool:
+    """Advisory local retained-reader leases live under `.reader-leases/`.
+
+    They are local process metadata, not generation payload, so an active
+    retained reader (`xref serve --snapshot`) must not make the retained index
+    tree look modified. The gate itself launches serve without `--snapshot`
+    and therefore creates none; corrupt/unexpected lease entries are still
+    validated by `xref gc-plan`, not by this index-tree hash.
+    """
+    return rel.startswith(".reader-leases/")
+
+
 def tree_state(
     index_dir: Path, label: str, *, ignore_sqlite_sidecars: bool = True
 ) -> dict[str, str]:
@@ -465,6 +477,8 @@ def tree_state(
         if not path.is_file():
             fail(f"{label}: unexpected non-file in index tree: {path}")
         rel = path.relative_to(index_dir).as_posix()
+        if is_reader_lease_metadata(rel):
+            continue
         if ignore_sqlite_sidecars and is_sqlite_wal_sidecar(rel):
             continue
         state[rel] = sha256_file(path)
