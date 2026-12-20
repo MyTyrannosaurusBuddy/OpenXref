@@ -1,12 +1,16 @@
-# 保留代只读回收预演（#34 切片）
+# 保留代只读回收预演与本地 reader 租约（#34/#57）
 
 `xref gc-plan` 是本地管理只读诊断命令，用于在删除任何保留 generation 前查看
 当前依赖闭包和盘占用估算。它的可验证保证是**不创建、不修改任何文件**
-（不删除/不改写 CURRENT、catalog、generation/segment/content pack，不创建
-`.lock.sqlite`，不回滚 journal），也不会产生可执行清理清单：当前没有活跃
-读者/租约信息，结果始终标记 `diagnostic_only=true`、`safe_to_delete=false`、
-`actionable_cleanup_list=false`，orphan 候选只表示“从 CURRENT 和显式 retained
-roots 不可达”，不能证明没有进程正在读取它们。
+（不删除/不改写 CURRENT、catalog、generation/segment/content pack、lease
+目录，不创建 `.lock.sqlite`，不回滚 journal），也不会产生可执行清理清单：
+结果始终标记 `diagnostic_only=true`、`safe_to_delete=false`、
+`actionable_cleanup_list=false`，不执行删除/自动 GC/热切换。显式 retained
+reader（`SearcherPool::open_generation` / `xref serve --snapshot <gen>`）会持有
+一个本地 advisory 只读租约；诊断读取活跃租约并把对应 generation 及其依赖
+闭包加入保护，正常释放后移除租约，异常退出后 OS 释放文件锁、遗留租约文件
+被视为 stale 而不保护任何代也不被诊断删除。租约仅限本机文件系统 OS 文件锁，
+不是分布式锁。
 
 ## 用法
 
@@ -48,12 +52,22 @@ xref gc-plan -i /path/to/index            # 人读摘要
    非零退出）。若扫描开始没有 `.lock.sqlite`，诊断绝不创建它，途中出现锁文件、
    `CURRENT.tmp` 或指纹变化即拒绝（无锁文件时无法阻止未遵守锁协议的写者，属于
    已声明边界）。
-4. 保护闭包根为 `CURRENT` 加显式 `--retain` roots；沿每个受保护 generation 的
-   segments / content packs 传递跨代依赖（指向其他 generation 的 segment 文件或
-   pack 文件），将目标 generation 加入保护集合并记录原因
-   `segment_referenced_by:<src>` / `content_pack_referenced_by:<src>`。
-   跨代依赖会继续递归；同 generation 自引用的本地文件随该 generation 自身保护。
-5. 所有不在保护闭包中的 generation 列为 `orphan_candidates`（附
+4. 扫描 `.reader-leases/<generation>/*.lease`（只读；目录不存在视为零 reader；
+   不存在时不创建）：lease 文件由显式 retained reader 创建后立即持有 OS 独占
+   文件锁，路径/文件名编码 generation、pid、lease_id，诊断不读取锁定文件内容
+   （Windows 独占锁下另一句柄不可读）。`File::try_lock_shared` 返回
+   `WouldBlock` 视为活跃 reader；成功取得共享锁视为 stale（异常退出遗留，未持有
+   独占锁），计数 `stale_leases_ignored` 后释放；探测其他错误、非法目录/文件名
+   或活锁 lease 元数据结构错误均 fail closed。活跃 reader 的 generation 加入
+   保护集合，原因 `active_reader_lease`；正常 `ReaderLease` drop（含
+   `SearcherPool::open_generation` 释放）解锁并删除 lease 文件与空目录。
+5. 保护闭包根为 `CURRENT`、显式 `--retain` roots 与 `active_reader_lease`
+   generation；沿每个受保护 generation 的 segments / content packs 传递跨代
+   依赖（指向其他 generation 的 segment 文件或 pack 文件），将目标 generation
+   加入保护集合并记录原因 `segment_referenced_by:<src>` /
+   `content_pack_referenced_by:<src>`。跨代依赖会继续递归；同 generation 自引用
+   的本地文件随该 generation 自身保护。
+6. 所有不在保护闭包中的 generation 列为 `orphan_candidates`（附
    `diagnostic_only=true`）；每个 orphan 的跨代引用列在候选的
    `cross_generation_dependencies` 与顶层 `orphan_dependencies`（含
    `source_generation`、`kind`、`target_generation`、`file`、`bytes`、
@@ -63,18 +77,26 @@ xref gc-plan -i /path/to/index            # 人读摘要
 
 机器 JSON 关键字段：`schema_version=1`、`kind=openxref-retained-gc-diagnostic`、
 `diagnostic_only`、`safe_to_delete=false`、`actionable_cleanup_list=false`、
-`blocked_reasons`（按实际报告推导，非硬编码：始终有
-`active_reader_information_unavailable`；存在孤儿跨代引用时加
+`blocked_reasons`（按实际报告推导，非硬编码：存在孤儿跨代引用时加
 `orphan_cross_generation_dependencies_present`；存在 orphan 候选时加
 `orphan_candidates_present`）、`current_generation`、`retained_roots`、
-`protected_generations[]`（`generation/reasons/bytes`）、
+`protected_generations[]`（`generation/reasons/bytes`，reasons 可含
+`current`/`explicit_retained_root`/`active_reader_lease`/
+`segment_referenced_by:<src>`/`content_pack_referenced_by:<src>`）、
 `dependencies.{segments,content_packs}[]`（`kind/generation/file/bytes/referenced_by`）、
 `orphan_candidates[]`（含 `cross_generation_dependencies[]`）、
-`orphan_dependencies[]`、`disk_estimate`、`active_reader_information`、`note`。
+`orphan_dependencies[]`、`disk_estimate`、`active_reader_information`
+（`{available:true, active_readers, readers:[{generation,pid,lease_id}],
+stale_leases_ignored, reason:null}`）、`note`。文本输出显示
+`active_reader_information: available (active=N, stale_ignored=M, readers=[...])`。
 
 ## 测试与实测
 
-- `crates/xref-index/tests/retention.rs` **2/2 通过**（独立真实 fixture）：
+- `crates/xref-index/tests/retention.rs` **3/3 通过**（独立真实 fixture；含新增
+  `reader_leases_protect_orphans_for_multiple_readers_and_ignore_stale_files`：
+  多 reader 同代/跨代并存、lease 保护 orphan 及其依赖、逐个正常释放后候选
+  恢复与字节清理、模拟异常退出 stale 文件被忽略且诊断不删除、CURRENT 字节
+  不变）：
   - A 建库 → 仅修改 `a.c` 建 B，验证 B manifest 引用 A 的未变内容 pack 和 A
     的 trigram segment；复制 A 为 `gen-orphan-fixture` 孤立代；
   - 默认计划保护 B（`current`）与 A（跨代 segment/content_pack 引用原因），
@@ -99,6 +121,15 @@ xref gc-plan -i /path/to/index            # 人读摘要
   的 `--json`/文本/`--retain` 输出与状态、fail-closed（含 hot journal）时 stdout
   为空且非零、索引文件（含 journal）逐字节不变；CLI 输出期间持有最终 SHARED
   锁直到打印完成。
+- `crates/xref-cli/tests/reader_lease_cli.rs` **1/1 通过**：
+  `two_process_reader_lease_protects_old_generation_and_survives_b_publish` 使用
+  真实 `xref serve --snapshot genA` reader 进程 + `xref gc-plan` 子进程 +
+  本进程第二个 reader lease：A 持有旧代期间发布 B 后 A 仍读旧版本 `return 1`；
+  诊断看到 2 个 active reader，genA 与指向的 orphan 均以
+  `active_reader_lease` 受保护且无 orphan 候选；正常释放第二个 lease 后
+  orphan 重新成为候选；kill A 进程（异常退出）后 OS 释放锁，诊断 active=0、
+  stale_ignored>=1、orphan 仍为候选，CURRENT 字节全程不变。已在原生 Windows
+  x86_64 本地实跑该测试；Linux/macOS 未单独复跑。
 
 ## 保证边界（三档）
 
@@ -116,8 +147,11 @@ xref gc-plan -i /path/to/index            # 人读摘要
 
 ## 限制
 
-- 只做诊断，不执行删除、不提供租约/活跃读者保护、不做热切换、不创建自动 GC
-  任务；由于没有活跃读者信息，任何 orphan 候选都不能当作安全删除集合。
+- 只做诊断，不执行删除、不做热切换、不创建自动 GC 任务；active reader lease
+  仅保护显式 retained reader（`xref serve --snapshot` / `SearcherPool::open_generation`），
+  普通 `serve`（CURRENT）不创建 lease；租约是本地 OS 文件锁 advisory 机制，
+  不适用于不持锁的外部进程/网络文件系统/分布式场景，任何 orphan 候选仍不是
+  自动安全删除集合，删除仍需后续独立设计与保护。
 - **锁内指纹盲区**：最终验证只比较 manifest 原始哈希、`index.sqlite` 和依赖
   文件长度，不比较 sqlite/content pack/segment 内容哈希；因此**原地等长改写**
   （内容变了但长度与 manifest 不变）不会被发现。不做内容哈希是为了保持 SHARED

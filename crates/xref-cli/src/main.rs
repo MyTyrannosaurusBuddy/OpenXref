@@ -514,12 +514,36 @@ fn main() -> Result<()> {
                 disk["protected_bytes"].as_u64().unwrap_or(0),
                 disk["orphan_candidate_bytes"].as_u64().unwrap_or(0)
             );
-            println!(
-                "active_reader_information: unavailable ({})",
-                plan["active_reader_information"]["reason"]
-                    .as_str()
-                    .unwrap_or("missing")
-            );
+            let info = &plan["active_reader_information"];
+            if info["available"].as_bool() == Some(true) {
+                let readers: Vec<String> = info["readers"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|reader| {
+                                format!(
+                                    "{}@pid{}:{}",
+                                    reader["generation"].as_str().unwrap_or("-"),
+                                    reader["pid"].as_u64().unwrap_or(0),
+                                    reader["lease_id"].as_str().unwrap_or("-")
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "active_reader_information: available (active={}, stale_ignored={}, readers=[{}])",
+                    info["active_readers"].as_u64().unwrap_or(0),
+                    info["stale_leases_ignored"].as_u64().unwrap_or(0),
+                    readers.join(", ")
+                );
+            } else {
+                println!(
+                    "active_reader_information: unavailable ({})",
+                    info["reason"].as_str().unwrap_or("missing")
+                );
+            }
             println!("note: {}", plan["note"].as_str().unwrap_or(""));
             drop(guard);
         }

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::Value;
 use xref_index::pipeline::{build_index, IndexOptions};
-use xref_index::retention::diagnostic_plan;
+use xref_index::retention::{diagnostic_plan, ReaderLease};
 use xref_index::segments::segment_refs;
 
 fn write(root: &Path, rel: &str, content: &str) {
@@ -137,16 +137,18 @@ fn diagnostic_plan_protects_shared_dependencies_and_never_modifies_files() {
     assert_eq!(
         plan["blocked_reasons"],
         serde_json::json!([
-            "active_reader_information_unavailable",
             "orphan_cross_generation_dependencies_present",
             "orphan_candidates_present"
         ])
     );
-    assert_eq!(plan["active_reader_information"]["available"], false);
-    assert!(plan["active_reader_information"]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("cannot prove"));
+    assert_eq!(plan["active_reader_information"]["available"], true);
+    assert_eq!(plan["active_reader_information"]["active_readers"], 0);
+    assert_eq!(
+        plan["active_reader_information"]["readers"],
+        serde_json::json!([])
+    );
+    assert_eq!(plan["active_reader_information"]["stale_leases_ignored"], 0);
+    assert!(plan["active_reader_information"]["reason"].is_null());
 
     let protected = plan["protected_generations"].as_array().unwrap();
     let protected_by_gen: BTreeMap<&str, &Value> = protected
@@ -250,7 +252,7 @@ fn diagnostic_plan_protects_shared_dependencies_and_never_modifies_files() {
         .is_empty());
     assert_eq!(
         retained["blocked_reasons"],
-        serde_json::json!(["active_reader_information_unavailable"]),
+        serde_json::json!([]),
         "blocked_reasons must be derived from the actual report state"
     );
     assert_eq!(retained["safe_to_delete"], false);
@@ -258,6 +260,117 @@ fn diagnostic_plan_protects_shared_dependencies_and_never_modifies_files() {
     // Plan-only: every byte under the index directory, including CURRENT, is
     // unchanged.
     assert_eq!(tree_snapshot(idx.path()), before);
+}
+
+#[test]
+fn reader_leases_protect_orphans_for_multiple_readers_and_ignore_stale_files() {
+    let (_root, idx, gen_a, gen_b, orphan) = fixture();
+    let before = tree_snapshot(idx.path());
+    let current_before = fs::read(idx.path().join("CURRENT")).unwrap();
+
+    // Two concurrent leases (same and different retained generations) protect
+    // their generations from diagnostic orphan classification.
+    let orphan_lease_one = ReaderLease::acquire(idx.path(), &orphan).unwrap();
+    let orphan_lease_two = ReaderLease::acquire(idx.path(), &orphan).unwrap();
+    let a_lease = ReaderLease::acquire(idx.path(), &gen_a).unwrap();
+    assert!(orphan_lease_one.path().is_file());
+    assert!(orphan_lease_two.path().is_file());
+    assert!(a_lease.path().is_file());
+
+    let plan = diagnostic_plan(idx.path(), &[]).unwrap();
+    assert_eq!(plan["active_reader_information"]["available"], true);
+    assert_eq!(plan["active_reader_information"]["active_readers"], 3);
+    let readers = plan["active_reader_information"]["readers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(readers.len(), 3);
+    assert!(
+        readers
+            .iter()
+            .filter(|reader| reader["generation"] == orphan.as_str())
+            .count()
+            == 2
+    );
+    assert!(readers.iter().any(|reader| {
+        reader["generation"] == gen_a.as_str() && reader["pid"].as_u64().is_some()
+    }));
+    assert!(plan["active_reader_information"]["stale_leases_ignored"] == 0);
+    assert!(plan["orphan_candidates"].as_array().unwrap().is_empty());
+    let protected = plan["protected_generations"].as_array().unwrap();
+    let orphan_protected = protected
+        .iter()
+        .find(|entry| entry["generation"] == orphan.as_str())
+        .expect("leased orphan must be protected");
+    assert!(orphan_protected["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|reason| reason == "active_reader_lease"));
+    let a_protected = protected
+        .iter()
+        .find(|entry| entry["generation"] == gen_a.as_str())
+        .expect("leased orphan dependencies must be protected");
+    assert!(a_protected["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|reason| { reason.as_str().is_some_and(|value| value.contains(&orphan)) }));
+
+    // Normal release of one of two orphan readers keeps protection; releasing
+    // all orphan leases makes it a diagnostic orphan candidate again while the
+    // independent gen_a lease remains active.
+    drop(orphan_lease_one);
+    let plan = diagnostic_plan(idx.path(), &[]).unwrap();
+    assert_eq!(plan["active_reader_information"]["active_readers"], 2);
+    assert!(plan["orphan_candidates"].as_array().unwrap().is_empty());
+    drop(orphan_lease_two);
+    let plan = diagnostic_plan(idx.path(), &[]).unwrap();
+    assert_eq!(plan["active_reader_information"]["active_readers"], 1);
+    let orphans = plan["orphan_candidates"].as_array().unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0]["generation"], orphan.as_str());
+    drop(a_lease);
+    let plan = diagnostic_plan(idx.path(), &[]).unwrap();
+    assert_eq!(plan["active_reader_information"]["active_readers"], 0);
+    // After all leases are released, the index tree matches its original
+    // bytes exactly (lease files and empty lease dir are cleaned up).
+    assert_eq!(tree_snapshot(idx.path()), before);
+
+    // Simulated abnormal exit: a syntactically valid lease file with no held
+    // OS lock is ignored as stale, protects nothing, and is not deleted by
+    // the read-only diagnostic.
+    let lease_dir = idx.path().join(".reader-leases");
+    let stale_gen_dir = lease_dir.join(&orphan);
+    fs::create_dir_all(&stale_gen_dir).unwrap();
+    let stale_path = stale_gen_dir.join("999999-1-1-0.lease");
+    fs::write(
+        &stale_path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "kind": "openxref-reader-lease",
+            "generation": orphan,
+            "pid": 999_999,
+            "lease_id": "999999-1-1-0",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let with_stale_before = tree_snapshot(idx.path());
+    let plan = diagnostic_plan(idx.path(), &[]).unwrap();
+    assert_eq!(plan["active_reader_information"]["active_readers"], 0);
+    assert_eq!(plan["active_reader_information"]["stale_leases_ignored"], 1);
+    let orphans = plan["orphan_candidates"].as_array().unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0]["generation"], orphan.as_str());
+    assert_eq!(tree_snapshot(idx.path()), with_stale_before);
+    assert_eq!(
+        fs::read(idx.path().join("CURRENT")).unwrap(),
+        current_before
+    );
+    assert_eq!(gen_b, String::from_utf8(current_before).unwrap().trim());
+    fs::remove_file(&stale_path).unwrap();
+    fs::remove_dir(&stale_gen_dir).unwrap();
+    fs::remove_dir(&lease_dir).unwrap();
 }
 
 #[test]

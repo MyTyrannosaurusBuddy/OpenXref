@@ -10,7 +10,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -20,6 +22,266 @@ use walkdir::WalkDir;
 use crate::pipeline::INDEX_FORMAT;
 use crate::search::validate_generation_id;
 use crate::segments::{doc_states, is_safe_component, segment_refs};
+
+/// Advisory local-process reader lease directory. Lease files are created only
+/// by explicit retained readers, never by the read-only diagnostic command.
+const READER_LEASE_DIR: &str = ".reader-leases";
+const READER_LEASE_KIND: &str = "openxref-reader-lease";
+const READER_LEASE_SCHEMA_VERSION: u64 = 1;
+static READER_LEASE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Explicit retained-generation reader lease. Creation is local and
+/// advisory: an exclusive OS file lock is held for the lifetime of this
+/// handle, so diagnostics can distinguish an active local process from a stale
+/// lease left by an abnormal exit. No distributed lock, no deletion, and never
+/// modifies CURRENT or generations.
+#[derive(Debug)]
+pub struct ReaderLease {
+    path: PathBuf,
+    file: Option<fs::File>,
+    generation: String,
+    lease_id: String,
+    pid: u32,
+}
+
+impl ReaderLease {
+    pub fn acquire(index_dir: &Path, generation: &str) -> Result<Self> {
+        validate_generation_id(generation)?;
+        let leases_dir = index_dir.join(READER_LEASE_DIR);
+        let generation_dir = leases_dir.join(generation);
+        fs::create_dir_all(&generation_dir).with_context(|| {
+            format!("create reader lease directory {}", generation_dir.display())
+        })?;
+        let pid = std::process::id();
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..1000u64 {
+            let sequence = READER_LEASE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let lease_id = format!("{pid}-{now_nanos}-{sequence}-{attempt}");
+            let path = generation_dir.join(format!("{lease_id}.lease"));
+            let mut file = match fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("create reader lease {}", path.display()))
+                }
+            };
+            if let Err(error) = file.lock() {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_dir(&generation_dir);
+                let _ = fs::remove_dir(&leases_dir);
+                return Err(error).with_context(|| format!("lock reader lease {}", path.display()));
+            }
+            // Metadata is also encoded in the path (generation directory +
+            // pid-prefixed lease filename) so diagnostics can identify the
+            // holder without reading a locked file (Windows denies cross-handle
+            // reads while an exclusive lock is held).
+            let metadata = json!({
+                "schema_version": READER_LEASE_SCHEMA_VERSION,
+                "kind": READER_LEASE_KIND,
+                "generation": generation,
+                "pid": pid,
+                "lease_id": lease_id,
+            });
+            if let Err(error) = serde_json::to_vec(&metadata)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| {
+                    file.write_all(&bytes)?;
+                    file.flush()
+                })
+            {
+                let _ = file.unlock();
+                drop(file);
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_dir(&generation_dir);
+                let _ = fs::remove_dir(&leases_dir);
+                return Err(error)
+                    .with_context(|| format!("write reader lease {}", path.display()));
+            }
+            return Ok(Self {
+                path,
+                file: Some(file),
+                generation: generation.to_string(),
+                lease_id,
+                pid,
+            });
+        }
+        bail!(
+            "could not allocate a unique reader lease file under {}",
+            generation_dir.display()
+        );
+    }
+
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ReaderLease {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        let _ = fs::remove_file(&self.path);
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::remove_dir(parent);
+            if let Some(grandparent) = parent.parent() {
+                let _ = fs::remove_dir(grandparent);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveReaderLease {
+    pub generation: String,
+    pub pid: u32,
+    pub lease_id: String,
+}
+
+#[derive(Debug, Default)]
+struct ReaderLeaseScan {
+    active: Vec<ActiveReaderLease>,
+    stale_ignored: usize,
+}
+
+/// Scan advisory local reader leases without creating/modifying anything.
+/// An unlocked lease file is stale (e.g. process crash); a locked file with
+/// malformed metadata fails closed rather than being ignored as reclaimable.
+fn scan_reader_leases(index_dir: &Path) -> Result<ReaderLeaseScan> {
+    let leases_dir = index_dir.join(READER_LEASE_DIR);
+    if !leases_dir.exists() {
+        return Ok(ReaderLeaseScan::default());
+    }
+    if !leases_dir.is_dir() {
+        bail!(
+            "reader lease path {} is not a directory",
+            leases_dir.display()
+        );
+    }
+    let mut generation_dirs = Vec::new();
+    for entry in fs::read_dir(&leases_dir)
+        .with_context(|| format!("read reader lease directory {}", leases_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_dir() {
+            bail!(
+                "unsupported entry in reader lease directory: {}",
+                path.display()
+            );
+        }
+        let generation = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 reader lease generation directory"))?;
+        validate_generation_id(&generation)?;
+        generation_dirs.push((generation, path));
+    }
+    generation_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut active = Vec::new();
+    let mut stale_ignored = 0usize;
+    for (generation, generation_dir) in generation_dirs {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&generation_dir)
+            .with_context(|| format!("read reader lease directory {}", generation_dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_file() {
+                bail!(
+                    "unsupported entry in reader lease generation directory: {}",
+                    path.display()
+                );
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("lease") {
+                bail!("unsupported reader lease file name: {}", path.display());
+            }
+            files.push(path);
+        }
+        files.sort();
+        for path in files {
+            let file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("open reader lease {}", path.display()))
+                }
+            };
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    stale_ignored += 1;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let lease_id = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("invalid reader lease file name {}", path.display())
+                        })?
+                        .to_string();
+                    let mut components = lease_id.split('-');
+                    let pid = components
+                        .next()
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("invalid reader lease file name {}", path.display())
+                        })?;
+                    anyhow::ensure!(
+                        components.next().is_some()
+                            && components.next().is_some()
+                            && components.next().is_some()
+                            && components.next().is_none(),
+                        "invalid reader lease file name {}",
+                        path.display()
+                    );
+                    active.push(ActiveReaderLease {
+                        generation: generation.clone(),
+                        pid,
+                        lease_id,
+                    });
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    bail!("cannot probe reader lease {}: {error}", path.display());
+                }
+            }
+        }
+    }
+    active.sort_by(|a, b| {
+        a.generation
+            .cmp(&b.generation)
+            .then_with(|| a.lease_id.cmp(&b.lease_id))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    Ok(ReaderLeaseScan {
+        active,
+        stale_ignored,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DependencyEdge {
@@ -535,6 +797,7 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
         requested_roots.insert(root.clone());
     }
 
+    let lease_scan = scan_reader_leases(index_dir)?;
     let mut protected: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     protected
         .entry(current.clone())
@@ -545,6 +808,19 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
             .entry(root.clone())
             .or_default()
             .insert("explicit_retained_root".to_string());
+    }
+    for lease in &lease_scan.active {
+        if !parsed.contains_key(&lease.generation) {
+            bail!(
+                "active reader lease '{}' references unavailable generation '{}'",
+                lease.lease_id,
+                lease.generation
+            );
+        }
+        protected
+            .entry(lease.generation.clone())
+            .or_default()
+            .insert("active_reader_lease".to_string());
     }
 
     // Dependency closure: each protected generation protects the generation
@@ -690,11 +966,18 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
         .sum();
 
     // Derived from the actual report rather than a hard-coded constant.
-    let active_reader_available = false;
+    let active_reader_information = json!({
+        "available": true,
+        "active_readers": lease_scan.active.len(),
+        "readers": lease_scan.active.iter().map(|lease| json!({
+            "generation": lease.generation,
+            "pid": lease.pid,
+            "lease_id": lease.lease_id,
+        })).collect::<Vec<_>>(),
+        "stale_leases_ignored": lease_scan.stale_ignored,
+        "reason": Value::Null,
+    });
     let mut blocked_reasons: Vec<&str> = Vec::new();
-    if !active_reader_available {
-        blocked_reasons.push("active_reader_information_unavailable");
-    }
     if !orphan_dependencies.is_empty() {
         blocked_reasons.push("orphan_cross_generation_dependencies_present");
     }
@@ -709,7 +992,7 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
         "safe_to_delete": false,
         "actionable_cleanup_list": false,
         "blocked_reasons": blocked_reasons,
-        "note": "Diagnostic dependency closure and disk estimate only. This command does not create, delete, or modify CURRENT, files, catalogs, or generations; it opens the builder lock read-only and never rolls back journals. Orphan candidates are not a safe deletion list because active reader/lease information is unavailable.",
+        "note": "Diagnostic dependency closure and disk estimate only. This command does not create, delete, or modify CURRENT, files, catalogs, or generations; it opens the builder lock read-only and never rolls back journals. Active local reader leases protect their generation and dependencies, but orphan candidates remain diagnostic only and are not an actionable cleanup list; no deletion is performed.",
         "current_generation": current,
         "retained_roots": requested_roots.into_iter().collect::<Vec<_>>(),
         "protected_generations": protected_generations,
@@ -726,10 +1009,7 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
             "orphan_candidate_bytes": orphan_candidate_bytes,
             "notes": "Logical file lengths only; excludes filesystem block allocation, sparse/link accounting nuances, and data outside generations/.",
         },
-        "active_reader_information": {
-            "available": active_reader_available,
-            "reason": "no active-reader/lease registry exists; this dry-run cannot prove that an orphan candidate is unused",
-        },
+        "active_reader_information": active_reader_information,
     });
     // Deterministic seam: optionally mutate the index between scan and output.
     before_output(index_dir);

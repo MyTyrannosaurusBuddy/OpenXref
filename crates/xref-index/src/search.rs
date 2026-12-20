@@ -98,6 +98,8 @@ pub struct Searcher {
 pub struct SearcherPool {
     snapshot: Arc<SnapshotData>,
     idle: std::sync::Mutex<Vec<Store>>,
+    /// Advisory read-only lease held while this explicit retained pool lives.
+    _reader_lease: Option<crate::retention::ReaderLease>,
 }
 
 impl SearcherPool {
@@ -106,18 +108,28 @@ impl SearcherPool {
         Self::from_snapshot(snapshot, workers)
     }
 
-    /// Open one explicitly selected retained generation read-only. Never reads
-    /// or writes CURRENT; missing/incompatible generations fail here.
+    /// Open one explicitly selected retained generation read-only and hold an
+    /// advisory local reader lease for its lifetime. Never reads or writes
+    /// CURRENT; missing/incompatible generations fail here.
     pub fn open_generation(
         index_dir: &Path,
         generation: &str,
         workers: usize,
     ) -> Result<Arc<Self>> {
         let snapshot = load_generation(index_dir, generation)?;
-        Self::from_snapshot(snapshot, workers)
+        let lease = crate::retention::ReaderLease::acquire(index_dir, generation)?;
+        Self::from_snapshot_with_lease(snapshot, workers, Some(lease))
     }
 
     fn from_snapshot(snapshot: Arc<SnapshotData>, workers: usize) -> Result<Arc<Self>> {
+        Self::from_snapshot_with_lease(snapshot, workers, None)
+    }
+
+    fn from_snapshot_with_lease(
+        snapshot: Arc<SnapshotData>,
+        workers: usize,
+        lease: Option<crate::retention::ReaderLease>,
+    ) -> Result<Arc<Self>> {
         let mut idle = Vec::with_capacity(workers.max(1));
         for _ in 0..workers.max(1) {
             idle.push(Store::open(&snapshot.sqlite_path)?);
@@ -125,6 +137,7 @@ impl SearcherPool {
         Ok(Arc::new(Self {
             snapshot,
             idle: std::sync::Mutex::new(idle),
+            _reader_lease: lease,
         }))
     }
 
