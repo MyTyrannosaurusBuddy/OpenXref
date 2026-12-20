@@ -162,8 +162,30 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
     超节点数、非法 path regex、空文本、错误 version、未知 file id 映射与
     错误栈不变量（`crates/xref-index/src/search.rs` 单测，含抽象域 9 臂矩阵）。
 
+## 最小 HTTP 入口（#59）
+
+- 新增显式 opt-in `GET /api/v1/search/ast?q=...&snapshot_id=...`（见
+  `docs/api-v1.md` 3.1），只接 text literal/phrase 与 `file:`/`path:` 谓词及
+  `AND`/`OR`/`NOT`；旧 `/api/v1/search` 不变。
+- 复用 `parse_query_ast`、`CompiledQueryAst`（编译一次 path regex 的流式
+  exact 语义，与 `evaluate_query_ast` 同一 `eval_expr_on_file` 实现）与
+  `Searcher::plan_query_ast_candidates_with_budget`。返回 `files[{path,hits[]}]`
+  文件级匹配（path-only/否定可空 hits）和精确字节/UTF-16 范围；不支持字段或
+  语法 typed 400。
+- 候选 planner 预算耗尽时返回 full-scan 回退，不物化全部路径列表、不静默
+  漏报（仍评估全部候选文件）但强制 `complete=false`/`truncated=true`/
+  `partial_reason="candidate_planner_budget_exhausted"`；评估有
+  `MAX_AST_SCAN_FILES=10000` 硬上限与共享 search 5 s 执行期限，触达扫描上限即
+  incomplete（`ast_scan_file_limit_reached`），期限触发 typed 504，均不报 complete。
+  无新分页/语义字段/UI。
+- 真实 HTTP 测试：`cargo test -p xref-server --test search_ast -- --nocapture`
+  用独立小语料 oracle 核对布尔/Unicode/path-only、不支持字段/pattern 稳定
+  kind 400、非法 path regex 400、旧 pin 409、legacy `/search` 不变与低预算降级；
+  `cargo test -p xref-server --lib search_ast_scan_limit -- --nocapture` 用小 scan
+  cap 验证扫描上限 incomplete 与 deadline typed 504。
+
 ## 明确未交付
 
-- 入口接线、真实大语料执行与分页、生产请求预算/吞吐与并发调度；
-- regex/符号/语言/role 等新字段、行内/overlap/语义节点组合；
-- case 谓词、Unicode case folding、跨文件组合、全图遍历或证据高亮接入。
+- 真实大语料性能/吞吐、生产并发调度与分页（AST 入口无分页）；
+- regex/符号/语言/role/repo 等新字段、行内/overlap/语义节点组合；
+- case 谓词、Unicode case folding、跨文件组合、全图遍历、UI 或证据高亮接入。

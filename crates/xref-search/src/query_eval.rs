@@ -17,7 +17,7 @@
 //! Traversal is iterative and never assumes the parser's 32-level syntax
 //! nesting limit equals AST height (implicit `AND` chains can be deeper).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use regex::{Regex, RegexBuilder};
 use thiserror::Error;
@@ -242,6 +242,7 @@ fn eval_expr_on_file(
     root: &Expr,
     path: &str,
     text: &str,
+    path_patterns: &HashMap<String, Regex>,
 ) -> Result<(bool, Vec<EvalHit>), EvalError> {
     let mut frames = vec![Frame::Eval(root)];
     let mut values: Vec<Truth> = Vec::new();
@@ -255,7 +256,10 @@ fn eval_expr_on_file(
                 });
             }
             Frame::Eval(Expr::File { value, .. }) => {
-                let matched = compile_path_pattern(value)?.is_match(path);
+                let pattern = path_patterns.get(value).ok_or(EvalError::AstInvariant {
+                    context: "compiled path pattern missing",
+                })?;
+                let matched = pattern.is_match(path);
                 values.push(Truth {
                     matched,
                     hits: Vec::new(),
@@ -314,6 +318,56 @@ fn eval_expr_on_file(
     Ok((value.matched, value.hits))
 }
 
+fn collect_file_patterns(root: &Expr) -> Vec<String> {
+    let mut patterns = Vec::new();
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::File { value, .. } => patterns.push(value.clone()),
+            Expr::Not { inner } => stack.push(inner),
+            Expr::And { left, right } | Expr::Or { left, right } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::Text { .. } => {}
+        }
+    }
+    patterns
+}
+
+/// Precompiled exact AST evaluator for streaming arbitrary indexed files
+/// without the bounded reference-corpus limits. Path regexes are compiled
+/// once and reused; semantics are identical to [`evaluate_query_ast`].
+#[derive(Debug, Clone)]
+pub struct CompiledQueryAst {
+    query: QueryAst,
+    path_patterns: HashMap<String, Regex>,
+}
+
+impl CompiledQueryAst {
+    pub fn compile(query: &QueryAst) -> Result<Self, EvalError> {
+        validate_query_ast(query)?;
+        let mut path_patterns = HashMap::new();
+        for value in collect_file_patterns(&query.root) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = path_patterns.entry(value) {
+                let regex = compile_path_pattern(entry.key())?;
+                entry.insert(regex);
+            }
+        }
+        Ok(Self {
+            query: query.clone(),
+            path_patterns,
+        })
+    }
+
+    /// Evaluate one file. `None` means not matched; `Some(hits)` is a matched
+    /// file and may contain an empty hit list (pure path/NOT/file-level match).
+    pub fn evaluate_file(&self, path: &str, text: &str) -> Result<Option<Vec<EvalHit>>, EvalError> {
+        let (matched, hits) = eval_expr_on_file(&self.query.root, path, text, &self.path_patterns)?;
+        Ok(matched.then_some(hits))
+    }
+}
+
 /// Evaluate an opt-in AST against a bounded in-memory corpus.
 ///
 /// Returns only matched files, sorted by path. Each matched file's `hits`
@@ -325,11 +379,11 @@ pub fn evaluate_query_ast(
 ) -> Result<EvalResult, EvalError> {
     validate_query_ast(query)?;
     validate_corpus(corpus)?;
+    let compiled = CompiledQueryAst::compile(query)?;
 
     let mut files = Vec::new();
     for file in corpus {
-        let (matched, hits) = eval_expr_on_file(&query.root, file.path, file.text)?;
-        if matched {
+        if let Some(hits) = compiled.evaluate_file(file.path, file.text)? {
             files.push(EvalMatchedFile {
                 path: file.path.to_string(),
                 hits,

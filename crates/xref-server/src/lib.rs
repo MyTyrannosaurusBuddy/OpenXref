@@ -39,13 +39,14 @@ use xref_index::history::{
     MAX_COMMITS_SCANNED, MAX_HISTORY_LIMIT, MAX_OUTPUT_BYTES,
 };
 use xref_index::search::{
-    byte_to_utf16_position, utf16_to_byte_col, QueryError, SearchDeadlineExceeded, Searcher,
-    SearcherPool, TreeEntry, TreePageCursor,
+    byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, QueryError,
+    SearchDeadlineExceeded, Searcher, SearcherPool, TreeEntry, TreePageCursor,
+    DEFAULT_AST_PLANNER_BUDGET,
 };
 use xref_index::store::{
     FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
 };
-use xref_search::parse_query;
+use xref_search::{parse_query, parse_query_ast, CompiledQueryAst, EvalError};
 
 /// Current-semantics confidence. Import-time `exact` is audit evidence, not
 /// proof that the current snapshot has the same macros/generated inputs or
@@ -77,6 +78,9 @@ const MAX_TREE_DEPTH: usize = 3;
 /// Cooperative full-text search execution deadline (from worker start, not
 /// admission queue wait). Queue waiting remains governed by queue_timeout.
 const DEFAULT_SEARCH_EXECUTION_DEADLINE_MS: u64 = 5_000;
+/// Hard evaluation work cap for the opt-in AST search when the candidate
+/// planner degrades to full scan (or for any large candidate set).
+const MAX_AST_SCAN_FILES: usize = 10_000;
 /// Opt-in direct-children pagination limit for `/api/v1/tree` (`depth=1`).
 const MAX_TREE_PAGE_SIZE: usize = 500;
 /// Independent response-body budget. Store row/tuple budgets bound query
@@ -398,8 +402,11 @@ pub struct AppState {
     admission: Arc<AdmissionMetrics>,
     queue_timeout: Duration,
     /// Cooperative full-text search execution deadline, distinct from queue
-    /// waiting. Only `GET /api/v1/search` uses it in this slice.
+    /// waiting. `GET /api/v1/search` and opt-in `/api/v1/search/ast` use it.
     search_deadline: Duration,
+    /// Candidate planner budget for the opt-in AST search path; defaults to
+    /// [`DEFAULT_AST_PLANNER_BUDGET`] and is injectable in tests.
+    ast_planner_budget: AstPlannerBudget,
     cors_enabled: bool,
     static_dir: Option<PathBuf>,
     /// Fixed operator-authorized local repository root for the history API.
@@ -414,7 +421,16 @@ type Shared = Arc<AppState>;
 impl AppState {
     #[cfg(test)]
     fn with_timeout(pool: Arc<SearcherPool>, workers: usize, queue_timeout: Duration) -> Arc<Self> {
-        Self::with_options(pool, workers, Some(queue_timeout), false, None, None, None)
+        Self::with_options(
+            pool,
+            workers,
+            Some(queue_timeout),
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -432,9 +448,11 @@ impl AppState {
             None,
             None,
             Some(search_deadline),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_options(
         pool: Arc<SearcherPool>,
         workers: usize,
@@ -443,6 +461,7 @@ impl AppState {
         static_dir: Option<PathBuf>,
         history_repo_root: Option<PathBuf>,
         search_deadline: Option<Duration>,
+        ast_planner_budget: Option<AstPlannerBudget>,
     ) -> Arc<Self> {
         let queue_timeout = queue_timeout.unwrap_or_else(|| {
             let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
@@ -462,6 +481,7 @@ impl AppState {
             queue_timeout,
             search_deadline: search_deadline
                 .unwrap_or_else(|| Duration::from_millis(DEFAULT_SEARCH_EXECUTION_DEADLINE_MS)),
+            ast_planner_budget: ast_planner_budget.unwrap_or(DEFAULT_AST_PLANNER_BUDGET),
             cors_enabled,
             static_dir,
             history_repo_root,
@@ -787,6 +807,47 @@ pub fn router_with_workers_and_limits(
     history_repo_root: Option<PathBuf>,
     search_deadline: Option<Duration>,
 ) -> Router {
+    router_with_workers_settings(
+        pool,
+        static_dir,
+        workers,
+        cors_origins,
+        history_repo_root,
+        search_deadline,
+        None,
+    )
+}
+
+/// Build the axum app with an explicit AST planner budget for the opt-in
+/// text/path AST search route (tests/embedding use; default is production).
+pub fn router_with_workers_and_ast_budget(
+    pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    ast_planner_budget: AstPlannerBudget,
+) -> Router {
+    router_with_workers_settings(
+        pool,
+        static_dir,
+        workers,
+        cors_origins,
+        None,
+        None,
+        Some(ast_planner_budget),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn router_with_workers_settings(
+    pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    history_repo_root: Option<PathBuf>,
+    search_deadline: Option<Duration>,
+    ast_planner_budget: Option<AstPlannerBudget>,
+) -> Router {
     let workers = effective_workers(workers, pool.workers());
     let valid_origins: Vec<axum::http::HeaderValue> = cors_origins
         .iter()
@@ -808,9 +869,11 @@ pub fn router_with_workers_and_limits(
         static_dir.clone(),
         history_repo_root,
         search_deadline,
+        ast_planner_budget,
     );
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
+        .route("/api/v1/search/ast", get(v1_search_ast))
         .route("/api/v1/file", get(v1_file))
         .route("/api/v1/file/history", get(v1_file_history))
         .route("/api/v1/file/symbols", get(v1_file_symbols))
@@ -1070,6 +1133,142 @@ fn v1_search_in_with_deadline(
     Ok(Json(full_search_json_with_deadline(
         searcher, &p.q, limit, offset, deadline,
     )?))
+}
+
+#[derive(Deserialize)]
+struct V1SearchAst {
+    q: String,
+    snapshot_id: Option<String>,
+}
+
+async fn v1_search_ast(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1SearchAst>,
+) -> Result<Json<Value>, ApiError> {
+    let budget = st.ast_planner_budget;
+    let search_deadline = st.search_deadline;
+    run(&st, move |s| {
+        v1_search_ast_in(s, p, budget, search_deadline)
+    })
+    .await
+}
+
+fn ast_eval_api_error(error: EvalError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        EvalError::CandidatePlanStorage { .. }
+        | EvalError::UnknownFileId { .. }
+        | EvalError::AstInvariant { .. } => ApiError::internal(message),
+        _ => ApiError::bad_request(message),
+    }
+}
+
+/// Opt-in minimal text/path AST HTTP search. Reuses `parse_query_ast`,
+/// `CompiledQueryAst` exact semantics and the conservative candidate planner
+/// with the configured budget. The legacy `/api/v1/search` route is unchanged.
+fn v1_search_ast_in(
+    searcher: &Searcher,
+    p: V1SearchAst,
+    budget: AstPlannerBudget,
+    search_deadline: Duration,
+) -> Result<Json<Value>, ApiError> {
+    v1_search_ast_in_with_scan_limit(searcher, p, budget, search_deadline, MAX_AST_SCAN_FILES)
+}
+
+fn v1_search_ast_in_with_scan_limit(
+    searcher: &Searcher,
+    p: V1SearchAst,
+    budget: AstPlannerBudget,
+    search_deadline: Duration,
+    max_scan_files: usize,
+) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    let ast = parse_query_ast(&p.q).map_err(|error| {
+        ApiError::bad_request(format!("invalid query AST ({}): {error}", error.kind()))
+    })?;
+    let compiled = CompiledQueryAst::compile(&ast).map_err(ast_eval_api_error)?;
+    let plan = searcher
+        .plan_query_ast_candidates_with_budget(&ast, budget)
+        .map_err(ast_eval_api_error)?;
+    let deadline = Instant::now().checked_add(search_deadline);
+    let mut metas = searcher.store().all_files()?;
+    metas.sort_by(|a, b| a.path.cmp(&b.path));
+    let candidate_files = plan.files.as_ref().map(Vec::len).unwrap_or(metas.len());
+    let selected: Vec<&FileMeta> = match &plan.files {
+        Some(paths) => {
+            let by_path: HashMap<&str, &FileMeta> = metas
+                .iter()
+                .map(|meta| (meta.path.as_str(), meta))
+                .collect();
+            paths
+                .iter()
+                .filter_map(|path| by_path.get(path.as_str()).copied())
+                .collect()
+        }
+        None => metas.iter().collect(),
+    };
+    let mut scanned_files = 0usize;
+    let mut matched_files: Vec<Value> = Vec::new();
+    let mut scan_cap_hit = false;
+    for meta in selected {
+        if scanned_files >= max_scan_files {
+            scan_cap_hit = true;
+            break;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            let error: anyhow::Error = SearchDeadlineExceeded {
+                scanned_files,
+                candidate_files,
+            }
+            .into();
+            return Err(error.into());
+        }
+        scanned_files += 1;
+        let bytes = searcher.read_file(&meta.path)?;
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(hits) = compiled
+            .evaluate_file(&meta.path, &text)
+            .map_err(ast_eval_api_error)?
+        {
+            let hits: Vec<Value> = hits
+                .into_iter()
+                .map(|hit| {
+                    let (sl, sc) = byte_to_utf16_position(&text, hit.start_byte);
+                    let (el, ec) = byte_to_utf16_position(&text, hit.end_byte);
+                    json!({
+                        "start_byte": hit.start_byte,
+                        "end_byte": hit.end_byte,
+                        "start_line": sl,
+                        "start_character": sc,
+                        "end_line": el,
+                        "end_character": ec,
+                    })
+                })
+                .collect();
+            matched_files.push(json!({
+                "path": meta.path,
+                "hits": hits,
+            }));
+        }
+    }
+    let budget_hit = plan.budget_hit;
+    let truncated = budget_hit || scan_cap_hit;
+    let partial_reason = match (budget_hit, scan_cap_hit) {
+        (true, true) => Some("candidate_planner_budget_exhausted;ast_scan_file_limit_reached"),
+        (true, false) => Some("candidate_planner_budget_exhausted"),
+        (false, true) => Some("ast_scan_file_limit_reached"),
+        (false, false) => None,
+    };
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "files": matched_files,
+        "complete": !truncated,
+        "truncated": truncated,
+        "partial_reason": partial_reason,
+        "candidate_files": candidate_files,
+        "scanned_files": scanned_files,
+        "full_scan": plan.full_scan,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -3085,6 +3284,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/health",
             "/api/v1/stats",
             "/api/v1/search",
+            "/api/v1/search/ast",
             "/api/v1/file",
             "/api/v1/file/history",
             "/api/v1/file/symbols",
@@ -3128,6 +3328,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
         },
         "features": {
             "full_text": true,
+            "query_ast_text_path": true,
             "definition_search": true,
             "symbol_search": true,
             "file_path_search": true,
@@ -4315,6 +4516,64 @@ mod tests {
         assert_eq!(search["hits"].as_array().unwrap().len(), 5);
     }
 
+    #[test]
+    fn search_ast_scan_limit_and_deadline_never_report_complete() {
+        use xref_index::search::Searcher;
+
+        let (root, idx, snapshot) = build_search_fixture();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let query = || V1SearchAst {
+            q: "needle".into(),
+            snapshot_id: Some(snapshot.clone()),
+        };
+
+        // Hard scan cap reached before all candidates: return only what was
+        // actually evaluated, explicitly incomplete.
+        let Json(limited) = v1_search_ast_in_with_scan_limit(
+            &searcher,
+            query(),
+            AstPlannerBudget::default(),
+            Duration::from_secs(5),
+            2,
+        )
+        .unwrap();
+        assert_eq!(limited["files"].as_array().unwrap().len(), 2);
+        assert_eq!(limited["candidate_files"], 5);
+        assert_eq!(limited["scanned_files"], 2);
+        assert_eq!(limited["full_scan"], false);
+        assert_eq!(limited["complete"], false);
+        assert_eq!(limited["truncated"], true);
+        assert_eq!(limited["partial_reason"], "ast_scan_file_limit_reached");
+
+        // Same query/corpus without hitting the cap reports all files.
+        let Json(full) = v1_search_ast_in_with_scan_limit(
+            &searcher,
+            query(),
+            AstPlannerBudget::default(),
+            Duration::from_secs(5),
+            5,
+        )
+        .unwrap();
+        assert_eq!(full["files"].as_array().unwrap().len(), 5);
+        assert_eq!(full["scanned_files"], 5);
+        assert_eq!(full["complete"], true);
+        assert_eq!(full["truncated"], false);
+        assert!(full["partial_reason"].is_null());
+
+        // The shared HTTP search deadline maps to typed 504 on this route too.
+        let expired = v1_search_ast_in_with_scan_limit(
+            &searcher,
+            query(),
+            AstPlannerBudget::default(),
+            Duration::ZERO,
+            5,
+        )
+        .unwrap_err();
+        assert_eq!(expired.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(expired.code, "search_deadline_exceeded");
+        assert!(expired.message.contains("deadline exceeded"));
+    }
+
     fn test_state_with_static(
         idx: &Path,
         static_dir: Option<PathBuf>,
@@ -4327,6 +4586,7 @@ mod tests {
             Some(Duration::from_secs(5)),
             false,
             static_dir,
+            None,
             None,
             None,
         )

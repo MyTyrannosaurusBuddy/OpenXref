@@ -215,7 +215,7 @@ dry-run、自动 rollback）仍是后续工作。
 返回 version/limits/feature negotiation：
 `api_version`、`snapshot_id`、`index_format`、`build`、`endpoints[]`、
 `limits`（search/search execution deadline/offset/file lines/file symbols/refs/relationships/file history/symbols/files/spans）、
-`features`（full text、definition/symbol/file search、refs、relationships、
+`features`（full text、query AST text/path、definition/symbol/file search、refs、relationships、
 refs keyset cursor、include、workspace/snapshot catalog、file outline、
 file history）以及 `languages[]`。关系端点限额为
 `relationship_limit_default=20`、`relationship_limit_max=100`；文件历史限额为
@@ -271,6 +271,54 @@ filter 仍是精确匹配。CLI 和 HTTP 共用同一 evaluator。
 `end_line`、`end_character`、`start_byte`、`end_byte`、`highlight_start?`、
 `highlight_end?`）、`candidate_files`、`scanned_files`、`full_scan`、
 `truncated`、`complete`、`next_offset`。
+
+## 3.1 `GET /api/v1/search/ast`（#59 显式 opt-in）
+
+最小受限 opt-in 文本/路径 AST 搜索入口；既有 `/search` 请求、响应与行为完全
+不变。请求：`q`（`parse_query_ast` v1 语法）与可选 `snapshot_id`；**不提供**
+`limit`/`offset` 或新分页/cursor/UI/新语义字段。仅支持 text literal/phrase 与
+`file:`/`path:` 谓词及 `AND`/`OR`/`NOT`；`lang:`/`sym:`/`repo:`/`case:`/
+`/regex/` 等不支持字段或语法由 parser 返回 typed `400 bad_request`
+（`code="bad_request"`、`retryable=false`，正文含
+`invalid query AST (<kind>): ...`，如 `unsupported_field`/`unsupported_pattern`）；
+`file:`/`path:` 值不是合法 path regex 时由 evaluator 返回 typed `400 bad_request`
+（正文含 `invalid path pattern`），均不静默忽略。语义严格复用
+已验收 exact evaluator：text 为大小写敏感 UTF-8 字节字面/短语匹配、非重叠
+最左 hits；`AND/OR/NOT` 按文件真值组合，`NOT` 不贡献正向命中；`file:`/`path:`
+为文件级大小写不敏感 path regex；path-only / 纯否定 / filter-satisfied OR
+分支返回 `files[]` 且 `hits=[]` 的合法文件级命中。
+
+返回（无分页）：`snapshot_id`、`files[]`（按 path 字节序排序；每项
+`{path, hits[]}`，hit 为半开字节区间与 0-based UTF-16 位置
+`{start_byte,end_byte,start_line,start_character,end_line,end_character}`，
+hits 按 `(start_byte,end_byte)` 排序去重）、`candidate_files`、`scanned_files`、
+`full_scan`、`complete`、`truncated`、`partial_reason`。执行复用保守候选
+planner（每次请求使用进程配置预算，默认 `DEFAULT_AST_PLANNER_BUDGET`）与
+`CompiledQueryAst`（path regex 编译一次）；有 `MAX_AST_SCAN_FILES=10000`
+评估文件硬上限并共享 HTTP search 5 s 执行期限（超时 504
+`search_deadline_exceeded`）。**预算降级**：候选 planner 预算耗尽时返回
+`full_scan=true` 并回退完整扫描（不截断候选列表、不静默漏报，所有实际匹配
+仍返回），但明确 `complete=false`、`truncated=true`、
+`partial_reason="candidate_planner_budget_exhausted"`；扫描文件上限触发
+`ast_scan_file_limit_reached`、`complete=false`/`truncated=true`。绝不把预算
+耗尽或 work 截断报成 `complete=true`。
+
+测试：`crates/xref-server/tests/search_ast.rs` 2 项真实 HTTP fixture 用例：
+`search_ast_http_matches_independent_exact_oracle_and_keeps_legacy_search` 用
+测试内独立递归 oracle 核对 11 条 AND/OR/NOT/混合与 path-only 查询、Unicode
+`猫` 精确字节/UTF-16 范围、path-only 空 hits、不支持字段/pattern 的 typed
+400（正文含稳定 `<kind>`）、非法 path regex 400、旧 snapshot pin 409、legacy
+`/search` 响应形状/大小写语义不变与 capabilities；以及
+`search_ast_candidate_budget_degradation_is_complete_false_but_never_misses`
+用低 planner 预算触发 full-scan 降级但结果仍与 oracle 相等且
+`complete=false`/`truncated=true`/`partial_reason` 明确。
+`crates/xref-server/src/lib.rs` 单测
+`search_ast_scan_limit_and_deadline_never_report_complete` 用小 scan cap 直接
+触发 `MAX_AST_SCAN_FILES` 语义：返回已评估文件、`complete=false`/
+`truncated=true`/`partial_reason="ast_scan_file_limit_reached"`，正常 cap 时全量
+`complete=true`，deadline 过期映射为 typed `504 search_deadline_exceeded`。复现：
+`cargo test -p xref-server --test search_ast -- --nocapture` 与
+`cargo test -p xref-server --lib search_ast_scan_limit -- --nocapture`。
 
 `highlight_start`/`highlight_end` 是服务端实际正则命中在 `text` 内的
 0-based UTF-16 半开区间，已经处理 snippet 居中截取、省略号和 Unicode。
