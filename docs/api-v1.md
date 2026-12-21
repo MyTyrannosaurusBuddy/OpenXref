@@ -50,9 +50,10 @@
   检查点超过 5 s 执行期限（`retryable=false`），与未开始排队的 `503 busy`
   区分；这是服务端主动中止本次 worker 执行，不是上游网关故障。错误码已加入
   `error.schema.json`。
-- 未知的额外 query 参数为向前兼容而忽略（`GET /api/v1/file/blame` 与
-  `GET /api/v1/file/diff` 例外：这两条路由拒绝任何未知/预算参数，见 §4.3、
-  §4.4）；改变检索/身份语义的已知 filter 仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
+- 未知的额外 query 参数为向前兼容而忽略（`GET /api/v1/file/blame`、
+  `GET /api/v1/file/diff` 与 `GET /api/v1/files/basename` 例外：这些路由拒绝
+  任何未知/预算参数，见 §4.3、§4.4、§8.2）；改变检索/身份语义的已知 filter
+  仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
   是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
   支持并用 `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
 
@@ -245,6 +246,10 @@ diff 限额为 `diff_context_lines=3`、`diff_max_output_bytes=262144`、
 `history_pages_commit_scan_limit=256`、
 `history_pages_output_bytes_limit=262144`（程序化构造可注入等效测试上限，
 capabilities 报告生效值）。详见 §4.5。
+精确 basename 查询 #87 的 `/api/v1/files/basename` 也列入 `endpoints`，
+`features.file_basename_top_k=true`，`limits` 增加
+`basename_limit_default=20`、`basename_limit_max=100`（固定库默认/上限，
+请求不能扩大；路由始终只读当前已加载快照）。详见 §8.2。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
 `filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
@@ -1604,6 +1609,86 @@ offset 硬上限。
   探测差）、深页二进制探测不随页序增长。复现：
   `cargo test -p xref-server --test file_prefix_cursor -- --nocapture` 与
   `cargo test -p xref-index --test tree_index path_prefix_cursor -- --nocapture`。
+
+## 8.2 `GET /api/v1/files/basename`（#87 精确 basename Top-K）
+
+独立只读路由，复用已验收的 #86 `Searcher::file_basename_top_k`；不改变现有
+`/api/v1/files`（substring/offset）与 `/api/v1/files/prefix`（#74）的参数、
+排序、响应字段或兼容性。不做 Web、MCP、续页、总数、模糊、大小写折叠或
+Unicode 归一化，也不新增全表扫描、重排、SQL 元数据读取或磁盘索引。
+
+**请求**：必填 `snapshot_id`（必须等于当前已加载快照）与 `basename`（最后
+一个路径段的字面文件名），可选 `limit`（默认 20，上限 100）。
+
+- **严格 query 白名单与一次编码**：只放行 `snapshot_id`、`basename`、`limit`；
+  key 与 value 都严格 percent-decode + 有效 UTF-8 校验，且只判定不写回
+  （由通用 extractor 对 `basename` 做唯一一次 URL 解码，不二次解码）。
+  未知/预算参数（含 percent-encoded key，如 `offset`、`cursor`、`prefix`、
+  `path`、`max_limit`）、重复 decoded key（含编码变体）、畸形 `%` 与非法 UTF-8
+  一律 typed `400 bad_request`。中文、空格、字面 `%`、`_`、`*` 由客户端编码
+  一次后按字面值匹配（例如字面 `%` 编为 `%25`，字面 `_` 可为 `_` 或 `%5F`，
+  `*` 不是通配符）；`basename` 中 `+` 经 form 解码为空格，字面 `+` 需 `%2B`。
+- **必填/非法 basename 与 pin**：缺或空 `snapshot_id` 为 `400 bad_request`；
+  `snapshot_id` 与当前已加载快照不一致（含旧 pin）为 `409 snapshot_mismatch`，
+  绝不打开/切换 index、不回落 CURRENT 或请求 pin 指定代；请求不使用
+  `Searcher::open` 或任何工作树/CURRENT 读取。`basename` 缺失/空串、含 `/`
+  或 `\`、含 NUL、超过 4096 字节均由 #86 库层同一判据拒绝并映射为 typed
+  `400 bad_request`；adapter 不另写或放宽一套 basename 校验。错 pin 在严格
+  query 编码校验之后、limit 与 basename 校验之前返回 409。
+- **严格 limit**：与 #84 `page_size` 同口径，值必须是十进制数字且 `1..=100`；
+  缺省为 `20`，`0`、`101`、非数字、空、`+1`（含 `%2B1`）、小数、负数、溢出
+  和重复 key 都是 `400 bad_request`，**绝不 clamp**。
+
+**返回（200）**：仅以下 5 个顶层字段：
+
+- `snapshot_id`：实际已加载快照 pin；
+- `basename`：回显请求的字面 basename；
+- `limit`：生效 limit（默认 20 或请求值）；
+- `files[]`：按完整规范化路径字节序升序的精确同名条目，字段为
+  `{path, lang, size, mtime}`（与 `/api/v1/files`、`/api/v1/files/prefix`
+  条目形状一致，不暴露内部 `file_id`）；
+- `truncated`：当且仅当还存在至少第 K+1 个精确同名候选时为 `true`（#86 的
+  一次 lookahead 决定）；不返回 total、续页 cursor、complete 或内部诊断字段
+  `work`（`bucket_lookups`/`candidate_entries_accessed`/`path_comparisons`）。
+
+**HTTP 方法语义**：本路由只接受 `GET`；`HEAD` 被显式拒绝为
+`405 Method Not Allowed` + `Allow: GET`，且响应体为空、不执行 query 参数
+提取或 handler 查询、零副作用；随后 GET 仍返回相同结果。选择显式 405 而
+不是 axum 默认 HEAD→GET 自动回退，使方法契约与 #84 一致且不依赖隐式行为。
+
+**Capabilities**：`endpoints` 包含 `/api/v1/files/basename`，
+`features.file_basename_top_k=true`，`limits.basename_limit_default=20`、
+`limits.basename_limit_max=100`。
+
+**测试**（`crates/xref-server/tests/file_basename.rs` 2 项、
+`crates/xref-cli/tests/file_basename_serve.rs` 2 项）：
+
+- 真实 router (`file_basename.rs`)：真实临时快照含同名异目录
+  `a/dup.c`/`b/dup.c`/`z/deep/dup.c`、大小写 `a/File.c`/`b/file.c`、NFC/NFD
+  `u1/café.c`/`u2/cafe\u{0301}.c`、空格、字面 `%`/`_`/`*`（含 `double%25.c`/
+  `double%.c` 与 `a%5Fb.c`/`%2A` 一次编码）、根文件；逐项对拍 #86
+  `file_basename_top_k` oracle 的完整 JSON（顺序、字段、`truncated`、limit），
+  覆盖 default/1/2/3/100、无命中、K/K+1、非法 basename 与 limit、未知/重复/
+  畸形编码 key/value、错 pin 409 且不回落；验证响应无 `work`/`next_cursor`/
+  `total`，HEAD 405 + `Allow: GET` 后 GET 不变，legacy `/api/v1/files` 与
+  `/api/v1/files/prefix` 回归，CURRENT 与 generation 目录集合不变，
+  capabilities endpoint/feature/limits。
+- 高重名语料 512 个 `heavy/{i}/heavy.c`：在测试中直接断言 #86 库层 work
+  （`bucket_lookups=1`、`path_comparisons=0`、`candidate_entries_accessed`
+  恰为 `limit+1` = 21/101 而非 512，`entries_returned=limit`），并断言路由
+  200 响应 `files`/`truncated`/limit 与 #86 oracle 逐项一致，证明路由复用有界
+  库查询而不向响应暴露内部诊断。
+- 真实 Git + 实际 TCP `xref serve` (`file_basename_serve.rs`)：两个固定代
+  （A 与含 rename/删除/新增/内容变更的 B）分别以 `--snapshot` 起真实服务，
+  A 服务在 B 发布并移动 CURRENT 后仍只返回 A 路径，B 服务只返回 B 路径；
+  脏工作树和再发布 C 后二者仍只读固定快照，pin C/互用错 pin 均 409
+  `snapshot_mismatch`；中文/空格、大小写、NFC/NFD、字面 `%`/`_`/`*` 一次
+  编码、default/min/max、K/K+1、无命中、非法输入与 legacy 路由回归均对拍
+  各自 generation 的 #86 库 oracle；实际 TCP HEAD 为 405 + `Allow: GET` 且
+  空 body、随后 GET 结果不变，capabilities 声明完整；断言 generation 目录
+  集合只来自测试主动构建的 A/B/C。复现：
+  `cargo test -p xref-server --test file_basename -- --nocapture` 与
+  `cargo test -p xref-cli --test file_basename_serve -- --nocapture`。
 
 ## 9. `GET /api/v1/refs`
 

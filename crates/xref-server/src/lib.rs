@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use axum::{
     extract::{FromRequestParts, Query, RawQuery, State},
-    http::header::{HeaderValue, CACHE_CONTROL},
+    http::header::{self, HeaderValue, CACHE_CONTROL},
     http::request::Parts,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -48,7 +48,8 @@ use xref_index::history::{
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, QueryError,
     SearchDeadlineExceeded, Searcher, SearcherPool, TreeEntry, TreePageCursor,
-    DEFAULT_AST_PLANNER_BUDGET, DEFAULT_PATH_PREFIX_LIMIT, MAX_PATH_PREFIX_LIMIT,
+    DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
+    MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
 };
 use xref_index::store::{
     FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
@@ -1041,6 +1042,10 @@ fn router_with_workers_settings(
         .route("/api/v1/symbols", get(v1_symbols))
         .route("/api/v1/files", get(v1_files))
         .route("/api/v1/files/prefix", get(v1_files_prefix))
+        .route(
+            "/api/v1/files/basename",
+            get(v1_files_basename).head(v1_files_basename_head_not_allowed),
+        )
         .route("/api/v1/refs", get(v1_refs))
         .route("/api/v1/relationships", get(v1_relationships))
         .route("/api/v1/stats", get(v1_stats))
@@ -4720,6 +4725,142 @@ fn v1_files_prefix_in(searcher: &Searcher, p: V1FilesPrefix) -> Result<Json<Valu
     })))
 }
 
+/// `HEAD /api/v1/files/basename` is explicitly rejected with `405` and
+/// `Allow: GET`. The route is read-only, but rejecting HEAD at the method
+/// router keeps the contract explicit and avoids any implicit HEAD->GET
+/// fallback/extraction work.
+async fn v1_files_basename_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+#[derive(Deserialize)]
+struct V1FilesBasename {
+    snapshot_id: Option<String>,
+    basename: Option<String>,
+    limit: Option<String>,
+}
+
+/// Strict query whitelist and encoding check for
+/// `GET /api/v1/files/basename`: only `snapshot_id`, `basename` and `limit`
+/// are accepted; keys and values must each decode once as valid UTF-8 with
+/// valid percent escapes. Validation never writes the decoded value back, so
+/// the generic extractor's single form decoding remains untouched and there
+/// is no second decode. Unknown, duplicate and malformed parameters are typed
+/// 400.
+fn validate_files_basename_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "snapshot_id" | "basename" | "limit") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/files/basename; only snapshot_id, basename and limit are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/files/basename"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict decimal `limit` for the basename endpoint (same policy as #84's
+/// `page_size`): default 20, accepted range 1..=100, never clamped. Empty,
+/// signed (`+1`), fractional, non-digit and out-of-range values are typed 400.
+fn parse_basename_limit(raw: Option<&str>) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_BASENAME_LIMIT);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_BASENAME_LIMIT}"
+        )));
+    }
+    let limit: usize = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_BASENAME_LIMIT}"
+        ))
+    })?;
+    if !(1..=MAX_BASENAME_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit {limit} must be between 1 and {MAX_BASENAME_LIMIT}; values are not clamped"
+        )));
+    }
+    Ok(limit)
+}
+
+async fn v1_files_basename(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1FilesBasename>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_files_basename_query_parameters(raw.as_deref())?;
+    run(&st, move |s| v1_files_basename_in(s, p)).await
+}
+
+/// Read-only exact-basename Top-K endpoint over the already-loaded immutable
+/// snapshot (#87). The adapter only calls the accepted #86 library query
+/// `Searcher::file_basename_top_k`; it does not scan/sort/filter the path table
+/// and never opens or switches the index. Empty/separator/NUL/oversized
+/// basename validation stays in the library (#86 criteria) and maps to typed
+/// 400; an explicit pin that differs from the loaded snapshot is 409 and is
+/// never redirected to CURRENT or another generation.
+fn v1_files_basename_in(searcher: &Searcher, p: V1FilesBasename) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/files/basename and must be non-empty".to_string(),
+        ));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let limit = parse_basename_limit(p.limit.as_deref())?;
+    let basename = p.basename.as_deref().unwrap_or("");
+    let page = searcher
+        .file_basename_top_k(basename, Some(limit))
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    let files: Vec<Value> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "path": &entry.path,
+                "lang": &entry.lang,
+                "size": entry.size,
+                "mtime": entry.mtime,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "basename": &page.basename,
+        "limit": page.limit,
+        "files": files,
+        "truncated": page.truncated,
+    })))
+}
+
 #[derive(Deserialize)]
 struct V1Refs {
     symbol_id: i64,
@@ -5201,6 +5342,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/symbols",
             "/api/v1/files",
             "/api/v1/files/prefix",
+            "/api/v1/files/basename",
             "/api/v1/refs",
             "/api/v1/relationships",
             "/api/v1/workspace",
@@ -5237,6 +5379,8 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "diff_timeout_ms": DEFAULT_DIFF_TIMEOUT_MS,
             "symbols_limit_max": 500,
             "files_limit_max": 500,
+            "basename_limit_default": DEFAULT_BASENAME_LIMIT,
+            "basename_limit_max": MAX_BASENAME_LIMIT,
             "spans_max": MAX_SPANS,
             "tree_page_size_max": MAX_TREE_PAGE_SIZE,
             "context_items_max": MAX_CONTEXT_ITEMS,
@@ -5253,6 +5397,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "symbol_search": true,
             "file_path_search": true,
             "file_path_prefix_cursor": true,
+            "file_basename_top_k": true,
             "references": true,
             "relationships": true,
             "include_resolution": true,
