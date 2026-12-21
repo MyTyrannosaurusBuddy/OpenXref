@@ -199,12 +199,28 @@ impl PathDirectoryIndex {
         limit: usize,
         files: &HashMap<i64, FileMeta>,
     ) -> (Vec<PathPrefixEntry>, bool, PathPrefixWork) {
+        self.query_path_prefix_after(prefix, None, limit, files)
+    }
+
+    /// Same raw, case-sensitive full-path prefix query/order as
+    /// [`Self::query_path_prefix`], with an optional keyset continuation
+    /// `after` (the last path already emitted). When present the binary search
+    /// seeks to the first path strictly greater than `after` instead of the
+    /// prefix lower bound; unrelated preceding paths are never re-scanned.
+    pub fn query_path_prefix_after(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        files: &HashMap<i64, FileMeta>,
+    ) -> (Vec<PathPrefixEntry>, bool, PathPrefixWork) {
         let limit = limit.max(1);
         let mut work = PathPrefixWork {
             algorithm: "sorted_path_prefix_binary_search",
             ..Default::default()
         };
-        // First sorted path >= prefix.
+        // First sorted path >= prefix, or strictly > `after` for a keyset
+        // continuation page.
         let mut lo = 0usize;
         let mut hi = self.path_order.len();
         while lo < hi {
@@ -214,7 +230,11 @@ impl PathDirectoryIndex {
                 .get(&self.path_order[mid])
                 .map(|meta| meta.path.as_str())
                 .unwrap_or("");
-            if path < prefix {
+            let before = match after {
+                Some(last) => path <= last,
+                None => path < prefix,
+            };
+            if before {
                 lo = mid + 1;
             } else {
                 hi = mid;

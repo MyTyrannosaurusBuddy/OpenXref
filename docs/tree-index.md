@@ -72,6 +72,12 @@
   的确定性 tie-break），随每个不可变 snapshot 构建一次并放入共享
   `Arc<SnapshotData>`；`PathPrefixWork` 是诊断计数，不修改 SQLite schema /
   `INDEX_FORMAT` / 清单，不新增数据库、HTTP/API/CLI/UI、缓存或后台任务。
+- #74 HTTP 续页：`GET /api/v1/files/prefix` 复用本索引，新增
+  `PathDirectoryIndex::query_path_prefix_after(prefix, after, limit, files)` /
+  `Searcher::file_path_prefix_page(prefix, limit, after)`；首屏 lower bound、
+  续页 `upper_bound(last_path)` keyset seek，游标绑定 snapshot/prefix/last_path，
+  `work` 报路径访问量与 `metadata_rows_read=0`；旧 `/api/v1/files` 不变
+  （详见 `docs/api-v1.md` 8.1）。
 - API：`PathDirectoryIndex::query_path_prefix(prefix, limit, files)` 与
   `Searcher::file_path_prefix_top_k(prefix, limit)`；默认
   `DEFAULT_PATH_PREFIX_LIMIT=20`，硬上限 `MAX_PATH_PREFIX_LIMIT=100`，

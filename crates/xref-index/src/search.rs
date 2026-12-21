@@ -1337,6 +1337,19 @@ impl Searcher {
         prefix: &str,
         limit: Option<usize>,
     ) -> Result<PathPrefixPage> {
+        self.file_path_prefix_page(prefix, limit, None)
+    }
+
+    /// Raw path-prefix page with an optional keyset continuation `after` path
+    /// (exclusive). Reuses the immutable sorted path index and reports
+    /// O(log F + limit) path-access work; no full match collection or SQL
+    /// metadata query is performed.
+    pub fn file_path_prefix_page(
+        &self,
+        prefix: &str,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<PathPrefixPage> {
         let limit = limit.unwrap_or(DEFAULT_PATH_PREFIX_LIMIT);
         if !(1..=MAX_PATH_PREFIX_LIMIT).contains(&limit) {
             anyhow::bail!(
@@ -1346,10 +1359,12 @@ impl Searcher {
         if prefix.len() > 4096 {
             anyhow::bail!("path prefix exceeds 4096 bytes");
         }
-        let (entries, truncated, work) =
-            self.snapshot
-                .tree_index
-                .query_path_prefix(prefix, limit, &self.snapshot.files);
+        let (entries, truncated, work) = self.snapshot.tree_index.query_path_prefix_after(
+            prefix,
+            after,
+            limit,
+            &self.snapshot.files,
+        );
         Ok(PathPrefixPage {
             prefix: prefix.to_string(),
             limit,

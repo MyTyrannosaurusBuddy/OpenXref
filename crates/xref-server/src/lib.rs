@@ -42,7 +42,7 @@ use xref_index::history::{
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, QueryError,
     SearchDeadlineExceeded, Searcher, SearcherPool, TreeEntry, TreePageCursor,
-    DEFAULT_AST_PLANNER_BUDGET,
+    DEFAULT_AST_PLANNER_BUDGET, DEFAULT_PATH_PREFIX_LIMIT, MAX_PATH_PREFIX_LIMIT,
 };
 use xref_index::store::{
     FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
@@ -887,6 +887,7 @@ fn router_with_workers_settings(
         .route("/api/v1/context", post(v1_context))
         .route("/api/v1/symbols", get(v1_symbols))
         .route("/api/v1/files", get(v1_files))
+        .route("/api/v1/files/prefix", get(v1_files_prefix))
         .route("/api/v1/refs", get(v1_refs))
         .route("/api/v1/relationships", get(v1_relationships))
         .route("/api/v1/stats", get(v1_stats))
@@ -3996,6 +3997,162 @@ fn v1_files_in(searcher: &Searcher, p: V1Files) -> Result<Json<Value>, ApiError>
     })))
 }
 
+/// Raw path-prefix cursor endpoint constants (#74): opt-in route, default 20
+/// / hard cap 100 matching library #60; `truncated` means another page is
+/// available via `next_cursor`, never dropped data.
+const FILE_PREFIX_CURSOR_VERSION: u32 = 1;
+const FILE_PREFIX_CURSOR_MAX_ENCODED_BYTES: usize = 32 * 1024;
+
+#[derive(Deserialize)]
+struct V1FilesPrefix {
+    prefix: String,
+    snapshot_id: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePrefixCursor {
+    v: u32,
+    snapshot_id: String,
+    prefix: String,
+    last_path: String,
+}
+
+fn encode_file_prefix_cursor(cursor: &FilePrefixCursor) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(cursor)
+        .map_err(|error| ApiError::internal(format!("failed to encode path cursor: {error}")))?;
+    Ok(hex_encode(&bytes))
+}
+
+fn decode_file_prefix_cursor(raw: &str) -> Result<FilePrefixCursor, ApiError> {
+    if raw.is_empty()
+        || raw.len() > FILE_PREFIX_CURSOR_MAX_ENCODED_BYTES
+        || !raw.len().is_multiple_of(2)
+    {
+        return Err(ApiError::invalid_cursor(
+            "cursor is empty, too long, or not hex-encoded".into(),
+        ));
+    }
+    let Some(bytes) = hex_decode(raw) else {
+        return Err(ApiError::invalid_cursor(
+            "cursor is not valid lowercase/uppercase hex".into(),
+        ));
+    };
+    let cursor: FilePrefixCursor = serde_json::from_slice(&bytes)
+        .map_err(|error| ApiError::invalid_cursor(format!("cursor is malformed: {error}")))?;
+    if cursor.v != FILE_PREFIX_CURSOR_VERSION {
+        return Err(ApiError::unsupported_cursor_version(format!(
+            "cursor version {} is not supported (expected {})",
+            cursor.v, FILE_PREFIX_CURSOR_VERSION
+        )));
+    }
+    if cursor.snapshot_id.is_empty()
+        || cursor.last_path.is_empty()
+        || cursor.prefix.len() > 4096
+        || !cursor.last_path.starts_with(&cursor.prefix)
+    {
+        return Err(ApiError::invalid_cursor(
+            "cursor has missing or inconsistent prefix/snapshot/last_path fields".into(),
+        ));
+    }
+    Ok(cursor)
+}
+
+async fn v1_files_prefix(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1FilesPrefix>,
+) -> Result<Json<Value>, ApiError> {
+    run(&st, move |s| v1_files_prefix_in(s, p)).await
+}
+
+/// Opt-in raw path-prefix keyset endpoint. Existing `/api/v1/files` substring
+/// & offset behavior is untouched; this route reuses the #60 immutable path
+/// index (raw case-sensitive `starts_with`, path ascending), seeks by the last
+/// path with `upper_bound`, and reads zero SQL metadata rows.
+fn v1_files_prefix_in(searcher: &Searcher, p: V1FilesPrefix) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    if p.prefix.len() > 4096 {
+        return Err(ApiError::bad_request(
+            "path prefix exceeds 4096 bytes".into(),
+        ));
+    }
+    let limit = p.limit.unwrap_or(DEFAULT_PATH_PREFIX_LIMIT);
+    if !(1..=MAX_PATH_PREFIX_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit must be between 1 and {MAX_PATH_PREFIX_LIMIT}"
+        )));
+    }
+    let cursor = match p.cursor.as_deref() {
+        Some(raw) => {
+            let cursor = decode_file_prefix_cursor(raw)?;
+            if cursor.snapshot_id != searcher.snapshot_id() {
+                return Err(ApiError::conflict(format!(
+                    "cursor snapshot {} is not the loaded snapshot {}",
+                    cursor.snapshot_id,
+                    searcher.snapshot_id()
+                )));
+            }
+            if cursor.prefix != p.prefix {
+                return Err(ApiError::cursor_prefix_mismatch(format!(
+                    "cursor prefix {:?} does not match requested prefix {:?}",
+                    cursor.prefix, p.prefix
+                )));
+            }
+            Some(cursor)
+        }
+        None => None,
+    };
+    let after = cursor.as_ref().map(|cursor| cursor.last_path.as_str());
+    let page = searcher
+        .file_path_prefix_page(&p.prefix, Some(limit), after)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    let next_cursor = if page.truncated {
+        let last_path = page
+            .entries
+            .last()
+            .map(|entry| entry.path.clone())
+            .ok_or_else(|| ApiError::internal("truncated path page has no entries".into()))?;
+        Some(encode_file_prefix_cursor(&FilePrefixCursor {
+            v: FILE_PREFIX_CURSOR_VERSION,
+            snapshot_id: searcher.snapshot_id().to_string(),
+            prefix: p.prefix.clone(),
+            last_path,
+        })?)
+    } else {
+        None
+    };
+    let files: Vec<Value> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "path": &entry.path,
+                "lang": &entry.lang,
+                "size": entry.size,
+                "mtime": entry.mtime,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "prefix": &p.prefix,
+        "files": files,
+        "next_cursor": next_cursor,
+        "truncated": page.truncated,
+        "complete": !page.truncated,
+        "work": {
+            "algorithm": page.work.algorithm,
+            "binary_search_probes": page.work.binary_search_probes,
+            "sequential_paths_checked": page.work.sequential_paths_checked,
+            "paths_accessed": page.work.paths_accessed,
+            "entries_returned": page.work.entries_returned,
+            "metadata_rows_read": 0,
+        },
+    })))
+}
+
 #[derive(Deserialize)]
 struct V1Refs {
     symbol_id: i64,
@@ -4468,6 +4625,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/context",
             "/api/v1/symbols",
             "/api/v1/files",
+            "/api/v1/files/prefix",
             "/api/v1/refs",
             "/api/v1/relationships",
             "/api/v1/workspace",
@@ -4505,6 +4663,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "definition_search": true,
             "symbol_search": true,
             "file_path_search": true,
+            "file_path_prefix_cursor": true,
             "references": true,
             "relationships": true,
             "include_resolution": true,
@@ -5019,6 +5178,13 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             code: "cursor_plan_mismatch",
+            message,
+        }
+    }
+    fn cursor_prefix_mismatch(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "cursor_prefix_mismatch",
             message,
         }
     }

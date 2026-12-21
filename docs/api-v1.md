@@ -215,7 +215,7 @@ dry-run、自动 rollback）仍是后续工作。
 返回 version/limits/feature negotiation：
 `api_version`、`snapshot_id`、`index_format`、`build`、`endpoints[]`、
 `limits`（search/search execution deadline/offset/file lines/file symbols/refs/relationships/file history/symbols/files/spans）、
-`features`（full text、query AST text/path、definition/symbol/file search、refs、relationships、
+`features`（full text、query AST text/path、definition/symbol/file search、file path prefix cursor、refs、relationships、
 refs keyset cursor、include、workspace/snapshot catalog、file outline、
 file history）以及 `languages[]`。关系端点限额为
 `relationship_limit_default=20`、`relationship_limit_max=100`；文件历史限额为
@@ -933,6 +933,58 @@ targets，不能把这里的代表位置当成唯一已解析目标。
 返回：`files[]`（`path`、`lang`、`size`、`mtime`）、`next_offset`、`complete`。
 用于 File Path 搜索模式。`complete=false` 且 `next_offset=null` 表示到达
 offset 硬上限。
+
+## 8.1 `GET /api/v1/files/prefix`（#74 显式 opt-in raw-prefix 续页）
+
+独立 opt-in 路由，不改变 `/api/v1/files` 的子串匹配、`offset` 或默认响应。
+请求：`prefix`（原始大小写敏感完整路径字节前缀，最长 4096 bytes；不传/空串
+`prefix=` 合法，按 #60 语义匹配全部路径并按完整路径升序续页）、可选 `limit`
+（默认 20、上限 100；0 或 >100 typed 400 `bad_request`）、可选 `cursor`（上页
+`next_cursor`）、可选 `snapshot_id`（若提供必须等于实际加载快照，否则 409
+`snapshot_mismatch`）。
+
+- **语义**：复用 #60 `PathDirectoryIndex` 的不可变排序路径索引；匹配是原始
+  `path.starts_with(prefix)`（`a` 也匹配 `ab`，不是目录段边界，大小写/Unicode
+  原样），按完整路径字节序升序；不同目录的同名文件是不同完整路径。首屏用
+  `lower_bound(prefix)`，续页用 `upper_bound(last_path)` 的 keyset seek，
+  每页至多 `limit` 项 + 1 个 lookahead；不收集全部匹配、不从第一项重扫、
+  不使用 `LIKE '%…%'` 或任何 SQL 元数据读取（复用快照内存 `FileMeta`）。
+- **返回**：`snapshot_id`、`prefix`、`files[{path,lang,size,mtime}]`、
+  `next_cursor`、`truncated`、`complete`、`work`。**`truncated` 只表示后面还有
+  下一页（可按 `next_cursor` 续），不代表数据被丢弃或工作截断**
+  （`next_cursor != null` 时 `truncated=true`、`complete=false`；尾页
+  `next_cursor=null`/`truncated=false`/`complete=true`）。`work` 包含
+  `algorithm`、`binary_search_probes`（对数路径 seek）、
+  `sequential_paths_checked`（≤ limit+1）、`paths_accessed`
+  （= probes + sequential）、`entries_returned` 与 `metadata_rows_read`
+  （固定 0：无 SQL 元数据行读取）。
+- **游标**：十六进制 JSON（`v=1`）绑定 `snapshot_id`、`prefix` 与 `last_path`
+  （必须非空且 `last_path.starts_with(prefix)`；空 prefix 时任意非空 last_path
+  都合法）。typed 拒绝且不静默重启/从头开始：损坏/非法/不一致 400
+  `invalid_cursor`，版本不符 400 `unsupported_cursor_version`，错 pin（新加载代
+  +旧游标或请求 pin 不符）409 `snapshot_mismatch`，同 pin 错前缀 409
+  `cursor_prefix_mismatch`。旧 pinned 快照（retained/旧 pool）在含改名的新代
+  发布后仍可用原游标续旧结果。
+- **测试**：`crates/xref-server/tests/file_prefix_cursor.rs` 3 项真实 HTTP：
+  `files_prefix_cursor_matches_independent_oracle_and_legacy_substring_stays`
+  （`src/alpha.c`/`src/alphabet.c`/`vendor/src/alpha.c`，prefix `src/al`
+  limit=1 两页 + 稳定尾页无重无漏；raw prefix `a` 命中 `ab/file.c`；Unicode、
+  同名文件、空 prefix 全量分页、未知前缀空结果；legacy substring 仍找到
+  vendor 且响应无 `next_cursor`/`work`）；
+  `files_prefix_cursor_binds_old_pin_prefix_and_rejects_mismatches`（真实旧 pin
+  在改名+增文件新代发布后游标续旧结果；新代+旧游标/错 pin 409；同 pin 错前缀
+  409 `cursor_prefix_mismatch`；坏游标/版本/last_path 不一致/非法 limit/超长
+  prefix typed 拒绝）；
+  `files_prefix_cursor_deep_http_pages_report_bounded_seek_and_zero_metadata_rows`
+  （300 文件固定 limit=5 共 10 页，早/深页 sequential 恒 6、probes ≤9、
+  `metadata_rows_read=0` 且深页 paths_accessed 不随页序增长）。
+  `crates/xref-index/tests/tree_index.rs`
+  `path_prefix_cursor_deep_pages_seek_in_log_and_do_not_rescan_prefix` 用
+  10k/100k 无关路径合成索引（200 个 target 匹配、limit=7，早/中/尾页）对拍
+  独立排序 oracle，断言 sequential 恒 ≤8、10k/100k 同页访问量差 ≤4（仅对数
+  探测差）、深页二进制探测不随页序增长。复现：
+  `cargo test -p xref-server --test file_prefix_cursor -- --nocapture` 与
+  `cargo test -p xref-index --test tree_index path_prefix_cursor -- --nocapture`。
 
 ## 9. `GET /api/v1/refs`
 

@@ -884,6 +884,108 @@ fn path_prefix_top_k_100k_matches_oracle_with_duplicates_unicode_and_bounded_wor
 }
 
 #[test]
+fn path_prefix_cursor_deep_pages_seek_in_log_and_do_not_rescan_prefix() {
+    fn build_corpus(total: usize) -> (HashMap<i64, FileMeta>, PathDirectoryIndex, Vec<String>) {
+        const MATCHES: usize = 200;
+        let mut files = HashMap::new();
+        let mut targets = Vec::new();
+        let mut id = 1i64;
+        for index in 0..MATCHES {
+            let path = format!("target/d{:02}/f{index:04}.c", index % 10);
+            targets.push(path.clone());
+            files.insert(id, prefix_test_meta(id, path));
+            id += 1;
+        }
+        targets.sort();
+        let unrelated = total - MATCHES;
+        for index in 0..unrelated {
+            let path = format!("unrelated/d{:03}/f{index:06}.c", index / 1000);
+            files.insert(id, prefix_test_meta(id, path));
+            id += 1;
+        }
+        assert_eq!(files.len(), total);
+        let index = PathDirectoryIndex::from_files(&files);
+        (files, index, targets)
+    }
+
+    let (ten_files, ten_index, ten_targets) = build_corpus(10_000);
+    let (hundred_files, hundred_index, hundred_targets) = build_corpus(100_000);
+    assert_eq!(ten_targets.len(), 200);
+    assert_eq!(ten_targets, hundred_targets);
+    let limit = 7usize;
+    let pages = ten_targets.len().div_ceil(limit);
+
+    let collect = |files: &HashMap<i64, FileMeta>,
+                   index: &PathDirectoryIndex,
+                   label: &str|
+     -> Vec<PathPrefixWork> {
+        let mut after: Option<String> = None;
+        let mut collected = Vec::new();
+        let mut page_works = Vec::new();
+        for page_number in 0..pages {
+            let (entries, truncated, work) =
+                index.query_path_prefix_after("target/", after.as_deref(), limit, files);
+            let expected_start = page_number * limit;
+            let expected_end = (expected_start + limit).min(ten_targets.len());
+            let expected: Vec<PathPrefixEntry> = ten_targets[expected_start..expected_end]
+                .iter()
+                .map(|path| {
+                    let meta = files.values().find(|meta| meta.path == *path).unwrap();
+                    PathPrefixEntry {
+                        file_id: meta.id,
+                        path: path.clone(),
+                        lang: meta.lang.clone(),
+                        size: meta.size,
+                        mtime: meta.mtime,
+                    }
+                })
+                .collect();
+            assert_eq!(entries, expected, "{label} page {page_number}");
+            assert_eq!(
+                truncated,
+                page_number + 1 < pages,
+                "{label} page {page_number}"
+            );
+            assert_eq!(work.entries_returned, entries.len());
+            assert_eq!(
+                work.paths_accessed,
+                work.binary_search_probes + work.sequential_paths_checked
+            );
+            assert!(work.sequential_paths_checked <= limit + 1, "{work:?}");
+            let max_probes = (usize::BITS - files.len().max(1).leading_zeros()) as usize;
+            assert!(work.binary_search_probes <= max_probes, "{work:?}");
+            collected.push(entries);
+            page_works.push(work);
+            after = collected
+                .last()
+                .and_then(|entries| entries.last())
+                .map(|entry| entry.path.clone());
+        }
+        page_works
+    };
+
+    let ten_work = collect(&ten_files, &ten_index, "10k");
+    let hundred_work = collect(&hundred_files, &hundred_index, "100k");
+    assert_eq!(ten_work.len(), pages);
+    assert_eq!(hundred_work.len(), pages);
+    // Early and deep pages share fixed limit + 1 sequential path checks; deep
+    // keyset pages do not scan from the first item. 10x unrelated paths only
+    // add O(log N) binary probes (same page work at early/deep positions).
+    for page in [0usize, pages / 2, pages - 1] {
+        assert_eq!(
+            ten_work[page].sequential_paths_checked,
+            hundred_work[page].sequential_paths_checked
+        );
+        assert!(hundred_work[page].binary_search_probes <= ten_work[page].binary_search_probes + 4);
+        assert!(ten_work[page].paths_accessed <= (usize::BITS as usize) + limit + 1);
+    }
+    let early = &ten_work[0];
+    let deep = &ten_work[pages - 1];
+    assert!(deep.binary_search_probes <= early.binary_search_probes + 2);
+    assert!(deep.paths_accessed <= early.paths_accessed + 2);
+}
+
+#[test]
 fn path_prefix_top_k_incremental_rename_isolates_old_pinned_snapshot() {
     let root = tempfile::tempdir().unwrap();
     let idx = tempfile::tempdir().unwrap();
