@@ -2,10 +2,11 @@
 //! single-file text-diff adapter over recorded single-repo snapshot revisions.
 //!
 //! Scope is deliberately narrow:
-//! - file history (`recent_file_history*`), default-semantics pinned line
-//!   blame (`pinned_file_blame*`), and bounded same-repository pinned
-//!   single-file text diff (`pinned_file_diff*`); no diff viewer, cross-repo
-//!   history, HTTP/UI, HTTP diff route, or automatic history index;
+//! - file history (`recent_file_history*` and the in-process paged
+//!   `open_file_history_session*`), default-semantics pinned line blame
+//!   (`pinned_file_blame*`), and bounded same-repository pinned single-file
+//!   text diff (`pinned_file_diff*`); no diff viewer, cross-repo history,
+//!   HTTP/UI pagination cursor, HTTP diff route, or automatic history index;
 //! - both start at the recorded clean snapshot commit, never at live HEAD,
 //!   the worktree, or a request-supplied arbitrary revision/root;
 //! - only read-only Git plumbing (`rev-parse`, `rev-list`, `diff-tree`,
@@ -31,9 +32,14 @@
 //!   tree via `GIT_ATTR_SOURCE` (system attributes disabled);
 //! - partial/promisor clones are rejected explicitly (`UnsupportedRepository`)
 //!   rather than allowed to lazily fetch missing objects and report complete;
-//! - history has bounded commit scan count, returned entry count and metadata
-//!   bytes; blame has bounded requested line count, subprocess time and
-//!   stdout byte cap, with explicit `truncated`/`complete`/`incomplete_reasons`
+//! - one-shot history has bounded commit scan count, returned entry count and
+//!   metadata bytes; its paged session variant binds repo/commit/path once,
+//!   captures only a bounded commit sequence with one `rev-list`, keeps
+//!   scan/output budgets cumulative across pages, never re-queries already
+//!   inspected commits, and distinguishes page `has_next` from whole-range
+//!   exhaustion/partial reasons; blame has bounded requested line count,
+//!   subprocess time and stdout byte cap, with explicit
+//!   `truncated`/`complete`/`incomplete_reasons`
 //!   and a typed incomplete result (never `complete=true`) when output/time
 //!   limits or shallow history truncate attribution; pinned diff has bounded
 //!   child wall time, stdout byte cap and returned diff-line cap, returns only
@@ -72,6 +78,8 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const RENAME_BOUNDARY_NOTE: &str = "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path";
+pub const DEFAULT_HISTORY_PAGE_SIZE: usize = DEFAULT_HISTORY_LIMIT;
+pub const MAX_HISTORY_PAGE_SIZE: usize = MAX_HISTORY_LIMIT;
 
 pub const DEFAULT_BLAME_MAX_LINES: usize = 200;
 pub const MAX_BLAME_MAX_LINES: usize = 5000;
@@ -151,6 +159,41 @@ impl FileHistoryOptions {
                 max: MAX_HISTORY_LIMIT,
             });
         }
+        if !(1..=MAX_COMMITS_SCANNED).contains(&self.max_commits_scanned) {
+            return Err(HistoryError::InvalidCommitScanCap {
+                capacity: self.max_commits_scanned,
+                max: MAX_COMMITS_SCANNED,
+            });
+        }
+        if !(1..=MAX_OUTPUT_BYTES).contains(&self.max_output_bytes) {
+            return Err(HistoryError::InvalidOutputByteCap {
+                bytes: self.max_output_bytes,
+                max: MAX_OUTPUT_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileHistorySessionOptions {
+    /// Session-cumulative maximum number of ancestor commits inspected.
+    pub max_commits_scanned: usize,
+    /// Session-cumulative maximum serialized JSON bytes of returned entries.
+    pub max_output_bytes: usize,
+}
+
+impl Default for FileHistorySessionOptions {
+    fn default() -> Self {
+        Self {
+            max_commits_scanned: DEFAULT_MAX_COMMITS_SCANNED,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+impl FileHistorySessionOptions {
+    fn validate(self) -> Result<(), HistoryError> {
         if !(1..=MAX_COMMITS_SCANNED).contains(&self.max_commits_scanned) {
             return Err(HistoryError::InvalidCommitScanCap {
                 capacity: self.max_commits_scanned,
@@ -262,6 +305,166 @@ pub struct FileHistory {
     pub renames_followed: bool,
     pub rename_boundary_note: &'static str,
     pub incomplete_reasons: Vec<HistoryIncompleteReason>,
+}
+
+/// One page from an in-process [`FileHistorySession`]. `commits_scanned` and
+/// `output_bytes` are cumulative over the whole session; the page-level
+/// `page_size` is not a truncation. `has_next` means this session still has
+/// uninspected commits in its bounded fixed sequence (the next page may be
+/// empty for a sparse path). `range_exhausted` means every commit in the
+/// session's fixed bounded rev-list range has been inspected; it can be true
+/// while `complete` is false because of `shallow_repository` or output cap.
+/// `complete` is true only when the whole fixed range is exhausted and no
+/// partial reason remains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileHistoryPage {
+    pub recorded_commit: String,
+    pub path: String,
+    pub page_size: usize,
+    pub max_commits_scanned: usize,
+    pub max_output_bytes: usize,
+    pub entries: Vec<FileHistoryEntry>,
+    pub commits_scanned: usize,
+    pub output_bytes: usize,
+    pub has_next: bool,
+    pub range_exhausted: bool,
+    pub complete: bool,
+    pub truncated: bool,
+    pub shallow: bool,
+    pub renames_followed: bool,
+    pub rename_boundary_note: &'static str,
+    pub incomplete_reasons: Vec<HistoryIncompleteReason>,
+}
+
+/// Opaque, process-local read-only file-history paging session. Opening binds
+/// the authorized repository root, fixed clean-snapshot commit, normalized
+/// literal path, and session budgets; it captures the bounded commit sequence
+/// with one `rev-list` call. Subsequent [`Self::next_page`] calls only inspect
+/// commits not previously inspected and never re-run `rev-list` or re-query
+/// an inspected commit. The session is intentionally neither serializable nor
+/// persisted, and it does not re-anchor to HEAD/CURRENT/worktree changes.
+#[derive(Debug)]
+pub struct FileHistorySession {
+    repo_root: PathBuf,
+    recorded_commit: String,
+    path: String,
+    max_commits_scanned: usize,
+    max_output_bytes: usize,
+    commits: Vec<String>,
+    has_more_ancestry: bool,
+    next_index: usize,
+    commits_scanned: usize,
+    output_bytes: usize,
+    shallow: bool,
+    output_limit_reached: bool,
+}
+
+impl FileHistorySession {
+    pub fn recorded_commit(&self) -> &str {
+        &self.recorded_commit
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn max_commits_scanned(&self) -> usize {
+        self.max_commits_scanned
+    }
+
+    pub fn max_output_bytes(&self) -> usize {
+        self.max_output_bytes
+    }
+
+    /// Cumulative commits inspected across all pages returned by this session.
+    pub fn commits_scanned(&self) -> usize {
+        self.commits_scanned
+    }
+
+    /// Cumulative serialized entry JSON bytes returned by this session.
+    pub fn output_bytes(&self) -> usize {
+        self.output_bytes
+    }
+
+    /// Return the next page of at most `page_size` entries. Page size is
+    /// validated on every call (`1..=MAX_HISTORY_PAGE_SIZE`). Once the session
+    /// is terminal (range exhausted, scan cap, or output cap), further calls
+    /// are idempotent empty terminal pages with the same cumulative budgets
+    /// and partial reasons.
+    pub fn next_page(&mut self, page_size: usize) -> Result<FileHistoryPage, HistoryError> {
+        if !(1..=MAX_HISTORY_PAGE_SIZE).contains(&page_size) {
+            return Err(HistoryError::InvalidLimit {
+                limit: page_size,
+                max: MAX_HISTORY_PAGE_SIZE,
+            });
+        }
+        let mut entries = Vec::new();
+        while entries.len() < page_size && !self.output_limit_reached {
+            let Some(commit) = self.commits.get(self.next_index).cloned() else {
+                break;
+            };
+            let touches = commit_touches_path(&self.repo_root, &commit, &self.path)?;
+            if !touches {
+                self.next_index += 1;
+                self.commits_scanned += 1;
+                continue;
+            }
+            let entry = fetch_commit_entry(&self.repo_root, &commit)?;
+            let Some(entry) = entry else {
+                self.next_index += 1;
+                self.commits_scanned += 1;
+                self.output_limit_reached = true;
+                break;
+            };
+            let entry_size = serde_json::to_vec(&entry)
+                .map(|bytes| bytes.len())
+                .unwrap_or(usize::MAX);
+            if self.output_bytes.saturating_add(entry_size) > self.max_output_bytes {
+                self.next_index += 1;
+                self.commits_scanned += 1;
+                self.output_limit_reached = true;
+                break;
+            }
+            self.next_index += 1;
+            self.commits_scanned += 1;
+            self.output_bytes = self.output_bytes.saturating_add(entry_size);
+            entries.push(entry);
+        }
+        let bounded_sequence_end = self.next_index >= self.commits.len();
+        let scan_limit_reached = self.has_more_ancestry && bounded_sequence_end;
+        let range_exhausted = bounded_sequence_end && !self.has_more_ancestry;
+        let has_next = !self.output_limit_reached && !bounded_sequence_end;
+        let mut incomplete_reasons = Vec::new();
+        if scan_limit_reached {
+            incomplete_reasons.push(HistoryIncompleteReason::CommitScanLimitReached);
+        }
+        if self.output_limit_reached {
+            incomplete_reasons.push(HistoryIncompleteReason::OutputByteLimitReached);
+        }
+        if self.shallow {
+            incomplete_reasons.push(HistoryIncompleteReason::ShallowRepository);
+        }
+        let truncated = scan_limit_reached || self.output_limit_reached;
+        let complete = range_exhausted && incomplete_reasons.is_empty();
+        Ok(FileHistoryPage {
+            recorded_commit: self.recorded_commit.clone(),
+            path: self.path.clone(),
+            page_size,
+            max_commits_scanned: self.max_commits_scanned,
+            max_output_bytes: self.max_output_bytes,
+            entries,
+            commits_scanned: self.commits_scanned,
+            output_bytes: self.output_bytes,
+            has_next,
+            range_exhausted,
+            complete,
+            truncated,
+            shallow: self.shallow,
+            renames_followed: false,
+            rename_boundary_note: RENAME_BOUNDARY_NOTE,
+            incomplete_reasons,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1940,6 +2143,63 @@ pub fn recent_file_history_for_snapshot(
 ) -> Result<FileHistory, HistoryError> {
     let commit = recorded_commit_from_snapshot(manifest)?;
     recent_file_history(repo_root, &commit, path, options)
+}
+
+/// Open a bounded in-process paged file-history session at a recorded full
+/// commit id and normalized repo-relative literal path. Opening performs all
+/// read-only repository/version/partial-clone/config validation once, pins
+/// the commit and path, and captures the bounded ancestor commit sequence
+/// (`max_commits_scanned + 1` lookahead) with one `rev-list` call. Later page
+/// calls never re-read HEAD/CURRENT/worktree or re-run queries for already
+/// inspected commits. Options and budgets are session-cumulative.
+pub fn open_file_history_session(
+    repo_root: &Path,
+    recorded_commit: &str,
+    path: &str,
+    options: FileHistorySessionOptions,
+) -> Result<FileHistorySession, HistoryError> {
+    options.validate()?;
+    let recorded_commit =
+        normalize_commit_id(recorded_commit).ok_or_else(|| HistoryError::InvalidCommitId {
+            value: recorded_commit.to_string(),
+        })?;
+    validate_path(path)?;
+    ensure_supported_git_version()?;
+    verify_repo_root(repo_root)?;
+    ensure_not_partial_clone(repo_root)?;
+    let shallow = repository_is_shallow(repo_root)?;
+    verify_commit(repo_root, &recorded_commit)?;
+    verify_path_at_commit(repo_root, &recorded_commit, path)?;
+    let mut commits = list_ancestors(repo_root, &recorded_commit, options.max_commits_scanned)?;
+    let has_more_ancestry = commits.len() > options.max_commits_scanned;
+    commits.truncate(options.max_commits_scanned);
+    Ok(FileHistorySession {
+        repo_root: repo_root.to_path_buf(),
+        recorded_commit,
+        path: path.to_string(),
+        max_commits_scanned: options.max_commits_scanned,
+        max_output_bytes: options.max_output_bytes,
+        commits,
+        has_more_ancestry,
+        next_index: 0,
+        commits_scanned: 0,
+        output_bytes: 0,
+        shallow,
+        output_limit_reached: false,
+    })
+}
+
+/// Open a paged history session only from a clean single-repository snapshot
+/// manifest's `source_revision` block. Dirty/unknown/legacy/non-Git snapshots
+/// are rejected explicitly rather than producing an empty session.
+pub fn open_file_history_session_for_snapshot(
+    repo_root: &Path,
+    manifest: &Value,
+    path: &str,
+    options: FileHistorySessionOptions,
+) -> Result<FileHistorySession, HistoryError> {
+    let commit = recorded_commit_from_snapshot(manifest)?;
+    open_file_history_session(repo_root, &commit, path, options)
 }
 
 fn validate_blame_range(

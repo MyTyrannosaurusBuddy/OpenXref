@@ -1,8 +1,9 @@
-# 只读 Git 文件历史 adapter 与 HTTP 入口（#45/#70）
+# 只读 Git 文件历史 adapter、分页会话与 HTTP 入口（#45/#70/#83）
 
-本文件覆盖库内只读 Git history adapter（`crates/xref-index/src/history.rs`，#45）
-与固定提交单文件历史的只读 HTTP 入口（`GET /api/v1/file/history`，#70，见
-`docs/api-v1.md` 第 4.2 节）。固定快照的行范围只读 blame 库接口（#77）与同仓
+本文件覆盖库内只读 Git history adapter（`crates/xref-index/src/history.rs`，
+#45）及其固定快照进程内分页会话（#83）、固定提交单文件历史的只读 HTTP 入口
+（`GET /api/v1/file/history`，#70，见 `docs/api-v1.md` 第 4.2 节；HTTP 入口无
+分页 cursor，保持 #70 契约）。固定快照的行范围只读 blame 库接口（#77）与同仓
 单文件只读文本 diff 库接口（#80）是同一模块内的独立契约，分别见
 `docs/git-blame.md`、`docs/git-diff.md`；history 入口本身不返回 diff 内容，
 也不提供 UI、rename follow、跨项目历史、CLI/MCP 专用命令、自动 fetch 或
@@ -113,6 +114,115 @@ raw 对象还有 1 MiB 硬读取上限。不会把路径 `*`/`?` 当通配符。
 或缺对象时不会返回“空且 complete=true”；缺 commit/缺对象/非法路径/非 Git/
 dirty 或 unknown 快照均为 typed `HistoryError`（不是空历史）。
 
+## 固定快照分页会话（#83，库内进程对象）
+
+`crates/xref-index/src/history.rs` 提供 `open_file_history_session` /
+`open_file_history_session_for_snapshot` 返回 `FileHistorySession`，以及
+`next_page(page_size) -> FileHistoryPage`。它是**进程内对象**，不实现
+Serialize、不落盘、不进入 URL/HTTP/CLI/Web/MCP；现有
+`recent_file_history*` 与 `GET /api/v1/file/history` 完全不变（HTTP 仍无分页
+cursor）。
+
+```rust
+use xref_index::history::{
+    open_file_history_session_for_snapshot, FileHistorySessionOptions,
+};
+
+let mut session = open_file_history_session_for_snapshot(
+    repo_root,
+    &manifest_json, // 与一次性历史相同的 clean/git/full-commit 校验
+    "src/a.c",
+    FileHistorySessionOptions::default(),
+)?;
+loop {
+    let page = session.next_page(20)?;
+    // page.entries 仅包含本页；commits_scanned/output_bytes 为会话累计值
+    // page.has_next 表示还有未检查的固定序列 commit；page.range_exhausted
+    // 只表示固定范围检查结束，page.complete 还要求无 partial reasons
+    if !page.has_next {
+        break;
+    }
+}
+```
+
+- **启动绑定与只读校验**：打开时一次性校验 options、完整 40/64 hex commit、
+  规范化 literal path（<=4096 字节，无绝对路径/`..`/`.`/空段/反斜杠/控制
+  字符）、Git >=2.45、单一 worktree top-level、非 partial/promisor clone、
+  clean 快照 `source_revision`（dirty/unknown/legacy/非 Git 返回 typed
+  `SnapshotRevisionUnavailable`）、recorded commit 与路径 blob。随后仅用一次
+  `rev-list --max-count=max_commits_scanned+1` 捕获有界祖先序列（最多保存
+  `max_commits_scanned` 个 commit id，并记录是否仍有更早祖先），不预取任何
+  commit metadata 或命中结果。之后不再读 HEAD/CURRENT/工作树/新 generation；
+  推进 HEAD、改脏工作树、发布新代均不改变已建立会话的结果（见测试）。
+- **会话预算（累计，不是每页重置）**：
+  `FileHistorySessionOptions { max_commits_scanned（默认 256，上限 4096）,
+  max_output_bytes（默认 256 KiB，上限 1 MiB） }`。`max_commits_scanned` 限制
+  整个会话最多用 `diff-tree` 检查多少个未检查 commit（未命中的 commit 也消耗
+  预算）；`max_output_bytes` 限制整个会话所有页返回 entries 的序列化 JSON
+  字节累计和。小页大小不能绕过任一预算，也不会重置预算。`page_size` 由每次
+  `next_page` 传入，严格校验 `1..=MAX_HISTORY_PAGE_SIZE`（上限 100；
+  `DEFAULT_HISTORY_PAGE_SIZE=20`），非法值在任何 Git 调用前返回既有 typed
+  `HistoryError::InvalidLimit { limit: page_size, max: 100 }`。
+- **顺序、命中与不重跑**：每页只对尚未检查的 commit 按固定序列顺序调用
+  `diff-tree --no-commit-id --name-only -r -m --root -z -- <path>`（与 #68/#70
+  相同：merge 相对任一 parent 改变路径即计入，literal pathspec，不跟随
+  rename）；仅命中的 commit 才 `cat-file commit` 读取 metadata。不会再次
+  `rev-list`、不会对已检查 commit 重跑 `diff-tree`/`cat-file`；`GIT_TRACE`
+  测试逐 commit 计数证明第 2 页及之后没有重复查询。稀疏路径不会提前停下：
+  未命中或某页恰好在命中处装满时仍照常返回；若后续只剩未命中 commit，下一页
+  可以是空 entries 的正常页（不报错、不重置预算）。
+- **页字段**：`recorded_commit`、`path`、`page_size`、
+  `max_commits_scanned`、`max_output_bytes`、`entries[]`（与
+  `FileHistoryEntry` 相同）、`commits_scanned`（会话累计）、`output_bytes`
+  （会话累计）、`has_next`、`range_exhausted`、`complete`、`truncated`、
+  `shallow`、`renames_followed=false`、`rename_boundary_note`、
+  `incomplete_reasons[]`。
+- **两种结束语义分开**：
+  - `has_next`：本会话的固定有界序列中仍有未检查 commit，且 output cap 尚未
+    触发；调用方可以继续取下一页。下一页可能因稀疏路径而 entries 为空；若
+    当前页恰好装满且在最后一个固定 commit 上，`has_next=false`。
+  - `range_exhausted`：固定有界序列已全部检查，且不存在被
+    `max_commits_scanned` 截掉的更早祖先。它只表示“固定范围检查完了”，
+    不保证历史完整：shallow 或 output cap 可令 `range_exhausted=true` 但
+    `complete=false`。
+  - `complete = range_exhausted && incomplete_reasons.is_empty()`：仅当整个
+    固定范围检查完且没有任何 cap/shallow partial 原因时才为 true；中间页
+    （`has_next=true`）恒为 false，最后一页若 `shallow` 或有 cap 原因也绝不
+    标 complete。
+  - `truncated` 只反映 cap 类原因（`commit_scan_limit_reached` /
+    `output_byte_limit_reached`），不因分页装满、不因 shallow 而 true。
+  - `incomplete_reasons[]` 按 `commit_scan_limit_reached`、
+    `output_byte_limit_reached`、`shallow_repository` 顺序给出会话累计 partial
+    原因（可并存，例如达到扫描上限且 output cap 同时触发，或 shallow 与
+    output cap 并存）；无 `limit_reached`（页大小是分页，不是截断）。
+  - **扫描上限**：当 bounded 序列（`max_commits_scanned`）全部检查完且
+    `rev-list` 还看到第 `max_commits_scanned+1` 个祖先时，带
+    `commit_scan_limit_reached`、`truncated=true`、`range_exhausted=false`、
+    `complete=false`；即使该页 entries 为空或恰好装满也不伪装完整。
+  - **输出上限**：当某命中 entry 的序列化字节累计将超过
+    `max_output_bytes`（或 raw commit 对象超过 1 MiB 读取上限）时，不包含该
+    entry，记录已检查该 commit 的扫描计数并永久进入 output-cap 终态：
+    `output_byte_limit_reached`、`truncated=true`、`complete=false`、
+    `has_next=false`，不再继续扫描后面的 commit；`1` 字节上限返回空 entries
+    的 partial 页，绝不是空 complete。
+  - **终态幂等**：会话进入终态（完整、scan cap、output cap）后再次调用
+    `next_page` 返回空 entries 的终态页，累计计数与 reasons 不变，不再发起
+    任何 Git 查询。
+- **语义对拍**：在一次性 oracle 自身可表示的范围内（entries 不超过
+  `limit`、扫描不截断、输出预算足够），任意页大小拼接的 entries 逐字段等于
+  固定 commit 的一次性 `recent_file_history` 结果且无重无漏；页大小 1/2/3/6/
+  默认/100 覆盖恰好在页末、装满但仍有未检查 commit、空页、merge、rename 边界、
+  中文/空格/字面 `%`/`a[1].txt`/`-dash.txt` 等 literal 路径；scan cap 在
+  上限前/恰达上限/覆盖全部、output cap 用小页累计验证；shallow 每页都带
+  `shallow_repository` 且 `complete=false`。
+- **错误**：非法页大小返回既有 typed `HistoryError::InvalidLimit`（`limit`
+  为 page_size，`max=100`）；打开时会话 options 复用
+  `InvalidCommitScanCap`/`InvalidOutputByteCap`，缺 commit/tree/祖先对象返回
+  `CommitUnavailable`/`MissingObject`，打开后分页过程中缺对象也在该页返回
+  typed `MissingObject`（不返回空 complete）；partial/promisor 配置仍按 #68
+  规则 `UnsupportedRepository` 拒绝，Git 版本/只读 config 保护完全复用既有
+  `run_git` 白名单与环境隔离。
+
 ## Rename 边界
 
 不跟随 rename（不使用 `--follow`）。结果始终显式带
@@ -141,10 +251,11 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
 - 默认 scan cap 256：在很长的无关历史中查找一个旧文件变更时可能提前触发
   scan cap，此时显式 `CommitScanLimitReached`/`truncated=true`，调用方可调高
   或缩小查询范围；这是有界性的有意代价。
-- 库内文件历史 + #70 最小只读 HTTP 入口；不证明 Git 对象签名/可信历史，
-  不跟随 replace refs（`GIT_NO_REPLACE_OBJECTS=1`），本 history 接口不提供
-  blame/diff 内容、跨仓或 UI 入口（固定快照 blame 库见 `docs/git-blame.md`，
-  固定快照单文件 diff 库见 `docs/git-diff.md`，HTTP blame adapter 见
+- 库内文件历史（一次性 + #83 进程内分页会话） + #70 最小只读 HTTP 入口；
+  不证明 Git 对象签名/可信历史，不跟随 replace refs
+  （`GIT_NO_REPLACE_OBJECTS=1`），本 history 接口不提供 blame/diff 内容、
+  跨仓或 UI 入口（固定快照 blame 库见 `docs/git-blame.md`，固定快照单文件
+  diff 库见 `docs/git-diff.md`，HTTP blame adapter 见
   `docs/api-v1.md` §4.3）。HTTP 入口（`GET /api/v1/file/history`，必填显式
   `snapshot_id` + `path`，可选 `limit`/`max_commits_scanned`/
   `max_output_bytes`）只读绑定服务端启动时固定的授权本地仓 root（或程序化
@@ -162,6 +273,8 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
 
 ```bash
 cargo test -p xref-index --test git_history -- --nocapture
+cargo test -p xref-index --test git_history_paged -- --nocapture
+cargo test -p xref-index --test git_history_paged_trace -- --nocapture
 cargo test -p xref-index --test git_history_version -- --nocapture
 cargo test -p xref-index --lib history
 cargo test -p xref-server --test file_history -- --nocapture
@@ -181,3 +294,37 @@ false/no/off/0/空串与 true/yes/on/1/隐式 true 布尔语义；同名文件�
 `history.rs` 单测 3 项覆盖 options/path 校验、commit header 解析、只读 config
 参数形状（写入型 config 调用在 spawn 前拒绝、测试工作区不存在仍被拒绝）、
 `GIT_NO_LAZY_FETCH` env 与 Git 版本解析/2.44 拒绝/2.45 通过。
+
+#83 新增 `crates/xref-index/tests/git_history_paged.rs` 8 项真实临时 Git
+fixture 用例：
+- `paged_history_matches_oracle_and_separates_page_end_from_exhaustion`（多页
+  大小拼接逐项对拍一次性 oracle，页满不等于范围查完，末页空页/恰在页末；
+  终态幂等）；
+- `paged_merge_history_matches_oracle_order_and_parents`（merge 顺序/父母/
+  命中与 oracle 一致）；
+- `scan_cap_is_cumulative_across_pages_and_never_reported_complete`（稀疏命中
+  空部分页、上限前/后、小页不绕过累计 scan 预算、head 命中第一页未 partial
+  第二页到上限 partial）；
+- `output_byte_budget_is_session_cumulative_across_small_pages`（1/2/3 页大小
+  累计 output cap、恰好 cap、1 字节空 partial、终态幂等）；
+- `shallow_history_is_partial_on_every_page_and_never_complete`（每页
+  shallow_repository、complete=false、truncated=false、最后一页也不完整）；
+- `established_session_does_not_reanchor_to_advanced_head_dirty_worktree_or_new_snapshot`
+  （打开后推进 HEAD/脏工作树/untracked/发布新 CURRENT，已建会话仍只读旧
+  commit，git/worktree 逐字节不变）；
+- `paged_rename_boundary_and_literal_special_paths_match_one_shot_semantics`
+  （rename 不跟随/旧路径 PathUnavailable/`a[1].txt`/`-dash.txt`/中文空格%
+  路径与 oracle 一致）；
+- `session_rejects_invalid_inputs_dirty_legacy_non_git_and_missing_objects`
+  （非法 options/页大小/commit/path、PathUnavailable、缺 commit、非 Git、
+  dirty/legacy manifest、partial marker、打开时缺祖先和分页中途缺对象的
+  typed `MissingObject` 均 fail-closed）。
+
+`crates/xref-index/tests/git_history_paged_trace.rs` 1 项单进程 `GIT_TRACE`
+用例 `trace_proves_later_pages_only_query_unseen_commits_without_rev_list_rerun`：
+逐页断言 `rev-list` 全程仅 1 次、每个 commit 的 `diff-tree` 全程恰 1 次、只有
+命中 commit 的 `cat-file commit` 恰 1 次、未命中不读 metadata、第 2 页起不
+重查已检查 commit、终态重复调用零 Git spawn、无 fetch/remote/HEAD/status/
+checkout 且 `.git`/worktree 逐字节不变。复现：
+`cargo test -p xref-index --test git_history_paged -- --nocapture`；
+`cargo test -p xref-index --test git_history_paged_trace -- --nocapture`。
