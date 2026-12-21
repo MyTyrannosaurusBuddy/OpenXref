@@ -236,18 +236,23 @@ pinned diff 复用 #45/#77 的只读保护，不重造共享 wrapper：
     Git 自己的固定只读形状 `git var GIT_ATTR_GLOBAL`（`var` 加入只读 plumbing
     allowlist，参数形状精确限定为 `var GIT_ATTR_GLOBAL`，其他 `var` 参数在
     spawn 前拒绝；同样走 `run_git_bounded`，受 `timeout_ms` 与输出字节上限约束）。
-    返回路径若为相对路径，按 `repo_root` 解析（与所有子进程 `-C repo_root` 的
-    CWD 一致），再判存在与非空；存在且非空即 typed
-    `UnsupportedConfiguration { key: "GIT_ATTR_GLOBAL", .. }`（reason 含解析后
-    路径）；空文件/不存在允许。`git var` 失败、超时/截断、输出非 UTF-8 或空/多行
-    异常均 fail-closed 返回 typed `History(GitCommand)`，绝不静默跳过或猜测路径。
-    因此 `XDG_CONFIG_HOME`/`HOME` 为**绝对路径**、**相对路径**
-    （如 `../app-config-rel`、`../home-rel`，相对 `repo_root` 而非调用进程
-    CWD）或未设置时，检查与 Git diff 子进程看到的是同一文件。
-  测试覆盖无 override / 有非空默认用户文件（绝对与相对 XDG、绝对与相对
-  HOME）/ 恢复三态，且先断言直接 `git diff`（带 `GIT_ATTR_SOURCE=<new>`）确实
-  翻成 binary，证明检测的不是死文件；另验证 `core.bigFileThreshold=1` 直接
-  `git diff` 翻成 binary 且本接口 typed 拒绝。
+    输出路径**不做任何 trim/规范化**：只去掉恰好一个行尾终止符（`\r\n` 去两字节、
+    否则 `\n` 去一字节）；**缺少终止符**、空输出、非 UTF-8 或去终止符后仍含
+    `\n`/`\r`（多行）均 fail-closed 返回 typed `History(GitCommand)`，绝不静默
+    跳过或猜测路径。保留前导/尾随空格等合法路径字节：返回路径若为相对路径，
+    按 `repo_root` 解析（与所有子进程 `-C repo_root` 的 CWD 一致），再判存在与
+    非空；存在且非空即 typed `UnsupportedConfiguration { key: "GIT_ATTR_GLOBAL",
+    .. }`（reason 含解析后路径）；空文件/不存在允许。`git var` 失败、超时/截断
+    也为 typed `History(GitCommand)`。`rev-parse --git-path info/attributes`
+    的输出使用同一单行解析规则（不做 trim、必须有单行终止符），避免同类路径
+    改写。因此 `XDG_CONFIG_HOME`/`HOME` 为**绝对路径**、**相对路径**（如
+    `../app-config-rel`、`../home-rel`，相对 `repo_root` 而非调用进程 CWD）、
+    以空格开头的相对路径（` cfg`、`./ cfg`）或未设置时，检查与 Git diff 子进程
+    看到的是同一文件。
+  测试覆盖无 override / 有非空默认用户文件（绝对与相对 XDG、绝对与相对 HOME、
+  前导空格相对 XDG ` cfg` 与 `./ cfg`）/ 恢复三态，且先断言直接 `git diff`
+  （带 `GIT_ATTR_SOURCE=<new>`）确实翻成 binary，证明检测的不是死文件；另验证
+  `core.bigFileThreshold=1` 直接 `git diff` 翻成 binary 且本接口 typed 拒绝。
   测试中未 pin C 提交加入 `*.c -diff`、工作树 `.gitattributes` 写 `* -diff` 并
   弄脏目标文件后，A/B 结果仍逐字段不变且与固定 `GIT_ATTR_SOURCE=<new>` 的独立
   oracle 一致。
@@ -347,11 +352,13 @@ cargo test -p xref-index --lib history
   以及追加到 `.git/config` 的无值隐式 true `core.autocrlf`、`core.eol=空/lf/crlf/native`
   全部 typed `UnsupportedConfiguration`，恢复后基线
   完全一致；非空 `$GIT_DIR/info/attributes`（`*.c -diff`）以及默认用户
-  attributes 四分支（绝对 XDG、绝对 HOME、相对 `XDG_CONFIG_HOME=../app-config-rel`、
-  相对 `HOME=../home-rel`）均先由直接 `git diff` + `GIT_ATTR_SOURCE`
-  证明会翻成 binary，再由本接口返回 typed `UnsupportedConfiguration`
-  （key `GIT_ATTR_GLOBAL`），移除/恢复后基线一致；`core.bigFileThreshold=1`
-  同样先由直接 `git diff` 证明 binary 再被本接口 typed 拒绝，恢复后基线一致；
+  attributes 分支（绝对 XDG、绝对 HOME、相对 `XDG_CONFIG_HOME=../app-config-rel`、
+  相对 `HOME=../home-rel`、仓库内前导空格相对目录 `XDG_CONFIG_HOME=" cfg"` 与
+  `"./ cfg"`）均先由直接 `git diff` + `GIT_ATTR_SOURCE`
+  证明会翻成 binary（前导空格目录不会被 trim 后漏检），再由本接口返回 typed
+  `UnsupportedConfiguration`（key `GIT_ATTR_GLOBAL`），移除/恢复后基线一致；
+  `core.bigFileThreshold=1` 同样先由直接 `git diff` 证明 binary 再被本接口
+  typed 拒绝，恢复后基线一致；
   `diff.custom.textconv` 指向缺失命令时直接 `git diff`（无
   `--no-textconv`）失败，而本接口成功并输出正确 raw 文本；通过
   `GIT_CONFIG_GLOBAL` 注入 `diff.context`/`core.eol` 同样被检测拒绝；旧式
@@ -388,7 +395,10 @@ cargo test -p xref-index --lib history
   路径/多 path）、只读 config 固定 pattern、`var` 精确形状白名单（只接受
   `var GIT_ATTR_GLOBAL`，拒绝其他变量/`-l`/额外参数）与 `new_git_command`
   明确 env_remove `GIT_CONFIG`/`GIT_EXTERNAL_DIFF`/`GIT_DIFF_OPTS`/
-  `GIT_ATTR_SOURCE` 并设置 `GIT_ATTR_NOSYSTEM=1`。
+  `GIT_ATTR_SOURCE` 并设置 `GIT_ATTR_NOSYSTEM=1`；
+  `single_line_git_output_preserves_spaces_and_rejects_malformed` 覆盖单行
+  Git 输出解析：前导/尾随空格原样保留、只去一条 LF/CRLF 终止符，缺终止符/空/
+  多行/内部 CR/非 UTF-8 全部 typed 拒绝。
 
 ## 未承诺
 

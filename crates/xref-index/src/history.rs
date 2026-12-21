@@ -2441,6 +2441,39 @@ fn ensure_no_diff_configuration(repo_root: &Path, timeout_ms: u64) -> Result<(),
     Ok(())
 }
 
+/// Accept exactly one Git output line terminated by LF (or CRLF), preserving
+/// every other byte (including leading/trailing spaces) and rejecting missing
+/// terminators, empty output, or extra CR/LF bytes.
+fn parse_single_git_output_line(
+    bytes: &[u8],
+    operation: &'static str,
+    label: &str,
+) -> Result<String, DiffError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        DiffError::History(HistoryError::GitCommand {
+            operation,
+            message: format!("{label} output is not valid UTF-8"),
+        })
+    })?;
+    let line = if let Some(stripped) = text.strip_suffix("\r\n") {
+        stripped
+    } else if let Some(stripped) = text.strip_suffix('\n') {
+        stripped
+    } else {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation,
+            message: format!("{label} output is missing a line terminator"),
+        }));
+    };
+    if line.is_empty() || line.contains('\n') || line.contains('\r') {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation,
+            message: format!("unexpected {label} output: {line:?}"),
+        }));
+    }
+    Ok(line.to_string())
+}
+
 fn check_attributes_file_override(
     full_path: &Path,
     key: &'static str,
@@ -2503,13 +2536,8 @@ fn ensure_no_diff_attributes_override(repo_root: &Path, timeout_ms: u64) -> Resu
             },
         }));
     }
-    let raw_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if raw_path.is_empty() {
-        return Err(DiffError::History(HistoryError::GitCommand {
-            operation,
-            message: "git rev-parse --git-path returned an empty path".to_string(),
-        }));
-    }
+    let raw_path =
+        parse_single_git_output_line(&output.stdout, operation, "git rev-parse --git-path")?;
     let path = PathBuf::from(&raw_path);
     let full_path = if path.is_absolute() {
         path
@@ -2556,23 +2584,12 @@ fn ensure_no_diff_attributes_override(repo_root: &Path, timeout_ms: u64) -> Resu
             },
         }));
     }
-    let raw_global_path = std::str::from_utf8(&attr_global.stdout).map_err(|_| {
-        DiffError::History(HistoryError::GitCommand {
-            operation: attr_global_operation,
-            message: "git var GIT_ATTR_GLOBAL output is not valid UTF-8".to_string(),
-        })
-    })?;
-    let raw_global_path = raw_global_path.trim();
-    if raw_global_path.is_empty()
-        || raw_global_path.contains('\n')
-        || raw_global_path.contains('\r')
-    {
-        return Err(DiffError::History(HistoryError::GitCommand {
-            operation: attr_global_operation,
-            message: format!("unexpected git var GIT_ATTR_GLOBAL output: {raw_global_path:?}"),
-        }));
-    }
-    let global_path = PathBuf::from(raw_global_path);
+    let raw_global_path = parse_single_git_output_line(
+        &attr_global.stdout,
+        attr_global_operation,
+        "git var GIT_ATTR_GLOBAL",
+    )?;
+    let global_path = PathBuf::from(&raw_global_path);
     let full_global_path = if global_path.is_absolute() {
         global_path
     } else {
@@ -4368,6 +4385,39 @@ mod tests {
         assert!(matches!(
             parse_git_diff_output(b"@@ -1,2 +1,2 @@\n one\n", false, 100, "a.c"),
             Err(DiffError::MalformedOutput { .. })
+        ));
+    }
+
+    #[test]
+    fn single_line_git_output_preserves_spaces_and_rejects_malformed() {
+        assert_eq!(
+            parse_single_git_output_line(b" cfg/git/attributes\n", "var", "var").unwrap(),
+            " cfg/git/attributes"
+        );
+        assert_eq!(
+            parse_single_git_output_line(b"path with trailing space \r\n", "var", "var").unwrap(),
+            "path with trailing space "
+        );
+        for bad in [
+            b"".as_slice(),
+            b"path-without-terminator".as_slice(),
+            b"\n".as_slice(),
+            b"\r\n".as_slice(),
+            b"a\nb\n".as_slice(),
+            b"a\nb\r\n".as_slice(),
+            b"interior\rcr\n".as_slice(),
+        ] {
+            assert!(
+                matches!(
+                    parse_single_git_output_line(bad, "var", "var"),
+                    Err(DiffError::History(HistoryError::GitCommand { .. }))
+                ),
+                "expected typed rejection for {bad:?}"
+            );
+        }
+        assert!(matches!(
+            parse_single_git_output_line(&[b'a', 0xff, b'\n'], "var", "var"),
+            Err(DiffError::History(HistoryError::GitCommand { .. }))
         ));
     }
 }

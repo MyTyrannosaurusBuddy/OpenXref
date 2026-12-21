@@ -580,6 +580,47 @@ fn effective_diff_config_is_rejected_while_textconv_and_external_env_are_overrid
     .unwrap();
     assert_eq!(after_rel_home_restore, baseline);
 
+    // Leading-space relative XDG paths are legal Git paths and must not be
+    // trimmed into a different (non-existent) location.
+    let space_xdg_dir = repo.join(" cfg").join("git");
+    fs::create_dir_all(&space_xdg_dir).unwrap();
+    fs::write(space_xdg_dir.join("attributes"), "*.c -diff\n").unwrap();
+    for xdg in [" cfg", "./ cfg"] {
+        let direct = direct_git_diff(
+            &repo,
+            &commit_a,
+            &commit_b,
+            path,
+            &[("XDG_CONFIG_HOME", Some(OsStr::new(xdg)))],
+        );
+        assert!(
+            direct.status.success()
+                && String::from_utf8_lossy(&direct.stdout).contains("Binary files"),
+            "XDG_CONFIG_HOME={xdg:?} attributes should flip direct git diff to binary: {}",
+            String::from_utf8_lossy(&direct.stdout)
+        );
+        {
+            let _space_xdg_guard = EnvGuard::set("XDG_CONFIG_HOME", xdg);
+            let result = pinned_file_diff(
+                &repo,
+                &commit_a,
+                &commit_b,
+                path,
+                FileDiffOptions::default(),
+            );
+            assert_unsupported_configuration(result, "GIT_ATTR_GLOBAL");
+        }
+        let after_space_xdg = pinned_file_diff(
+            &repo,
+            &commit_a,
+            &commit_b,
+            path,
+            FileDiffOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(after_space_xdg, baseline);
+    }
+
     // core.bigFileThreshold changes Git's binary classification by itself.
     git(&repo, &["config", "core.bigFileThreshold", "1"]);
     let direct_threshold = Command::new("git")
