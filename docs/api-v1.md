@@ -1171,8 +1171,12 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
   可读，状态区标明 `.file-history-restart-loading` / 更新错误说明，旧标识已
   清空且不得继续；再次 Restart 可重试；只有新首屏**成功**后才以整体替换
   （`.file-history-entries` 原子替换为新首屏，不追加到旧会话/不重复；失败
-  不清空旧列表）。跨文件、跨 pin、关闭后重开、Back/Forward 等导航场景仍按
-  既有失效语义立即丢弃旧列表，不套用同会话保留。
+  不清空旧列表）。Restart 在途时同 path/snapshot/epoch/detail 的
+  `File history` 再次点击命中统一在途守卫（loading / load-more inFlight /
+  restarting）直接忽略：不重建面板、不发第二个首屏请求、不推进身份、不清空
+  旧列表；Restart 期间 `nextToken=null` 且 Load more 隐藏/不可用。跨文件、
+  跨 pin、关闭后重开、Back/Forward 等导航场景仍按既有失效语义立即丢弃旧列表，
+  不套用同会话保留；失败终态（非在途）的显式重开保持可用。
   **焦点**：Load more 在途使用 `aria-disabled="true"`+`aria-busy="true"`（不用
   原生 disabled）保持可聚焦并忽略重复点击/Enter；成功重建按钮后仅当焦点
   原本在该分页入口时把焦点移到新按钮；终页/错误时若焦点仍在面板内操作区，
@@ -1180,19 +1184,21 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
   若响应回来前用户已把焦点移到别处（如 Close 或正文），不抢回焦点。
   既有 #75 一次性历史、blame/diff 面板、搜索、permalink、键盘/链接行为保持
   不变。
-  测试：`web/tests/xref-nav.spec.ts` 新增 10 项 hermetic（严格查询/顺序追加/
+  测试：`web/tests/xref-nav.spec.ts` 新增 11 项 hermetic（严格查询/顺序追加/
   双击单请求/空终页/complete；未启用回退 #75；scan/byte/shallow partial 并存；
   409/410/400/500 映射+无自动重试+Restart 首屏替换；续页失败→Restart 失败
-  仍保留 20 条+错误→再次 Restart 成功仅原子替换新 20 条；Enter 连续翻页保持
-  焦点/在途忽略重复/终页焦点留面板；响应前焦点移走不被抢回/错误焦点落
-  Restart；延迟旧续页切文件+Back 丢弃且跨文件不保留旧列表；关闭同路径重开
-  丢弃旧成功且用新 token；旧错误不覆盖重开面板），全套 `npm run test:ui`
-  130 passed；新增真实 `web/tests/file-history-pages-real.e2e.ts` 4 项
-  （40 hits+prelude 真实 Git/HTTP/Git log 对拍 + 三连击只发一次续页 +
-  20+20+空终页 complete + Enter 终页焦点留面板；真实 shallow partial +
-  未启用 legacy 回归；延迟真实续页在切文件/Back/同路径关开丢弃、跨文件立即
-  不保留旧列表；服务重启真实 410 保留条目 + 首次 Restart 失败仍保留 20 条 +
-  再次 Restart 新会话），加入 `playwright.real.config.ts`，
+  仍保留 20 条+错误→再次 Restart 成功仅原子替换新 20 条；Restart 在途连点
+  File history 只发一条首屏请求且保留旧 20 条/释放成功只替换一次，关闭重开
+  与跨文件仍正常重建；Enter 连续翻页保持焦点/在途忽略重复/终页焦点留面板；
+  响应前焦点移走不被抢回/错误焦点落 Restart；延迟旧续页切文件+Back 丢弃且
+  跨文件不保留旧列表；关闭同路径重开丢弃旧成功且用新 token；旧错误不覆盖
+  重开面板），全套 `npm run test:ui` 131 passed；新增真实
+  `web/tests/file-history-pages-real.e2e.ts` 4 项（40 hits+prelude 真实
+  Git/HTTP/Git log 对拍 + 三连击只发一次续页 + 20+20+空终页 complete +
+  Enter 终页焦点留面板；真实 shallow partial + 未启用 legacy 回归；延迟真实
+  续页在切文件/Back/同路径关开丢弃、跨文件立即不保留旧列表；服务重启真实
+  410 保留条目 + 首次 Restart 失败仍保留 20 条且期间连点 File history 零
+  额外首屏请求 + 再次 Restart 新会话），加入 `playwright.real.config.ts`，
   `npm run test:ui:real` 运行。
 
 ## 5. `GET /api/v1/xref/spans`

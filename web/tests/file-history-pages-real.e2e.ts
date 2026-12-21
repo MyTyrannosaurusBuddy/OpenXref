@@ -566,13 +566,12 @@ test.describe.serial('real-server paged file history', () => {
       port,
     )
     let continuationRequests = 0
+    let firstPageRequests = 0
     page.on('request', (request) => {
       const url = new URL(request.url())
-      if (
-        url.pathname.replace(/^\/openxref/, '') === '/api/v1/file/history/pages' &&
-        url.searchParams.has('page_token')
-      ) {
-        continuationRequests += 1
+      if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file/history/pages') {
+        if (url.searchParams.has('page_token')) continuationRequests += 1
+        else firstPageRequests += 1
       }
     })
     await page.locator('.file-history-more').click()
@@ -592,10 +591,20 @@ test.describe.serial('real-server paged file history', () => {
     // readable with the restart error and another Restart button, never a
     // blank list.
     let failRestart = true
+    let releaseRestartHold!: () => void
+    const restartHold = new Promise<void>((resolve) => {
+      releaseRestartHold = resolve
+    })
+    let markRestartHeld!: () => void
+    const restartHeld = new Promise<void>((resolve) => {
+      markRestartHeld = resolve
+    })
     await page.route('**/api/v1/file/history/pages**', async (route) => {
       const url = new URL(route.request().url())
       if (failRestart && !url.searchParams.has('page_token')) {
         failRestart = false
+        markRestartHeld()
+        await restartHold
         await route.fulfill({
           status: 500,
           json: { error: 'restart failed transiently', code: 'internal' },
@@ -605,6 +614,22 @@ test.describe.serial('real-server paged file history', () => {
       await route.continue()
     })
     await page.locator('.file-history-restart').click()
+    await restartHeld
+    await expect(page.locator('.file-history-restart-loading')).toBeVisible()
+    await expect(page.locator('.file-history-entry')).toHaveCount(20)
+    expect(firstPageRequests).toBe(1)
+    // Repeated clicks on the filebar File history entry while Restart is in
+    // flight must be ignored: no second first-page request, old rows remain.
+    await page.locator('.file-history-open').evaluate((element: HTMLButtonElement) => {
+      element.click()
+      element.click()
+    })
+    await page.waitForTimeout(100)
+    await expect(page.locator('.file-history-panel')).toHaveCount(1)
+    await expect(page.locator('.file-history-entry')).toHaveCount(20)
+    await expect(page.locator('.file-history-restart-loading')).toBeVisible()
+    expect(firstPageRequests).toBe(1)
+    releaseRestartHold()
     await expect(page.locator('.file-history-page-error')).toHaveAttribute(
       'data-error-code',
       'internal',
@@ -621,6 +646,7 @@ test.describe.serial('real-server paged file history', () => {
     await expect(page.locator('.file-history-entry')).toHaveCount(20)
     await expect(page.locator('.file-history-body')).toHaveAttribute('data-pages-loaded', '1')
     await expect(page.locator('.file-history-more')).toBeVisible()
+    expect(firstPageRequests).toBe(2)
     await page.locator('.file-history-more').click()
     await expect(page.locator('.file-history-entry')).toHaveCount(40)
     await expect(page.locator('.file-history-body')).toHaveAttribute('data-pages-loaded', '2')

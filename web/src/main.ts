@@ -3276,7 +3276,8 @@ async function openFileHistory() {
     fileHistoryPanel.epoch === epoch &&
     fileHistoryPanel.detail === detail &&
     (xrefEl.querySelector('.file-history-panel .file-history-loading') ||
-      activeFileHistoryPageSession?.inFlight)
+      activeFileHistoryPageSession?.inFlight ||
+      activeFileHistoryPageSession?.restarting)
   ) {
     return
   }
