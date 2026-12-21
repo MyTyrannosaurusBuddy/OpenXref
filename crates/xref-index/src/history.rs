@@ -1,31 +1,46 @@
-//! Independent read-only Git file-history and pinned line-blame adapter over
-//! a recorded single-repo snapshot revision.
+//! Independent read-only Git file-history, pinned line-blame and pinned
+//! single-file text-diff adapter over recorded single-repo snapshot revisions.
 //!
 //! Scope is deliberately narrow:
-//! - file history (`recent_file_history*`) and default-semantics pinned line
-//!   blame (`pinned_file_blame*`); no diff viewer, cross-repo history,
-//!   HTTP/UI, HTTP blame route, or automatic history index;
+//! - file history (`recent_file_history*`), default-semantics pinned line
+//!   blame (`pinned_file_blame*`), and bounded same-repository pinned
+//!   single-file text diff (`pinned_file_diff*`); no diff viewer, cross-repo
+//!   history, HTTP/UI, HTTP diff route, or automatic history index;
 //! - both start at the recorded clean snapshot commit, never at live HEAD,
 //!   the worktree, or a request-supplied arbitrary revision/root;
 //! - only read-only Git plumbing (`rev-parse`, `rev-list`, `diff-tree`,
-//!   `cat-file`, `ls-tree`, strictly shaped `blame --line-porcelain -L ...
-//!   <commit> -- <path>`, plus strictly shaped read-only `config --get`)
-//!   with optional locks disabled, literal pathspecs, lazy fetch disabled
-//!   (`GIT_NO_LAZY_FETCH=1`), no fetch/checkout, and no writes to the
-//!   worktree, index, refs or objects; effective `blame.*` configuration is
-//!   detected read-only and rejected explicitly before blame runs (so
-//!   `blame.ignoreRevsFile` can never read the worktree or drift a pin);
+//!   `cat-file`, `ls-tree`, strictly shaped `diff --no-ext-diff --no-textconv
+//!   --no-color --no-renames --src-prefix=a/ --dst-prefix=b/ -U3
+//!   --diff-algorithm=myers <old> <new> -- <path>`, strictly shaped
+//!   `blame --line-porcelain -L ... <commit> -- <path>`, plus strictly shaped
+//!   read-only `config --get`/`--get-regexp` patterns) with optional locks
+//!   disabled, literal pathspecs, lazy fetch disabled (`GIT_NO_LAZY_FETCH=1`),
+//!   no fetch/checkout, and no writes to the worktree, index, refs or
+//!   objects; effective `blame.*` configuration is detected read-only and
+//!   rejected explicitly before blame runs (so `blame.ignoreRevsFile` can
+//!   never read the worktree or drift a pin); pinned diff clears
+//!   `GIT_EXTERNAL_DIFF`/`GIT_DIFF_OPTS`, uses only the fixed flags above
+//!   (fixed `--src-prefix=a/ --dst-prefix=b/` instead of the nonexistent
+//!   `--no-mnemonic-prefix` option), and rejects effective `diff.*` keys
+//!   other than `diff.<driver>.textconv` (fully disabled by `--no-textconv`)
+//!   plus non-safe `core.autocrlf`/`core.eol` configuration before spawning;
 //! - partial/promisor clones are rejected explicitly (`UnsupportedRepository`)
 //!   rather than allowed to lazily fetch missing objects and report complete;
 //! - history has bounded commit scan count, returned entry count and metadata
 //!   bytes; blame has bounded requested line count, subprocess time and
 //!   stdout byte cap, with explicit `truncated`/`complete`/`incomplete_reasons`
 //!   and a typed incomplete result (never `complete=true`) when output/time
-//!   limits or shallow history truncate attribution;
+//!   limits or shallow history truncate attribution; pinned diff has bounded
+//!   child wall time, stdout byte cap and returned diff-line cap, returns only
+//!   complete hunks, and reports explicit `complete=false`/`truncated`/
+//!   `incomplete_reasons` when bytes/lines/time truncate or the repo is
+//!   shallow;
 //! - file history does not follow renames; blame uses default Git blame
 //!   semantics without extra `-M`/`-C` move/copy detection and maps porcelain
 //!   fields verbatim (including a source path different from the requested
-//!   path).
+//!   path); pinned diff only compares the same normalized literal path when
+//!   it is a regular blob with the same mode and valid UTF-8 non-NUL content
+//!   at both clean pinned commits.
 //!
 //! Unknown or failed states (no Git, missing commit/object, invalid path,
 //! dirty/unknown snapshot, shallow repository, partial clone, invalid line
@@ -33,7 +48,7 @@
 //! never empty "complete" data.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -61,6 +76,15 @@ pub const DEFAULT_BLAME_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_BLAME_TIMEOUT_MS: u64 = 30_000;
 pub const BLAME_SEMANTICS_NOTE: &str = "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path";
 
+pub const DIFF_CONTEXT_LINES: usize = 3;
+pub const DEFAULT_DIFF_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+pub const MAX_DIFF_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_DIFF_MAX_LINES: usize = 2_000;
+pub const MAX_DIFF_MAX_LINES: usize = 10_000;
+pub const DEFAULT_DIFF_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_DIFF_TIMEOUT_MS: u64 = 30_000;
+pub const DIFF_SEMANTICS_NOTE: &str = "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete";
+
 /// The adapter only invokes these read-only plumbing subcommands. Anything
 /// else (including `status`, `log`, `fetch`, `checkout`, `gc`, `commit`,
 /// `add`, `reset`, `clean`, `branch` or `tag`) is rejected before spawning.
@@ -72,13 +96,21 @@ const ALLOWED_READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "ls-tree",
     "rev-list",
     "diff-tree",
+    "diff",
     "blame",
     "config",
 ];
 const MAX_BLAME_STDERR_BYTES: usize = 64 * 1024;
-const READ_ONLY_CONFIG_KEYS: &[&str] = &["extensions.partialClone"];
+const MAX_DIFF_BLOB_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const READ_ONLY_CONFIG_KEYS: &[&str] = &[
+    "extensions.partialClone",
+    "core.autocrlf",
+    "core.eol",
+    "core.attributesFile",
+];
 const PROMISOR_CONFIG_PATTERN: &str = r"^remote\..*\.promisor$";
 const BLAME_CONFIG_PATTERN: &str = r"^blame\.";
+const DIFF_CONFIG_PATTERN: &str = r"^diff\.";
 const GIT_NO_LAZY_FETCH_MIN_VERSION: (u32, u32) = (2, 45);
 const GIT_NO_LAZY_FETCH_MIN_VERSION_LABEL: &str = "2.45";
 const MAX_REV_LIST_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -360,6 +392,155 @@ pub struct FileBlame {
     pub incomplete_reasons: Vec<BlameIncompleteReason>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileDiffOptions {
+    pub max_output_bytes: usize,
+    pub max_lines: usize,
+    pub timeout_ms: u64,
+}
+
+impl Default for FileDiffOptions {
+    fn default() -> Self {
+        Self {
+            max_output_bytes: DEFAULT_DIFF_MAX_OUTPUT_BYTES,
+            max_lines: DEFAULT_DIFF_MAX_LINES,
+            timeout_ms: DEFAULT_DIFF_TIMEOUT_MS,
+        }
+    }
+}
+
+impl FileDiffOptions {
+    fn validate(self) -> Result<(), DiffError> {
+        if !(1..=MAX_DIFF_MAX_OUTPUT_BYTES).contains(&self.max_output_bytes) {
+            return Err(DiffError::InvalidMaxOutputBytes {
+                bytes: self.max_output_bytes,
+                max: MAX_DIFF_MAX_OUTPUT_BYTES,
+            });
+        }
+        if !(1..=MAX_DIFF_MAX_LINES).contains(&self.max_lines) {
+            return Err(DiffError::InvalidMaxLines {
+                lines: self.max_lines,
+                max: MAX_DIFF_MAX_LINES,
+            });
+        }
+        if !(1..=MAX_DIFF_TIMEOUT_MS).contains(&self.timeout_ms) {
+            return Err(DiffError::InvalidTimeoutMs {
+                timeout_ms: self.timeout_ms,
+                max: MAX_DIFF_TIMEOUT_MS,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffIncompleteReason {
+    OutputByteLimitReached,
+    LineLimitReached,
+    TimeoutReached,
+    ShallowRepository,
+}
+
+impl DiffIncompleteReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OutputByteLimitReached => "output_byte_limit_reached",
+            Self::LineLimitReached => "line_limit_reached",
+            Self::TimeoutReached => "timeout_reached",
+            Self::ShallowRepository => "shallow_repository",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DiffError {
+    #[error(transparent)]
+    History(#[from] HistoryError),
+    #[error("diff max_output_bytes {bytes} must be between 1 and {max}")]
+    InvalidMaxOutputBytes { bytes: usize, max: usize },
+    #[error("diff max_lines {lines} must be between 1 and {max}")]
+    InvalidMaxLines { lines: usize, max: usize },
+    #[error("diff timeout {timeout_ms} ms must be between 1 and {max}")]
+    InvalidTimeoutMs { timeout_ms: u64, max: u64 },
+    #[error("pinned diff repository identity mismatch: {reason}")]
+    RepositoryIdentityMismatch { reason: String },
+    #[error("unsupported diff change for {path:?}: {reason}")]
+    UnsupportedChange { path: String, reason: String },
+    #[error("effective git diff configuration is not supported ({key}): {reason}")]
+    UnsupportedConfiguration { key: String, reason: String },
+    #[error("non-text or non-UTF-8 blob at {side} commit {commit} path {path:?}: {reason}")]
+    NonTextBlob {
+        commit: String,
+        path: String,
+        side: &'static str,
+        reason: &'static str,
+    },
+    #[error("blob at {side} commit {commit} path {path:?} exceeds text-diff input limit of {max_bytes} bytes")]
+    InputBlobTooLarge {
+        commit: String,
+        path: String,
+        side: &'static str,
+        max_bytes: usize,
+    },
+    #[error("malformed git diff output: {reason}")]
+    MalformedOutput { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileDiffLineKind {
+    Context,
+    Deletion,
+    Addition,
+    NoNewline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiffLine {
+    pub kind: FileDiffLineKind,
+    /// 1-based line number in the old commit for Context/Deletion.
+    pub old_line: Option<usize>,
+    /// 1-based line number in the new commit for Context/Addition.
+    pub new_line: Option<usize>,
+    /// Content without the unified-diff marker or trailing newline; for
+    /// NoNewline this is `"No newline at end of file"`.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiffHunk {
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+    pub header: String,
+    pub lines: Vec<FileDiffLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiff {
+    pub old_commit: String,
+    pub new_commit: String,
+    pub path: String,
+    pub old_blob: String,
+    pub new_blob: String,
+    pub same_blob: bool,
+    pub context_lines: usize,
+    pub max_output_bytes: usize,
+    pub max_lines: usize,
+    pub timeout_ms: u64,
+    pub hunks: Vec<FileDiffHunk>,
+    /// Bytes read from the git diff stdout pipe (bounded by max_output_bytes).
+    pub output_bytes: usize,
+    /// Number of diff lines (context/deletion/addition/no-newline markers)
+    /// returned inside `hunks`.
+    pub line_count: usize,
+    pub complete: bool,
+    pub truncated: bool,
+    pub shallow: bool,
+    pub diff_note: &'static str,
+    pub incomplete_reasons: Vec<DiffIncompleteReason>,
+}
+
 #[derive(Debug)]
 struct GitOutput {
     success: bool,
@@ -421,6 +602,31 @@ fn validate_read_only_git_args(args: &[String]) -> Result<(), String> {
             );
         }
     }
+    if subcommand == "diff" {
+        let allowed = match args {
+            [_, no_ext, no_textconv, no_color, no_renames, src_prefix, dst_prefix, unified, algorithm, old_commit, new_commit, separator, path] => {
+                no_ext == "--no-ext-diff"
+                    && no_textconv == "--no-textconv"
+                    && no_color == "--no-color"
+                    && no_renames == "--no-renames"
+                    && src_prefix == "--src-prefix=a/"
+                    && dst_prefix == "--dst-prefix=b/"
+                    && unified == "-U3"
+                    && algorithm == "--diff-algorithm=myers"
+                    && normalize_commit_id(old_commit).is_some()
+                    && normalize_commit_id(new_commit).is_some()
+                    && separator == "--"
+                    && validate_path(path).is_ok()
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(
+                "git diff is allowed only as --no-ext-diff --no-textconv --no-color --no-renames --src-prefix=a/ --dst-prefix=b/ -U3 --diff-algorithm=myers <full-old-commit> <full-new-commit> -- <normalized-path>"
+                    .to_string(),
+            );
+        }
+    }
     if subcommand == "config" {
         let valid_key = |key: &str| {
             !key.is_empty()
@@ -436,16 +642,22 @@ fn validate_read_only_git_args(args: &[String]) -> Result<(), String> {
                         || (key.starts_with("remote.") && key.ends_with(".promisor")))
             }
             [_, flag, key] if flag == "--get-regexp" => {
-                valid_key(key) && (key == PROMISOR_CONFIG_PATTERN || key == BLAME_CONFIG_PATTERN)
+                valid_key(key)
+                    && (key == PROMISOR_CONFIG_PATTERN
+                        || key == BLAME_CONFIG_PATTERN
+                        || key == DIFF_CONFIG_PATTERN)
             }
             [_, query_type, flag, key] if query_type == "--type=bool" && flag == "--get-regexp" => {
                 valid_key(key) && key == PROMISOR_CONFIG_PATTERN
+            }
+            [_, query_type, flag, key] if query_type == "--type=bool" && flag == "--get" => {
+                valid_key(key) && key == "core.autocrlf"
             }
             _ => false,
         };
         if !allowed {
             return Err(
-                "git config is allowed only as read-only --get/--get-all <key>, --get-regexp <fixed promisor pattern>, or --type=bool --get-regexp <fixed promisor pattern>"
+                "git config is allowed only as read-only --get/--get-all <allowlisted key>, --get-regexp <fixed promisor/blame/diff pattern>, or --type=bool --get-regexp <fixed promisor pattern>"
                     .to_string(),
             );
         }
@@ -468,6 +680,14 @@ fn new_git_command() -> Command {
         // Remove it from every child so read-only config checks and blame/
         // history see the same repository/global/system configuration view.
         .env_remove("GIT_CONFIG")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_DIFF_OPTS")
+        // Attributes for pinned diff come only from the pinned new commit's
+        // tree (explicitly set by run_git_bounded_with_attr_source), never
+        // from the caller environment, system attributes, live worktree/index
+        // or HEAD. Other git plumbing does not depend on attributes.
+        .env_remove("GIT_ATTR_SOURCE")
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .stdin(Stdio::null());
     command
 }
@@ -613,9 +833,47 @@ fn run_git_bounded(
     max_stdout: usize,
     timeout_ms: u64,
 ) -> Result<BoundedGitOutput, HistoryError> {
+    run_git_bounded_inner(repo_root, operation, args, max_stdout, timeout_ms, None)
+}
+
+fn run_git_bounded_with_attr_source(
+    repo_root: &Path,
+    operation: &'static str,
+    args: &[String],
+    max_stdout: usize,
+    timeout_ms: u64,
+    attr_source: &str,
+) -> Result<BoundedGitOutput, HistoryError> {
+    run_git_bounded_inner(
+        repo_root,
+        operation,
+        args,
+        max_stdout,
+        timeout_ms,
+        Some(attr_source),
+    )
+}
+
+fn run_git_bounded_inner(
+    repo_root: &Path,
+    operation: &'static str,
+    args: &[String],
+    max_stdout: usize,
+    timeout_ms: u64,
+    attr_source: Option<&str>,
+) -> Result<BoundedGitOutput, HistoryError> {
     validate_read_only_git_args(args)
         .map_err(|message| HistoryError::GitCommand { operation, message })?;
     let mut command = new_git_command();
+    if let Some(attr_source) = attr_source {
+        if normalize_commit_id(attr_source).is_none() {
+            return Err(HistoryError::GitCommand {
+                operation,
+                message: "internal error: invalid attributes source commit".to_string(),
+            });
+        }
+        command.env("GIT_ATTR_SOURCE", attr_source);
+    }
     command
         .arg("--no-optional-locks")
         .arg("--literal-pathspecs")
@@ -1872,6 +2130,1048 @@ pub fn pinned_file_blame_for_snapshot(
     pinned_file_blame(repo_root, &commit, path, start_line, end_line, options)
 }
 
+/// `diff.<driver>.textconv` keys only configure textconv (or cachetextconv,
+/// which is not matched here). Pinned diff always spawns git diff with
+/// `--no-textconv` and compares raw blobs read via `cat-file blob`, so these
+/// keys can never run or alter output. Every other `diff.*` key is rejected
+/// fail-closed; this keeps the default Git for Windows system
+/// `diff.astextplain.textconv` setting from making every pinned diff fail
+/// while still refusing anything that can change comparison or output.
+fn diff_config_key_is_disabled_by_no_textconv(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("diff.")
+        && lower.ends_with(".textconv")
+        && lower.len() > "diff..textconv".len()
+}
+
+fn ensure_no_diff_configuration(repo_root: &Path, timeout_ms: u64) -> Result<(), DiffError> {
+    let operation = "config --get-regexp ^diff\\.";
+    let output = run_git_bounded(
+        repo_root,
+        operation,
+        &[
+            "config".to_string(),
+            "--get-regexp".to_string(),
+            DIFF_CONFIG_PATTERN.to_string(),
+        ],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+        timeout_ms,
+    )?;
+    if output.timed_out || output.stdout_truncated {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation,
+            message: if output.timed_out {
+                format!("git config query timed out after {timeout_ms} ms")
+            } else {
+                "git config output exceeded bound".to_string()
+            },
+        }));
+    }
+    if output.success {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut saw_entry = false;
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            saw_entry = true;
+            let key = line
+                .split_whitespace()
+                .next()
+                .unwrap_or("diff.*")
+                .to_string();
+            if !diff_config_key_is_disabled_by_no_textconv(&key) {
+                return Err(DiffError::UnsupportedConfiguration {
+                    key,
+                    reason: "effective diff.* configuration can change diff output or invoke external diff drivers; remove diff.* configuration for pinned diff (diff.<driver>.textconv is disabled by --no-textconv)".to_string(),
+                });
+            }
+        }
+        if !saw_entry {
+            return Err(DiffError::History(HistoryError::GitCommand {
+                operation,
+                message: "git config exited successfully with empty output".to_string(),
+            }));
+        }
+    } else if !config_query_absent_fields(
+        output.success,
+        output.exit_code,
+        &output.stdout,
+        &output.stderr,
+    ) {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation,
+            message: if output.stderr.is_empty() {
+                "git config --get-regexp ^diff\\. failed".to_string()
+            } else {
+                output.stderr
+            },
+        }));
+    }
+
+    // Use Git boolean semantics for core.autocrlf so a valueless key (which
+    // Git treats as implicit true) can never look like an empty safe value.
+    // Explicit `core.autocrlf = ` parses as false; true/on/1/yes/implicit
+    // true and invalid values such as `input` are rejected typed.
+    let autocrlf_operation = "config --type=bool --get core.autocrlf";
+    let autocrlf = run_git_bounded(
+        repo_root,
+        autocrlf_operation,
+        &[
+            "config".to_string(),
+            "--type=bool".to_string(),
+            "--get".to_string(),
+            "core.autocrlf".to_string(),
+        ],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+        timeout_ms,
+    )?;
+    if autocrlf.timed_out || autocrlf.stdout_truncated {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: autocrlf_operation,
+            message: if autocrlf.timed_out {
+                format!("git config query timed out after {timeout_ms} ms")
+            } else {
+                "git config output exceeded bound".to_string()
+            },
+        }));
+    }
+    if autocrlf.success {
+        let value = String::from_utf8_lossy(&autocrlf.stdout).trim().to_string();
+        match value.as_str() {
+            "false" => {}
+            "true" => {
+                return Err(DiffError::UnsupportedConfiguration {
+                    key: "core.autocrlf".to_string(),
+                    reason: "effective core.autocrlf is true; pinned diff requires core.autocrlf=false (implicit valueless keys are boolean true)".to_string(),
+                });
+            }
+            other => {
+                return Err(DiffError::History(HistoryError::GitCommand {
+                    operation: autocrlf_operation,
+                    message: format!("unexpected boolean git config output: {other:?}"),
+                }));
+            }
+        }
+    } else if !config_query_absent_fields(
+        autocrlf.success,
+        autocrlf.exit_code,
+        &autocrlf.stdout,
+        &autocrlf.stderr,
+    ) {
+        if autocrlf
+            .stderr
+            .to_ascii_lowercase()
+            .contains("bad boolean config value")
+        {
+            return Err(DiffError::UnsupportedConfiguration {
+                key: "core.autocrlf".to_string(),
+                reason: format!(
+                    "effective core.autocrlf is not a safe boolean; pinned diff requires core.autocrlf=false: {}",
+                    autocrlf.stderr
+                ),
+            });
+        }
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: autocrlf_operation,
+            message: if autocrlf.stderr.is_empty() {
+                format!("git {autocrlf_operation} failed")
+            } else {
+                autocrlf.stderr
+            },
+        }));
+    }
+
+    // core.eol: reject any configured key, including an explicit or implicit
+    // empty value, because only an absent key is known to leave Git's default
+    // comparison view untouched.
+    let eol_operation = "config --get core.eol";
+    let eol = run_git_bounded(
+        repo_root,
+        eol_operation,
+        &[
+            "config".to_string(),
+            "--get".to_string(),
+            "core.eol".to_string(),
+        ],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+        timeout_ms,
+    )?;
+    if eol.timed_out || eol.stdout_truncated {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: eol_operation,
+            message: if eol.timed_out {
+                format!("git config query timed out after {timeout_ms} ms")
+            } else {
+                "git config output exceeded bound".to_string()
+            },
+        }));
+    }
+    if eol.success {
+        let value = String::from_utf8_lossy(&eol.stdout).trim().to_string();
+        return Err(DiffError::UnsupportedConfiguration {
+            key: "core.eol".to_string(),
+            reason: format!(
+                "effective core.eol={value:?} can affect diff comparison; pinned diff requires core.eol to be unconfigured"
+            ),
+        });
+    }
+    if !config_query_absent_fields(eol.success, eol.exit_code, &eol.stdout, &eol.stderr) {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: eol_operation,
+            message: if eol.stderr.is_empty() {
+                format!("git {eol_operation} failed")
+            } else {
+                eol.stderr
+            },
+        }));
+    }
+
+    // core.attributesFile points at an external attributes file that can flip
+    // a path to binary/custom diff classification; reject any configured key.
+    let attr_file_operation = "config --get core.attributesFile";
+    let attr_file = run_git_bounded(
+        repo_root,
+        attr_file_operation,
+        &[
+            "config".to_string(),
+            "--get".to_string(),
+            "core.attributesFile".to_string(),
+        ],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+        timeout_ms,
+    )?;
+    if attr_file.timed_out || attr_file.stdout_truncated {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: attr_file_operation,
+            message: if attr_file.timed_out {
+                format!("git config query timed out after {timeout_ms} ms")
+            } else {
+                "git config output exceeded bound".to_string()
+            },
+        }));
+    }
+    if attr_file.success {
+        let value = String::from_utf8_lossy(&attr_file.stdout)
+            .trim()
+            .to_string();
+        return Err(DiffError::UnsupportedConfiguration {
+            key: "core.attributesFile".to_string(),
+            reason: format!(
+                "effective core.attributesFile={value:?} can change diff classification/output; pinned diff requires core.attributesFile to be unconfigured"
+            ),
+        });
+    }
+    if !config_query_absent_fields(
+        attr_file.success,
+        attr_file.exit_code,
+        &attr_file.stdout,
+        &attr_file.stderr,
+    ) {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: attr_file_operation,
+            message: if attr_file.stderr.is_empty() {
+                format!("git {attr_file_operation} failed")
+            } else {
+                attr_file.stderr
+            },
+        }));
+    }
+    Ok(())
+}
+
+fn ensure_no_diff_attributes_override(repo_root: &Path, timeout_ms: u64) -> Result<(), DiffError> {
+    let operation = "rev-parse --git-path info/attributes";
+    let output = run_git_bounded(
+        repo_root,
+        operation,
+        &[
+            "rev-parse".to_string(),
+            "--git-path".to_string(),
+            "info/attributes".to_string(),
+        ],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+        timeout_ms,
+    )?;
+    if output.timed_out || output.stdout_truncated {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation,
+            message: if output.timed_out {
+                format!("git rev-parse timed out after {timeout_ms} ms")
+            } else {
+                "git output exceeded bound".to_string()
+            },
+        }));
+    }
+    if !output.success {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation,
+            message: if output.stderr.is_empty() {
+                "git rev-parse --git-path info/attributes failed".to_string()
+            } else {
+                output.stderr
+            },
+        }));
+    }
+    let raw_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw_path.is_empty() {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation,
+            message: "git rev-parse --git-path returned an empty path".to_string(),
+        }));
+    }
+    let path = PathBuf::from(&raw_path);
+    let full_path = if path.is_absolute() {
+        path
+    } else {
+        repo_root.join(path)
+    };
+    match std::fs::metadata(&full_path) {
+        Ok(metadata) => {
+            if metadata.is_file() && metadata.len() == 0 {
+                return Ok(());
+            }
+            Err(DiffError::UnsupportedConfiguration {
+                key: "$GIT_DIR/info/attributes".to_string(),
+                reason: format!(
+                    "effective git attributes override {:?} is non-empty and can change diff classification/output; remove it for pinned diff",
+                    full_path.display().to_string()
+                ),
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DiffError::History(HistoryError::GitCommand {
+            operation,
+            message: format!(
+                "failed to inspect git info/attributes path {:?}: {error}",
+                full_path.display().to_string()
+            ),
+        })),
+    }
+}
+
+enum PathLookup {
+    Missing,
+    RegularBlob { mode: String, oid: String },
+    NonRegular { mode: String, kind: String },
+}
+
+fn lookup_path_at_commit(
+    repo_root: &Path,
+    commit: &str,
+    path: &str,
+    timeout_ms: u64,
+) -> Result<PathLookup, HistoryError> {
+    let output = run_git_bounded(
+        repo_root,
+        "ls-tree",
+        &[
+            "ls-tree".to_string(),
+            "-z".to_string(),
+            commit.to_string(),
+            "--".to_string(),
+            path.to_string(),
+        ],
+        MAX_TREE_LOOKUP_BYTES,
+        timeout_ms,
+    )?;
+    if output.timed_out {
+        return Err(HistoryError::GitCommand {
+            operation: "ls-tree",
+            message: format!("git ls-tree timed out after {timeout_ms} ms"),
+        });
+    }
+    if output.stdout_truncated {
+        return Err(HistoryError::GitCommand {
+            operation: "ls-tree",
+            message: "git output exceeded bound".to_string(),
+        });
+    }
+    if !output.success {
+        return Err(HistoryError::MissingObject {
+            object: commit.to_string(),
+            reason: if output.stderr.is_empty() {
+                "git ls-tree could not read a required object".to_string()
+            } else {
+                output.stderr
+            },
+        });
+    }
+    let mut found: Option<PathLookup> = None;
+    for record in output.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+            return Err(HistoryError::GitCommand {
+                operation: "ls-tree",
+                message: "malformed ls-tree record".to_string(),
+            });
+        };
+        let meta = String::from_utf8_lossy(&record[..tab]);
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next().unwrap_or("");
+        let kind = fields.next().unwrap_or("");
+        let oid = fields.next().unwrap_or("");
+        let entry_path = String::from_utf8_lossy(&record[tab + 1..]);
+        if entry_path != path {
+            continue;
+        }
+        if kind == "blob" && (mode == "100644" || mode == "100755") {
+            if normalize_commit_id(oid).is_none() {
+                return Err(HistoryError::GitCommand {
+                    operation: "ls-tree",
+                    message: "malformed blob object id in ls-tree output".to_string(),
+                });
+            }
+            found = Some(PathLookup::RegularBlob {
+                mode: mode.to_string(),
+                oid: oid.to_string(),
+            });
+        } else {
+            found = Some(PathLookup::NonRegular {
+                mode: mode.to_string(),
+                kind: kind.to_string(),
+            });
+        }
+    }
+    Ok(found.unwrap_or(PathLookup::Missing))
+}
+
+fn validate_text_blob(
+    repo_root: &Path,
+    commit: &str,
+    path: &str,
+    side: &'static str,
+    blob_oid: &str,
+    timeout_ms: u64,
+) -> Result<(), DiffError> {
+    let output = run_git_bounded(
+        repo_root,
+        "cat-file blob",
+        &[
+            "cat-file".to_string(),
+            "blob".to_string(),
+            blob_oid.to_string(),
+        ],
+        MAX_DIFF_BLOB_INPUT_BYTES,
+        timeout_ms,
+    )?;
+    if output.timed_out {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: "cat-file blob",
+            message: format!("git cat-file blob timed out after {timeout_ms} ms"),
+        }));
+    }
+    if output.stdout_truncated {
+        return Err(DiffError::InputBlobTooLarge {
+            commit: commit.to_string(),
+            path: path.to_string(),
+            side,
+            max_bytes: MAX_DIFF_BLOB_INPUT_BYTES,
+        });
+    }
+    if !output.success {
+        return Err(DiffError::History(HistoryError::MissingObject {
+            object: blob_oid.to_string(),
+            reason: if output.stderr.is_empty() {
+                "git cat-file blob could not read the blob".to_string()
+            } else {
+                output.stderr
+            },
+        }));
+    }
+    if output.stdout.contains(&0) {
+        return Err(DiffError::NonTextBlob {
+            commit: commit.to_string(),
+            path: path.to_string(),
+            side,
+            reason: "blob contains NUL bytes (binary)",
+        });
+    }
+    if std::str::from_utf8(&output.stdout).is_err() {
+        return Err(DiffError::NonTextBlob {
+            commit: commit.to_string(),
+            path: path.to_string(),
+            side,
+            reason: "blob is not valid UTF-8",
+        });
+    }
+    Ok(())
+}
+
+struct DiffHunkBuilder {
+    old_start: usize,
+    old_lines: usize,
+    new_start: usize,
+    new_lines: usize,
+    old_cursor: usize,
+    new_cursor: usize,
+    old_seen: usize,
+    new_seen: usize,
+    header: String,
+    lines: Vec<FileDiffLine>,
+}
+
+fn parse_diff_range(text: &str) -> Option<(usize, usize)> {
+    if let Some((start, count)) = text.split_once(',') {
+        if count.contains(',') {
+            return None;
+        }
+        let start = start.parse::<usize>().ok()?;
+        let count = count.parse::<usize>().ok()?;
+        Some((start, count))
+    } else {
+        let start = text.parse::<usize>().ok()?;
+        Some((start, 1))
+    }
+}
+
+fn parse_diff_hunk_header(header: &str) -> Result<(usize, usize, usize, usize), DiffError> {
+    let malformed = || DiffError::MalformedOutput {
+        reason: format!("invalid diff hunk header: {header:?}"),
+    };
+    let rest = header.strip_prefix("@@ -").ok_or_else(malformed)?;
+    let (old_range, after_old) = rest.split_once(" +").ok_or_else(malformed)?;
+    let (new_range, _) = after_old.split_once(" @@").ok_or_else(malformed)?;
+    let (old_start, old_lines) = parse_diff_range(old_range).ok_or_else(malformed)?;
+    let (new_start, new_lines) = parse_diff_range(new_range).ok_or_else(malformed)?;
+    if (old_lines > 0 && old_start == 0) || (new_lines > 0 && new_start == 0) {
+        return Err(malformed());
+    }
+    Ok((old_start, old_lines, new_start, new_lines))
+}
+
+fn finalize_diff_hunk(builder: DiffHunkBuilder) -> Result<FileDiffHunk, DiffError> {
+    if builder.old_seen != builder.old_lines || builder.new_seen != builder.new_lines {
+        return Err(DiffError::MalformedOutput {
+            reason: format!(
+                "diff hunk line counts do not match header {}: old_seen={} new_seen={}",
+                builder.header, builder.old_seen, builder.new_seen
+            ),
+        });
+    }
+    Ok(FileDiffHunk {
+        old_start: builder.old_start,
+        old_lines: builder.old_lines,
+        new_start: builder.new_start,
+        new_lines: builder.new_lines,
+        header: builder.header,
+        lines: builder.lines,
+    })
+}
+
+fn parse_git_diff_output(
+    stdout: &[u8],
+    allow_partial: bool,
+    max_lines: usize,
+    path: &str,
+) -> Result<(Vec<FileDiffHunk>, usize, bool), DiffError> {
+    if !allow_partial && !stdout.is_empty() && stdout.last() != Some(&b'\n') {
+        return Err(DiffError::MalformedOutput {
+            reason: "unterminated git diff output line at end of output".to_string(),
+        });
+    }
+    let bytes = if allow_partial && stdout.last() != Some(&b'\n') {
+        match stdout.iter().rposition(|byte| *byte == b'\n') {
+            Some(position) => &stdout[..=position],
+            None => &[][..],
+        }
+    } else {
+        stdout
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| DiffError::MalformedOutput {
+        reason: "git diff output is not valid UTF-8".to_string(),
+    })?;
+    let mut raw_lines: Vec<&str> = text.split('\n').collect();
+    if raw_lines.last() == Some(&"") {
+        raw_lines.pop();
+    }
+    let mut hunks: Vec<FileDiffHunk> = Vec::new();
+    let mut current: Option<DiffHunkBuilder> = None;
+    let mut line_count = 0usize;
+    let mut line_limit_reached = false;
+    let mut saw_hunk = false;
+    for line in raw_lines {
+        if line.starts_with("@@") {
+            if let Some(builder) = current.take() {
+                let hunk = finalize_diff_hunk(builder)?;
+                if line_count + hunk.lines.len() > max_lines {
+                    line_limit_reached = true;
+                    break;
+                }
+                line_count += hunk.lines.len();
+                hunks.push(hunk);
+            }
+            let (old_start, old_lines, new_start, new_lines) = parse_diff_hunk_header(line)?;
+            current = Some(DiffHunkBuilder {
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                old_cursor: if old_lines == 0 { 0 } else { old_start },
+                new_cursor: if new_lines == 0 { 0 } else { new_start },
+                old_seen: 0,
+                new_seen: 0,
+                header: line.to_string(),
+                lines: Vec::new(),
+            });
+            saw_hunk = true;
+            continue;
+        }
+        if let Some(builder) = current.as_mut() {
+            if line.is_empty() {
+                return Err(DiffError::MalformedOutput {
+                    reason: "empty line inside diff hunk".to_string(),
+                });
+            }
+            match line.as_bytes()[0] {
+                b' ' => {
+                    let text = &line[1..];
+                    builder.lines.push(FileDiffLine {
+                        kind: FileDiffLineKind::Context,
+                        old_line: Some(builder.old_cursor),
+                        new_line: Some(builder.new_cursor),
+                        text: text.to_string(),
+                    });
+                    builder.old_cursor += 1;
+                    builder.new_cursor += 1;
+                    builder.old_seen += 1;
+                    builder.new_seen += 1;
+                }
+                b'-' => {
+                    let text = &line[1..];
+                    builder.lines.push(FileDiffLine {
+                        kind: FileDiffLineKind::Deletion,
+                        old_line: Some(builder.old_cursor),
+                        new_line: None,
+                        text: text.to_string(),
+                    });
+                    builder.old_cursor += 1;
+                    builder.old_seen += 1;
+                }
+                b'+' => {
+                    let text = &line[1..];
+                    builder.lines.push(FileDiffLine {
+                        kind: FileDiffLineKind::Addition,
+                        old_line: None,
+                        new_line: Some(builder.new_cursor),
+                        text: text.to_string(),
+                    });
+                    builder.new_cursor += 1;
+                    builder.new_seen += 1;
+                }
+                b'\\' => {
+                    if !line.starts_with("\\ ") {
+                        return Err(DiffError::MalformedOutput {
+                            reason: format!("unexpected diff marker line: {line:?}"),
+                        });
+                    }
+                    builder.lines.push(FileDiffLine {
+                        kind: FileDiffLineKind::NoNewline,
+                        old_line: None,
+                        new_line: None,
+                        text: line[2..].to_string(),
+                    });
+                }
+                _ => {
+                    return Err(DiffError::MalformedOutput {
+                        reason: format!("unexpected diff hunk line: {line:?}"),
+                    });
+                }
+            }
+            if builder.old_seen > builder.old_lines || builder.new_seen > builder.new_lines {
+                return Err(DiffError::MalformedOutput {
+                    reason: format!("diff hunk exceeded header line counts: {}", builder.header),
+                });
+            }
+            continue;
+        }
+        if line.starts_with("Binary files ") || line.starts_with("Binary file ") {
+            return Err(DiffError::UnsupportedChange {
+                path: path.to_string(),
+                reason: "git treats the path as binary; only UTF-8 text blobs are supported"
+                    .to_string(),
+            });
+        }
+        if line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+            || line.starts_with("new file mode ")
+            || line.starts_with("deleted file mode ")
+            || line.starts_with("rename from ")
+            || line.starts_with("rename to ")
+            || line.starts_with("similarity index ")
+            || line.starts_with("dissimilarity index ")
+        {
+            return Err(DiffError::UnsupportedChange {
+                path: path.to_string(),
+                reason: "git diff reported a mode/rename/file-lifecycle change; only same-path text modifications are supported"
+                    .to_string(),
+            });
+        }
+        if line.starts_with("diff --git ")
+            || line.starts_with("index ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+        {
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        return Err(DiffError::MalformedOutput {
+            reason: format!("unexpected git diff line: {line:?}"),
+        });
+    }
+    if let Some(builder) = current.take() {
+        let complete =
+            builder.old_seen == builder.old_lines && builder.new_seen == builder.new_lines;
+        if complete {
+            let hunk = finalize_diff_hunk(builder)?;
+            if line_count + hunk.lines.len() > max_lines {
+                line_limit_reached = true;
+            } else {
+                line_count += hunk.lines.len();
+                hunks.push(hunk);
+            }
+        } else if !allow_partial {
+            return Err(DiffError::MalformedOutput {
+                reason: "incomplete final diff hunk".to_string(),
+            });
+        }
+    }
+    if !saw_hunk && !allow_partial {
+        return Err(DiffError::MalformedOutput {
+            reason: "git diff produced no hunks for differing text blobs".to_string(),
+        });
+    }
+    Ok((hunks, line_count, line_limit_reached))
+}
+
+fn canonical_repo_dir(path: &Path) -> Option<PathBuf> {
+    let canonical = path.canonicalize().ok()?;
+    canonical.is_dir().then_some(canonical)
+}
+
+fn verify_snapshot_repository_identity(
+    repo_root: &Path,
+    old_manifest: &Value,
+    new_manifest: &Value,
+) -> Result<(), DiffError> {
+    let root_canon = canonical_repo_dir(repo_root).ok_or_else(|| {
+        DiffError::History(HistoryError::NotGitRepository {
+            reason: "authorized repository root is not a directory".to_string(),
+        })
+    })?;
+    for (label, manifest) in [("old", old_manifest), ("new", new_manifest)] {
+        if manifest
+            .get("workspace_repositories")
+            .is_some_and(|repositories| !repositories.is_null())
+        {
+            return Err(DiffError::RepositoryIdentityMismatch {
+                reason: format!(
+                    "{label} snapshot is a multi-repository workspace manifest, not a single-repository snapshot"
+                ),
+            });
+        }
+        let recorded = manifest
+            .get("root")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .ok_or_else(|| DiffError::RepositoryIdentityMismatch {
+                reason: format!(
+                    "{label} manifest has no recorded root path; same-repository identity cannot be proven"
+                ),
+            })?;
+        let recorded_canon = canonical_repo_dir(Path::new(recorded)).ok_or_else(|| {
+            DiffError::RepositoryIdentityMismatch {
+                reason: format!(
+                    "{label} manifest root {recorded:?} is not an accessible directory"
+                ),
+            }
+        })?;
+        if recorded_canon != root_canon {
+            return Err(DiffError::RepositoryIdentityMismatch {
+                reason: format!(
+                    "{label} manifest root {} does not match authorized repository root {}",
+                    recorded_canon.display(),
+                    root_canon.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn diff_git_failure(
+    old_commit: &str,
+    new_commit: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+) -> DiffError {
+    if blame_failure_is_missing_object(stderr) {
+        return DiffError::History(HistoryError::MissingObject {
+            object: format!("{old_commit}..{new_commit}"),
+            reason: if stderr.is_empty() {
+                "git diff could not read a required object".to_string()
+            } else {
+                stderr.to_string()
+            },
+        });
+    }
+    DiffError::History(HistoryError::GitCommand {
+        operation: "diff",
+        message: if stderr.is_empty() {
+            format!("git diff exited unsuccessfully (exit_code={exit_code:?})")
+        } else {
+            stderr.to_string()
+        },
+    })
+}
+
+/// Bounded read-only same-path text diff between two full commit ids in the
+/// same authorized local repository. Both commits are verified in `repo_root`;
+/// only same-path regular UTF-8 text blobs with the same file mode are
+/// supported. Additions/deletions/renames/symlinks/mode changes/binary or
+/// non-UTF-8 blobs return explicit typed errors; equal blobs return
+/// `same_blob=true` with no hunks. The `git diff` child always uses fixed flags
+/// (`--no-ext-diff --no-textconv --no-color --no-renames --src-prefix=a/
+/// --dst-prefix=b/ -U3 --diff-algorithm=myers`), clears external-diff
+/// environment variables in the shared wrapper, and rejects effective
+/// `diff.*` keys (except `diff.<driver>.textconv`, fully disabled by
+/// `--no-textconv`) plus unsafe `core.autocrlf`/`core.eol` configuration
+/// before spawning. Each bounded child (config probes, `ls-tree`, blob reads,
+/// `git diff`) uses `run_git_bounded` with `timeout_ms`; diff lines are
+/// additionally capped by `max_lines`.
+pub fn pinned_file_diff(
+    repo_root: &Path,
+    old_commit: &str,
+    new_commit: &str,
+    path: &str,
+    options: FileDiffOptions,
+) -> Result<FileDiff, DiffError> {
+    options.validate()?;
+    let old_commit = normalize_commit_id(old_commit).ok_or_else(|| {
+        DiffError::History(HistoryError::InvalidCommitId {
+            value: old_commit.to_string(),
+        })
+    })?;
+    let new_commit = normalize_commit_id(new_commit).ok_or_else(|| {
+        DiffError::History(HistoryError::InvalidCommitId {
+            value: new_commit.to_string(),
+        })
+    })?;
+    validate_path(path)?;
+
+    ensure_supported_git_version()?;
+    verify_repo_root(repo_root)?;
+    ensure_not_partial_clone(repo_root)?;
+    ensure_no_diff_configuration(repo_root, options.timeout_ms)?;
+    ensure_no_diff_attributes_override(repo_root, options.timeout_ms)?;
+    let shallow = repository_is_shallow(repo_root)?;
+    verify_commit(repo_root, &old_commit)?;
+    verify_commit(repo_root, &new_commit)?;
+
+    let old_entry = lookup_path_at_commit(repo_root, &old_commit, path, options.timeout_ms)?;
+    let new_entry = lookup_path_at_commit(repo_root, &new_commit, path, options.timeout_ms)?;
+    let (old_mode, old_blob) = match old_entry {
+        PathLookup::Missing => {
+            return match new_entry {
+                PathLookup::Missing => Err(DiffError::UnsupportedChange {
+                    path: path.to_string(),
+                    reason: "path is missing in both snapshots; only same-path text modifications are supported"
+                        .to_string(),
+                }),
+                _ => Err(DiffError::UnsupportedChange {
+                    path: path.to_string(),
+                    reason: "file is added in the new snapshot (missing in old snapshot); additions are not supported"
+                        .to_string(),
+                }),
+            };
+        }
+        PathLookup::NonRegular { mode, kind } => {
+            return Err(DiffError::UnsupportedChange {
+                path: path.to_string(),
+                reason: format!(
+                    "old snapshot path is not a regular file blob (kind={kind}, mode={mode})"
+                ),
+            });
+        }
+        PathLookup::RegularBlob { mode, oid } => (mode, oid),
+    };
+    let (new_mode, new_blob) = match new_entry {
+        PathLookup::Missing => {
+            return Err(DiffError::UnsupportedChange {
+                path: path.to_string(),
+                reason: "file is deleted in the new snapshot (missing in new snapshot); deletions are not supported"
+                    .to_string(),
+            });
+        }
+        PathLookup::NonRegular { mode, kind } => {
+            return Err(DiffError::UnsupportedChange {
+                path: path.to_string(),
+                reason: format!(
+                    "new snapshot path is not a regular file blob (kind={kind}, mode={mode})"
+                ),
+            });
+        }
+        PathLookup::RegularBlob { mode, oid } => (mode, oid),
+    };
+    if old_mode != new_mode {
+        return Err(DiffError::UnsupportedChange {
+            path: path.to_string(),
+            reason: format!(
+                "file mode changed ({old_mode} -> {new_mode}); permission-only or mode changes are not supported"
+            ),
+        });
+    }
+
+    validate_text_blob(
+        repo_root,
+        &old_commit,
+        path,
+        "old",
+        &old_blob,
+        options.timeout_ms,
+    )?;
+    validate_text_blob(
+        repo_root,
+        &new_commit,
+        path,
+        "new",
+        &new_blob,
+        options.timeout_ms,
+    )?;
+
+    let same_blob = old_blob.eq_ignore_ascii_case(&new_blob);
+    if same_blob {
+        let mut incomplete_reasons = Vec::new();
+        if shallow {
+            incomplete_reasons.push(DiffIncompleteReason::ShallowRepository);
+        }
+        let complete = incomplete_reasons.is_empty();
+        return Ok(FileDiff {
+            old_commit,
+            new_commit,
+            path: path.to_string(),
+            old_blob,
+            new_blob,
+            same_blob: true,
+            context_lines: DIFF_CONTEXT_LINES,
+            max_output_bytes: options.max_output_bytes,
+            max_lines: options.max_lines,
+            timeout_ms: options.timeout_ms,
+            hunks: Vec::new(),
+            output_bytes: 0,
+            line_count: 0,
+            complete,
+            truncated: false,
+            shallow,
+            diff_note: DIFF_SEMANTICS_NOTE,
+            incomplete_reasons,
+        });
+    }
+
+    let args = vec![
+        "diff".to_string(),
+        "--no-ext-diff".to_string(),
+        "--no-textconv".to_string(),
+        "--no-color".to_string(),
+        "--no-renames".to_string(),
+        "--src-prefix=a/".to_string(),
+        "--dst-prefix=b/".to_string(),
+        "-U3".to_string(),
+        "--diff-algorithm=myers".to_string(),
+        old_commit.clone(),
+        new_commit.clone(),
+        "--".to_string(),
+        path.to_string(),
+    ];
+    let output = run_git_bounded_with_attr_source(
+        repo_root,
+        "diff",
+        &args,
+        options.max_output_bytes,
+        options.timeout_ms,
+        &new_commit,
+    )
+    .map_err(DiffError::History)?;
+    let stdout_truncated = output.stdout_truncated;
+    let timed_out = output.timed_out;
+    let allow_partial = stdout_truncated || timed_out;
+    if !allow_partial && !output.success {
+        return Err(diff_git_failure(
+            &old_commit,
+            &new_commit,
+            &output.stderr,
+            output.exit_code,
+        ));
+    }
+    let (hunks, line_count, line_limit_reached) =
+        parse_git_diff_output(&output.stdout, allow_partial, options.max_lines, path)?;
+    let mut incomplete_reasons = Vec::new();
+    if stdout_truncated {
+        incomplete_reasons.push(DiffIncompleteReason::OutputByteLimitReached);
+    }
+    if line_limit_reached {
+        incomplete_reasons.push(DiffIncompleteReason::LineLimitReached);
+    }
+    if timed_out {
+        incomplete_reasons.push(DiffIncompleteReason::TimeoutReached);
+    }
+    if shallow {
+        incomplete_reasons.push(DiffIncompleteReason::ShallowRepository);
+    }
+    let truncated = stdout_truncated || line_limit_reached || timed_out;
+    let complete = incomplete_reasons.is_empty();
+    Ok(FileDiff {
+        old_commit,
+        new_commit,
+        path: path.to_string(),
+        old_blob,
+        new_blob,
+        same_blob: false,
+        context_lines: DIFF_CONTEXT_LINES,
+        max_output_bytes: options.max_output_bytes,
+        max_lines: options.max_lines,
+        timeout_ms: options.timeout_ms,
+        hunks,
+        output_bytes: output.stdout.len(),
+        line_count,
+        complete,
+        truncated,
+        shallow,
+        diff_note: DIFF_SEMANTICS_NOTE,
+        incomplete_reasons,
+    })
+}
+
+/// Same-repository pinned text diff from two clean single-repository snapshot
+/// manifests. Both manifests must carry clean git `source_revision.commit`
+/// records and recorded `root` paths that canonicalize to the same authorized
+/// `repo_root` (and must not carry a multi-repository `workspace_repositories`
+/// block); any identity mismatch is rejected typed with
+/// `RepositoryIdentityMismatch` before diffing, and both commits must resolve
+/// to commit objects in that authorized repository.
+pub fn pinned_file_diff_for_snapshots(
+    repo_root: &Path,
+    old_manifest: &Value,
+    new_manifest: &Value,
+    path: &str,
+    options: FileDiffOptions,
+) -> Result<FileDiff, DiffError> {
+    options.validate()?;
+    validate_path(path)?;
+    let old_commit = recorded_commit_from_snapshot(old_manifest)?;
+    let new_commit = recorded_commit_from_snapshot(new_manifest)?;
+    let old_commit = normalize_commit_id(&old_commit).ok_or(DiffError::History(
+        HistoryError::InvalidCommitId { value: old_commit },
+    ))?;
+    let new_commit = normalize_commit_id(&new_commit).ok_or(DiffError::History(
+        HistoryError::InvalidCommitId { value: new_commit },
+    ))?;
+    verify_snapshot_repository_identity(repo_root, old_manifest, new_manifest)?;
+    pinned_file_diff(repo_root, &old_commit, &new_commit, path, options)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1928,19 +3228,42 @@ mod tests {
 
     #[test]
     fn read_only_config_shapes_and_git_version_are_enforced() {
+        let diff_old = "a".repeat(40);
+        let diff_new = "b".repeat(40);
+        let allowed_diff = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U3",
+            "--diff-algorithm=myers",
+            diff_old.as_str(),
+            diff_new.as_str(),
+            "--",
+            "src/中文 空格 file.c",
+        ];
         for allowed in [
             vec!["config", "--get", "extensions.partialClone"],
+            vec!["config", "--get", "core.autocrlf"],
+            vec!["config", "--get", "core.eol"],
+            vec!["config", "--get", "core.attributesFile"],
             vec!["config", "--get-all", "remote.origin.promisor"],
             vec!["config", "--get-regexp", PROMISOR_CONFIG_PATTERN],
             vec!["config", "--get-regexp", BLAME_CONFIG_PATTERN],
+            vec!["config", "--get-regexp", DIFF_CONFIG_PATTERN],
             vec![
                 "config",
                 "--type=bool",
                 "--get-regexp",
                 PROMISOR_CONFIG_PATTERN,
             ],
+            vec!["config", "--type=bool", "--get", "core.autocrlf"],
             vec!["rev-parse", "--show-toplevel"],
             vec!["ls-tree", "-z", "HEAD", "--", "a.c"],
+            allowed_diff.clone(),
         ] {
             assert!(
                 validate_read_only_git_args(&git_args(&allowed)).is_ok(),
@@ -1965,6 +3288,9 @@ mod tests {
             vec!["config", "--get", "extensions.partialClone", "extra"],
             vec!["config", "--get-regexp", "^.*$"],
             vec!["config", "--get-regexp", "^blame\\..*"],
+            vec!["config", "--get-regexp", "^diff\\..*"],
+            vec!["config", "--get-regexp", "^.*$"],
+            vec!["config", "--get", "diff.external"],
             vec!["config", "--get", "blame.ignoreRevsFile=evil"],
             vec!["config", "--type=bool", "--get", PROMISOR_CONFIG_PATTERN],
             vec!["config", "--type=bool", "--get-regexp", "^.*$"],
@@ -1981,6 +3307,64 @@ mod tests {
             assert!(
                 validate_read_only_git_args(&git_args(&rejected)).is_err(),
                 "expected rejected: {rejected:?}"
+            );
+        }
+
+        // Diff shape is exact: only the fixed flags, two full commit ids, `--`
+        // and one normalized literal repo-relative path are accepted.
+        assert!(validate_read_only_git_args(&git_args(&allowed_diff)).is_ok());
+        let mut rejected_diff_shapes: Vec<Vec<String>> = Vec::new();
+        let replace = |index: usize, value: &str| {
+            let mut args = allowed_diff.clone();
+            args[index] = value;
+            git_args(&args)
+        };
+        rejected_diff_shapes.push(replace(1, "--ext-diff"));
+        rejected_diff_shapes.push(replace(2, "--textconv"));
+        rejected_diff_shapes.push(replace(3, "--color=always"));
+        rejected_diff_shapes.push(replace(4, "-M"));
+        rejected_diff_shapes.push(replace(4, "-C"));
+        rejected_diff_shapes.push(replace(4, "--find-renames"));
+        rejected_diff_shapes.push(replace(5, "--src-prefix=x/"));
+        rejected_diff_shapes.push(replace(6, "--dst-prefix=y/"));
+        rejected_diff_shapes.push(replace(7, "-U2"));
+        rejected_diff_shapes.push(replace(7, "-U0"));
+        rejected_diff_shapes.push(replace(8, "--diff-algorithm=histogram"));
+        rejected_diff_shapes.push(replace(8, "--diff-algorithm=patience"));
+        rejected_diff_shapes.push(replace(9, "HEAD"));
+        rejected_diff_shapes.push(replace(9, "HEAD~1"));
+        rejected_diff_shapes.push(replace(9, "deadbeef"));
+        rejected_diff_shapes.push(replace(10, "HEAD"));
+        rejected_diff_shapes.push(replace(10, "deadbeef"));
+        rejected_diff_shapes.push(replace(11, "-----"));
+        rejected_diff_shapes.push(replace(12, "/abs.c"));
+        rejected_diff_shapes.push(replace(12, "../escape.c"));
+        rejected_diff_shapes.push(replace(12, "a\\b.c"));
+        // Extra/missing args, including forbidden output/no-index/no-mnemonic flags.
+        for extra in [
+            "--no-mnemonic-prefix",
+            "--no-index",
+            "--output=evil.patch",
+            "--find-renames",
+            "-M",
+            "-C",
+        ] {
+            let mut args = allowed_diff.clone();
+            args.insert(1, extra);
+            rejected_diff_shapes.push(git_args(&args));
+        }
+        for index in [0usize, 1, 2, 4, 7, 8, 9, 10, 11, 12] {
+            let mut args = allowed_diff.clone();
+            args.remove(index);
+            rejected_diff_shapes.push(git_args(&args));
+        }
+        let mut with_second_path = allowed_diff.clone();
+        with_second_path.push("second-path.c");
+        rejected_diff_shapes.push(git_args(&with_second_path));
+        for rejected in rejected_diff_shapes {
+            assert!(
+                validate_read_only_git_args(&rejected).is_err(),
+                "expected rejected diff args: {rejected:?}"
             );
         }
 
@@ -2013,6 +3397,19 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(envs.contains(&("GIT_NO_LAZY_FETCH".to_string(), Some("1".to_string()))));
         assert!(envs.contains(&("GIT_OPTIONAL_LOCKS".to_string(), Some("0".to_string()))));
+        for removed in [
+            "GIT_CONFIG",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_DIFF_OPTS",
+            "GIT_ATTR_SOURCE",
+        ] {
+            assert!(
+                envs.iter()
+                    .any(|(key, value)| key.as_str() == removed && value.is_none()),
+                "shared wrapper must env_remove {removed}"
+            );
+        }
+        assert!(envs.contains(&("GIT_ATTR_NOSYSTEM".to_string(), Some("1".to_string()))));
 
         assert_eq!(parse_git_version("git version 2.45.0"), Some((2, 45)));
         assert_eq!(
@@ -2304,5 +3701,332 @@ mod tests {
             Some(3)
         );
         assert_eq!(parse_git_blame_total_lines("fatal: unrelated"), None);
+    }
+
+    #[test]
+    fn diff_options_parser_and_textconv_config_classification_are_strict() {
+        assert!(FileDiffOptions::default().validate().is_ok());
+        for (options, expected) in [
+            (
+                FileDiffOptions {
+                    max_output_bytes: 0,
+                    ..Default::default()
+                },
+                "max_output_bytes",
+            ),
+            (
+                FileDiffOptions {
+                    max_output_bytes: MAX_DIFF_MAX_OUTPUT_BYTES + 1,
+                    ..Default::default()
+                },
+                "max_output_bytes",
+            ),
+            (
+                FileDiffOptions {
+                    max_lines: 0,
+                    ..Default::default()
+                },
+                "max_lines",
+            ),
+            (
+                FileDiffOptions {
+                    max_lines: MAX_DIFF_MAX_LINES + 1,
+                    ..Default::default()
+                },
+                "max_lines",
+            ),
+            (
+                FileDiffOptions {
+                    timeout_ms: 0,
+                    ..Default::default()
+                },
+                "timeout",
+            ),
+            (
+                FileDiffOptions {
+                    timeout_ms: MAX_DIFF_TIMEOUT_MS + 1,
+                    ..Default::default()
+                },
+                "timeout",
+            ),
+        ] {
+            let error = options.validate().unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "unexpected diff option error {error:?}"
+            );
+        }
+
+        for key in [
+            "diff.astextplain.textconv",
+            "diff.custom.textconv",
+            "Diff.Custom.TextConv",
+        ] {
+            assert!(
+                diff_config_key_is_disabled_by_no_textconv(key),
+                "expected textconv key allowed: {key}"
+            );
+        }
+        for key in [
+            "diff.context",
+            "diff.external",
+            "diff.custom.command",
+            "diff.custom.cachetextconv",
+            "diff.textconv",
+            "diff..textconv",
+            "diff.x.textconv.extra",
+            "core.autocrlf",
+        ] {
+            assert!(
+                !diff_config_key_is_disabled_by_no_textconv(key),
+                "expected key rejected: {key}"
+            );
+        }
+
+        let sample = "diff --git a/a.c b/a.c\nindex 1111111..2222222 100644\n--- a/a.c\n+++ b/a.c\n@@ -1,4 +1,4 @@\n one\n-two\n+two changed\n three\n four\n@@ -10,2 +10,3 @@ heading\n ten\n-ten old\n+ten new\n+extra\n";
+        let (hunks, line_count, line_limit) =
+            parse_git_diff_output(sample.as_bytes(), false, 100, "a.c").unwrap();
+        assert_eq!(line_count, 9);
+        assert!(!line_limit);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(
+            (
+                hunks[0].old_start,
+                hunks[0].old_lines,
+                hunks[0].new_start,
+                hunks[0].new_lines
+            ),
+            (1, 4, 1, 4)
+        );
+        assert_eq!(hunks[0].header, "@@ -1,4 +1,4 @@");
+        assert_eq!(
+            hunks[0].lines,
+            vec![
+                FileDiffLine {
+                    kind: FileDiffLineKind::Context,
+                    old_line: Some(1),
+                    new_line: Some(1),
+                    text: "one".to_string(),
+                },
+                FileDiffLine {
+                    kind: FileDiffLineKind::Deletion,
+                    old_line: Some(2),
+                    new_line: None,
+                    text: "two".to_string(),
+                },
+                FileDiffLine {
+                    kind: FileDiffLineKind::Addition,
+                    old_line: None,
+                    new_line: Some(2),
+                    text: "two changed".to_string(),
+                },
+                FileDiffLine {
+                    kind: FileDiffLineKind::Context,
+                    old_line: Some(3),
+                    new_line: Some(3),
+                    text: "three".to_string(),
+                },
+                FileDiffLine {
+                    kind: FileDiffLineKind::Context,
+                    old_line: Some(4),
+                    new_line: Some(4),
+                    text: "four".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            (
+                hunks[1].old_start,
+                hunks[1].old_lines,
+                hunks[1].new_start,
+                hunks[1].new_lines
+            ),
+            (10, 2, 10, 3)
+        );
+        assert_eq!(hunks[1].header, "@@ -10,2 +10,3 @@ heading");
+        assert_eq!(
+            hunks[1].lines,
+            vec![
+                FileDiffLine {
+                    kind: FileDiffLineKind::Context,
+                    old_line: Some(10),
+                    new_line: Some(10),
+                    text: "ten".to_string(),
+                },
+                FileDiffLine {
+                    kind: FileDiffLineKind::Deletion,
+                    old_line: Some(11),
+                    new_line: None,
+                    text: "ten old".to_string(),
+                },
+                FileDiffLine {
+                    kind: FileDiffLineKind::Addition,
+                    old_line: None,
+                    new_line: Some(11),
+                    text: "ten new".to_string(),
+                },
+                FileDiffLine {
+                    kind: FileDiffLineKind::Addition,
+                    old_line: None,
+                    new_line: Some(12),
+                    text: "extra".to_string(),
+                },
+            ]
+        );
+
+        // Zero-line ranges for empty -> non-empty and non-empty -> empty.
+        let add_empty =
+            parse_git_diff_output(b"@@ -0,0 +1,2 @@\n+one\n+two\n", false, 100, "e.txt").unwrap();
+        assert_eq!(add_empty.0.len(), 1);
+        assert_eq!(
+            (
+                add_empty.0[0].old_start,
+                add_empty.0[0].old_lines,
+                add_empty.0[0].new_start,
+                add_empty.0[0].new_lines
+            ),
+            (0, 0, 1, 2)
+        );
+        assert_eq!(add_empty.0[0].lines[0].old_line, None);
+        assert_eq!(add_empty.0[0].lines[0].new_line, Some(1));
+        let del_empty =
+            parse_git_diff_output(b"@@ -1,2 +0,0 @@\n-one\n-two\n", false, 100, "e.txt").unwrap();
+        assert_eq!(del_empty.0.len(), 1);
+        assert_eq!(
+            (
+                del_empty.0[0].old_start,
+                del_empty.0[0].old_lines,
+                del_empty.0[0].new_start,
+                del_empty.0[0].new_lines
+            ),
+            (1, 2, 0, 0)
+        );
+        assert_eq!(del_empty.0[0].lines[1].old_line, Some(2));
+        assert_eq!(del_empty.0[0].lines[1].new_line, None);
+
+        // No-newline markers are preserved in order without consuming lines.
+        let no_newline = "diff --git a/n.txt b/n.txt\nindex 1..2 100644\n--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,2 @@\n one\n-two\n\\ No newline at end of file\n+two changed\n\\ No newline at end of file\n";
+        let (hunks, line_count, _) =
+            parse_git_diff_output(no_newline.as_bytes(), false, 100, "n.txt").unwrap();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(line_count, 5);
+        assert_eq!(
+            hunks[0]
+                .lines
+                .iter()
+                .map(|line| line.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                FileDiffLineKind::Context,
+                FileDiffLineKind::Deletion,
+                FileDiffLineKind::NoNewline,
+                FileDiffLineKind::Addition,
+                FileDiffLineKind::NoNewline,
+            ]
+        );
+        assert!(hunks[0]
+            .lines
+            .iter()
+            .filter(|line| line.kind == FileDiffLineKind::NoNewline)
+            .all(|line| {
+                line.text == "No newline at end of file"
+                    && line.old_line.is_none()
+                    && line.new_line.is_none()
+            }));
+
+        // Line limits keep only complete hunks and never fabricate a partial tail.
+        let (capped, count, reached) =
+            parse_git_diff_output(sample.as_bytes(), false, 5, "a.c").unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(count, 5);
+        assert!(reached);
+        let (exact, count, reached) =
+            parse_git_diff_output(sample.as_bytes(), false, 9, "a.c").unwrap();
+        assert_eq!(exact.len(), 2);
+        assert_eq!(count, 9);
+        assert!(!reached);
+        let (too_small, count, reached) =
+            parse_git_diff_output(sample.as_bytes(), false, 4, "a.c").unwrap();
+        assert!(too_small.is_empty());
+        assert_eq!(count, 0);
+        assert!(reached);
+
+        // Partial parse drops an unterminated tail line / incomplete final hunk.
+        let unterminated = "@@ -1,2 +1,2 @@\n one\n-two\n+two changed";
+        assert!(matches!(
+            parse_git_diff_output(unterminated.as_bytes(), false, 100, "a.c"),
+            Err(DiffError::MalformedOutput { .. })
+        ));
+        let (hunks, count, reached) =
+            parse_git_diff_output(unterminated.as_bytes(), true, 100, "a.c").unwrap();
+        assert!(hunks.is_empty());
+        assert_eq!(count, 0);
+        assert!(!reached);
+        let incomplete_second_hunk = "@@ -1,1 +1,1 @@\n-a\n+b\n@@ -5,2 +5,2 @@\n x\n";
+        assert!(matches!(
+            parse_git_diff_output(incomplete_second_hunk.as_bytes(), false, 100, "a.c"),
+            Err(DiffError::MalformedOutput { .. })
+        ));
+        let (hunks, count, _) =
+            parse_git_diff_output(incomplete_second_hunk.as_bytes(), true, 100, "a.c").unwrap();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(count, 2);
+        let only_headers = "diff --git a/a.c b/a.c\nindex 1..2 100644\n";
+        assert!(matches!(
+            parse_git_diff_output(only_headers.as_bytes(), false, 100, "a.c"),
+            Err(DiffError::MalformedOutput { .. })
+        ));
+        let (hunks, count, reached) =
+            parse_git_diff_output(only_headers.as_bytes(), true, 100, "a.c").unwrap();
+        assert!(hunks.is_empty());
+        assert_eq!(count, 0);
+        assert!(!reached);
+
+        // Binary/mode/rename markers are explicit UnsupportedChange errors.
+        for (raw, needle) in [
+            (
+                "diff --git a/a.bin b/a.bin\nBinary files a/a.bin and b/a.bin differ\n",
+                "binary",
+            ),
+            (
+                "diff --git a/a.c b/a.c\nold mode 100644\nnew mode 100755\n",
+                "mode/rename",
+            ),
+            (
+                "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\n",
+                "mode/rename",
+            ),
+        ] {
+            match parse_git_diff_output(raw.as_bytes(), false, 100, "a.c").unwrap_err() {
+                DiffError::UnsupportedChange { reason, .. } => {
+                    assert!(
+                        reason.contains(needle),
+                        "expected {needle:?} in reason {reason:?}"
+                    );
+                }
+                other => panic!("expected UnsupportedChange for {raw:?}, got {other:?}"),
+            }
+        }
+
+        // Malformed headers, counts, blank hunk lines and unexpected lines fail closed.
+        for raw in [
+            "@@ -x,2 +1,2 @@\n",
+            "@@ -0,2 +1,2 @@\n one\n",
+            "@@ -1,2 +1,2 @@\n\n",
+            "@@ -1,1 +1,1 @@\n?bad\n",
+            "unexpected headerless line\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_git_diff_output(raw.as_bytes(), false, 100, "a.c"),
+                    Err(DiffError::MalformedOutput { .. })
+                ),
+                "expected MalformedOutput for {raw:?}"
+            );
+        }
+        assert!(matches!(
+            parse_git_diff_output(b"@@ -1,2 +1,2 @@\n one\n", false, 100, "a.c"),
+            Err(DiffError::MalformedOutput { .. })
+        ));
     }
 }

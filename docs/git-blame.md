@@ -2,8 +2,9 @@
 
 本契约覆盖 `xref-index::history` 的 library 层固定快照 blame 接口；最小 HTTP
 adapter `GET /api/v1/file/blame`（#78）见 `docs/api-v1.md` §4.3，它只做薄桥接，
-不重写本库。不做 Web、MCP、diff、发布或 history 分页；不提供源码全文、
-commit message 或 UI。
+不重写本库。同仓单文件只读文本 diff 库接口（#80）是同一模块内的独立契约，见
+`docs/git-diff.md`。本 blame 契约不做 Web、MCP、diff、发布或 history 分页；
+不提供源码全文、commit message 或 UI。
 
 ## API
 

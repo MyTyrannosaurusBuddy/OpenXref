@@ -2,10 +2,11 @@
 
 本文件覆盖库内只读 Git history adapter（`crates/xref-index/src/history.rs`，#45）
 与固定提交单文件历史的只读 HTTP 入口（`GET /api/v1/file/history`，#70，见
-`docs/api-v1.md` 第 4.2 节）。固定快照的行范围只读 blame 库接口（#77）是同一
-模块内的独立契约，见 `docs/git-blame.md`；history 本身不提供 diff、UI、rename
-follow、跨项目历史、CLI/MCP 专用命令、自动 fetch 或历史索引，也不改核心
-workspace/refs/搜索逻辑。
+`docs/api-v1.md` 第 4.2 节）。固定快照的行范围只读 blame 库接口（#77）与同仓
+单文件只读文本 diff 库接口（#80）是同一模块内的独立契约，分别见
+`docs/git-blame.md`、`docs/git-diff.md`；history 入口本身不返回 diff 内容，
+也不提供 UI、rename follow、跨项目历史、CLI/MCP 专用命令、自动 fetch 或
+历史索引，也不改核心 workspace/refs/搜索逻辑。
 
 ## API
 
@@ -42,8 +43,11 @@ let history = recent_file_history(
 adapter 只调用 Git plumbing：`rev-parse --show-toplevel`、
 `rev-parse --is-shallow-repository`、`cat-file -t/commit`、`ls-tree -z`、
 `rev-list`、`diff-tree`，以及严格受限的只读 `config` 查询（仅允许
-`--get`/`--get-all` 单个 key、固定 `--get-regexp '^remote\..*\.promisor$'`，
-或 `--type=bool --get-regexp '^remote\..*\.promisor$'`；
+`--get`/`--get-all` 白名单 key（`extensions.partialClone`、
+`core.autocrlf`、`core.eol`、`core.attributesFile`、`remote.<name>.promisor`）、
+固定 `--get-regexp '^remote\..*\.promisor$'` / `'^blame\.'` / `'^diff\.'`、
+`--type=bool --get core.autocrlf`，或
+`--type=bool --get-regexp '^remote\..*\.promisor$'`；
 `--add`/`--unset`/`--file`/`--global`/赋值等写入或其它形状在 spawn 前拒绝）；
 不会调用 `log`/`status`/`fetch`/`checkout`/任何写命令。每条命令都强制：
 
@@ -138,7 +142,8 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
 - 库内文件历史 + #70 最小只读 HTTP 入口；不证明 Git 对象签名/可信历史，
   不跟随 replace refs（`GIT_NO_REPLACE_OBJECTS=1`），本 history 接口不提供
   blame/diff 内容、跨仓或 UI 入口（固定快照 blame 库见 `docs/git-blame.md`，
-  HTTP adapter 见 `docs/api-v1.md` §4.3）。HTTP 入口（`GET /api/v1/file/history`，必填显式
+  固定快照单文件 diff 库见 `docs/git-diff.md`，HTTP blame adapter 见
+  `docs/api-v1.md` §4.3）。HTTP 入口（`GET /api/v1/file/history`，必填显式
   `snapshot_id` + `path`，可选 `limit`/`max_commits_scanned`/
   `max_output_bytes`）只读绑定服务端启动时固定的授权本地仓 root（或程序化
   构造未传 root 时回退到 immutable manifest 的 `root`）；请求不能选择仓库
