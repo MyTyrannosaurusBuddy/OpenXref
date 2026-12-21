@@ -46,7 +46,7 @@ use xref_index::search::{
 use xref_index::store::{
     FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
 };
-use xref_search::{parse_query, parse_query_ast, CompiledQueryAst, EvalError};
+use xref_search::{parse_query, parse_query_ast, CompiledQueryAst, EvalError, QueryAst};
 
 /// Current-semantics confidence. Import-time `exact` is audit evidence, not
 /// proof that the current snapshot has the same macros/generated inputs or
@@ -1135,10 +1135,151 @@ fn v1_search_in_with_deadline(
     )?))
 }
 
+/// Default/maximum AST page item count (a hit or an empty-hit matched file is
+/// one item). Mirrors the legacy 500-hit per-file cap so a single >500-hit
+/// file can span pages while a page stays bounded.
+const AST_PAGE_LIMIT_DEFAULT: usize = 500;
+const AST_PAGE_LIMIT_MAX: usize = 500;
+const AST_CURSOR_VERSION: u32 = 1;
+const AST_CURSOR_MAX_ENCODED_BYTES: usize = 32 * 1024;
+const AST_PLAN_MODE_EXACT: &str = "exact_candidates";
+const AST_PLAN_MODE_FULL: &str = "full_scan";
+const AST_PLAN_MODE_DEGRADED: &str = "full_scan_degraded";
+
 #[derive(Deserialize)]
 struct V1SearchAst {
     q: String,
     snapshot_id: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AstCursor {
+    v: u32,
+    snapshot_id: String,
+    query_digest: String,
+    plan_mode: String,
+    last_item: Option<AstCursorItem>,
+    resume: AstCursorResume,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum AstCursorItem {
+    Hit {
+        path: String,
+        start_byte: usize,
+        end_byte: usize,
+    },
+    File {
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum AstCursorResume {
+    /// Evaluate candidate path `path` (inclusive); when `last_item` is a Hit
+    /// on the same path, hits at or before it are skipped.
+    At { path: String },
+    /// Start strictly after candidate path `path`.
+    After { path: String },
+}
+
+fn ast_hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn ast_hex_decode(raw: &str) -> Option<Vec<u8>> {
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let bytes = raw.as_bytes();
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn encode_ast_cursor(cursor: &AstCursor) -> Option<String> {
+    let bytes = serde_json::to_vec(cursor).ok()?;
+    Some(ast_hex_encode(&bytes))
+}
+
+fn encode_ast_cursor_required(cursor: &AstCursor) -> Result<String, ApiError> {
+    encode_ast_cursor(cursor)
+        .ok_or_else(|| ApiError::internal("failed to encode AST search cursor".into()))
+}
+
+fn decode_ast_cursor(raw: &str) -> Result<AstCursor, ApiError> {
+    if raw.is_empty() || raw.len() > AST_CURSOR_MAX_ENCODED_BYTES || !raw.len().is_multiple_of(2) {
+        return Err(ApiError::invalid_cursor(
+            "cursor is empty, too long, or not hex-encoded".into(),
+        ));
+    }
+    let Some(bytes) = ast_hex_decode(raw) else {
+        return Err(ApiError::invalid_cursor(
+            "cursor is not valid lowercase/uppercase hex".into(),
+        ));
+    };
+    let cursor: AstCursor = serde_json::from_slice(&bytes)
+        .map_err(|error| ApiError::invalid_cursor(format!("cursor is malformed: {error}")))?;
+    if cursor.v != AST_CURSOR_VERSION {
+        return Err(ApiError::unsupported_cursor_version(format!(
+            "cursor version {} is not supported (expected {})",
+            cursor.v, AST_CURSOR_VERSION
+        )));
+    }
+    let digest_valid = cursor.query_digest.len() == 64
+        && cursor
+            .query_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit());
+    let mode_valid = matches!(
+        cursor.plan_mode.as_str(),
+        AST_PLAN_MODE_EXACT | AST_PLAN_MODE_FULL | AST_PLAN_MODE_DEGRADED
+    );
+    let resume_valid = match &cursor.resume {
+        AstCursorResume::At { path } | AstCursorResume::After { path } => !path.is_empty(),
+    };
+    let item_valid = match &cursor.last_item {
+        None => true,
+        Some(AstCursorItem::Hit { path, .. } | AstCursorItem::File { path }) => !path.is_empty(),
+    };
+    if cursor.snapshot_id.is_empty() || !digest_valid || !mode_valid || !resume_valid || !item_valid
+    {
+        return Err(ApiError::invalid_cursor(
+            "cursor has missing or invalid fields".into(),
+        ));
+    }
+    Ok(cursor)
+}
+
+fn ast_query_digest(ast: &QueryAst) -> Result<String, ApiError> {
+    let canonical = serde_json::to_vec(ast)
+        .map_err(|error| ApiError::internal(format!("failed to serialize query AST: {error}")))?;
+    Ok(blake3::hash(&canonical).to_hex().to_string())
+}
+
+fn ast_plan_mode(plan_files_present: bool, budget_hit: bool) -> &'static str {
+    if plan_files_present {
+        AST_PLAN_MODE_EXACT
+    } else if budget_hit {
+        AST_PLAN_MODE_DEGRADED
+    } else {
+        AST_PLAN_MODE_FULL
+    }
 }
 
 async fn v1_search_ast(
@@ -1205,41 +1346,218 @@ fn ast_check_deadline(
     Ok(())
 }
 
-fn evaluate_ast_meta(
+struct AstFileEmission {
+    emitted: usize,
+    has_more_in_file: bool,
+}
+
+fn emit_ast_meta(
     searcher: &Searcher,
     compiled: &CompiledQueryAst,
     meta: &FileMeta,
+    filter_after: Option<(usize, usize)>,
+    remaining_limit: usize,
     matched_files: &mut Vec<Value>,
-) -> Result<(), ApiError> {
+    last_item: &mut Option<AstCursorItem>,
+) -> Result<AstFileEmission, ApiError> {
     let bytes = searcher.read_file_meta(meta)?;
     let text = String::from_utf8_lossy(&bytes);
-    if let Some(hits) = compiled
+    let Some(hits) = compiled
         .evaluate_file(&meta.path, &text)
         .map_err(ast_eval_api_error)?
-    {
-        let hits: Vec<Value> = hits
-            .into_iter()
-            .map(|hit| {
-                let (sl, sc) = byte_to_utf16_position(&text, hit.start_byte);
-                let (el, ec) = byte_to_utf16_position(&text, hit.end_byte);
-                json!({
-                    "start_byte": hit.start_byte,
-                    "end_byte": hit.end_byte,
-                    "start_line": sl,
-                    "start_character": sc,
-                    "end_line": el,
-                    "end_character": ec,
-                })
-            })
-            .collect();
+    else {
+        return Ok(AstFileEmission {
+            emitted: 0,
+            has_more_in_file: false,
+        });
+    };
+    if hits.is_empty() {
         matched_files.push(json!({
             "path": meta.path,
-            "hits": hits,
+            "hits": [],
         }));
+        *last_item = Some(AstCursorItem::File {
+            path: meta.path.clone(),
+        });
+        return Ok(AstFileEmission {
+            emitted: 1,
+            has_more_in_file: false,
+        });
     }
-    Ok(())
+    let filtered: Vec<_> = hits
+        .into_iter()
+        .filter(|hit| {
+            filter_after.is_none_or(|(start, end)| (hit.start_byte, hit.end_byte) > (start, end))
+        })
+        .collect();
+    if filtered.is_empty() {
+        return Ok(AstFileEmission {
+            emitted: 0,
+            has_more_in_file: false,
+        });
+    }
+    let take = remaining_limit.min(filtered.len());
+    let mut json_hits: Vec<Value> = Vec::with_capacity(take);
+    for hit in &filtered[..take] {
+        let (sl, sc) = byte_to_utf16_position(&text, hit.start_byte);
+        let (el, ec) = byte_to_utf16_position(&text, hit.end_byte);
+        json_hits.push(json!({
+            "start_byte": hit.start_byte,
+            "end_byte": hit.end_byte,
+            "start_line": sl,
+            "start_character": sc,
+            "end_line": el,
+            "end_character": ec,
+        }));
+        *last_item = Some(AstCursorItem::Hit {
+            path: meta.path.clone(),
+            start_byte: hit.start_byte,
+            end_byte: hit.end_byte,
+        });
+    }
+    matched_files.push(json!({
+        "path": meta.path,
+        "hits": json_hits,
+    }));
+    Ok(AstFileEmission {
+        emitted: take,
+        has_more_in_file: filtered.len() > take,
+    })
 }
 
+fn ast_meta_has_match(
+    searcher: &Searcher,
+    compiled: &CompiledQueryAst,
+    meta: &FileMeta,
+) -> Result<bool, ApiError> {
+    let bytes = searcher.read_file_meta(meta)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(compiled
+        .evaluate_file(&meta.path, &text)
+        .map_err(ast_eval_api_error)?
+        .is_some())
+}
+
+fn ast_paths_resume_index(paths: &[String], resume: Option<&AstCursorResume>) -> usize {
+    match resume {
+        None => 0,
+        Some(AstCursorResume::At { path }) => {
+            paths.partition_point(|candidate| candidate.as_str() < path.as_str())
+        }
+        Some(AstCursorResume::After { path }) => {
+            paths.partition_point(|candidate| candidate.as_str() <= path.as_str())
+        }
+    }
+}
+
+fn ast_full_resume_offset(searcher: &Searcher, resume: Option<&AstCursorResume>) -> usize {
+    match resume {
+        None => 0,
+        Some(AstCursorResume::At { path }) => searcher.file_scan_resume_index(path, true),
+        Some(AstCursorResume::After { path }) => searcher.file_scan_resume_index(path, false),
+    }
+}
+
+enum AstLookahead {
+    More { path: String },
+    NoMore,
+    Cap { resume: AstCursorResume },
+}
+
+/// Look one matching item ahead after an exact page limit so `next_cursor` is
+/// non-null only when more results exist (or when the scan cap leaves
+/// unexamined candidates that a cursor can resume). Scanned files count
+/// against the same page cap; deadline expiry is a typed 504.
+#[allow(clippy::too_many_arguments)]
+fn ast_lookahead(
+    searcher: &Searcher,
+    compiled: &CompiledQueryAst,
+    plan_files: Option<&[String]>,
+    start: AstCursorResume,
+    scanned_files: &mut usize,
+    max_scan_files: usize,
+    deadline: Option<Instant>,
+    now: &mut dyn FnMut() -> Instant,
+    candidate_files: usize,
+) -> Result<AstLookahead, ApiError> {
+    match plan_files {
+        Some(paths) => {
+            let mut index = ast_paths_resume_index(paths, Some(&start));
+            let mut last_scanned: Option<String> = None;
+            while index < paths.len() {
+                if *scanned_files >= max_scan_files {
+                    let resume = last_scanned
+                        .map(|path| AstCursorResume::After { path })
+                        .unwrap_or(start.clone());
+                    return Ok(AstLookahead::Cap { resume });
+                }
+                ast_check_deadline(deadline, now, *scanned_files, candidate_files)?;
+                let remaining = max_scan_files - *scanned_files;
+                let take = remaining.min(AST_FILE_METAS_CHUNK);
+                let end = (index + take).min(paths.len());
+                let metas = searcher.store().file_metas_by_paths(&paths[index..end])?;
+                for meta in &metas {
+                    if *scanned_files >= max_scan_files {
+                        let resume = last_scanned
+                            .map(|path| AstCursorResume::After { path })
+                            .unwrap_or(start.clone());
+                        return Ok(AstLookahead::Cap { resume });
+                    }
+                    ast_check_deadline(deadline, now, *scanned_files, candidate_files)?;
+                    *scanned_files += 1;
+                    last_scanned = Some(meta.path.clone());
+                    if ast_meta_has_match(searcher, compiled, meta)? {
+                        return Ok(AstLookahead::More {
+                            path: meta.path.clone(),
+                        });
+                    }
+                }
+                index = end;
+            }
+            Ok(AstLookahead::NoMore)
+        }
+        None => {
+            let total = searcher.file_count();
+            let mut offset = ast_full_resume_offset(searcher, Some(&start));
+            let mut last_scanned: Option<String> = None;
+            while offset < total {
+                if *scanned_files >= max_scan_files {
+                    let resume = last_scanned
+                        .map(|path| AstCursorResume::After { path })
+                        .unwrap_or(start.clone());
+                    return Ok(AstLookahead::Cap { resume });
+                }
+                ast_check_deadline(deadline, now, *scanned_files, candidate_files)?;
+                let remaining = max_scan_files - *scanned_files;
+                let take = remaining.min(AST_FILE_METAS_CHUNK);
+                let page = searcher.file_metas_in_order_page(offset, take);
+                if page.is_empty() {
+                    break;
+                }
+                for meta in &page {
+                    if *scanned_files >= max_scan_files {
+                        let resume = last_scanned
+                            .map(|path| AstCursorResume::After { path })
+                            .unwrap_or(start.clone());
+                        return Ok(AstLookahead::Cap { resume });
+                    }
+                    ast_check_deadline(deadline, now, *scanned_files, candidate_files)?;
+                    *scanned_files += 1;
+                    last_scanned = Some(meta.path.clone());
+                    if ast_meta_has_match(searcher, compiled, meta)? {
+                        return Ok(AstLookahead::More {
+                            path: meta.path.clone(),
+                        });
+                    }
+                }
+                offset += page.len();
+            }
+            Ok(AstLookahead::NoMore)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ast_search_response(
     searcher: &Searcher,
     matched_files: Vec<Value>,
@@ -1248,8 +1566,12 @@ fn ast_search_response(
     full_scan: bool,
     budget_hit: bool,
     scan_cap_hit: bool,
+    next_cursor: Option<String>,
 ) -> Value {
+    let partial = next_cursor.is_some();
+    let exhausted = budget_hit;
     let truncated = budget_hit || scan_cap_hit;
+    let complete = !truncated && !partial;
     let partial_reason = match (budget_hit, scan_cap_hit) {
         (true, true) => Some("candidate_planner_budget_exhausted;ast_scan_file_limit_reached"),
         (true, false) => Some("candidate_planner_budget_exhausted"),
@@ -1259,7 +1581,10 @@ fn ast_search_response(
     json!({
         "snapshot_id": searcher.snapshot_id(),
         "files": matched_files,
-        "complete": !truncated,
+        "next_cursor": next_cursor,
+        "partial": partial,
+        "exhausted": exhausted,
+        "complete": complete,
         "truncated": truncated,
         "partial_reason": partial_reason,
         "candidate_files": candidate_files,
@@ -1272,6 +1597,41 @@ fn ast_search_response(
 /// are fetched only through the unique `files.path_key` index in bounded
 /// batches; the full `files` table is never materialized for candidates.
 const AST_FILE_METAS_CHUNK: usize = 256;
+
+fn build_ast_cursor(
+    snapshot_id: &str,
+    query_digest: &str,
+    plan_mode: &str,
+    last_item: &Option<AstCursorItem>,
+    resume: AstCursorResume,
+) -> Result<String, ApiError> {
+    encode_ast_cursor_required(&AstCursor {
+        v: AST_CURSOR_VERSION,
+        snapshot_id: snapshot_id.to_string(),
+        query_digest: query_digest.to_string(),
+        plan_mode: plan_mode.to_string(),
+        last_item: last_item.clone(),
+        resume,
+    })
+}
+
+fn ast_filter_after(
+    resume_start: Option<&AstCursorResume>,
+    last_item: Option<&AstCursorItem>,
+    meta_path: &str,
+) -> Option<(usize, usize)> {
+    match (resume_start, last_item) {
+        (
+            Some(AstCursorResume::At { path }),
+            Some(AstCursorItem::Hit {
+                path: item_path,
+                start_byte,
+                end_byte,
+            }),
+        ) if path == meta_path && item_path == meta_path => Some((*start_byte, *end_byte)),
+        _ => None,
+    }
+}
 
 fn v1_search_ast_in_with_deadline(
     searcher: &Searcher,
@@ -1294,23 +1654,69 @@ fn v1_search_ast_in_with_clock(
 ) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     ast_check_deadline(deadline, now, 0, 0)?;
+    let limit = p.limit.unwrap_or(AST_PAGE_LIMIT_DEFAULT);
+    if limit == 0 || limit > AST_PAGE_LIMIT_MAX {
+        return Err(ApiError::bad_request(format!(
+            "limit must be between 1 and {AST_PAGE_LIMIT_MAX}"
+        )));
+    }
+    let cursor = match p.cursor.as_deref() {
+        Some(raw) => {
+            let cursor = decode_ast_cursor(raw)?;
+            if cursor.snapshot_id != searcher.snapshot_id() {
+                return Err(ApiError::conflict(format!(
+                    "cursor snapshot {} is not the loaded snapshot {}",
+                    cursor.snapshot_id,
+                    searcher.snapshot_id()
+                )));
+            }
+            Some(cursor)
+        }
+        None => None,
+    };
     let ast = parse_query_ast(&p.q).map_err(|error| {
         ApiError::bad_request(format!("invalid query AST ({}): {error}", error.kind()))
     })?;
     let compiled = CompiledQueryAst::compile(&ast).map_err(ast_eval_api_error)?;
+    let query_digest = ast_query_digest(&ast)?;
+    if let Some(cursor) = &cursor {
+        if cursor.query_digest != query_digest {
+            return Err(ApiError::cursor_query_mismatch(
+                "cursor query fingerprint does not match the requested query".into(),
+            ));
+        }
+    }
     ast_check_deadline(deadline, now, 0, 0)?;
     let plan = searcher
         .plan_query_ast_candidates_with_budget(&ast, budget)
         .map_err(ast_eval_api_error)?;
+    let plan_mode = ast_plan_mode(plan.files.is_some(), plan.budget_hit);
+    if let Some(cursor) = &cursor {
+        if cursor.plan_mode != plan_mode {
+            return Err(ApiError::cursor_plan_mismatch(format!(
+                "cursor plan mode {} does not match current plan mode {}",
+                cursor.plan_mode, plan_mode
+            )));
+        }
+    }
     let candidate_files = plan
         .files
         .as_ref()
         .map(Vec::len)
         .unwrap_or_else(|| searcher.file_count());
     ast_check_deadline(deadline, now, 0, candidate_files)?;
-    let mut scanned_files = 0usize;
+
+    let initial_last_item = cursor.as_ref().and_then(|cursor| cursor.last_item.clone());
+    let resume_start = cursor.as_ref().map(|cursor| cursor.resume.clone());
+    let mut last_item = initial_last_item.clone();
     let mut matched_files: Vec<Value> = Vec::new();
+    let mut scanned_files = 0usize;
+    let mut emitted_items = 0usize;
     let mut scan_cap_hit = false;
+    let mut next_cursor: Option<String> = None;
+    let mut last_scanned_path: Option<String> = None;
+    let mut page_done = false;
+
     match &plan.files {
         Some(paths) => {
             if paths.is_empty() {
@@ -1325,28 +1731,148 @@ fn v1_search_ast_in_with_clock(
                     plan.full_scan,
                     plan.budget_hit,
                     false,
+                    None,
                 )));
             }
-            let mut path_index = 0usize;
-            while path_index < paths.len() {
+            let mut path_index = ast_paths_resume_index(paths, resume_start.as_ref());
+            while path_index < paths.len() && !page_done {
                 if scanned_files >= max_scan_files {
                     scan_cap_hit = true;
+                    let resume = last_scanned_path
+                        .as_ref()
+                        .map(|path| AstCursorResume::After { path: path.clone() })
+                        .or_else(|| resume_start.clone())
+                        .unwrap_or_else(|| AstCursorResume::At {
+                            path: paths[path_index].clone(),
+                        });
+                    next_cursor = Some(build_ast_cursor(
+                        searcher.snapshot_id(),
+                        &query_digest,
+                        plan_mode,
+                        &last_item,
+                        resume,
+                    )?);
                     break;
                 }
                 ast_check_deadline(deadline, now, scanned_files, candidate_files)?;
-                let remaining = max_scan_files - scanned_files;
-                let take = remaining.min(AST_FILE_METAS_CHUNK);
+                let remaining_cap = max_scan_files - scanned_files;
+                let take = remaining_cap.min(AST_FILE_METAS_CHUNK);
                 let end = (path_index + take).min(paths.len());
-                let requested = &paths[path_index..end];
-                let metas = searcher.store().file_metas_by_paths(requested)?;
+                let metas = searcher
+                    .store()
+                    .file_metas_by_paths(&paths[path_index..end])?;
                 for meta in &metas {
+                    if scanned_files >= max_scan_files {
+                        scan_cap_hit = true;
+                        let resume = last_scanned_path
+                            .as_ref()
+                            .map(|path| AstCursorResume::After { path: path.clone() })
+                            .or_else(|| resume_start.clone())
+                            .unwrap_or_else(|| AstCursorResume::At {
+                                path: meta.path.clone(),
+                            });
+                        next_cursor = Some(build_ast_cursor(
+                            searcher.snapshot_id(),
+                            &query_digest,
+                            plan_mode,
+                            &last_item,
+                            resume,
+                        )?);
+                        page_done = true;
+                        break;
+                    }
                     ast_check_deadline(deadline, now, scanned_files, candidate_files)?;
                     scanned_files += 1;
-                    evaluate_ast_meta(searcher, &compiled, meta, &mut matched_files)?;
+                    last_scanned_path = Some(meta.path.clone());
+                    let filter = ast_filter_after(
+                        resume_start.as_ref(),
+                        initial_last_item.as_ref(),
+                        &meta.path,
+                    );
+                    let emission = emit_ast_meta(
+                        searcher,
+                        &compiled,
+                        meta,
+                        filter,
+                        limit - emitted_items,
+                        &mut matched_files,
+                        &mut last_item,
+                    )?;
+                    emitted_items += emission.emitted;
+                    if emission.has_more_in_file {
+                        let resume = AstCursorResume::At {
+                            path: meta.path.clone(),
+                        };
+                        next_cursor = Some(build_ast_cursor(
+                            searcher.snapshot_id(),
+                            &query_digest,
+                            plan_mode,
+                            &last_item,
+                            resume,
+                        )?);
+                        page_done = true;
+                        break;
+                    }
+                    if emitted_items >= limit {
+                        let look = ast_lookahead(
+                            searcher,
+                            &compiled,
+                            Some(paths),
+                            AstCursorResume::After {
+                                path: meta.path.clone(),
+                            },
+                            &mut scanned_files,
+                            max_scan_files,
+                            deadline,
+                            now,
+                            candidate_files,
+                        )?;
+                        match look {
+                            AstLookahead::More { path } => {
+                                next_cursor = Some(build_ast_cursor(
+                                    searcher.snapshot_id(),
+                                    &query_digest,
+                                    plan_mode,
+                                    &last_item,
+                                    AstCursorResume::At { path },
+                                )?);
+                            }
+                            AstLookahead::Cap { resume } => {
+                                scan_cap_hit = true;
+                                next_cursor = Some(build_ast_cursor(
+                                    searcher.snapshot_id(),
+                                    &query_digest,
+                                    plan_mode,
+                                    &last_item,
+                                    resume,
+                                )?);
+                            }
+                            AstLookahead::NoMore => {}
+                        }
+                        page_done = true;
+                        break;
+                    }
+                }
+                if page_done {
+                    break;
                 }
                 path_index = end;
                 if path_index < paths.len() && scanned_files >= max_scan_files {
                     scan_cap_hit = true;
+                    let resume = last_scanned_path
+                        .as_ref()
+                        .map(|path| AstCursorResume::After { path: path.clone() })
+                        .or_else(|| resume_start.clone())
+                        .unwrap_or_else(|| AstCursorResume::At {
+                            path: paths[path_index].clone(),
+                        });
+                    next_cursor = Some(build_ast_cursor(
+                        searcher.snapshot_id(),
+                        &query_digest,
+                        plan_mode,
+                        &last_item,
+                        resume,
+                    )?);
                     break;
                 }
             }
@@ -1357,10 +1883,30 @@ fn v1_search_ast_in_with_clock(
             // deterministic (path, id) order: bounded pages, no full-table SQL
             // query, and no per-request full sort.
             let total = searcher.file_count();
-            let mut offset = 0usize;
-            while offset < total {
+            let mut offset = ast_full_resume_offset(searcher, resume_start.as_ref());
+            while offset < total && !page_done {
                 if scanned_files >= max_scan_files {
                     scan_cap_hit = true;
+                    let fallback = match &resume_start {
+                        Some(resume) => resume.clone(),
+                        None => match searcher.file_metas_in_order_page(offset, 1).first() {
+                            Some(meta) => AstCursorResume::At {
+                                path: meta.path.clone(),
+                            },
+                            None => break,
+                        },
+                    };
+                    let resume = last_scanned_path
+                        .as_ref()
+                        .map(|path| AstCursorResume::After { path: path.clone() })
+                        .unwrap_or(fallback);
+                    next_cursor = Some(build_ast_cursor(
+                        searcher.snapshot_id(),
+                        &query_digest,
+                        plan_mode,
+                        &last_item,
+                        resume,
+                    )?);
                     break;
                 }
                 ast_check_deadline(deadline, now, scanned_files, candidate_files)?;
@@ -1370,22 +1916,120 @@ fn v1_search_ast_in_with_clock(
                 if page.is_empty() {
                     break;
                 }
-                let fetched = page.len();
                 for meta in &page {
+                    if scanned_files >= max_scan_files {
+                        scan_cap_hit = true;
+                        let resume = last_scanned_path
+                            .as_ref()
+                            .map(|path| AstCursorResume::After { path: path.clone() })
+                            .or_else(|| resume_start.clone())
+                            .unwrap_or_else(|| AstCursorResume::At {
+                                path: meta.path.clone(),
+                            });
+                        next_cursor = Some(build_ast_cursor(
+                            searcher.snapshot_id(),
+                            &query_digest,
+                            plan_mode,
+                            &last_item,
+                            resume,
+                        )?);
+                        page_done = true;
+                        break;
+                    }
                     ast_check_deadline(deadline, now, scanned_files, candidate_files)?;
                     scanned_files += 1;
-                    evaluate_ast_meta(searcher, &compiled, meta, &mut matched_files)?;
+                    last_scanned_path = Some(meta.path.clone());
+                    let filter = ast_filter_after(
+                        resume_start.as_ref(),
+                        initial_last_item.as_ref(),
+                        &meta.path,
+                    );
+                    let emission = emit_ast_meta(
+                        searcher,
+                        &compiled,
+                        meta,
+                        filter,
+                        limit - emitted_items,
+                        &mut matched_files,
+                        &mut last_item,
+                    )?;
+                    emitted_items += emission.emitted;
+                    if emission.has_more_in_file {
+                        let resume = AstCursorResume::At {
+                            path: meta.path.clone(),
+                        };
+                        next_cursor = Some(build_ast_cursor(
+                            searcher.snapshot_id(),
+                            &query_digest,
+                            plan_mode,
+                            &last_item,
+                            resume,
+                        )?);
+                        page_done = true;
+                        break;
+                    }
+                    if emitted_items >= limit {
+                        let look = ast_lookahead(
+                            searcher,
+                            &compiled,
+                            None,
+                            AstCursorResume::After {
+                                path: meta.path.clone(),
+                            },
+                            &mut scanned_files,
+                            max_scan_files,
+                            deadline,
+                            now,
+                            candidate_files,
+                        )?;
+                        match look {
+                            AstLookahead::More { path } => {
+                                next_cursor = Some(build_ast_cursor(
+                                    searcher.snapshot_id(),
+                                    &query_digest,
+                                    plan_mode,
+                                    &last_item,
+                                    AstCursorResume::At { path },
+                                )?);
+                            }
+                            AstLookahead::Cap { resume } => {
+                                scan_cap_hit = true;
+                                next_cursor = Some(build_ast_cursor(
+                                    searcher.snapshot_id(),
+                                    &query_digest,
+                                    plan_mode,
+                                    &last_item,
+                                    resume,
+                                )?);
+                            }
+                            AstLookahead::NoMore => {}
+                        }
+                        page_done = true;
+                        break;
+                    }
                 }
-                offset += fetched;
+                if page_done {
+                    break;
+                }
+                offset += page.len();
                 if offset < total && scanned_files >= max_scan_files {
                     scan_cap_hit = true;
+                    if let Some(path) = last_scanned_path.clone() {
+                        next_cursor = Some(build_ast_cursor(
+                            searcher.snapshot_id(),
+                            &query_digest,
+                            plan_mode,
+                            &last_item,
+                            AstCursorResume::After { path },
+                        )?);
+                    }
                     break;
                 }
             }
         }
     }
     // The deadline may expire during the final file evaluation (or while a
-    // capped scan ends); never return a 200 result after expiry.
+    // capped scan/lookahead ends); never return a 200 result after expiry.
     ast_check_deadline(deadline, now, scanned_files, candidate_files)?;
     Ok(Json(ast_search_response(
         searcher,
@@ -1395,9 +2039,9 @@ fn v1_search_ast_in_with_clock(
         plan.full_scan,
         plan.budget_hit,
         scan_cap_hit,
+        next_cursor,
     )))
 }
-
 #[derive(Deserialize)]
 struct V1FileSymbols {
     path: String,
@@ -3948,6 +4592,34 @@ impl ApiError {
             message,
         }
     }
+    fn invalid_cursor(message: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_cursor",
+            message,
+        }
+    }
+    fn unsupported_cursor_version(message: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "unsupported_cursor_version",
+            message,
+        }
+    }
+    fn cursor_query_mismatch(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "cursor_query_mismatch",
+            message,
+        }
+    }
+    fn cursor_plan_mismatch(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "cursor_plan_mismatch",
+            message,
+        }
+    }
     fn internal(message: String) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -4652,6 +5324,8 @@ mod tests {
         let query = || V1SearchAst {
             q: "needle".into(),
             snapshot_id: Some(snapshot.clone()),
+            limit: None,
+            cursor: None,
         };
 
         // Hard scan cap reached before all candidates: return only what was
@@ -4708,6 +5382,8 @@ mod tests {
             V1SearchAst {
                 q: "lang:c".into(),
                 snapshot_id: Some(snapshot.clone()),
+                limit: None,
+                cursor: None,
             },
             AstPlannerBudget::default(),
             Some(Instant::now() - Duration::from_secs(1)),
@@ -4739,6 +5415,8 @@ mod tests {
         let query = || V1SearchAst {
             q: "a".into(),
             snapshot_id: Some(snapshot.clone()),
+            limit: None,
+            cursor: None,
         };
 
         // Short literal => conservative full scan over snapshot metadata pages.
@@ -4783,6 +5461,176 @@ mod tests {
         assert_eq!(capped["files"].as_array().unwrap().len(), 260);
     }
 
+    #[test]
+    fn search_ast_scan_cap_cursor_resumes_without_loss_or_duplicate() {
+        let (root, idx, snapshot) = build_search_fixture();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let mut cursor: Option<String> = None;
+        let mut collected: Vec<String> = Vec::new();
+        let mut pages = 0usize;
+        let mut page_summaries = Vec::new();
+        loop {
+            let Json(page) = v1_search_ast_in_with_deadline(
+                &searcher,
+                V1SearchAst {
+                    q: "needle".into(),
+                    snapshot_id: Some(snapshot.clone()),
+                    limit: Some(10),
+                    cursor: cursor.clone(),
+                },
+                AstPlannerBudget::default(),
+                Instant::now().checked_add(Duration::from_secs(5)),
+                2,
+            )
+            .unwrap();
+            pages += 1;
+            let paths: Vec<String> = page["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["path"].as_str().unwrap().to_string())
+                .collect();
+            collected.extend(paths);
+            page_summaries.push((
+                page["scanned_files"].as_u64().unwrap(),
+                page["partial"].as_bool().unwrap(),
+                page["truncated"].as_bool().unwrap(),
+                page["complete"].as_bool().unwrap(),
+                page["partial_reason"].clone(),
+                page["next_cursor"].is_string(),
+            ));
+            cursor = page["next_cursor"].as_str().map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+            assert!(pages < 10, "scan-cap cursor did not terminate");
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(
+            collected,
+            vec!["f0.c", "f1.c", "f2.c", "f3.c", "f4.c"],
+            "scan-cap pages must cover each candidate exactly once"
+        );
+        assert_eq!(page_summaries[0].0, 2);
+        assert!(page_summaries[0].1 && page_summaries[0].2 && !page_summaries[0].3);
+        assert_eq!(page_summaries[0].4, json!("ast_scan_file_limit_reached"));
+        assert!(page_summaries[0].5);
+        assert_eq!(page_summaries[1].0, 2);
+        assert_eq!(page_summaries[1].4, json!("ast_scan_file_limit_reached"));
+        assert!(page_summaries[1].5);
+        assert_eq!(page_summaries[2].0, 1);
+        assert!(!page_summaries[2].1 && !page_summaries[2].2 && page_summaries[2].3);
+        assert!(page_summaries[2].4.is_null());
+        assert!(!page_summaries[2].5);
+    }
+
+    #[test]
+    fn search_ast_deep_cursor_pages_keep_per_page_work_constant() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        for index in 0..300 {
+            std::fs::write(
+                root.path().join(format!("f{index:03}.c")),
+                format!("int needle_{index:03}(void) {{ return 0; }}\n"),
+            )
+            .unwrap();
+        }
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let snapshot = searcher.snapshot_id().to_string();
+
+        // Finite candidates: 300 files with one needle hit each, limit=10.
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        let mut per_page_scanned = Vec::new();
+        let mut collected: HashSet<(String, u64)> = HashSet::new();
+        loop {
+            let Json(page) = v1_search_ast_in_with_deadline(
+                &searcher,
+                V1SearchAst {
+                    q: "needle".into(),
+                    snapshot_id: Some(snapshot.clone()),
+                    limit: Some(10),
+                    cursor: cursor.clone(),
+                },
+                AstPlannerBudget::default(),
+                Instant::now().checked_add(Duration::from_secs(5)),
+                MAX_AST_SCAN_FILES,
+            )
+            .unwrap();
+            assert_eq!(page["candidate_files"], 300);
+            assert_eq!(page["full_scan"], false);
+            pages += 1;
+            per_page_scanned.push(page["scanned_files"].as_u64().unwrap());
+            for file in page["files"].as_array().unwrap() {
+                let path = file["path"].as_str().unwrap().to_string();
+                for hit in file["hits"].as_array().unwrap() {
+                    let key = (path.clone(), hit["start_byte"].as_u64().unwrap());
+                    assert!(collected.insert(key), "duplicate hit {path} {hit}");
+                }
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+            assert!(pages < 100, "deep cursor did not terminate");
+        }
+        assert_eq!(pages, 30);
+        assert_eq!(collected.len(), 300);
+        assert!(per_page_scanned[..29].iter().all(|&count| count == 11));
+        assert_eq!(per_page_scanned[29], 10);
+        assert_eq!(per_page_scanned[0], per_page_scanned[10]);
+
+        // Full-scan path: query "t" is a short literal forcing full scan;
+        // each file has 2 "t" hits, so limit=10 scans 5 files + 1 lookahead.
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        let mut per_page_scanned = Vec::new();
+        let mut collected: HashSet<(String, u64, u64)> = HashSet::new();
+        loop {
+            let Json(page) = v1_search_ast_in_with_deadline(
+                &searcher,
+                V1SearchAst {
+                    q: "t".into(),
+                    snapshot_id: Some(snapshot.clone()),
+                    limit: Some(10),
+                    cursor: cursor.clone(),
+                },
+                AstPlannerBudget::default(),
+                Instant::now().checked_add(Duration::from_secs(5)),
+                MAX_AST_SCAN_FILES,
+            )
+            .unwrap();
+            assert_eq!(page["candidate_files"], 300);
+            assert_eq!(page["full_scan"], true);
+            pages += 1;
+            per_page_scanned.push(page["scanned_files"].as_u64().unwrap());
+            for file in page["files"].as_array().unwrap() {
+                let path = file["path"].as_str().unwrap().to_string();
+                for hit in file["hits"].as_array().unwrap() {
+                    let key = (
+                        path.clone(),
+                        hit["start_byte"].as_u64().unwrap(),
+                        hit["end_byte"].as_u64().unwrap(),
+                    );
+                    assert!(collected.insert(key), "duplicate hit {path} {hit}");
+                }
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+            assert!(pages < 100, "deep full-scan cursor did not terminate");
+        }
+        assert_eq!(pages, 60);
+        assert_eq!(collected.len(), 600);
+        assert!(per_page_scanned[..59].iter().all(|&count| count == 6));
+        assert_eq!(per_page_scanned[59], 5);
+        assert_eq!(per_page_scanned[0], per_page_scanned[10]);
+    }
+
     fn run_ast_with_ticking_clock(
         searcher: &Searcher,
         snapshot: &str,
@@ -4803,6 +5651,8 @@ mod tests {
             V1SearchAst {
                 q: q.to_string(),
                 snapshot_id: Some(snapshot.to_string()),
+                limit: None,
+                cursor: None,
             },
             AstPlannerBudget::default(),
             deadline,

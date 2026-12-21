@@ -1,5 +1,6 @@
 //! HTTP tests for the opt-in text/path AST search entry (#59).
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -35,8 +36,8 @@ async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     )
 }
 
-fn query_uri(base: &str, q: &str, snapshot: &str) -> String {
-    let encoded = q
+fn uri_component(value: &str) -> String {
+    value
         .bytes()
         .map(|byte| {
             if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) {
@@ -45,8 +46,44 @@ fn query_uri(base: &str, q: &str, snapshot: &str) -> String {
                 format!("%{byte:02X}")
             }
         })
-        .collect::<String>();
-    format!("{base}?q={encoded}&snapshot_id={snapshot}")
+        .collect::<String>()
+}
+
+fn query_uri(base: &str, q: &str, snapshot: &str) -> String {
+    format!("{base}?q={}&snapshot_id={snapshot}", uri_component(q))
+}
+
+fn query_uri_paged(
+    base: &str,
+    q: &str,
+    snapshot: &str,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> String {
+    let mut uri = query_uri(base, q, snapshot);
+    if let Some(limit) = limit {
+        uri.push_str(&format!("&limit={limit}"));
+    }
+    if let Some(cursor) = cursor {
+        uri.push_str(&format!("&cursor={}", uri_component(cursor)));
+    }
+    uri
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(raw: &str) -> Vec<u8> {
+    (0..raw.len() / 2)
+        .map(|index| u8::from_str_radix(&raw[index * 2..index * 2 + 2], 16).unwrap())
+        .collect()
 }
 
 const CORPUS: &[(&str, &str)] = &[
@@ -321,6 +358,381 @@ async fn search_ast_http_matches_independent_exact_oracle_and_keeps_legacy_searc
         .iter()
         .any(|endpoint| endpoint == "/api/v1/search/ast"));
     assert_eq!(caps["features"]["query_ast_text_path"], true);
+}
+
+fn flatten_hit_items(response: &Value) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for file in response["files"].as_array().unwrap() {
+        let path = file["path"].as_str().unwrap().to_string();
+        for hit in file["hits"].as_array().unwrap() {
+            out.push((path.clone(), hit.clone()));
+        }
+    }
+    out
+}
+
+fn oracle_hit_items(ast: &QueryAst, corpus: &[(String, String)]) -> Vec<(String, Value)> {
+    let mut sorted = corpus.to_vec();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut out = Vec::new();
+    for (path, text) in sorted {
+        let (matched, hits) = oracle_expr(&ast.root, &path, &text);
+        if !matched {
+            continue;
+        }
+        for (start, end) in hits {
+            let (sl, sc) = utf16_position(&text, start);
+            let (el, ec) = utf16_position(&text, end);
+            out.push((
+                path.clone(),
+                json!({
+                    "start_byte": start,
+                    "end_byte": end,
+                    "start_line": sl,
+                    "start_character": sc,
+                    "end_line": el,
+                    "end_character": ec,
+                }),
+            ));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn search_ast_cursor_pages_match_full_oracle_including_over_500_hits_and_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let big = "tok ".repeat(1200);
+    let corpus = vec![
+        ("a.c".to_string(), "tok tok tok\n".to_string()),
+        ("big.c".to_string(), big),
+        ("z.c".to_string(), "tok".to_string()),
+        ("empty.c".to_string(), "no match here".to_string()),
+    ];
+    for (path, content) in &corpus {
+        write(root.path(), path, content);
+    }
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let snapshot = pool.snapshot_id().to_string();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+
+    // Text query: 3 hits in a.c + 1200 in big.c + 1 in z.c = 1204 items.
+    // limit=500 yields 3 pages; page 1 crosses the a.c -> big.c boundary and
+    // splits big.c mid-file, page 3 crosses big.c -> z.c.
+    let ast = parse_query_ast("tok").unwrap();
+    let expected = oracle_hit_items(&ast, &corpus);
+    assert_eq!(expected.len(), 1204);
+    let mut cursor: Option<String> = None;
+    let mut collected: Vec<(String, Value)> = Vec::new();
+    let mut pages = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    loop {
+        let uri = query_uri_paged(
+            "/api/v1/search/ast",
+            "tok",
+            &snapshot,
+            Some(500),
+            cursor.as_deref(),
+        );
+        let (status, page) = get(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        pages += 1;
+        assert_eq!(page["exhausted"], false, "{page}");
+        assert_eq!(page["truncated"], false, "{page}");
+        assert_eq!(page["full_scan"], false, "{page}");
+        let items = flatten_hit_items(&page);
+        assert!(items.len() <= 500);
+        for (path, hit) in &items {
+            let key = format!("{path}:{hit}");
+            assert!(
+                seen.insert(key),
+                "duplicate item across pages: {path} {hit}"
+            );
+            collected.push((path.clone(), hit.clone()));
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_string);
+        assert_eq!(page["partial"], cursor.is_some(), "{page}");
+        assert_eq!(
+            page["complete"],
+            cursor.is_none(),
+            "non-final page must not report complete: {page}"
+        );
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages < 10, "cursor pagination did not terminate");
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(collected, expected);
+    let big_hits = collected.iter().filter(|(path, _)| path == "big.c").count();
+    assert_eq!(big_hits, 1200, "single file >500 hits must span pages");
+
+    // Path-only query: every matched file is one empty-hit file item, so
+    // limit=1 walks each multi-file boundary in order without loss/dup.
+    // (`file:c` is a plain substring/regex used by the independent oracle too.)
+    let ast = parse_query_ast("file:c").unwrap();
+    let mut expected_files = Vec::new();
+    for (path, text) in &corpus {
+        let (matched, hits) = oracle_expr(&ast.root, path, text);
+        if matched {
+            assert!(hits.is_empty());
+            expected_files.push((path.clone(), json!([])));
+        }
+    }
+    expected_files.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut cursor: Option<String> = None;
+    let mut files_collected = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        let uri = query_uri_paged(
+            "/api/v1/search/ast",
+            "file:c",
+            &snapshot,
+            Some(1),
+            cursor.as_deref(),
+        );
+        let (status, page) = get(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        pages += 1;
+        let files = page["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{page}");
+        files_collected.push((
+            files[0]["path"].as_str().unwrap().to_string(),
+            files[0]["hits"].clone(),
+        ));
+        cursor = page["next_cursor"].as_str().map(str::to_string);
+        assert_eq!(page["partial"], cursor.is_some(), "{page}");
+        assert_eq!(page["complete"], cursor.is_none(), "{page}");
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages < 10, "path-only cursor did not terminate");
+    }
+    assert_eq!(pages, 4);
+    assert_eq!(files_collected, expected_files);
+}
+
+#[tokio::test]
+async fn search_ast_cursor_rejects_wrong_query_pin_plan_and_corrupt_versions() {
+    let (_root, idx) = fixture(CORPUS);
+    let pool = SearcherPool::open(idx.path(), 1).unwrap();
+    let snapshot = pool.snapshot_id().to_string();
+    let app = xref_server::router_with_workers(pool, None, 1, Vec::new());
+
+    let (status, first) = get(
+        &app,
+        &query_uri_paged("/api/v1/search/ast", "alpha", &snapshot, Some(1), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["partial"], true, "{first}");
+    let cursor = first["next_cursor"].as_str().unwrap().to_string();
+
+    // Equivalent AST spelling (extra whitespace) is accepted: the cursor
+    // binds the normalized AST digest, not the raw query string.
+    let (status, continued) = get(
+        &app,
+        &query_uri_paged(
+            "/api/v1/search/ast",
+            "  alpha  ",
+            &snapshot,
+            Some(1),
+            Some(&cursor),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{continued}");
+
+    let (status, wrong_query) = get(
+        &app,
+        &query_uri_paged(
+            "/api/v1/search/ast",
+            "beta",
+            &snapshot,
+            Some(1),
+            Some(&cursor),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{wrong_query}");
+    assert_eq!(wrong_query["code"], "cursor_query_mismatch");
+
+    let (status, wrong_pin) = get(
+        &app,
+        &query_uri_paged(
+            "/api/v1/search/ast",
+            "alpha",
+            "gen-not-loaded",
+            Some(1),
+            Some(&cursor),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{wrong_pin}");
+    assert_eq!(wrong_pin["code"], "snapshot_mismatch");
+
+    let (status, malformed) = get(
+        &app,
+        &query_uri_paged(
+            "/api/v1/search/ast",
+            "alpha",
+            &snapshot,
+            Some(1),
+            Some("deadbeef"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed}");
+    assert_eq!(malformed["code"], "invalid_cursor");
+
+    let (status, non_hex) = get(
+        &app,
+        &query_uri_paged(
+            "/api/v1/search/ast",
+            "alpha",
+            &snapshot,
+            Some(1),
+            Some("zz"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{non_hex}");
+    assert_eq!(non_hex["code"], "invalid_cursor");
+
+    let mut cursor_value: Value =
+        serde_json::from_slice(&hex_decode(&cursor)).expect("cursor JSON");
+    cursor_value["v"] = json!(999);
+    let bad_version_cursor = hex_encode(&serde_json::to_vec(&cursor_value).unwrap());
+    let (status, bad_version) = get(
+        &app,
+        &query_uri_paged(
+            "/api/v1/search/ast",
+            "alpha",
+            &snapshot,
+            Some(1),
+            Some(&bad_version_cursor),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_version}");
+    assert_eq!(bad_version["code"], "unsupported_cursor_version");
+
+    // Same snapshot/query with a degraded planner budget changes the plan
+    // mode; a cursor minted under exact candidates must not continue there.
+    let low_pool = SearcherPool::open(idx.path(), 1).unwrap();
+    let low_budget = xref_server::router_with_workers_and_ast_budget(
+        low_pool,
+        None,
+        1,
+        Vec::new(),
+        AstPlannerBudget {
+            max_universe_files: 1,
+            ..AstPlannerBudget::default()
+        },
+    );
+    let (status, plan_mismatch) = get(
+        &low_budget,
+        &query_uri_paged(
+            "/api/v1/search/ast",
+            "alpha",
+            &snapshot,
+            Some(1),
+            Some(&cursor),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{plan_mismatch}");
+    assert_eq!(plan_mismatch["code"], "cursor_plan_mismatch");
+
+    for limit in [0usize, 501] {
+        let (status, invalid_limit) = get(
+            &app,
+            &query_uri_paged("/api/v1/search/ast", "alpha", &snapshot, Some(limit), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid_limit}");
+        assert_eq!(invalid_limit["code"], "bad_request");
+    }
+}
+
+#[tokio::test]
+async fn search_ast_budget_exhausted_is_distinct_from_partial_and_resumable() {
+    let (_root, idx) = fixture(CORPUS);
+    let pool = SearcherPool::open(idx.path(), 1).unwrap();
+    let snapshot = pool.snapshot_id().to_string();
+    let low_budget = xref_server::router_with_workers_and_ast_budget(
+        pool,
+        None,
+        1,
+        Vec::new(),
+        AstPlannerBudget {
+            max_universe_files: 1,
+            ..AstPlannerBudget::default()
+        },
+    );
+    let ast = parse_query_ast("alpha").unwrap();
+    let corpus: Vec<(String, String)> = CORPUS
+        .iter()
+        .map(|(path, text)| (path.to_string(), text.to_string()))
+        .collect();
+    let expected: Vec<(String, Value)> = oracle_hit_items(&ast, &corpus)
+        .into_iter()
+        .filter(|(_, hit)| hit.get("start_byte").is_some())
+        .collect();
+    assert!(expected.len() > 2, "{expected:?}");
+
+    // Budget exhausted but all hits fit one page: exhausted=true, partial=false,
+    // next_cursor=null, complete=false.
+    let (status, single) = get(
+        &low_budget,
+        &query_uri_paged("/api/v1/search/ast", "alpha", &snapshot, None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(single["exhausted"], true, "{single}");
+    assert_eq!(single["partial"], false, "{single}");
+    assert_eq!(single["truncated"], true, "{single}");
+    assert_eq!(single["complete"], false, "{single}");
+    assert!(single["next_cursor"].is_null(), "{single}");
+    assert_eq!(
+        single["partial_reason"],
+        "candidate_planner_budget_exhausted"
+    );
+
+    // Limit=2 splits the 5 hits into 3 pages: exhausted=true and partial=true
+    // together; continuation stays in degraded mode (same budget) and returns
+    // all hits.
+    let mut cursor: Option<String> = None;
+    let mut collected = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        let uri = query_uri_paged(
+            "/api/v1/search/ast",
+            "alpha",
+            &snapshot,
+            Some(2),
+            cursor.as_deref(),
+        );
+        let (status, page) = get(&low_budget, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        pages += 1;
+        assert_eq!(page["exhausted"], true, "{page}");
+        assert_eq!(page["full_scan"], true, "{page}");
+        assert_eq!(page["truncated"], true, "{page}");
+        assert_eq!(page["partial_reason"], "candidate_planner_budget_exhausted");
+        assert_eq!(page["complete"], false, "{page}");
+        collected.extend(flatten_hit_items(&page));
+        cursor = page["next_cursor"].as_str().map(str::to_string);
+        assert_eq!(page["partial"], cursor.is_some(), "{page}");
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages < 10, "degraded cursor did not terminate");
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(collected, expected);
 }
 
 #[tokio::test]

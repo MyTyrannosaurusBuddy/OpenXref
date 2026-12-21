@@ -166,7 +166,12 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
 
 - 新增显式 opt-in `GET /api/v1/search/ast?q=...&snapshot_id=...`（见
   `docs/api-v1.md` 3.1），只接 text literal/phrase 与 `file:`/`path:` 谓词及
-  `AND`/`OR`/`NOT`；旧 `/api/v1/search` 不变。
+  `AND`/`OR`/`NOT`；旧 `/api/v1/search` 不变。#71 增加固定全序
+  （path 升序→hit 位置升序；空 hit 文件为 1 个 file item）的 keyset 游标
+  `limit`(默认/上限 500)+`cursor`（绑定规范化 AST blake3 digest、snapshot pin、
+  plan mode、last_item 与 resume；损坏/版本/错 pin/错 query/错 plan mode
+  typed 拒绝），响应 `next_cursor`/`partial`/`exhausted`；cap 截断可续，期限
+  仍 typed 504 不可续；不提供 offset、总数、相关度排序或 origin refs 变更。
 - 复用 `parse_query_ast`、`CompiledQueryAst`（编译一次 path regex 的流式
   exact 语义，与 `evaluate_query_ast` 同一 `eval_expr_on_file` 实现）与
   `Searcher::plan_query_ast_candidates_with_budget`。返回 `files[{path,hits[]}]`
@@ -188,9 +193,10 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
   kind 400、非法 path regex 400、旧 pin 409、legacy `/search` 不变、低预算降级，
   并用改名 `files` 表 canary 证明空候选不触达文件表；
   `cargo test -p xref-server --lib search_ast -- --nocapture` 验证 300 文件
-  full-scan 分页/扫描上限精确截断、期限覆盖 parse/规划前，并用可注入 fake clock
+  full-scan 分页/扫描上限精确截断、期限覆盖 parse/规划前，用可注入 fake clock
   （无 sleep）验证有限候选与 full-scan cap 分支最后一次评估跨期限均返回 typed
-  504（保留未过期对照）；
+  504（保留未过期对照），并验证 scan-cap 游标续页无重无漏与深页每页
+  `scanned_files` 恒定（有限候选 11/10、full-scan 6/5）的深页工作量证据；
   `cargo test -p xref-index --lib file_metas_by_paths -- --nocapture` 验证候选
   路径批量查询使用 `path_key` 索引且保持输入顺序。
 

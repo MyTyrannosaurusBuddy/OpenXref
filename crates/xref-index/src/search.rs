@@ -1252,6 +1252,35 @@ impl Searcher {
             .collect()
     }
 
+    /// Binary-search the already-loaded `(path, id)` scan order for a stable
+    /// cursor resume position: first path `>= path` when `inclusive`, else
+    /// first path `> path`. O(log F) in-memory path comparisons, no SQL scan.
+    pub fn file_scan_resume_index(&self, path: &str, inclusive: bool) -> usize {
+        let order = &self.snapshot.file_scan_order;
+        let mut lo = 0usize;
+        let mut hi = order.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mid_path = self
+                .snapshot
+                .files
+                .get(&order[mid])
+                .map(|meta| meta.path.as_str())
+                .unwrap_or("");
+            let before = if inclusive {
+                mid_path < path
+            } else {
+                mid_path <= path
+            };
+            if before {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     fn content_bytes(&self, meta: &FileMeta) -> Option<&[u8]> {
         if meta.content_length == 0 {
             return Some(&[]);

@@ -272,11 +272,13 @@ filter 仍是精确匹配。CLI 和 HTTP 共用同一 evaluator。
 `highlight_end?`）、`candidate_files`、`scanned_files`、`full_scan`、
 `truncated`、`complete`、`next_offset`。
 
-## 3.1 `GET /api/v1/search/ast`（#59 显式 opt-in）
+## 3.1 `GET /api/v1/search/ast`（#59/#71 显式 opt-in 固定排序游标）
 
 最小受限 opt-in 文本/路径 AST 搜索入口；既有 `/search` 请求、响应与行为完全
-不变。请求：`q`（`parse_query_ast` v1 语法）与可选 `snapshot_id`；**不提供**
-`limit`/`offset` 或新分页/cursor/UI/新语义字段。仅支持 text literal/phrase 与
+不变。请求：`q`（`parse_query_ast` v1 语法）、可选 `snapshot_id`、可选 `limit`
+（每页 item 数，默认 500、范围 1..=500，越界 typed 400 `bad_request`）与可选
+`cursor`（上页 `next_cursor` 的不透明十六进制 JSON 游标）；**不提供** `offset`、
+总数保证、相关度排序、符号/文件分页或 UI。仅支持 text literal/phrase 与
 `file:`/`path:` 谓词及 `AND`/`OR`/`NOT`；`lang:`/`sym:`/`repo:`/`case:`/
 `/regex/` 等不支持字段或语法由 parser 返回 typed `400 bad_request`
 （`code="bad_request"`、`retryable=false`，正文含
@@ -288,11 +290,31 @@ filter 仍是精确匹配。CLI 和 HTTP 共用同一 evaluator。
 为文件级大小写不敏感 path regex；path-only / 纯否定 / filter-satisfied OR
 分支返回 `files[]` 且 `hits=[]` 的合法文件级命中。
 
-返回（无分页）：`snapshot_id`、`files[]`（按 path 字节序排序；每项
-`{path, hits[]}`，hit 为半开字节区间与 0-based UTF-16 位置
+**固定全序与 item 定义**：命中按 `path` 字节升序 → 文件内 hit
+`(start_byte,end_byte)` 升序的全序输出；每条 hit 是一个 item，无 hit 的匹配
+文件（path-only/否定等）以该 path 的 file-level item 计 1 个 item。每页最多
+返回 `limit` 个 item，`files[{path,hits[]}]` 仍按 path 分组（同一 path 的
+多个 hit 可跨页拆开；该 path 可能出现在相邻两页），不返回跨页总数保证。
+跨页使用 keyset 游标（最后 item 的 `path` + hit 位置 / file item + 续扫位置），
+不使用 offset；续页通过已加载快照/候选路径的二分定位与有界分批读取，不重扫
+已读文件前缀，不改变显式/默认 origin refs 或旧 `/search`。
+
+返回：`snapshot_id`、`files[]`（每项 `{path, hits[]}`，hit 为半开字节区间与
+0-based UTF-16 位置
 `{start_byte,end_byte,start_line,start_character,end_line,end_character}`，
-hits 按 `(start_byte,end_byte)` 排序去重）、`candidate_files`、`scanned_files`、
-`full_scan`、`complete`、`truncated`、`partial_reason`。执行复用保守候选
+hits 按 `(start_byte,end_byte)` 排序去重）、`next_cursor`（无更多/不可续时为
+`null`）、`partial`、`exhausted`、`candidate_files`、`scanned_files`、
+`full_scan`、`complete`、`truncated`、`partial_reason`。**游标绑定**：`cursor`
+含版本 `v=1`、`snapshot_id`、`query_digest`（规范化解析 AST 的 canonical JSON
+的 blake3 十六进制 hash，不是原始查询字符串）、`plan_mode`
+（`exact_candidates` / `full_scan` / `full_scan_degraded`）、最后 item
+`last_item`（`hit` 的 path/start_byte/end_byte 或 `file` 的 path）与续扫
+`resume`（`At`/`After` keyset 位置）；`limit` 不绑定（允许续页调整页大小）。
+错误均为 typed 且不静默从头开始：游标损坏/非法字段 400 `invalid_cursor`，
+版本不支持 400 `unsupported_cursor_version`，换 snapshot pin 409
+`snapshot_mismatch`，换 query（AST digest 不符）409 `cursor_query_mismatch`，
+当前重算 planner 模式与游标 `plan_mode` 不符（例如预算变化导致降级）409
+`cursor_plan_mismatch`。执行复用保守候选
 planner（每次请求使用进程配置预算，默认 `DEFAULT_AST_PLANNER_BUDGET`）与
 `CompiledQueryAst`（path regex 编译一次）；有 `MAX_AST_SCAN_FILES=10000`
 评估文件硬上限。**执行期限**：共享 HTTP search 5 s 期限在请求进入时（parse/
@@ -307,14 +329,36 @@ complete=true`，不查询 `files` 表；有限候选只按候选路径经 `file
 预算降级）从已加载不可变 snapshot 的 `(path,id)` 排序内存页分批读取
 `FileMeta`（每批 ≤256，受期限与扫描硬上限约束），不使用 `Store::all_files()`
 全表 SQL 也不做每请求全量排序；已解析 `FileMeta` 直接按快照 content pack
-读内容，不再逐文件 SQL 查路径。**预算降级**：候选 planner 预算耗尽时返回
-`full_scan=true` 并回退完整扫描（不截断候选列表、不静默漏报，所有实际匹配
-仍返回），但明确 `complete=false`、`truncated=true`、
-`partial_reason="candidate_planner_budget_exhausted"`；扫描文件上限触发
-`ast_scan_file_limit_reached`、`complete=false`/`truncated=true`。绝不把预算
-耗尽或 work 截断报成 `complete=true`。
+读内容，不再逐文件 SQL 查路径。**预算/分页/期限状态**：
+- `partial = next_cursor.is_some()`：本页可续（页 item 上限或
+  `MAX_AST_SCAN_FILES` cap 提前结束）；cap 截断同时 `truncated=true`、
+  `partial_reason="ast_scan_file_limit_reached"`，续页从 cursor 的
+  `resume`/`last_item` keyset 继续，不重不漏（即使本页无匹配也可推进游标）。
+- `exhausted = plan.budget_hit`：候选 planner 预算耗尽并降级为全扫描
+  （`full_scan=true`、`truncated=true`、
+  `partial_reason` 含 `candidate_planner_budget_exhausted`）；与 `partial`
+  独立可同时为真（单页装下全部结果时 `exhausted=true/partial=false`；降级且有
+  后续页时两者都 true），并可通过携带相同 `plan_mode=full_scan_degraded` 的
+  游标续页；绝不把预算耗尽报成 `complete=true`。
+- 期限耗尽始终是 typed `504 search_deadline_exceeded`，不返回可用游标；
+  `truncated = plan.budget_hit || scan_cap_hit`；`complete = !truncated &&
+  next_cursor.is_none()`（页满但仍有下一页时 `complete=false`）。
+- 页 item 上限只由 `limit` 控制；顺序固定为 path 升序→hit 位置升序，
+  不做相关度排序或总数保证。
 
-测试：`crates/xref-server/tests/search_ast.rs` 3 项真实 HTTP fixture 用例：
+测试：`crates/xref-server/tests/search_ast.rs` 6 项真实 HTTP fixture 用例：
+`search_ast_cursor_pages_match_full_oracle_including_over_500_hits_and_boundaries`
+用 a.c(3 hit)+big.c(1200 hit，单文件 >500)+z.c(1 hit)+empty.c 与独立 oracle 对拍
+全部页面：text 查询 limit=500 走 3 页（跨 a.c→big.c、big.c 中途切页、跨
+big.c→z.c）逐项无重无漏；path-only `file:c` limit=1 走 4 个文件 item 逐页对拍
+空 hits 与多文件边界；`search_ast_cursor_rejects_wrong_query_pin_plan_and_corrupt_versions`
+覆盖等价空白 query 接受（AST digest 归一化）、错 query 409
+`cursor_query_mismatch`、错 pin 409 `snapshot_mismatch`、坏 JSON/非 hex 400
+`invalid_cursor`、伪造版本 400 `unsupported_cursor_version`、低预算改 plan
+mode 409 `cursor_plan_mismatch` 与非法 limit 400；
+`search_ast_budget_exhausted_is_distinct_from_partial_and_resumable` 覆盖预算
+耗尽单页 `exhausted=true/partial=false` 与 limit=2 三页
+`exhausted=true/partial=true` 同存且游标在 degraded mode 下续完 oracle；
 `search_ast_http_matches_independent_exact_oracle_and_keeps_legacy_search` 用
 测试内独立递归 oracle 核对 11 条 AND/OR/NOT/混合与 path-only 查询、Unicode
 `猫` 精确字节/UTF-16 范围、path-only 空 hits、不支持字段/pattern 的 typed
@@ -344,7 +388,16 @@ fixture 验证 full-scan 内存分页（跨 256 批）路径排序、全部扫�
 `crates/xref-index/src/store.rs` 单测
 `file_metas_by_paths_uses_path_key_index_and_preserves_input_order` 验证候选批量
 查询使用 `path_key` 唯一索引（`EXPLAIN QUERY PLAN` 非 `SCAN files`）、保持
-输入顺序且空入参零查询。复现：
+输入顺序且空入参零查询。
+`crates/xref-server/src/lib.rs` 单测
+`search_ast_scan_cap_cursor_resumes_without_loss_or_duplicate` 用 max_scan=2
+验证 cap 截断分 3 页（每页 `partial=true`/`truncated=true`/
+`ast_scan_file_limit_reached` 可续、最后页完成）覆盖 5 文件无重无漏；
+`search_ast_deep_cursor_pages_keep_per_page_work_constant` 给深页工作量证据：
+300 文件、limit=10，有限候选 30 页每页 `scanned_files` 恒 11（最后页 10），
+full-scan（短字面量 `t`，每文件 2 hit）60 页每页 `scanned_files` 恒 6（最后页
+5），页 1 与页 11 相同，不随已读页数线性增长；`candidate_files=300` 恒定且
+逐 hit 无重。复现：
 `cargo test -p xref-server --test search_ast -- --nocapture`、
 `cargo test -p xref-server --lib search_ast -- --nocapture` 与
 `cargo test -p xref-index --lib file_metas_by_paths -- --nocapture`。
