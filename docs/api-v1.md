@@ -1675,21 +1675,29 @@ API，400 由前端 `.basename-error` 显示服务端错误文本）。返回条
 `.loading` 空状态。搜索使用独立请求序号 + 捕获 query/mode/pin/epoch，晚到的
 旧查询/模式/pin/文件响应不会覆盖当前视图；409 `snapshot_mismatch`（或 200
 携带错 pin）显示明确错误与“不回落当前快照”，并沿用全局 Reload 状态；打开结果
-使用该响应的固定 `snapshot_id`（文件请求显式带该 pin）。URL 遵循现有搜索
-`?q=...&mode=basename` 启动/分享/Back 规则（同 pin 回退恢复输入与结果；带
-`snapshot_id` 的 pin URL 仍按全局 pinned rule 校验），不新增自动补全或每键
-请求。默认 Full 与 File path（substring + limit/offset 分页）行为、请求与
-兼容性不变。
+使用该响应的固定 `snapshot_id`（文件请求显式带该 pin）。Exact filename 模式
+的显式提交将**请求前捕获的 `requestPin`** 写入 URL/history：
+`?q=<原文字面值>&mode=basename&snapshot_id=<requestPin>`，不会擦掉原本固定的
+pin；其他模式（Full/File 等）的 URL 记录语义保持既有行为不变（不新增 pin）。
+启动/分享/Back 读到 `mode=basename` 与 `snapshot_id=A` 时按既有 pinned rule
+处理：服务仍加载 A 时正常恢复输入与结果；服务已换成 B（或 Back 到旧 pin 历史
+记录）时显示 pinned snapshot unavailable / 拒绝旧 pin，**不发 basename 请求、
+不返回 B 的行**，绝不回落 CURRENT。不新增自动补全或每键请求。默认 Full 与
+File path（substring + limit/offset 分页）行为、请求与兼容性不变。
 
-测试：`web/tests/xref-nav.spec.ts` 新增 6 项 hermetic（严格 2 参数请求与一次
+测试：`web/tests/xref-nav.spec.ts` 新增 8 项 hermetic（严格 2 参数请求与一次
 编码/完整路径/无 trim/大小写/Unicode/`%_*`、截断无 Load more/空/400/409/
 错 pin、能力关闭直接链接零请求、响应 pin 打开与 Arrow/Tab/Enter/点击/Back/
-直接链接、延迟旧响应跨 query/mode/file、原 Full/File offset 分页回归）；
-`web/tests/file-basename-real.e2e.ts` 5 项真实 Git + 实际 TCP `xref serve` +
+直接链接、延迟旧响应跨 query/mode/file、原 Full/File offset 分页回归；
+pinned Exact 搜索再次提交/历史 Back+Forward 保留捕获 requestPin、复制链接在
+B 重开及打开结果后 Back 到换 B 的历史拒绝旧 pin 且零 exact 请求）；
+`web/tests/file-basename-real.e2e.ts` 6 项真实 Git + 实际 TCP `xref serve` +
 Chromium（双固定代 A/B pin 隔离与 HTTP #87 正控逐项对拍、中文/空格/字面
 `%`/`_` 与重名/空/25 文件默认 K=20 截断、NFC/NFD 与大小写、点击/Arrow+Tab+
 Enter、直接链接/Back、真实 capability 关闭与真实 pin 变化 409、延迟旧响应、
-Full/File path `page_file_` 105 文件 offset=100 分页回归）。复现：
+Full/File path `page_file_` 105 文件 offset=100 分页回归；真实 pinned 搜索新
+提交 URL/历史保留 genA、A 上 Back 恢复、换 B 后 reload+Back 及原链接重开均
+零 basename 请求且不显示 B 行）。复现：
 `cd web && npm run test:ui` 与 `cd web && XREF_BIN=... npx playwright test -c playwright.real.config.ts file-basename-real.e2e.ts`。
 
 **测试**（`crates/xref-server/tests/file_basename.rs` 2 项、

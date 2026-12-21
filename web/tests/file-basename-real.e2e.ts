@@ -468,6 +468,7 @@ test.describe.serial('real-server exact filename search', () => {
     expect(searchRequests[0].searchParams.get('limit')).toBe('100')
     expect(searchRequests[0].searchParams.get('offset')).toBe('0')
     expect(searchRequests[0].searchParams.get('snapshot_id')).toBe(genB)
+    expect(new URL(page.url()).searchParams.get('snapshot_id')).toBeNull()
 
     // Original File path substring mode keeps limit=100 + offset paging.
     await page.locator('#search').fill('')
@@ -490,6 +491,7 @@ test.describe.serial('real-server exact filename search', () => {
     const fileModeUrl = new URL(page.url())
     expect(fileModeUrl.searchParams.get('mode')).toBe('file')
     expect(fileModeUrl.searchParams.get('q')).toBe('page_file_')
+    expect(fileModeUrl.searchParams.get('snapshot_id')).toBeNull()
   })
 
   test('capability-disabled exact mode direct link shows unavailable without requests or fallback', async ({
@@ -676,6 +678,136 @@ test.describe.serial('real-server exact filename search', () => {
       expect(fallbackRequests).toEqual([])
       expect(new URL(page.url()).searchParams.get('mode')).toBe('basename')
       expect(new URL(page.url()).searchParams.get('q')).toBe('renamed.c')
+    } finally {
+      await stopServer(localB.child)
+    }
+  })
+
+  test('pinned exact filename search keeps pin in URL/history and Back/reopen on B rejects without exact requests', async ({
+    page,
+  }) => {
+    const localPort = await freePort()
+    const localA = await startServer(
+      binary,
+      index,
+      repo,
+      genA,
+      staticDir,
+      localPort,
+    )
+    const basenameRequests: URL[] = []
+    page.on('request', (request) => {
+      const url = new URL(request.url())
+      if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/files/basename') {
+        basenameRequests.push(url)
+      }
+    })
+    let pinnedSearchUrl = ''
+    try {
+      await page.goto(
+        `${localA.url}/?q=rename_me.c&mode=basename&snapshot_id=${genA}`,
+      )
+      await expect(page.locator('.basename-hit .tx')).toHaveText([
+        'rename/rename_me.c',
+      ])
+
+      // Submit a new literal while pinned to A: the new URL/history entry must
+      // keep the captured requestPin, not drop snapshot_id.
+      await page.locator('#search').fill(LITERAL)
+      await page.locator('#search').press('Enter')
+      await expect(page.locator('.basename-hit')).toHaveCount(3)
+      let url = new URL(page.url())
+      expect(url.searchParams.get('q')).toBe(LITERAL)
+      expect(url.searchParams.get('mode')).toBe('basename')
+      expect(url.searchParams.get('snapshot_id')).toBe(genA)
+      pinnedSearchUrl = page.url()
+      expect(
+        basenameRequests.every(
+          (request) => request.searchParams.get('snapshot_id') === genA,
+        ),
+      ).toBe(true)
+
+      // History Back/Forward both remain pinned to A.
+      await page.goBack()
+      await expect(page.locator('.basename-hit .tx')).toHaveText([
+        'rename/rename_me.c',
+      ])
+      await expect(page.locator('#search')).toHaveValue('rename_me.c')
+      url = new URL(page.url())
+      expect(url.searchParams.get('mode')).toBe('basename')
+      expect(url.searchParams.get('snapshot_id')).toBe(genA)
+      await page.goForward()
+      await expect(page.locator('.basename-hit')).toHaveCount(3)
+      url = new URL(page.url())
+      expect(url.searchParams.get('q')).toBe(LITERAL)
+      expect(url.searchParams.get('snapshot_id')).toBe(genA)
+
+      // Still serving A: opening a result then Back restores exact input/list.
+      await page.locator('.basename-hit').first().click()
+      await expect(page.locator('#filebar')).toContainText(`a/${LITERAL}`)
+      expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(genA)
+      await page.goBack()
+      await expect(page.locator('.basename-hit .tx')).toHaveText([
+        `a/${LITERAL}`,
+        `b/${LITERAL}`,
+        `c/${LITERAL}`,
+      ])
+      await expect(page.locator('#search')).toHaveValue(LITERAL)
+      url = new URL(page.url())
+      expect(url.searchParams.get('mode')).toBe('basename')
+      expect(url.searchParams.get('snapshot_id')).toBe(genA)
+
+      // Open a result again, then swap the server to B on the same origin.
+      await page.locator('.basename-hit').first().click()
+      await expect(page.locator('#filebar')).toContainText(`a/${LITERAL}`)
+    } finally {
+      await stopServer(localA.child)
+    }
+
+    const localB = await startServer(
+      binary,
+      index,
+      repo,
+      genB,
+      staticDir,
+      localPort,
+    )
+    try {
+      const beforeSwap = basenameRequests.length
+      await page.reload()
+      await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+      await expect(page.locator('.snapshot-unavailable')).toContainText(
+        `Pinned snapshot ${genA} is unavailable`,
+      )
+      await expect(page.locator('.snapshot-unavailable')).toContainText(genB)
+      await expect(page.locator('.snapshot-unavailable')).toContainText(
+        'No fallback to the current snapshot',
+      )
+      expect(basenameRequests).toHaveLength(beforeSwap)
+
+      // Back to the pinned exact search entry on B: reject pin A with no
+      // exact request and never render B's rows.
+      await page.goBack()
+      await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+      await expect(page.locator('.basename-hit')).toHaveCount(0)
+      await page.waitForTimeout(150)
+      expect(basenameRequests).toHaveLength(beforeSwap)
+      const backUrl = new URL(page.url())
+      expect(backUrl.searchParams.get('q')).toBe(LITERAL)
+      expect(backUrl.searchParams.get('mode')).toBe('basename')
+      expect(backUrl.searchParams.get('snapshot_id')).toBe(genA)
+
+      // Reopen the exact copied pinned search URL on B: same zero-request
+      // pinned-unavailable result, never B rows.
+      await page.goto(pinnedSearchUrl)
+      await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+      await expect(page.locator('.snapshot-unavailable')).toContainText(
+        `Pinned snapshot ${genA} is unavailable`,
+      )
+      await expect(page.locator('.basename-hit')).toHaveCount(0)
+      await page.waitForTimeout(150)
+      expect(basenameRequests).toHaveLength(beforeSwap)
+      expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(genA)
     } finally {
       await stopServer(localB.child)
     }

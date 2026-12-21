@@ -7857,6 +7857,7 @@ test('exact filename mode leaves default full-text and File path substring pagin
   expect(searchRequests.at(-1)!.searchParams.get('limit')).toBe('100')
   expect(searchRequests.at(-1)!.searchParams.get('offset')).toBe('0')
   expect(searchRequests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBeNull()
 
   await page.selectOption('#search-mode', 'file')
   await page.locator('#search').fill('match')
@@ -7874,5 +7875,180 @@ test('exact filename mode leaves default full-text and File path substring pagin
   ])
   await expect(page.locator('.search-more')).toHaveCount(0)
   expect(fileRequests.at(-1)!.searchParams.get('offset')).toBe('100')
-  expect(new URL(page.url()).searchParams.get('mode')).toBe('file')
+  const fileModeUrl = new URL(page.url())
+  expect(fileModeUrl.searchParams.get('mode')).toBe('file')
+  expect(fileModeUrl.searchParams.get('q')).toBe('match')
+  expect(fileModeUrl.searchParams.get('snapshot_id')).toBeNull()
+})
+
+test('exact filename pinned search records captured requestPin across submit, history and reopen', async ({
+  page,
+}) => {
+  let backendSnapshot = 'pin-A'
+  const basenameRequests: URL[] = []
+  await installMocks(page, {
+    snapshotId: () => backendSnapshot,
+    fileBasenameCapability: true,
+    fileBasename: (url) => {
+      basenameRequests.push(url)
+      const basename = url.searchParams.get('basename') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (snapshot !== backendSnapshot) {
+        return {
+          status: 409,
+          json: { error: 'snapshot mismatch', code: 'snapshot_mismatch' },
+        }
+      }
+      return {
+        json: basenameResponse(snapshot, basename, [
+          `a/${basename}`,
+          `b/${basename}`,
+        ]),
+      }
+    },
+  })
+  await page.goto('./?q=old.c&mode=basename&snapshot_id=pin-A')
+  await expect(page.locator('.basename-hit .tx')).toHaveText([
+    'a/old.c',
+    'b/old.c',
+  ])
+  await page.locator('#search').fill('new.c')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.basename-hit .tx')).toHaveText([
+    'a/new.c',
+    'b/new.c',
+  ])
+  // Submitting a new literal in exact mode keeps the captured request pin in
+  // the pushed URL/history entry instead of dropping it.
+  let url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('new.c')
+  expect(url.searchParams.get('mode')).toBe('basename')
+  expect(url.searchParams.get('snapshot_id')).toBe('pin-A')
+  expect(basenameRequests).toHaveLength(2)
+  expect(
+    basenameRequests.every(
+      (request) => request.searchParams.get('snapshot_id') === 'pin-A',
+    ),
+  ).toBe(true)
+
+  // Both pushed history entries retain pin-A.
+  await page.goBack()
+  await expect(page.locator('.basename-hit .tx')).toHaveText([
+    'a/old.c',
+    'b/old.c',
+  ])
+  await expect(page.locator('#search')).toHaveValue('old.c')
+  url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('old.c')
+  expect(url.searchParams.get('mode')).toBe('basename')
+  expect(url.searchParams.get('snapshot_id')).toBe('pin-A')
+  await page.goForward()
+  await expect(page.locator('.basename-hit .tx')).toHaveText([
+    'a/new.c',
+    'b/new.c',
+  ])
+  url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('new.c')
+  expect(url.searchParams.get('snapshot_id')).toBe('pin-A')
+  const pinnedSearchUrl = page.url()
+
+  // Opening the result then Back restores the pinned literal search.
+  await page.locator('.basename-hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('a/new.c')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe('pin-A')
+  await page.goBack()
+  await expect(page.locator('.basename-hit .tx')).toHaveText([
+    'a/new.c',
+    'b/new.c',
+  ])
+  await expect(page.locator('#search')).toHaveValue('new.c')
+  url = new URL(page.url())
+  expect(url.searchParams.get('mode')).toBe('basename')
+  expect(url.searchParams.get('snapshot_id')).toBe('pin-A')
+
+  // Reopening the copied pinned URL while the server serves pin-B must show
+  // pinned snapshot unavailable, issue no exact request and never show B rows.
+  backendSnapshot = 'pin-B'
+  const beforeReopen = basenameRequests.length
+  await page.goto(pinnedSearchUrl)
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    'Pinned snapshot pin-A is unavailable',
+  )
+  await expect(page.locator('.snapshot-unavailable')).toContainText('pin-B')
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    'No fallback to the current snapshot',
+  )
+  await expect(page.locator('.basename-hit')).toHaveCount(0)
+  expect(basenameRequests).toHaveLength(beforeReopen)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe('pin-A')
+})
+
+test('exact filename Back after result restores on A and rejects pinned history after swap to B without exact requests', async ({
+  page,
+}) => {
+  let backendSnapshot = 'pin-A'
+  const basenameRequests: URL[] = []
+  await installMocks(page, {
+    snapshotId: () => backendSnapshot,
+    fileBasenameCapability: true,
+    fileBasename: (url) => {
+      basenameRequests.push(url)
+      const basename = url.searchParams.get('basename') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (snapshot !== backendSnapshot) {
+        return {
+          status: 409,
+          json: { error: 'snapshot mismatch', code: 'snapshot_mismatch' },
+        }
+      }
+      return {
+        json: basenameResponse(snapshot, basename, [
+          `a/${basename}`,
+          `b/${basename}`,
+        ]),
+      }
+    },
+  })
+  await page.goto('./?q=title.c&mode=basename&snapshot_id=pin-A')
+  await expect(page.locator('.basename-hit')).toHaveCount(2)
+
+  // Same server A: open result then Back restores exact literal input/list.
+  await page.locator('.basename-hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('a/title.c')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe('pin-A')
+  await page.goBack()
+  await expect(page.locator('.basename-hit .tx')).toHaveText([
+    'a/title.c',
+    'b/title.c',
+  ])
+  await expect(page.locator('#search')).toHaveValue('title.c')
+  const restored = new URL(page.url())
+  expect(restored.searchParams.get('mode')).toBe('basename')
+  expect(restored.searchParams.get('snapshot_id')).toBe('pin-A')
+
+  // Open a result again, swap the backend to B and reload while on the pinned
+  // file URL: bootstrap rejects pin-A. Going Back to the pinned exact search
+  // entry must not send an exact request or render B's rows.
+  await page.locator('.basename-hit').nth(1).click()
+  await expect(page.locator('#filebar')).toContainText('b/title.c')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe('pin-A')
+  backendSnapshot = 'pin-B'
+  const beforeSwap = basenameRequests.length
+  await page.reload()
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    'Pinned snapshot pin-A is unavailable',
+  )
+  await expect(page.locator('.snapshot-unavailable')).toContainText('pin-B')
+  expect(basenameRequests).toHaveLength(beforeSwap)
+  await page.goBack()
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.basename-hit')).toHaveCount(0)
+  await page.waitForTimeout(150)
+  expect(basenameRequests).toHaveLength(beforeSwap)
+  const backUrl = new URL(page.url())
+  expect(backUrl.searchParams.get('mode')).toBe('basename')
+  expect(backUrl.searchParams.get('q')).toBe('title.c')
+  expect(backUrl.searchParams.get('snapshot_id')).toBe('pin-A')
 })

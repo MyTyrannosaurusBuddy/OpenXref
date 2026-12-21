@@ -563,7 +563,8 @@ interface UrlState {
   line?: number
   /** 1-based UTF-16 character in the URL. */
   char?: number
-  /** Explicit pinned snapshot for a file permalink (loaded snapshot id). */
+  /** Explicit pinned snapshot for a file permalink or exact-filename search
+   * history entry (captured loaded snapshot id). */
   snapshot?: string
 }
 
@@ -1316,7 +1317,18 @@ async function runSearch(
   resultBatch += 1
   searchPending = null
   searchInput.value = query
-  if (record) recordState({ q: query, mode }, 'push')
+  if (record) {
+    // Exact filename searches record the pin captured before the request so
+    // copied/reloaded/Back history entries cannot silently fall back to a
+    // different loaded snapshot. Existing Full/File/etc. history semantics
+    // stay unpinned as before.
+    recordState(
+      mode === 'basename'
+        ? { q: query, mode, snapshot: requestPin }
+        : { q: query, mode },
+      'push',
+    )
+  }
   currentPath = null
   currentEndLine = 0
   clearXref()
