@@ -169,6 +169,13 @@ interface MockOptions {
   fileHistoryDelayMs?: number
   fileHistoryGate?: Promise<void>
   fileHistoryCapability?: boolean
+  /** Optional opt-in #84 paged history response/error per request. */
+  fileHistoryPagesCapability?: boolean
+  fileHistoryPages?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  fileHistoryPagesDelayMs?: number | ((url: URL) => number)
+  fileHistoryPagesGate?: Promise<void> | ((url: URL) => Promise<void>)
   /** Optional explicit blame response/error per request. */
   fileBlame?:
     | { status?: number; json: Record<string, unknown> }
@@ -388,6 +395,33 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       })
       return
     }
+    if (p === '/api/v1/file/history/pages') {
+      const delayMs =
+        typeof options.fileHistoryPagesDelayMs === 'function'
+          ? options.fileHistoryPagesDelayMs(url)
+          : options.fileHistoryPagesDelayMs ?? 0
+      await delay(delayMs)
+      if (options.fileHistoryPagesGate) {
+        const gate =
+          typeof options.fileHistoryPagesGate === 'function'
+            ? options.fileHistoryPagesGate(url)
+            : options.fileHistoryPagesGate
+        await gate
+      }
+      const custom =
+        typeof options.fileHistoryPages === 'function'
+          ? options.fileHistoryPages(url)
+          : options.fileHistoryPages
+      if (custom) {
+        await route.fulfill({ status: custom.status ?? 200, json: custom.json })
+        return
+      }
+      await route.fulfill({
+        status: 500,
+        json: { error: 'history pages fixture not configured', code: 'internal' },
+      })
+      return
+    }
     if (p === '/api/v1/file/history') {
       const delayMs = options.fileHistoryDelayMs ?? 0
       await delay(delayMs)
@@ -551,6 +585,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           features: {
             tree_direct_children_pagination: true,
             ...(options.fileHistoryCapability === false ? {} : { file_history: true }),
+            ...(options.fileHistoryPagesCapability === true
+              ? { file_history_pages: true }
+              : {}),
             ...(options.fileBlameCapability === false ? {} : { file_blame: true }),
             file_diff: diffEnabled,
           },
@@ -4947,6 +4984,671 @@ test('closing a pending history panel keeps it closed after the response arrives
   await expect(page.locator('.cm-content')).toContainText('panic')
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
   expect(page.url()).toBe(beforeUrl)
+})
+
+const historyPageEntry = (commit: string, subject: string) => ({
+  commit,
+  parents: [],
+  author_name: 'Page Author',
+  author_email: 'page@example.test',
+  author_time: 1700000001,
+  committer_time: 1700000002,
+  subject,
+})
+
+const historyPageResponse = (
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  snapshot_id: SNAPSHOT,
+  recorded_commit: 'a'.repeat(40),
+  path: 'src/systemcalls.c',
+  page_size: 20,
+  max_commits_scanned: 256,
+  max_output_bytes: 262144,
+  entries: [],
+  commits_scanned: 1,
+  output_bytes: 100,
+  has_next: false,
+  range_exhausted: true,
+  complete: true,
+  truncated: false,
+  shallow: false,
+  renames_followed: false,
+  rename_boundary_note:
+    'file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path',
+  incomplete_reasons: [],
+  next_page_token: null,
+  ...overrides,
+})
+
+test('file history pages use strict #84 query shapes, append in order, and ignore duplicate clicks', async ({
+  page,
+}) => {
+  const pageRequests: URL[] = []
+  let legacyRequests = 0
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const p = url.pathname.replace(/^\/openxref/, '')
+    if (p === '/api/v1/file/history/pages') pageRequests.push(url)
+    if (p === '/api/v1/file/history') legacyRequests += 1
+  })
+  const entries = [
+    historyPageEntry('1'.repeat(40), 'PAGE ONE A'),
+    historyPageEntry('2'.repeat(40), 'PAGE ONE B'),
+    historyPageEntry('3'.repeat(40), 'PAGE TWO A'),
+  ]
+  await installMocks(page, {
+    fileHistoryPagesCapability: true,
+    fileHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token === 'tok-1') {
+        return {
+          json: historyPageResponse({
+            entries: [entries[2]],
+            has_next: true,
+            range_exhausted: false,
+            complete: false,
+            next_page_token: 'tok-2',
+            commits_scanned: 3,
+            output_bytes: 300,
+          }),
+        }
+      }
+      if (token === 'tok-2') {
+        return {
+          json: historyPageResponse({
+            entries: [],
+            has_next: false,
+            range_exhausted: true,
+            complete: true,
+            next_page_token: null,
+            commits_scanned: 4,
+            output_bytes: 400,
+          }),
+        }
+      }
+      return {
+        json: historyPageResponse({
+          entries: [entries[0], entries[1]],
+          has_next: true,
+          range_exhausted: false,
+          complete: false,
+          next_page_token: 'tok-1',
+          commits_scanned: 2,
+          output_bytes: 200,
+        }),
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const initialUrl = page.url()
+  expect(pageRequests).toHaveLength(0)
+  expect(legacyRequests).toBe(0)
+
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-panel')).toBeVisible()
+  await expect(page.locator('.file-history-entry')).toHaveCount(2)
+  expect(pageRequests).toHaveLength(1)
+  expect(legacyRequests).toBe(0)
+  const firstUrl = pageRequests[0]
+  expect([...firstUrl.searchParams.keys()].sort()).toEqual(['path', 'snapshot_id'])
+  expect(firstUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(firstUrl.searchParams.get('path')).toBe('src/systemcalls.c')
+  await expect(page.locator('.file-history-subject')).toContainText(
+    `Recorded commit ${'a'.repeat(40)}`,
+  )
+  await expect(page.locator('.file-history-subject')).toContainText(
+    `snapshot ${SNAPSHOT}`,
+  )
+  await expect(page.locator('.file-history-path')).toHaveText('src/systemcalls.c')
+  await expect(page.locator('.file-history-range')).toContainText('Entries 2 (1 page)')
+  await expect(page.locator('.file-history-range')).toContainText('page size 20')
+  await expect(page.locator('.file-history-more')).toBeVisible()
+  await expect(page.locator('.file-history-more')).toHaveText('Load more')
+  await expect(page.locator('.file-history-complete')).toHaveCount(0)
+  await expect(page.locator('.file-history-partial')).toHaveCount(0)
+  await expect(page.locator('.file-history-body')).toHaveAttribute(
+    'data-pages-loaded',
+    '1',
+  )
+  await expect(page.locator('.file-history-body')).toHaveAttribute('data-has-next', 'true')
+  await expect(page.locator('.file-history-body')).toHaveAttribute('data-complete', 'false')
+
+  // Drain the click queue synchronously: only one in-flight continuation may
+  // be sent for this page position.
+  await page.locator('.file-history-more').evaluate((element: HTMLButtonElement) => {
+    element.click()
+    element.click()
+    element.click()
+  })
+  await expect(page.locator('.file-history-entry')).toHaveCount(3)
+  expect(pageRequests).toHaveLength(2)
+  const secondUrl = pageRequests[1]
+  expect([...secondUrl.searchParams.keys()].sort()).toEqual(['page_token'])
+  expect(secondUrl.searchParams.get('page_token')).toBe('tok-1')
+  expect(secondUrl.searchParams.get('snapshot_id')).toBeNull()
+  expect(secondUrl.searchParams.get('path')).toBeNull()
+  expect(secondUrl.searchParams.get('page_size')).toBeNull()
+  const rows = page.locator('.file-history-entry')
+  for (let i = 0; i < entries.length; i += 1) {
+    await expect(rows.nth(i)).toHaveAttribute('data-commit', entries[i].commit)
+    await expect(rows.nth(i)).toHaveAttribute('data-subject', entries[i].subject)
+    await expect(rows.nth(i)).toContainText(entries[i].subject)
+  }
+  await expect(page.locator('.file-history-range')).toContainText('Entries 3 (2 pages)')
+  await expect(page.locator('.file-history-more')).toBeVisible()
+
+  await page.locator('.file-history-more').click()
+  await expect(page.locator('.file-history-more')).toHaveCount(0)
+  await expect(page.locator('.file-history-entry')).toHaveCount(3)
+  expect(pageRequests).toHaveLength(3)
+  const thirdUrl = pageRequests[2]
+  expect([...thirdUrl.searchParams.keys()].sort()).toEqual(['page_token'])
+  expect(thirdUrl.searchParams.get('page_token')).toBe('tok-2')
+  await expect(page.locator('.file-history-page-empty')).toBeVisible()
+  await expect(page.locator('.file-history-page-empty')).toContainText(
+    'no additional entries',
+  )
+  await expect(page.locator('.file-history-empty')).toHaveCount(0)
+  await expect(page.locator('.file-history-complete')).toBeVisible()
+  await expect(page.locator('.file-history-complete')).toContainText('Complete')
+  await expect(page.locator('.file-history-partial')).toHaveCount(0)
+  await expect(page.locator('.file-history-restart')).toHaveCount(0)
+  await expect(page.locator('.file-history-range')).toContainText('Entries 3 (3 pages)')
+  await expect(page.locator('.file-history-body')).toHaveAttribute('data-pages-loaded', '3')
+  await expect(page.locator('.file-history-body')).toHaveAttribute('data-has-next', 'false')
+  await expect(page.locator('.file-history-body')).toHaveAttribute('data-complete', 'true')
+  expect(page.url()).toBe(initialUrl)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+})
+
+test('file history falls back to legacy one-shot when pages capability is unavailable', async ({
+  page,
+}) => {
+  let pageRequests = 0
+  let legacyRequests = 0
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const p = url.pathname.replace(/^\/openxref/, '')
+    if (p === '/api/v1/file/history/pages') pageRequests += 1
+    if (p === '/api/v1/file/history') legacyRequests += 1
+  })
+  await installMocks(page, { fileHistoryPagesCapability: false })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(1)
+  await expect(page.locator('.file-history-complete')).toBeVisible()
+  expect(legacyRequests).toBe(1)
+  expect(pageRequests).toBe(0)
+  await expect(page.locator('.file-history-more')).toHaveCount(0)
+})
+
+test('file history pages separate scan/byte/shallow partial reasons and keep loaded entries', async ({
+  page,
+}) => {
+  await installMocks(page, {
+    fileHistoryPagesCapability: true,
+    fileHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token === 'tok-partial') {
+        return {
+          json: historyPageResponse({
+            entries: [historyPageEntry('2'.repeat(40), 'SECOND PARTIAL ENTRY')],
+            has_next: false,
+            range_exhausted: true,
+            complete: false,
+            truncated: true,
+            shallow: true,
+            incomplete_reasons: [
+              'commit_scan_limit_reached',
+              'output_byte_limit_reached',
+              'shallow_repository',
+            ],
+            next_page_token: null,
+            commits_scanned: 2,
+            output_bytes: 150,
+          }),
+        }
+      }
+      return {
+        json: historyPageResponse({
+          entries: [historyPageEntry('1'.repeat(40), 'FIRST PARTIAL ENTRY')],
+          has_next: true,
+          range_exhausted: false,
+          complete: false,
+          truncated: false,
+          shallow: true,
+          incomplete_reasons: ['shallow_repository'],
+          next_page_token: 'tok-partial',
+        }),
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(1)
+  const partial = page.locator('.file-history-partial')
+  await expect(partial).toBeVisible()
+  await expect(partial).toHaveAttribute('data-complete', 'false')
+  await expect(partial.locator('.file-history-partial-shallow')).toBeVisible()
+  await expect(partial.locator('.file-history-partial-scan')).toHaveCount(0)
+  await expect(partial.locator('.file-history-partial-bytes')).toHaveCount(0)
+  await expect(page.locator('.file-history-complete')).toHaveCount(0)
+  await expect(page.locator('.file-history-more')).toBeVisible()
+
+  await page.locator('.file-history-more').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(2)
+  await expect(page.locator('.file-history-entry').nth(0)).toContainText(
+    'FIRST PARTIAL ENTRY',
+  )
+  await expect(page.locator('.file-history-entry').nth(1)).toContainText(
+    'SECOND PARTIAL ENTRY',
+  )
+  await expect(partial).toHaveAttribute(
+    'data-incomplete-reasons',
+    'commit_scan_limit_reached,output_byte_limit_reached,shallow_repository',
+  )
+  await expect(partial.locator('.file-history-partial-scan')).toBeVisible()
+  await expect(partial.locator('.file-history-partial-scan')).toContainText(
+    'commit_scan_limit_reached',
+  )
+  await expect(partial.locator('.file-history-partial-bytes')).toBeVisible()
+  await expect(partial.locator('.file-history-partial-bytes')).toContainText(
+    'output_byte_limit_reached',
+  )
+  await expect(partial.locator('.file-history-partial-shallow')).toBeVisible()
+  await expect(partial.locator('.file-history-partial-shallow')).toContainText(
+    'shallow_repository',
+  )
+  await expect(page.locator('.file-history-complete')).toHaveCount(0)
+  await expect(page.locator('.file-history-more')).toHaveCount(0)
+  await expect(page.locator('.file-history-restart')).toHaveCount(0)
+})
+
+test('file history pages map typed errors, never auto-retry, and restart replaces from the first page', async ({
+  page,
+}) => {
+  const errors = [
+    {
+      status: 409,
+      code: 'file_history_page_conflict',
+      title: 'History page position conflict',
+    },
+    {
+      status: 409,
+      code: 'file_history_page_mismatch',
+      title: 'History page token mismatch',
+    },
+    {
+      status: 409,
+      code: 'file_history_pages_unavailable',
+      title: 'Paged history unavailable',
+    },
+    {
+      status: 410,
+      code: 'file_history_page_unavailable',
+      title: 'History page unavailable',
+    },
+    {
+      status: 400,
+      code: 'invalid_page_token',
+      title: 'Invalid history page token',
+    },
+    {
+      status: 500,
+      code: 'internal',
+      title: 'History request failed',
+    },
+  ]
+  let currentError = errors[0]
+  let initialCount = 0
+  const initialRequests: URL[] = []
+  const continuationRequests: URL[] = []
+  await installMocks(page, {
+    fileHistoryPagesCapability: true,
+    fileHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token) {
+        continuationRequests.push(url)
+        return {
+          status: currentError.status,
+          json: { error: `fixture ${currentError.code}`, code: currentError.code },
+        }
+      }
+      initialRequests.push(url)
+      initialCount += 1
+      return {
+        json: historyPageResponse({
+          entries: [
+            historyPageEntry(
+              `${'0'.repeat(39)}${initialCount}`,
+              `Initial session ${initialCount}`,
+            ),
+          ],
+          has_next: true,
+          range_exhausted: false,
+          complete: false,
+          next_page_token: `tok-${initialCount}`,
+        }),
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(1)
+  await expect(page.locator('.file-history-entry')).toContainText('Initial session 1')
+  for (let i = 0; i < errors.length; i += 1) {
+    currentError = errors[i]
+    const before = continuationRequests.length
+    await page.locator('.file-history-more').click()
+    const box = page.locator('.file-history-page-error')
+    await expect(box).toBeVisible()
+    await expect(box).toHaveAttribute('data-error-code', errors[i].code)
+    await expect(box).toContainText(errors[i].title)
+    await expect(box).toContainText(`(${errors[i].code})`)
+    await expect(page.locator('.file-history-entry')).toHaveCount(1)
+    await expect(page.locator('.file-history-entry')).toContainText(
+      `Initial session ${initialCount}`,
+    )
+    await expect(page.locator('.file-history-more')).toHaveCount(0)
+    await expect(page.locator('.file-history-restart')).toBeVisible()
+    expect(continuationRequests).toHaveLength(before + 1)
+    await page.waitForTimeout(80)
+    expect(continuationRequests).toHaveLength(before + 1)
+
+    const previousSession = initialCount
+    const nextSession = initialCount + 1
+    await page.locator('.file-history-restart').click()
+    await expect(page.locator('.file-history-entry')).toContainText(
+      `Initial session ${nextSession}`,
+    )
+    await expect(page.locator('.file-history-entry')).not.toContainText(
+      `Initial session ${previousSession}`,
+    )
+    await expect(page.locator('.file-history-page-error')).toHaveCount(0)
+    await expect(page.locator('.file-history-restart')).toHaveCount(0)
+    await expect(page.locator('.file-history-more')).toBeVisible()
+    expect(initialRequests).toHaveLength(initialCount)
+    const restartRequest = initialRequests[initialRequests.length - 1]
+    expect([...restartRequest.searchParams.keys()].sort()).toEqual([
+      'path',
+      'snapshot_id',
+    ])
+    expect(restartRequest.searchParams.get('page_token')).toBeNull()
+    expect(restartRequest.searchParams.get('path')).toBe('src/systemcalls.c')
+    expect(restartRequest.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  }
+})
+
+test('delayed history page response is dropped after switching file and Back', async ({
+  page,
+}) => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let started!: () => void
+  const continuationStarted = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  await installMocks(page, {
+    fileHistoryPagesCapability: true,
+    fileHistoryPagesGate: (url) => {
+      if (url.searchParams.get('page_token') === 'tok-A1') {
+        started()
+        return gate
+      }
+      return Promise.resolve()
+    },
+    fileHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token === 'tok-A1') {
+        return {
+          json: historyPageResponse({
+            entries: [historyPageEntry('c'.repeat(40), 'STALE PAGE TWO MUST NOT WIN')],
+            has_next: false,
+            range_exhausted: true,
+            complete: true,
+            next_page_token: null,
+          }),
+        }
+      }
+      return {
+        json: historyPageResponse({
+          entries: [historyPageEntry('b'.repeat(40), 'INITIAL HISTORY PAGE')],
+          has_next: true,
+          range_exhausted: false,
+          complete: false,
+          next_page_token: 'tok-A1',
+        }),
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(1)
+  await page.locator('.file-history-more').click()
+  await expect(page.locator('.file-history-more')).toBeDisabled()
+  await continuationStarted
+
+  // Switch to another file on the same pinned snapshot while the continuation
+  // response is held.
+  await page.locator('#filebar .file-link', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-row', { hasText: 'two.c' })).toBeVisible()
+  await page.locator('.dir-row', { hasText: 'two.c' }).click()
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect(page.locator('.cm-content')).toContainText('void fast')
+  const twoUrl = page.url()
+  release()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await expect(page.locator('.file-history-entry')).toHaveCount(0)
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect(page.locator('.cm-content')).toContainText('void fast')
+  expect(page.url()).toBe(twoUrl)
+
+  // Back restores the directory then the original pinned file; the stale
+  // continuation must not resurrect the panel or append any entry.
+  await page.goBack()
+  await expect(page.locator('.dir-row', { hasText: 'systemcalls.c' })).toBeVisible()
+  await page.goBack()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await expect(page.locator('.file-history-entry')).toHaveCount(0)
+  const backUrl = new URL(page.url())
+  expect(backUrl.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(backUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('closing and reopening the same path uses a new session and drops old delayed success', async ({
+  page,
+}) => {
+  let releaseOld!: () => void
+  const oldGate = new Promise<void>((resolve) => {
+    releaseOld = resolve
+  })
+  let startedOld!: () => void
+  const oldStarted = new Promise<void>((resolve) => {
+    startedOld = resolve
+  })
+  let initialCount = 0
+  const tokenRequests: string[] = []
+  await installMocks(page, {
+    fileHistoryPagesCapability: true,
+    fileHistoryPagesGate: (url) => {
+      if (url.searchParams.get('page_token') === 'old-token') {
+        startedOld()
+        return oldGate
+      }
+      return Promise.resolve()
+    },
+    fileHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token) {
+        tokenRequests.push(token)
+        if (token === 'old-token') {
+          return {
+            json: historyPageResponse({
+              entries: [historyPageEntry('d'.repeat(40), 'STALE OLD PAGE TWO')],
+              has_next: false,
+              range_exhausted: true,
+              complete: true,
+              next_page_token: null,
+            }),
+          }
+        }
+        return {
+          json: historyPageResponse({
+            entries: [historyPageEntry('f'.repeat(40), 'NEW PAGE TWO')],
+            has_next: false,
+            range_exhausted: true,
+            complete: true,
+            next_page_token: null,
+          }),
+        }
+      }
+      initialCount += 1
+      if (initialCount === 1) {
+        return {
+          json: historyPageResponse({
+            entries: [historyPageEntry('e'.repeat(40), 'OLD INITIAL PAGE ONE')],
+            has_next: true,
+            range_exhausted: false,
+            complete: false,
+            next_page_token: 'old-token',
+          }),
+        }
+      }
+      return {
+        json: historyPageResponse({
+          entries: [historyPageEntry('1'.repeat(40), 'NEW INITIAL PAGE ONE')],
+          has_next: true,
+          range_exhausted: false,
+          complete: false,
+          next_page_token: 'new-token',
+        }),
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toContainText('OLD INITIAL PAGE ONE')
+  const oldUrl = page.url()
+  await page.locator('.file-history-more').click()
+  await oldStarted
+  await page.locator('.file-history-close').click()
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(1)
+  await expect(page.locator('.file-history-entry')).toContainText('NEW INITIAL PAGE ONE')
+  await expect(page.locator('.file-history-entry')).not.toContainText('OLD INITIAL PAGE ONE')
+  releaseOld()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.file-history-entry')).toHaveCount(1)
+  await expect(page.locator('.file-history-entry')).toContainText('NEW INITIAL PAGE ONE')
+  await expect(page.locator('.file-history-panel')).not.toContainText('STALE OLD PAGE TWO')
+  await expect(page.locator('.file-history-body')).toHaveAttribute('data-pages-loaded', '1')
+  await expect(page.locator('.file-history-page-error')).toHaveCount(0)
+  await expect(page.locator('.file-history-more')).toBeEnabled()
+  await page.locator('.file-history-more').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(2)
+  await expect(page.locator('.file-history-entry').nth(0)).toContainText('NEW INITIAL PAGE ONE')
+  await expect(page.locator('.file-history-entry').nth(1)).toContainText('NEW PAGE TWO')
+  await expect(page.locator('.file-history-complete')).toBeVisible()
+  expect(tokenRequests).toEqual(['old-token', 'new-token'])
+  expect(page.url()).toBe(oldUrl)
+})
+
+test('delayed old history page error cannot overwrite a reopened same-path panel', async ({
+  page,
+}) => {
+  let releaseOld!: () => void
+  const oldGate = new Promise<void>((resolve) => {
+    releaseOld = resolve
+  })
+  let startedOld!: () => void
+  const oldStarted = new Promise<void>((resolve) => {
+    startedOld = resolve
+  })
+  let initialCount = 0
+  await installMocks(page, {
+    fileHistoryPagesCapability: true,
+    fileHistoryPagesGate: (url) => {
+      if (url.searchParams.get('page_token') === 'old-error-token') {
+        startedOld()
+        return oldGate
+      }
+      return Promise.resolve()
+    },
+    fileHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token === 'old-error-token') {
+        return {
+          status: 409,
+          json: { error: 'old page conflict', code: 'file_history_page_conflict' },
+        }
+      }
+      if (token === 'new-token') {
+        return {
+          json: historyPageResponse({
+            entries: [historyPageEntry('3'.repeat(40), 'NEW SECOND PAGE')],
+            has_next: false,
+            range_exhausted: true,
+            complete: true,
+            next_page_token: null,
+          }),
+        }
+      }
+      initialCount += 1
+      if (initialCount === 1) {
+        return {
+          json: historyPageResponse({
+            entries: [historyPageEntry('1'.repeat(40), 'FIRST OPEN ENTRY')],
+            has_next: true,
+            range_exhausted: false,
+            complete: false,
+            next_page_token: 'old-error-token',
+          }),
+        }
+      }
+      return {
+        json: historyPageResponse({
+          entries: [historyPageEntry('2'.repeat(40), 'REOPENED ENTRY')],
+          has_next: true,
+          range_exhausted: false,
+          complete: false,
+          next_page_token: 'new-token',
+        }),
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toContainText('FIRST OPEN ENTRY')
+  await page.locator('.file-history-more').click()
+  await oldStarted
+  await page.locator('.file-history-close').click()
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toContainText('REOPENED ENTRY')
+  releaseOld()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.file-history-entry')).toHaveCount(1)
+  await expect(page.locator('.file-history-entry')).toContainText('REOPENED ENTRY')
+  await expect(page.locator('.file-history-page-error')).toHaveCount(0)
+  await expect(page.locator('.file-history-error')).toHaveCount(0)
+  await expect(page.locator('.file-history-more')).toBeEnabled()
+  await page.locator('.file-history-more').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(2)
+  await expect(page.locator('.file-history-entry').nth(1)).toContainText('NEW SECOND PAGE')
+  await expect(page.locator('.file-history-complete')).toBeVisible()
 })
 
 test('file blame is explicit, uses the rendered pin/path/loaded range, and renders ordered attribution', async ({

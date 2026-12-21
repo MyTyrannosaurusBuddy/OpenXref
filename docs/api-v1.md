@@ -1143,6 +1143,41 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
 - 既有回归：`cargo test -p xref-server --test file_history -- --nocapture`
   5 项保持通过；`cargo test -p xref-index --test git_history_paged` /
   `git_history_paged_trace` #83 库语义不变。
+- Web 文件历史面板「加载更多」（#85，前端 `web/src/main.ts` / `style.css`）：
+  仅当 capabilities `features.file_history_pages=true` 且已渲染文件
+  `snapshotId === 当前 pin` 时使用本路由；否则回到 #75 一次性
+  `/api/v1/file/history`（未启用/不可用时不请求本路由）。进入文件本身不请求
+  历史，只有点击 `File history` 才发首次请求，query 严格只有 `snapshot_id` +
+  `path`（省略 page_size 用服务端默认 20；不携带预算/root/commit）；每次显式
+  点击 `Load more`（`.file-history-more`）只发一页 `?page_token=...` 请求，
+  不自动扫后续页；同步置 in-flight + disabled，双击/重复点击被忽略。独立
+  `fileHistoryPageToken` + 捕获 `panelToken/viewEpoch/detailEpoch/currentPath/
+  snapshotId/next_page_token` 校验分页会话；切文件、切快照、关闭后同路径重开、
+  Back/Forward、打开其它面板都使旧成功与旧错误失效，重开同路径必须创建新会话
+  新 token，绝不复用旧 `page_token`，旧响应不能改面板/URL/标题。已显示条目
+  只按返回顺序追加（不重排不去重），响应 `snapshot_id`/`path` 不符按
+  `snapshot_mismatch` 处理；状态明确区分空页（首屏空 `.file-history-empty`
+  或后续 `.file-history-page-empty`，保留已加载条目）、`complete=true` 终态
+  （`.file-history-complete`，无 Load more）、partial（`.file-history-partial`
+  中 `.file-history-partial-scan` / `-bytes` / `-shallow` 分开且可并存，
+  保留已显示条目，`has_next=true` 时仍可 Load more，终态 partial 不显示
+  Load more/complete）、409（`file_history_page_conflict` /
+  `file_history_page_mismatch` / `file_history_pages_unavailable` /
+  `snapshot_mismatch`）、410（`file_history_page_unavailable`）、400
+  (`invalid_page_token`) 与通用/网络失败，均以 `.file-history-page-error`
+  `data-error-code` + 不同标题展示。失败不自动重试同一 token、不混拼两次
+  会话，保留已显示条目并提供显式 `Restart history`（`.file-history-restart`）
+  从新首屏请求替换列表。既有 #75 一次性历史、blame/diff 面板、搜索、
+  permalink、键盘/链接行为保持不变。
+  测试：`web/tests/xref-nav.spec.ts` 新增 7 项 hermetic（严格查询/顺序追加/
+  双击单请求/空终页/complete；未启用回退 #75；scan/byte/shallow partial 并存；
+  409/410/400/500 映射+无自动重试+Restart 首屏替换；延迟旧续页切文件+Back
+  丢弃；关闭同路径重开丢弃旧成功且用新 token；旧错误不覆盖重开面板），全套
+  `npm run test:ui` 127 passed；新增真实 `web/tests/file-history-pages-real.e2e.ts`
+  4 项（40 hits+prelude 真实 Git/HTTP/Git log 对拍 + 三连击只发一次续页 +
+  20+20+空终页 complete；真实 shallow partial + 未启用 legacy 回归；延迟真实
+  续页在切文件/Back/同路径关开丢弃；服务重启真实 410 保留条目 + Restart 新
+  会话），加入 `playwright.real.config.ts`，`npm run test:ui:real` 运行。
 
 ## 5. `GET /api/v1/xref/spans`
 

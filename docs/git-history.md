@@ -261,7 +261,10 @@ id + blake3 keyed MAC 绑定 snapshot_id/path/位置序号，页面响应原样�
 `docs/api-v1.md` §4.5 与
 `crates/xref-server/tests/file_history_pages.rs`、
 `crates/xref-cli/tests/file_history_pages_serve.rs`；#83 库接口与 one-shot
-HTTP 行为保持不变。
+HTTP 行为保持不变。Web 文件历史面板 #85 仅在该路由能力与当前 pin 同时
+满足时通过 `Load more` 显式逐页调用（首屏仅 `snapshot_id`/`path`、续页仅
+`page_token`），否则回退 #75 one-shot 面板；详见 `docs/api-v1.md` §4.5 与
+`web/tests/README.md`。
 
 ## Rename 边界
 

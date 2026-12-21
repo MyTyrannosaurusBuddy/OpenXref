@@ -100,6 +100,27 @@ interface FileHistoryResponse {
   rename_boundary_note: string
   incomplete_reasons: string[]
 }
+/** One page from the opt-in #84 /api/v1/file/history/pages adapter. */
+interface FileHistoryPageResponse {
+  snapshot_id: string
+  recorded_commit: string
+  path: string
+  page_size: number
+  max_commits_scanned: number
+  max_output_bytes: number
+  entries: FileHistoryEntry[]
+  commits_scanned: number
+  output_bytes: number
+  has_next: boolean
+  range_exhausted: boolean
+  complete: boolean
+  truncated: boolean
+  shallow: boolean
+  renames_followed: boolean
+  rename_boundary_note: string
+  incomplete_reasons: string[]
+  next_page_token: string | null
+}
 interface FileBlameLine {
   line_number: number
   commit: string
@@ -307,6 +328,7 @@ interface CapabilitiesResponse {
   features?: {
     tree_direct_children_pagination?: boolean
     file_history?: boolean
+    file_history_pages?: boolean
     file_blame?: boolean
     file_diff?: boolean
   }
@@ -785,6 +807,32 @@ let fileHistoryPanel: {
   detail: number
 } | null = null
 let fileHistoryCapability: boolean | null = null
+let fileHistoryPagesCapability: boolean | null = null
+/** Independent ownership for the stateful #84 paged history session. It is
+ * deliberately separate from fileHistoryToken: closing and reopening the
+ * same path gets a fresh identity and can never reuse/continue an old
+ * page_token or accept its late success/error. */
+let fileHistoryPageToken = 0
+interface FileHistoryPageSession {
+  identity: number
+  panelToken: number
+  path: string
+  snapshot: string
+  epoch: number
+  detail: number
+  nextToken: string | null
+  inFlight: boolean
+  failed: boolean
+  entries: FileHistoryEntry[]
+  pagesLoaded: number
+  panel: HTMLElement
+  body: HTMLElement | null
+  rangeEl: HTMLElement | null
+  statusEl: HTMLElement | null
+  listEl: HTMLElement | null
+  controlsEl: HTMLElement | null
+}
+let activeFileHistoryPageSession: FileHistoryPageSession | null = null
 /** Explicit blame-panel request ownership; independent of viewEpoch so
  * opening/closing the panel never invalidates in-flight file/xref/refs
  * requests. A token is reused for stale path/range/pin/closed-panel drops. */
@@ -866,12 +914,14 @@ async function loadDirectoryPaginationCapability() {
   directoryPageSizeMax = DIRECTORY_PAGE_SIZE
   directoryCapabilityError = null
   fileHistoryCapability = null
+  fileHistoryPagesCapability = null
   fileBlameCapability = null
   fileDiffCapability = null
   fileDiffPair = null
   try {
     const caps = await api<CapabilitiesResponse>('/api/v1/capabilities')
     fileHistoryCapability = caps.features?.file_history === true
+    fileHistoryPagesCapability = caps.features?.file_history_pages === true
     fileBlameCapability = caps.features?.file_blame === true
     fileDiffCapability = caps.features?.file_diff === true
     fileDiffPair = parseFileDiffPair(caps)
@@ -889,6 +939,7 @@ async function loadDirectoryPaginationCapability() {
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) {
       fileHistoryCapability = false
+      fileHistoryPagesCapability = false
       fileBlameCapability = false
       fileDiffCapability = false
       fileDiffPair = null
@@ -897,6 +948,7 @@ async function loadDirectoryPaginationCapability() {
     }
     // Transient failure (5xx/network/parse): never silently downgrade to the
     // unbounded legacy directory request; expose an explicit retryable error.
+    fileHistoryPagesCapability = false
     fileDiffCapability = false
     fileDiffPair = null
     directoryPaginationMode = 'error'
@@ -2442,6 +2494,8 @@ function scrollToAbsolute(line0: number, smooth = false) {
 function clearXref() {
   fileHistoryToken += 1
   fileHistoryPanel = null
+  fileHistoryPageToken += 1
+  activeFileHistoryPageSession = null
   fileBlameToken += 1
   fileBlamePanel = null
   fileDiffToken += 1
@@ -2456,6 +2510,8 @@ function dismissFileHistoryPanel() {
   if (!fileHistoryPanel) return
   fileHistoryToken += 1
   fileHistoryPanel = null
+  fileHistoryPageToken += 1
+  activeFileHistoryPageSession = null
 }
 
 /** A symbol/include or history panel action supersedes an open blame panel
@@ -2612,42 +2668,494 @@ function renderFileHistory(panel: HTMLElement, res: FileHistoryResponse) {
     )
   } else {
     const list = el('div', 'file-history-entries')
-    for (const entry of res.entries) {
-      const row = el('div', 'file-history-entry')
-      row.dataset.commit = entry.commit
-      row.dataset.parents = entry.parents.join(',')
-      row.dataset.authorName = entry.author_name
-      row.dataset.authorEmail = entry.author_email
-      row.dataset.authorTime = String(entry.author_time)
-      row.dataset.committerTime = String(entry.committer_time)
-      row.dataset.subject = entry.subject
-      const top = el('div', 'file-history-entry-top')
-      top.appendChild(el('span', 'file-history-commit', entry.commit))
-      top.appendChild(el('span', 'file-history-entry-subject', entry.subject))
-      row.appendChild(top)
-      row.appendChild(
-        el(
-          'div',
-          'file-history-entry-meta',
-          `${entry.author_name} <${entry.author_email}> · author ${formatHistoryTime(entry.author_time)} · commit ${formatHistoryTime(entry.committer_time)}`,
-        ),
-      )
-      list.appendChild(row)
-    }
+    for (const entry of res.entries) list.appendChild(renderFileHistoryEntryRow(entry))
     body.appendChild(list)
   }
   panel.appendChild(body)
 }
 
-async function openFileHistory() {
+function renderFileHistoryEntryRow(entry: FileHistoryEntry): HTMLElement {
+  const row = el('div', 'file-history-entry')
+  row.dataset.commit = entry.commit
+  row.dataset.parents = entry.parents.join(',')
+  row.dataset.authorName = entry.author_name
+  row.dataset.authorEmail = entry.author_email
+  row.dataset.authorTime = String(entry.author_time)
+  row.dataset.committerTime = String(entry.committer_time)
+  row.dataset.subject = entry.subject
+  const top = el('div', 'file-history-entry-top')
+  top.appendChild(el('span', 'file-history-commit', entry.commit))
+  top.appendChild(el('span', 'file-history-entry-subject', entry.subject))
+  row.appendChild(top)
+  row.appendChild(
+    el(
+      'div',
+      'file-history-entry-meta',
+      `${entry.author_name} <${entry.author_email}> · author ${formatHistoryTime(entry.author_time)} · commit ${formatHistoryTime(entry.committer_time)}`,
+    ),
+  )
+  return row
+}
+
+function canUseFileHistoryPages(path: string, snapshot: string): boolean {
+  return (
+    fileHistoryPagesCapability === true &&
+    snapshot.length > 0 &&
+    snapshot === snapshotId &&
+    currentPath === path
+  )
+}
+
+function isFileHistoryPageSessionCurrent(
+  session: FileHistoryPageSession,
+): boolean {
+  return (
+    fileHistoryPagesCapability === true &&
+    session.identity === fileHistoryPageToken &&
+    activeFileHistoryPageSession === session &&
+    fileHistoryPanel?.token === session.panelToken &&
+    session.epoch === viewEpoch &&
+    session.detail === detailEpoch &&
+    currentPath === session.path &&
+    snapshotId === session.snapshot &&
+    session.panel.isConnected
+  )
+}
+
+function validateFileHistoryPageResponse(
+  res: FileHistoryPageResponse,
+  path: string,
+  snapshot: string,
+): void {
+  if (!res || res.snapshot_id !== snapshot || res.path !== path) {
+    throw new SnapshotError(
+      'history page response does not match the rendered path/snapshot',
+      409,
+      'snapshot_mismatch',
+    )
+  }
+  if (!Array.isArray(res.entries)) {
+    throw new Error('history page response has no entries array')
+  }
+  if (res.has_next === true) {
+    if (typeof res.next_page_token !== 'string' || res.next_page_token.length === 0) {
+      throw new Error('history page response has_next without next_page_token')
+    }
+  }
+}
+
+function historyPageErrorDetails(error: unknown): {
+  code: string
+  title: string
+  message: string
+} {
+  if (error instanceof SnapshotError) {
+    const code = error.code || 'snapshot_mismatch'
+    const titles: Record<string, string> = {
+      snapshot_mismatch: 'Snapshot mismatch',
+      file_history_page_conflict: 'History page position conflict',
+      file_history_page_mismatch: 'History page token mismatch',
+      file_history_pages_unavailable: 'Paged history unavailable',
+    }
+    return {
+      code,
+      title: titles[code] ?? 'History request conflict',
+      message: error.message,
+    }
+  }
+  if (error instanceof ApiError) {
+    const code = error.code || `http_${error.status}`
+    const titles: Record<string, string> = {
+      invalid_page_token: 'Invalid history page token',
+      file_history_page_unavailable: 'History page unavailable',
+      file_history_page_conflict: 'History page position conflict',
+      file_history_page_mismatch: 'History page token mismatch',
+      file_history_pages_unavailable: 'Paged history unavailable',
+      snapshot_mismatch: 'Snapshot mismatch',
+    }
+    return {
+      code,
+      title:
+        titles[code] ??
+        (error.status >= 500 ? 'History request failed' : 'History request rejected'),
+      message: `HTTP ${error.status}: ${error.message}`,
+    }
+  }
+  return {
+    code: 'request_failed',
+    title: 'History request failed',
+    message: String(error),
+  }
+}
+
+function buildPagedHistoryBody(
+  panel: HTMLElement,
+  res: FileHistoryPageResponse,
+  session: FileHistoryPageSession,
+) {
+  const body = el('div', 'file-history-body')
+  const range = el('div', 'file-history-range', '')
+  const status = el('div', 'file-history-status')
+  const list = el('div', 'file-history-entries')
+  const controls = el('div', 'file-history-controls')
+  body.appendChild(
+    el(
+      'div',
+      'file-history-subject',
+      `Recorded commit ${res.recorded_commit} · snapshot ${res.snapshot_id}`,
+    ),
+  )
+  body.appendChild(el('div', 'file-history-path', res.path))
+  body.appendChild(range)
+  body.appendChild(status)
+  body.appendChild(
+    el(
+      'div',
+      'file-history-rename-note',
+      `${res.rename_boundary_note || 'File history follows this literal repo-relative path only; renames are not followed.'}`,
+    ),
+  )
+  body.appendChild(list)
+  body.appendChild(controls)
+  panel.appendChild(body)
+  session.body = body
+  session.rangeEl = range
+  session.statusEl = status
+  session.listEl = list
+  session.controlsEl = controls
+}
+
+function appendPagedHistoryEntries(
+  session: FileHistoryPageSession,
+  entries: FileHistoryEntry[],
+) {
+  if (!session.listEl) return
+  for (const entry of entries) {
+    session.listEl.appendChild(renderFileHistoryEntryRow(entry))
+  }
+}
+
+function historyPartialBlock(res: FileHistoryPageResponse): HTMLElement | null {
+  const reasons = Array.isArray(res.incomplete_reasons)
+    ? res.incomplete_reasons
+    : []
+  const scan = reasons.includes('commit_scan_limit_reached')
+  const bytes = reasons.includes('output_byte_limit_reached')
+  const shallow = res.shallow === true || reasons.includes('shallow_repository')
+  const otherReasons = reasons.filter(
+    (reason) =>
+      reason !== 'commit_scan_limit_reached' &&
+      reason !== 'output_byte_limit_reached' &&
+      reason !== 'shallow_repository',
+  )
+  if (!res.truncated && !res.shallow && reasons.length === 0) return null
+  const block = el(
+    'div',
+    'file-history-partial',
+    `Partial history (${reasons.join(', ') || 'incomplete'}): this is not complete.`,
+  )
+  block.dataset.complete = 'false'
+  block.dataset.incompleteReasons = reasons.join(',')
+  block.dataset.truncated = String(res.truncated)
+  block.dataset.shallow = String(res.shallow)
+  block.setAttribute('role', 'status')
+  if (scan) {
+    block.appendChild(
+      el(
+        'div',
+        'file-history-partial-scan',
+        'Scan cap (commit_scan_limit_reached): not all commits were checked.',
+      ),
+    )
+  }
+  if (bytes) {
+    block.appendChild(
+      el(
+        'div',
+        'file-history-partial-bytes',
+        'Output byte cap (output_byte_limit_reached): output was truncated.',
+      ),
+    )
+  }
+  if (shallow) {
+    block.appendChild(
+      el(
+        'div',
+        'file-history-partial-shallow',
+        'Shallow clone (shallow_repository): history may be incomplete.',
+      ),
+    )
+  }
+  if (otherReasons.length > 0) {
+    block.appendChild(
+      el(
+        'div',
+        'file-history-partial-other',
+        `Other incomplete reason: ${otherReasons.join(', ')}`,
+      ),
+    )
+  } else if (res.truncated && !scan && !bytes) {
+    block.appendChild(
+      el(
+        'div',
+        'file-history-partial-other',
+        'Output was truncated by a server cap.',
+      ),
+    )
+  }
+  return block
+}
+
+function updatePagedHistoryView(
+  session: FileHistoryPageSession,
+  res: FileHistoryPageResponse,
+) {
+  const body = session.body
+  if (!body || !session.rangeEl || !session.statusEl || !session.controlsEl) return
+  body.dataset.snapshotId = res.snapshot_id
+  body.dataset.path = res.path
+  body.dataset.recordedCommit = res.recorded_commit
+  body.dataset.complete = String(res.complete)
+  body.dataset.truncated = String(res.truncated)
+  body.dataset.shallow = String(res.shallow)
+  body.dataset.hasNext = String(res.has_next)
+  body.dataset.rangeExhausted = String(res.range_exhausted)
+  body.dataset.renamesFollowed = String(res.renames_followed)
+  body.dataset.pagesLoaded = String(session.pagesLoaded)
+  session.rangeEl.textContent =
+    `Entries ${session.entries.length} (${session.pagesLoaded} page${session.pagesLoaded === 1 ? '' : 's'})` +
+    ` · commits scanned ${res.commits_scanned} · output ${res.output_bytes} bytes` +
+    ` · page size ${res.page_size} · max commits scanned ${res.max_commits_scanned}` +
+    ` · max output bytes ${res.max_output_bytes}`
+
+  const status = session.statusEl
+  status.replaceChildren()
+  if (session.entries.length === 0) {
+    status.appendChild(
+      el(
+        'div',
+        'file-history-empty',
+        'No file history entries for this path in the pinned snapshot.',
+      ),
+    )
+  }
+  if (res.entries.length === 0) {
+    status.appendChild(
+      el(
+        'div',
+        'file-history-page-empty',
+        session.entries.length === 0
+          ? 'This page returned no history entries.'
+          : 'This page returned no additional entries.',
+      ),
+    )
+  }
+  const partial = historyPartialBlock(res)
+  if (partial) status.appendChild(partial)
+  if (res.complete === true && res.has_next !== true) {
+    status.appendChild(
+      el(
+        'div',
+        'file-history-complete',
+        `Complete — all history entries for the pinned snapshot were loaded (${session.entries.length} entries across ${session.pagesLoaded} page${session.pagesLoaded === 1 ? '' : 's'}).`,
+      ),
+    )
+  } else if (res.has_next === true && !partial) {
+    status.appendChild(
+      el('div', 'file-history-more-status', 'More history entries are available.'),
+    )
+  }
+
+  session.controlsEl.replaceChildren()
+  if (
+    !session.failed &&
+    res.has_next === true &&
+    typeof res.next_page_token === 'string' &&
+    res.next_page_token.length > 0
+  ) {
+    const more = el(
+      'button',
+      'file-link file-history-more',
+      session.inFlight ? 'Loading more…' : 'Load more',
+    )
+    more.type = 'button'
+    more.disabled = session.inFlight
+    more.setAttribute('aria-label', 'Load more file history entries')
+    more.onclick = () => void loadMoreFileHistory(session)
+    session.controlsEl.appendChild(more)
+  }
+}
+
+function renderPagedHistoryError(
+  session: FileHistoryPageSession,
+  error: unknown,
+) {
+  const details = historyPageErrorDetails(error)
+  session.failed = true
+  session.nextToken = null
+  session.inFlight = false
+  const box = el(
+    'div',
+    'file-history-error file-history-page-error',
+    `${details.title} (${details.code}): ${details.message}`,
+  )
+  box.dataset.errorCode = details.code
+  box.setAttribute('role', 'alert')
+  const restart = el('button', 'file-link file-history-restart', 'Restart history')
+  restart.type = 'button'
+  restart.title = 'Start again from the first history page'
+  restart.setAttribute('aria-label', 'Restart file history from the first page')
+  restart.onclick = () => {
+    if (!isFileHistoryPageSessionCurrent(session)) return
+    void openFileHistory(true)
+  }
+  if (session.statusEl && session.controlsEl) {
+    session.statusEl.replaceChildren(box)
+    session.controlsEl.replaceChildren(restart)
+    if (session.body) {
+      session.body.dataset.errorCode = details.code
+      session.body.dataset.error = 'true'
+    }
+    return
+  }
+  const body = el('div', 'file-history-body')
+  body.dataset.snapshotId = session.snapshot
+  body.dataset.path = session.path
+  body.dataset.errorCode = details.code
+  body.dataset.error = 'true'
+  body.appendChild(el('div', 'file-history-path', session.path))
+  body.appendChild(box)
+  const controls = el('div', 'file-history-controls')
+  controls.appendChild(restart)
+  body.appendChild(controls)
+  session.body = body
+  session.panel.appendChild(body)
+}
+
+async function loadMoreFileHistory(session: FileHistoryPageSession) {
+  if (!isFileHistoryPageSessionCurrent(session)) return
+  if (session.inFlight || session.failed) return
+  const token = session.nextToken
+  if (typeof token !== 'string' || token.length === 0) return
+  if (!canUseFileHistoryPages(session.path, session.snapshot)) return
+  const identity = session.identity
+  session.inFlight = true
+  const button =
+    session.controlsEl?.querySelector<HTMLButtonElement>('.file-history-more')
+  if (button) {
+    button.disabled = true
+    button.textContent = 'Loading more…'
+  }
+  try {
+    // #84 continuation requests accept ONLY page_token; requireSnapshot=false
+    // prevents api() from auto-appending snapshot_id.
+    const res = await api<FileHistoryPageResponse>(
+      `/api/v1/file/history/pages?page_token=${qs(token)}`,
+      { requireSnapshot: false, path: session.path },
+    )
+    if (
+      !isFileHistoryPageSessionCurrent(session) ||
+      session.identity !== identity ||
+      session.nextToken !== token
+    ) {
+      return
+    }
+    validateFileHistoryPageResponse(res, session.path, session.snapshot)
+    session.inFlight = false
+    session.pagesLoaded += 1
+    session.entries.push(...res.entries)
+    session.nextToken = res.has_next === true ? res.next_page_token : null
+    appendPagedHistoryEntries(session, res.entries)
+    updatePagedHistoryView(session, res)
+  } catch (e) {
+    if (
+      !isFileHistoryPageSessionCurrent(session) ||
+      session.identity !== identity
+    ) {
+      return
+    }
+    renderPagedHistoryError(session, e)
+  }
+}
+
+async function openPagedFileHistory(
+  panel: HTMLElement,
+  loading: HTMLElement,
+  path: string,
+  snapshot: string,
+  epoch: number,
+  detail: number,
+  panelToken: number,
+) {
+  const identity = ++fileHistoryPageToken
+  const session: FileHistoryPageSession = {
+    identity,
+    panelToken,
+    path,
+    snapshot,
+    epoch,
+    detail,
+    nextToken: null,
+    inFlight: true,
+    failed: false,
+    entries: [],
+    pagesLoaded: 0,
+    panel,
+    body: null,
+    rangeEl: null,
+    statusEl: null,
+    listEl: null,
+    controlsEl: null,
+  }
+  activeFileHistoryPageSession = session
+  try {
+    // #84 first request: exactly snapshot_id and path (page_size omitted to
+    // use the server default); requireSnapshot=false keeps api() from adding
+    // a duplicate snapshot_id or enforcing its own snapshot check.
+    const res = await api<FileHistoryPageResponse>(
+      `/api/v1/file/history/pages?snapshot_id=${qs(snapshot)}&path=${qs(path)}`,
+      { requireSnapshot: false, path },
+    )
+    if (!isFileHistoryPageSessionCurrent(session)) return
+    validateFileHistoryPageResponse(res, path, snapshot)
+    loading.remove()
+    session.inFlight = false
+    session.pagesLoaded = 1
+    session.entries = [...res.entries]
+    session.nextToken = res.has_next === true ? res.next_page_token : null
+    buildPagedHistoryBody(panel, res, session)
+    appendPagedHistoryEntries(session, res.entries)
+    updatePagedHistoryView(session, res)
+  } catch (e) {
+    if (!isFileHistoryPageSessionCurrent(session)) return
+    loading.remove()
+    renderPagedHistoryError(session, e)
+  }
+}
+
+async function openFileHistory(force = false) {
   const path = currentPath
   const snapshot = snapshotId
   if (!path || !snapshot) return
-  dismissFileBlamePanel()
-  dismissFileDiffPanel()
   const epoch = viewEpoch
   const detail = detailEpoch
+  if (
+    !force &&
+    fileHistoryPanel &&
+    fileHistoryPanel.path === path &&
+    fileHistoryPanel.snapshot === snapshot &&
+    fileHistoryPanel.epoch === epoch &&
+    fileHistoryPanel.detail === detail &&
+    (xrefEl.querySelector('.file-history-panel .file-history-loading') ||
+      activeFileHistoryPageSession?.inFlight)
+  ) {
+    return
+  }
+  dismissFileBlamePanel()
+  dismissFileDiffPanel()
   const token = ++fileHistoryToken
+  fileHistoryPageToken += 1
+  activeFileHistoryPageSession = null
   fileHistoryPanel = { token, path, snapshot, epoch, detail }
   const panel = el('div', 'file-history-panel')
   panel.dataset.path = path
@@ -2658,6 +3166,8 @@ async function openFileHistory() {
     if (fileHistoryPanel?.token !== token) return
     fileHistoryToken += 1
     fileHistoryPanel = null
+    fileHistoryPageToken += 1
+    activeFileHistoryPageSession = null
     clearXref()
   }
   panel.appendChild(historyPanelHeader(close))
@@ -2672,6 +3182,10 @@ async function openFileHistory() {
   panel.appendChild(loading)
   xrefEl.replaceChildren(panel)
   xrefEl.scrollTop = 0
+  if (canUseFileHistoryPages(path, snapshot)) {
+    void openPagedFileHistory(panel, loading, path, snapshot, epoch, detail, token)
+    return
+  }
   const isCurrent = () =>
     fileHistoryPanel?.token === token &&
     token === fileHistoryToken &&

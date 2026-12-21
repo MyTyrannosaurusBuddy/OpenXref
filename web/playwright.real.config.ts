@@ -4,6 +4,7 @@ export default defineConfig({
   testDir: './tests',
   testMatch: [
     '**/file-history-real.e2e.ts',
+    '**/file-history-pages-real.e2e.ts',
     '**/file-blame-real.e2e.ts',
     '**/file-diff-real.e2e.ts',
   ],
