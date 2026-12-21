@@ -169,6 +169,10 @@ enum Cmd {
         /// given) is new. Missing/incompatible old generations fail startup.
         #[arg(long = "file-diff-old-snapshot")]
         file_diff_old_snapshot: Option<String>,
+        /// Explicitly enable the loopback-only paged history route
+        /// GET /api/v1/file/history/pages; requires a loopback --bind address.
+        #[arg(long = "file-history-pages")]
+        file_history_pages: bool,
         /// Directory with the built web UI (index.html).
         #[arg(long)]
         static_dir: Option<PathBuf>,
@@ -590,6 +594,7 @@ fn main() -> Result<()> {
             bind,
             snapshot,
             file_diff_old_snapshot,
+            file_history_pages,
             static_dir,
             cors_origin,
         } => {
@@ -609,6 +614,7 @@ fn main() -> Result<()> {
                     .unwrap_or(4),
                 snapshot,
                 file_diff_old_snapshot,
+                file_history_pages,
                 cors_origins: cors_origin,
             })?;
         }

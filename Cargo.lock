@@ -1619,6 +1619,7 @@ dependencies = [
  "axum",
  "blake3",
  "futures-util",
+ "getrandom",
  "http-body-util",
  "protobuf",
  "rusqlite",

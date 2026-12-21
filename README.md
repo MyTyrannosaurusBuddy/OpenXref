@@ -76,6 +76,9 @@ xref serve -i .xref --snapshot gen-... --port 7891
 # Enable GET /api/v1/file/diff with a fixed old retained generation (new = serving snapshot)
 xref serve -i .xref -r /path/to/local/git/repo \
   --file-diff-old-snapshot gen-... --port 7890
+# Opt-in loopback-only paged history route (GET /api/v1/file/history/pages)
+xref serve -i .xref -r /path/to/local/git/repo \
+  --file-history-pages --bind 127.0.0.1 --port 7890
 
 # Local read-only MCP stdio adapter over the loopback backend (file + point xref)
 # stdout carries JSON-RPC only; every read requires an explicit snapshot_id.

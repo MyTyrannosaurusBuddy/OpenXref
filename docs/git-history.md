@@ -242,6 +242,25 @@ loop {
   规则 `UnsupportedRepository` 拒绝，Git 版本/只读 config 保护完全复用既有
   `run_git` 白名单与环境隔离。
 
+## HTTP 分页适配（#84）
+
+`GET /api/v1/file/history/pages` 是 #83 `FileHistorySession` 的独立 HTTP
+适配层（不改 §4.2 `/api/v1/file/history`），详细契约见 `docs/api-v1.md`
+§4.5：默认禁用、CLI 需显式 `--file-history-pages` 且 `--bind` 为 loopback；
+首次 query 严格只允许 `snapshot_id`/`path`/`page_size`（1..=100，默认 20），
+续页只允许不透明 `page_token`；key/value 严格 percent-decode + UTF-8，
+未知/重复/预算/root/commit/revision 参数 400。服务端以进程内随机 session
+id + blake3 keyed MAC 绑定 snapshot_id/path/位置序号，页面响应原样透出 #83
+字段（`has_next`/`range_exhausted`/`complete`/`truncated`/`shallow`/
+`incomplete_reasons` 与 consumed 计数），同位置并发/重复 token 串行后至多
+一个成功、其余 409 conflict（终态清理后 410 unavailable）；会话有界容量/
+空闲过期/最长存活，终态/失败/过期/重启清理，失败映射 typed HTTP error 不
+返回空成功；全部请求仍走现有 `run()` admission + `spawn_blocking`，Git 工作
+不占全局 session map 锁。实现/测试细节见 `docs/api-v1.md` §4.5 与
+`crates/xref-server/tests/file_history_pages.rs`、
+`crates/xref-cli/tests/file_history_pages_serve.rs`；#83 库接口与 one-shot
+HTTP 行为保持不变。
+
 ## Rename 边界
 
 不跟随 rename（不使用 `--follow`）。结果始终显式带
