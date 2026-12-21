@@ -2,8 +2,10 @@
 
 本文件覆盖库内只读 Git history adapter（`crates/xref-index/src/history.rs`，#45）
 与固定提交单文件历史的只读 HTTP 入口（`GET /api/v1/file/history`，#70，见
-`docs/api-v1.md` 第 4.2 节）。不做 blame/diff、UI、rename follow、跨项目历史、
-CLI/MCP 专用命令、自动 fetch 或历史索引；不改核心 workspace/refs/搜索逻辑。
+`docs/api-v1.md` 第 4.2 节）。固定快照的行范围只读 blame 库接口（#77）是同一
+模块内的独立契约，见 `docs/git-blame.md`；history 本身不提供 diff、UI、rename
+follow、跨项目历史、CLI/MCP 专用命令、自动 fetch 或历史索引，也不改核心
+workspace/refs/搜索逻辑。
 
 ## API
 
@@ -132,8 +134,9 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
   scan cap，此时显式 `CommitScanLimitReached`/`truncated=true`，调用方可调高
   或缩小查询范围；这是有界性的有意代价。
 - 库内文件历史 + #70 最小只读 HTTP 入口；不证明 Git 对象签名/可信历史，
-  不跟随 replace refs（`GIT_NO_REPLACE_OBJECTS=1`），不提供 blame/diff 内容、
-  跨仓或 UI 入口。HTTP 入口（`GET /api/v1/file/history`，必填显式
+  不跟随 replace refs（`GIT_NO_REPLACE_OBJECTS=1`），本 history 接口不提供
+  blame/diff 内容、跨仓或 UI 入口（library 固定快照 blame 见
+  `docs/git-blame.md`，无 HTTP/UI）。HTTP 入口（`GET /api/v1/file/history`，必填显式
   `snapshot_id` + `path`，可选 `limit`/`max_commits_scanned`/
   `max_output_bytes`）只读绑定服务端启动时固定的授权本地仓 root（或程序化
   构造未传 root 时回退到 immutable manifest 的 `root`）；请求不能选择仓库

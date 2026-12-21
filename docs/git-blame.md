@@ -1,0 +1,190 @@
+# 固定快照单文件行范围只读 Git blame 库接口（#77）
+
+本契约只覆盖 `xref-index::history` 的 library 层固定快照 blame 接口。
+不改 HTTP、Web、MCP、diff、发布或 history 分页；不提供源码全文、commit
+message 或 UI。
+
+## API
+
+```rust
+use xref_index::history::{
+    pinned_file_blame, pinned_file_blame_for_snapshot, FileBlameOptions,
+};
+
+// 推荐：只使用干净单仓快照 manifest 的 source_revision.commit。
+let blame = pinned_file_blame_for_snapshot(
+    repo_root,
+    &manifest_json,
+    "src/中文 空格 file.c",
+    2, // 1-based inclusive start line
+    4, // 1-based inclusive end line
+    FileBlameOptions::default(),
+)?;
+
+// 低层入口：仅当调用方已持有可信的 recorded commit 时直接查询。
+let blame = pinned_file_blame(
+    repo_root,
+    recorded_commit, // 完整 40/64 hex commit id
+    "src/a.c",
+    2,
+    4,
+    FileBlameOptions::default(),
+)?;
+```
+
+- `repo_root` 必须是单个 Git worktree 的 top-level；路径沿用
+  `validate_path` 的规范化 repo-relative 规则（非空、`/` 分隔、无绝对路径/
+  `..`/`.`/空段/反斜杠/控制字符、长度 <=4096）。
+- 固定快照入口只接受 `manifest["source_revision"]` 中 `kind=="git"`、
+  `status=="clean"` 且带完整 `commit` 的记录；脏/legacy/非 Git/缺少 provenance
+  返回 typed `SnapshotRevisionUnavailable`，不使用 live HEAD、工作树文件或请求
+  传入的任意 revision/root。低层入口也只接受完整 commit id。
+- 返回 `FileBlame`，`lines[]` 按快照内行号升序：
+
+```rust
+pub struct FileBlameOptions {
+    pub max_lines: usize,         // 默认 200，范围 1..=5000
+    pub max_output_bytes: usize,  // 默认 256 KiB，范围 1..=1 MiB
+    pub timeout_ms: u64,          // 默认 5000，范围 1..=30000
+}
+pub struct FileBlameLine {
+    pub line_number: usize,    // 1-based snapshot line
+    pub commit: String,        // porcelain 来源 commit OID（完整 40/64 hex，小写）
+    pub source_path: String,   // porcelain filename 原样（解 C-quoted），不归一化成请求路径
+    pub original_line: usize,  // 1-based 来源文件和来源提交中的原始行号
+}
+pub struct FileBlame {
+    pub recorded_commit: String,
+    pub path: String,
+    pub start_line: usize,        // 请求的 1-based 闭区间
+    pub end_line: usize,
+    pub max_lines: usize,
+    pub max_output_bytes: usize,
+    pub timeout_ms: u64,
+    pub lines: Vec<FileBlameLine>,
+    pub output_bytes: usize,      // 实际从 git blame stdout 读取并保留的字节数（受上限约束）
+    pub complete: bool,
+    pub truncated: bool,
+    pub shallow: bool,
+    pub moves_copies_followed: bool, // 固定 false：不启用 -M/-C
+    pub attribution_note: &'static str,
+    pub incomplete_reasons: Vec<BlameIncompleteReason>,
+}
+```
+
+`BlameIncompleteReason`（`as_str()`）：
+
+- `OutputByteLimitReached` = `output_byte_limit_reached`：`git blame` stdout 超过
+  `max_output_bytes`（子进程被终止/读取截断），只保留上限内完整 porcelain 记录；
+- `TimeoutReached` = `timeout_reached`：`git blame` 子进程超过 `timeout_ms`
+  （被终止），保留超时前已完整解析的记录；
+- `ShallowRepository` = `shallow_repository`：仓库是 shallow，归属可能不完整。
+
+## 区间、预算与错误语义
+
+- 行号是 **1-based 闭区间**。`start_line == 0`、`end_line == 0` 或
+  `start_line > end_line` 返回 typed `BlameError::InvalidLineRange`。
+- 请求区间长度超过 `max_lines` 返回 typed `BlameError::LineRangeTooLarge`；
+  这是明确的请求边界拒绝，不静默截断伪装成成功。`max_lines` 是行数上限，
+  不等于计算有界；真正限制上游 blame 计算的是子进程墙钟 `timeout_ms` 与
+  stdout 字节上限 `max_output_bytes`（有界读取，超限杀子进程）。
+- 区间越过 EOF：`git blame` 对起点已越过 EOF 会报
+  `fatal: file <path> has only N lines`，映射为 typed
+  `BlameError::LineOutOfRange { total_lines: Some(N), .. }`；起点在文件内但终点
+  越过 EOF 时 Git 会静默截短输出，adapter 发现完整解析行数少于请求长度且未触发
+  预算限制，同样返回 `LineOutOfRange`（`total_lines` 由起点与已返回行数推导），
+  绝不当作部分成功或完整结果。
+- `max_output_bytes` / `timeout_ms` 触发时返回 `Ok(FileBlame)`，但
+  `truncated=true`、`complete=false`、`incomplete_reasons` 含对应原因；只包含
+  截断前完整解析并保持行号连续的 porcelain 记录。`complete =
+  incomplete_reasons.is_empty()`，`truncated = output_truncated || timed_out`。
+- shallow 仓库返回 `Ok(FileBlame)` 且 `shallow=true`、`complete=false`、
+  `truncated=false`、`incomplete_reasons=["shallow_repository"]`（与 history
+  adapter 的 shallow 语义一致，不声称完整）。
+- `BlameError` 变体：
+  - `History(HistoryError)` 复用共享保护/错误：`InvalidCommitId`、`InvalidPath`、
+    `NotGitRepository`、`CommitUnavailable`、`PathUnavailable`、`MissingObject`、
+    `UnsupportedGitVersion`、`UnsupportedRepository`、`GitCommand`、
+    `SnapshotRevisionUnavailable` 等（`#[error(transparent)]`）；
+  - `InvalidMaxLines`、`InvalidOutputByteCap`、`InvalidTimeoutMs`：options 非法；
+  - `InvalidLineRange`、`LineRangeTooLarge`、`LineOutOfRange`；
+  - `MalformedOutput`：porcelain 输出缺失/损坏/非预期字段。
+- 缺对象、缺 commit、路径不可用、非 Git、脏/legacy/non-Git 快照均为 typed
+  error，绝不返回空且 `complete=true` 的伪造结果。
+
+## 只读、offline 与 Git 保护
+
+blame 复用文件历史同一套保护，不重造：
+
+- 先执行 `git --version`，要求 Git >= **2.45**（`GIT_NO_LAZY_FETCH` 门槛）；
+  低于/不识别版本返回 `History(UnsupportedGitVersion)`，不执行仓库命令；
+- 只读检查 `extensions.partialClone` 与 `remote.<name>.promisor`
+  （`config --type=bool --get-regexp` Git 布尔语义：false/no/off/0/空串不拒绝，
+  true/yes/on/1/隐式 true 拒绝）；partial/promisor clone 返回
+  `History(UnsupportedRepository)`，不 fetch；
+- 校验 `rev-parse --show-toplevel`、`rev-parse --is-shallow-repository`、
+  `cat-file -t`（recorded commit）与 `ls-tree -z <commit> -- <path>`（路径
+  必须是该 commit 的 blob）后再调用 blame；
+- 允许的 blame 形状严格限定为：
+  `git --no-optional-locks --literal-pathspecs -C <repo> blame --line-porcelain -L <start>,<end> <full-commit> -- <normalized-path>`。
+  `-M`/`-C`/`--contents`/缺失 `--`/绝对路径/`..`/非完整 commit 等在 spawn 前
+  被 allowlist 拒绝；每条命令继续设置 `GIT_OPTIONAL_LOCKS=0`、
+  `GIT_TERMINAL_PROMPT=0`、`GIT_NO_REPLACE_OBJECTS=1`、
+  `GIT_LITERAL_PATHSPECS=1`、`GIT_NO_LAZY_FETCH=1`、`GIT_PAGER=cat`、`LC_ALL=C`，
+  `--line-porcelain` 的源码内容行被丢弃、不进入返回值；
+- 不调用 `fetch`/`checkout`/任何写命令；blame 始终以 `<recorded_commit> -- <path>`
+  从对象库读取，不读工作树、不切换 checkout。stderr 读取同样有界（64 KiB 上限
+  并持续 drain 防止阻塞）；超时/超输出预算会终止子进程并回收。
+
+## Porcelain 映射与语义边界
+
+- 默认 Git blame 语义：不使用 `-M`/`-C` 等移动/复制探测；
+  `moves_copies_followed=false`，`attribution_note` 明确说明。
+- 解析 `--line-porcelain` 的记录头（来源 commit、原始行号、最终快照行号）和
+  `filename` 字段；Git 默认对非 ASCII/特殊字符 `filename` 做 C-quoted，adapter
+  解 octet/C 转义后原样放入 `source_path`。**若来源路径与请求路径不同，按 porcelain
+  原样返回，不归一化成请求路径**。
+- 不返回源代码文本、commit message、作者/时间或 diff；调用方如需源码可另行
+  按快照路径读取。
+- 未承诺：移动/复制检测（需 `-M`/`-C`，本接口明确不开启）、跨项目/跨仓库
+  blame、大仓延迟/SLO、HTTP/Web/MCP/UI 入口、history 分页或 diff。blame 的
+  上游历史计算可能遍历整段文件历史，因此由子进程时间与输出字节上限约束，而非
+  依靠“只请求少量行”。
+
+## 测试与复现
+
+```bash
+cargo test -p xref-index --test git_blame -- --nocapture
+cargo test -p xref-index --test git_blame_timeout -- --nocapture
+cargo test -p xref-index --test git_history_version -- --nocapture
+cargo test -p xref-index --lib history
+```
+
+- `crates/xref-index/tests/git_blame.rs`：
+  - `pinned_blame_matches_independent_oracle_for_a_and_b_ignores_c_dirty_and_git_untouched`：
+    真实最小 Git 仓库，固定路径 `src/中文 空格 file.c`，A→B 修改部分行并追加，
+    A/B 快照 manifest 分别对同一路径执行一行/多行查询，与独立运行的
+    `git blame -c core.quotePath=false --line-porcelain` 逐条（line_number/commit/
+    source_path/original_line）对拍；随后新增未 pin 的 C 提交、脏工作树和
+    untracked 文件，断言 A/B 结果不变、C 不出现、工作树与 `.git` 逐字节不变、
+    无 `index.lock`；低层入口与快照入口一致。
+  - `bad_ranges_eof_options_errors_and_budgets_are_typed_and_not_complete`：
+    坏区间（0/start>end）、越 EOF（起点越界与终点越界）、`max_lines` 超限、
+    非法 options/commit/path、非 Git/脏快照/缺 commit、输出字节上限触发
+    （返回 `complete=false`/`truncated=true`/`OutputByteLimitReached`，只保留
+    完整解析行，绝不标 complete）。
+  - `shallow_is_explicit_incomplete_and_partial_or_non_git_are_rejected_without_writes`：
+    shallow 返回 `complete=false`/`ShallowRepository`；promisor 布尔 true 与
+    `extensions.partialClone` 返回 `UnsupportedRepository` 且仓库不变，显式
+    false 仍允许；缺 tree 对象返回 `MissingObject`；非 Git 返回
+    `NotGitRepository`。
+- `crates/xref-index/tests/git_blame_timeout.rs`：
+  `pinned_blame_timeout_kills_child_and_returns_typed_incomplete_result` 用真实
+  进程边界 fake git（先输出一条完整 porcelain 记录再 sleep）验证 60ms 子进程
+  时间上限返回 `complete=false`/`truncated=true`/`TimeoutReached`、保留已解析
+  行、及时杀子进程、精确调用参数无 `-M`/`-C`，仓库与 `.git` 不变。
+- `crates/xref-index/tests/git_history_version.rs` 扩展验证 blame 同样继承
+  Git >=2.45 版本门槛（2.44 在仓库命令前拒绝、2.45 通过并调用 read-only blame）。
+- `history.rs` 单测 `blame_options_ranges_parser_and_read_only_args_are_strict`
+  覆盖 options/range 边界、blame 参数白名单、C-quoted 非 ASCII `filename`
+  解码、`source_path` 不归一化、截断 porcelain 解析与 EOF 行数解析。

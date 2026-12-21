@@ -498,9 +498,10 @@ outline 面向导航，默认不返回 `kind=variable` 与 `kind=field`：函数
 ## 4.2 `GET /api/v1/file/history`
 
 固定提交的单文件最近历史只读 HTTP 入口（#70），桥接库
-`xref-index::history::recent_file_history_for_snapshot`；不做 blame、diff、
-UI、rename follow、跨项目历史、自动 fetch 或历史索引，也不提供多文件/目录
-历史或分页 cursor。
+`xref-index::history::recent_file_history_for_snapshot`；本 HTTP 入口不做
+blame、diff、UI、rename follow、跨项目历史、自动 fetch 或历史索引，也不提供
+多文件/目录历史或分页 cursor（library 层固定快照 blame 见 `docs/git-blame.md`，
+无 HTTP 入口）。
 
 请求：**必填显式** `snapshot_id`、`path`（规范化 repo 相对路径：非空、`/`
 分隔、无绝对路径/`..`/`.`/空段/反斜杠/控制字符、长度 <=4096 字节），可选

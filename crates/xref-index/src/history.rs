@@ -1,29 +1,42 @@
-//! Independent read-only Git file-history adapter over a recorded single-repo
-//! snapshot revision.
+//! Independent read-only Git file-history and pinned line-blame adapter over
+//! a recorded single-repo snapshot revision.
 //!
 //! Scope is deliberately narrow:
-//! - only file history (no blame, diff viewer, cross-repo history, HTTP/UI, or
-//!   automatic history index);
-//! - history starts at the recorded clean snapshot commit, never at live HEAD;
+//! - file history (`recent_file_history*`) and default-semantics pinned line
+//!   blame (`pinned_file_blame*`); no diff viewer, cross-repo history,
+//!   HTTP/UI, HTTP blame route, or automatic history index;
+//! - both start at the recorded clean snapshot commit, never at live HEAD,
+//!   the worktree, or a request-supplied arbitrary revision/root;
 //! - only read-only Git plumbing (`rev-parse`, `rev-list`, `diff-tree`,
-//!   `cat-file`, `ls-tree`, plus strictly shaped read-only `config --get`)
+//!   `cat-file`, `ls-tree`, strictly shaped `blame --line-porcelain -L ...
+//!   <commit> -- <path>`, plus strictly shaped read-only `config --get`)
 //!   with optional locks disabled, literal pathspecs, lazy fetch disabled
 //!   (`GIT_NO_LAZY_FETCH=1`), no fetch/checkout, and no writes to the
 //!   worktree, index, refs or objects;
 //! - partial/promisor clones are rejected explicitly (`UnsupportedRepository`)
 //!   rather than allowed to lazily fetch missing objects and report complete;
-//! - bounded commit scan count, returned entry count and returned metadata
-//!   bytes, with explicit `truncated`/`complete`/`incomplete_reasons`;
-//! - renames are not followed; the result carries an explicit boundary note.
+//! - history has bounded commit scan count, returned entry count and metadata
+//!   bytes; blame has bounded requested line count, subprocess time and
+//!   stdout byte cap, with explicit `truncated`/`complete`/`incomplete_reasons`
+//!   and a typed incomplete result (never `complete=true`) when output/time
+//!   limits or shallow history truncate attribution;
+//! - file history does not follow renames; blame uses default Git blame
+//!   semantics without extra `-M`/`-C` move/copy detection and maps porcelain
+//!   fields verbatim (including a source path different from the requested
+//!   path).
 //!
 //! Unknown or failed states (no Git, missing commit/object, invalid path,
-//! dirty/unknown snapshot, shallow repository) are explicit typed errors or
-//! incomplete results, never empty "complete" history.
+//! dirty/unknown snapshot, shallow repository, partial clone, invalid line
+//! range or range past EOF) are explicit typed errors or incomplete results,
+//! never empty "complete" data.
 
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -38,6 +51,14 @@ pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const RENAME_BOUNDARY_NOTE: &str = "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path";
 
+pub const DEFAULT_BLAME_MAX_LINES: usize = 200;
+pub const MAX_BLAME_MAX_LINES: usize = 5000;
+pub const DEFAULT_BLAME_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+pub const MAX_BLAME_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_BLAME_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_BLAME_TIMEOUT_MS: u64 = 30_000;
+pub const BLAME_SEMANTICS_NOTE: &str = "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path";
+
 /// The adapter only invokes these read-only plumbing subcommands. Anything
 /// else (including `status`, `log`, `fetch`, `checkout`, `gc`, `commit`,
 /// `add`, `reset`, `clean`, `branch` or `tag`) is rejected before spawning.
@@ -49,8 +70,10 @@ const ALLOWED_READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "ls-tree",
     "rev-list",
     "diff-tree",
+    "blame",
     "config",
 ];
+const MAX_BLAME_STDERR_BYTES: usize = 64 * 1024;
 const READ_ONLY_CONFIG_KEYS: &[&str] = &["extensions.partialClone"];
 const PROMISOR_CONFIG_PATTERN: &str = r"^remote\..*\.promisor$";
 const GIT_NO_LAZY_FETCH_MIN_VERSION: (u32, u32) = (2, 45);
@@ -199,6 +222,139 @@ pub struct FileHistory {
     pub incomplete_reasons: Vec<HistoryIncompleteReason>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileBlameOptions {
+    /// Maximum requested closed line-interval size (1-based inclusive).
+    pub max_lines: usize,
+    /// Maximum bytes read from the `git blame` stdout pipe.
+    pub max_output_bytes: usize,
+    /// Maximum wall time for the `git blame` child process.
+    pub timeout_ms: u64,
+}
+
+impl Default for FileBlameOptions {
+    fn default() -> Self {
+        Self {
+            max_lines: DEFAULT_BLAME_MAX_LINES,
+            max_output_bytes: DEFAULT_BLAME_MAX_OUTPUT_BYTES,
+            timeout_ms: DEFAULT_BLAME_TIMEOUT_MS,
+        }
+    }
+}
+
+impl FileBlameOptions {
+    fn validate(self) -> Result<(), BlameError> {
+        if !(1..=MAX_BLAME_MAX_LINES).contains(&self.max_lines) {
+            return Err(BlameError::InvalidMaxLines {
+                value: self.max_lines,
+                max: MAX_BLAME_MAX_LINES,
+            });
+        }
+        if !(1..=MAX_BLAME_MAX_OUTPUT_BYTES).contains(&self.max_output_bytes) {
+            return Err(BlameError::InvalidOutputByteCap {
+                bytes: self.max_output_bytes,
+                max: MAX_BLAME_MAX_OUTPUT_BYTES,
+            });
+        }
+        if !(1..=MAX_BLAME_TIMEOUT_MS).contains(&self.timeout_ms) {
+            return Err(BlameError::InvalidTimeoutMs {
+                timeout_ms: self.timeout_ms,
+                max: MAX_BLAME_TIMEOUT_MS,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlameIncompleteReason {
+    OutputByteLimitReached,
+    TimeoutReached,
+    ShallowRepository,
+}
+
+impl BlameIncompleteReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OutputByteLimitReached => "output_byte_limit_reached",
+            Self::TimeoutReached => "timeout_reached",
+            Self::ShallowRepository => "shallow_repository",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BlameError {
+    #[error(transparent)]
+    History(#[from] HistoryError),
+    #[error("blame max_lines {value} must be between 1 and {max}")]
+    InvalidMaxLines { value: usize, max: usize },
+    #[error("blame output byte cap {bytes} must be between 1 and {max}")]
+    InvalidOutputByteCap { bytes: usize, max: usize },
+    #[error("blame timeout {timeout_ms} ms must be between 1 and {max}")]
+    InvalidTimeoutMs { timeout_ms: u64, max: u64 },
+    #[error("invalid 1-based closed blame line range {start_line}..={end_line}: {reason}")]
+    InvalidLineRange {
+        start_line: usize,
+        end_line: usize,
+        reason: &'static str,
+    },
+    #[error(
+        "blame line range {start_line}..={end_line} has {requested_lines} lines, exceeding max_lines={max_lines}"
+    )]
+    LineRangeTooLarge {
+        start_line: usize,
+        end_line: usize,
+        requested_lines: usize,
+        max_lines: usize,
+    },
+    #[error(
+        "blame line range {start_line}..={end_line} is past EOF for {path:?} at commit {commit} (total_lines={total_lines:?})"
+    )]
+    LineOutOfRange {
+        commit: String,
+        path: String,
+        start_line: usize,
+        end_line: usize,
+        total_lines: Option<usize>,
+    },
+    #[error("malformed git blame porcelain output: {reason}")]
+    MalformedOutput { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileBlameLine {
+    /// 1-based line number in the requested snapshot path/commit.
+    pub line_number: usize,
+    /// Full source commit OID returned in the porcelain header.
+    pub commit: String,
+    /// Porcelain `filename` verbatim (unescaped); never rewritten to the
+    /// requested path.
+    pub source_path: String,
+    /// 1-based original line number in the source commit/path.
+    pub original_line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileBlame {
+    pub recorded_commit: String,
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub max_lines: usize,
+    pub max_output_bytes: usize,
+    pub timeout_ms: u64,
+    pub lines: Vec<FileBlameLine>,
+    /// Bytes read from the git blame stdout pipe (bounded by max_output_bytes).
+    pub output_bytes: usize,
+    pub complete: bool,
+    pub truncated: bool,
+    pub shallow: bool,
+    pub moves_copies_followed: bool,
+    pub attribution_note: &'static str,
+    pub incomplete_reasons: Vec<BlameIncompleteReason>,
+}
+
 #[derive(Debug)]
 struct GitOutput {
     success: bool,
@@ -240,6 +396,25 @@ fn validate_read_only_git_args(args: &[String]) -> Result<(), String> {
         return Err(format!(
             "git subcommand {subcommand:?} is not in the read-only plumbing allowlist"
         ));
+    }
+    if subcommand == "blame" {
+        let allowed = match args {
+            [_, flag, range_flag, range, commit, separator, path] => {
+                flag == "--line-porcelain"
+                    && range_flag == "-L"
+                    && valid_blame_range_arg(range)
+                    && normalize_commit_id(commit).is_some()
+                    && separator == "--"
+                    && validate_path(path).is_ok()
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(
+                "git blame is allowed only as --line-porcelain -L <start>,<end> <full-commit> -- <normalized-path>"
+                    .to_string(),
+            );
+        }
     }
     if subcommand == "config" {
         let valid_key = |key: &str| {
@@ -398,6 +573,358 @@ fn run_git(
         stdout_truncated,
         stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
     })
+}
+
+fn valid_blame_range_arg(value: &str) -> bool {
+    let Some((start, end)) = value.split_once(',') else {
+        return false;
+    };
+    if end.contains(',') {
+        return false;
+    }
+    let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>()) else {
+        return false;
+    };
+    start >= 1 && end >= start
+}
+
+struct BoundedGitOutput {
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    stdout_truncated: bool,
+    stderr: String,
+    timed_out: bool,
+}
+
+fn run_git_bounded(
+    repo_root: &Path,
+    operation: &'static str,
+    args: &[String],
+    max_stdout: usize,
+    timeout_ms: u64,
+) -> Result<BoundedGitOutput, HistoryError> {
+    validate_read_only_git_args(args)
+        .map_err(|message| HistoryError::GitCommand { operation, message })?;
+    let mut command = new_git_command();
+    command
+        .arg("--no-optional-locks")
+        .arg("--literal-pathspecs")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| HistoryError::GitCommand {
+        operation,
+        message: format!("failed to start git: {error}"),
+    })?;
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(HistoryError::GitCommand {
+            operation,
+            message: "git stdout pipe unavailable".to_string(),
+        });
+    };
+    let stderr_pipe = child.stderr.take();
+    let stdout_limit_flag = Arc::new(AtomicBool::new(false));
+    let stdout_flag_reader = Arc::clone(&stdout_limit_flag);
+    let stdout_thread = thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut exceeded = false;
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if buffer.len().saturating_add(read) > max_stdout {
+                        let take = max_stdout.saturating_sub(buffer.len());
+                        buffer.extend_from_slice(&chunk[..take]);
+                        exceeded = true;
+                        stdout_flag_reader.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        (buffer, exceeded)
+    });
+    let stderr_thread = stderr_pipe.map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if buffer.len() < MAX_BLAME_STDERR_BYTES {
+                            let take = (MAX_BLAME_STDERR_BYTES - buffer.len()).min(read);
+                            buffer.extend_from_slice(&chunk[..take]);
+                        }
+                        // Keep draining so a noisy stderr cannot block git.
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            buffer
+        })
+    });
+
+    let timeout = Duration::from_millis(timeout_ms);
+    let start = Instant::now();
+    let deadline = start.checked_add(timeout).unwrap_or(start);
+    let mut killed_for_output = false;
+    let mut timed_out = false;
+    let status = loop {
+        if !killed_for_output && stdout_limit_flag.load(Ordering::Relaxed) {
+            killed_for_output = true;
+            let _ = child.kill();
+        }
+        match child.try_wait() {
+            Ok(Some(exit)) => break Some(exit),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HistoryError::GitCommand {
+                    operation,
+                    message: format!("failed to poll git: {error}"),
+                });
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    };
+    let (stdout, stdout_reader_truncated) =
+        stdout_thread.join().unwrap_or_else(|_| (Vec::new(), true));
+    let stderr_bytes = stderr_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stdout_truncated = stdout_reader_truncated || killed_for_output;
+    let success =
+        !timed_out && !stdout_truncated && status.map(|exit| exit.success()).unwrap_or(false);
+    Ok(BoundedGitOutput {
+        success,
+        exit_code: status.and_then(|exit| exit.code()),
+        stdout,
+        stdout_truncated,
+        stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
+        timed_out,
+    })
+}
+
+fn parse_blame_filename(raw: &str) -> Result<String, BlameError> {
+    if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+        if raw.is_empty() {
+            return Err(BlameError::MalformedOutput {
+                reason: "empty blame filename".to_string(),
+            });
+        }
+        return Ok(raw.to_string());
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut bytes = Vec::new();
+    let mut chars = inner.bytes().peekable();
+    while let Some(byte) = chars.next() {
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        let Some(escape) = chars.next() else {
+            return Err(BlameError::MalformedOutput {
+                reason: "trailing backslash in quoted blame filename".to_string(),
+            });
+        };
+        match escape {
+            b'0'..=b'7' => {
+                let mut value = (escape - b'0') as u32;
+                for _ in 0..2 {
+                    let Some(&next) = chars.peek() else {
+                        break;
+                    };
+                    if (b'0'..=b'7').contains(&next) {
+                        value = value * 8 + (next - b'0') as u32;
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if value > 0xff {
+                    return Err(BlameError::MalformedOutput {
+                        reason: "octal escape in blame filename out of byte range".to_string(),
+                    });
+                }
+                bytes.push(value as u8);
+            }
+            b'n' => bytes.push(b'\n'),
+            b't' => bytes.push(b'\t'),
+            b'r' => bytes.push(b'\r'),
+            b'b' => bytes.push(0x08),
+            b'f' => bytes.push(0x0c),
+            b'v' => bytes.push(0x0b),
+            b'a' => bytes.push(0x07),
+            b'\\' => bytes.push(b'\\'),
+            b'"' => bytes.push(b'"'),
+            other => {
+                return Err(BlameError::MalformedOutput {
+                    reason: format!(
+                        "unsupported quoted blame filename escape \\{}",
+                        other as char
+                    ),
+                });
+            }
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| BlameError::MalformedOutput {
+        reason: "quoted blame filename is not valid UTF-8".to_string(),
+    })
+}
+
+fn parse_positive_usize(value: &str, field: &str) -> Result<usize, BlameError> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|parsed| *parsed >= 1)
+        .ok_or_else(|| BlameError::MalformedOutput {
+            reason: format!("invalid blame {field}: {value:?}"),
+        })
+}
+
+fn parse_git_blame_porcelain(
+    stdout: &[u8],
+    allow_partial: bool,
+) -> Result<Vec<FileBlameLine>, BlameError> {
+    struct Pending {
+        commit: String,
+        original_line: usize,
+        line_number: usize,
+        source_path: Option<String>,
+    }
+    let segments: Vec<&[u8]> = stdout.split(|byte| *byte == b'\n').collect();
+    let ends_with_newline = stdout.last() == Some(&b'\n');
+    let mut pending: Option<Pending> = None;
+    let mut lines = Vec::new();
+    for (index, raw_line) in segments.iter().enumerate() {
+        if raw_line.is_empty() {
+            continue;
+        }
+        let is_last_unterminated = index + 1 == segments.len() && !ends_with_newline;
+        if allow_partial && is_last_unterminated && !raw_line.starts_with(b"\t") {
+            continue;
+        }
+        if raw_line.starts_with(b"\t") {
+            let Some(record) = pending.take() else {
+                return Err(BlameError::MalformedOutput {
+                    reason: "blame content line without a header".to_string(),
+                });
+            };
+            let Some(source_path) = record.source_path else {
+                return Err(BlameError::MalformedOutput {
+                    reason: format!(
+                        "blame line {} missing filename before content",
+                        record.line_number
+                    ),
+                });
+            };
+            lines.push(FileBlameLine {
+                line_number: record.line_number,
+                commit: record.commit,
+                source_path,
+                original_line: record.original_line,
+            });
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(raw_line) else {
+            if pending.is_some() {
+                // Ignore non-UTF-8 metadata (e.g. legacy author text); only
+                // the ASCII header/filename fields participate in the result.
+                continue;
+            }
+            return Err(BlameError::MalformedOutput {
+                reason: "non-UTF-8 blame line outside metadata".to_string(),
+            });
+        };
+        let first_token = text.split(' ').next().unwrap_or("");
+        if normalize_commit_id(first_token).is_some() {
+            if pending.is_some() {
+                return Err(BlameError::MalformedOutput {
+                    reason: "new blame header before previous content line".to_string(),
+                });
+            }
+            let fields = text.split_whitespace().collect::<Vec<_>>();
+            if !(3..=4).contains(&fields.len()) {
+                return Err(BlameError::MalformedOutput {
+                    reason: format!("unexpected blame header shape: {text:?}"),
+                });
+            }
+            let commit =
+                normalize_commit_id(fields[0]).ok_or_else(|| BlameError::MalformedOutput {
+                    reason: format!("invalid blame commit in header: {text:?}"),
+                })?;
+            let original_line = parse_positive_usize(fields[1], "original line")?;
+            let line_number = parse_positive_usize(fields[2], "line number")?;
+            if fields.len() == 4 {
+                let _ = parse_positive_usize(fields[3], "group line count")?;
+            }
+            pending = Some(Pending {
+                commit,
+                original_line,
+                line_number,
+                source_path: None,
+            });
+        } else if let Some(record) = pending.as_mut() {
+            if let Some(filename) = text.strip_prefix("filename ") {
+                record.source_path = Some(parse_blame_filename(filename)?);
+            }
+        } else if !text.trim().is_empty() {
+            return Err(BlameError::MalformedOutput {
+                reason: format!("unexpected blame line before header: {text:?}"),
+            });
+        }
+    }
+    if pending.is_some() && !allow_partial {
+        return Err(BlameError::MalformedOutput {
+            reason: "incomplete blame record at end of output".to_string(),
+        });
+    }
+    Ok(lines)
+}
+
+fn parse_git_blame_total_lines(stderr: &str) -> Option<usize> {
+    let marker = "has only ";
+    let start = stderr.find(marker)? + marker.len();
+    let rest = &stderr[start..];
+    let digits = rest
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect::<String>();
+    digits.parse::<usize>().ok()
+}
+
+fn blame_failure_is_missing_object(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "bad object",
+        "unable to read",
+        "could not read",
+        "cannot read",
+        "missing",
+        "not a valid object",
+        "invalid object",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn normalize_commit_id(value: &str) -> Option<String> {
@@ -966,15 +1493,7 @@ pub fn recent_file_history(
     history_with_validated_root(repo_root, &recorded_commit, path, options)
 }
 
-/// Query history only from a clean single-repository snapshot manifest's
-/// `source_revision` block. Dirty/unknown/legacy/non-Git snapshots are rejected
-/// explicitly instead of being treated as empty history.
-pub fn recent_file_history_for_snapshot(
-    repo_root: &Path,
-    manifest: &Value,
-    path: &str,
-    options: FileHistoryOptions,
-) -> Result<FileHistory, HistoryError> {
+fn recorded_commit_from_snapshot(manifest: &Value) -> Result<String, HistoryError> {
     let source = manifest.get("source_revision").ok_or_else(|| {
         HistoryError::SnapshotRevisionUnavailable {
             kind: "unknown".to_string(),
@@ -1010,7 +1529,222 @@ pub fn recent_file_history_for_snapshot(
             status: status.to_string(),
             reason: "clean source_revision has no commit id".to_string(),
         })?;
-    recent_file_history(repo_root, commit, path, options)
+    Ok(commit.to_string())
+}
+
+/// Query history only from a clean single-repository snapshot manifest's
+/// `source_revision` block. Dirty/unknown/legacy/non-Git snapshots are rejected
+/// explicitly instead of being treated as empty history.
+pub fn recent_file_history_for_snapshot(
+    repo_root: &Path,
+    manifest: &Value,
+    path: &str,
+    options: FileHistoryOptions,
+) -> Result<FileHistory, HistoryError> {
+    let commit = recorded_commit_from_snapshot(manifest)?;
+    recent_file_history(repo_root, &commit, path, options)
+}
+
+fn validate_blame_range(
+    start_line: usize,
+    end_line: usize,
+    max_lines: usize,
+) -> Result<usize, BlameError> {
+    if start_line == 0 || end_line == 0 {
+        return Err(BlameError::InvalidLineRange {
+            start_line,
+            end_line,
+            reason: "lines are 1-based positive integers",
+        });
+    }
+    let Some(difference) = end_line.checked_sub(start_line) else {
+        return Err(BlameError::InvalidLineRange {
+            start_line,
+            end_line,
+            reason: "start_line must be <= end_line",
+        });
+    };
+    if difference >= max_lines {
+        return Err(BlameError::LineRangeTooLarge {
+            start_line,
+            end_line,
+            requested_lines: difference.saturating_add(1),
+            max_lines,
+        });
+    }
+    Ok(difference + 1)
+}
+
+/// Bounded read-only default-semantics Git blame for one 1-based inclusive
+/// line range of a normalized repo-relative path at a recorded full commit id.
+/// No `-M`/`-C` move/copy detection is enabled and no live HEAD/worktree bytes
+/// are read. `max_lines` bounds the request interval; `max_output_bytes` and
+/// `timeout_ms` bound the git child process/read. If the child hits the output
+/// or time cap, the returned result has `complete=false`/`truncated=true` with
+/// explicit `BlameIncompleteReason` values (never `complete=true`). A shallow
+/// repository also yields `complete=false` with `ShallowRepository` while
+/// partial/promisor repositories are rejected via typed `UnsupportedRepository`.
+/// Invalid ranges, ranges past EOF, missing objects, invalid/dirty snapshot
+/// provenance and other failures are explicit typed `BlameError`s.
+pub fn pinned_file_blame(
+    repo_root: &Path,
+    recorded_commit: &str,
+    path: &str,
+    start_line: usize,
+    end_line: usize,
+    options: FileBlameOptions,
+) -> Result<FileBlame, BlameError> {
+    options.validate()?;
+    let requested_lines = validate_blame_range(start_line, end_line, options.max_lines)?;
+    let recorded_commit = normalize_commit_id(recorded_commit).ok_or_else(|| {
+        BlameError::History(HistoryError::InvalidCommitId {
+            value: recorded_commit.to_string(),
+        })
+    })?;
+    validate_path(path)?;
+
+    ensure_supported_git_version()?;
+    verify_repo_root(repo_root)?;
+    ensure_not_partial_clone(repo_root)?;
+    let shallow = repository_is_shallow(repo_root)?;
+    verify_commit(repo_root, &recorded_commit)?;
+    verify_path_at_commit(repo_root, &recorded_commit, path)?;
+
+    let args = vec![
+        "blame".to_string(),
+        "--line-porcelain".to_string(),
+        "-L".to_string(),
+        format!("{start_line},{end_line}"),
+        recorded_commit.clone(),
+        "--".to_string(),
+        path.to_string(),
+    ];
+    let output = run_git_bounded(
+        repo_root,
+        "blame",
+        &args,
+        options.max_output_bytes,
+        options.timeout_ms,
+    )?;
+    let stdout_truncated = output.stdout_truncated;
+    let timed_out = output.timed_out;
+    let allow_partial = stdout_truncated || timed_out;
+    if !allow_partial && !output.success {
+        if let Some(total_lines) = parse_git_blame_total_lines(&output.stderr) {
+            return Err(BlameError::LineOutOfRange {
+                commit: recorded_commit,
+                path: path.to_string(),
+                start_line,
+                end_line,
+                total_lines: Some(total_lines),
+            });
+        }
+        if blame_failure_is_missing_object(&output.stderr) {
+            return Err(BlameError::History(HistoryError::MissingObject {
+                object: recorded_commit,
+                reason: if output.stderr.is_empty() {
+                    format!(
+                        "git blame exited unsuccessfully (exit_code={:?})",
+                        output.exit_code
+                    )
+                } else {
+                    output.stderr
+                },
+            }));
+        }
+        return Err(BlameError::History(HistoryError::GitCommand {
+            operation: "blame",
+            message: if output.stderr.is_empty() {
+                format!(
+                    "git blame exited unsuccessfully (exit_code={:?})",
+                    output.exit_code
+                )
+            } else {
+                output.stderr
+            },
+        }));
+    }
+
+    let lines = parse_git_blame_porcelain(&output.stdout, allow_partial)?;
+    if lines.len() > requested_lines {
+        return Err(BlameError::MalformedOutput {
+            reason: format!(
+                "git blame returned {} lines for a {}-line requested range",
+                lines.len(),
+                requested_lines
+            ),
+        });
+    }
+    for (index, line) in lines.iter().enumerate() {
+        let expected_line = start_line + index;
+        if line.line_number != expected_line || line.line_number > end_line {
+            return Err(BlameError::MalformedOutput {
+                reason: format!(
+                    "blame line order mismatch: expected snapshot line {expected_line}, got {}",
+                    line.line_number
+                ),
+            });
+        }
+    }
+    if !allow_partial && lines.len() < requested_lines {
+        let total_lines = if lines.is_empty() {
+            None
+        } else {
+            Some(start_line + lines.len() - 1)
+        };
+        return Err(BlameError::LineOutOfRange {
+            commit: recorded_commit,
+            path: path.to_string(),
+            start_line,
+            end_line,
+            total_lines,
+        });
+    }
+
+    let mut incomplete_reasons = Vec::new();
+    if stdout_truncated {
+        incomplete_reasons.push(BlameIncompleteReason::OutputByteLimitReached);
+    }
+    if timed_out {
+        incomplete_reasons.push(BlameIncompleteReason::TimeoutReached);
+    }
+    if shallow {
+        incomplete_reasons.push(BlameIncompleteReason::ShallowRepository);
+    }
+    let truncated = stdout_truncated || timed_out;
+    let complete = incomplete_reasons.is_empty();
+    Ok(FileBlame {
+        recorded_commit,
+        path: path.to_string(),
+        start_line,
+        end_line,
+        max_lines: options.max_lines,
+        max_output_bytes: options.max_output_bytes,
+        timeout_ms: options.timeout_ms,
+        lines,
+        output_bytes: output.stdout.len(),
+        complete,
+        truncated,
+        shallow,
+        moves_copies_followed: false,
+        attribution_note: BLAME_SEMANTICS_NOTE,
+        incomplete_reasons,
+    })
+}
+
+/// Pinned blame using only the clean single-repository snapshot manifest's
+/// `source_revision.commit`. Dirty/unknown/legacy/non-Git provenance is
+/// rejected explicitly with `BlameError::History(SnapshotRevisionUnavailable)`.
+pub fn pinned_file_blame_for_snapshot(
+    repo_root: &Path,
+    manifest: &Value,
+    path: &str,
+    start_line: usize,
+    end_line: usize,
+    options: FileBlameOptions,
+) -> Result<FileBlame, BlameError> {
+    let commit = recorded_commit_from_snapshot(manifest)?;
+    pinned_file_blame(repo_root, &commit, path, start_line, end_line, options)
 }
 
 #[cfg(test)]
@@ -1201,5 +1935,246 @@ mod tests {
             parse_commit_object("a".repeat(40).as_str(), b"no headers"),
             Err(HistoryError::MalformedCommit { .. })
         ));
+    }
+
+    #[test]
+    fn blame_options_ranges_parser_and_read_only_args_are_strict() {
+        assert!(FileBlameOptions::default().validate().is_ok());
+        for (options, expected) in [
+            (
+                FileBlameOptions {
+                    max_lines: 0,
+                    ..Default::default()
+                },
+                "max_lines",
+            ),
+            (
+                FileBlameOptions {
+                    max_lines: MAX_BLAME_MAX_LINES + 1,
+                    ..Default::default()
+                },
+                "max_lines",
+            ),
+            (
+                FileBlameOptions {
+                    max_output_bytes: 0,
+                    ..Default::default()
+                },
+                "output",
+            ),
+            (
+                FileBlameOptions {
+                    max_output_bytes: MAX_BLAME_MAX_OUTPUT_BYTES + 1,
+                    ..Default::default()
+                },
+                "output",
+            ),
+            (
+                FileBlameOptions {
+                    timeout_ms: 0,
+                    ..Default::default()
+                },
+                "timeout",
+            ),
+            (
+                FileBlameOptions {
+                    timeout_ms: MAX_BLAME_TIMEOUT_MS + 1,
+                    ..Default::default()
+                },
+                "timeout",
+            ),
+        ] {
+            let error = options.validate().unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "unexpected error {error:?}"
+            );
+        }
+
+        assert_eq!(validate_blame_range(1, 1, 3).unwrap(), 1);
+        assert_eq!(validate_blame_range(1, 3, 3).unwrap(), 3);
+        assert!(matches!(
+            validate_blame_range(0, 2, 3),
+            Err(BlameError::InvalidLineRange { .. })
+        ));
+        assert!(matches!(
+            validate_blame_range(3, 2, 3),
+            Err(BlameError::InvalidLineRange { .. })
+        ));
+        assert!(matches!(
+            validate_blame_range(1, 4, 3),
+            Err(BlameError::LineRangeTooLarge {
+                requested_lines: 4,
+                max_lines: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_blame_range(1, usize::MAX, 3),
+            Err(BlameError::LineRangeTooLarge { .. })
+        ));
+
+        let commit = "a".repeat(40);
+        let allowed = vec![
+            "blame".to_string(),
+            "--line-porcelain".to_string(),
+            "-L".to_string(),
+            "1,3".to_string(),
+            commit.clone(),
+            "--".to_string(),
+            "src/中文 空格.c".to_string(),
+        ];
+        assert!(validate_read_only_git_args(&allowed).is_ok());
+        for rejected in [
+            vec!["blame", "--porcelain", "-L", "1,3", &commit, "--", "a.c"],
+            vec![
+                "blame",
+                "--line-porcelain",
+                "-L",
+                "1,3",
+                &commit,
+                "--",
+                "a.c",
+                "extra",
+            ],
+            vec![
+                "blame",
+                "--line-porcelain",
+                "-M",
+                "-L",
+                "1,3",
+                &commit,
+                "--",
+                "a.c",
+            ],
+            vec![
+                "blame",
+                "--line-porcelain",
+                "-C",
+                "-L",
+                "1,3",
+                &commit,
+                "--",
+                "a.c",
+            ],
+            vec![
+                "blame",
+                "--contents",
+                "x",
+                "-L",
+                "1,3",
+                &commit,
+                "--",
+                "a.c",
+            ],
+            vec![
+                "blame",
+                "--line-porcelain",
+                "-L",
+                "0,3",
+                &commit,
+                "--",
+                "a.c",
+            ],
+            vec![
+                "blame",
+                "--line-porcelain",
+                "-L",
+                "3,2",
+                &commit,
+                "--",
+                "a.c",
+            ],
+            vec![
+                "blame",
+                "--line-porcelain",
+                "-L",
+                "1,3",
+                "deadbeef",
+                "--",
+                "a.c",
+            ],
+            vec!["blame", "--line-porcelain", "-L", "1,3", &commit, "../a.c"],
+            vec![
+                "blame",
+                "--line-porcelain",
+                "-L",
+                "1,3",
+                &commit,
+                "--",
+                "/abs.c",
+            ],
+            vec![
+                "blame",
+                "--line-porcelain",
+                "-L",
+                "1,3",
+                "--all",
+                "--",
+                "a.c",
+            ],
+        ] {
+            let args = rejected
+                .iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>();
+            assert!(
+                validate_read_only_git_args(&args).is_err(),
+                "expected rejected blame args: {args:?}"
+            );
+        }
+        let mut with_flag = allowed.clone();
+        with_flag.insert(2, "-M".to_string());
+        assert!(validate_read_only_git_args(&with_flag).is_err());
+        let mut missing_separator = allowed.clone();
+        missing_separator.remove(5);
+        assert!(validate_read_only_git_args(&missing_separator).is_err());
+
+        assert_eq!(
+            parse_blame_filename("\"src/\\344\\270\\255\\346\\226\\207 file.c\"").unwrap(),
+            "src/中文 file.c"
+        );
+        assert_eq!(parse_blame_filename("a b.c").unwrap(), "a b.c");
+        let raw = format!(
+            "{commit} 1 1 2\nfilename other/path.c\n\tfirst\n{commit} 2 2\nfilename \"src/caf\\303\\251.c\"\n\tsecond\n"
+        );
+        let parsed = parse_git_blame_porcelain(raw.as_bytes(), false).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                FileBlameLine {
+                    line_number: 1,
+                    commit: commit.clone(),
+                    source_path: "other/path.c".to_string(),
+                    original_line: 1,
+                },
+                FileBlameLine {
+                    line_number: 2,
+                    commit: commit.clone(),
+                    source_path: "src/café.c".to_string(),
+                    original_line: 2,
+                },
+            ]
+        );
+        assert!(matches!(
+            parse_git_blame_porcelain(
+                format!("{commit} 1 1\n\tmissing filename\n").as_bytes(),
+                false
+            ),
+            Err(BlameError::MalformedOutput { .. })
+        ));
+        let partial = format!("{commit} 1 1 1\nfilename a.c\n\tfirst\n{commit} 2 2");
+        assert!(parse_git_blame_porcelain(partial.as_bytes(), false).is_err());
+        assert_eq!(
+            parse_git_blame_porcelain(partial.as_bytes(), true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            parse_git_blame_total_lines("fatal: file a.c has only 3 lines\n"),
+            Some(3)
+        );
+        assert_eq!(parse_git_blame_total_lines("fatal: unrelated"), None);
     }
 }

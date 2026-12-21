@@ -4,7 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use xref_index::history::{recent_file_history, FileHistoryOptions, HistoryError};
+use xref_index::history::{
+    pinned_file_blame, recent_file_history, BlameError, FileBlameOptions, FileHistoryOptions,
+    HistoryError,
+};
 
 fn find_git_in_path() -> PathBuf {
     let path_var = std::env::var_os("PATH").expect("PATH must be set");
@@ -144,6 +147,24 @@ fn main() {
         vec!["--version"],
         "version rejection must happen before any repository command"
     );
+    let _ = fs::remove_file(&trace_log);
+    let blame_rejected =
+        pinned_file_blame(&repo, &commit, "a.c", 1, 1, FileBlameOptions::default());
+    assert!(
+        matches!(
+            blame_rejected,
+            Err(BlameError::History(
+                HistoryError::UnsupportedGitVersion { .. }
+            ))
+        ),
+        "blame must inherit the 2.45 version gate: {blame_rejected:?}"
+    );
+    let blame_rejected_log = fs::read_to_string(&trace_log).unwrap_or_default();
+    assert_eq!(
+        blame_rejected_log.lines().collect::<Vec<_>>(),
+        vec!["--version"],
+        "blame version rejection must happen before any repository command"
+    );
 
     let _ = fs::remove_file(&trace_log);
     std::env::set_var("FAKE_GIT_VERSION", "2.45.0");
@@ -156,6 +177,18 @@ fn main() {
     assert!(
         accepted_log.lines().next() == Some("--version"),
         "2.45.0 should pass --version then proceed to repo commands: {accepted_log}"
+    );
+    let _ = fs::remove_file(&trace_log);
+    let blame = pinned_file_blame(&repo, &commit, "a.c", 1, 1, FileBlameOptions::default())
+        .unwrap_or_else(|error| panic!("expected supported git 2.45.0 blame, got {error:?}"));
+    assert!(blame.complete);
+    assert_eq!(blame.lines.len(), 1);
+    assert_eq!(blame.lines[0].commit, commit);
+    let blame_accepted_log = fs::read_to_string(&trace_log).unwrap_or_default();
+    assert_eq!(blame_accepted_log.lines().next(), Some("--version"));
+    assert!(
+        blame_accepted_log.contains("blame --line-porcelain -L 1,1"),
+        "blame should pass --version then invoke read-only blame: {blame_accepted_log}"
     );
 
     std::env::remove_var("FAKE_GIT_VERSION");
