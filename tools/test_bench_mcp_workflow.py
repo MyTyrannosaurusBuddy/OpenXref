@@ -363,7 +363,8 @@ class SubprocessTimeoutReportTest(unittest.TestCase):
             with self.subTest(bad=type(bad_report["bad"]).__name__):
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output):
-                    module.write_output(bad_report, None)
+                    ok = module.write_output(bad_report, None)
+                self.assertFalse(ok)
                 text = output.getvalue()
                 self.assertNotIn("NaN", text)
                 self.assertNotIn("Infinity", text)
@@ -375,9 +376,84 @@ class SubprocessTimeoutReportTest(unittest.TestCase):
             out_path = Path(tmp) / "report.json"
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                module.write_output({"ok": True, "bad": object()}, out_path)
+                ok = module.write_output({"ok": True, "bad": object()}, out_path)
+            self.assertFalse(ok)
             file_report = self.strict_loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(file_report["error"]["code"], "report_serialization_failed")
+
+    def test_main_subprocess_exit_nonzero_when_success_report_serialization_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "report.json"
+            driver = (
+                "import importlib.util\n"
+                f"spec = importlib.util.spec_from_file_location('bench', {str(path)!r})\n"
+                "module = importlib.util.module_from_spec(spec)\n"
+                "assert spec.loader is not None\n"
+                "spec.loader.exec_module(module)\n"
+                "def fake_run_benchmark(args, report):\n"
+                "    report['ok'] = True\n"
+                "    report['status'] = 'success'\n"
+                "    report['bad'] = b'\\xff\\xfe'\n"
+                "module.run_benchmark = fake_run_benchmark\n"
+                f"raise SystemExit(module.main(['--binary', 'fake-xref', '--output', {str(out_path)!r}]))\n"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", driver],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            combined = result.stdout + result.stderr
+            self.assertNotIn("Traceback", combined)
+            self.assertNotIn("NaN", combined)
+            self.assertNotIn("Infinity", combined)
+            for text in (result.stdout, out_path.read_text(encoding="utf-8")):
+                report = self.strict_loads(text)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["error"]["code"], "report_serialization_failed")
+
+    def test_write_output_io_failures_are_typed_nonzero_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)  # writing a file over a directory fails
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                ok = module.write_output({"ok": True, "status": "success"}, output_dir)
+            self.assertFalse(ok)
+            report = self.strict_loads(stdout.getvalue())
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["error"]["code"], "report_output_failed")
+
+            # Through main: output write failure must exit non-zero and still
+            # leave a typed strict JSON error report on stdout.
+            with mock.patch.object(
+                module,
+                "run_benchmark",
+                side_effect=lambda args, report: report.update(
+                    {"ok": True, "status": "success"}
+                ),
+            ):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = module.main(["--binary", "fake-xref", "--output", str(output_dir)])
+            self.assertNotEqual(rc, 0)
+            report = self.strict_loads(stdout.getvalue())
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["error"]["code"], "report_output_failed")
+
+        class BrokenStdout(io.StringIO):
+            def write(self, value):
+                raise OSError("stdout write failed")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(BrokenStdout()), contextlib.redirect_stderr(stderr):
+            ok = module.write_output({"ok": True, "status": "success"}, None)
+        self.assertFalse(ok)
+        error_report = self.strict_loads(stderr.getvalue())
+        self.assertFalse(error_report["ok"])
+        self.assertEqual(error_report["error"]["code"], "report_output_failed")
 
 
 @unittest.skipUnless(os.environ.get("XREF_BIN"), "set XREF_BIN for end-to-end smoke")

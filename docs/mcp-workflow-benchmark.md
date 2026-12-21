@@ -68,7 +68,10 @@ Harness：`tools/bench-mcp-workflow.py`，测试：`tools/test_bench_mcp_workflo
    `--max-pages` 的 NaN/Infinity/非正值返回 `invalid_argument` 严格 JSON；
    `mcp_startup_ms` 从 spawn 前开始计时到 initialize 响应；子进程超时输出的
    bytes/str 统一经 `_as_text` 转成可 JSON 序列化文本，最终序列化失败降级为
-   最小严格 JSON 错误报告（`report_serialization_failed`）。
+   最小严格 JSON 错误报告（`report_serialization_failed`）；`write_output` 返回
+   是否正常序列化并写出，降级序列化或 `--output`/stdout 写入失败（typed
+   `report_serialization_failed`/`report_output_failed`）时 `main` 一律非零退出，
+   不会内存 `ok=true` 却以 0 退出或裸 Traceback。
 
 ## 命令
 
@@ -173,14 +176,14 @@ python tools/bench-mcp-workflow.py --binary target/debug/xref.exe `
   固定错 pin 三工具 typed 409、1 次尝试、无 response/无回退且直接 HTTP 409
   一致；跨代旧 pin 三工具同样 typed 409 无回退，新 pin 正控通过。
 - 测试：`XREF_BIN=target/debug/xref.exe python tools/test_bench_mcp_workflow.py -v`
-  → 12 tests OK：原有 8 项（生成器确定性/独立期望、验证器三项负控、真实 binary
-  smoke + `--max-pages 2` 诚实失败、4 项 Server 失败清理/严格数值参数回归）继续
-  通过，新增 4 项超时/序列化回归：`test_as_text_handles_bytes_none_and_other`、
-  `test_run_checked_timeout_with_partial_bytes_output_is_json_safe`、
-  `test_index_timeout_with_partial_output_writes_strict_json_via_main`、
-  `test_write_output_serialization_failure_falls_back_to_strict_json`（索引子进程
-  先输出 stdout/stderr 再超时 → `main` 仍输出合法严格 JSON、`ok=false`、timeout
-  详情为 str；序列化失败降级最小可解析 JSON 错误报告）。
+  → 14 tests OK：原有 12 项（生成器确定性/独立期望、验证器负控、真实 binary smoke
+  + `--max-pages 2` 失败、4 项 Server 失败清理/严格数值参数、4 项超时/序列化兜底）
+  继续通过，新增 2 项：`test_main_subprocess_exit_nonzero_when_success_report_serialization_falls_back`
+  （经 `main` 子进程：内存 `ok=true` 但报告含 bytes 不可序列化 → rc≠0，stdout 与
+  `--output` 都是严格 JSON `report_serialization_failed`，无 Traceback）与
+  `test_write_output_io_failures_are_typed_nonzero_without_traceback`（`--output`
+  指向目录或 stdout 写入失败 → typed `report_output_failed`、`write_output`
+  返回 False、`main` 非零退出且不抛裸异常）。
 
 ## 未覆盖/限制
 

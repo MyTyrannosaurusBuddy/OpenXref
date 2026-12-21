@@ -2163,7 +2163,28 @@ class JsonArgumentParser(argparse.ArgumentParser):
         raise WorkflowError("invalid_argument", message)
 
 
-def write_output(report: dict[str, Any], output: Path | None) -> None:
+def _minimal_error_text(
+    code: str, message: str, report: dict[str, Any]
+) -> str:
+    fallback: dict[str, Any] = {
+        "schema": SCHEMA,
+        "ok": False,
+        "status": "failed",
+        "error": {"code": code, "message": message},
+    }
+    wall = report.get("total_script_wall_ms") if isinstance(report, dict) else None
+    if (
+        isinstance(wall, (int, float))
+        and not isinstance(wall, bool)
+        and math.isfinite(wall)
+    ):
+        fallback["total_script_wall_ms"] = round(wall, 3)
+    return json.dumps(fallback, ensure_ascii=True, indent=2, allow_nan=False) + "\n"
+
+
+def write_output(report: dict[str, Any], output: Path | None) -> bool:
+    """Write the strict JSON report; return False if any serialization/write degraded."""
+    serialization_ok = True
     try:
         text = (
             json.dumps(report, ensure_ascii=False, indent=2, sort_keys=False, allow_nan=False)
@@ -2171,27 +2192,41 @@ def write_output(report: dict[str, Any], output: Path | None) -> None:
         )
     except Exception as exc:
         # Never let a serialization problem erase the machine-readable report.
-        fallback: dict[str, Any] = {
-            "schema": SCHEMA,
-            "ok": False,
-            "status": "failed",
-            "error": {
-                "code": "report_serialization_failed",
-                "message": f"report serialization failed: {type(exc).__name__}: {_as_text(exc)}",
-            },
-        }
-        wall = report.get("total_script_wall_ms") if isinstance(report, dict) else None
-        if (
-            isinstance(wall, (int, float))
-            and not isinstance(wall, bool)
-            and math.isfinite(wall)
-        ):
-            fallback["total_script_wall_ms"] = round(wall, 3)
-        text = json.dumps(fallback, ensure_ascii=True, indent=2, allow_nan=False) + "\n"
+        serialization_ok = False
+        text = _minimal_error_text(
+            "report_serialization_failed",
+            f"report serialization failed: {type(exc).__name__}: {_as_text(exc)}",
+            report,
+        )
+    output_ok = True
     if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(text, encoding="utf-8")
-    sys.stdout.write(text)
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(text, encoding="utf-8")
+        except Exception as exc:
+            output_ok = False
+            text = _minimal_error_text(
+                "report_output_failed",
+                f"failed to write output report {output}: {type(exc).__name__}: {_as_text(exc)}",
+                report,
+            )
+    stdout_ok = True
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except Exception as exc:
+        stdout_ok = False
+        error_text = _minimal_error_text(
+            "report_output_failed",
+            f"failed to write report to stdout: {type(exc).__name__}: {_as_text(exc)}",
+            report,
+        )
+        try:
+            sys.stderr.write(error_text)
+            sys.stderr.flush()
+        except Exception:
+            pass
+    return bool(serialization_ok and output_ok and stdout_ok)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2238,8 +2273,8 @@ def main(argv: list[str] | None = None) -> int:
         report["status"] = "failed"
         report["ok"] = False
         report["error"] = {"code": "internal_error", "message": "benchmark did not reach completion"}
-    write_output(report, args.output)
-    return 0 if report["ok"] is True else 1
+    serialized = write_output(report, args.output)
+    return 0 if (serialized and report["ok"] is True) else 1
 
 
 if __name__ == "__main__":
