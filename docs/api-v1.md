@@ -342,7 +342,10 @@ complete=true`，不查询 `files` 表；有限候选只按候选路径经 `file
   游标续页；绝不把预算耗尽报成 `complete=true`。
 - 期限耗尽始终是 typed `504 search_deadline_exceeded`，不返回可用游标；
   `truncated = plan.budget_hit || scan_cap_hit`；`complete = !truncated &&
-  next_cursor.is_none()`（页满但仍有下一页时 `complete=false`）。
+  next_cursor.is_none()`。**注意：`complete=false` 不等于数据被丢弃或截断**——
+  页满但后面还有结果时，仅表示“本页不是全集”，客户端应按 `next_cursor` 续页；
+  只有 `truncated=true` 才表示 planner 预算耗尽或 `MAX_AST_SCAN_FILES` cap 造成
+  工作截断（cap 仍可通过 `next_cursor` 续页）。
 - 页 item 上限只由 `limit` 控制；顺序固定为 path 升序→hit 位置升序，
   不做相关度排序或总数保证。
 

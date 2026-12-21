@@ -171,7 +171,9 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
   `limit`(默认/上限 500)+`cursor`（绑定规范化 AST blake3 digest、snapshot pin、
   plan mode、last_item 与 resume；损坏/版本/错 pin/错 query/错 plan mode
   typed 拒绝），响应 `next_cursor`/`partial`/`exhausted`；cap 截断可续，期限
-  仍 typed 504 不可续；不提供 offset、总数、相关度排序或 origin refs 变更。
+  仍 typed 504 不可续；`complete=false` 仅表示本页不是全集（页满有下一页）或
+  `truncated=true`（预算/cap 工作截断），不等于数据被丢弃，按 `next_cursor`
+  续页；不提供 offset、总数、相关度排序或 origin refs 变更。
 - 复用 `parse_query_ast`、`CompiledQueryAst`（编译一次 path regex 的流式
   exact 语义，与 `evaluate_query_ast` 同一 `eval_expr_on_file` 实现）与
   `Searcher::plan_query_ast_candidates_with_budget`。返回 `files[{path,hits[]}]`
