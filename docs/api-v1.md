@@ -50,9 +50,9 @@
   检查点超过 5 s 执行期限（`retryable=false`），与未开始排队的 `503 busy`
   区分；这是服务端主动中止本次 worker 执行，不是上游网关故障。错误码已加入
   `error.schema.json`。
-- 未知的额外 query 参数为向前兼容而忽略（`GET /api/v1/file/blame` 例外：
-  该路由拒绝任何未知/预算参数，见 §4.3）；改变检索/身份语义的已知 filter
-  仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
+- 未知的额外 query 参数为向前兼容而忽略（`GET /api/v1/file/blame` 与
+  `GET /api/v1/file/diff` 例外：这两条路由拒绝任何未知/预算参数，见 §4.3、
+  §4.4）；改变检索/身份语义的已知 filter 仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
   是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
   支持并用 `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
 
@@ -215,10 +215,10 @@ dry-run、自动 rollback）仍是后续工作。
 
 返回 version/limits/feature negotiation：
 `api_version`、`snapshot_id`、`index_format`、`build`、`endpoints[]`、
-`limits`（search/search execution deadline/offset/file lines/file symbols/refs/relationships/file history/file blame/symbols/files/spans）、
+`limits`（search/search execution deadline/offset/file lines/file symbols/refs/relationships/file history/file blame/file diff/symbols/files/spans）、
 `features`（full text、query AST text/path、definition/symbol/file search、file path prefix cursor、refs、relationships、
 refs keyset cursor、include、workspace/snapshot catalog、file outline、
-file history、file blame）以及 `languages[]`。关系端点限额为
+file history、file blame、file diff）以及 `languages[]`。关系端点限额为
 `relationship_limit_default=20`、`relationship_limit_max=100`；文件历史限额为
 `history_limit_default=20`/`history_limit_max=100`、
 `history_commit_scan_default=256`/`history_commit_scan_max=4096`、
@@ -226,7 +226,12 @@ file history、file blame）以及 `languages[]`。关系端点限额为
 且 `features.file_history=true`；固定快照 blame 限额为
 `blame_max_lines=200`、`blame_max_output_bytes=262144`、
 `blame_timeout_ms=5000`（服务端固定、请求不可调），且
-`features.file_blame=true`、`endpoints` 包含 `/api/v1/file/blame`。
+`features.file_blame=true`、`endpoints` 包含 `/api/v1/file/blame`；固定配对
+diff 限额为 `diff_context_lines=3`、`diff_max_output_bytes=262144`、
+`diff_max_lines=2000`、`diff_timeout_ms=5000`（服务端固定、请求不可调），
+`endpoints` 包含 `/api/v1/file/diff`，`features.file_diff` 如实反映本进程是否
+经 `--file-diff-old-snapshot` 配置了固定快照对（未配置为 `false`，路由返回
+`409 file_diff_unavailable`）。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
 `filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
@@ -702,6 +707,164 @@ root 409 `history_repository_unavailable`，partial marker 与有效
 `%2525` 一次解码不二次解码；中文+空格+加号合法编码正控；所有 400 无 `lines`、
 不进入 Git/仓库不变。复现：
 `cargo test -p xref-server --test file_blame_query_encoding -- --nocapture`。
+
+## 4.4 `GET /api/v1/file/diff`
+
+固定快照对的同仓单文件只读文本 diff HTTP 入口（#81），是
+`docs/git-diff.md` 中 `pinned_file_diff_for_snapshots` 的薄 adapter，不重写
+Git diff 库（`xref-index::history` 负责固定 flags/配置隔离/只读保护/预算/解析）。
+不做 Web、MCP、history 分页、任意历史 revision、客户端选代、热切换、跨仓或
+全仓 diff。
+
+**启动配置与固定 pair 生命周期（仅运维可控）**：
+
+```bash
+# old = 显式指定的保留代（只读加载，持有 reader lease）；new = 本次 serving snapshot（CURRENT）
+xref serve -i .xref -r /path/to/local/git/repo --file-diff-old-snapshot gen-OLD --port 7890
+
+# 也可用 --snapshot 指定 serving snapshot（此时 new = gen-NEW），old 仍是保留代
+xref serve -i .xref -r /path/to/local/git/repo --snapshot gen-NEW \
+  --file-diff-old-snapshot gen-OLD --port 7890
+```
+
+- 方向固定：`old` = `--file-diff-old-snapshot <generation>` 指定的保留代，
+  `new` = 本次 serve 的 serving snapshot（默认 `CURRENT`，或显式 `--snapshot`
+  指定的 retained generation）。启动时通过既有 `SearcherPool::open_generation`
+  只读加载 old 并持有其 reader lease（不修改 `CURRENT`、不新开扫描/抓取）；
+  old generation 缺失/不兼容/非法会在启动失败（不静默回退），且失败不修改
+  `CURRENT` 或仓库。
+- 启动时一次性捕获两端身份与不可变 manifest（root / source_revision /
+  workspace_repositories）；之后运行中移动 `CURRENT` 到新代（如 C）、改动
+  工作树/HEAD 或生成新 generation 都不会改变固定 pair。请求不是快照发现或
+  加载接口，不能改变 pair、打开 generation、选择 Git 路径或 revision。
+- 授权仓库根沿用 history/blame：显式 `--root` / `ServerOptions.root` 优先；
+  未显式传时使用已加载 serving snapshot 的 immutable manifest `root`；两者
+  皆缺返回 `409 history_repository_unavailable`，绝不从 cwd/请求 root 推断。
+- 未传 `--file-diff-old-snapshot` 时路由保持注册但处于禁用态：返回
+  `409 file_diff_unavailable`（`retryable=false`），`capabilities.features.file_diff=false`，
+  既有 `/api/v1/file`、`/api/v1/file/history`、`/api/v1/file/blame` 等路由
+  照常服务（有测试）。
+
+**请求**：必填 `old_snapshot_id`、`new_snapshot_id`、`path`。两个 pin 必须与
+启动时捕获的 pair **逐端精确匹配**（old 对 old、new 对 new）：交换两端
+（`old=new_pair`/`new=old_pair`）返回 `409 snapshot_mismatch` 并在错误信息
+标明 swapped；未知 pin、同一端重复、任一端不匹配同样返回 `409
+snapshot_mismatch`，绝不回退到 CURRENT/HEAD/工作树/客户端 root，也不会自动
+交换。`path` 是与 history/blame 相同的规范化 repo-relative 路径（非空、`/`
+分隔、无绝对路径/`..`/`.`/空段/反斜杠/控制字符、长度 <=4096）。
+
+**严格 query 白名单与编码**：只接受 `old_snapshot_id`、`new_snapshot_id`、
+`path` 三个参数；任何未知参数、预算参数（`max_lines`/`max_output_bytes`/
+`timeout`/`timeout_ms` 等）、`root`/`repo`/`commit`/`revision` 等（含
+percent-encoded 名称如 `max%5Flines`）一律 `400 bad_request`，不静默忽略。
+参数名与 value 都严格做 percent-decode 与有效 UTF-8 校验：畸形 `%` 转义、
+无效 UTF-8、重复已知参数、空/缺必填参数均 `400 bad_request`；校验只做合法性
+判定，不写回字段、不二次解码，保留标准表单一次解码与 `+`→空格语义（与 §4.3
+一致，例如 `path=src/liter%25ZZ.c` 命中 literal `src/liter%ZZ.c`，而
+`path=src/liter%ZZ.c` 为 400）。校验在 pair 可用性与 Git 调用之前执行。
+
+**固定预算**：与 `FileDiffOptions::default()`（#80 默认）一致：
+`context_lines=3`、`max_output_bytes=262144`（256 KiB）、`max_lines=2000`、
+`timeout_ms=5000`；请求不可扩大、覆盖或关闭。`timeout_ms=5000` 是库内
+Git 子进程预算，不是整条 HTTP 请求的 SLO。
+
+**响应（200）**：
+
+- `old_snapshot_id`、`new_snapshot_id`：实际固定 pair 的两端 pin（成功时与
+  请求逐端一致）。
+- `path`、`old_commit`、`new_commit`、`old_blob`、`new_blob`、`same_blob`；
+- `context_lines=3`、`max_output_bytes=262144`、`max_lines=2000`、
+  `timeout_ms=5000`；
+- `hunks[]`：每项 `old_start`、`old_lines`、`new_start`、`new_lines`、
+  `header`（原样 `@@ ... @@`）、`lines[]`；每行 `kind` 为
+  `context`/`deletion`/`addition`/`no_newline`，`old_line`/`new_line` 为
+  1-based 行号或 null（不适用侧），`text` 为库返回的该行 diff 文本（不含统一
+  diff 前缀与行尾 LF），`no_newline` 行的 `text` 为
+  `"No newline at end of file"`；
+- `output_bytes`、`line_count`、`complete`、`truncated`、`shallow`、
+  `diff_note`、`incomplete_reasons[]`（`output_byte_limit_reached`、
+  `line_limit_reached`、`timeout_reached`、`shallow_repository`）。
+- 不返回源码文件/索引全文、commit message、分页 cursor/next_* 或可续传字段；
+  同提交或同 blob 返回 `same_blob=true`、`hunks=[]`、`output_bytes=0`、
+  `complete=true`。
+
+**部分结果（200 partial）**：库输出字节/行数/超时预算触发时返回 `200` 且
+`complete=false`、`truncated=true`、对应 `incomplete_reasons`；只包含完整
+hunk（缺少必需 `\ No newline at end of file` 标记或截断的末 hunk 不返回），
+`complete = incomplete_reasons.is_empty()`；shallow 仓库返回 `200` 且
+`shallow=true`、`complete=false`、`truncated=false`、
+`incomplete_reasons=["shallow_repository"]`。任何截断/不完整结果绝不标
+`complete=true`，也绝不返回空 `200 complete` 伪装成功；无游标/分页。
+
+**错误映射（库 typed 错误透出）**：
+
+- `400 bad_request`：缺/空 `old_snapshot_id`/`new_snapshot_id`/`path`、
+  重复/畸形/未知/预算/root/commit query 参数、非法路径
+  （`History(InvalidPath)`）。
+- `409 file_diff_unavailable`：本进程未配置固定 pair
+  （未传 `--file-diff-old-snapshot`）。
+- `409 snapshot_mismatch`：两个 pin 交换、任一不匹配启动 pair、未知 pin 或
+  与 serving snapshot 不一致。
+- `409 snapshot_revision_unavailable`：任一端快照 dirty/unknown/legacy/
+  非 Git 或 recorded commit 非法（`SnapshotRevisionUnavailable` /
+  `InvalidCommitId`）。
+- `409 file_diff_repository_identity_mismatch`：库 `RepositoryIdentityMismatch`
+  （manifest root 缺失/与授权 root 不同/多仓 workspace manifest）。
+- `409 history_repository_unavailable`：授权 root 不是单一 Git worktree
+  top-level 或未配置（`History(NotGitRepository)`/无 root）。
+- `409 history_repository_unsupported`：partial/promisor clone
+  （`History(UnsupportedRepository)`）或无效 diff 配置
+  （`UnsupportedConfiguration`：`diff.*` 除被 `--no-textconv` 禁用的
+  textconv 键外、`core.autocrlf`/`core.eol`/`core.attributesFile`/
+  `core.bigFileThreshold`、非空 `$GIT_DIR/info/attributes`、非空全局
+  attributes 文件）。
+- `409 file_diff_unsupported_change`：库 `UnsupportedChange`（添加/删除/
+  rename/missing-both/纯权限或 mode 变化/symlink/非普通文件/仓库内
+  `.gitattributes -diff` binary 属性）。
+- `409 file_diff_non_text_blob`：库 `NonTextBlob`（NUL 字节或非法 UTF-8）。
+- `409 file_diff_input_too_large`：库 `InputBlobTooLarge`（单端 blob > 4 MiB）。
+- `409 history_object_missing`：缺 recorded commit/tree/blob 对象或不可读
+  （`CommitUnavailable` / `MissingObject`）。
+- `500 history_git_unsupported`：Git <2.45/无法解析版本
+  （`UnsupportedGitVersion`）；`500 internal`：`GitCommand`、
+  `MalformedOutput`、固定服务端选项校验失败（正常不可达）。
+
+**只读与准入**：handler 仅做 query/参数/pin/root 校验，调用 #80
+`pinned_file_diff_for_snapshots`，经既有 `run()` admission + `spawn_blocking`
+执行（不在 async handler 直接跑 Git 子进程）；old 保留代 pool/reader lease
+随固定 pair 存活；不 fetch/checkout、不写工作树/对象库、不重新实现 Git diff。
+
+**测试**：
+
+- `crates/xref-server/tests/file_diff.rs` 6 项真实临时 Git fixture + HTTP router：
+  `file_diff_http_matches_library_for_fixed_pair_and_ignores_c_dirty_and_current_move`
+  （真实路径 `src/中文 空格 file.c` A→B 多 hunk 与同 pair
+  `pinned_file_diff_for_snapshots` 逐字段对拍；同 blob 无差异；无换行标记映射；
+  追加 C 并移动 CURRENT + 脏工作树/untracked 后 pair 不漂移；交换/未知/错误
+  pin 409；仓库/工作树字节不变；capabilities）；
+  `file_diff_http_unconfigured_is_typed_unavailable_and_existing_routes_work`
+  （未配置 409 file_diff_unavailable、capabilities false、既有 file/history
+  正常）；`file_diff_http_validates_query_parameters_and_pins_strictly`；
+  `file_diff_http_maps_change_text_config_and_identity_errors`（添加/删除/
+  missing、NUL、`diff.context` 配置、身份不一致）；
+  `file_diff_http_maps_dirty_legacy_non_git_and_missing_objects`；
+  `file_diff_http_preserves_line_and_output_budget_truncation_and_shallow_partial`
+  （实际 line cap 返回 200 partial line_limit_reached、256 KiB output cap
+  返回 200 partial output_byte_limit_reached、shallow 200 shallow_repository，
+  均与库逐字段一致且无游标）。
+- `crates/xref-server/tests/file_diff_query_encoding.rs` 1 项：
+  `file_diff_http_strictly_validates_query_keys_and_values_without_double_decoding`
+  （literal percent/U+FFFD/double-percent/plus 正控；畸形转义/无效 UTF-8/
+  畸形 key/重复/未知预算编码 key 400；畸形 query 在未配置 pair 前仍 400；
+  仓库不变）。
+- `crates/xref-cli/tests/file_diff_serve.rs` 3 项真实 `xref serve` 进程 +
+  TCP HTTP：`cli_serve_file_diff_enables_fixed_pair_and_matches_pinned_diff`、
+  `cli_serve_without_file_diff_pair_keeps_route_unavailable_and_existing_routes`、
+  `cli_serve_missing_file_diff_old_generation_fails_startup`。
+- 复现：
+  `cargo test -p xref-server --test file_diff -- --nocapture`；
+  `cargo test -p xref-server --test file_diff_query_encoding -- --nocapture`；
+  `cargo test -p xref-cli --test file_diff_serve -- --nocapture`。
 
 ## 5. `GET /api/v1/xref/spans`
 

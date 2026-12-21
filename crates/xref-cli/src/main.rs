@@ -164,6 +164,11 @@ enum Cmd {
         /// Fails if it is missing or incompatible; CURRENT is never modified.
         #[arg(long)]
         snapshot: Option<String>,
+        /// Enable GET /api/v1/file/diff by fixing this retained generation as
+        /// the old snapshot; the serving snapshot (CURRENT, or --snapshot if
+        /// given) is new. Missing/incompatible old generations fail startup.
+        #[arg(long = "file-diff-old-snapshot")]
+        file_diff_old_snapshot: Option<String>,
         /// Directory with the built web UI (index.html).
         #[arg(long)]
         static_dir: Option<PathBuf>,
@@ -584,6 +589,7 @@ fn main() -> Result<()> {
             port,
             bind,
             snapshot,
+            file_diff_old_snapshot,
             static_dir,
             cors_origin,
         } => {
@@ -602,6 +608,7 @@ fn main() -> Result<()> {
                     .map(|n| n.get())
                     .unwrap_or(4),
                 snapshot,
+                file_diff_old_snapshot,
                 cors_origins: cors_origin,
             })?;
         }

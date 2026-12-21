@@ -73,6 +73,9 @@ xref xref src/util.c --json --snapshot gen-... \
 xref serve -i .xref --static-dir web/dist --port 7890
 # Read-only explicit retained generation (never modifies CURRENT)
 xref serve -i .xref --snapshot gen-... --port 7891
+# Enable GET /api/v1/file/diff with a fixed old retained generation (new = serving snapshot)
+xref serve -i .xref -r /path/to/local/git/repo \
+  --file-diff-old-snapshot gen-... --port 7890
 
 # Local read-only MCP stdio adapter over the loopback backend (file + point xref)
 # stdout carries JSON-RPC only; every read requires an explicit snapshot_id.

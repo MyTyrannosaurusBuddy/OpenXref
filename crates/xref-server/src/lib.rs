@@ -35,11 +35,13 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use xref_index::history::{
-    pinned_file_blame_for_snapshot, recent_file_history_for_snapshot, BlameError, FileBlameOptions,
-    FileHistoryEntry, FileHistoryOptions, HistoryError, DEFAULT_BLAME_MAX_LINES,
-    DEFAULT_BLAME_MAX_OUTPUT_BYTES, DEFAULT_BLAME_TIMEOUT_MS, DEFAULT_HISTORY_LIMIT,
-    DEFAULT_MAX_COMMITS_SCANNED, DEFAULT_MAX_OUTPUT_BYTES, MAX_COMMITS_SCANNED, MAX_HISTORY_LIMIT,
-    MAX_OUTPUT_BYTES,
+    pinned_file_blame_for_snapshot, pinned_file_diff_for_snapshots,
+    recent_file_history_for_snapshot, BlameError, DiffError, FileBlameOptions, FileDiffHunk,
+    FileDiffLineKind, FileDiffOptions, FileHistoryEntry, FileHistoryOptions, HistoryError,
+    DEFAULT_BLAME_MAX_LINES, DEFAULT_BLAME_MAX_OUTPUT_BYTES, DEFAULT_BLAME_TIMEOUT_MS,
+    DEFAULT_DIFF_MAX_LINES, DEFAULT_DIFF_MAX_OUTPUT_BYTES, DEFAULT_DIFF_TIMEOUT_MS,
+    DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_COMMITS_SCANNED, DEFAULT_MAX_OUTPUT_BYTES,
+    DIFF_CONTEXT_LINES, MAX_COMMITS_SCANNED, MAX_HISTORY_LIMIT, MAX_OUTPUT_BYTES,
 };
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, QueryError,
@@ -418,7 +420,23 @@ pub struct AppState {
     /// `None` falls back only to a non-empty `root` explicitly recorded in the
     /// immutable generation manifest (never cwd or another inferred path).
     history_repo_root: Option<PathBuf>,
+    /// Operator-configured fixed snapshot pair for `GET /api/v1/file/diff`.
+    /// Captured once at startup from the loaded serving (`new`) pool and an
+    /// explicitly loaded retained (`old`) pool; never re-read from CURRENT.
+    file_diff_pair: Option<Arc<FileDiffPair>>,
     readiness_cache: Mutex<Option<ReadinessCache>>,
+}
+
+/// Fixed two-snapshot pair for the pinned single-file diff route. The old
+/// retained pool stays alive inside the pair so its read-only reader lease is
+/// held for the server lifetime; both snapshot ids and manifests are captured
+/// at startup and never refreshed from CURRENT.
+struct FileDiffPair {
+    old_snapshot_id: String,
+    new_snapshot_id: String,
+    old_manifest: Value,
+    new_manifest: Value,
+    _old_pool: Arc<SearcherPool>,
 }
 
 type Shared = Arc<AppState>;
@@ -431,6 +449,7 @@ impl AppState {
             workers,
             Some(queue_timeout),
             false,
+            None,
             None,
             None,
             None,
@@ -454,6 +473,7 @@ impl AppState {
             None,
             Some(search_deadline),
             None,
+            None,
         )
     }
 
@@ -467,6 +487,7 @@ impl AppState {
         history_repo_root: Option<PathBuf>,
         search_deadline: Option<Duration>,
         ast_planner_budget: Option<AstPlannerBudget>,
+        file_diff_pair: Option<Arc<FileDiffPair>>,
     ) -> Arc<Self> {
         let queue_timeout = queue_timeout.unwrap_or_else(|| {
             let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
@@ -490,6 +511,7 @@ impl AppState {
             cors_enabled,
             static_dir,
             history_repo_root,
+            file_diff_pair,
             readiness_cache: Mutex::new(None),
         })
     }
@@ -761,6 +783,11 @@ pub struct ServerOptions {
     /// Explicit retained generation to load read-only instead of CURRENT.
     /// Missing/incompatible generations fail startup; CURRENT is never edited.
     pub snapshot: Option<String>,
+    /// Operator opt-in for `GET /api/v1/file/diff`: load this retained
+    /// generation read-only as the fixed `old` snapshot, while the serving
+    /// snapshot (`CURRENT`, or `snapshot` when explicitly selected) is `new`.
+    /// `None` keeps the diff route disabled with typed `file_diff_unavailable`.
+    pub file_diff_old_snapshot: Option<String>,
     /// Exact origins allowed for cross-origin requests. Empty = CORS off.
     pub cors_origins: Vec<String>,
 }
@@ -802,6 +829,31 @@ pub fn router_with_workers_and_history_root(
     )
 }
 
+/// Build the axum app with an operator-configured fixed snapshot pair for
+/// `GET /api/v1/file/diff`: `pool` is the serving `new` snapshot and `old_pool`
+/// is a loaded retained `old` generation (keeping its reader lease alive).
+/// `None` keeps the diff route disabled while all existing routes behave as
+/// before.
+pub fn router_with_workers_and_file_diff_pair(
+    pool: Arc<SearcherPool>,
+    old_pool: Option<Arc<SearcherPool>>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    history_repo_root: Option<PathBuf>,
+) -> Router {
+    router_with_workers_settings(
+        pool,
+        static_dir,
+        workers,
+        cors_origins,
+        history_repo_root,
+        None,
+        None,
+        old_pool,
+    )
+}
+
 /// Build the axum app with explicit optional per-process limits. `None` keeps
 /// the defaults (`OPENXREF_QUEUE_TIMEOUT_MS` / 5 s search deadline).
 pub fn router_with_workers_and_limits(
@@ -819,6 +871,7 @@ pub fn router_with_workers_and_limits(
         cors_origins,
         history_repo_root,
         search_deadline,
+        None,
         None,
     )
 }
@@ -840,7 +893,38 @@ pub fn router_with_workers_and_ast_budget(
         None,
         None,
         Some(ast_planner_budget),
+        None,
     )
+}
+
+fn snapshot_manifest_from_pool(pool: &Arc<SearcherPool>) -> Value {
+    let searcher = pool
+        .acquire()
+        .expect("loaded SearcherPool always has at least one connection");
+    let mut manifest = serde_json::Map::new();
+    if let Some(root) = searcher.source_root() {
+        manifest.insert("root".to_string(), json!(root.to_string_lossy()));
+    }
+    if let Some(source) = searcher.source_revision_metadata() {
+        manifest.insert("source_revision".to_string(), source.clone());
+    }
+    if let Some(workspace) = searcher.workspace_repositories_metadata() {
+        manifest.insert("workspace_repositories".to_string(), workspace.clone());
+    }
+    Value::Object(manifest)
+}
+
+fn file_diff_pair_from_pools(
+    new_pool: &Arc<SearcherPool>,
+    old_pool: Arc<SearcherPool>,
+) -> Arc<FileDiffPair> {
+    Arc::new(FileDiffPair {
+        old_snapshot_id: old_pool.snapshot_id().to_string(),
+        new_snapshot_id: new_pool.snapshot_id().to_string(),
+        old_manifest: snapshot_manifest_from_pool(&old_pool),
+        new_manifest: snapshot_manifest_from_pool(new_pool),
+        _old_pool: old_pool,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -852,8 +936,10 @@ fn router_with_workers_settings(
     history_repo_root: Option<PathBuf>,
     search_deadline: Option<Duration>,
     ast_planner_budget: Option<AstPlannerBudget>,
+    old_diff_pool: Option<Arc<SearcherPool>>,
 ) -> Router {
     let workers = effective_workers(workers, pool.workers());
+    let file_diff_pair = old_diff_pool.map(|old| file_diff_pair_from_pools(&pool, old));
     let valid_origins: Vec<axum::http::HeaderValue> = cors_origins
         .iter()
         .filter_map(|o| {
@@ -875,6 +961,7 @@ fn router_with_workers_settings(
         history_repo_root,
         search_deadline,
         ast_planner_budget,
+        file_diff_pair,
     );
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
@@ -882,6 +969,7 @@ fn router_with_workers_settings(
         .route("/api/v1/file", get(v1_file))
         .route("/api/v1/file/history", get(v1_file_history))
         .route("/api/v1/file/blame", get(v1_file_blame))
+        .route("/api/v1/file/diff", get(v1_file_diff))
         .route("/api/v1/file/symbols", get(v1_file_symbols))
         .route("/api/v1/tree", get(v1_tree))
         .route("/api/v1/include", get(v1_include))
@@ -935,14 +1023,24 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
             .with_context(|| format!("open requested retained generation '{generation}'"))?,
         None => SearcherPool::open(&opts.index_dir, workers)?,
     };
+    let old_diff_pool = match opts.file_diff_old_snapshot.as_deref() {
+        Some(old_snapshot) => Some(
+            SearcherPool::open_generation(&opts.index_dir, old_snapshot, 1).with_context(|| {
+                format!("open file diff old retained generation '{old_snapshot}'")
+            })?,
+        ),
+        None => None,
+    };
     let workers = effective_workers(workers, pool.workers());
-    let app = router_with_workers_and_limits(
+    let app = router_with_workers_settings(
         pool,
         opts.static_dir.clone(),
         workers,
         opts.cors_origins.clone(),
         opts.root.clone(),
         None,
+        None,
+        old_diff_pool,
     );
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
@@ -2799,6 +2897,199 @@ fn blame_api_error(error: BlameError) -> ApiError {
         | BlameError::InvalidOutputByteCap { .. }
         | BlameError::InvalidTimeoutMs { .. }
         | BlameError::MalformedOutput { .. } => ApiError::internal(message),
+    }
+}
+
+#[derive(Deserialize)]
+struct V1FileDiff {
+    old_snapshot_id: Option<String>,
+    new_snapshot_id: Option<String>,
+    path: Option<String>,
+}
+
+fn validate_file_diff_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "old_snapshot_id" | "new_snapshot_id" | "path") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/file/diff; only old_snapshot_id, new_snapshot_id and path are supported and server diff budgets, roots and commits are fixed"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/file/diff"
+            )));
+        }
+        // Validate every value's percent escapes and UTF-8 strictly but keep
+        // the generic extractor's once-decoded value; never write this back or
+        // decode a second time.
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn v1_file_diff(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1FileDiff>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_file_diff_query_parameters(raw.as_deref())?;
+    let configured_root = st.history_repo_root.clone();
+    let pair = st.file_diff_pair.clone();
+    run(&st, move |s| v1_file_diff_in(s, p, configured_root, pair)).await
+}
+
+fn required_file_diff_parameter<'a>(
+    value: &'a Option<String>,
+    name: &str,
+) -> Result<&'a str, ApiError> {
+    let value = value.as_deref().unwrap_or("");
+    if value.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "{name} is required for /api/v1/file/diff and must be non-empty"
+        )));
+    }
+    Ok(value)
+}
+
+fn file_diff_hunk_json(hunk: &FileDiffHunk) -> Value {
+    json!({
+        "old_start": hunk.old_start,
+        "old_lines": hunk.old_lines,
+        "new_start": hunk.new_start,
+        "new_lines": hunk.new_lines,
+        "header": hunk.header,
+        "lines": hunk.lines.iter().map(|line| {
+            let kind = match line.kind {
+                FileDiffLineKind::Context => "context",
+                FileDiffLineKind::Deletion => "deletion",
+                FileDiffLineKind::Addition => "addition",
+                FileDiffLineKind::NoNewline => "no_newline",
+            };
+            json!({
+                "kind": kind,
+                "old_line": line.old_line,
+                "new_line": line.new_line,
+                "text": line.text,
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// `GET /api/v1/file/diff` — thin adapter over #80
+/// `pinned_file_diff_for_snapshots` for one operator-configured fixed snapshot
+/// pair (`old` retained generation loaded with reader lease, `new` serving
+/// snapshot). Budgets are fixed to `FileDiffOptions::default()`; request
+/// parameters cannot add budgets, roots, commits or revisions, and both pins
+/// must exactly match the startup-captured pair.
+fn v1_file_diff_in(
+    searcher: &Searcher,
+    p: V1FileDiff,
+    configured_root: Option<PathBuf>,
+    pair: Option<Arc<FileDiffPair>>,
+) -> Result<Json<Value>, ApiError> {
+    let pair = pair.ok_or_else(|| {
+        ApiError::file_diff_unavailable(
+            "GET /api/v1/file/diff is not enabled on this server; start xref serve with --file-diff-old-snapshot <retained-generation> to configure the fixed old/new snapshot pair"
+                .to_string(),
+        )
+    })?;
+    let old_snapshot = required_file_diff_parameter(&p.old_snapshot_id, "old_snapshot_id")?;
+    let new_snapshot = required_file_diff_parameter(&p.new_snapshot_id, "new_snapshot_id")?;
+    let path = required_file_diff_parameter(&p.path, "path")?;
+    if old_snapshot == pair.new_snapshot_id
+        && new_snapshot == pair.old_snapshot_id
+        && old_snapshot != new_snapshot
+    {
+        return Err(ApiError::conflict(format!(
+            "old_snapshot_id/new_snapshot_id are swapped relative to the configured fixed diff pair (old={}, new={})",
+            pair.old_snapshot_id, pair.new_snapshot_id
+        )));
+    }
+    if old_snapshot != pair.old_snapshot_id || new_snapshot != pair.new_snapshot_id {
+        return Err(ApiError::conflict(format!(
+            "old_snapshot_id/new_snapshot_id must exactly match the configured fixed diff pair (old={}, new={})",
+            pair.old_snapshot_id, pair.new_snapshot_id
+        )));
+    }
+    if searcher.snapshot_id() != pair.new_snapshot_id {
+        return Err(ApiError::conflict(format!(
+            "serving snapshot {} does not match configured diff new_snapshot_id {}",
+            searcher.snapshot_id(),
+            pair.new_snapshot_id
+        )));
+    }
+    let repo_root = authorized_history_root(searcher, configured_root, "diff")?;
+    let diff = pinned_file_diff_for_snapshots(
+        &repo_root,
+        &pair.old_manifest,
+        &pair.new_manifest,
+        path,
+        FileDiffOptions::default(),
+    )
+    .map_err(diff_api_error)?;
+    Ok(Json(json!({
+        "old_snapshot_id": pair.old_snapshot_id,
+        "new_snapshot_id": pair.new_snapshot_id,
+        "path": diff.path,
+        "old_commit": diff.old_commit,
+        "new_commit": diff.new_commit,
+        "old_blob": diff.old_blob,
+        "new_blob": diff.new_blob,
+        "same_blob": diff.same_blob,
+        "context_lines": diff.context_lines,
+        "max_output_bytes": diff.max_output_bytes,
+        "max_lines": diff.max_lines,
+        "timeout_ms": diff.timeout_ms,
+        "hunks": diff.hunks.iter().map(file_diff_hunk_json).collect::<Vec<_>>(),
+        "output_bytes": diff.output_bytes,
+        "line_count": diff.line_count,
+        "complete": diff.complete,
+        "truncated": diff.truncated,
+        "shallow": diff.shallow,
+        "diff_note": diff.diff_note,
+        "incomplete_reasons": diff
+            .incomplete_reasons
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect::<Vec<_>>(),
+    })))
+}
+
+fn diff_api_error(error: DiffError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        DiffError::History(inner) => history_api_error(inner),
+        DiffError::RepositoryIdentityMismatch { .. } => {
+            ApiError::file_diff_repository_identity_mismatch(message)
+        }
+        DiffError::UnsupportedChange { .. } => ApiError::file_diff_unsupported_change(message),
+        DiffError::UnsupportedConfiguration { .. } => {
+            ApiError::history_repository_unsupported(message)
+        }
+        DiffError::NonTextBlob { .. } => ApiError::file_diff_non_text_blob(message),
+        DiffError::InputBlobTooLarge { .. } => ApiError::file_diff_input_too_large(message),
+        DiffError::InvalidMaxOutputBytes { .. }
+        | DiffError::InvalidMaxLines { .. }
+        | DiffError::InvalidTimeoutMs { .. }
+        | DiffError::MalformedOutput { .. } => ApiError::internal(message),
     }
 }
 
@@ -4797,6 +5088,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/file",
             "/api/v1/file/history",
             "/api/v1/file/blame",
+            "/api/v1/file/diff",
             "/api/v1/file/symbols",
             "/api/v1/tree",
             "/api/v1/include",
@@ -4829,6 +5121,10 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "blame_max_lines": DEFAULT_BLAME_MAX_LINES,
             "blame_max_output_bytes": DEFAULT_BLAME_MAX_OUTPUT_BYTES,
             "blame_timeout_ms": DEFAULT_BLAME_TIMEOUT_MS,
+            "diff_context_lines": DIFF_CONTEXT_LINES,
+            "diff_max_output_bytes": DEFAULT_DIFF_MAX_OUTPUT_BYTES,
+            "diff_max_lines": DEFAULT_DIFF_MAX_LINES,
+            "diff_timeout_ms": DEFAULT_DIFF_TIMEOUT_MS,
             "symbols_limit_max": 500,
             "files_limit_max": 500,
             "spans_max": MAX_SPANS,
@@ -4855,6 +5151,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "file_outline": true,
             "file_history": true,
             "file_blame": true,
+            "file_diff": st.file_diff_pair.is_some(),
             "tree_direct_children_pagination": true,
             "refs_keyset_cursor": true,
             "context_batch": true,
@@ -5436,6 +5733,41 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "history_git_unsupported",
+            message,
+        }
+    }
+    fn file_diff_unavailable(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "file_diff_unavailable",
+            message,
+        }
+    }
+    fn file_diff_repository_identity_mismatch(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "file_diff_repository_identity_mismatch",
+            message,
+        }
+    }
+    fn file_diff_unsupported_change(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "file_diff_unsupported_change",
+            message,
+        }
+    }
+    fn file_diff_non_text_blob(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "file_diff_non_text_blob",
+            message,
+        }
+    }
+    fn file_diff_input_too_large(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "file_diff_input_too_large",
             message,
         }
     }
@@ -7134,6 +7466,7 @@ mod tests {
             Some(Duration::from_secs(5)),
             false,
             static_dir,
+            None,
             None,
             None,
             None,
