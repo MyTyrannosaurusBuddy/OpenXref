@@ -1179,15 +1179,25 @@ struct AstCursor {
 struct AstCursorFileContext {
     path: String,
     contributing_values: Vec<String>,
-    /// Per-contributor next scan offset, aligned with `contributing_values`.
-    /// Continuations resume each literal's leftmost-first non-overlapping
-    /// chain from its own offset on the full file text (never re-align a chain
-    /// at a page slice boundary).
+    /// Per-contributor probed state, aligned with `contributing_values`.
+    /// Continuations reuse the already-discovered next hit (or exhausted EOF
+    /// marker) instead of re-scanning the remaining file for sparse literals.
     #[serde(default)]
+    contributor_states: Vec<AstContributorState>,
+    /// Legacy cursor field accepted only for fallback compatibility; new
+    /// cursors never emit it and usability requires `contributor_states`.
+    #[serde(default, skip_serializing)]
     contributor_offsets: Vec<usize>,
     resume_start_byte: usize,
     start_line: u32,
     start_character: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum AstContributorState {
+    Next { start_byte: usize, end_byte: usize },
+    Exhausted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1259,7 +1269,14 @@ fn ast_file_context_is_usable(
             .contributing_values
             .iter()
             .all(|value| !value.is_empty())
-        && context.contributor_offsets.len() == context.contributing_values.len()
+        && context.contributor_states.len() == context.contributing_values.len()
+        && context.contributor_states.iter().all(|state| match state {
+            AstContributorState::Next {
+                start_byte,
+                end_byte,
+            } => start_byte <= end_byte,
+            AstContributorState::Exhausted => true,
+        })
         && total_bytes <= AST_CURSOR_MAX_CONTRIBUTOR_BYTES
         && matches!(
             last_item,
@@ -1483,46 +1500,61 @@ fn ast_next_literal_counted(
 /// `key`. Each offset is the previous chain occurrence end (or 0), so a later
 /// continuation resumes the exact same leftmost-first non-overlapping chain
 /// on the full text rather than re-aligning at a slice boundary.
-fn literal_offsets_after_key(text: &str, values: &[String], key: (usize, usize)) -> Vec<usize> {
+/// Probe each contributor's leftmost-first non-overlapping chain on the full
+/// text until its first occurrence strictly after `key`; record that next
+/// occurrence (or exhausted EOF) so continuation pages never rescan a sparse
+/// literal's whole tail again.
+fn literal_next_states_after_key(
+    text: &str,
+    values: &[String],
+    key: (usize, usize),
+    work: &mut AstWorkMetrics,
+) -> Vec<AstContributorState> {
     values
         .iter()
         .map(|value| {
             let mut offset = 0usize;
-            while let Some((start, end)) = ast_next_literal(text, value, offset) {
-                if (start, end) > key {
-                    break;
+            loop {
+                match ast_next_literal_counted(text, value, offset, work) {
+                    Some((start, end)) if (start, end) > key => {
+                        return AstContributorState::Next {
+                            start_byte: start,
+                            end_byte: end,
+                        };
+                    }
+                    Some((_, end)) => offset = end,
+                    None => return AstContributorState::Exhausted,
                 }
-                offset = end;
             }
-            offset
         })
         .collect()
 }
 
-/// Continue each contributor's literal chain from its own saved offset on the
-/// full file text, merge ranges in `(start_byte,end_byte)` order, and stop
-/// after `limit` accepted hits plus one lookahead hit. Returns selected hits,
-/// the per-contributor offsets to commit for the next page (snapshot after the
-/// last emitted hit, not advanced past the lookahead), and `has_more_in_file`.
-fn contributing_hits_from_offsets(
+/// Merge each contributor's already-probed next occurrence from its own
+/// chain on the full file text. Popping a candidate advances only that
+/// contributor's state to the next probed occurrence (or exhausted); an
+/// acceptable lookahead hit is left unconsumed in `states` for the next page.
+fn contributing_hits_from_states(
     text: &str,
     values: &[String],
-    offsets: &[usize],
+    states: &[AstContributorState],
     filter_after: Option<(usize, usize)>,
     limit: usize,
     work: &mut AstWorkMetrics,
-) -> (Vec<EvalHit>, Vec<usize>, bool) {
-    let mut current_offsets = offsets.to_vec();
+) -> (Vec<EvalHit>, Vec<AstContributorState>, bool) {
+    let mut current_states = states.to_vec();
     let mut heap: BinaryHeap<Reverse<(usize, usize, usize)>> = BinaryHeap::new();
-    for (index, value) in values.iter().enumerate() {
-        let from = current_offsets[index];
-        if let Some((start, end)) = ast_next_literal_counted(text, value, from, work) {
-            heap.push(Reverse((start, end, index)));
+    for (index, state) in current_states.iter().enumerate() {
+        if let AstContributorState::Next {
+            start_byte,
+            end_byte,
+        } = *state
+        {
+            heap.push(Reverse((start_byte, end_byte, index)));
         }
     }
     let mut out = Vec::new();
     let mut last_seen: Option<(usize, usize)> = None;
-    let mut committed_offsets: Option<Vec<usize>> = None;
     let mut has_more = false;
     while let Some(Reverse((start, end, index))) = heap.pop() {
         work.generated_hits = work.generated_hits.saturating_add(1);
@@ -1535,38 +1567,35 @@ fn contributing_hits_from_offsets(
             !is_duplicate && filter_after.is_none_or(|(start, end)| range > (start, end));
         if acceptable && out.len() >= limit {
             has_more = true;
+            // Do not consume/advance this state: next page must emit it.
             break;
         }
-        current_offsets[index] = end;
-        if let Some((next_start, next_end)) =
-            ast_next_literal_counted(text, &values[index], end, work)
-        {
+        let next = ast_next_literal_counted(text, &values[index], end, work);
+        current_states[index] = match next {
+            Some((next_start, next_end)) => AstContributorState::Next {
+                start_byte: next_start,
+                end_byte: next_end,
+            },
+            None => AstContributorState::Exhausted,
+        };
+        if let Some((next_start, next_end)) = next {
             heap.push(Reverse((next_start, next_end, index)));
         }
-        if !acceptable {
-            continue;
-        }
-        out.push(EvalHit {
-            start_byte: start,
-            end_byte: end,
-        });
-        if out.len() == limit {
-            committed_offsets = Some(current_offsets.clone());
+        if acceptable {
+            out.push(EvalHit {
+                start_byte: start,
+                end_byte: end,
+            });
         }
     }
-    let final_offsets = if has_more {
-        committed_offsets.unwrap_or(current_offsets)
-    } else {
-        current_offsets
-    };
-    (out, final_offsets, has_more)
+    (out, current_states, has_more)
 }
 
 struct AstFileEmission {
     emitted: usize,
     has_more_in_file: bool,
     contributors: Vec<String>,
-    contributor_offsets: Vec<usize>,
+    contributor_states: Vec<AstContributorState>,
     /// `(start_byte, start_line, start_character)` of the last emitted hit.
     last_hit_start: Option<(usize, u32, u32)>,
 }
@@ -1589,15 +1618,15 @@ fn emit_ast_meta(
         context.path == meta.path
             && context.resume_start_byte <= text.len()
             && text.is_char_boundary(context.resume_start_byte)
-            && context.contributor_offsets.len() == context.contributing_values.len()
+            && context.contributor_states.len() == context.contributing_values.len()
     });
-    let (selected, contributors, contributor_offsets, tracker_start, has_more_in_file) =
+    let (selected, contributors, contributor_states, tracker_start, has_more_in_file) =
         if let Some(context) = continuation {
             let resume_start = context.resume_start_byte;
-            let (selected, next_offsets, has_more) = contributing_hits_from_offsets(
+            let (selected, next_states, has_more) = contributing_hits_from_states(
                 &text,
                 &context.contributing_values,
-                &context.contributor_offsets,
+                &context.contributor_states,
                 filter_after,
                 remaining_limit,
                 work,
@@ -1605,7 +1634,7 @@ fn emit_ast_meta(
             (
                 selected,
                 context.contributing_values.clone(),
-                next_offsets,
+                next_states,
                 (resume_start, context.start_line, context.start_character),
                 has_more,
             )
@@ -1619,7 +1648,7 @@ fn emit_ast_meta(
                     emitted: 0,
                     has_more_in_file: false,
                     contributors: Vec::new(),
-                    contributor_offsets: Vec::new(),
+                    contributor_states: Vec::new(),
                     last_hit_start: None,
                 });
             };
@@ -1636,7 +1665,7 @@ fn emit_ast_meta(
                     emitted: 1,
                     has_more_in_file: false,
                     contributors,
-                    contributor_offsets: Vec::new(),
+                    contributor_states: Vec::new(),
                     last_hit_start: None,
                 });
             }
@@ -1649,19 +1678,19 @@ fn emit_ast_meta(
                 selected.push(hit);
             }
             let has_more = remaining.next().is_some();
-            let offsets = if has_more {
+            let states = if has_more {
                 let last_key = selected
                     .last()
                     .map(|hit| (hit.start_byte, hit.end_byte))
                     .unwrap_or((0, 0));
-                literal_offsets_after_key(&text, &contributors, last_key)
+                literal_next_states_after_key(&text, &contributors, last_key, work)
             } else {
                 Vec::new()
             };
             (
                 selected,
                 contributors,
-                offsets,
+                states,
                 (0usize, 0u32, 0u32),
                 has_more,
             )
@@ -1671,7 +1700,7 @@ fn emit_ast_meta(
             emitted: 0,
             has_more_in_file: false,
             contributors,
-            contributor_offsets,
+            contributor_states,
             last_hit_start: None,
         });
     }
@@ -1705,7 +1734,7 @@ fn emit_ast_meta(
         emitted: selected.len(),
         has_more_in_file,
         contributors,
-        contributor_offsets,
+        contributor_states,
         last_hit_start,
     })
 }
@@ -2149,7 +2178,8 @@ fn v1_search_ast_in_with_clock_work(
                                 AstCursorFileContext {
                                     path: meta.path.clone(),
                                     contributing_values: emission.contributors.clone(),
-                                    contributor_offsets: emission.contributor_offsets.clone(),
+                                    contributor_states: emission.contributor_states.clone(),
+                                    contributor_offsets: Vec::new(),
                                     resume_start_byte,
                                     start_line,
                                     start_character,
@@ -2320,7 +2350,8 @@ fn v1_search_ast_in_with_clock_work(
                                 AstCursorFileContext {
                                     path: meta.path.clone(),
                                     contributing_values: emission.contributors.clone(),
-                                    contributor_offsets: emission.contributor_offsets.clone(),
+                                    contributor_states: emission.contributor_states.clone(),
+                                    contributor_offsets: Vec::new(),
                                     resume_start_byte,
                                     start_line,
                                     start_character,
@@ -6266,10 +6297,11 @@ mod tests {
         assert_eq!(pages, HITS / 10);
         assert_eq!(collected, expected);
 
-        // Page 1 evaluates the full file once; every resumed page slices only
-        // its suffix, generates at most limit+2 raw ranges, and scans a
-        // bounded UTF-16 span instead of the file prefix.
-        assert_eq!(works[0].evaluator_bytes, text.len());
+        // Page 1 evaluates the full file once plus its initial chain probes;
+        // every resumed page reuses probed next states, consumes only page
+        // hits, and scans a bounded UTF-16 span instead of the file prefix.
+        assert!(works[0].evaluator_bytes >= text.len());
+        assert!(works[0].evaluator_bytes <= text.len() + line_len * 12);
         assert_eq!(works[0].generated_hits, HITS);
         for pair in works.windows(2) {
             assert!(
@@ -6311,6 +6343,115 @@ mod tests {
         assert!(resumed
             .windows(2)
             .all(|pair| pair[1].utf16_prefix_bytes <= pair[0].utf16_prefix_bytes + 3));
+    }
+
+    #[test]
+    fn search_ast_sparse_contributor_state_does_not_rescan_tail_each_page() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+
+        const HOT_LINE: &str = "hot filler filling filler\n";
+        const RARE_LINE: &str = "rare\n";
+        for (line_count, rare_at_head) in
+            [(257usize, true), (257, false), (2570, true), (2570, false)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let idx = tempfile::tempdir().unwrap();
+            let mut text = String::new();
+            let mut expected = Vec::new();
+            let mut line_index = 0u32;
+            let mut add_line = |line: &str, needle_len: usize| {
+                let start = text.len();
+                expected.push((
+                    start,
+                    start + needle_len,
+                    line_index,
+                    0u32,
+                    needle_len as u32,
+                ));
+                text.push_str(line);
+                line_index += 1;
+            };
+            if rare_at_head {
+                add_line(RARE_LINE, 4);
+            }
+            for _ in 0..line_count {
+                add_line(HOT_LINE, 3);
+            }
+            if !rare_at_head {
+                add_line(RARE_LINE, 4);
+            }
+            std::fs::write(root.path().join("sparse.txt"), &text).unwrap();
+            build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+            let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+            let snapshot = searcher.snapshot_id().to_string();
+
+            let mut cursor: Option<String> = None;
+            let mut collected = Vec::new();
+            let mut works = Vec::new();
+            let mut pages = 0usize;
+            loop {
+                let (page, work) = run_ast_with_work(
+                    &searcher,
+                    V1SearchAst {
+                        q: "hot OR rare".into(),
+                        snapshot_id: Some(snapshot.clone()),
+                        limit: Some(31),
+                        cursor: cursor.clone(),
+                    },
+                );
+                pages += 1;
+                works.push(work);
+                for file in page["files"].as_array().unwrap() {
+                    for hit in file["hits"].as_array().unwrap() {
+                        collected.push((
+                            hit["start_byte"].as_u64().unwrap() as usize,
+                            hit["end_byte"].as_u64().unwrap() as usize,
+                            hit["start_line"].as_u64().unwrap() as u32,
+                            hit["start_character"].as_u64().unwrap() as u32,
+                            hit["end_character"].as_u64().unwrap() as u32,
+                        ));
+                    }
+                }
+                cursor = page["next_cursor"].as_str().map(str::to_string);
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(pages < 200, "sparse cursor did not terminate");
+            }
+            let expected_pages = (line_count + 1).div_ceil(31);
+            assert_eq!(
+                pages, expected_pages,
+                "lines={line_count} head={rare_at_head}"
+            );
+            assert_eq!(
+                collected, expected,
+                "lines={line_count} head={rare_at_head}"
+            );
+
+            // After the first page's full evaluation + one-time probes, sparse
+            // `rare` is stored as Next/Exhausted in contributor_states and is
+            // never rescanned across the remaining pages; each resumed page
+            // only scans the chain occurrences it consumes.
+            let line_len = HOT_LINE.len();
+            let resumed = &works[1..];
+            assert!(!resumed.is_empty());
+            assert!(
+                resumed
+                    .iter()
+                    .all(|work| work.evaluator_bytes <= 40 * line_len),
+                "lines={line_count} head={rare_at_head} resumed evaluator bytes: {:?}",
+                resumed
+                    .iter()
+                    .map(|work| work.evaluator_bytes)
+                    .collect::<Vec<_>>()
+            );
+            assert!(works[0].evaluator_bytes >= text.len());
+            assert!(
+                resumed[resumed.len() - 1].evaluator_bytes < works[0].evaluator_bytes / 2,
+                "deep page must not pay the first-probe cost"
+            );
+            assert!(resumed.iter().all(|work| work.generated_hits <= 32));
+        }
     }
 
     #[test]
@@ -6523,7 +6664,8 @@ mod tests {
         let oversized_context = AstCursorFileContext {
             path: "tok.c".into(),
             contributing_values: vec!["a".repeat(AST_CURSOR_MAX_CONTRIBUTOR_BYTES + 1024)],
-            contributor_offsets: vec![0],
+            contributor_states: vec![AstContributorState::Exhausted],
+            contributor_offsets: Vec::new(),
             resume_start_byte: 0,
             start_line: 0,
             start_character: 0,

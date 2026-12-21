@@ -316,17 +316,21 @@ hits 按 `(start_byte,end_byte)` 排序去重）、`next_cursor`（无更多/不
 当前重算 planner 模式与游标 `plan_mode` 不符（例如预算变化导致降级）409
 `cursor_plan_mismatch`。游标内部另含 `file_context`（仅文件内续页时出现）：
 保存该文件全量求值得到的参与正向命中文本值集合 `contributing_values`、与之一一
-对应的每条 literal 续扫位置 `contributor_offsets`、`resume_start_byte` 及该处
-UTF-16 `(start_line,start_character)`。续页**在每个 contributor 自己的 offset
-上从完整文件文本继续其 leftmost-first 非重叠匹配链**（不按页边界重新对齐链，
-避免 `aba OR bab` / `aa OR a` 等重叠 literal 的重复/漏报），把各链当前下一命中
-有序归并、过滤 `(start_byte,end_byte) > last_item` 并合并去重；`file_context`
-携带完整文件求值的正向贡献值，保留 `alpha AND beta` 中 alpha 在游标前、beta 在
-游标后的真值。提交给下一页的 offsets 快照停在最后已输出命中之后、不越过
-lookahead；同起点不同结束 `(640,643)→(640,644)`、跨行/重叠匹配均按全序无重无漏。
-UTF-16 位置从游标保存位置按命中顺序增量推进（不每 hit 从文件头数换行），生成
-范围数按页上限 + 1 个 lookahead 有界截断。首次进入某文件仍需完整求值以确定
-文件真值与贡献值；只有文件内续页走 per-contributor 链续扫。
+对应的 `contributor_states`（`Next{start_byte,end_byte}` = 已探测到的下一条命中，
+`Exhausted` = 已到 EOF）、`resume_start_byte` 及该处 UTF-16
+`(start_line,start_character)`。首次完整求值后按完整文本从文件头推进每条 literal
+的 leftmost-first 非重叠链，预探测最后输出 key 后的下一条命中/EOF；续页直接用
+已探测 states 播种有序归并堆，**不再为未消费的稀疏 literal 每页重扫尾部**；每次
+消费命中后从该命中 end 继续本 literal 链并更新 states，过滤
+`(start_byte,end_byte) > last_item` 并去重。`file_context` 携带完整文件求值的
+正向贡献值，保留 `alpha AND beta` 中 alpha 在游标前、beta 在游标后的真值；
+lookahead 命中不消费/不推进其 state，留给下一页。同起点不同结束
+`(640,643)→(640,644)`、跨行/重叠匹配均按全序无重无漏。旧字段
+`contributor_offsets` 仅作兼容读取且不参与可用性；`contributor_states` 缺失/
+长度不符/空/超限仍按优化提示忽略回退整文件求值。UTF-16 位置从游标保存位置按
+命中顺序增量推进（不每 hit 从文件头数换行），生成范围数按页上限 + 1 个
+lookahead 有界截断。首次进入某文件仍需完整求值以确定文件真值与贡献值；只有
+文件内续页走 per-contributor 已探测链续扫。
 `file_context` 是优化提示：为空、贡献值超 64 KiB 或与 `last_item`/`resume`
 不一致时解码侧忽略它并回退整文件求值（不返回 400），编码侧也不会发出不可用
 context；只有游标结构损坏/未知字段/版本不符/错 pin/错 query/错 plan mode
@@ -365,12 +369,16 @@ complete=true`，不查询 `files` 表；有限候选只按候选路径经 `file
 - 页 item 上限只由 `limit` 控制；顺序固定为 path 升序→hit 位置升序，
   不做相关度排序或总数保证。
 - **文件内续页工作量**（内部证据计数，不含 planner 工作量、不是耗时基准）：
-  单文件 1,200 hits、limit=10 走 120 页时，第 1 页完整求值 1 次
-  （evaluator_bytes=全文、generated_hits=1200）；其后 119 页每页从各自
-  contributor offset 续扫，`evaluator_bytes` 只计该页各链实际扫描字节（≤12 个
-  行跨度，不随页序增长；最后页 < 全文一半），`generated_hits` 每页 ≤11
-  （10 个输出 + 1 个 lookahead），UTF-16 前缀遍历量每页有界（约 10 行跨度，
-  非累计文件前缀）；1200 hits 与独立 oracle 逐项一致。
+  单文件 1,200 hits、limit=10 走 120 页时，第 1 页完整求值 1 次并做一次
+  per-contributor 下一条探测（evaluator_bytes≥全文、generated_hits=1200）；
+  其后 119 页直接复用 `contributor_states`，`evaluator_bytes` 只计该页消费命中
+  后推进链的实际扫描字节（≤12 个行跨度，不随页序增长；最后页 < 全文一半），
+  `generated_hits` 每页 ≤11（10 个输出 + 1 个 lookahead），UTF-16 前缀遍历量
+  每页有界（约 10 行跨度，非累计文件前缀）；1200 hits 与独立 oracle 逐项一致。
+  **稀疏 literal 证据**：`hot OR rare`，`"hot filler filling filler\n" × 257/2570`
+  文件首或尾仅一行 `rare\n`，limit=31：第 1 页一次性探测 `rare` 的 next/EOF，
+  其后每页不再重扫 `rare` 尾部；所有续页 `evaluator_bytes` ≤ 40×hot 行长度、
+  `generated_hits` ≤32，完整区间/行列结果与独立枚举一致。
 
 测试：`crates/xref-server/tests/search_ast.rs` 6 项真实 HTTP fixture 用例：
 `search_ast_cursor_pages_match_full_oracle_including_over_500_hits_and_boundaries`
@@ -425,11 +433,14 @@ full-scan（短字面量 `t`，每文件 2 hit）60 页每页 `scanned_files` �
 5），页 1 与页 11 相同，不随已读页数线性增长；`candidate_files=300` 恒定且
 逐 hit 无重。
 `search_ast_mid_file_cursor_slices_evaluator_and_bounds_utf16_work` 给文件内
-深页工作量证据：单文件 1,200 hits、limit=10 共 120 页；第 1 页
-`evaluator_bytes=全文`/`generated_hits=1200`，续页 `evaluator_bytes` 按各
-contributor 链本页实际扫描字节计、每页 ≤12 行跨度且不增长（最后页 < 全文一半），
-`generated_hits` 最大 11（10 输出 + 1 lookahead），`utf16_prefix_bytes` 每页
-有界（≤10 行跨度+命中长度）且不随页序增长；1200 hits 与独立 oracle 精确一致。
+深页工作量证据：单文件 1,200 hits、limit=10 共 120 页；第 1 页完整求值+首探
+（`evaluator_bytes≥全文`、`generated_hits=1200`），续页 `evaluator_bytes` 按
+各 contributor 链本页实际扫描字节计、每页 ≤12 行跨度且不增长（最后页 < 全文
+一半），`generated_hits` 最大 11（10 输出 + 1 lookahead），`utf16_prefix_bytes`
+每页有界（≤10 行跨度+命中长度）且不随页序增长；1200 hits 与独立 oracle 精确
+一致。`search_ast_sparse_contributor_state_does_not_rescan_tail_each_page` 覆盖
+GPT 稀疏夹具 257/2570 行 × rare 头/尾 × limit=31，验证逐页区间/行列与独立枚举
+一致且续页不重扫 `rare` 尾部（续页 `evaluator_bytes` ≤40×hot 行长度）。
 `search_ast_mid_file_resume_preserves_overlaps_multiline_and_compound_truth`
 覆盖同起点不同结束 `(0,2)/(0,3)/(2,4)`、跨行字面短语 `"aa\nbeta"`、以及
 `alpha AND beta` 在游标前 alpha/游标后 beta 时 page 2 仍按完整文件真值输出全部
