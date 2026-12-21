@@ -314,7 +314,16 @@ hits 按 `(start_byte,end_byte)` 排序去重）、`next_cursor`（无更多/不
 版本不支持 400 `unsupported_cursor_version`，换 snapshot pin 409
 `snapshot_mismatch`，换 query（AST digest 不符）409 `cursor_query_mismatch`，
 当前重算 planner 模式与游标 `plan_mode` 不符（例如预算变化导致降级）409
-`cursor_plan_mismatch`。执行复用保守候选
+`cursor_plan_mismatch`。游标内部另含 `file_context`（仅文件内续页时出现）：
+保存该文件全量求值得到的参与正向命中文本值集合、`resume_start_byte` 与该处
+UTF-16 `(start_line,start_character)`；续页以 `&text[resume_start_byte..]` 切片
++ 这些贡献值生成后缀命中（过滤 `(start_byte,end_byte) > last_item`），从而
+保留跨切片边界的完整文件 AND/OR/NOT 真值（如 `alpha AND beta` 中 alpha 在
+游标前、beta 在游标后不会丢失），同起点不同结束 `(640,643)→(640,644)` 与
+跨行/重叠匹配均按全序无重无漏；UTF-16 位置从游标保存位置按命中顺序增量推进
+（不每 hit 从文件头数换行），生成范围数按页上限 + lookahead 有界截断。
+首次进入某文件仍需完整求值以确定文件真值与贡献值；只有文件内续页走后缀切片。
+执行复用保守候选
 planner（每次请求使用进程配置预算，默认 `DEFAULT_AST_PLANNER_BUDGET`）与
 `CompiledQueryAst`（path regex 编译一次）；有 `MAX_AST_SCAN_FILES=10000`
 评估文件硬上限。**执行期限**：共享 HTTP search 5 s 期限在请求进入时（parse/
@@ -348,6 +357,13 @@ complete=true`，不查询 `files` 表；有限候选只按候选路径经 `file
   工作截断（cap 仍可通过 `next_cursor` 续页）。
 - 页 item 上限只由 `limit` 控制；顺序固定为 path 升序→hit 位置升序，
   不做相关度排序或总数保证。
+- **文件内续页工作量**（内部证据计数，不含 planner 工作量、不是耗时基准）：
+  单文件 1,200 hits、limit=10 走 120 页时，第 1 页完整求值 1 次
+  （evaluator_bytes=全文、generated_hits=1200）；其后 119 页每页只传后缀切片
+  给贡献值求值（evaluator_bytes 随页序严格递减、最后页 < 全文一半），
+  `generated_hits` 每页 ≤12（limit+1 lookahead + 1 个同起点已输出跳过），
+  UTF-16 前缀遍历量每页有界（约 10 行跨度，非累计文件前缀）；1200 hits 与
+  独立 oracle 逐项一致。
 
 测试：`crates/xref-server/tests/search_ast.rs` 6 项真实 HTTP fixture 用例：
 `search_ast_cursor_pages_match_full_oracle_including_over_500_hits_and_boundaries`
@@ -396,11 +412,20 @@ fixture 验证 full-scan 内存分页（跨 256 批）路径排序、全部扫�
 `search_ast_scan_cap_cursor_resumes_without_loss_or_duplicate` 用 max_scan=2
 验证 cap 截断分 3 页（每页 `partial=true`/`truncated=true`/
 `ast_scan_file_limit_reached` 可续、最后页完成）覆盖 5 文件无重无漏；
-`search_ast_deep_cursor_pages_keep_per_page_work_constant` 给深页工作量证据：
-300 文件、limit=10，有限候选 30 页每页 `scanned_files` 恒 11（最后页 10），
+`search_ast_deep_cursor_pages_keep_per_page_work_constant` 给跨文件深页工作量
+证据：300 文件、limit=10，有限候选 30 页每页 `scanned_files` 恒 11（最后页 10），
 full-scan（短字面量 `t`，每文件 2 hit）60 页每页 `scanned_files` 恒 6（最后页
 5），页 1 与页 11 相同，不随已读页数线性增长；`candidate_files=300` 恒定且
-逐 hit 无重。复现：
+逐 hit 无重。
+`search_ast_mid_file_cursor_slices_evaluator_and_bounds_utf16_work` 给文件内
+深页工作量证据：单文件 1,200 hits、limit=10 共 120 页；第 1 页
+`evaluator_bytes=全文`/`generated_hits=1200`，续页 `evaluator_bytes` 严格递减、
+`generated_hits` 最大 12、`utf16_prefix_bytes` 每页有界（≤10 行跨度+命中长度）
+且不随页序增长；1200 hits 与独立 oracle 精确一致。
+`search_ast_mid_file_resume_preserves_overlaps_multiline_and_compound_truth`
+覆盖同起点不同结束 `(0,2)/(0,3)/(2,4)`、跨行字面短语 `"aa\nbeta"`、以及
+`alpha AND beta` 在游标前 alpha/游标后 beta 时 page 2 仍按完整文件真值输出全部
+5 hits。复现：
 `cargo test -p xref-server --test search_ast -- --nocapture`、
 `cargo test -p xref-server --lib search_ast -- --nocapture` 与
 `cargo test -p xref-index --lib file_metas_by_paths -- --nocapture`。

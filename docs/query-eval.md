@@ -173,7 +173,11 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
   typed 拒绝），响应 `next_cursor`/`partial`/`exhausted`；cap 截断可续，期限
   仍 typed 504 不可续；`complete=false` 仅表示本页不是全集（页满有下一页）或
   `truncated=true`（预算/cap 工作截断），不等于数据被丢弃，按 `next_cursor`
-  续页；不提供 offset、总数、相关度排序或 origin refs 变更。
+  续页；文件内续页携带 `file_context`（全量求值的正向贡献文本值 + UTF-16
+  起点），只对 `&text[resume_start_byte..]` 切片生成后缀命中，保留完整文件
+  AND/OR/NOT 真值、同起点不同结束与跨行/重叠命中；UTF-16 位置增量推进，生成
+  范围数按页上限+lookahead 有界。不提供 offset、总数、相关度排序或 origin
+  refs 变更。
 - 复用 `parse_query_ast`、`CompiledQueryAst`（编译一次 path regex 的流式
   exact 语义，与 `evaluate_query_ast` 同一 `eval_expr_on_file` 实现）与
   `Searcher::plan_query_ast_candidates_with_budget`。返回 `files[{path,hits[]}]`

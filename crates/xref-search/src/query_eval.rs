@@ -43,6 +43,14 @@ pub struct EvalHit {
     pub end_byte: usize,
 }
 
+/// Full-file evaluation result plus the unique positive text pattern values
+/// whose occurrences contributed to `hits` (used by cursor suffix slicing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalFileHits {
+    pub hits: Vec<EvalHit>,
+    pub contributors: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalMatchedFile {
     pub path: String,
@@ -208,6 +216,16 @@ fn literal_hits(text: &str, needle: &str) -> Vec<EvalHit> {
 struct Truth {
     matched: bool,
     hits: Vec<EvalHit>,
+    /// Unique positive text pattern values whose occurrences contributed to
+    /// `hits` through true boolean branches. Used by cursor continuations to
+    /// evaluate only a file suffix while preserving full-file AST truth.
+    contributors: Vec<String>,
+}
+
+fn finish_contributors(acc: &mut Vec<String>, extra: Vec<String>) {
+    acc.extend(extra);
+    acc.sort();
+    acc.dedup();
 }
 
 enum Frame<'a> {
@@ -243,16 +261,22 @@ fn eval_expr_on_file(
     path: &str,
     text: &str,
     path_patterns: &HashMap<String, Regex>,
-) -> Result<(bool, Vec<EvalHit>), EvalError> {
+) -> Result<(bool, Vec<EvalHit>, Vec<String>), EvalError> {
     let mut frames = vec![Frame::Eval(root)];
     let mut values: Vec<Truth> = Vec::new();
     while let Some(frame) = frames.pop() {
         match frame {
             Frame::Eval(Expr::Text { value, .. }) => {
                 let hits = literal_hits(text, value);
+                let contributors = if hits.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![value.clone()]
+                };
                 values.push(Truth {
                     matched: !hits.is_empty(),
                     hits,
+                    contributors,
                 });
             }
             Frame::Eval(Expr::File { value, .. }) => {
@@ -263,6 +287,7 @@ fn eval_expr_on_file(
                 values.push(Truth {
                     matched,
                     hits: Vec::new(),
+                    contributors: Vec::new(),
                 });
             }
             Frame::Eval(Expr::Not { inner }) => {
@@ -284,6 +309,7 @@ fn eval_expr_on_file(
                 values.push(Truth {
                     matched: !inner.matched,
                     hits: Vec::new(),
+                    contributors: Vec::new(),
                 });
             }
             Frame::And => {
@@ -291,31 +317,45 @@ fn eval_expr_on_file(
                 let left = pop_truth(&mut values, "evaluation And left operand")?;
                 let matched = left.matched && right.matched;
                 let mut hits = Vec::new();
+                let mut contributors = Vec::new();
                 if matched {
                     finish_hits(&mut hits, left.hits);
                     finish_hits(&mut hits, right.hits);
+                    finish_contributors(&mut contributors, left.contributors);
+                    finish_contributors(&mut contributors, right.contributors);
                 }
-                values.push(Truth { matched, hits });
+                values.push(Truth {
+                    matched,
+                    hits,
+                    contributors,
+                });
             }
             Frame::Or => {
                 let right = pop_truth(&mut values, "evaluation Or right operand")?;
                 let left = pop_truth(&mut values, "evaluation Or left operand")?;
                 let matched = left.matched || right.matched;
                 let mut hits = Vec::new();
+                let mut contributors = Vec::new();
                 if matched {
                     if left.matched {
                         finish_hits(&mut hits, left.hits);
+                        finish_contributors(&mut contributors, left.contributors);
                     }
                     if right.matched {
                         finish_hits(&mut hits, right.hits);
+                        finish_contributors(&mut contributors, right.contributors);
                     }
                 }
-                values.push(Truth { matched, hits });
+                values.push(Truth {
+                    matched,
+                    hits,
+                    contributors,
+                });
             }
         }
     }
     let value = finish_truth(&mut values)?;
-    Ok((value.matched, value.hits))
+    Ok((value.matched, value.hits, value.contributors))
 }
 
 fn collect_file_patterns(root: &Expr) -> Vec<String> {
@@ -363,8 +403,23 @@ impl CompiledQueryAst {
     /// Evaluate one file. `None` means not matched; `Some(hits)` is a matched
     /// file and may contain an empty hit list (pure path/NOT/file-level match).
     pub fn evaluate_file(&self, path: &str, text: &str) -> Result<Option<Vec<EvalHit>>, EvalError> {
-        let (matched, hits) = eval_expr_on_file(&self.query.root, path, text, &self.path_patterns)?;
+        let (matched, hits, _) =
+            eval_expr_on_file(&self.query.root, path, text, &self.path_patterns)?;
         Ok(matched.then_some(hits))
+    }
+
+    /// Evaluate one file and also return the unique positive text pattern
+    /// values whose occurrences contributed to the hit list. Cursor
+    /// continuations use these values to evaluate only a suffix slice while
+    /// preserving full-file AND/OR/NOT truth.
+    pub fn evaluate_file_with_contributors(
+        &self,
+        path: &str,
+        text: &str,
+    ) -> Result<Option<EvalFileHits>, EvalError> {
+        let (matched, hits, contributors) =
+            eval_expr_on_file(&self.query.root, path, text, &self.path_patterns)?;
+        Ok(matched.then_some(EvalFileHits { hits, contributors }))
     }
 }
 
@@ -415,6 +470,7 @@ mod tests {
         let truth = || Truth {
             matched: true,
             hits: Vec::new(),
+            contributors: Vec::new(),
         };
         for mut stack in [Vec::new(), vec![truth(), truth()]] {
             let result = catch_unwind(AssertUnwindSafe(|| finish_truth(&mut stack)));

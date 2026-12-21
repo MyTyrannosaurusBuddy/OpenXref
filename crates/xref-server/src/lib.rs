@@ -7,7 +7,8 @@
 //! read-only SQLite connections. Blocking work runs on `spawn_blocking`
 //! tasks bounded by a semaphore, so no global lock serializes queries.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -46,7 +47,9 @@ use xref_index::search::{
 use xref_index::store::{
     FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
 };
-use xref_search::{parse_query, parse_query_ast, CompiledQueryAst, EvalError, QueryAst};
+use xref_search::{
+    parse_query, parse_query_ast, CompiledQueryAst, EvalError, EvalFileHits, EvalHit, QueryAst,
+};
 
 /// Current-semantics confidence. Import-time `exact` is audit evidence, not
 /// proof that the current snapshot has the same macros/generated inputs or
@@ -1141,7 +1144,8 @@ fn v1_search_in_with_deadline(
 const AST_PAGE_LIMIT_DEFAULT: usize = 500;
 const AST_PAGE_LIMIT_MAX: usize = 500;
 const AST_CURSOR_VERSION: u32 = 1;
-const AST_CURSOR_MAX_ENCODED_BYTES: usize = 32 * 1024;
+const AST_CURSOR_MAX_ENCODED_BYTES: usize = 128 * 1024;
+const AST_CURSOR_MAX_CONTRIBUTOR_BYTES: usize = 64 * 1024;
 const AST_PLAN_MODE_EXACT: &str = "exact_candidates";
 const AST_PLAN_MODE_FULL: &str = "full_scan";
 const AST_PLAN_MODE_DEGRADED: &str = "full_scan_degraded";
@@ -1163,6 +1167,21 @@ struct AstCursor {
     plan_mode: String,
     last_item: Option<AstCursorItem>,
     resume: AstCursorResume,
+    /// Set only while resuming inside the same file: carries the full-file
+    /// contributing text values and UTF-16 resume position so later pages
+    /// evaluate only the remaining suffix without losing AND/OR/NOT truth.
+    #[serde(default)]
+    file_context: Option<AstCursorFileContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AstCursorFileContext {
+    path: String,
+    contributing_values: Vec<String>,
+    resume_start_byte: usize,
+    start_line: u32,
+    start_character: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1257,7 +1276,38 @@ fn decode_ast_cursor(raw: &str) -> Result<AstCursor, ApiError> {
         None => true,
         Some(AstCursorItem::Hit { path, .. } | AstCursorItem::File { path }) => !path.is_empty(),
     };
-    if cursor.snapshot_id.is_empty() || !digest_valid || !mode_valid || !resume_valid || !item_valid
+    let file_context_valid = match &cursor.file_context {
+        None => true,
+        Some(context) => {
+            let total_bytes: usize = context.contributing_values.iter().map(String::len).sum();
+            !context.path.is_empty()
+                && !context.contributing_values.is_empty()
+                && context
+                    .contributing_values
+                    .iter()
+                    .all(|value| !value.is_empty())
+                && total_bytes <= AST_CURSOR_MAX_CONTRIBUTOR_BYTES
+                && matches!(
+                    &cursor.last_item,
+                    Some(AstCursorItem::Hit {
+                        path,
+                        start_byte,
+                        ..
+                    }) if path == &context.path
+                        && start_byte == &context.resume_start_byte
+                )
+                && matches!(
+                    &cursor.resume,
+                    AstCursorResume::At { path } if path == &context.path
+                )
+        }
+    };
+    if cursor.snapshot_id.is_empty()
+        || !digest_valid
+        || !mode_valid
+        || !resume_valid
+        || !item_valid
+        || !file_context_valid
     {
         return Err(ApiError::invalid_cursor(
             "cursor has missing or invalid fields".into(),
@@ -1346,61 +1396,216 @@ fn ast_check_deadline(
     Ok(())
 }
 
+/// Work counters for evidence only: bytes passed to text evaluators, raw hit
+/// ranges generated (before page trimming), and bytes scanned for UTF-16
+/// line/character positioning. Counts exclude planner work and are not a
+/// timing benchmark.
+#[derive(Debug, Clone, Copy, Default)]
+struct AstWorkMetrics {
+    evaluator_bytes: usize,
+    generated_hits: usize,
+    utf16_prefix_bytes: usize,
+}
+
+struct AstUtf16Tracker {
+    byte: usize,
+    line: u32,
+    character: u32,
+}
+
+impl AstUtf16Tracker {
+    fn new(byte: usize, line: u32, character: u32) -> Self {
+        Self {
+            byte,
+            line,
+            character,
+        }
+    }
+
+    /// Advance monotonically to `target` (a char boundary) and return the
+    /// 0-based UTF-16 `(line, character)` there. Only newly traversed bytes are
+    /// counted/scanned, never the whole file prefix.
+    fn advance_to(&mut self, text: &str, target: usize, work: &mut AstWorkMetrics) -> (u32, u32) {
+        let target = target.min(text.len());
+        if target < self.byte || !text.is_char_boundary(target) {
+            return (self.line, self.character);
+        }
+        work.utf16_prefix_bytes = work
+            .utf16_prefix_bytes
+            .saturating_add(target.saturating_sub(self.byte));
+        for ch in text[self.byte..target].chars() {
+            if ch == '\n' {
+                self.line = self.line.saturating_add(1);
+                self.character = 0;
+            } else {
+                self.character = self.character.saturating_add(ch.len_utf16() as u32);
+            }
+        }
+        self.byte = target;
+        (self.line, self.character)
+    }
+}
+
+fn ast_next_literal(slice: &str, value: &str, from: usize) -> Option<(usize, usize)> {
+    if value.is_empty() || from > slice.len() || !slice.is_char_boundary(from) {
+        return None;
+    }
+    let relative = slice[from..].find(value)?;
+    let start = from + relative;
+    Some((start, start + value.len()))
+}
+
+/// Generate hit ranges from a file suffix using only the full-file
+/// contributing literal values. Stops after `max_hits` accepted ranges
+/// (bounded by page limit + lookahead), preserving `(start_byte,end_byte)`
+/// order and deduplication identical to the full evaluator.
+fn contributing_hits_from_slice(
+    slice: &str,
+    values: &[String],
+    base_offset: usize,
+    filter_after: Option<(usize, usize)>,
+    max_hits: usize,
+    work: &mut AstWorkMetrics,
+) -> Vec<EvalHit> {
+    let mut heap: BinaryHeap<Reverse<(usize, usize, usize)>> = BinaryHeap::new();
+    for (index, value) in values.iter().enumerate() {
+        if let Some((start, end)) = ast_next_literal(slice, value, 0) {
+            heap.push(Reverse((start, end, index)));
+        }
+    }
+    let mut out = Vec::new();
+    let mut last_seen: Option<(usize, usize)> = None;
+    while out.len() < max_hits {
+        let Some(Reverse((relative_start, relative_end, index))) = heap.pop() else {
+            break;
+        };
+        work.generated_hits = work.generated_hits.saturating_add(1);
+        if let Some((next_start, next_end)) = ast_next_literal(slice, &values[index], relative_end)
+        {
+            heap.push(Reverse((next_start, next_end, index)));
+        }
+        let range = (relative_start, relative_end);
+        if last_seen == Some(range) {
+            continue;
+        }
+        last_seen = Some(range);
+        let start_byte = base_offset + relative_start;
+        let end_byte = base_offset + relative_end;
+        if filter_after.is_none_or(|(start, end)| (start_byte, end_byte) > (start, end)) {
+            out.push(EvalHit {
+                start_byte,
+                end_byte,
+            });
+        }
+    }
+    out
+}
+
 struct AstFileEmission {
     emitted: usize,
     has_more_in_file: bool,
+    contributors: Vec<String>,
+    /// `(start_byte, start_line, start_character)` of the last emitted hit.
+    last_hit_start: Option<(usize, u32, u32)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_ast_meta(
     searcher: &Searcher,
     compiled: &CompiledQueryAst,
     meta: &FileMeta,
+    file_context: Option<&AstCursorFileContext>,
     filter_after: Option<(usize, usize)>,
     remaining_limit: usize,
     matched_files: &mut Vec<Value>,
     last_item: &mut Option<AstCursorItem>,
+    work: &mut AstWorkMetrics,
 ) -> Result<AstFileEmission, ApiError> {
     let bytes = searcher.read_file_meta(meta)?;
     let text = String::from_utf8_lossy(&bytes);
-    let Some(hits) = compiled
-        .evaluate_file(&meta.path, &text)
-        .map_err(ast_eval_api_error)?
-    else {
-        return Ok(AstFileEmission {
-            emitted: 0,
-            has_more_in_file: false,
-        });
-    };
-    if hits.is_empty() {
-        matched_files.push(json!({
-            "path": meta.path,
-            "hits": [],
-        }));
-        *last_item = Some(AstCursorItem::File {
-            path: meta.path.clone(),
-        });
-        return Ok(AstFileEmission {
-            emitted: 1,
-            has_more_in_file: false,
-        });
-    }
-    let filtered: Vec<_> = hits
-        .into_iter()
-        .filter(|hit| {
+    let continuation = file_context.filter(|context| context.path == meta.path);
+    let (selected, contributors, tracker_start, has_more_in_file) = if let Some(context) =
+        continuation
+    {
+        let resume_start = context.resume_start_byte;
+        if resume_start > text.len() || !text.is_char_boundary(resume_start) {
+            return Err(ApiError::invalid_cursor(
+                "cursor resume byte is not a valid UTF-8 boundary for this file".into(),
+            ));
+        }
+        let slice = &text[resume_start..];
+        work.evaluator_bytes = work.evaluator_bytes.saturating_add(slice.len());
+        let max_hits = remaining_limit.saturating_add(1);
+        let hits = contributing_hits_from_slice(
+            slice,
+            &context.contributing_values,
+            resume_start,
+            filter_after,
+            max_hits,
+            work,
+        );
+        let has_more = hits.len() > remaining_limit;
+        let selected: Vec<EvalHit> = hits.into_iter().take(remaining_limit).collect();
+        (
+            selected,
+            context.contributing_values.clone(),
+            (resume_start, context.start_line, context.start_character),
+            has_more,
+        )
+    } else {
+        work.evaluator_bytes = work.evaluator_bytes.saturating_add(text.len());
+        let Some(EvalFileHits { hits, contributors }) = compiled
+            .evaluate_file_with_contributors(&meta.path, &text)
+            .map_err(ast_eval_api_error)?
+        else {
+            return Ok(AstFileEmission {
+                emitted: 0,
+                has_more_in_file: false,
+                contributors: Vec::new(),
+                last_hit_start: None,
+            });
+        };
+        work.generated_hits = work.generated_hits.saturating_add(hits.len());
+        if hits.is_empty() {
+            matched_files.push(json!({
+                "path": meta.path,
+                "hits": [],
+            }));
+            *last_item = Some(AstCursorItem::File {
+                path: meta.path.clone(),
+            });
+            return Ok(AstFileEmission {
+                emitted: 1,
+                has_more_in_file: false,
+                contributors,
+                last_hit_start: None,
+            });
+        }
+        let mut remaining = hits.into_iter().filter(|hit| {
             filter_after.is_none_or(|(start, end)| (hit.start_byte, hit.end_byte) > (start, end))
-        })
-        .collect();
-    if filtered.is_empty() {
+        });
+        let mut selected = Vec::new();
+        for hit in remaining.by_ref().take(remaining_limit) {
+            selected.push(hit);
+        }
+        let has_more = remaining.next().is_some();
+        (selected, contributors, (0usize, 0u32, 0u32), has_more)
+    };
+    if selected.is_empty() {
         return Ok(AstFileEmission {
             emitted: 0,
             has_more_in_file: false,
+            contributors,
+            last_hit_start: None,
         });
     }
-    let take = remaining_limit.min(filtered.len());
-    let mut json_hits: Vec<Value> = Vec::with_capacity(take);
-    for hit in &filtered[..take] {
-        let (sl, sc) = byte_to_utf16_position(&text, hit.start_byte);
-        let (el, ec) = byte_to_utf16_position(&text, hit.end_byte);
+    let mut tracker = AstUtf16Tracker::new(tracker_start.0, tracker_start.1, tracker_start.2);
+    let mut json_hits: Vec<Value> = Vec::with_capacity(selected.len());
+    let mut last_hit_start = None;
+    for hit in &selected {
+        let (sl, sc) = tracker.advance_to(&text, hit.start_byte, work);
+        let mut end_tracker = AstUtf16Tracker::new(hit.start_byte, sl, sc);
+        let (el, ec) = end_tracker.advance_to(&text, hit.end_byte, work);
         json_hits.push(json!({
             "start_byte": hit.start_byte,
             "end_byte": hit.end_byte,
@@ -1414,14 +1619,17 @@ fn emit_ast_meta(
             start_byte: hit.start_byte,
             end_byte: hit.end_byte,
         });
+        last_hit_start = Some((hit.start_byte, sl, sc));
     }
     matched_files.push(json!({
         "path": meta.path,
         "hits": json_hits,
     }));
     Ok(AstFileEmission {
-        emitted: take,
-        has_more_in_file: filtered.len() > take,
+        emitted: selected.len(),
+        has_more_in_file,
+        contributors,
+        last_hit_start,
     })
 }
 
@@ -1429,13 +1637,19 @@ fn ast_meta_has_match(
     searcher: &Searcher,
     compiled: &CompiledQueryAst,
     meta: &FileMeta,
+    work: &mut AstWorkMetrics,
 ) -> Result<bool, ApiError> {
     let bytes = searcher.read_file_meta(meta)?;
     let text = String::from_utf8_lossy(&bytes);
-    Ok(compiled
+    work.evaluator_bytes = work.evaluator_bytes.saturating_add(text.len());
+    let Some(hits) = compiled
         .evaluate_file(&meta.path, &text)
         .map_err(ast_eval_api_error)?
-        .is_some())
+    else {
+        return Ok(false);
+    };
+    work.generated_hits = work.generated_hits.saturating_add(hits.len());
+    Ok(true)
 }
 
 fn ast_paths_resume_index(paths: &[String], resume: Option<&AstCursorResume>) -> usize {
@@ -1479,6 +1693,7 @@ fn ast_lookahead(
     deadline: Option<Instant>,
     now: &mut dyn FnMut() -> Instant,
     candidate_files: usize,
+    work: &mut AstWorkMetrics,
 ) -> Result<AstLookahead, ApiError> {
     match plan_files {
         Some(paths) => {
@@ -1506,7 +1721,7 @@ fn ast_lookahead(
                     ast_check_deadline(deadline, now, *scanned_files, candidate_files)?;
                     *scanned_files += 1;
                     last_scanned = Some(meta.path.clone());
-                    if ast_meta_has_match(searcher, compiled, meta)? {
+                    if ast_meta_has_match(searcher, compiled, meta, work)? {
                         return Ok(AstLookahead::More {
                             path: meta.path.clone(),
                         });
@@ -1544,7 +1759,7 @@ fn ast_lookahead(
                     ast_check_deadline(deadline, now, *scanned_files, candidate_files)?;
                     *scanned_files += 1;
                     last_scanned = Some(meta.path.clone());
-                    if ast_meta_has_match(searcher, compiled, meta)? {
+                    if ast_meta_has_match(searcher, compiled, meta, work)? {
                         return Ok(AstLookahead::More {
                             path: meta.path.clone(),
                         });
@@ -1605,6 +1820,24 @@ fn build_ast_cursor(
     last_item: &Option<AstCursorItem>,
     resume: AstCursorResume,
 ) -> Result<String, ApiError> {
+    build_ast_cursor_with_context(
+        snapshot_id,
+        query_digest,
+        plan_mode,
+        last_item,
+        resume,
+        None,
+    )
+}
+
+fn build_ast_cursor_with_context(
+    snapshot_id: &str,
+    query_digest: &str,
+    plan_mode: &str,
+    last_item: &Option<AstCursorItem>,
+    resume: AstCursorResume,
+    file_context: Option<AstCursorFileContext>,
+) -> Result<String, ApiError> {
     encode_ast_cursor_required(&AstCursor {
         v: AST_CURSOR_VERSION,
         snapshot_id: snapshot_id.to_string(),
@@ -1612,6 +1845,7 @@ fn build_ast_cursor(
         plan_mode: plan_mode.to_string(),
         last_item: last_item.clone(),
         resume,
+        file_context,
     })
 }
 
@@ -1651,6 +1885,27 @@ fn v1_search_ast_in_with_clock(
     deadline: Option<Instant>,
     max_scan_files: usize,
     now: &mut dyn FnMut() -> Instant,
+) -> Result<Json<Value>, ApiError> {
+    let mut work = AstWorkMetrics::default();
+    v1_search_ast_in_with_clock_work(
+        searcher,
+        p,
+        budget,
+        deadline,
+        max_scan_files,
+        now,
+        &mut work,
+    )
+}
+
+fn v1_search_ast_in_with_clock_work(
+    searcher: &Searcher,
+    p: V1SearchAst,
+    budget: AstPlannerBudget,
+    deadline: Option<Instant>,
+    max_scan_files: usize,
+    now: &mut dyn FnMut() -> Instant,
+    work: &mut AstWorkMetrics,
 ) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     ast_check_deadline(deadline, now, 0, 0)?;
@@ -1707,6 +1962,9 @@ fn v1_search_ast_in_with_clock(
     ast_check_deadline(deadline, now, 0, candidate_files)?;
 
     let initial_last_item = cursor.as_ref().and_then(|cursor| cursor.last_item.clone());
+    let initial_file_context = cursor
+        .as_ref()
+        .and_then(|cursor| cursor.file_context.clone());
     let resume_start = cursor.as_ref().map(|cursor| cursor.resume.clone());
     let mut last_item = initial_last_item.clone();
     let mut matched_files: Vec<Value> = Vec::new();
@@ -1793,22 +2051,36 @@ fn v1_search_ast_in_with_clock(
                         searcher,
                         &compiled,
                         meta,
+                        initial_file_context.as_ref(),
                         filter,
                         limit - emitted_items,
                         &mut matched_files,
                         &mut last_item,
+                        work,
                     )?;
                     emitted_items += emission.emitted;
                     if emission.has_more_in_file {
                         let resume = AstCursorResume::At {
                             path: meta.path.clone(),
                         };
-                        next_cursor = Some(build_ast_cursor(
+                        let file_context = emission.last_hit_start.map(
+                            |(resume_start_byte, start_line, start_character)| {
+                                AstCursorFileContext {
+                                    path: meta.path.clone(),
+                                    contributing_values: emission.contributors.clone(),
+                                    resume_start_byte,
+                                    start_line,
+                                    start_character,
+                                }
+                            },
+                        );
+                        next_cursor = Some(build_ast_cursor_with_context(
                             searcher.snapshot_id(),
                             &query_digest,
                             plan_mode,
                             &last_item,
                             resume,
+                            file_context,
                         )?);
                         page_done = true;
                         break;
@@ -1826,6 +2098,7 @@ fn v1_search_ast_in_with_clock(
                             deadline,
                             now,
                             candidate_files,
+                            work,
                         )?;
                         match look {
                             AstLookahead::More { path } => {
@@ -1948,22 +2221,36 @@ fn v1_search_ast_in_with_clock(
                         searcher,
                         &compiled,
                         meta,
+                        initial_file_context.as_ref(),
                         filter,
                         limit - emitted_items,
                         &mut matched_files,
                         &mut last_item,
+                        work,
                     )?;
                     emitted_items += emission.emitted;
                     if emission.has_more_in_file {
                         let resume = AstCursorResume::At {
                             path: meta.path.clone(),
                         };
-                        next_cursor = Some(build_ast_cursor(
+                        let file_context = emission.last_hit_start.map(
+                            |(resume_start_byte, start_line, start_character)| {
+                                AstCursorFileContext {
+                                    path: meta.path.clone(),
+                                    contributing_values: emission.contributors.clone(),
+                                    resume_start_byte,
+                                    start_line,
+                                    start_character,
+                                }
+                            },
+                        );
+                        next_cursor = Some(build_ast_cursor_with_context(
                             searcher.snapshot_id(),
                             &query_digest,
                             plan_mode,
                             &last_item,
                             resume,
+                            file_context,
                         )?);
                         page_done = true;
                         break;
@@ -1981,6 +2268,7 @@ fn v1_search_ast_in_with_clock(
                             deadline,
                             now,
                             candidate_files,
+                            work,
                         )?;
                         match look {
                             AstLookahead::More { path } => {
@@ -5629,6 +5917,224 @@ mod tests {
         assert!(per_page_scanned[..59].iter().all(|&count| count == 6));
         assert_eq!(per_page_scanned[59], 5);
         assert_eq!(per_page_scanned[0], per_page_scanned[10]);
+    }
+
+    fn run_ast_with_work(searcher: &Searcher, p: V1SearchAst) -> (Value, AstWorkMetrics) {
+        let mut work = AstWorkMetrics::default();
+        let mut now = || Instant::now();
+        let Json(value) = v1_search_ast_in_with_clock_work(
+            searcher,
+            p,
+            AstPlannerBudget::default(),
+            Instant::now().checked_add(Duration::from_secs(5)),
+            MAX_AST_SCAN_FILES,
+            &mut now,
+            &mut work,
+        )
+        .unwrap();
+        (value, work)
+    }
+
+    #[test]
+    fn search_ast_mid_file_cursor_slices_evaluator_and_bounds_utf16_work() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        let mut text = String::new();
+        let mut expected = Vec::new();
+        const HITS: usize = 1_200;
+        for line_index in 0..HITS {
+            let line = format!("int tok_{line_index:04}(void) {{ return 0; }}\n");
+            let tok_offset = line.find("tok").unwrap();
+            let line_len = line.len();
+            let start = text.len() + tok_offset;
+            expected.push((
+                start,
+                start + 3,
+                line_index as u32,
+                tok_offset as u32,
+                tok_offset as u32 + 3,
+            ));
+            text.push_str(&line);
+            assert_eq!(line.len(), line_len);
+        }
+        let line_len = text.len() / HITS;
+        std::fs::write(root.path().join("big.c"), &text).unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let snapshot = searcher.snapshot_id().to_string();
+
+        let mut cursor: Option<String> = None;
+        let mut collected = Vec::new();
+        let mut works = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            let (page, work) = run_ast_with_work(
+                &searcher,
+                V1SearchAst {
+                    q: "tok".into(),
+                    snapshot_id: Some(snapshot.clone()),
+                    limit: Some(10),
+                    cursor: cursor.clone(),
+                },
+            );
+            pages += 1;
+            works.push(work);
+            let files = page["files"].as_array().unwrap();
+            for file in files {
+                assert_eq!(file["path"], "big.c");
+                for hit in file["hits"].as_array().unwrap() {
+                    collected.push((
+                        hit["start_byte"].as_u64().unwrap() as usize,
+                        hit["end_byte"].as_u64().unwrap() as usize,
+                        hit["start_line"].as_u64().unwrap() as u32,
+                        hit["start_character"].as_u64().unwrap() as u32,
+                        hit["end_character"].as_u64().unwrap() as u32,
+                    ));
+                }
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+            assert!(pages < 200, "mid-file cursor did not terminate");
+        }
+        assert_eq!(pages, HITS / 10);
+        assert_eq!(collected, expected);
+
+        // Page 1 evaluates the full file once; every resumed page slices only
+        // its suffix, generates at most limit+2 raw ranges, and scans a
+        // bounded UTF-16 span instead of the file prefix.
+        assert_eq!(works[0].evaluator_bytes, text.len());
+        assert_eq!(works[0].generated_hits, HITS);
+        for pair in works.windows(2) {
+            assert!(
+                pair[1].evaluator_bytes <= pair[0].evaluator_bytes,
+                "evaluator bytes must not grow with page order: {:?}",
+                works
+                    .iter()
+                    .map(|work| work.evaluator_bytes)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let resumed = &works[1..];
+        assert!(!resumed.is_empty());
+        assert!(resumed
+            .windows(2)
+            .all(|pair| { pair[1].evaluator_bytes < pair[0].evaluator_bytes }));
+        assert!(resumed[resumed.len() - 1].evaluator_bytes < works[0].evaluator_bytes / 2);
+        let max_generated = resumed
+            .iter()
+            .map(|work| work.generated_hits)
+            .max()
+            .unwrap();
+        assert_eq!(max_generated, 12, "limit=10 => <=11 generated + 1 skipped");
+        let utf16_bound = line_len * 10 + 3 * 10 + line_len;
+        let first_resumed_utf16 = resumed[0].utf16_prefix_bytes;
+        assert!(first_resumed_utf16 <= utf16_bound);
+        assert!(resumed
+            .iter()
+            .all(|work| work.utf16_prefix_bytes <= utf16_bound));
+        assert!(resumed
+            .windows(2)
+            .all(|pair| pair[1].utf16_prefix_bytes <= pair[0].utf16_prefix_bytes + 3));
+    }
+
+    #[test]
+    fn search_ast_mid_file_resume_preserves_overlaps_multiline_and_compound_truth() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        // same-start different-end: aa hits (0,2),(2,4); aaa hit (0,3).
+        std::fs::write(root.path().join("overlap.c"), "aaaaa\n").unwrap();
+        // Multi-line literal phrase spans a line break.
+        std::fs::write(root.path().join("multi.c"), "aa\nbeta aa\nbeta\n").unwrap();
+        // alpha occurs before the page cursor, beta after it: suffix-only AST
+        // evaluation would lose beta, so cursor context must preserve truth.
+        std::fs::write(
+            root.path().join("compound.c"),
+            "alpha beta\nbeta alpha\nbeta\n",
+        )
+        .unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let snapshot = searcher.snapshot_id().to_string();
+
+        let collect_pages = |q: &str, limit: usize, cursor: &mut Option<String>| {
+            let mut collected = Vec::new();
+            let mut pages = 0usize;
+            loop {
+                let (page, _) = run_ast_with_work(
+                    &searcher,
+                    V1SearchAst {
+                        q: q.to_string(),
+                        snapshot_id: Some(snapshot.clone()),
+                        limit: Some(limit),
+                        cursor: cursor.clone(),
+                    },
+                );
+                pages += 1;
+                for file in page["files"].as_array().unwrap() {
+                    let path = file["path"].as_str().unwrap().to_string();
+                    for hit in file["hits"].as_array().unwrap() {
+                        collected.push((
+                            path.clone(),
+                            hit["start_byte"].as_u64().unwrap(),
+                            hit["end_byte"].as_u64().unwrap(),
+                            hit["start_line"].as_u64().unwrap(),
+                            hit["start_character"].as_u64().unwrap(),
+                            hit["end_line"].as_u64().unwrap(),
+                            hit["end_character"].as_u64().unwrap(),
+                        ));
+                    }
+                }
+                *cursor = page["next_cursor"].as_str().map(str::to_string);
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(pages < 20, "cursor did not terminate");
+            }
+            collected
+        };
+
+        let mut cursor = None;
+        let overlap: Vec<_> = collect_pages("aa OR aaa", 1, &mut cursor)
+            .into_iter()
+            .filter(|item| item.0 == "overlap.c")
+            .collect();
+        assert_eq!(
+            overlap,
+            vec![
+                ("overlap.c".to_string(), 0, 2, 0, 0, 0, 2),
+                ("overlap.c".to_string(), 0, 3, 0, 0, 0, 3),
+                ("overlap.c".to_string(), 2, 4, 0, 2, 0, 4),
+            ]
+        );
+
+        let mut cursor = None;
+        let multiline = collect_pages("\"aa\nbeta\"", 1, &mut cursor);
+        assert_eq!(
+            multiline,
+            vec![
+                ("multi.c".to_string(), 0, 7, 0, 0, 1, 4),
+                ("multi.c".to_string(), 8, 15, 1, 5, 2, 4),
+            ]
+        );
+
+        let mut cursor = None;
+        let compound = collect_pages("alpha AND beta", 2, &mut cursor);
+        assert_eq!(
+            compound,
+            vec![
+                ("compound.c".to_string(), 0, 5, 0, 0, 0, 5),
+                ("compound.c".to_string(), 6, 10, 0, 6, 0, 10),
+                ("compound.c".to_string(), 11, 15, 1, 0, 1, 4),
+                ("compound.c".to_string(), 16, 21, 1, 5, 1, 10),
+                ("compound.c".to_string(), 22, 26, 2, 0, 2, 4),
+            ]
+        );
     }
 
     fn run_ast_with_ticking_clock(
