@@ -553,7 +553,11 @@ fn empty_files_no_literal_newline_literal_paths_and_unsupported_changes_are_expl
     write_bytes(&repo, "no_lf.txt", b"one\ntwo changed\n");
     let c2 = commit_all(&repo, "empty again and add LF");
     git(&repo, &["update-index", "--chmod=+x", "mode.txt"]);
-    let c3 = commit_all(&repo, "mode change");
+    // Commit the staged mode change directly: on Unix-like systems with
+    // core.filemode enabled, `git add -A` would notice the on-disk file is not
+    // executable and reset the staged mode back to 100644.
+    git(&repo, &["commit", "-q", "-m", "mode change"]);
+    let c3 = git(&repo, &["rev-parse", "HEAD"]);
     assert_ne!(c0, c1);
     assert_ne!(c1, c2);
     assert_ne!(c2, c3);
