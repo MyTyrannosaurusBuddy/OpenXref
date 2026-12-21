@@ -261,6 +261,125 @@ class ServerFailureRegressionTest(unittest.TestCase):
                 self.assertEqual(report["error"]["code"], "invalid_argument")
 
 
+class SubprocessTimeoutReportTest(unittest.TestCase):
+    """GPT review: partial output + timeout must still produce strict JSON reports."""
+
+    @staticmethod
+    def strict_loads(text: str):
+        def reject_constant(value):
+            raise ValueError(f"non-finite JSON constant: {value}")
+
+        return json.loads(text, parse_constant=reject_constant)
+
+    def test_as_text_handles_bytes_none_and_other(self):
+        self.assertEqual(module._as_text(None), "")
+        self.assertEqual(module._as_text(b"plain bytes"), "plain bytes")
+        self.assertEqual(module._as_text(bytearray(b"abc")), "abc")
+        self.assertIn("\ufffd", module._as_text(b"bad\xffutf8"))
+        self.assertEqual(module._as_text(123), "123")
+
+    def test_run_checked_timeout_with_partial_bytes_output_is_json_safe(self):
+        script = (
+            "import sys,time\n"
+            "sys.stdout.write('partial stdout line\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stderr.write('partial stderr line\\n')\n"
+            "sys.stderr.flush()\n"
+            "time.sleep(10)\n"
+        )
+        started = time.monotonic()
+        with self.assertRaises(module.WorkflowError) as ctx:
+            module.run_checked([sys.executable, "-c", script], 0.3)
+        elapsed = time.monotonic() - started
+        exc = ctx.exception
+        self.assertEqual(exc.code, "timeout")
+        self.assertIsInstance(exc.details["stdout"], str)
+        self.assertIsInstance(exc.details["stderr"], str)
+        self.assertIn("partial stdout line", exc.details["stdout"])
+        self.assertIn("partial stderr line", exc.details["stderr"])
+        self.assertLess(elapsed, 5.0)
+        encoded = json.dumps(exc.to_dict(), ensure_ascii=False, allow_nan=False)
+        parsed = self.strict_loads(encoded)
+        self.assertEqual(parsed["code"], "timeout")
+        self.assertIn("partial stdout line", parsed["details"]["stdout"])
+
+    def test_index_timeout_with_partial_output_writes_strict_json_via_main(self):
+        real_run_checked = module.run_checked
+        script = (
+            "import sys,time\n"
+            "print('index partial stdout', flush=True)\n"
+            "print('index partial stderr', file=sys.stderr, flush=True)\n"
+            "time.sleep(10)\n"
+        )
+
+        def fake_run_checked(command, timeout, cwd=None):
+            del timeout, cwd
+            if len(command) >= 2 and command[1] == "index":
+                return real_run_checked([sys.executable, "-c", script], 0.25)
+            raise AssertionError(f"unexpected subprocess command: {command!r}")
+
+        output = io.StringIO()
+        with mock.patch.object(module, "resolve_binary", return_value=Path("fake-xref")), mock.patch.object(
+            module,
+            "binary_metadata",
+            return_value={
+                "path": "fake-xref",
+                "build_info": {},
+                "git_head": None,
+                "git_dirty": None,
+            },
+        ), mock.patch.object(module, "run_checked", side_effect=fake_run_checked):
+            with contextlib.redirect_stdout(output):
+                rc = module.main(
+                    [
+                        "--binary",
+                        "fake-xref",
+                        "--repeats",
+                        "1",
+                        "--page-limit",
+                        "3",
+                        "--max-pages",
+                        "20",
+                        "--timeout",
+                        "1",
+                    ]
+                )
+        self.assertEqual(rc, 1)
+        text = output.getvalue()
+        self.assertNotIn("Traceback", text)
+        report = self.strict_loads(text)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["error"]["code"], "timeout")
+        self.assertIsInstance(report["error"]["details"]["stdout"], str)
+        self.assertIn("index partial stdout", report["error"]["details"]["stdout"])
+        self.assertIn("index partial stderr", report["error"]["details"]["stderr"])
+
+    def test_write_output_serialization_failure_falls_back_to_strict_json(self):
+        for bad_report in (
+            {"ok": True, "status": "success", "bad": b"\xff\xfe"},
+            {"ok": True, "status": "success", "bad": float("nan")},
+        ):
+            with self.subTest(bad=type(bad_report["bad"]).__name__):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    module.write_output(bad_report, None)
+                text = output.getvalue()
+                self.assertNotIn("NaN", text)
+                self.assertNotIn("Infinity", text)
+                report = self.strict_loads(text)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["error"]["code"], "report_serialization_failed")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "report.json"
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                module.write_output({"ok": True, "bad": object()}, out_path)
+            file_report = self.strict_loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(file_report["error"]["code"], "report_serialization_failed")
+
+
 @unittest.skipUnless(os.environ.get("XREF_BIN"), "set XREF_BIN for end-to-end smoke")
 class RealBinarySmokeTest(unittest.TestCase):
     def run_script(self, *args: str) -> tuple[subprocess.CompletedProcess, dict]:

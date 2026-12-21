@@ -85,6 +85,15 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _as_text(value: Any) -> str:
+    """Convert subprocess/error payloads to JSON-safe text."""
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
 def utf16_units(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
@@ -336,7 +345,10 @@ def run_checked(
         raise WorkflowError(
             "timeout",
             f"command timed out after {timeout}s: {' '.join(command)}",
-            {"stdout": (exc.stdout or "")[-2000:], "stderr": (exc.stderr or "")[-2000:]},
+            {
+                "stdout": _as_text(exc.stdout)[-2000:],
+                "stderr": _as_text(exc.stderr)[-2000:],
+            },
         ) from exc
     except OSError as exc:
         raise WorkflowError("command_failed", f"cannot start {' '.join(command)}: {exc}") from exc
@@ -352,10 +364,10 @@ def binary_metadata(binary: Path) -> dict[str, Any]:
         raise WorkflowError(
             "binary_failed",
             f"xref build-info failed with exit {build_info_result.returncode}",
-            {"stderr": build_info_result.stderr[-2000:]},
+            {"stderr": _as_text(build_info_result.stderr)[-2000:]},
         )
     build_info: dict[str, str] = {}
-    for line in build_info_result.stdout.splitlines():
+    for line in _as_text(build_info_result.stdout).splitlines():
         if ":" in line:
             key, value = line.split(":", 1)
             build_info[key.strip()] = value.strip()
@@ -371,7 +383,7 @@ def binary_metadata(binary: Path) -> dict[str, Any]:
     try:
         head, _ = run_checked(["git", "rev-parse", "HEAD"], 10.0, cwd=Path(__file__).resolve().parent.parent)
         if head.returncode == 0:
-            metadata["git_head"] = head.stdout.strip()
+            metadata["git_head"] = _as_text(head.stdout).strip()
     except WorkflowError:
         pass
     return metadata
@@ -1787,7 +1799,10 @@ def run_benchmark(args: argparse.Namespace, report: dict[str, Any]) -> None:
             raise WorkflowError(
                 "index_failed",
                 f"xref index failed with exit {index_result.returncode}",
-                {"stdout": index_result.stdout[-2000:], "stderr": index_result.stderr[-2000:]},
+                {
+                    "stdout": _as_text(index_result.stdout)[-2000:],
+                    "stderr": _as_text(index_result.stderr)[-2000:],
+                },
             )
         pin_path = index_dir / "CURRENT"
         try:
@@ -1914,7 +1929,10 @@ def run_benchmark(args: argparse.Namespace, report: dict[str, Any]) -> None:
             raise WorkflowError(
                 "index_failed",
                 f"second-generation xref index failed with exit {index_b_result.returncode}",
-                {"stdout": index_b_result.stdout[-2000:], "stderr": index_b_result.stderr[-2000:]},
+                {
+                    "stdout": _as_text(index_b_result.stdout)[-2000:],
+                    "stderr": _as_text(index_b_result.stderr)[-2000:],
+                },
             )
         pin_b = (index_b / "CURRENT").read_text(encoding="utf-8").strip()
         if not pin_b or pin_b == pin:
@@ -2146,10 +2164,30 @@ class JsonArgumentParser(argparse.ArgumentParser):
 
 
 def write_output(report: dict[str, Any], output: Path | None) -> None:
-    text = (
-        json.dumps(report, ensure_ascii=False, indent=2, sort_keys=False, allow_nan=False)
-        + "\n"
-    )
+    try:
+        text = (
+            json.dumps(report, ensure_ascii=False, indent=2, sort_keys=False, allow_nan=False)
+            + "\n"
+        )
+    except Exception as exc:
+        # Never let a serialization problem erase the machine-readable report.
+        fallback: dict[str, Any] = {
+            "schema": SCHEMA,
+            "ok": False,
+            "status": "failed",
+            "error": {
+                "code": "report_serialization_failed",
+                "message": f"report serialization failed: {type(exc).__name__}: {_as_text(exc)}",
+            },
+        }
+        wall = report.get("total_script_wall_ms") if isinstance(report, dict) else None
+        if (
+            isinstance(wall, (int, float))
+            and not isinstance(wall, bool)
+            and math.isfinite(wall)
+        ):
+            fallback["total_script_wall_ms"] = round(wall, 3)
+        text = json.dumps(fallback, ensure_ascii=True, indent=2, allow_nan=False) + "\n"
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(text, encoding="utf-8")

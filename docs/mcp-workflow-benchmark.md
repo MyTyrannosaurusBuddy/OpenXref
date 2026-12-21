@@ -66,7 +66,9 @@ Harness：`tools/bench-mcp-workflow.py`，测试：`tools/test_bench_mcp_workflo
    ready 不算成功；`Server` 构造器任何异常路径（含非对象健康 JSON）都会
    停止子进程并关闭日志句柄；`--timeout`/`--repeats`/`--page-limit`/
    `--max-pages` 的 NaN/Infinity/非正值返回 `invalid_argument` 严格 JSON；
-   `mcp_startup_ms` 从 spawn 前开始计时到 initialize 响应。
+   `mcp_startup_ms` 从 spawn 前开始计时到 initialize 响应；子进程超时输出的
+   bytes/str 统一经 `_as_text` 转成可 JSON 序列化文本，最终序列化失败降级为
+   最小严格 JSON 错误报告（`report_serialization_failed`）。
 
 ## 命令
 
@@ -149,37 +151,36 @@ python tools/bench-mcp-workflow.py --binary target/debug/xref.exe `
 - Fixture：`mcp-workflow-fixture-v1`，8 文件，digest
   `767d54c8cb04a91230b4838e641840351fa5ba7eefde5a43723816f3bbb67dc1`，
   独立期望 11 refs / 5 路径 / 4 页 `[3,3,3,2]`。
-- Pin：`gen-1797849895974`（`CURRENT` = health = stats；跨代新 pin
-  `gen-1797849897889`）。
+- Pin：`gen-1797851020271`（`CURRENT` = health = stats；跨代新 pin
+  `gen-1797851022195`）。
 - 5 轮重复，每轮：返回 11 refs、4 refs 页、6 次 tool call
   （1 file + 1 xref + 4 refs）；每轮 file 6 行、xref 1 target；5 轮合计 30 次
   tool call、55 条 refs 返回；所有轮独立 oracle 与 HTTP 字段对拍通过。
 - 字节（每轮原始样本）：`protocol_reply_bytes` = `[31412, 31414, 31414,
   31414, 31414]`；`effective_data_bytes` = `[10824, 10824, 10824, 10824,
   10824]`。
-- 暖读 `workflow_ms` 原始样本：`[14.334, 13.392, 13.573, 14.240, 14.493]`
-  （min/median/max `13.392 / 14.240 / 14.493 ms`）；`openxref_file` 原始样本
-  `[1.633, 1.293, 1.392, 1.477, 1.358]`；`openxref_xref` 原始样本
-  `[2.008, 2.142, 2.064, 2.049, 1.992]`；`openxref_refs` 各页共 20 个原始样本
-  min/median/max `2.048 / 2.618 / 2.961 ms`。这些只是该机器该夹具的暖读 wall
+- 暖读 `workflow_ms` 原始样本：`[15.237, 12.567, 13.210, 16.209, 36.813]`
+  （min/median/max `12.567 / 15.237 / 36.813 ms`，含一次系统调度长尾样本，
+  原样保留）；`openxref_file` 原始样本
+  `[1.554, 1.253, 1.446, 1.566, 1.754]`；`openxref_xref` 原始样本
+  `[2.047, 1.939, 1.968, 1.969, 2.229]`；`openxref_refs` 各页共 20 个原始样本
+  min/median/max `2.056 / 2.795 / 24.595 ms`。这些只是该机器该夹具的暖读 wall
   样本，不是 SLO。
-- 一次性开销：夹具生成 `6.453 ms`，`xref index` `258.880 ms`（含进程启动），
-  `xref serve` 启动到 ready `579.000 ms`，`xref mcp` spawn 前到 initialize
-  `69.335 ms`，discovery `0.433 ms`，整脚本 wall `3351.833 ms`。
+- 一次性开销：夹具生成 `6.801 ms`，`xref index` `259.851 ms`（含进程启动），
+  `xref serve` 启动到 ready `562.000 ms`，`xref mcp` spawn 前到 initialize
+  `70.703 ms`，discovery `0.364 ms`，整脚本 wall `3308.258 ms`。
 - 控制：非命中对照通过（`unrelated_control` 0 refs，complete 无 cursor）；
   固定错 pin 三工具 typed 409、1 次尝试、无 response/无回退且直接 HTTP 409
   一致；跨代旧 pin 三工具同样 typed 409 无回退，新 pin 正控通过。
 - 测试：`XREF_BIN=target/debug/xref.exe python tools/test_bench_mcp_workflow.py -v`
-  → 8 tests OK：原有 4 项 `test_fixture_is_deterministic_and_expectations_come_from_source`、
-  `test_missing_expected_reference_fails`、
-  `test_wrong_range_and_duplicate_and_extra_fail`、
-  `test_real_binary_workflow_passes_and_page_limit_failure_is_honest`（后者同时
-  验证 `--max-pages 2` 非零退出、`ok=false`、错误码 `page_limit_exceeded`），
-  以及 4 项失败路径回归：`test_never_ready_times_out_with_remaining_budget_and_cleans_child`、
-  `test_ready_after_deadline_is_timeout_not_success_and_cleans_child`、
-  `test_non_object_health_json_is_typed_error_and_cleans_child`、
-  `test_invalid_numeric_arguments_return_strict_json`（含真实沉睡子进程 PID
-  退出与日志句柄关闭断言，nan/inf/非正参数严格 JSON `invalid_argument`）。
+  → 12 tests OK：原有 8 项（生成器确定性/独立期望、验证器三项负控、真实 binary
+  smoke + `--max-pages 2` 诚实失败、4 项 Server 失败清理/严格数值参数回归）继续
+  通过，新增 4 项超时/序列化回归：`test_as_text_handles_bytes_none_and_other`、
+  `test_run_checked_timeout_with_partial_bytes_output_is_json_safe`、
+  `test_index_timeout_with_partial_output_writes_strict_json_via_main`、
+  `test_write_output_serialization_failure_falls_back_to_strict_json`（索引子进程
+  先输出 stdout/stderr 再超时 → `main` 仍输出合法严格 JSON、`ok=false`、timeout
+  详情为 str；序列化失败降级最小可解析 JSON 错误报告）。
 
 ## 未覆盖/限制
 
