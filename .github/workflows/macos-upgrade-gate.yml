@@ -53,7 +53,10 @@ jobs:
             (
               cd "$wt"
               (cd web && npm ci && npm run build)
-              cargo build --release --locked -p xref-cli
+              # Each detached worktree is its own fixed build commit; clear
+              # the workflow checkout's GITHUB_SHA so build.rs stamps the
+              # worktree HEAD after its own clean checks.
+              GITHUB_SHA="" cargo build --release --locked -p xref-cli
               XREF_BIN="$wt/target/release/xref" \
                 bash deploy/release/package.sh "$version" macos "$dist"
             )
