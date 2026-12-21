@@ -115,6 +115,7 @@ fn tree_snapshot(root: &Path) -> BTreeMap<String, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OracleDiff {
     hunks: Vec<FileDiffHunk>,
+    raw: Vec<u8>,
     raw_bytes: usize,
     line_count: usize,
 }
@@ -292,9 +293,11 @@ fn oracle_git_diff(repo: &Path, old_commit: &str, new_commit: &str, path: &str) 
     );
     let hunks = parse_oracle_diff(&output.stdout);
     let line_count = hunks.iter().map(|hunk| hunk.lines.len()).sum();
+    let raw_bytes = output.stdout.len();
     OracleDiff {
         hunks,
-        raw_bytes: output.stdout.len(),
+        raw: output.stdout,
+        raw_bytes,
         line_count,
     }
 }
@@ -1266,6 +1269,113 @@ fn identity_provenance_invalid_inputs_missing_objects_and_partial_signals_are_ty
         "expected partialClone rejection, got {error:?}"
     );
     assert_eq!(tree_snapshot(&signal_repo), before);
+}
+
+#[test]
+fn no_newline_markers_are_required_for_hunk_completeness_at_byte_caps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write_bytes(&repo, "no_lf.txt", b"one\nold");
+    let commit_a = commit_all(&repo, "A: no trailing newline");
+    write_bytes(&repo, "no_lf.txt", b"one\nnew");
+    let commit_b = commit_all(&repo, "B: no trailing newline on both sides");
+    let manifest_a = minimal_manifest(&repo, &commit_a);
+    let manifest_b = minimal_manifest(&repo, &commit_b);
+    let oracle = oracle_git_diff(&repo, &commit_a, &commit_b, "no_lf.txt");
+    let marker = b"\\ No newline at end of file\n";
+    assert!(
+        oracle.raw.ends_with(marker),
+        "fixture must end with the new-side marker: {:?}",
+        String::from_utf8_lossy(&oracle.raw)
+    );
+    assert_eq!(
+        oracle
+            .raw
+            .windows(marker.len())
+            .filter(|window| *window == marker)
+            .count(),
+        2,
+        "both sides lack trailing LF, so two markers are required"
+    );
+
+    // Full output at the exact marker termination is complete and retains both markers.
+    let full = pinned_file_diff_for_snapshots(
+        &repo,
+        &manifest_a,
+        &manifest_b,
+        "no_lf.txt",
+        FileDiffOptions {
+            max_output_bytes: oracle.raw_bytes,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    verify_complete_diff(&full, &oracle);
+    assert_eq!(full.hunks.len(), 1);
+    assert_eq!(
+        full.hunks[0]
+            .lines
+            .iter()
+            .filter(|line| line.kind == FileDiffLineKind::NoNewline)
+            .count(),
+        2
+    );
+
+    let last_content_end = oracle.raw_bytes - marker.len();
+    assert!(last_content_end > 0);
+    let final_marker_start = oracle.raw_bytes - marker.len();
+    assert_eq!(last_content_end, final_marker_start);
+    for (label, cap) in [
+        ("after last content line", last_content_end),
+        ("inside final marker", final_marker_start + 10),
+        ("before final marker LF", oracle.raw_bytes - 1),
+    ] {
+        let result = pinned_file_diff_for_snapshots(
+            &repo,
+            &manifest_a,
+            &manifest_b,
+            "no_lf.txt",
+            FileDiffOptions {
+                max_output_bytes: cap,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!result.complete, "{label}: must not claim complete");
+        assert!(result.truncated, "{label}: must be truncated");
+        assert_eq!(result.output_bytes, cap, "{label}");
+        assert!(
+            result.hunks.is_empty(),
+            "{label}: hunk lacks the new-side EOF marker and is not provably complete: {:?}",
+            result.hunks
+        );
+        assert_eq!(result.line_count, 0, "{label}");
+        assert_eq!(
+            result.incomplete_reasons,
+            vec![DiffIncompleteReason::OutputByteLimitReached],
+            "{label}"
+        );
+    }
+    // A cap beyond the full output is also complete with identical hunks.
+    let beyond = pinned_file_diff_for_snapshots(
+        &repo,
+        &manifest_a,
+        &manifest_b,
+        "no_lf.txt",
+        FileDiffOptions {
+            max_output_bytes: oracle.raw_bytes + 32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(beyond.complete);
+    assert!(!beyond.truncated);
+    assert!(beyond.incomplete_reasons.is_empty());
+    assert_eq!(beyond.hunks, full.hunks);
+    assert_eq!(beyond.line_count, full.line_count);
+    assert_eq!(beyond.output_bytes, full.output_bytes);
+    assert_eq!(beyond.max_output_bytes, oracle.raw_bytes + 32);
 }
 
 #[test]

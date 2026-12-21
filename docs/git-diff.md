@@ -110,6 +110,15 @@ pub struct FileDiff {
   等于上限时仍 `complete=true`。
 - `TimeoutReached` = `timeout_reached`：`git diff` 子进程超过 `timeout_ms`，
   被终止；保留超时前已完整输出的 hunk。
+- **hunk 完整性判据**：一个 hunk 只有在全部预期内容行（old/new 计数与 hunk
+  头一致）**以及**该 hunk 末尾需要的 `\ No newline at end of file`（EOF 标记）
+  行都已完整出现、且输出以完整 LF 终止时才算完整；解析器根据两端 blob 的真实
+  行数与是否缺末尾 LF 计算每条内容行之后是否必须有 EOF 标记（同一无 LF EOF
+  上下文行只要求/接受一个标记，覆盖两侧）。因此字节上限落在“最后内容行之后”
+  （新侧 EOF 标记尚未出现）、标记行中间或缺少标记行末尾 LF 时，即使内容行数
+  已经相等，该末 hunk 也一律丢弃（`hunks=[]` 或只保留此前可证完整的 hunk），
+  绝不返回缺 EOF 标记的半个 hunk；只有上限覆盖到完整标记终止行时该 hunk 才
+  保留。完整输出若缺应有标记或出现多余标记则为 `MalformedOutput`。
 - `ShallowRepository` = `shallow_repository`：仓库
   `rev-parse --is-shallow-repository` 为 true；即使 diff 可算出也显式
   `complete=false`、`truncated=false`、`shallow=true`。
@@ -196,31 +205,40 @@ pinned diff 复用 #45/#77 的只读保护，不重造共享 wrapper：
     Windows 安装下每次 pinned diff 都会误拒绝）；真实测试设置缺失的
     `diff.custom.textconv` 证明不带 `--no-textconv` 的直接 `git diff` 会失败、
     而本接口成功且输出正确。
-- **`core.autocrlf`/`core.eol`/`core.attributesFile`**：同样用固定只读 bounded
-  查询检测 effective 值。`core.autocrlf` 用
+- **`core.autocrlf`/`core.eol`/`core.attributesFile`/`core.bigFileThreshold`**：
+  同样用固定只读 bounded 查询检测 effective 值。`core.autocrlf` 用
   `git config --type=bool --get core.autocrlf` 按 Git 布尔语义解析
   （`false`/`off`/`no`/`0`/显式空值 = false 安全；`true`/`yes`/`on`/`1`/**无值
   key 的隐式 true** = 拒绝；`input` 等非法布尔值也映射为 typed
   `UnsupportedConfiguration`，绝不把无值 key 当成空安全值）；`core.eol` 用
   `git config --get core.eol`，只要 key 存在（包括空/隐式空）一律 typed
-  `UnsupportedConfiguration`，只有未配置才安全；`core.attributesFile` 只要
-  有效配置存在就 typed `UnsupportedConfiguration`。调用方需移除这些会影响
-  比较视图的配置；`core.autocrlf=false`、无 `core.eol`/无
-  `core.attributesFile` 的普通仓基线成功。
+  `UnsupportedConfiguration`，只有未配置才安全；`core.attributesFile` 与
+  `core.bigFileThreshold` 只要有效配置存在就 typed `UnsupportedConfiguration`
+  （后者会直接改变 Git 内置 binary 判定；未配置默认阈值远高于 4 MiB 输入上限）。
+  调用方需移除这些会影响比较视图的配置；`core.autocrlf=false`、无
+  `core.eol`/无 `core.attributesFile`/无 `core.bigFileThreshold` 的普通仓基线成功。
 - **attributes 与工作树隔离**：`git diff` 的 binary/text 判定和 diff 属性会读
   gitattributes；默认会读工作树/索引/HEAD 的 `.gitattributes`，导致脏工作树或
   未 pin 提交 C 翻转为 binary、令 A/B 结果漂移。因此 pinned diff 的 diff 子
   进程显式设置 `GIT_ATTR_SOURCE=<new-commit>`，从固定的新提交 tree 读取
   gitattributes（不是 HEAD/工作树/索引/C），共享 wrapper 同时
-  `env_remove("GIT_ATTR_SOURCE")` 并设置 `GIT_ATTR_NOSYSTEM=1`（不受系统
-  attributes 文件影响）。`core.attributesFile` 与非空
-  `$GIT_DIR/info/attributes`（通过只读
-  `git rev-parse --git-path info/attributes` + 文件 metadata 检查，空文件不拒绝）
-  是 Git 中优先级更高、仍可覆盖 tree attributes 的来源，因此配置存在/文件非空
-  时在 diff 前 typed `UnsupportedConfiguration` 拒绝；调用方需移除
-  `core.attributesFile` 配置和 `$GIT_DIR/info/attributes` 非空文件。测试中
-  未 pin C 提交加入 `*.c -diff`、工作树 `.gitattributes` 写 `* -diff` 并弄脏
-  目标文件后，A/B 结果仍逐字段不变且与固定 `GIT_ATTR_SOURCE=<new>` 的独立
+  `env_remove("GIT_ATTR_SOURCE")` 并设置 `GIT_ATTR_NOSYSTEM=1`（不读系统
+  attributes 文件）。但 Git 中优先级更高、仍可覆盖 tree attributes 的本地来源
+  有三类，本接口全部在 diff 前 fail-closed 检测并 typed
+  `UnsupportedConfiguration` 拒绝：
+  - `core.attributesFile` 有效配置只要存在就拒绝；
+  - 非空 `$GIT_DIR/info/attributes`：通过只读 bounded
+    `git rev-parse --git-path info/attributes` + metadata 检查（空文件不拒绝）；
+  - **默认用户 attributes**：未配置 `core.attributesFile` 时 Git 仍会读
+    `$XDG_CONFIG_HOME/git/attributes`（当 `XDG_CONFIG_HOME` 为绝对路径时）或
+    `$HOME/.config/git/attributes`（Windows 下 HOME 缺失依次回退
+    `HOMEDRIVE+HOMEPATH`/`USERPROFILE`）；路径存在且非空即按上述同风格 typed
+    拒绝（空文件不拒绝）。
+  测试覆盖无 override / 有非空默认用户文件 / 恢复三态，且先断言直接 `git diff`
+  （带 `GIT_ATTR_SOURCE=<new>`）确实翻成 binary，证明检测的不是死文件；另验证
+  `core.bigFileThreshold=1` 直接 `git diff` 翻成 binary 且本接口 typed 拒绝。
+  测试中未 pin C 提交加入 `*.c -diff`、工作树 `.gitattributes` 写 `* -diff` 并
+  弄脏目标文件后，A/B 结果仍逐字段不变且与固定 `GIT_ATTR_SOURCE=<new>` 的独立
   oracle 一致。
 - 路径通过 `ls-tree -z <commit> -- <path>` 定位并校验 mode/type/blob oid；
   `cat-file blob` 读取两端校验文本性；这些探测、配置查询以及 `git diff`
@@ -247,8 +265,9 @@ pinned diff 复用 #45/#77 的只读保护，不重造共享 wrapper：
   `repo_root` 不同、跨仓 manifest 或多仓 workspace manifest。
 - `UnsupportedChange { path, reason }`：添加/删除/重命名/missing-both/纯权限
   变化/symlink/非普通 blob/Git 二进制属性。
-- `UnsupportedConfiguration { key, reason }`：有效 `diff.*`（textconv 例外外）
-  或 `core.autocrlf`/`core.eol` 不安全配置。
+- `UnsupportedConfiguration { key, reason }`：有效 `diff.*`（textconv 例外外）、
+  `core.autocrlf`/`core.eol`/`core.attributesFile`/`core.bigFileThreshold`
+  不安全配置，或非空 `$GIT_DIR/info/attributes`/默认用户 attributes 文件。
 - `NonTextBlob { commit, path, side, reason }`：NUL 或非 UTF-8 blob。
 - `InputBlobTooLarge { commit, path, side, max_bytes }`：单端 blob > 4 MiB。
 - `MalformedOutput { reason }`：`git diff` 输出非预期/损坏/行数不匹配/
@@ -302,6 +321,12 @@ cargo test -p xref-index --lib history
     返回空 hunk；输出字节上限截断只保留完整 hunk 前缀且 `output_bytes==cap`；
     1 字节上限返回空 hunk + incomplete；字节+行双上限同时报告两个 reason；
     单端 4 MiB+1 blob 返回 `InputBlobTooLarge`。
+  - `no_newline_markers_are_required_for_hunk_completeness_at_byte_caps`：
+    真实 A/B `one\nold` → `one\nnew`（两端无末尾 LF，需要两个 EOF 标记）；
+    `max_output_bytes` 分别落在最后内容行之后、最终标记行中间、最终标记 LF
+    之前时均 `truncated=true`/`complete=false` 且 `hunks=[]`/`line_count=0`
+    （缺新侧标记不返回半个 hunk）；覆盖到完整标记终止处（含恰好等于完整输出
+    字节数）时返回 1 个完整 hunk 且含 2 个 `NoNewline` 标记、`complete=true`。
 - `crates/xref-index/tests/git_diff_config_env.rs`（单进程环境回归）：
   `effective_diff_config_is_rejected_while_textconv_and_external_env_are_overridden`
   在进程级设置恶意 `GIT_EXTERNAL_DIFF`/`GIT_DIFF_OPTS` 后基线与固定 3 行上下文
@@ -310,8 +335,12 @@ cargo test -p xref-index --lib history
   与 `core.autocrlf=true/input/yes/1`
   以及追加到 `.git/config` 的无值隐式 true `core.autocrlf`、`core.eol=空/lf/crlf/native`
   全部 typed `UnsupportedConfiguration`，恢复后基线
-  完全一致；非空 `$GIT_DIR/info/attributes`（`*.c -diff`）返回 typed
-  `UnsupportedConfiguration`（key 含 `info/attributes`），移除后恢复基线；
+  完全一致；非空 `$GIT_DIR/info/attributes`（`*.c -diff`）以及默认用户
+  attributes 两分支（`XDG_CONFIG_HOME/git/attributes`、移除 XDG 后
+  `HOME/.config/git/attributes`）均先由直接 `git diff` + `GIT_ATTR_SOURCE`
+  证明会翻成 binary，再由本接口返回 typed `UnsupportedConfiguration`（key
+  含对应路径），移除/恢复后基线一致；`core.bigFileThreshold=1` 同样先由直接
+  `git diff` 证明 binary 再被本接口 typed 拒绝，恢复后基线一致；
   `diff.custom.textconv` 指向缺失命令时直接 `git diff`（无
   `--no-textconv`）失败，而本接口成功并输出正确 raw 文本；通过
   `GIT_CONFIG_GLOBAL` 注入 `diff.context`/`core.eol` 同样被检测拒绝；旧式
@@ -338,9 +367,11 @@ cargo test -p xref-index --lib history
 - `history.rs` 单测：
   `diff_options_parser_and_textconv_config_classification_are_strict` 覆盖
   options 边界、`diff.<driver>.textconv` 白名单分类、多 hunk 解析/行号、
-  空↔非空零行范围、无换行标记、line cap 只留完整 hunk、部分输出/未终止行/
-  不完整 hunk 与非 LF 终止拒绝、binary/mode/rename 行、坏 header/count/空行/
-  意外行 fail-closed；`read_only_config_shapes_and_git_version_are_enforced`
+  空↔非空零行范围、无换行标记（含内容行数已满但缺末尾 EOF 标记/标记行未终止
+  的 partial 丢弃与 full 拒绝、无 LF 上下文 EOF 只需一个标记、无预期标记时的
+  多余标记拒绝）、line cap 只留完整 hunk、部分输出/未终止行/不完整 hunk 与
+  非 LF 终止拒绝、binary/mode/rename 行、坏 header/count/空行/意外行
+  fail-closed；`read_only_config_shapes_and_git_version_are_enforced`
   覆盖 diff 参数精确 allowlist（拒绝 `-M`/`-C`/`--find-renames`/`--no-index`/
   `--output`/`--no-mnemonic-prefix`/改上下文/算法/前缀/任意 revision/仓库外
   路径/多 path）、只读 config 固定 pattern 与 `new_git_command` 明确

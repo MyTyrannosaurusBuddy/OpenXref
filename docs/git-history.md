@@ -44,7 +44,8 @@ adapter 只调用 Git plumbing：`rev-parse --show-toplevel`、
 `rev-parse --is-shallow-repository`、`cat-file -t/commit`、`ls-tree -z`、
 `rev-list`、`diff-tree`，以及严格受限的只读 `config` 查询（仅允许
 `--get`/`--get-all` 白名单 key（`extensions.partialClone`、
-`core.autocrlf`、`core.eol`、`core.attributesFile`、`remote.<name>.promisor`）、
+`core.autocrlf`、`core.eol`、`core.attributesFile`、`core.bigFileThreshold`、
+`remote.<name>.promisor`）、
 固定 `--get-regexp '^remote\..*\.promisor$'` / `'^blame\.'` / `'^diff\.'`、
 `--type=bool --get core.autocrlf`，或
 `--type=bool --get-regexp '^remote\..*\.promisor$'`；

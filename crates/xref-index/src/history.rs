@@ -23,7 +23,11 @@
 //!   (fixed `--src-prefix=a/ --dst-prefix=b/` instead of the nonexistent
 //!   `--no-mnemonic-prefix` option), and rejects effective `diff.*` keys
 //!   other than `diff.<driver>.textconv` (fully disabled by `--no-textconv`)
-//!   plus non-safe `core.autocrlf`/`core.eol` configuration before spawning;
+//!   plus non-safe `core.autocrlf`/`core.eol`, any configured
+//!   `core.attributesFile`/`core.bigFileThreshold`, non-empty
+//!   `$GIT_DIR/info/attributes` and non-empty default user attributes files
+//!   before spawning; diff attributes are read from the pinned new commit
+//!   tree via `GIT_ATTR_SOURCE` (system attributes disabled);
 //! - partial/promisor clones are rejected explicitly (`UnsupportedRepository`)
 //!   rather than allowed to lazily fetch missing objects and report complete;
 //! - history has bounded commit scan count, returned entry count and metadata
@@ -107,6 +111,7 @@ const READ_ONLY_CONFIG_KEYS: &[&str] = &[
     "core.autocrlf",
     "core.eol",
     "core.attributesFile",
+    "core.bigFileThreshold",
 ];
 const PROMISOR_CONFIG_PATTERN: &str = r"^remote\..*\.promisor$";
 const BLAME_CONFIG_PATTERN: &str = r"^blame\.";
@@ -682,10 +687,12 @@ fn new_git_command() -> Command {
         .env_remove("GIT_CONFIG")
         .env_remove("GIT_EXTERNAL_DIFF")
         .env_remove("GIT_DIFF_OPTS")
-        // Attributes for pinned diff come only from the pinned new commit's
-        // tree (explicitly set by run_git_bounded_with_attr_source), never
-        // from the caller environment, system attributes, live worktree/index
-        // or HEAD. Other git plumbing does not depend on attributes.
+        // Pinned diff sets GIT_ATTR_SOURCE to the pinned new commit's tree
+        // (via run_git_bounded_with_attr_source) and disables the system
+        // attributes file. Higher-precedence local files ($GIT_DIR/info/
+        // attributes, configured core.attributesFile, default user
+        // attributes) are detected and rejected read-only before diff; other
+        // git plumbing does not depend on attributes.
         .env_remove("GIT_ATTR_SOURCE")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .stdin(Stdio::null());
@@ -2374,7 +2381,119 @@ fn ensure_no_diff_configuration(repo_root: &Path, timeout_ms: u64) -> Result<(),
             },
         }));
     }
+
+    // core.bigFileThreshold changes Git's built-in binary classification
+    // independent of attributes; reject any configured value.
+    let big_file_operation = "config --get core.bigFileThreshold";
+    let big_file = run_git_bounded(
+        repo_root,
+        big_file_operation,
+        &[
+            "config".to_string(),
+            "--get".to_string(),
+            "core.bigFileThreshold".to_string(),
+        ],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+        timeout_ms,
+    )?;
+    if big_file.timed_out || big_file.stdout_truncated {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: big_file_operation,
+            message: if big_file.timed_out {
+                format!("git config query timed out after {timeout_ms} ms")
+            } else {
+                "git config output exceeded bound".to_string()
+            },
+        }));
+    }
+    if big_file.success {
+        let value = String::from_utf8_lossy(&big_file.stdout).trim().to_string();
+        return Err(DiffError::UnsupportedConfiguration {
+            key: "core.bigFileThreshold".to_string(),
+            reason: format!(
+                "effective core.bigFileThreshold={value:?} can change diff binary classification; pinned diff requires core.bigFileThreshold to be unconfigured (default is far above the 4 MiB input cap)"
+            ),
+        });
+    }
+    if !config_query_absent_fields(
+        big_file.success,
+        big_file.exit_code,
+        &big_file.stdout,
+        &big_file.stderr,
+    ) {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: big_file_operation,
+            message: if big_file.stderr.is_empty() {
+                format!("git {big_file_operation} failed")
+            } else {
+                big_file.stderr
+            },
+        }));
+    }
     Ok(())
+}
+
+fn default_user_attributes_file() -> Option<(PathBuf, &'static str)> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        let xdg_path = PathBuf::from(&xdg);
+        if xdg_path.is_absolute() {
+            return Some((
+                xdg_path.join("git").join("attributes"),
+                "$XDG_CONFIG_HOME/git/attributes",
+            ));
+        }
+    }
+    let mut home = std::env::var_os("HOME").filter(|value| !value.is_empty());
+    if home.is_none() && cfg!(windows) {
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE").filter(|value| !value.is_empty()),
+            std::env::var_os("HOMEPATH").filter(|value| !value.is_empty()),
+        ) {
+            let mut combined = PathBuf::from(drive);
+            combined.push(path);
+            home = Some(combined.into_os_string());
+        } else {
+            home = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty());
+        }
+    }
+    home.map(|home| {
+        (
+            PathBuf::from(home)
+                .join(".config")
+                .join("git")
+                .join("attributes"),
+            "$HOME/.config/git/attributes",
+        )
+    })
+}
+
+fn check_attributes_file_override(
+    full_path: &Path,
+    key: &'static str,
+    operation: &'static str,
+) -> Result<(), DiffError> {
+    match std::fs::metadata(full_path) {
+        Ok(metadata) => {
+            if metadata.is_file() && metadata.len() == 0 {
+                return Ok(());
+            }
+            Err(DiffError::UnsupportedConfiguration {
+                key: key.to_string(),
+                reason: format!(
+                    "effective git attributes override {:?} is non-empty and can change diff classification/output; remove it for pinned diff",
+                    full_path.display().to_string()
+                ),
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DiffError::History(HistoryError::GitCommand {
+            operation,
+            message: format!(
+                "failed to inspect git attributes path {:?}: {error}",
+                full_path.display().to_string()
+            ),
+        })),
+    }
 }
 
 fn ensure_no_diff_attributes_override(repo_root: &Path, timeout_ms: u64) -> Result<(), DiffError> {
@@ -2423,28 +2542,11 @@ fn ensure_no_diff_attributes_override(repo_root: &Path, timeout_ms: u64) -> Resu
     } else {
         repo_root.join(path)
     };
-    match std::fs::metadata(&full_path) {
-        Ok(metadata) => {
-            if metadata.is_file() && metadata.len() == 0 {
-                return Ok(());
-            }
-            Err(DiffError::UnsupportedConfiguration {
-                key: "$GIT_DIR/info/attributes".to_string(),
-                reason: format!(
-                    "effective git attributes override {:?} is non-empty and can change diff classification/output; remove it for pinned diff",
-                    full_path.display().to_string()
-                ),
-            })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(DiffError::History(HistoryError::GitCommand {
-            operation,
-            message: format!(
-                "failed to inspect git info/attributes path {:?}: {error}",
-                full_path.display().to_string()
-            ),
-        })),
+    check_attributes_file_override(&full_path, "$GIT_DIR/info/attributes", operation)?;
+    if let Some((default_path, key)) = default_user_attributes_file() {
+        check_attributes_file_override(&default_path, key, operation)?;
     }
+    Ok(())
 }
 
 enum PathLookup {
@@ -2535,6 +2637,12 @@ fn lookup_path_at_commit(
     Ok(found.unwrap_or(PathLookup::Missing))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TextBlobInfo {
+    total_lines: usize,
+    missing_trailing_newline: bool,
+}
+
 fn validate_text_blob(
     repo_root: &Path,
     commit: &str,
@@ -2542,7 +2650,7 @@ fn validate_text_blob(
     side: &'static str,
     blob_oid: &str,
     timeout_ms: u64,
-) -> Result<(), DiffError> {
+) -> Result<TextBlobInfo, DiffError> {
     let output = run_git_bounded(
         repo_root,
         "cat-file blob",
@@ -2594,7 +2702,17 @@ fn validate_text_blob(
             reason: "blob is not valid UTF-8",
         });
     }
-    Ok(())
+    let missing_trailing_newline = !output.stdout.is_empty() && !output.stdout.ends_with(b"\n");
+    let newline_count = output.stdout.iter().filter(|byte| **byte == b'\n').count();
+    let total_lines = if output.stdout.is_empty() {
+        0
+    } else {
+        newline_count + usize::from(missing_trailing_newline)
+    };
+    Ok(TextBlobInfo {
+        total_lines,
+        missing_trailing_newline,
+    })
 }
 
 struct DiffHunkBuilder {
@@ -2606,6 +2724,7 @@ struct DiffHunkBuilder {
     new_cursor: usize,
     old_seen: usize,
     new_seen: usize,
+    pending_marker: bool,
     header: String,
     lines: Vec<FileDiffLine>,
 }
@@ -2640,6 +2759,14 @@ fn parse_diff_hunk_header(header: &str) -> Result<(usize, usize, usize, usize), 
 }
 
 fn finalize_diff_hunk(builder: DiffHunkBuilder) -> Result<FileDiffHunk, DiffError> {
+    if builder.pending_marker {
+        return Err(DiffError::MalformedOutput {
+            reason: format!(
+                "diff hunk {} is missing a required no-newline marker",
+                builder.header
+            ),
+        });
+    }
     if builder.old_seen != builder.old_lines || builder.new_seen != builder.new_lines {
         return Err(DiffError::MalformedOutput {
             reason: format!(
@@ -2658,11 +2785,13 @@ fn finalize_diff_hunk(builder: DiffHunkBuilder) -> Result<FileDiffHunk, DiffErro
     })
 }
 
-fn parse_git_diff_output(
+fn parse_git_diff_output_with_meta(
     stdout: &[u8],
     allow_partial: bool,
     max_lines: usize,
     path: &str,
+    old_info: TextBlobInfo,
+    new_info: TextBlobInfo,
 ) -> Result<(Vec<FileDiffHunk>, usize, bool), DiffError> {
     if !allow_partial && !stdout.is_empty() && stdout.last() != Some(&b'\n') {
         return Err(DiffError::MalformedOutput {
@@ -2710,6 +2839,7 @@ fn parse_git_diff_output(
                 new_cursor: if new_lines == 0 { 0 } else { new_start },
                 old_seen: 0,
                 new_seen: 0,
+                pending_marker: false,
                 header: line.to_string(),
                 lines: Vec::new(),
             });
@@ -2724,7 +2854,17 @@ fn parse_git_diff_output(
             }
             match line.as_bytes()[0] {
                 b' ' => {
+                    if builder.pending_marker {
+                        return Err(DiffError::MalformedOutput {
+                            reason: "missing no-newline marker after previous diff line"
+                                .to_string(),
+                        });
+                    }
                     let text = &line[1..];
+                    let old_at_eof = old_info.missing_trailing_newline
+                        && builder.old_cursor == old_info.total_lines;
+                    let new_at_eof = new_info.missing_trailing_newline
+                        && builder.new_cursor == new_info.total_lines;
                     builder.lines.push(FileDiffLine {
                         kind: FileDiffLineKind::Context,
                         old_line: Some(builder.old_cursor),
@@ -2735,9 +2875,18 @@ fn parse_git_diff_output(
                     builder.new_cursor += 1;
                     builder.old_seen += 1;
                     builder.new_seen += 1;
+                    builder.pending_marker = old_at_eof || new_at_eof;
                 }
                 b'-' => {
+                    if builder.pending_marker {
+                        return Err(DiffError::MalformedOutput {
+                            reason: "missing no-newline marker after previous diff line"
+                                .to_string(),
+                        });
+                    }
                     let text = &line[1..];
+                    let old_at_eof = old_info.missing_trailing_newline
+                        && builder.old_cursor == old_info.total_lines;
                     builder.lines.push(FileDiffLine {
                         kind: FileDiffLineKind::Deletion,
                         old_line: Some(builder.old_cursor),
@@ -2746,9 +2895,18 @@ fn parse_git_diff_output(
                     });
                     builder.old_cursor += 1;
                     builder.old_seen += 1;
+                    builder.pending_marker = old_at_eof;
                 }
                 b'+' => {
+                    if builder.pending_marker {
+                        return Err(DiffError::MalformedOutput {
+                            reason: "missing no-newline marker after previous diff line"
+                                .to_string(),
+                        });
+                    }
                     let text = &line[1..];
+                    let new_at_eof = new_info.missing_trailing_newline
+                        && builder.new_cursor == new_info.total_lines;
                     builder.lines.push(FileDiffLine {
                         kind: FileDiffLineKind::Addition,
                         old_line: None,
@@ -2757,6 +2915,7 @@ fn parse_git_diff_output(
                     });
                     builder.new_cursor += 1;
                     builder.new_seen += 1;
+                    builder.pending_marker = new_at_eof;
                 }
                 b'\\' => {
                     if !line.starts_with("\\ ") {
@@ -2764,6 +2923,13 @@ fn parse_git_diff_output(
                             reason: format!("unexpected diff marker line: {line:?}"),
                         });
                     }
+                    if !builder.pending_marker {
+                        return Err(DiffError::MalformedOutput {
+                            reason: "unexpected no-newline marker with no EOF line pending"
+                                .to_string(),
+                        });
+                    }
+                    builder.pending_marker = false;
                     builder.lines.push(FileDiffLine {
                         kind: FileDiffLineKind::NoNewline,
                         old_line: None,
@@ -2821,8 +2987,9 @@ fn parse_git_diff_output(
         });
     }
     if let Some(builder) = current.take() {
-        let complete =
-            builder.old_seen == builder.old_lines && builder.new_seen == builder.new_lines;
+        let complete = !builder.pending_marker
+            && builder.old_seen == builder.old_lines
+            && builder.new_seen == builder.new_lines;
         if complete {
             let hunk = finalize_diff_hunk(builder)?;
             if line_count + hunk.lines.len() > max_lines {
@@ -2843,6 +3010,23 @@ fn parse_git_diff_output(
         });
     }
     Ok((hunks, line_count, line_limit_reached))
+}
+
+#[cfg(test)]
+fn parse_git_diff_output(
+    stdout: &[u8],
+    allow_partial: bool,
+    max_lines: usize,
+    path: &str,
+) -> Result<(Vec<FileDiffHunk>, usize, bool), DiffError> {
+    parse_git_diff_output_with_meta(
+        stdout,
+        allow_partial,
+        max_lines,
+        path,
+        TextBlobInfo::default(),
+        TextBlobInfo::default(),
+    )
 }
 
 fn canonical_repo_dir(path: &Path) -> Option<PathBuf> {
@@ -2937,10 +3121,16 @@ fn diff_git_failure(
 /// --dst-prefix=b/ -U3 --diff-algorithm=myers`), clears external-diff
 /// environment variables in the shared wrapper, and rejects effective
 /// `diff.*` keys (except `diff.<driver>.textconv`, fully disabled by
-/// `--no-textconv`) plus unsafe `core.autocrlf`/`core.eol` configuration
-/// before spawning. Each bounded child (config probes, `ls-tree`, blob reads,
-/// `git diff`) uses `run_git_bounded` with `timeout_ms`; diff lines are
-/// additionally capped by `max_lines`.
+/// `--no-textconv`) plus unsafe `core.autocrlf`/`core.eol`, configured
+/// `core.attributesFile`/`core.bigFileThreshold`, non-empty
+/// `$GIT_DIR/info/attributes` and default user attributes files before
+/// spawning. With higher-precedence local/default attribute overrides
+/// rejected, diff attributes are read from the pinned new commit tree via
+/// `GIT_ATTR_SOURCE` (system attributes disabled). Each bounded child (config
+/// probes, `ls-tree`, blob reads, `git diff`) uses `run_git_bounded` with
+/// `timeout_ms`; diff lines are additionally capped by `max_lines`; hunks are
+/// retained only when content counts and all required EOF no-newline markers
+/// are complete.
 pub fn pinned_file_diff(
     repo_root: &Path,
     old_commit: &str,
@@ -3024,7 +3214,7 @@ pub fn pinned_file_diff(
         });
     }
 
-    validate_text_blob(
+    let old_text = validate_text_blob(
         repo_root,
         &old_commit,
         path,
@@ -3032,7 +3222,7 @@ pub fn pinned_file_diff(
         &old_blob,
         options.timeout_ms,
     )?;
-    validate_text_blob(
+    let new_text = validate_text_blob(
         repo_root,
         &new_commit,
         path,
@@ -3105,8 +3295,14 @@ pub fn pinned_file_diff(
             output.exit_code,
         ));
     }
-    let (hunks, line_count, line_limit_reached) =
-        parse_git_diff_output(&output.stdout, allow_partial, options.max_lines, path)?;
+    let (hunks, line_count, line_limit_reached) = parse_git_diff_output_with_meta(
+        &output.stdout,
+        allow_partial,
+        options.max_lines,
+        path,
+        old_text,
+        new_text,
+    )?;
     let mut incomplete_reasons = Vec::new();
     if stdout_truncated {
         incomplete_reasons.push(DiffIncompleteReason::OutputByteLimitReached);
@@ -3250,6 +3446,7 @@ mod tests {
             vec!["config", "--get", "core.autocrlf"],
             vec!["config", "--get", "core.eol"],
             vec!["config", "--get", "core.attributesFile"],
+            vec!["config", "--get", "core.bigFileThreshold"],
             vec!["config", "--get-all", "remote.origin.promisor"],
             vec!["config", "--get-regexp", PROMISOR_CONFIG_PATTERN],
             vec!["config", "--get-regexp", BLAME_CONFIG_PATTERN],
@@ -3906,8 +4103,19 @@ mod tests {
 
         // No-newline markers are preserved in order without consuming lines.
         let no_newline = "diff --git a/n.txt b/n.txt\nindex 1..2 100644\n--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,2 @@\n one\n-two\n\\ No newline at end of file\n+two changed\n\\ No newline at end of file\n";
-        let (hunks, line_count, _) =
-            parse_git_diff_output(no_newline.as_bytes(), false, 100, "n.txt").unwrap();
+        let no_lf_blob = TextBlobInfo {
+            total_lines: 2,
+            missing_trailing_newline: true,
+        };
+        let (hunks, line_count, _) = parse_git_diff_output_with_meta(
+            no_newline.as_bytes(),
+            false,
+            100,
+            "n.txt",
+            no_lf_blob,
+            no_lf_blob,
+        )
+        .unwrap();
         assert_eq!(hunks.len(), 1);
         assert_eq!(line_count, 5);
         assert_eq!(
@@ -3933,6 +4141,101 @@ mod tests {
                     && line.old_line.is_none()
                     && line.new_line.is_none()
             }));
+
+        // Content-line counts alone do not prove a hunk complete: the required
+        // new-side no-newline marker must also be a fully terminated line.
+        let missing_final_marker = "diff --git a/n.txt b/n.txt\nindex 1..2 100644\n--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,2 @@\n one\n-two\n\\ No newline at end of file\n+two changed\n";
+        assert!(matches!(
+            parse_git_diff_output_with_meta(
+                missing_final_marker.as_bytes(),
+                false,
+                100,
+                "n.txt",
+                no_lf_blob,
+                no_lf_blob
+            ),
+            Err(DiffError::MalformedOutput { .. })
+        ));
+        let (hunks, count, reached) = parse_git_diff_output_with_meta(
+            missing_final_marker.as_bytes(),
+            true,
+            100,
+            "n.txt",
+            no_lf_blob,
+            no_lf_blob,
+        )
+        .unwrap();
+        assert!(hunks.is_empty());
+        assert_eq!(count, 0);
+        assert!(!reached);
+        let unterminated_marker = &no_newline[..no_newline.len() - 1];
+        assert!(matches!(
+            parse_git_diff_output_with_meta(
+                unterminated_marker.as_bytes(),
+                false,
+                100,
+                "n.txt",
+                no_lf_blob,
+                no_lf_blob
+            ),
+            Err(DiffError::MalformedOutput { .. })
+        ));
+        let (hunks, count, _) = parse_git_diff_output_with_meta(
+            unterminated_marker.as_bytes(),
+            true,
+            100,
+            "n.txt",
+            no_lf_blob,
+            no_lf_blob,
+        )
+        .unwrap();
+        assert!(hunks.is_empty());
+        assert_eq!(count, 0);
+
+        // An unchanged EOF context line without LF needs exactly one marker
+        // (covering both sides), not two.
+        let context_eof = "@@ -1,2 +1,2 @@\n-old\n+new\n last\n\\ No newline at end of file\n";
+        let (hunks, count, _) = parse_git_diff_output_with_meta(
+            context_eof.as_bytes(),
+            false,
+            100,
+            "f.txt",
+            no_lf_blob,
+            no_lf_blob,
+        )
+        .unwrap();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(count, 4);
+        assert_eq!(hunks[0].lines[3].kind, FileDiffLineKind::NoNewline);
+        let missing_context_marker = "@@ -1,2 +1,2 @@\n-old\n+new\n last\n";
+        assert!(matches!(
+            parse_git_diff_output_with_meta(
+                missing_context_marker.as_bytes(),
+                false,
+                100,
+                "f.txt",
+                no_lf_blob,
+                no_lf_blob
+            ),
+            Err(DiffError::MalformedOutput { .. })
+        ));
+        let (hunks, count, _) = parse_git_diff_output_with_meta(
+            missing_context_marker.as_bytes(),
+            true,
+            100,
+            "f.txt",
+            no_lf_blob,
+            no_lf_blob,
+        )
+        .unwrap();
+        assert!(hunks.is_empty());
+        assert_eq!(count, 0);
+        // A marker when no EOF line is pending is malformed, never accepted.
+        let stray_marker = "@@ -1,1 +1,1 @@\n-a\n+b\n\\ No newline at end of file\n";
+        assert!(matches!(
+            parse_git_diff_output(stray_marker.as_bytes(), false, 100, "a.c"),
+            Err(DiffError::MalformedOutput { .. })
+        ));
 
         // Line limits keep only complete hunks and never fabricate a partial tail.
         let (capped, count, reached) =

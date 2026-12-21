@@ -62,6 +62,12 @@ impl EnvGuard {
         std::env::set_var(key, value);
         Self { key, original }
     }
+
+    fn remove(key: &'static str) -> Self {
+        let original = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, original }
+    }
 }
 
 impl Drop for EnvGuard {
@@ -319,6 +325,180 @@ fn effective_diff_config_is_rejected_while_textconv_and_external_env_are_overrid
     )
     .unwrap();
     assert_eq!(after_info_attributes, baseline);
+
+    // Default user attributes (XDG_CONFIG_HOME/git/attributes, or
+    // HOME/.config/git/attributes) still override GIT_ATTR_SOURCE tree
+    // attributes unless detected; reject them typed when non-empty.
+    let xdg_config = tmp.path().join("xdg-config");
+    fs::create_dir_all(xdg_config.join("git")).unwrap();
+    let xdg_attributes = xdg_config.join("git").join("attributes");
+    fs::write(&xdg_attributes, "*.c -diff\n").unwrap();
+    let direct_xdg = Command::new("git")
+        .current_dir(&repo)
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_DIFF_OPTS")
+        .env("GIT_ATTR_SOURCE", &commit_b)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .args([
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U3",
+            "--diff-algorithm=myers",
+            commit_a.as_str(),
+            commit_b.as_str(),
+            "--",
+            path,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        direct_xdg.status.success()
+            && String::from_utf8_lossy(&direct_xdg.stdout).contains("Binary files"),
+        "default XDG user attributes should flip direct git diff to binary: {}",
+        String::from_utf8_lossy(&direct_xdg.stdout)
+    );
+    {
+        let _xdg_guard = EnvGuard::set("XDG_CONFIG_HOME", &xdg_config);
+        let result = pinned_file_diff(
+            &repo,
+            &commit_a,
+            &commit_b,
+            path,
+            FileDiffOptions::default(),
+        );
+        assert_unsupported_configuration(result, "XDG_CONFIG_HOME/git/attributes");
+    }
+    let after_xdg_restore = pinned_file_diff(
+        &repo,
+        &commit_a,
+        &commit_b,
+        path,
+        FileDiffOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(after_xdg_restore, baseline);
+
+    let home_dir = tmp.path().join("home-config");
+    fs::create_dir_all(home_dir.join(".config").join("git")).unwrap();
+    let home_attributes = home_dir.join(".config").join("git").join("attributes");
+    fs::write(&home_attributes, "*.c -diff\n").unwrap();
+    let direct_home = Command::new("git")
+        .current_dir(&repo)
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_DIFF_OPTS")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("GIT_ATTR_SOURCE", &commit_b)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("HOME", &home_dir)
+        .args([
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U3",
+            "--diff-algorithm=myers",
+            commit_a.as_str(),
+            commit_b.as_str(),
+            "--",
+            path,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        direct_home.status.success()
+            && String::from_utf8_lossy(&direct_home.stdout).contains("Binary files"),
+        "default HOME user attributes should flip direct git diff to binary: {}",
+        String::from_utf8_lossy(&direct_home.stdout)
+    );
+    {
+        let _xdg_removed = EnvGuard::remove("XDG_CONFIG_HOME");
+        let _home_guard = EnvGuard::set("HOME", &home_dir);
+        let result = pinned_file_diff(
+            &repo,
+            &commit_a,
+            &commit_b,
+            path,
+            FileDiffOptions::default(),
+        );
+        assert_unsupported_configuration(result, "HOME/.config/git/attributes");
+    }
+    let after_home_restore = pinned_file_diff(
+        &repo,
+        &commit_a,
+        &commit_b,
+        path,
+        FileDiffOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(after_home_restore, baseline);
+
+    // core.bigFileThreshold changes Git's binary classification by itself.
+    git(&repo, &["config", "core.bigFileThreshold", "1"]);
+    let direct_threshold = Command::new("git")
+        .current_dir(&repo)
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_DIFF_OPTS")
+        .env("GIT_ATTR_SOURCE", &commit_b)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .args([
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U3",
+            "--diff-algorithm=myers",
+            commit_a.as_str(),
+            commit_b.as_str(),
+            "--",
+            path,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        direct_threshold.status.success()
+            && String::from_utf8_lossy(&direct_threshold.stdout).contains("Binary files"),
+        "core.bigFileThreshold=1 should flip direct git diff to binary: {}",
+        String::from_utf8_lossy(&direct_threshold.stdout)
+    );
+    let threshold_result = pinned_file_diff(
+        &repo,
+        &commit_a,
+        &commit_b,
+        path,
+        FileDiffOptions::default(),
+    );
+    assert_unsupported_configuration(threshold_result, "core.bigFileThreshold");
+    git(&repo, &["config", "--unset", "core.bigFileThreshold"]);
+    let after_threshold_restore = pinned_file_diff(
+        &repo,
+        &commit_a,
+        &commit_b,
+        path,
+        FileDiffOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(after_threshold_restore, baseline);
 
     // Effective global config injected through GIT_CONFIG_GLOBAL is seen and
     // rejected typed (diff.* and core.eol).
