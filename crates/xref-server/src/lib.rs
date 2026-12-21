@@ -1144,7 +1144,7 @@ fn v1_search_in_with_deadline(
 const AST_PAGE_LIMIT_DEFAULT: usize = 500;
 const AST_PAGE_LIMIT_MAX: usize = 500;
 const AST_CURSOR_VERSION: u32 = 1;
-const AST_CURSOR_MAX_ENCODED_BYTES: usize = 128 * 1024;
+const AST_CURSOR_MAX_ENCODED_BYTES: usize = 256 * 1024;
 const AST_CURSOR_MAX_CONTRIBUTOR_BYTES: usize = 64 * 1024;
 const AST_PLAN_MODE_EXACT: &str = "exact_candidates";
 const AST_PLAN_MODE_FULL: &str = "full_scan";
@@ -1241,6 +1241,30 @@ fn encode_ast_cursor_required(cursor: &AstCursor) -> Result<String, ApiError> {
         .ok_or_else(|| ApiError::internal("failed to encode AST search cursor".into()))
 }
 
+fn ast_file_context_is_usable(
+    context: &AstCursorFileContext,
+    last_item: &Option<AstCursorItem>,
+    resume: &AstCursorResume,
+) -> bool {
+    let total_bytes: usize = context.contributing_values.iter().map(String::len).sum();
+    !context.path.is_empty()
+        && !context.contributing_values.is_empty()
+        && context
+            .contributing_values
+            .iter()
+            .all(|value| !value.is_empty())
+        && total_bytes <= AST_CURSOR_MAX_CONTRIBUTOR_BYTES
+        && matches!(
+            last_item,
+            Some(AstCursorItem::Hit {
+                path,
+                start_byte,
+                ..
+            }) if path == &context.path && start_byte == &context.resume_start_byte
+        )
+        && matches!(resume, AstCursorResume::At { path } if path == &context.path)
+}
+
 fn decode_ast_cursor(raw: &str) -> Result<AstCursor, ApiError> {
     if raw.is_empty() || raw.len() > AST_CURSOR_MAX_ENCODED_BYTES || !raw.len().is_multiple_of(2) {
         return Err(ApiError::invalid_cursor(
@@ -1252,7 +1276,7 @@ fn decode_ast_cursor(raw: &str) -> Result<AstCursor, ApiError> {
             "cursor is not valid lowercase/uppercase hex".into(),
         ));
     };
-    let cursor: AstCursor = serde_json::from_slice(&bytes)
+    let mut cursor: AstCursor = serde_json::from_slice(&bytes)
         .map_err(|error| ApiError::invalid_cursor(format!("cursor is malformed: {error}")))?;
     if cursor.v != AST_CURSOR_VERSION {
         return Err(ApiError::unsupported_cursor_version(format!(
@@ -1276,42 +1300,20 @@ fn decode_ast_cursor(raw: &str) -> Result<AstCursor, ApiError> {
         None => true,
         Some(AstCursorItem::Hit { path, .. } | AstCursorItem::File { path }) => !path.is_empty(),
     };
-    let file_context_valid = match &cursor.file_context {
-        None => true,
-        Some(context) => {
-            let total_bytes: usize = context.contributing_values.iter().map(String::len).sum();
-            !context.path.is_empty()
-                && !context.contributing_values.is_empty()
-                && context
-                    .contributing_values
-                    .iter()
-                    .all(|value| !value.is_empty())
-                && total_bytes <= AST_CURSOR_MAX_CONTRIBUTOR_BYTES
-                && matches!(
-                    &cursor.last_item,
-                    Some(AstCursorItem::Hit {
-                        path,
-                        start_byte,
-                        ..
-                    }) if path == &context.path
-                        && start_byte == &context.resume_start_byte
-                )
-                && matches!(
-                    &cursor.resume,
-                    AstCursorResume::At { path } if path == &context.path
-                )
-        }
-    };
-    if cursor.snapshot_id.is_empty()
-        || !digest_valid
-        || !mode_valid
-        || !resume_valid
-        || !item_valid
-        || !file_context_valid
+    if cursor.snapshot_id.is_empty() || !digest_valid || !mode_valid || !resume_valid || !item_valid
     {
         return Err(ApiError::invalid_cursor(
             "cursor has missing or invalid fields".into(),
         ));
+    }
+    // `file_context` is an optimization hint: an oversized/empty/inconsistent
+    // context (including one minted by an older/verbose encoder) is ignored
+    // so the next page safely falls back to full-file evaluation instead of
+    // rejecting a well-formed cursor with 400.
+    if let Some(context) = &cursor.file_context {
+        if !ast_file_context_is_usable(context, &cursor.last_item, &cursor.resume) {
+            cursor.file_context = None;
+        }
     }
     Ok(cursor)
 }
@@ -1838,6 +1840,10 @@ fn build_ast_cursor_with_context(
     resume: AstCursorResume,
     file_context: Option<AstCursorFileContext>,
 ) -> Result<String, ApiError> {
+    // Never mint a cursor carrying an unusable context; decoding such a
+    // context would ignore it anyway, so drop it on the encoding side too.
+    let file_context =
+        file_context.filter(|context| ast_file_context_is_usable(context, last_item, &resume));
     encode_ast_cursor_required(&AstCursor {
         v: AST_CURSOR_VERSION,
         snapshot_id: snapshot_id.to_string(),
@@ -6135,6 +6141,139 @@ mod tests {
                 ("compound.c".to_string(), 22, 26, 2, 0, 2, 4),
             ]
         );
+    }
+
+    #[test]
+    fn search_ast_oversized_or_empty_file_context_falls_back_without_400() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        let mut text = String::new();
+        for line_index in 0..30u32 {
+            let line = "tok line\n";
+            let start = text.len();
+            expected.push((start, start + 3, line_index, 0u32, 3u32));
+            text.push_str(line);
+        }
+        std::fs::write(root.path().join("tok.c"), &text).unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let snapshot = searcher.snapshot_id().to_string();
+
+        let run = |cursor: Option<String>| {
+            let mut work = AstWorkMetrics::default();
+            let mut now = || Instant::now();
+            v1_search_ast_in_with_clock_work(
+                &searcher,
+                V1SearchAst {
+                    q: "tok".into(),
+                    snapshot_id: Some(snapshot.clone()),
+                    limit: Some(5),
+                    cursor,
+                },
+                AstPlannerBudget::default(),
+                Instant::now().checked_add(Duration::from_secs(5)),
+                MAX_AST_SCAN_FILES,
+                &mut now,
+                &mut work,
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "cursor continuation must not be rejected: {} {}",
+                    error.code, error.message
+                )
+            })
+        };
+        let flatten = |page: &Value, out: &mut Vec<(usize, usize, u32, u32, u32)>| {
+            for file in page["files"].as_array().unwrap() {
+                for hit in file["hits"].as_array().unwrap() {
+                    out.push((
+                        hit["start_byte"].as_u64().unwrap() as usize,
+                        hit["end_byte"].as_u64().unwrap() as usize,
+                        hit["start_line"].as_u64().unwrap() as u32,
+                        hit["start_character"].as_u64().unwrap() as u32,
+                        hit["end_character"].as_u64().unwrap() as u32,
+                    ));
+                }
+            }
+        };
+
+        let Json(first) = run(None);
+        let mut first_hits = Vec::new();
+        flatten(&first, &mut first_hits);
+        let cursor = first["next_cursor"].as_str().unwrap().to_string();
+        let mut cursor_value: Value =
+            serde_json::from_slice(&ast_hex_decode(&cursor).unwrap()).unwrap();
+        assert!(cursor_value["file_context"].is_object(), "{cursor_value}");
+        assert_eq!(
+            cursor_value["file_context"]["contributing_values"],
+            json!(["tok"])
+        );
+
+        // Over-limit contributor values (>64 KiB raw): decode must ignore the
+        // optimization context and fall back to full-file evaluation.
+        cursor_value["file_context"]["contributing_values"] =
+            json!(["a".repeat(AST_CURSOR_MAX_CONTRIBUTOR_BYTES + 1024)]);
+        let oversized = ast_hex_encode(&serde_json::to_vec(&cursor_value).unwrap());
+        assert!(oversized.len() <= AST_CURSOR_MAX_ENCODED_BYTES);
+        let mut collected = first_hits.clone();
+        let mut next = Some(oversized);
+        let mut pages = 1usize;
+        while let Some(cursor) = next {
+            let Json(page) = run(Some(cursor));
+            flatten(&page, &mut collected);
+            next = page["next_cursor"].as_str().map(str::to_string);
+            pages += 1;
+            assert!(pages < 20, "oversized-context cursor did not terminate");
+        }
+        assert_eq!(pages, 6);
+        assert_eq!(collected, expected);
+
+        // Empty contributors are likewise tolerated and fall back safely.
+        cursor_value["file_context"]["contributing_values"] = json!([]);
+        let empty_context = ast_hex_encode(&serde_json::to_vec(&cursor_value).unwrap());
+        let mut collected = first_hits.clone();
+        let mut next = Some(empty_context);
+        let mut pages = 1usize;
+        while let Some(cursor) = next {
+            let Json(page) = run(Some(cursor));
+            flatten(&page, &mut collected);
+            next = page["next_cursor"].as_str().map(str::to_string);
+            pages += 1;
+            assert!(pages < 20, "empty-context cursor did not terminate");
+        }
+        assert_eq!(pages, 6);
+        assert_eq!(collected, expected);
+
+        // Encoding-side guard: a context that would be ignored on decode is
+        // never minted into a cursor.
+        let last_item = Some(AstCursorItem::Hit {
+            path: "tok.c".into(),
+            start_byte: 0,
+            end_byte: 3,
+        });
+        let oversized_context = AstCursorFileContext {
+            path: "tok.c".into(),
+            contributing_values: vec!["a".repeat(AST_CURSOR_MAX_CONTRIBUTOR_BYTES + 1024)],
+            resume_start_byte: 0,
+            start_line: 0,
+            start_character: 0,
+        };
+        let encoded = build_ast_cursor_with_context(
+            &snapshot,
+            &"0".repeat(64),
+            AST_PLAN_MODE_EXACT,
+            &last_item,
+            AstCursorResume::At {
+                path: "tok.c".into(),
+            },
+            Some(oversized_context),
+        )
+        .unwrap();
+        let decoded = decode_ast_cursor(&encoded).unwrap();
+        assert!(decoded.file_context.is_none());
     }
 
     fn run_ast_with_ticking_clock(

@@ -323,7 +323,10 @@ UTF-16 `(start_line,start_character)`；续页以 `&text[resume_start_byte..]` �
 跨行/重叠匹配均按全序无重无漏；UTF-16 位置从游标保存位置按命中顺序增量推进
 （不每 hit 从文件头数换行），生成范围数按页上限 + lookahead 有界截断。
 首次进入某文件仍需完整求值以确定文件真值与贡献值；只有文件内续页走后缀切片。
-执行复用保守候选
+`file_context` 是优化提示：为空、贡献值超 64 KiB 或与 `last_item`/`resume`
+不一致时解码侧忽略它并回退整文件求值（不返回 400），编码侧也不会发出不可用
+context；只有游标结构损坏/未知字段/版本不符/错 pin/错 query/错 plan mode
+才 typed 拒绝。执行复用保守候选
 planner（每次请求使用进程配置预算，默认 `DEFAULT_AST_PLANNER_BUDGET`）与
 `CompiledQueryAst`（path regex 编译一次）；有 `MAX_AST_SCAN_FILES=10000`
 评估文件硬上限。**执行期限**：共享 HTTP search 5 s 期限在请求进入时（parse/
@@ -425,7 +428,10 @@ full-scan（短字面量 `t`，每文件 2 hit）60 页每页 `scanned_files` �
 `search_ast_mid_file_resume_preserves_overlaps_multiline_and_compound_truth`
 覆盖同起点不同结束 `(0,2)/(0,3)/(2,4)`、跨行字面短语 `"aa\nbeta"`、以及
 `alpha AND beta` 在游标前 alpha/游标后 beta 时 page 2 仍按完整文件真值输出全部
-5 hits。复现：
+5 hits；`search_ast_oversized_or_empty_file_context_falls_back_without_400`
+把游标 `file_context.contributing_values` 人工改成 >64 KiB 或空值后连续翻页不出现
+400、回退整文件求值且 30 hits 与 oracle 无重无漏；编码侧不输出超限 context。
+复现：
 `cargo test -p xref-server --test search_ast -- --nocapture`、
 `cargo test -p xref-server --lib search_ast -- --nocapture` 与
 `cargo test -p xref-index --lib file_metas_by_paths -- --nocapture`。
