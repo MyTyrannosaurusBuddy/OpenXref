@@ -42,12 +42,28 @@ pub struct DirectoryIndexStats {
     pub directory_nodes: usize,
     pub child_dir_links: usize,
     pub file_links: usize,
+    /// Total estimated heap capacity of the directory/path-prefix index and
+    /// the sorted basename bucket index.
     pub estimated_heap_bytes: usize,
+    /// Number of distinct exact basename buckets in the immutable snapshot.
+    pub basename_keys: usize,
+    /// Total file id links stored across all basename buckets (one per
+    /// non-empty-path snapshot file).
+    pub basename_file_links: usize,
+    /// Estimated heap capacity attributed to the basename bucket index:
+    /// HashMap table estimate + basename key strings + id vector capacities.
+    pub basename_estimated_heap_bytes: usize,
 }
 
 /// Default and hard cap for bounded path-prefix Quick Open Top-K.
 pub const DEFAULT_PATH_PREFIX_LIMIT: usize = 20;
 pub const MAX_PATH_PREFIX_LIMIT: usize = 100;
+
+/// Default and hard cap for bounded exact-basename Top-K (#86).
+pub const DEFAULT_BASENAME_LIMIT: usize = 20;
+pub const MAX_BASENAME_LIMIT: usize = 100;
+/// Maximum accepted UTF-8 byte length for an exact basename query.
+pub const MAX_BASENAME_BYTES: usize = 4096;
 
 /// One file entry returned by bounded path-prefix Top-K. Ranking is exact
 /// normalized workspace path ascending (case-sensitive UTF-8/Unicode order).
@@ -83,6 +99,42 @@ pub struct PathPrefixPage {
     pub work: PathPrefixWork,
 }
 
+/// One file entry returned by bounded exact-basename Top-K (#86). Ranking is
+/// exact full normalized path ascending (case-sensitive UTF-8/byte order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasenameEntry {
+    pub file_id: i64,
+    pub path: String,
+    pub lang: String,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BasenameTopKWork {
+    pub algorithm: &'static str,
+    /// Exact basename hash-bucket lookups performed (always 1 per query,
+    /// whether or not the bucket exists).
+    pub bucket_lookups: usize,
+    /// Bucket file-id candidates read, including the single `K + 1`
+    /// lookahead used only to decide truncation; always `<= limit + 1`.
+    pub candidate_entries_accessed: usize,
+    /// Full-path comparisons at query time. The basename bucket is pre-sorted
+    /// by full path at snapshot build, so this is 0 for every query.
+    pub path_comparisons: usize,
+    pub entries_returned: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasenameTopKPage {
+    pub basename: String,
+    pub limit: usize,
+    pub entries: Vec<BasenameEntry>,
+    /// True when at least one additional file has this exact basename.
+    pub truncated: bool,
+    pub work: BasenameTopKWork,
+}
+
 #[derive(Debug, Default)]
 struct DirChildren {
     /// Direct child directory segments, sorted and deduplicated.
@@ -99,6 +151,11 @@ pub struct PathDirectoryIndex {
     /// path-prefix Top-K a binary-search lower bound plus a K+1 lookahead
     /// without touching unrelated paths.
     path_order: Vec<i64>,
+    /// Exact literal basename -> file ids sorted by full normalized path
+    /// (byte/UTF-8 lexical order, id tie-break). Built once with the snapshot
+    /// so basename Top-K is one bucket lookup plus at most K+1 candidate
+    /// reads, with no query-time sorting or full-bucket scan.
+    basename_order: HashMap<String, Vec<i64>>,
     stats: DirectoryIndexStats,
 }
 
@@ -145,6 +202,27 @@ impl PathDirectoryIndex {
                 .cmp(&files.get(b).map(|meta| meta.path.as_str()))
                 .then_with(|| a.cmp(b))
         });
+        // New sorted basename index (Option A): each bucket holds file ids
+        // ranked by full normalized path byte order. One extra i64 per file
+        // plus one key String/Vec per distinct basename; built once per
+        // immutable snapshot, never per query.
+        let mut basename_order: HashMap<String, Vec<i64>> = HashMap::new();
+        for (&id, meta) in files {
+            if meta.path.is_empty() {
+                continue;
+            }
+            let base = meta.path.rsplit('/').next().unwrap_or(meta.path.as_str());
+            basename_order.entry(base.to_string()).or_default().push(id);
+        }
+        for ids in basename_order.values_mut() {
+            ids.sort_by(|a, b| {
+                files
+                    .get(a)
+                    .map(|meta| meta.path.as_str())
+                    .cmp(&files.get(b).map(|meta| meta.path.as_str()))
+                    .then_with(|| a.cmp(b))
+            });
+        }
         let mut directory_nodes = 0usize;
         let mut child_dir_links = 0usize;
         let mut file_links = 0usize;
@@ -170,14 +248,29 @@ impl PathDirectoryIndex {
             }
             estimated_heap_bytes += node.files.capacity() * std::mem::size_of::<i64>();
         }
+        let mut basename_keys = 0usize;
+        let mut basename_file_links = 0usize;
+        let mut basename_estimated_heap_bytes = basename_order.capacity()
+            * (std::mem::size_of::<String>() + std::mem::size_of::<Vec<i64>>() + 1);
+        for (base, ids) in &basename_order {
+            basename_keys += 1;
+            basename_file_links += ids.len();
+            basename_estimated_heap_bytes += base.capacity();
+            basename_estimated_heap_bytes += ids.capacity() * std::mem::size_of::<i64>();
+        }
+        estimated_heap_bytes += basename_estimated_heap_bytes;
         Self {
             children,
             path_order,
+            basename_order,
             stats: DirectoryIndexStats {
                 directory_nodes,
                 child_dir_links,
                 file_links,
                 estimated_heap_bytes,
+                basename_keys,
+                basename_file_links,
+                basename_estimated_heap_bytes,
             },
         }
     }
@@ -269,6 +362,71 @@ impl PathDirectoryIndex {
         work.paths_accessed = work.binary_search_probes + work.sequential_paths_checked;
         work.entries_returned = entries.len();
         (entries, truncated, work)
+    }
+
+    /// Bounded exact-basename Top-K over the immutable snapshot path table.
+    ///
+    /// Matching is an exact literal bucket lookup on the final normalized
+    /// path segment: case-sensitive, no Unicode normalization, and `%`/`_`/`*`
+    /// are ordinary characters (no glob/regex interpretation). The bucket is
+    /// pre-sorted by full normalized path ascending (byte/UTF-8 lexical
+    /// order; id breaks ties), so query work is one hash-bucket lookup plus at
+    /// most `limit + 1` candidate reads (the K entries plus one truncation
+    /// probe) and zero query-time path comparisons. It returns no total match
+    /// count and no continuation cursor.
+    ///
+    /// `limit` must be `1..=MAX_BASENAME_LIMIT`; empty queries, queries
+    /// containing NUL or a path separator (`/` or `\`), and queries longer
+    /// than `MAX_BASENAME_BYTES` are rejected with an error (never clamped).
+    pub fn query_basename_top_k(
+        &self,
+        basename: &str,
+        limit: usize,
+        files: &HashMap<i64, FileMeta>,
+    ) -> anyhow::Result<(Vec<BasenameEntry>, bool, BasenameTopKWork)> {
+        if !(1..=MAX_BASENAME_LIMIT).contains(&limit) {
+            anyhow::bail!("basename limit {limit} must be between 1 and {MAX_BASENAME_LIMIT}");
+        }
+        if basename.is_empty() {
+            anyhow::bail!("basename query must not be empty");
+        }
+        if basename.len() > MAX_BASENAME_BYTES {
+            anyhow::bail!("basename query exceeds {MAX_BASENAME_BYTES} bytes");
+        }
+        if basename.contains('\0') {
+            anyhow::bail!("basename query must not contain NUL");
+        }
+        if basename.contains('/') || basename.contains('\\') {
+            anyhow::bail!("basename query must not contain path separators");
+        }
+        let mut work = BasenameTopKWork {
+            algorithm: "sorted_basename_bucket_lookup",
+            bucket_lookups: 1,
+            ..Default::default()
+        };
+        let Some(ids) = self.basename_order.get(basename) else {
+            return Ok((Vec::new(), false, work));
+        };
+        let mut entries = Vec::with_capacity(limit.min(ids.len()));
+        let mut truncated = false;
+        for id in ids.iter().take(limit.saturating_add(1)) {
+            work.candidate_entries_accessed += 1;
+            if entries.len() == limit {
+                truncated = true;
+                break;
+            }
+            if let Some(meta) = files.get(id) {
+                entries.push(BasenameEntry {
+                    file_id: *id,
+                    path: meta.path.clone(),
+                    lang: meta.lang.clone(),
+                    size: meta.size,
+                    mtime: meta.mtime,
+                });
+            }
+        }
+        work.entries_returned = entries.len();
+        Ok((entries, truncated, work))
     }
 
     pub fn stats(&self) -> DirectoryIndexStats {

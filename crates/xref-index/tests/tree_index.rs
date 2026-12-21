@@ -7,8 +7,9 @@ use std::time::Instant;
 
 use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::{
-    PathPrefixEntry, PathPrefixWork, Searcher, TreeEntry, TreePageCursor,
-    DEFAULT_PATH_PREFIX_LIMIT, MAX_PATH_PREFIX_LIMIT,
+    BasenameEntry, BasenameTopKPage, BasenameTopKWork, PathPrefixEntry, PathPrefixWork, Searcher,
+    TreeEntry, TreePageCursor, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
+    MAX_BASENAME_BYTES, MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
 };
 use xref_index::store::FileMeta;
 use xref_index::tree_index::PathDirectoryIndex;
@@ -1168,4 +1169,660 @@ fn path_prefix_top_k_incremental_rename_isolates_old_pinned_snapshot() {
         .unwrap()
         .entries
         .is_empty());
+}
+
+fn naive_basename_oracle(
+    files: &HashMap<i64, FileMeta>,
+    basename: &str,
+    limit: usize,
+) -> (Vec<BasenameEntry>, bool, usize) {
+    let mut matches: Vec<&FileMeta> = files
+        .values()
+        .filter(|meta| {
+            !meta.path.is_empty()
+                && meta.path.rsplit('/').next().unwrap_or(meta.path.as_str()) == basename
+        })
+        .collect();
+    matches.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
+    let total = matches.len();
+    let truncated = total > limit;
+    let entries = matches
+        .into_iter()
+        .take(limit)
+        .map(|meta| BasenameEntry {
+            file_id: meta.id,
+            path: meta.path.clone(),
+            lang: meta.lang.clone(),
+            size: meta.size,
+            mtime: meta.mtime,
+        })
+        .collect();
+    (entries, truncated, total)
+}
+
+fn assert_basename_work_bound(
+    work: BasenameTopKWork,
+    expected_limit: usize,
+    total_matches: usize,
+    expected_entries: usize,
+    label: &str,
+) {
+    assert_eq!(work.algorithm, "sorted_basename_bucket_lookup", "{label}");
+    assert_eq!(work.bucket_lookups, 1, "{label}");
+    assert_eq!(work.path_comparisons, 0, "{label}");
+    assert_eq!(work.entries_returned, expected_entries, "{label}");
+    let expected_accessed = if total_matches > expected_limit {
+        expected_limit + 1
+    } else {
+        total_matches
+    };
+    assert_eq!(
+        work.candidate_entries_accessed, expected_accessed,
+        "{label}"
+    );
+    assert!(
+        work.candidate_entries_accessed <= expected_limit + 1,
+        "{label}: candidate access must be at most K+1"
+    );
+}
+
+#[test]
+fn basename_top_k_100k_matches_oracle_with_special_names_and_bounded_work() {
+    #[derive(Debug)]
+    struct Built {
+        files: HashMap<i64, FileMeta>,
+        index: PathDirectoryIndex,
+        build_ms: f64,
+    }
+    fn build_corpus(total: usize) -> Built {
+        let mut target_paths: Vec<String> = Vec::new();
+        for index in 0..2048 {
+            target_paths.push(format!("heavy/{index:04}/heavy.c"));
+        }
+        for index in 0..13 {
+            target_paths.push(format!("rare/{index:02}/rare.c"));
+        }
+        for index in 0..7 {
+            target_paths.push(format!("exact/{index:02}/seven.c"));
+        }
+        for index in 0..8 {
+            target_paths.push(format!("over/{index:02}/eight.c"));
+        }
+        for index in 0..100 {
+            target_paths.push(format!("hundred/{index:03}/hundred.c"));
+        }
+        for index in 0..101 {
+            target_paths.push(format!("over100/{index:03}/over100.c"));
+        }
+        for path in [
+            "Dir/Case.c",
+            "dir/case.c",
+            "unicode/café.c",
+            "unicode2/cafe\u{0301}.c",
+            "space dir/space name.c",
+            "literals/100%_literal.c",
+            "literals/a_b.c",
+            "literals/axb.c",
+            "literals/star*.c",
+            "literals/starX.c",
+            "root.c",
+            "nested/root.c",
+            "single/single.c",
+        ] {
+            target_paths.push(path.to_string());
+        }
+        target_paths.sort();
+        target_paths.dedup();
+        let target_count = target_paths.len();
+        assert!(total > target_count + 1000);
+        let mut files = HashMap::new();
+        // Deliberately assign IDs in reverse path order so the legacy
+        // id-sorted basename bucket would return the wrong Top-K order.
+        for (position, path) in target_paths.iter().enumerate() {
+            let id = (target_count - position) as i64;
+            files.insert(id, prefix_test_meta(id, path.clone()));
+        }
+        let filler = total - target_count;
+        for (offset, index) in (0..filler).enumerate() {
+            let id = target_count as i64 + 1 + offset as i64;
+            let path = format!("unrelated/d{:04}/f{index:06}.c", index / 1000);
+            files.insert(id, prefix_test_meta(id, path));
+        }
+        assert_eq!(files.len(), total);
+        let started = Instant::now();
+        let index = PathDirectoryIndex::from_files(&files);
+        let build_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Built {
+            files,
+            index,
+            build_ms,
+        }
+    }
+
+    let ten = build_corpus(10_000);
+    let hundred = build_corpus(100_000);
+    let ten_stats = ten.index.stats();
+    let hundred_stats = hundred.index.stats();
+    assert_eq!(ten_stats.basename_file_links, 10_000);
+    assert_eq!(hundred_stats.basename_file_links, 100_000);
+    assert!(hundred_stats.basename_keys > ten_stats.basename_keys);
+    assert!(hundred_stats.basename_estimated_heap_bytes > ten_stats.basename_estimated_heap_bytes);
+    assert!(hundred_stats.estimated_heap_bytes > ten_stats.estimated_heap_bytes);
+    assert!(ten_stats.estimated_heap_bytes >= ten_stats.basename_estimated_heap_bytes);
+    assert!(hundred_stats.estimated_heap_bytes >= hundred_stats.basename_estimated_heap_bytes);
+
+    let basenames = [
+        ("heavy.c", 2048usize),
+        ("rare.c", 13),
+        ("seven.c", 7),
+        ("eight.c", 8),
+        ("hundred.c", 100),
+        ("over100.c", 101),
+        ("single.c", 1),
+        ("Case.c", 1),
+        ("case.c", 1),
+        ("café.c", 1),
+        ("cafe\u{0301}.c", 1),
+        ("space name.c", 1),
+        ("100%_literal.c", 1),
+        ("a_b.c", 1),
+        ("axb.c", 1),
+        ("star*.c", 1),
+        ("root.c", 2),
+        ("missing.c", 0),
+        ("a%b.c", 0),
+        ("a_b", 0),
+        ("star*", 0),
+    ];
+    let mut max_candidate_accessed = 0usize;
+    for (basename, expected_total) in basenames {
+        for limit in [1usize, 7, DEFAULT_BASENAME_LIMIT, MAX_BASENAME_LIMIT] {
+            let (entries_10k, truncated_10k, work_10k) = ten
+                .index
+                .query_basename_top_k(basename, limit, &ten.files)
+                .unwrap();
+            let (expected, expected_truncated, total) =
+                naive_basename_oracle(&ten.files, basename, limit);
+            assert_eq!(total, expected_total, "oracle corpus count {basename:?}");
+            assert_eq!(
+                entries_10k, expected,
+                "10k entries basename={basename:?} limit={limit}"
+            );
+            assert_eq!(
+                truncated_10k, expected_truncated,
+                "10k truncated basename={basename:?} limit={limit}"
+            );
+            assert_basename_work_bound(
+                work_10k,
+                limit,
+                total,
+                entries_10k.len(),
+                &format!("10k basename={basename:?} limit={limit}"),
+            );
+            let (entries_100k, truncated_100k, work_100k) = hundred
+                .index
+                .query_basename_top_k(basename, limit, &hundred.files)
+                .unwrap();
+            let (expected_100k, expected_truncated_100k, total_100k) =
+                naive_basename_oracle(&hundred.files, basename, limit);
+            assert_eq!(total_100k, total);
+            assert_eq!(
+                entries_100k, expected_100k,
+                "100k entries basename={basename:?} limit={limit}"
+            );
+            assert_eq!(
+                entries_100k, entries_10k,
+                "same target corpus entries at 10k/100k"
+            );
+            assert_eq!(truncated_100k, expected_truncated_100k);
+            assert_eq!(truncated_100k, truncated_10k);
+            assert_basename_work_bound(
+                work_100k,
+                limit,
+                total,
+                entries_100k.len(),
+                &format!("100k basename={basename:?} limit={limit}"),
+            );
+            assert_eq!(
+                work_100k, work_10k,
+                "10x unrelated paths must not change basename query work"
+            );
+            max_candidate_accessed =
+                max_candidate_accessed.max(work_100k.candidate_entries_accessed);
+        }
+    }
+    // The pre-sorted bucket returns full-path byte order, not the legacy
+    // id-ascending order: IDs were assigned in reverse path order.
+    let (heavy_entries, _, _) = ten
+        .index
+        .query_basename_top_k("heavy.c", 7, &ten.files)
+        .unwrap();
+    assert_eq!(heavy_entries.len(), 7);
+    assert!(heavy_entries[0].path < heavy_entries[1].path);
+    assert!(heavy_entries[0].file_id > heavy_entries[1].file_id);
+    // Exact-literal semantics: case, Unicode composed/decomposed, spaces,
+    // `%`/`_`/`*` are all literal, and duplicate basenames keep every path in
+    // full-path ascending order.
+    let expected_special: [(&str, &[&str]); 12] = [
+        ("Case.c", &["Dir/Case.c"]),
+        ("case.c", &["dir/case.c"]),
+        ("café.c", &["unicode/café.c"]),
+        ("cafe\u{0301}.c", &["unicode2/cafe\u{0301}.c"]),
+        ("space name.c", &["space dir/space name.c"]),
+        ("100%_literal.c", &["literals/100%_literal.c"]),
+        ("a_b.c", &["literals/a_b.c"]),
+        ("axb.c", &["literals/axb.c"]),
+        ("star*.c", &["literals/star*.c"]),
+        ("starX.c", &["literals/starX.c"]),
+        ("root.c", &["nested/root.c", "root.c"]),
+        ("missing.c", &[]),
+    ];
+    for (basename, expected_paths) in expected_special {
+        let (entries, truncated, work) = ten
+            .index
+            .query_basename_top_k(basename, MAX_BASENAME_LIMIT, &ten.files)
+            .unwrap();
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, expected_paths, "literal basename {basename:?}");
+        assert!(!truncated);
+        assert_eq!(
+            work.candidate_entries_accessed,
+            expected_paths.len().min(MAX_BASENAME_LIMIT + 1)
+        );
+    }
+    // Boundary counts: exactly K is not truncated; K+1 is truncated after a
+    // single lookahead; K=100 max behaves the same way.
+    let (seven, seven_trunc, seven_work) = ten
+        .index
+        .query_basename_top_k("seven.c", 7, &ten.files)
+        .unwrap();
+    assert_eq!(seven.len(), 7);
+    assert!(!seven_trunc);
+    assert_eq!(seven_work.candidate_entries_accessed, 7);
+    let (eight, eight_trunc, eight_work) = ten
+        .index
+        .query_basename_top_k("eight.c", 7, &ten.files)
+        .unwrap();
+    assert_eq!(eight.len(), 7);
+    assert!(eight_trunc);
+    assert_eq!(eight_work.candidate_entries_accessed, 8);
+    let (hundred_entries, hundred_trunc, hundred_work) = ten
+        .index
+        .query_basename_top_k("hundred.c", 100, &ten.files)
+        .unwrap();
+    assert_eq!(hundred_entries.len(), 100);
+    assert!(!hundred_trunc);
+    assert_eq!(hundred_work.candidate_entries_accessed, 100);
+    let (over100, over100_trunc, over100_work) = ten
+        .index
+        .query_basename_top_k("over100.c", 100, &ten.files)
+        .unwrap();
+    assert_eq!(over100.len(), 100);
+    assert!(over100_trunc);
+    assert_eq!(over100_work.candidate_entries_accessed, 101);
+    // Few vs many same-name candidates at the same K: query read count is
+    // capped at K+1 rather than proportional to bucket size.
+    let (_, _, rare_work) = ten
+        .index
+        .query_basename_top_k("rare.c", 7, &ten.files)
+        .unwrap();
+    let (_, _, heavy_work) = ten
+        .index
+        .query_basename_top_k("heavy.c", 7, &ten.files)
+        .unwrap();
+    assert_eq!(rare_work.candidate_entries_accessed, 8);
+    assert_eq!(heavy_work.candidate_entries_accessed, 8);
+    assert_eq!(rare_work, heavy_work);
+    let (_, _, heavy_20_work) = ten
+        .index
+        .query_basename_top_k("heavy.c", DEFAULT_BASENAME_LIMIT, &ten.files)
+        .unwrap();
+    let (_, _, rare_20_work) = ten
+        .index
+        .query_basename_top_k("rare.c", DEFAULT_BASENAME_LIMIT, &ten.files)
+        .unwrap();
+    assert_eq!(heavy_20_work.candidate_entries_accessed, 21);
+    assert_eq!(rare_20_work.candidate_entries_accessed, 13);
+    // The low-level index entry point enforces the same K and query bounds
+    // as Searcher (errors, never clamped).
+    for bad_limit in [0usize, MAX_BASENAME_LIMIT + 1] {
+        assert!(ten
+            .index
+            .query_basename_top_k("heavy.c", bad_limit, &ten.files)
+            .is_err());
+    }
+    for bad_query in ["", "dir/file.c", "dir\\file.c", "file\0.c"] {
+        assert!(ten
+            .index
+            .query_basename_top_k(bad_query, 10, &ten.files)
+            .is_err());
+    }
+    assert!(ten
+        .index
+        .query_basename_top_k(&"x".repeat(MAX_BASENAME_BYTES + 1), 10, &ten.files)
+        .is_err());
+    eprintln!(
+        "basename top-k 100k diagnostic: 10k build_ms={:.3} keys={} links={} basename_heap={} total_heap={} | 100k build_ms={:.3} keys={} links={} basename_heap={} total_heap={} | max_candidate_accessed={}",
+        ten.build_ms,
+        ten_stats.basename_keys,
+        ten_stats.basename_file_links,
+        ten_stats.basename_estimated_heap_bytes,
+        ten_stats.estimated_heap_bytes,
+        hundred.build_ms,
+        hundred_stats.basename_keys,
+        hundred_stats.basename_file_links,
+        hundred_stats.basename_estimated_heap_bytes,
+        hundred_stats.estimated_heap_bytes,
+        max_candidate_accessed,
+    );
+}
+
+#[test]
+fn basename_top_k_searcher_validates_query_and_matches_snapshot_oracle() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let paths = [
+        "a/dup.c",
+        "b/dup.c",
+        "a/space name.c",
+        "a/100%_literal.c",
+        "a/a_b.c",
+        "a/axb.c",
+        "root.c",
+    ];
+    for path in paths {
+        write(root.path(), path, &format!("// {path}\n"));
+    }
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+    let files: HashMap<i64, FileMeta> = searcher
+        .store()
+        .all_files()
+        .unwrap()
+        .into_iter()
+        .map(|meta| (meta.id, meta))
+        .collect();
+
+    let assert_page = |basename: &str, limit: Option<usize>, label: &str| -> BasenameTopKPage {
+        let page = searcher
+            .file_basename_top_k(basename, limit)
+            .unwrap_or_else(|error| panic!("{label} basename={basename:?}: {error:#}"));
+        let expected_limit = limit.unwrap_or(DEFAULT_BASENAME_LIMIT);
+        let (expected, expected_truncated, total) =
+            naive_basename_oracle(&files, basename, expected_limit);
+        assert_eq!(page.basename, basename, "{label}");
+        assert_eq!(page.limit, expected_limit, "{label}");
+        assert_eq!(page.entries, expected, "{label} basename={basename:?}");
+        assert_eq!(page.truncated, expected_truncated, "{label}");
+        assert_basename_work_bound(
+            page.work,
+            expected_limit,
+            total,
+            page.entries.len(),
+            &format!("{label} basename={basename:?} limit={expected_limit}"),
+        );
+        page
+    };
+
+    for basename in [
+        "dup.c",
+        "space name.c",
+        "100%_literal.c",
+        "a_b.c",
+        "axb.c",
+        "root.c",
+        "missing.c",
+        "dup%",
+        "d_p.c",
+    ] {
+        for limit in [None, Some(1), Some(2), Some(20), Some(100)] {
+            assert_page(basename, limit, "real snapshot");
+        }
+    }
+    let dup_default = assert_page("dup.c", None, "default limit");
+    assert_eq!(dup_default.limit, DEFAULT_BASENAME_LIMIT);
+    assert_eq!(
+        dup_default
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c", "b/dup.c"]
+    );
+    assert!(!dup_default.truncated);
+    let dup_one = assert_page("dup.c", Some(1), "top1");
+    assert_eq!(dup_one.entries.len(), 1);
+    assert!(dup_one.truncated);
+    let literal = assert_page("100%_literal.c", Some(10), "literal percent");
+    assert_eq!(
+        literal
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/100%_literal.c"]
+    );
+    assert!(assert_page("a_b.c", Some(10), "literal underscore")
+        .entries
+        .iter()
+        .all(|entry| entry.path == "a/a_b.c"));
+    assert!(assert_page("axb.c", Some(10), "not underscore wildcard")
+        .entries
+        .iter()
+        .all(|entry| entry.path == "a/axb.c"));
+    let missing = assert_page("no_such.c", Some(10), "missing basename");
+    assert!(missing.entries.is_empty());
+    assert!(!missing.truncated);
+    assert_eq!(missing.work.candidate_entries_accessed, 0);
+
+    // K bounds are explicit errors, never clamped.
+    assert!(searcher.file_basename_top_k("dup.c", Some(0)).is_err());
+    assert!(searcher
+        .file_basename_top_k("dup.c", Some(MAX_BASENAME_LIMIT + 1))
+        .is_err());
+    // Empty, path-separator, NUL and oversized literal queries are rejected.
+    assert!(searcher.file_basename_top_k("", None).is_err());
+    for bad in ["a/dup.c", "a\\dup.c", "/dup.c", "dup.c/", "dup\0.c"] {
+        assert!(
+            searcher.file_basename_top_k(bad, None).is_err(),
+            "bad basename {bad:?} must be rejected"
+        );
+    }
+    assert!(searcher
+        .file_basename_top_k(&"x".repeat(MAX_BASENAME_BYTES + 1), None)
+        .is_err());
+    let max_len = searcher
+        .file_basename_top_k(&"x".repeat(MAX_BASENAME_BYTES), Some(10))
+        .unwrap();
+    assert!(max_len.entries.is_empty());
+    assert!(!max_len.truncated);
+    assert_eq!(max_len.work.bucket_lookups, 1);
+    assert_eq!(max_len.work.candidate_entries_accessed, 0);
+}
+
+#[test]
+fn basename_top_k_incremental_rename_isolates_old_pinned_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(root.path(), "a/old.c", "int old_fn(void) { return 1; }\n");
+    write(
+        root.path(),
+        "a/rename.c",
+        "int rename_fn(void) { return 2; }\n",
+    );
+    write(root.path(), "a/dup.c", "int dup_a(void) { return 3; }\n");
+    write(root.path(), "b/dup.c", "int dup_b(void) { return 4; }\n");
+    write(
+        root.path(),
+        "中文/旧名.c",
+        "int unicode_old(void) { return 5; }\n",
+    );
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen_a = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let old = Searcher::open(root.path(), idx.path()).unwrap();
+
+    let assert_searcher_matches_oracle = |searcher: &Searcher,
+                                          basename: &str,
+                                          limit: Option<usize>,
+                                          label: &str|
+     -> BasenameTopKPage {
+        let files: HashMap<i64, FileMeta> = searcher
+            .store()
+            .all_files()
+            .unwrap()
+            .into_iter()
+            .map(|meta| (meta.id, meta))
+            .collect();
+        let page = searcher
+            .file_basename_top_k(basename, limit)
+            .unwrap_or_else(|error| panic!("{label} basename={basename:?}: {error:#}"));
+        let expected_limit = limit.unwrap_or(DEFAULT_BASENAME_LIMIT);
+        let (expected, expected_truncated, total) =
+            naive_basename_oracle(&files, basename, expected_limit);
+        assert_eq!(page.basename, basename, "{label}");
+        assert_eq!(page.limit, expected_limit, "{label}");
+        assert_eq!(page.entries, expected, "{label} basename={basename:?}");
+        assert_eq!(page.truncated, expected_truncated, "{label}");
+        assert_basename_work_bound(
+            page.work,
+            expected_limit,
+            total,
+            page.entries.len(),
+            &format!("{label} basename={basename:?}"),
+        );
+        page
+    };
+
+    for basename in ["dup.c", "old.c", "rename.c", "旧名.c", "missing.c"] {
+        assert_searcher_matches_oracle(&old, basename, None, "old");
+        assert_searcher_matches_oracle(&old, basename, Some(1), "old top1");
+        assert_searcher_matches_oracle(&old, basename, Some(10), "old top10");
+    }
+    let old_dup = assert_searcher_matches_oracle(&old, "dup.c", Some(10), "old dup");
+    assert_eq!(
+        old_dup
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c", "b/dup.c"]
+    );
+
+    fs::create_dir_all(root.path().join("z")).unwrap();
+    fs::rename(root.path().join("a/dup.c"), root.path().join("z/dup.c")).unwrap();
+    fs::rename(
+        root.path().join("a/rename.c"),
+        root.path().join("a/renamed.c"),
+    )
+    .unwrap();
+    fs::rename(
+        root.path().join("中文/旧名.c"),
+        root.path().join("中文/新名.c"),
+    )
+    .unwrap();
+    let report = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(
+        !report.noop,
+        "rename must publish a real incremental change"
+    );
+    let gen_b = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(gen_a, gen_b);
+    let new = Searcher::open(root.path(), idx.path()).unwrap();
+
+    let new_dup = assert_searcher_matches_oracle(&new, "dup.c", Some(10), "new dup");
+    assert_eq!(
+        new_dup
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b/dup.c", "z/dup.c"]
+    );
+    let new_renamed = assert_searcher_matches_oracle(&new, "renamed.c", Some(10), "new renamed");
+    assert_eq!(
+        new_renamed
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/renamed.c"]
+    );
+    let new_unicode = assert_searcher_matches_oracle(&new, "新名.c", Some(10), "new unicode");
+    assert_eq!(
+        new_unicode
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["中文/新名.c"]
+    );
+    for missing in ["rename.c", "旧名.c", "missing.c"] {
+        let page = assert_searcher_matches_oracle(&new, missing, Some(10), "new missing");
+        assert!(page.entries.is_empty());
+        assert!(!page.truncated);
+    }
+
+    // The already-loaded A snapshot still uses its immutable path metadata.
+    let old_dup_after = assert_searcher_matches_oracle(&old, "dup.c", Some(10), "old after B");
+    assert_eq!(
+        old_dup_after
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c", "b/dup.c"]
+    );
+    let old_unicode = assert_searcher_matches_oracle(&old, "旧名.c", Some(10), "old unicode");
+    assert_eq!(
+        old_unicode
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["中文/旧名.c"]
+    );
+    assert!(
+        assert_searcher_matches_oracle(&old, "renamed.c", Some(10), "old renamed")
+            .entries
+            .is_empty()
+    );
+    assert!(
+        assert_searcher_matches_oracle(&old, "新名.c", Some(10), "old new name")
+            .entries
+            .is_empty()
+    );
+
+    // Roll back CURRENT to A and reload: old basename Top-K results return.
+    fs::write(idx.path().join("CURRENT"), &gen_a).unwrap();
+    let reloaded = Searcher::open(root.path(), idx.path()).unwrap();
+    let rollback_dup = assert_searcher_matches_oracle(&reloaded, "dup.c", Some(10), "rollback dup");
+    assert_eq!(
+        rollback_dup
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c", "b/dup.c"]
+    );
+    let rollback_unicode =
+        assert_searcher_matches_oracle(&reloaded, "旧名.c", Some(10), "rollback unicode");
+    assert_eq!(
+        rollback_unicode
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["中文/旧名.c"]
+    );
+    assert!(
+        assert_searcher_matches_oracle(&reloaded, "renamed.c", Some(10), "rollback renamed")
+            .entries
+            .is_empty()
+    );
 }

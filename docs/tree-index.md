@@ -1,7 +1,8 @@
-# Tree 直接子项目录索引、路径前缀 Top-K 与大目录有界分页（#38/#60）
+# Tree 直接子项目录索引、路径前缀 Top-K、精确 basename Top-K 与大目录有界分页（#38/#60/#86）
 
 本文件包含已验收的 `PathDirectoryIndex` 直接孩子索引、“大目录的有界直接孩子
-分页”切片，以及库内“规范化路径前缀 Quick Open 有界 Top-K”切片（#60）。
+分页”切片、库内“规范化路径前缀 Quick Open 有界 Top-K”切片（#60），以及库内
+“精确 basename Top-K”切片（#86，选型 A：快照构建时预排序的 basename bucket）。
 旧 `/api/v1/tree` 请求（无 `limit`/`cursor`）响应与行为保持兼容；显式 opt-in
 分页只支持 `depth=1`，不做递归分页、autocomplete、substring 或 UI 改造。
 更深 `depth` 仍支持且与旧实现逐项一致。
@@ -115,7 +116,7 @@
 
 ### #60 测试与实测
 
-`crates/xref-index/tests/tree_index.rs` 共 9 项，其中新增 2 项覆盖本切片：
+`crates/xref-index/tests/tree_index.rs` 在 #60 交付时共 9 项，其中新增 2 项覆盖本切片：
 
 - `path_prefix_top_k_100k_matches_oracle_with_duplicates_unicode_and_bounded_work`：
   确定性合成 10,000 / 100,000 路径（含重复 basename `dup.c` / `文件.c`、
@@ -148,9 +149,97 @@
 限制：100k 是合成内存路径索引测试，未做 1M/AOSP 或 release 延迟对比；只覆盖
 库内原始路径前缀，不覆盖 basename-only/substring/symbol/目录递归/HTTP/UI。
 
+## 精确 basename Top-K（#86）
+
+- 范围仅限 `xref-index` 库内：新增
+  `PathDirectoryIndex::query_basename_top_k(basename, limit, files) -> Result<(Vec<BasenameEntry>, bool, BasenameTopKWork)>`
+  与 `Searcher::file_basename_top_k(basename, Option<usize>) -> Result<BasenameTopKPage>`；
+  返回 `BasenameTopKPage { basename, limit, entries, truncated, work }`、
+  `BasenameEntry { file_id, path, lang, size, mtime }`、`BasenameTopKWork`；默认
+  `DEFAULT_BASENAME_LIMIT=20`、硬上限 `MAX_BASENAME_LIMIT=100`，非法 limit
+  （0 或 >100）在低层索引与 `Searcher` 均返回错误，不 clamp。**不提供 total、
+  不提供 cursor/续页**，不做 substring/full-path prefix 扩展、fuzzy、symbol、
+  HTTP/CLI/Web/MCP，也不修改现有 `file_path_prefix_top_k` /
+  `file_path_prefix_page` 行为。
+- **选型 A：新增按完整路径字节序排序的 basename 索引**。不把现有
+  `IncludePathIndex::basename`（`store.rs`，按 file id 升序、供 include 解析使用）
+  当作 Top-K 顺序；它保持原行为不变。`PathDirectoryIndex` 在 snapshot 加载时
+  额外构建 `basename_order: HashMap<String, Vec<i64>>`：键为规范化路径最后
+  一个 `/` 后的精确 basename，每个 bucket 的 id 按完整规范化路径升序排序
+  （Rust `String` 顺序 = UTF-8 字节字典序；路径唯一时 id 仅作 tie-break）。
+  查询 1 次 hash bucket 定位 + 最多 `K+1` 个候选读取（前 K 条 + 1 条只用于
+  `truncated` 判断的 lookahead），查询期 `path_comparisons=0`，不扫描/排序
+  整个 bucket 或快照文件表，不与同名文件数量（超过 K+1 后）或无关文件数
+  线性相关。
+- **构建与驻留开销**：每个不可变 snapshot 构建一次并放入共享 `Arc<SnapshotData>`；
+  构建为所有非空路径插入一次 bucket（O(F) 次 id 链接）并对每个同名 bucket
+  按完整路径排序（总比较 `O(Σ n_b log n_b) ≤ O(F log F)`，F 为文件数）；驻留
+  额外保存每文件一个 `i64` 链接（共 F 个）、每个不同 basename 一个 key
+  `String`、bucket `Vec` 与 HashMap 表开销。`DirectoryIndexStats` 新增
+  `basename_keys`（不同 basename 数）、`basename_file_links`（总链接数 = F）、
+  `basename_estimated_heap_bytes`（HashMap 表估算 + key 容量 + id vector 容量），
+  且 `estimated_heap_bytes` 现在包含该 basename 索引开销（原 #38/#60 表为加入
+  basename 索引前的历史观测；#86 新诊断见下）。不修改 SQLite schema、
+  `INDEX_FORMAT`、持久化文件或后台任务。
+- **精确字面匹配与校验**：查询是完整 final path segment 的精确字面 bucket
+  查找：大小写敏感；不做 Unicode 归一化（组合 `café.c` 与分解
+  `cafe\u{0301}.c` 是两个不同 basename）；不解释 `%`/`_`/`*` 通配符（均为
+  普通字符）。拒绝空串、NUL、含路径分隔符（规范化路径使用 `/`；`\` 同样按
+  路径分隔符拒绝，与既有路径输入把 `\` 归一为 `/` 的分隔符口径一致）、超过
+  `MAX_BASENAME_BYTES=4096` 字节的查询；错误为 library `anyhow` 错误（没有
+  HTTP 映射）。匹配结果按完整规范化路径升序（UTF-8 字节字典序），跨目录
+  同名文件全部保留、不重排、不去重；旧代/新代只读各自不可变路径表，rename
+  后旧已加载 snapshot 与回滚 generation 仍返回旧路径。
+- **诊断计数** `BasenameTopKWork { algorithm="sorted_basename_bucket_lookup",
+  bucket_lookups, candidate_entries_accessed, path_comparisons,
+  entries_returned }`：`bucket_lookups` 每次查询恒为 1（无命中 bucket 也做
+  一次精确定位）；`candidate_entries_accessed` 恰为 `min(同名总数, limit+1)`
+  （无命中 0），证明候选读取有界且与同名数量（超过 K+1 后）无关；
+  `path_comparisons` 查询期恒为 0（排序在 snapshot 构建期完成）；
+  `entries_returned = entries.len()`；`truncated` 当且仅当同名总数 > K
+  （由第 K+1 条 lookahead 决定，不返回总数）。
+- **测试**（`crates/xref-index/tests/tree_index.rs` 新增 3 项，总 13 项）：
+  - `basename_top_k_100k_matches_oracle_with_special_names_and_bounded_work`：
+    确定性构造 10,000 / 100,000 路径语料（无 RNG，等价固定种子；HashMap
+    遍历顺序不影响排序结果；故意按完整路径反序分配 file id，
+    使旧 id 序与路径序不同；含 2048 同名 `heavy.c`、13 同名 `rare.c`、7/8
+    边界 `seven.c`/`eight.c`、100/101 边界 `hundred.c`/`over100.c`、单条
+    `single.c`、大小写 `Dir/Case.c` vs `dir/case.c`、组合/分解 Unicode
+    `café.c`/`cafe\u{0301}.c`、空格、字面 `%`/`_`/`*`、根目录与嵌套同名
+    `root.c`、无命中与通配形查询），coarse oracle 直接遍历全量 `HashMap`
+    过滤 exact basename 后按完整路径/ id 排序取前 K，对所有 basename ×
+    limit=1/7/20/100 逐项核对 `entries`/`truncated`/counters；断言
+    10k/100k 的同查询 work 完全相等（无关路径 10 倍不改变访问），
+    `heavy.c` 与 `rare.c` 在 K=7 时均只访问 8 条、K=20 时分别访问 21/13 条，
+    `heavy.c` 前两条路径升序但 id 降序（证明不是旧 id 序），`Case`/Unicode
+    组合分解/空格/`%`/`_`/`*` 精确结果与 oracle 一致；同时验证低层
+    `PathDirectoryIndex::query_basename_top_k` 对 limit 0/101、空串/`/`/`\`/NUL/
+    超长查询同样返回错误；统计
+    `basename_file_links=F`、`basename_keys`/heap 随 10k→100k 增长；本地
+    debug 诊断（`build_ms` 随运行波动，仅单次观测）：10k `keys=7728 links=10000
+    basename_heap=1037782 total_heap=2247843`，100k `keys=97728 links=100000
+    basename_heap=9645030 total_heap=18213577`，`max_candidate_accessed=101`
+    （build_ms 约 10k ~0.1s / 100k ~1.2s 的本机 debug 观测，不是 release
+    benchmark 或 AOSP 生产结论）。
+  - `basename_top_k_searcher_validates_query_and_matches_snapshot_oracle`：
+    真实临时索引（`a/dup.c`、`b/dup.c`、空格、字面 `%`/`_`、`axb.c`、根文件）
+    用 `store().all_files()` oracle 对拍 default/1/2/20/100 limit；验证默认 20、
+    `truncated`/`K+1`、逐项 work；拒绝 limit 0/101、空串、`/`、`\`、NUL、
+    4097 字节，4096 字节合法返回空；basename-only 查询不把 `dup%`/`d_p.c`
+    当作通配符。
+  - `basename_top_k_incremental_rename_isolates_old_pinned_snapshot`：真实
+    `a/dup.c→z/dup.c`、`a/rename.c→a/renamed.c`、`中文/旧名.c→中文/新名.c`
+    增量重建 gen B；新代返回新路径/新 basename，旧已加载 Searcher 仍返回旧
+    路径（`a/dup.c`/`旧名.c`/`rename.c`）且看不到新 basename，回滚 CURRENT
+    到 A 并重开后恢复旧结果；每处均与各自 snapshot metadata oracle 对拍。
+  复现：`cargo test -p xref-index --test tree_index basename -- --nocapture`。
+- 明确未覆盖：不提供 total/续页/HTTP/CLI/Web/MCP、粗模糊/大小写不敏感/
+  Unicode 归一化匹配、符号/目录递归/自动补全、新磁盘索引或 1M/AOSP release
+  性能或 SLO 声明。
+
 ## 对拍与隔离测试
 
-`crates/xref-index/tests/tree_index.rs`（9 项，含 #60 新增 2 项、分页 3 项）：
+`crates/xref-index/tests/tree_index.rs`（13 项，含 #38 基础/分页 7 项、#60 2 项、#74 1 项、#86 3 项）：
 
 - `tree_matches_naive_scan_for_unicode_case_prefix_and_duplicates`：真实小样本
   index（Unicode 目录、大小写 `Case`、相似前缀 `a`/`ab`、重复 basename
@@ -201,18 +290,23 @@ cargo run --release -p xref-index --example tree_index_bench -- \
 | naive scan p50 / p95（20 样本） | 0.398 / 0.462 ms | 15.912 / 17.699 ms |
 
 RSS Δ 是进程物理内存前后快照，受 allocator/其他运行时影响，仅作为建索引成本
-观测；`estimated_heap_bytes` 是代码内对目录索引自身字符串/vector 容量的估算，
-不含 `HashMap` 分配的额外 bucket 对齐开销。两者都随路径数线性增长，而小目录
-query work 不随无关路径数变化；查询延迟也保持数量级稳定。未测试 1M 及完整
-HTTP 大语料服务；更深深度的访问量按请求子树增长（测试仅验证结果兼容，不做
-100k 深度查询性能声明）。
+观测；表中 `estimated_heap_bytes` 是 #38/#60 时期（加入 #86 basename 索引前）
+代码内对目录索引自身字符串/vector 容量的估算，不含 `HashMap` 分配的额外
+bucket 对齐开销；`docs/data/tree-index-bench.json` 也是该历史归档。加入 #86
+后 `estimated_heap_bytes` 为包含 sorted basename 索引的总估算（basename 部分
+由 `basename_estimated_heap_bytes` 单列，见上文 #86 节）。两者都随路径数线性
+增长，而小目录 query work 不随无关路径数变化；查询延迟也保持数量级稳定。
+未测试 1M 及完整 HTTP 大语料服务；更深深度的访问量按请求子树增长（测试仅
+验证结果兼容，不做 100k 深度查询性能声明）。
 
 ## 限制
 
-- 只针对已有 tree 直接子项（含 opt-in depth=1 分页）与库内完整路径原始前缀
-  Top-K（#60）；其他 API（files/search/symbols/autocomplete）未改变，也未新增。
+- 只针对已有 tree 直接子项（含 opt-in depth=1 分页）、库内完整路径原始前缀
+  Top-K（#60）与库内精确 basename Top-K（#86）；其他 API
+  （files/search/symbols/autocomplete）未改变，也未新增。
   #60 不做 basename-only、substring、symbol、递归目录、fuzzy/autocomplete、
-  HTTP/UI 或新磁盘索引。
+  HTTP/UI 或新磁盘索引；#86 不改变 #60 语义，不提供 total/续页/HTTP/CLI/Web/
+  MCP、fuzzy/大小写不敏感/Unicode 归一化、symbol/目录递归或新磁盘索引。
 - 不做递归分页、autocomplete、substring、UI 改造或 cursor 签名鉴权（cursor
   只绑定 snapshot/目录/边界并做结构校验，不是安全 token）；未引入 SQLite
   目录表，不改 on-disk format。

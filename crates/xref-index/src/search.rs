@@ -22,8 +22,10 @@ use crate::store::{
     DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
 };
 pub use crate::tree_index::{
-    DirectoryIndexStats, PathDirectoryIndex, PathPrefixEntry, PathPrefixPage, PathPrefixWork,
-    TreeEntry, TreePageCursor, TreeQueryWork, DEFAULT_PATH_PREFIX_LIMIT, MAX_PATH_PREFIX_LIMIT,
+    BasenameEntry, BasenameTopKPage, BasenameTopKWork, DirectoryIndexStats, PathDirectoryIndex,
+    PathPrefixEntry, PathPrefixPage, PathPrefixWork, TreeEntry, TreePageCursor, TreeQueryWork,
+    DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT, MAX_BASENAME_BYTES, MAX_BASENAME_LIMIT,
+    MAX_PATH_PREFIX_LIMIT,
 };
 
 /// Hard cap on matches considered per file (protects against pathological regexes).
@@ -1397,6 +1399,38 @@ impl Searcher {
         );
         Ok(PathPrefixPage {
             prefix: prefix.to_string(),
+            limit,
+            entries,
+            truncated,
+            work,
+        })
+    }
+
+    /// Bounded exact-basename Top-K over the immutable snapshot path table
+    /// (#86). Only the exact final path segment is matched as a literal
+    /// value: case-sensitive, no Unicode normalization, and `%`/`_`/`*` are
+    /// ordinary characters. Empty queries, path separators (`/` or `\`), NUL
+    /// bytes, or queries longer than [`MAX_BASENAME_BYTES`] are rejected.
+    /// `limit` defaults to [`DEFAULT_BASENAME_LIMIT`] and must be
+    /// `1..=MAX_BASENAME_LIMIT`; malformed values are errors, never clamped.
+    /// The returned page contains no total count and no continuation cursor;
+    /// ranking is full normalized path ascending and `truncated` is decided by
+    /// a single `K + 1` lookahead. The sorted basename bucket is built once per
+    /// immutable snapshot (shared across readers), so query work is one bucket
+    /// lookup plus at most `limit + 1` candidate reads, independent of the
+    /// number of same-name files beyond that lookahead and of unrelated files.
+    pub fn file_basename_top_k(
+        &self,
+        basename: &str,
+        limit: Option<usize>,
+    ) -> Result<BasenameTopKPage> {
+        let limit = limit.unwrap_or(DEFAULT_BASENAME_LIMIT);
+        let (entries, truncated, work) =
+            self.snapshot
+                .tree_index
+                .query_basename_top_k(basename, limit, &self.snapshot.files)?;
+        Ok(BasenameTopKPage {
+            basename: basename.to_string(),
             limit,
             entries,
             truncated,

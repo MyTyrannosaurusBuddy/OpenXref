@@ -202,6 +202,9 @@ fn main() {
             "child_dir_links": stats.child_dir_links,
             "file_links": stats.file_links,
             "estimated_heap_bytes": stats.estimated_heap_bytes,
+            "basename_keys": stats.basename_keys,
+            "basename_file_links": stats.basename_file_links,
+            "basename_estimated_heap_bytes": stats.basename_estimated_heap_bytes,
         },
         "rss": {
             "supported": rss_before.is_some() && rss_after.is_some(),
