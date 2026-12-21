@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import queue
@@ -418,54 +419,96 @@ class Server:
         self._stderr = open(self.stderr_path, "wb")
         self.startup_ms: float | None = None
         self.health: dict[str, Any] | None = None
-        start = time.perf_counter()
-        try:
-            self.proc = subprocess.Popen(
-                [
-                    str(binary),
-                    "serve",
-                    "-i",
-                    str(index),
-                    "-r",
-                    str(root),
-                    "-p",
-                    str(self.port),
-                    "--bind",
-                    "127.0.0.1",
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=self._stdout,
-                stderr=self._stderr,
-            )
-        except OSError as exc:
-            self.close_files()
-            raise WorkflowError("command_failed", f"cannot start xref serve: {exc}") from exc
+        self.proc: subprocess.Popen | None = None
+        # Single monotonic clock for spawn deadline, loop comparisons, HTTP
+        # remaining budget, sleep budget and successful readiness timestamp.
+        start = time.monotonic()
         deadline = start + timeout
         last_error = ""
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                logs = self.logs()
-                raise WorkflowError(
-                    "server_failed",
-                    f"xref serve exited before healthy with {self.proc.returncode}",
-                    logs,
-                )
+        try:
             try:
-                status, body = http_get_json(f"{self.url}/api/v1/health", min(2.0, timeout))
-                if status == 200 and body.get("ready") is True:
-                    self.startup_ms = (time.perf_counter() - start) * 1000.0
-                    self.health = body
-                    return
-                last_error = f"status={status} body={body}"
-            except WorkflowError as exc:
-                last_error = exc.message
-            time.sleep(0.025)
-        self.stop()
-        raise WorkflowError(
-            "timeout",
-            f"xref serve did not become ready within {timeout}s on {self.url}",
-            {"last_error": last_error, "logs": self.logs()},
-        )
+                self.proc = subprocess.Popen(
+                    [
+                        str(binary),
+                        "serve",
+                        "-i",
+                        str(index),
+                        "-r",
+                        str(root),
+                        "-p",
+                        str(self.port),
+                        "--bind",
+                        "127.0.0.1",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=self._stdout,
+                    stderr=self._stderr,
+                )
+            except OSError as exc:
+                raise WorkflowError("command_failed", f"cannot start xref serve: {exc}") from exc
+
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    logs = self.logs()
+                    raise WorkflowError(
+                        "timeout",
+                        f"xref serve did not become ready within {timeout}s on {self.url}",
+                        {"last_error": last_error, "logs": logs},
+                    )
+                if self.proc.poll() is not None:
+                    logs = self.logs()
+                    raise WorkflowError(
+                        "server_failed",
+                        f"xref serve exited before healthy with {self.proc.returncode}",
+                        logs,
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    continue
+                try:
+                    status, body = http_get_json(
+                        f"{self.url}/api/v1/health", min(2.0, remaining)
+                    )
+                except WorkflowError as exc:
+                    last_error = exc.message
+                else:
+                    if not isinstance(body, dict):
+                        raise WorkflowError(
+                            "health_invalid",
+                            f"health response must be a JSON object, got {type(body).__name__}",
+                            {"status": status, "body": body},
+                        )
+                    if status == 200 and body.get("ready") is True:
+                        ready_now = time.monotonic()
+                        if ready_now >= deadline:
+                            logs = self.logs()
+                            raise WorkflowError(
+                                "timeout",
+                                f"xref serve became ready at/after deadline {timeout}s on {self.url}",
+                                {
+                                    "elapsed_s": ready_now - start,
+                                    "timeout_s": timeout,
+                                    "logs": logs,
+                                },
+                            )
+                        self.startup_ms = (ready_now - start) * 1000.0
+                        self.health = body
+                        return
+                    last_error = f"status={status} body={body}"
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    continue
+                time.sleep(min(0.025, remaining))
+        except BaseException:
+            # Constructor owns the child from Popen through readiness; every
+            # exception path (including invalid health JSON types) must stop
+            # the child and close log handles before propagating.
+            try:
+                self.stop()
+            except Exception:
+                pass
+            raise
 
     def logs(self) -> dict[str, str]:
         return {
@@ -481,7 +524,8 @@ class Server:
                 pass
 
     def stop(self) -> None:
-        terminate_process(self.proc)
+        if self.proc is not None:
+            terminate_process(self.proc)
         self.close_files()
 
 
@@ -500,6 +544,9 @@ class McpClient:
         self.stdout_queue: queue.Queue[bytes | None] = queue.Queue()
         self.stderr_chunks: list[bytes] = []
         self.all_raw_lines: list[bytes] = []
+        # Start startup timing before spawning the child so mcp_startup_ms
+        # measures process spawn + reader setup + initialize round-trip.
+        self.spawn_started = time.perf_counter()
         try:
             self.proc = subprocess.Popen(
                 [str(binary), "mcp", "--backend", backend],
@@ -631,7 +678,6 @@ class McpClient:
         self._write_message(message)
 
     def initialize(self, timeout: float) -> dict[str, Any]:
-        start = time.perf_counter()
         response = self.request(
             "initialize",
             {
@@ -641,7 +687,7 @@ class McpClient:
             },
             context="initialize",
         )
-        startup_ms = (time.perf_counter() - start) * 1000.0
+        startup_ms = (time.perf_counter() - self.spawn_started) * 1000.0
         if "error" in response["message"]:
             raise WorkflowError("protocol_failed", f"MCP initialize failed: {response['message']['error']}")
         self.notify("notifications/initialized", {})
@@ -1694,15 +1740,27 @@ def build_report_preamble(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def validate_numeric_arguments(args: argparse.Namespace) -> None:
+    for field, flag in (
+        ("repeats", "--repeats"),
+        ("page_limit", "--page-limit"),
+        ("max_pages", "--max-pages"),
+    ):
+        value = getattr(args, field, None)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise WorkflowError("invalid_argument", f"{flag} must be a finite positive integer")
+    timeout = getattr(args, "timeout", None)
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise WorkflowError("invalid_argument", "--timeout must be a finite positive number")
+
+
 def run_benchmark(args: argparse.Namespace, report: dict[str, Any]) -> None:
-    if args.repeats < 1:
-        raise WorkflowError("invalid_argument", "--repeats must be >= 1")
-    if args.page_limit < 1:
-        raise WorkflowError("invalid_argument", "--page-limit must be >= 1")
-    if args.max_pages < 1:
-        raise WorkflowError("invalid_argument", "--max-pages must be >= 1")
-    if args.timeout <= 0:
-        raise WorkflowError("invalid_argument", "--timeout must be > 0")
+    validate_numeric_arguments(args)
 
     binary = resolve_binary(args.binary)
     report["binary"] = binary_metadata(binary)
@@ -2048,7 +2106,7 @@ def timing_definitions() -> dict[str, str]:
         "fixture_generation_ms": "Wall time to write the deterministic fixture files from the in-script generator (no child process).",
         "index_build_ms": "Wall time spawning the xref index subprocess through process exit; includes process startup and one-time index build, excludes fixture generation.",
         "server_startup_ms": "Wall time from spawning xref serve to the first HTTP 200 /api/v1/health with ready=true; includes process startup and snapshot opening/readiness checks.",
-        "mcp_startup_ms": "Wall time from spawning xref mcp through receiving the initialize response; includes process startup and JSON-RPC initialize handshake.",
+        "mcp_startup_ms": "Wall time from immediately before spawning xref mcp through receiving the initialize response; includes process spawn, stdout/stderr reader setup and the JSON-RPC initialize round-trip.",
         "mcp_discovery_ms": "Wall time from sending notifications/initialized through receiving the tools/list response.",
         "per_tool_roundtrip_ms": "Wall time from writing one JSON-RPC tools/call request line to receiving its matching response line on the already-started warm server/MCP session; excludes startup, preflight, validation, direct HTTP parity calls and Python parsing overhead outside that window.",
         "workflow_ms": "For one repeat, sum of the openxref_file round-trip, openxref_xref round-trip and every openxref_refs page round-trip; excludes validation/direct HTTP checks; raw per-repeat samples and median/min/max distributions are reported.",
@@ -2080,8 +2138,18 @@ def resolve_binary(arg: str | None) -> Path:
     )
 
 
+class JsonArgumentParser(argparse.ArgumentParser):
+    """Argument parser that reports bad numeric/CLI syntax as strict JSON."""
+
+    def error(self, message: str) -> None:
+        raise WorkflowError("invalid_argument", message)
+
+
 def write_output(report: dict[str, Any], output: Path | None) -> None:
-    text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=False) + "\n"
+    text = (
+        json.dumps(report, ensure_ascii=False, indent=2, sort_keys=False, allow_nan=False)
+        + "\n"
+    )
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(text, encoding="utf-8")
@@ -2089,7 +2157,7 @@ def write_output(report: dict[str, Any], output: Path | None) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = JsonArgumentParser(
         description="Reproducible local OpenXref MCP file/xref/refs paging workflow benchmark (#76)"
     )
     parser.add_argument("--binary", help="path to xref binary (default: XREF_BIN, PATH or target/...)")
@@ -2098,8 +2166,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES, help="hard refs page limit; exceeding fails (default 20)")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="timeout seconds for subprocess/HTTP/MCP waits (default 30)")
     parser.add_argument("--output", type=Path, help="optional path to write the JSON report")
-    args = parser.parse_args(argv)
     started = time.perf_counter()
+    args = None
+    try:
+        args = parser.parse_args(argv)
+        validate_numeric_arguments(args)
+    except WorkflowError as exc:
+        report = {
+            "schema": SCHEMA,
+            "ok": False,
+            "status": "failed",
+            "error": exc.to_dict(),
+            "total_script_wall_ms": round((time.perf_counter() - started) * 1000.0, 3),
+        }
+        output = args.output if args is not None else None
+        write_output(report, output)
+        return 1
     report = build_report_preamble(args)
     try:
         run_benchmark(args, report)

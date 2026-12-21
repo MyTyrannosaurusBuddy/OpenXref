@@ -61,7 +61,12 @@ Harness：`tools/bench-mcp-workflow.py`，测试：`tools/test_bench_mcp_workflo
 6. 失败语义：工具错误、HTTP/协议错误、超时（`--timeout`）、页数上限
    （`--max-pages`）、缺失字段、未完成 refs、验证器不匹配都会输出
    `ok=false`/`status="failed"` 并以非零退出；脚本在 `finally` 中终止所有
-   server/MCP 子进程并删除临时夹具目录。
+   server/MCP 子进程并删除临时夹具目录。服务启动等待全程使用同一个
+   `time.monotonic()` 时钟，单次健康探测与 sleep 均受剩余预算约束，跨截止才
+   ready 不算成功；`Server` 构造器任何异常路径（含非对象健康 JSON）都会
+   停止子进程并关闭日志句柄；`--timeout`/`--repeats`/`--page-limit`/
+   `--max-pages` 的 NaN/Infinity/非正值返回 `invalid_argument` 严格 JSON；
+   `mcp_startup_ms` 从 spawn 前开始计时到 initialize 响应。
 
 ## 命令
 
@@ -107,8 +112,9 @@ XREF_BIN=/path/to/xref python3 tools/test_bench_mcp_workflow.py -v
   - `index_build_ms`：启动 `xref index` 到退出的 wall，含一次性进程启动与建索引；
   - `server_startup_ms`：启动 `xref serve` 到首次 `/api/v1/health ready=true`，
     含进程启动与快照加载；
-  - `mcp_startup_ms`：启动 `xref mcp` 到收到 `initialize` 响应；`mcp_discovery_ms`
-    为 `notifications/initialized` + `tools/list`；
+  - `mcp_startup_ms`：spawn `xref mcp` 之前开始计时，到收到 `initialize` 响应，
+    含进程启动、stdout/stderr reader 线程建立与 initialize 往返；
+    `mcp_discovery_ms` 为 `notifications/initialized` + `tools/list`；
   - `samples[].workflow_ms`：一轮中 `openxref_file` + `openxref_xref` + 所有
     `openxref_refs` 页的 JSON-RPC 单次写/读往返 wall 之和，**不含**启动、
     initialize、preflight、验证和直接 HTTP 对照；
@@ -143,32 +149,37 @@ python tools/bench-mcp-workflow.py --binary target/debug/xref.exe `
 - Fixture：`mcp-workflow-fixture-v1`，8 文件，digest
   `767d54c8cb04a91230b4838e641840351fa5ba7eefde5a43723816f3bbb67dc1`，
   独立期望 11 refs / 5 路径 / 4 页 `[3,3,3,2]`。
-- Pin：`gen-1797846051653`（`CURRENT` = health = stats；跨代新 pin
-  `gen-1797846053574`）。
+- Pin：`gen-1797849895974`（`CURRENT` = health = stats；跨代新 pin
+  `gen-1797849897889`）。
 - 5 轮重复，每轮：返回 11 refs、4 refs 页、6 次 tool call
   （1 file + 1 xref + 4 refs）；每轮 file 6 行、xref 1 target；5 轮合计 30 次
   tool call、55 条 refs 返回；所有轮独立 oracle 与 HTTP 字段对拍通过。
 - 字节（每轮原始样本）：`protocol_reply_bytes` = `[31412, 31414, 31414,
   31414, 31414]`；`effective_data_bytes` = `[10824, 10824, 10824, 10824,
   10824]`。
-- 暖读 `workflow_ms` 原始样本：`[17.192, 13.598, 13.626, 14.760, 15.382]`
-  （min/median/max `13.598 / 14.760 / 17.192 ms`）；`openxref_file` 原始样本
-  `[1.493, 1.526, 1.516, 1.465, 1.360]`；`openxref_xref` 原始样本
-  `[2.544, 2.040, 2.105, 2.036, 2.561]`；`openxref_refs` 各页共 20 个原始样本
-  min/median/max `2.174 / 2.805 / 3.580 ms`。这些只是该机器该夹具的暖读 wall
+- 暖读 `workflow_ms` 原始样本：`[14.334, 13.392, 13.573, 14.240, 14.493]`
+  （min/median/max `13.392 / 14.240 / 14.493 ms`）；`openxref_file` 原始样本
+  `[1.633, 1.293, 1.392, 1.477, 1.358]`；`openxref_xref` 原始样本
+  `[2.008, 2.142, 2.064, 2.049, 1.992]`；`openxref_refs` 各页共 20 个原始样本
+  min/median/max `2.048 / 2.618 / 2.961 ms`。这些只是该机器该夹具的暖读 wall
   样本，不是 SLO。
-- 一次性开销：夹具生成 `6.460 ms`，`xref index` `263.785 ms`（含进程启动），
-  `xref serve` 启动到 ready `583.080 ms`，`xref mcp` 启动到 initialize
-  `54.925 ms`，discovery `0.364 ms`，整脚本 wall `3371.283 ms`。
+- 一次性开销：夹具生成 `6.453 ms`，`xref index` `258.880 ms`（含进程启动），
+  `xref serve` 启动到 ready `579.000 ms`，`xref mcp` spawn 前到 initialize
+  `69.335 ms`，discovery `0.433 ms`，整脚本 wall `3351.833 ms`。
 - 控制：非命中对照通过（`unrelated_control` 0 refs，complete 无 cursor）；
   固定错 pin 三工具 typed 409、1 次尝试、无 response/无回退且直接 HTTP 409
   一致；跨代旧 pin 三工具同样 typed 409 无回退，新 pin 正控通过。
 - 测试：`XREF_BIN=target/debug/xref.exe python tools/test_bench_mcp_workflow.py -v`
-  → 4 tests OK：`test_fixture_is_deterministic_and_expectations_come_from_source`、
+  → 8 tests OK：原有 4 项 `test_fixture_is_deterministic_and_expectations_come_from_source`、
   `test_missing_expected_reference_fails`、
   `test_wrong_range_and_duplicate_and_extra_fail`、
   `test_real_binary_workflow_passes_and_page_limit_failure_is_honest`（后者同时
-  验证 `--max-pages 2` 非零退出、`ok=false`、错误码 `page_limit_exceeded`）。
+  验证 `--max-pages 2` 非零退出、`ok=false`、错误码 `page_limit_exceeded`），
+  以及 4 项失败路径回归：`test_never_ready_times_out_with_remaining_budget_and_cleans_child`、
+  `test_ready_after_deadline_is_timeout_not_success_and_cleans_child`、
+  `test_non_object_health_json_is_typed_error_and_cleans_child`、
+  `test_invalid_numeric_arguments_return_strict_json`（含真实沉睡子进程 PID
+  退出与日志句柄关闭断言，nan/inf/非正参数严格 JSON `invalid_argument`）。
 
 ## 未覆盖/限制
 

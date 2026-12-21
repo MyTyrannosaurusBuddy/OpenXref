@@ -185,12 +185,12 @@
       "dirty": "false",
       "index_format": "22"
     },
-    "build_info_ms": 84.291,
-    "git_head": "8e12a9dec07efb91766ca106a37982ba2c5d524f",
+    "build_info_ms": 76.73,
+    "git_head": "e36254b6ca8545e84c22d7fdf418ce1c950f4ce8",
     "git_dirty": null,
     "resolved_path": "C:\\Users\\wxj\\Desktop\\AI_NATIVE\\aosp_xref\\target\\debug\\xref.exe"
   },
-  "pin": "gen-1797846051653",
+  "pin": "gen-1797849895974",
   "environment": {
     "platform": "Windows-11-10.0.26300-SP0",
     "system": "Windows",
@@ -206,14 +206,14 @@
     "timeout_s": 30.0
   },
   "pins": {
-    "workflow_pin": "gen-1797846051653",
+    "workflow_pin": "gen-1797849895974",
     "source": "index CURRENT",
-    "health_snapshot_id": "gen-1797846051653",
-    "stats_snapshot_id": "gen-1797846051653"
+    "health_snapshot_id": "gen-1797849895974",
+    "stats_snapshot_id": "gen-1797849895974"
   },
   "workflow": {
     "description": "openxref_file -> openxref_xref -> openxref_refs following server next_cursor verbatim to completion, repeated on one pinned snapshot and warm server/MCP session",
-    "pin": "gen-1797846051653",
+    "pin": "gen-1797849895974",
     "page_limit": 3,
     "max_pages": 20,
     "repeats": 5,
@@ -264,18 +264,18 @@
       {
         "repeat_index": 0,
         "stage_ms": {
-          "openxref_file": 1.493,
-          "openxref_xref": 2.544,
+          "openxref_file": 1.633,
+          "openxref_xref": 2.008,
           "openxref_refs_pages": [
-            3.441,
-            3.58,
-            3.193,
-            2.941
+            2.702,
+            2.566,
+            2.704,
+            2.72
           ],
-          "openxref_refs_total": 13.156
+          "openxref_refs_total": 10.692
         },
-        "workflow_ms": 17.192,
-        "validation_http_ms": 150.759,
+        "workflow_ms": 14.334,
+        "validation_http_ms": 120.095,
         "refs_pages": 4,
         "refs_page_sizes": [
           3,
@@ -296,9 +296,9 @@
         },
         "refs_cursors_used": [
           null,
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
         ],
         "protocol_reply_bytes": 31412,
         "effective_data_bytes": 10824,
@@ -330,23 +330,23 @@
             }
           ]
         },
-        "elapsed_including_validation_ms": 171.02
+        "elapsed_including_validation_ms": 137.405
       },
       {
         "repeat_index": 1,
         "stage_ms": {
-          "openxref_file": 1.526,
-          "openxref_xref": 2.04,
+          "openxref_file": 1.293,
+          "openxref_xref": 2.142,
           "openxref_refs_pages": [
-            2.808,
-            2.579,
-            2.359,
-            2.287
+            2.518,
+            2.484,
+            2.555,
+            2.4
           ],
-          "openxref_refs_total": 10.033
+          "openxref_refs_total": 9.957
         },
-        "workflow_ms": 13.598,
-        "validation_http_ms": 119.281,
+        "workflow_ms": 13.392,
+        "validation_http_ms": 152.09,
         "refs_pages": 4,
         "refs_page_sizes": [
           3,
@@ -367,9 +367,9 @@
         },
         "refs_cursors_used": [
           null,
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
         ],
         "protocol_reply_bytes": 31414,
         "effective_data_bytes": 10824,
@@ -401,23 +401,23 @@
             }
           ]
         },
-        "elapsed_including_validation_ms": 133.923
+        "elapsed_including_validation_ms": 166.584
       },
       {
         "repeat_index": 2,
         "stage_ms": {
-          "openxref_file": 1.516,
-          "openxref_xref": 2.105,
+          "openxref_file": 1.392,
+          "openxref_xref": 2.064,
           "openxref_refs_pages": [
-            2.884,
-            2.588,
-            2.359,
-            2.174
+            2.852,
+            2.681,
+            2.534,
+            2.048
           ],
-          "openxref_refs_total": 10.006
+          "openxref_refs_total": 10.117
         },
-        "workflow_ms": 13.626,
-        "validation_http_ms": 127.397,
+        "workflow_ms": 13.573,
+        "validation_http_ms": 142.9,
         "refs_pages": 4,
         "refs_page_sizes": [
           3,
@@ -438,9 +438,9 @@
         },
         "refs_cursors_used": [
           null,
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
         ],
         "protocol_reply_bytes": 31414,
         "effective_data_bytes": 10824,
@@ -472,23 +472,23 @@
             }
           ]
         },
-        "elapsed_including_validation_ms": 142.041
+        "elapsed_including_validation_ms": 157.479
       },
       {
         "repeat_index": 3,
         "stage_ms": {
-          "openxref_file": 1.465,
-          "openxref_xref": 2.036,
+          "openxref_file": 1.477,
+          "openxref_xref": 2.049,
           "openxref_refs_pages": [
-            2.557,
-            2.625,
-            2.807,
-            3.269
+            2.92,
+            2.586,
+            2.506,
+            2.703
           ],
-          "openxref_refs_total": 11.259
+          "openxref_refs_total": 10.714
         },
-        "workflow_ms": 14.76,
-        "validation_http_ms": 136.324,
+        "workflow_ms": 14.24,
+        "validation_http_ms": 139.594,
         "refs_pages": 4,
         "refs_page_sizes": [
           3,
@@ -509,9 +509,9 @@
         },
         "refs_cursors_used": [
           null,
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
         ],
         "protocol_reply_bytes": 31414,
         "effective_data_bytes": 10824,
@@ -543,23 +543,23 @@
             }
           ]
         },
-        "elapsed_including_validation_ms": 156.565
+        "elapsed_including_validation_ms": 159.071
       },
       {
         "repeat_index": 4,
         "stage_ms": {
-          "openxref_file": 1.36,
-          "openxref_xref": 2.561,
+          "openxref_file": 1.358,
+          "openxref_xref": 1.992,
           "openxref_refs_pages": [
-            2.718,
-            3.08,
-            2.859,
-            2.804
+            2.621,
+            2.946,
+            2.961,
+            2.615
           ],
-          "openxref_refs_total": 11.461
+          "openxref_refs_total": 11.143
         },
-        "workflow_ms": 15.382,
-        "validation_http_ms": 145.707,
+        "workflow_ms": 14.493,
+        "validation_http_ms": 138.202,
         "refs_pages": 4,
         "refs_page_sizes": [
           3,
@@ -580,9 +580,9 @@
         },
         "refs_cursors_used": [
           null,
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
-          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383436303531363533222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383439383935393734222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
         ],
         "protocol_reply_bytes": 31414,
         "effective_data_bytes": 10824,
@@ -614,85 +614,85 @@
             }
           ]
         },
-        "elapsed_including_validation_ms": 162.193
+        "elapsed_including_validation_ms": 153.728
       }
     ],
     "aggregate": {
       "repeats": 5,
       "workflow_ms": {
         "samples": [
-          17.192,
-          13.598,
-          13.626,
-          14.76,
-          15.382
+          14.334,
+          13.392,
+          13.573,
+          14.24,
+          14.493
         ],
-        "min": 13.598,
-        "median": 14.76,
-        "max": 17.192
+        "min": 13.392,
+        "median": 14.24,
+        "max": 14.493
       },
       "stage_openxref_file_ms": {
         "samples": [
-          1.493,
-          1.526,
-          1.516,
-          1.465,
-          1.36
+          1.633,
+          1.293,
+          1.392,
+          1.477,
+          1.358
         ],
-        "min": 1.36,
-        "median": 1.493,
-        "max": 1.526
+        "min": 1.293,
+        "median": 1.392,
+        "max": 1.633
       },
       "stage_openxref_xref_ms": {
         "samples": [
-          2.544,
-          2.04,
-          2.105,
-          2.036,
-          2.561
+          2.008,
+          2.142,
+          2.064,
+          2.049,
+          1.992
         ],
-        "min": 2.036,
-        "median": 2.105,
-        "max": 2.561
+        "min": 1.992,
+        "median": 2.049,
+        "max": 2.142
       },
       "stage_openxref_refs_total_ms": {
         "samples": [
-          13.156,
-          10.033,
-          10.006,
-          11.259,
-          11.461
+          10.692,
+          9.957,
+          10.117,
+          10.714,
+          11.143
         ],
-        "min": 10.006,
-        "median": 11.259,
-        "max": 13.156
+        "min": 9.957,
+        "median": 10.692,
+        "max": 11.143
       },
       "stage_openxref_refs_pages_ms": {
         "samples": [
-          3.441,
-          3.58,
-          3.193,
-          2.941,
-          2.808,
-          2.579,
-          2.359,
-          2.287,
-          2.884,
-          2.588,
-          2.359,
-          2.174,
-          2.557,
-          2.625,
-          2.807,
-          3.269,
-          2.718,
-          3.08,
-          2.859,
-          2.804
+          2.702,
+          2.566,
+          2.704,
+          2.72,
+          2.518,
+          2.484,
+          2.555,
+          2.4,
+          2.852,
+          2.681,
+          2.534,
+          2.048,
+          2.92,
+          2.586,
+          2.506,
+          2.703,
+          2.621,
+          2.946,
+          2.961,
+          2.615
         ],
-        "min": 2.174,
-        "median": 2.805,
-        "max": 3.58
+        "min": 2.048,
+        "median": 2.618,
+        "max": 2.961
       },
       "protocol_reply_bytes_per_repeat": {
         "samples": [
@@ -736,12 +736,12 @@
       "openxref_refs": 1
     },
     "tool_roundtrip_ms": {
-      "openxref_file": 1.343,
-      "openxref_xref": 1.87,
-      "openxref_refs": 1.899
+      "openxref_file": 1.453,
+      "openxref_xref": 2.378,
+      "openxref_refs": 2.092
     },
-    "validation_http_ms": 58.678,
-    "control_wall_ms": 64.173
+    "validation_http_ms": 60.78,
+    "control_wall_ms": 67.099
   },
   "negative_controls": {
     "wrong_pin": {
@@ -762,8 +762,8 @@
           "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
           "contains_response": false,
           "matches_direct_http_409": true,
-          "tool_roundtrip_ms": 0.989,
-          "direct_http_ms": 31.658
+          "tool_roundtrip_ms": 1.293,
+          "direct_http_ms": 19.249
         },
         {
           "tool": "openxref_xref",
@@ -775,8 +775,8 @@
           "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
           "contains_response": false,
           "matches_direct_http_409": true,
-          "tool_roundtrip_ms": 0.875,
-          "direct_http_ms": 18.605
+          "tool_roundtrip_ms": 0.846,
+          "direct_http_ms": 44.442
         },
         {
           "tool": "openxref_refs",
@@ -788,21 +788,21 @@
           "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
           "contains_response": false,
           "matches_direct_http_409": true,
-          "tool_roundtrip_ms": 0.811,
-          "direct_http_ms": 29.603
+          "tool_roundtrip_ms": 0.853,
+          "direct_http_ms": 18.896
         }
       ]
     },
     "cross_generation": {
-      "new_generation_pin": "gen-1797846053574",
-      "new_generation_index_ms": 257.579,
-      "new_generation_server_startup_ms": 546.301,
-      "new_generation_mcp_startup_ms": 60.894,
+      "new_generation_pin": "gen-1797849897889",
+      "new_generation_index_ms": 258.405,
+      "new_generation_server_startup_ms": 563.0,
+      "new_generation_mcp_startup_ms": 79.981,
       "pins_are_distinct": true,
       "new_pin_positive_control_passed": true,
       "old_pin_rejected_without_fallback": {
         "passed": true,
-        "snapshot_id_sent": "gen-1797846051653",
+        "snapshot_id_sent": "gen-1797849895974",
         "attempts_per_tool": 1,
         "automatic_retry": false,
         "fallback_to_current_snapshot": false,
@@ -818,8 +818,8 @@
             "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
             "contains_response": false,
             "matches_direct_http_409": true,
-            "tool_roundtrip_ms": 1.268,
-            "direct_http_ms": 18.515
+            "tool_roundtrip_ms": 1.122,
+            "direct_http_ms": 19.371
           },
           {
             "tool": "openxref_xref",
@@ -831,8 +831,8 @@
             "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
             "contains_response": false,
             "matches_direct_http_409": true,
-            "tool_roundtrip_ms": 0.84,
-            "direct_http_ms": 31.083
+            "tool_roundtrip_ms": 0.788,
+            "direct_http_ms": 18.887
           },
           {
             "tool": "openxref_refs",
@@ -844,26 +844,26 @@
             "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
             "contains_response": false,
             "matches_direct_http_409": true,
-            "tool_roundtrip_ms": 0.761,
-            "direct_http_ms": 31.739
+            "tool_roundtrip_ms": 0.834,
+            "direct_http_ms": 19.284
           }
         ]
       }
     }
   },
   "one_time": {
-    "fixture_generation_ms": 6.46,
-    "index_build_ms": 263.785,
-    "server_startup_ms": 583.08,
-    "mcp_startup_ms": 54.925,
-    "mcp_discovery_ms": 0.364,
+    "fixture_generation_ms": 6.453,
+    "index_build_ms": 258.88,
+    "server_startup_ms": 579.0,
+    "mcp_startup_ms": 69.335,
+    "mcp_discovery_ms": 0.433,
     "preflight_tool_calls": {
       "openxref_file": 1,
       "openxref_xref": 1,
       "note": "one-time preflight to discover target symbol id and warm/control validation; excluded from repeat timings"
     },
-    "non_hit_control_wall_ms": 64.173,
-    "total_script_wall_ms": 3371.283,
+    "non_hit_control_wall_ms": 67.099,
+    "total_script_wall_ms": 3351.833,
     "mcp_protocol": {
       "protocolVersion": "2025-03-26",
       "serverInfo": {
@@ -877,7 +877,7 @@
       ]
     }
   },
-  "second_generation_setup_ms": 257.579,
+  "second_generation_setup_ms": 258.405,
   "metric_definitions": {
     "protocol_reply_bytes": "Sum of raw UTF-8 byte lengths of the newline-delimited JSON-RPC response lines read from xref mcp stdout for the workflow's tools/call requests, including trailing newline and all JSON-RPC/MCP envelope, content and structuredContent metadata; excludes initialize/tools/list, preflight, non-hit control and negative controls.",
     "effective_data_bytes": "Sum of UTF-8 byte lengths of compact canonical JSON (ensure_ascii=False, sort_keys=True, separators=(',',':')) of structuredContent.response (the v1 file/xref/refs payload) for the workflow's tools/call requests; excludes JSON-RPC/MCP envelopes and structuredContent metadata and is re-serialized from parsed JSON, so whitespace/key order can differ from raw wire bytes.",
@@ -890,7 +890,7 @@
     "fixture_generation_ms": "Wall time to write the deterministic fixture files from the in-script generator (no child process).",
     "index_build_ms": "Wall time spawning the xref index subprocess through process exit; includes process startup and one-time index build, excludes fixture generation.",
     "server_startup_ms": "Wall time from spawning xref serve to the first HTTP 200 /api/v1/health with ready=true; includes process startup and snapshot opening/readiness checks.",
-    "mcp_startup_ms": "Wall time from spawning xref mcp through receiving the initialize response; includes process startup and JSON-RPC initialize handshake.",
+    "mcp_startup_ms": "Wall time from immediately before spawning xref mcp through receiving the initialize response; includes process spawn, stdout/stderr reader setup and the JSON-RPC initialize round-trip.",
     "mcp_discovery_ms": "Wall time from sending notifications/initialized through receiving the tools/list response.",
     "per_tool_roundtrip_ms": "Wall time from writing one JSON-RPC tools/call request line to receiving its matching response line on the already-started warm server/MCP session; excludes startup, preflight, validation, direct HTTP parity calls and Python parsing overhead outside that window.",
     "workflow_ms": "For one repeat, sum of the openxref_file round-trip, openxref_xref round-trip and every openxref_refs page round-trip; excludes validation/direct HTTP checks; raw per-repeat samples and median/min/max distributions are reported.",
@@ -906,5 +906,5 @@
     "Direct HTTP parity checks and independent validation run outside the measured tool round-trip timings; validation_http_ms is reported separately.",
     "No automatic retries are performed for tool calls or validation failures; errors/timeouts/page limits exit non-zero with ok=false."
   ],
-  "total_script_wall_ms": 3371.283
+  "total_script_wall_ms": 3351.833
 }

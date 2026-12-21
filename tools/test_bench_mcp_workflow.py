@@ -3,15 +3,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 path = Path(__file__).with_name("bench-mcp-workflow.py")
 spec = importlib.util.spec_from_file_location("bench_mcp_workflow", path)
@@ -112,6 +116,149 @@ class ValidatorNegativeControlTest(unittest.TestCase):
         extra = copy.deepcopy(expected) + [copy.deepcopy(expected[0])]
         with self.assertRaises(module.WorkflowError):
             module.validate_refs_sequence(expected, extra)
+
+
+class ServerFailureRegressionTest(unittest.TestCase):
+    """GPT review negative controls: failure paths must be typed, bounded and leak-free."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.log_dir = Path(self.temp.name) / "logs"
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.real_popen = subprocess.Popen
+        self.procs: list[subprocess.Popen] = []
+        self.handles: list[tuple[object, object]] = []
+
+    def tearDown(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.temp.cleanup()
+
+    def fake_popen(self, args, **kwargs):
+        # Spawn a real long-lived Python child so cleanup can be observed as
+        # a real PID exiting, without needing a fake xref executable.
+        del args
+        self.handles.append((kwargs.get("stdout"), kwargs.get("stderr")))
+        proc = self.real_popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.procs.append(proc)
+        return proc
+
+    def assert_child_cleaned(self):
+        self.assertEqual(len(self.procs), 1, "Server constructor should have spawned one fake child")
+        proc = self.procs[0]
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        self.assertIsNotNone(
+            proc.poll(), f"serve child PID {proc.pid} still alive after constructor failure"
+        )
+        for stdout_handle, stderr_handle in self.handles:
+            self.assertTrue(stdout_handle.closed, "server stdout log handle leaked")
+            self.assertTrue(stderr_handle.closed, "server stderr log handle leaked")
+
+    def test_never_ready_times_out_with_remaining_budget_and_cleans_child(self):
+        timeouts_seen: list[float] = []
+        calls = 0
+
+        def fake_http(url, timeout_arg):
+            nonlocal calls
+            del url
+            calls += 1
+            timeouts_seen.append(timeout_arg)
+            return 503, {"ready": False, "status": "starting"}
+
+        started = time.monotonic()
+        with mock.patch.object(module.subprocess, "Popen", side_effect=self.fake_popen), mock.patch.object(
+            module, "http_get_json", side_effect=fake_http
+        ):
+            with self.assertRaises(module.WorkflowError) as ctx:
+                module.Server(
+                    Path("fake-xref"), Path("index"), Path("root"), 0.18, self.log_dir, "never-ready"
+                )
+        elapsed = time.monotonic() - started
+        self.assertEqual(ctx.exception.code, "timeout")
+        self.assertGreaterEqual(calls, 1, "must actually probe before timing out")
+        self.assertLess(calls, 100, "must not busy-loop or run far past deadline")
+        self.assertTrue(all(0 < value <= 0.18 + 0.001 for value in timeouts_seen))
+        self.assertGreaterEqual(elapsed, 0.12)
+        self.assertLess(elapsed, 2.0)
+        self.assert_child_cleaned()
+
+    def test_ready_after_deadline_is_timeout_not_success_and_cleans_child(self):
+        def fake_http(url, timeout_arg):
+            del url, timeout_arg
+            time.sleep(0.25)  # return ready only after the 0.15s server deadline
+            return 200, {"ready": True, "snapshot_id": "late"}
+
+        with mock.patch.object(module.subprocess, "Popen", side_effect=self.fake_popen), mock.patch.object(
+            module, "http_get_json", side_effect=fake_http
+        ):
+            with self.assertRaises(module.WorkflowError) as ctx:
+                module.Server(
+                    Path("fake-xref"), Path("index"), Path("root"), 0.15, self.log_dir, "late-ready"
+                )
+        self.assertEqual(ctx.exception.code, "timeout")
+        self.assertIn("deadline", ctx.exception.message)
+        self.assert_child_cleaned()
+
+    def test_non_object_health_json_is_typed_error_and_cleans_child(self):
+        def fake_http(url, timeout_arg):
+            del url, timeout_arg
+            return 200, []  # old code raised bare AttributeError on body.get
+
+        with mock.patch.object(module.subprocess, "Popen", side_effect=self.fake_popen), mock.patch.object(
+            module, "http_get_json", side_effect=fake_http
+        ):
+            with self.assertRaises(module.WorkflowError) as ctx:
+                module.Server(
+                    Path("fake-xref"), Path("index"), Path("root"), 1.0, self.log_dir, "bad-health"
+                )
+        self.assertIsInstance(ctx.exception, module.WorkflowError)
+        self.assertEqual(ctx.exception.code, "health_invalid")
+        self.assertIn("JSON object", ctx.exception.message)
+        self.assert_child_cleaned()
+
+    def test_invalid_numeric_arguments_return_strict_json(self):
+        def reject_constant(value):
+            raise ValueError(f"non-finite JSON constant: {value}")
+
+        cases = [
+            ["--timeout", "nan"],
+            ["--timeout", "inf"],
+            ["--timeout", "-inf"],
+            ["--timeout", "1e309"],
+            ["--timeout", "0"],
+            ["--timeout", "-1"],
+            ["--repeats", "0"],
+            ["--repeats", "nan"],
+            ["--page-limit", "-2"],
+            ["--max-pages", "nan"],
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    rc = module.main(case)
+                self.assertEqual(rc, 1)
+                text = output.getvalue()
+                self.assertNotIn("NaN", text)
+                self.assertNotIn("Infinity", text)
+                report = json.loads(text, parse_constant=reject_constant)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["error"]["code"], "invalid_argument")
 
 
 @unittest.skipUnless(os.environ.get("XREF_BIN"), "set XREF_BIN for end-to-end smoke")
