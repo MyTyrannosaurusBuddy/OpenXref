@@ -12,8 +12,9 @@
 //!   `cat-file`, `ls-tree`, strictly shaped `diff --no-ext-diff --no-textconv
 //!   --no-color --no-renames --src-prefix=a/ --dst-prefix=b/ -U3
 //!   --diff-algorithm=myers <old> <new> -- <path>`, strictly shaped
-//!   `blame --line-porcelain -L ... <commit> -- <path>`, plus strictly shaped
-//!   read-only `config --get`/`--get-regexp` patterns) with optional locks
+//!   `blame --line-porcelain -L ... <commit> -- <path>`, strictly shaped
+//!   `var GIT_ATTR_GLOBAL`, plus strictly shaped read-only
+//!   `config --get`/`--get-regexp` patterns) with optional locks
 //!   disabled, literal pathspecs, lazy fetch disabled (`GIT_NO_LAZY_FETCH=1`),
 //!   no fetch/checkout, and no writes to the worktree, index, refs or
 //!   objects; effective `blame.*` configuration is detected read-only and
@@ -102,6 +103,7 @@ const ALLOWED_READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "diff-tree",
     "diff",
     "blame",
+    "var",
     "config",
 ];
 const MAX_BLAME_STDERR_BYTES: usize = 64 * 1024;
@@ -630,6 +632,12 @@ fn validate_read_only_git_args(args: &[String]) -> Result<(), String> {
                 "git diff is allowed only as --no-ext-diff --no-textconv --no-color --no-renames --src-prefix=a/ --dst-prefix=b/ -U3 --diff-algorithm=myers <full-old-commit> <full-new-commit> -- <normalized-path>"
                     .to_string(),
             );
+        }
+    }
+    if subcommand == "var" {
+        let allowed = matches!(args, [_, name] if name == "GIT_ATTR_GLOBAL");
+        if !allowed {
+            return Err("git var is allowed only as var GIT_ATTR_GLOBAL".to_string());
         }
     }
     if subcommand == "config" {
@@ -2433,40 +2441,6 @@ fn ensure_no_diff_configuration(repo_root: &Path, timeout_ms: u64) -> Result<(),
     Ok(())
 }
 
-fn default_user_attributes_file() -> Option<(PathBuf, &'static str)> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        let xdg_path = PathBuf::from(&xdg);
-        if xdg_path.is_absolute() {
-            return Some((
-                xdg_path.join("git").join("attributes"),
-                "$XDG_CONFIG_HOME/git/attributes",
-            ));
-        }
-    }
-    let mut home = std::env::var_os("HOME").filter(|value| !value.is_empty());
-    if home.is_none() && cfg!(windows) {
-        if let (Some(drive), Some(path)) = (
-            std::env::var_os("HOMEDRIVE").filter(|value| !value.is_empty()),
-            std::env::var_os("HOMEPATH").filter(|value| !value.is_empty()),
-        ) {
-            let mut combined = PathBuf::from(drive);
-            combined.push(path);
-            home = Some(combined.into_os_string());
-        } else {
-            home = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty());
-        }
-    }
-    home.map(|home| {
-        (
-            PathBuf::from(home)
-                .join(".config")
-                .join("git")
-                .join("attributes"),
-            "$HOME/.config/git/attributes",
-        )
-    })
-}
-
 fn check_attributes_file_override(
     full_path: &Path,
     key: &'static str,
@@ -2543,9 +2517,68 @@ fn ensure_no_diff_attributes_override(repo_root: &Path, timeout_ms: u64) -> Resu
         repo_root.join(path)
     };
     check_attributes_file_override(&full_path, "$GIT_DIR/info/attributes", operation)?;
-    if let Some((default_path, key)) = default_user_attributes_file() {
-        check_attributes_file_override(&default_path, key, operation)?;
+
+    // Ask Git itself for the effective global (user) attributes path instead
+    // of reimplementing XDG/HOME precedence. `git var` runs under the same
+    // `-C repo_root` wrapper as other commands, so a relative answer is
+    // relative to repo_root; relative XDG_CONFIG_HOME/HOME therefore resolve
+    // to the same file Git's diff child reads. Failure/empty/malformed output
+    // is fail-closed typed, never guessed.
+    let attr_global_operation = "var GIT_ATTR_GLOBAL";
+    let attr_global = run_git_bounded(
+        repo_root,
+        attr_global_operation,
+        &["var".to_string(), "GIT_ATTR_GLOBAL".to_string()],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+        timeout_ms,
+    )?;
+    if attr_global.timed_out || attr_global.stdout_truncated {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: attr_global_operation,
+            message: if attr_global.timed_out {
+                format!("git var GIT_ATTR_GLOBAL timed out after {timeout_ms} ms")
+            } else {
+                "git var GIT_ATTR_GLOBAL output exceeded bound".to_string()
+            },
+        }));
     }
+    if !attr_global.success {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: attr_global_operation,
+            message: if attr_global.stderr.is_empty() {
+                "git var GIT_ATTR_GLOBAL failed; cannot determine global attributes path"
+                    .to_string()
+            } else {
+                format!(
+                    "cannot determine global attributes path: {}",
+                    attr_global.stderr
+                )
+            },
+        }));
+    }
+    let raw_global_path = std::str::from_utf8(&attr_global.stdout).map_err(|_| {
+        DiffError::History(HistoryError::GitCommand {
+            operation: attr_global_operation,
+            message: "git var GIT_ATTR_GLOBAL output is not valid UTF-8".to_string(),
+        })
+    })?;
+    let raw_global_path = raw_global_path.trim();
+    if raw_global_path.is_empty()
+        || raw_global_path.contains('\n')
+        || raw_global_path.contains('\r')
+    {
+        return Err(DiffError::History(HistoryError::GitCommand {
+            operation: attr_global_operation,
+            message: format!("unexpected git var GIT_ATTR_GLOBAL output: {raw_global_path:?}"),
+        }));
+    }
+    let global_path = PathBuf::from(raw_global_path);
+    let full_global_path = if global_path.is_absolute() {
+        global_path
+    } else {
+        repo_root.join(global_path)
+    };
+    check_attributes_file_override(&full_global_path, "GIT_ATTR_GLOBAL", attr_global_operation)?;
     Ok(())
 }
 
@@ -3458,6 +3491,7 @@ mod tests {
                 PROMISOR_CONFIG_PATTERN,
             ],
             vec!["config", "--type=bool", "--get", "core.autocrlf"],
+            vec!["var", "GIT_ATTR_GLOBAL"],
             vec!["rev-parse", "--show-toplevel"],
             vec!["ls-tree", "-z", "HEAD", "--", "a.c"],
             allowed_diff.clone(),
@@ -3497,6 +3531,10 @@ mod tests {
                 "--get-regexp",
                 PROMISOR_CONFIG_PATTERN,
             ],
+            vec!["var", "GIT_EDITOR"],
+            vec!["var", "-l"],
+            vec!["var", "GIT_ATTR_GLOBAL", "extra"],
+            vec!["var"],
             vec!["fetch"],
             vec!["status"],
             vec!["checkout"],

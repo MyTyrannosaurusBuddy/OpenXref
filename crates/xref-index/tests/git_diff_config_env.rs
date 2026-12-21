@@ -79,6 +79,53 @@ impl Drop for EnvGuard {
     }
 }
 
+fn direct_git_diff(
+    repo: &Path,
+    old_commit: &str,
+    new_commit: &str,
+    path: &str,
+    env_overrides: &[(&str, Option<&OsStr>)],
+) -> std::process::Output {
+    let mut command = Command::new("git");
+    command
+        .current_dir(repo)
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_DIFF_OPTS")
+        .env("GIT_ATTR_SOURCE", new_commit)
+        .env("GIT_ATTR_NOSYSTEM", "1");
+    for (key, value) in env_overrides {
+        match value {
+            Some(value) => {
+                command.env(key, value);
+            }
+            None => {
+                command.env_remove(key);
+            }
+        }
+    }
+    command
+        .args([
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U3",
+            "--diff-algorithm=myers",
+            old_commit,
+            new_commit,
+            "--",
+            path,
+        ])
+        .output()
+        .unwrap()
+}
+
 fn assert_unsupported_configuration(result: Result<FileDiff, DiffError>, expected_key: &str) {
     match result {
         Err(DiffError::UnsupportedConfiguration { key, reason }) => {
@@ -375,7 +422,7 @@ fn effective_diff_config_is_rejected_while_textconv_and_external_env_are_overrid
             path,
             FileDiffOptions::default(),
         );
-        assert_unsupported_configuration(result, "XDG_CONFIG_HOME/git/attributes");
+        assert_unsupported_configuration(result, "GIT_ATTR_GLOBAL");
     }
     let after_xdg_restore = pinned_file_diff(
         &repo,
@@ -435,7 +482,7 @@ fn effective_diff_config_is_rejected_while_textconv_and_external_env_are_overrid
             path,
             FileDiffOptions::default(),
         );
-        assert_unsupported_configuration(result, "HOME/.config/git/attributes");
+        assert_unsupported_configuration(result, "GIT_ATTR_GLOBAL");
     }
     let after_home_restore = pinned_file_diff(
         &repo,
@@ -446,6 +493,92 @@ fn effective_diff_config_is_rejected_while_textconv_and_external_env_are_overrid
     )
     .unwrap();
     assert_eq!(after_home_restore, baseline);
+
+    // Relative XDG_CONFIG_HOME / HOME must be resolved exactly as Git does
+    // (relative to repo_root for the `-C repo_root` child), not relative to the
+    // caller process CWD; both paths here are siblings of repo, addressed as
+    // `../app-config-rel` and `../home-rel`.
+    let rel_xdg_root = tmp.path().join("app-config-rel");
+    fs::create_dir_all(rel_xdg_root.join("git")).unwrap();
+    fs::write(rel_xdg_root.join("git").join("attributes"), "*.c -diff\n").unwrap();
+    let direct_rel_xdg = direct_git_diff(
+        &repo,
+        &commit_a,
+        &commit_b,
+        path,
+        &[("XDG_CONFIG_HOME", Some(OsStr::new("../app-config-rel")))],
+    );
+    assert!(
+        direct_rel_xdg.status.success()
+            && String::from_utf8_lossy(&direct_rel_xdg.stdout).contains("Binary files"),
+        "relative XDG_CONFIG_HOME attributes should flip direct git diff to binary: {}",
+        String::from_utf8_lossy(&direct_rel_xdg.stdout)
+    );
+    {
+        let _rel_xdg_guard = EnvGuard::set("XDG_CONFIG_HOME", "../app-config-rel");
+        let result = pinned_file_diff(
+            &repo,
+            &commit_a,
+            &commit_b,
+            path,
+            FileDiffOptions::default(),
+        );
+        assert_unsupported_configuration(result, "GIT_ATTR_GLOBAL");
+    }
+    let after_rel_xdg_restore = pinned_file_diff(
+        &repo,
+        &commit_a,
+        &commit_b,
+        path,
+        FileDiffOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(after_rel_xdg_restore, baseline);
+
+    let rel_home_root = tmp.path().join("home-rel");
+    fs::create_dir_all(rel_home_root.join(".config").join("git")).unwrap();
+    fs::write(
+        rel_home_root.join(".config").join("git").join("attributes"),
+        "*.c -diff\n",
+    )
+    .unwrap();
+    let direct_rel_home = direct_git_diff(
+        &repo,
+        &commit_a,
+        &commit_b,
+        path,
+        &[
+            ("XDG_CONFIG_HOME", None),
+            ("HOME", Some(OsStr::new("../home-rel"))),
+        ],
+    );
+    assert!(
+        direct_rel_home.status.success()
+            && String::from_utf8_lossy(&direct_rel_home.stdout).contains("Binary files"),
+        "relative HOME attributes should flip direct git diff to binary: {}",
+        String::from_utf8_lossy(&direct_rel_home.stdout)
+    );
+    {
+        let _xdg_removed = EnvGuard::remove("XDG_CONFIG_HOME");
+        let _rel_home_guard = EnvGuard::set("HOME", "../home-rel");
+        let result = pinned_file_diff(
+            &repo,
+            &commit_a,
+            &commit_b,
+            path,
+            FileDiffOptions::default(),
+        );
+        assert_unsupported_configuration(result, "GIT_ATTR_GLOBAL");
+    }
+    let after_rel_home_restore = pinned_file_diff(
+        &repo,
+        &commit_a,
+        &commit_b,
+        path,
+        FileDiffOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(after_rel_home_restore, baseline);
 
     // core.bigFileThreshold changes Git's binary classification by itself.
     git(&repo, &["config", "core.bigFileThreshold", "1"]);

@@ -41,8 +41,9 @@ let history = recent_file_history(
 ## 只读与参数安全
 
 adapter 只调用 Git plumbing：`rev-parse --show-toplevel`、
-`rev-parse --is-shallow-repository`、`cat-file -t/commit`、`ls-tree -z`、
-`rev-list`、`diff-tree`，以及严格受限的只读 `config` 查询（仅允许
+`rev-parse --is-shallow-repository`、`rev-parse --git-path`、`cat-file -t/blob/commit`、
+`ls-tree -z`、`rev-list`、`diff-tree`、严格形状的 `var GIT_ATTR_GLOBAL`（仅 diff
+路径用于解析全局 attributes 路径）以及严格受限的只读 `config` 查询（仅允许
 `--get`/`--get-all` 白名单 key（`extensions.partialClone`、
 `core.autocrlf`、`core.eol`、`core.attributesFile`、`core.bigFileThreshold`、
 `remote.<name>.promisor`）、
