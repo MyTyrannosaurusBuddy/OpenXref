@@ -822,6 +822,7 @@ interface FileHistoryPageSession {
   detail: number
   nextToken: string | null
   inFlight: boolean
+  restarting: boolean
   failed: boolean
   entries: FileHistoryEntry[]
   pagesLoaded: number
@@ -2788,10 +2789,53 @@ function historyPageErrorDetails(error: unknown): {
   }
 }
 
+function focusHistoryPanelFallback(session: FileHistoryPageSession) {
+  const status = session.statusEl
+  if (status?.isConnected) {
+    status.tabIndex = -1
+    status.focus({ preventScroll: true })
+    return
+  }
+  if (session.panel.isConnected) {
+    session.panel.tabIndex = -1
+    session.panel.focus({ preventScroll: true })
+  }
+}
+
+function ensurePagedHistoryErrorShell(session: FileHistoryPageSession) {
+  if (
+    session.body?.isConnected &&
+    session.statusEl &&
+    session.listEl &&
+    session.controlsEl
+  ) {
+    return
+  }
+  const body = el('div', 'file-history-body')
+  body.dataset.snapshotId = session.snapshot
+  body.dataset.path = session.path
+  body.dataset.error = 'true'
+  body.appendChild(el('div', 'file-history-path', session.path))
+  const status = el('div', 'file-history-status')
+  const list = el('div', 'file-history-entries')
+  const controls = el('div', 'file-history-controls')
+  body.appendChild(status)
+  body.appendChild(list)
+  body.appendChild(controls)
+  if (session.body?.isConnected) session.body.replaceWith(body)
+  else session.panel.appendChild(body)
+  session.body = body
+  session.rangeEl = null
+  session.statusEl = status
+  session.listEl = list
+  session.controlsEl = controls
+}
+
 function buildPagedHistoryBody(
   panel: HTMLElement,
   res: FileHistoryPageResponse,
   session: FileHistoryPageSession,
+  replaceExisting = false,
 ) {
   const body = el('div', 'file-history-body')
   const range = el('div', 'file-history-range', '')
@@ -2817,7 +2861,11 @@ function buildPagedHistoryBody(
   )
   body.appendChild(list)
   body.appendChild(controls)
-  panel.appendChild(body)
+  if (replaceExisting && session.body?.isConnected) {
+    session.body.replaceWith(body)
+  } else {
+    panel.appendChild(body)
+  }
   session.body = body
   session.rangeEl = range
   session.statusEl = status
@@ -2912,6 +2960,9 @@ function updatePagedHistoryView(
 ) {
   const body = session.body
   if (!body || !session.rangeEl || !session.statusEl || !session.controlsEl) return
+  const focusWasOnMore =
+    document.activeElement instanceof HTMLElement &&
+    document.activeElement.classList.contains('file-history-more')
   body.dataset.snapshotId = res.snapshot_id
   body.dataset.path = res.path
   body.dataset.recordedCommit = res.recorded_commit
@@ -2967,8 +3018,10 @@ function updatePagedHistoryView(
   }
 
   session.controlsEl.replaceChildren()
+  let newMore: HTMLButtonElement | null = null
   if (
     !session.failed &&
+    !session.restarting &&
     res.has_next === true &&
     typeof res.next_page_token === 'string' &&
     res.next_page_token.length > 0
@@ -2976,13 +3029,19 @@ function updatePagedHistoryView(
     const more = el(
       'button',
       'file-link file-history-more',
-      session.inFlight ? 'Loading more…' : 'Load more',
+      'Load more',
     )
     more.type = 'button'
-    more.disabled = session.inFlight
     more.setAttribute('aria-label', 'Load more file history entries')
+    more.setAttribute('aria-disabled', 'false')
+    more.setAttribute('aria-busy', 'false')
     more.onclick = () => void loadMoreFileHistory(session)
     session.controlsEl.appendChild(more)
+    newMore = more
+  }
+  if (focusWasOnMore) {
+    if (newMore) newMore.focus({ preventScroll: true })
+    else focusHistoryPanelFallback(session)
   }
 }
 
@@ -2991,9 +3050,17 @@ function renderPagedHistoryError(
   error: unknown,
 ) {
   const details = historyPageErrorDetails(error)
+  const active = document.activeElement
+  const focusWasOperational =
+    active instanceof HTMLElement &&
+    session.panel.contains(active) &&
+    ((session.controlsEl?.contains(active) ?? false) ||
+      (session.statusEl?.contains(active) ?? false))
   session.failed = true
   session.nextToken = null
   session.inFlight = false
+  session.restarting = false
+  ensurePagedHistoryErrorShell(session)
   const box = el(
     'div',
     'file-history-error file-history-page-error',
@@ -3007,34 +3074,93 @@ function renderPagedHistoryError(
   restart.setAttribute('aria-label', 'Restart file history from the first page')
   restart.onclick = () => {
     if (!isFileHistoryPageSessionCurrent(session)) return
-    void openFileHistory(true)
+    void restartPagedFileHistory(session)
   }
-  if (session.statusEl && session.controlsEl) {
-    session.statusEl.replaceChildren(box)
-    session.controlsEl.replaceChildren(restart)
-    if (session.body) {
-      session.body.dataset.errorCode = details.code
-      session.body.dataset.error = 'true'
+  session.statusEl!.replaceChildren(box)
+  session.controlsEl!.replaceChildren(restart)
+  if (session.body) {
+    session.body.dataset.errorCode = details.code
+    session.body.dataset.error = 'true'
+    delete session.body.dataset.restarting
+  }
+  if (focusWasOperational && isFileHistoryPageSessionCurrent(session)) {
+    restart.focus({ preventScroll: true })
+  }
+}
+
+async function restartPagedFileHistory(session: FileHistoryPageSession) {
+  if (!isFileHistoryPageSessionCurrent(session) || session.restarting) return
+  if (!canUseFileHistoryPages(session.path, session.snapshot)) return
+  ensurePagedHistoryErrorShell(session)
+  const active = document.activeElement
+  const focusWasOperational =
+    active instanceof HTMLElement &&
+    session.panel.contains(active) &&
+    ((session.controlsEl?.contains(active) ?? false) ||
+      (session.statusEl?.contains(active) ?? false))
+  // A fresh in-panel session identity invalidates any old continuation/error
+  // while the still-readable old entries stay on screen.
+  const identity = ++fileHistoryPageToken
+  session.identity = identity
+  session.restarting = true
+  session.failed = false
+  session.nextToken = null
+  session.inFlight = false
+  if (session.body) {
+    session.body.dataset.restarting = 'true'
+    delete session.body.dataset.error
+    delete session.body.dataset.errorCode
+  }
+  session.statusEl!.replaceChildren(
+    el(
+      'div',
+      'loading file-history-restart-loading',
+      'Reloading history from the first page…',
+    ),
+  )
+  session.controlsEl!.replaceChildren()
+  if (focusWasOperational) focusHistoryPanelFallback(session)
+  try {
+    const res = await api<FileHistoryPageResponse>(
+      `/api/v1/file/history/pages?snapshot_id=${qs(session.snapshot)}&path=${qs(session.path)}`,
+      { requireSnapshot: false, path: session.path },
+    )
+    if (!isFileHistoryPageSessionCurrent(session) || session.identity !== identity) {
+      return
     }
-    return
+    validateFileHistoryPageResponse(res, session.path, session.snapshot)
+    const activeNow = document.activeElement
+    const keepFocus =
+      activeNow instanceof HTMLElement &&
+      session.panel.contains(activeNow) &&
+      ((session.controlsEl?.contains(activeNow) ?? false) ||
+        (session.statusEl?.contains(activeNow) ?? false))
+    session.restarting = false
+    session.failed = false
+    session.inFlight = false
+    session.pagesLoaded = 1
+    session.entries = [...res.entries]
+    session.nextToken = res.has_next === true ? res.next_page_token : null
+    buildPagedHistoryBody(session.panel, res, session, true)
+    appendPagedHistoryEntries(session, res.entries)
+    updatePagedHistoryView(session, res)
+    if (keepFocus) {
+      const more =
+        session.controlsEl?.querySelector<HTMLButtonElement>('.file-history-more')
+      if (more) more.focus({ preventScroll: true })
+      else focusHistoryPanelFallback(session)
+    }
+  } catch (e) {
+    if (!isFileHistoryPageSessionCurrent(session) || session.identity !== identity) {
+      return
+    }
+    renderPagedHistoryError(session, e)
   }
-  const body = el('div', 'file-history-body')
-  body.dataset.snapshotId = session.snapshot
-  body.dataset.path = session.path
-  body.dataset.errorCode = details.code
-  body.dataset.error = 'true'
-  body.appendChild(el('div', 'file-history-path', session.path))
-  body.appendChild(box)
-  const controls = el('div', 'file-history-controls')
-  controls.appendChild(restart)
-  body.appendChild(controls)
-  session.body = body
-  session.panel.appendChild(body)
 }
 
 async function loadMoreFileHistory(session: FileHistoryPageSession) {
   if (!isFileHistoryPageSessionCurrent(session)) return
-  if (session.inFlight || session.failed) return
+  if (session.inFlight || session.failed || session.restarting) return
   const token = session.nextToken
   if (typeof token !== 'string' || token.length === 0) return
   if (!canUseFileHistoryPages(session.path, session.snapshot)) return
@@ -3043,7 +3169,10 @@ async function loadMoreFileHistory(session: FileHistoryPageSession) {
   const button =
     session.controlsEl?.querySelector<HTMLButtonElement>('.file-history-more')
   if (button) {
-    button.disabled = true
+    // Keep the button focusable; inFlight + aria-disabled reject duplicates
+    // without dropping keyboard focus to <body>.
+    button.setAttribute('aria-disabled', 'true')
+    button.setAttribute('aria-busy', 'true')
     button.textContent = 'Loading more…'
   }
   try {
@@ -3097,6 +3226,7 @@ async function openPagedFileHistory(
     detail,
     nextToken: null,
     inFlight: true,
+    restarting: false,
     failed: false,
     entries: [],
     pagesLoaded: 0,
@@ -3133,14 +3263,13 @@ async function openPagedFileHistory(
   }
 }
 
-async function openFileHistory(force = false) {
+async function openFileHistory() {
   const path = currentPath
   const snapshot = snapshotId
   if (!path || !snapshot) return
   const epoch = viewEpoch
   const detail = detailEpoch
   if (
-    !force &&
     fileHistoryPanel &&
     fileHistoryPanel.path === path &&
     fileHistoryPanel.snapshot === snapshot &&

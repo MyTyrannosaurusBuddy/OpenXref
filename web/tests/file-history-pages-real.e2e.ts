@@ -341,9 +341,21 @@ test.describe.serial('real-server paged file history', () => {
     rows = await rowSnapshot(page)
     expect(rowDataToEntries(rows)).toEqual(httpBaseline.entries)
 
-    await page.locator('.file-history-more').click()
+    await page.locator('.file-history-more').focus()
+    await page.keyboard.press('Enter')
     await expect(page.locator('.file-history-more')).toHaveCount(0)
     await expect(page.locator('.file-history-entry')).toHaveCount(40)
+    const terminalFocus = await page.evaluate(() => {
+      const active = document.activeElement as HTMLElement | null
+      return {
+        isBody: active === document.body,
+        inPanel: active?.closest('.file-history-panel') != null,
+        className: active?.className ?? '',
+      }
+    })
+    expect(terminalFocus.isBody).toBe(false)
+    expect(terminalFocus.inPanel).toBe(true)
+    expect(terminalFocus.className).toContain('file-history-status')
     expect(pagesRequests).toHaveLength(3)
     expect(tokenRequests()).toHaveLength(2)
     expect([...tokenRequests()[1].searchParams.keys()].sort()).toEqual(['page_token'])
@@ -478,6 +490,10 @@ test.describe.serial('real-server paged file history', () => {
     await expect(page.locator('#filebar')).toContainText('other file.c')
     await expect(page.locator('.cm-content')).toContainText('int other = 0;')
     const otherUrl = page.url()
+    // Switching file discards the old list immediately; preservation only
+    // applies to same-file same-pin in-panel restart failures.
+    await expect(page.locator('.file-history-panel')).toHaveCount(0)
+    await expect(page.locator('.file-history-entry')).toHaveCount(0)
     release?.()
     await page.waitForTimeout(150)
     await expect(page.locator('.file-history-panel')).toHaveCount(0)
@@ -571,6 +587,34 @@ test.describe.serial('real-server paged file history', () => {
     expect(continuationRequests).toBe(1)
     await page.waitForTimeout(100)
     expect(continuationRequests).toBe(1)
+
+    // First Restart fails at HTTP layer: the old 20 entries must remain
+    // readable with the restart error and another Restart button, never a
+    // blank list.
+    let failRestart = true
+    await page.route('**/api/v1/file/history/pages**', async (route) => {
+      const url = new URL(route.request().url())
+      if (failRestart && !url.searchParams.has('page_token')) {
+        failRestart = false
+        await route.fulfill({
+          status: 500,
+          json: { error: 'restart failed transiently', code: 'internal' },
+        })
+        return
+      }
+      await route.continue()
+    })
+    await page.locator('.file-history-restart').click()
+    await expect(page.locator('.file-history-page-error')).toHaveAttribute(
+      'data-error-code',
+      'internal',
+    )
+    await expect(page.locator('.file-history-page-error')).toContainText(
+      'History request failed',
+    )
+    await expect(page.locator('.file-history-entry')).toHaveCount(20)
+    await expect(page.locator('.file-history-restart')).toBeVisible()
+    await page.unroute('**/api/v1/file/history/pages**')
 
     await page.locator('.file-history-restart').click()
     await expect(page.locator('.file-history-page-error')).toHaveCount(0)

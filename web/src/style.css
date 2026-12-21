@@ -320,7 +320,7 @@ header {
   border-radius: 4px;
 }
 
-.file-history-more:disabled {
+.file-history-more[aria-disabled='true'] {
   cursor: default;
   opacity: 0.65;
 }

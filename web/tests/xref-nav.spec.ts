@@ -5384,6 +5384,360 @@ test('file history pages map typed errors, never auto-retry, and restart replace
   }
 })
 
+test('file history pages restart failure keeps old entries and only success replaces atomically', async ({
+  page,
+}) => {
+  const oldEntries = Array.from({ length: 20 }, (_, index) =>
+    historyPageEntry(
+      `${(index + 1).toString(16).padStart(40, '0')}`,
+      `OLD ENTRY ${index + 1}`,
+    ),
+  )
+  const newEntries = Array.from({ length: 20 }, (_, index) =>
+    historyPageEntry(
+      `${(index + 101).toString(16).padStart(40, '0')}`,
+      `NEW ENTRY ${index + 1}`,
+    ),
+  )
+  let initialCount = 0
+  let holdNextRestart = false
+  let releaseRestart!: () => void
+  let restartGate = Promise.resolve()
+  let markRestartStarted: (() => void) | null = null
+  let restartStarted = Promise.resolve()
+  const initialRequests: URL[] = []
+  const continuationRequests: URL[] = []
+  await installMocks(page, {
+    fileHistoryPagesCapability: true,
+    fileHistoryPagesGate: (url) => {
+      if (holdNextRestart && !url.searchParams.has('page_token')) {
+        holdNextRestart = false
+        markRestartStarted?.()
+        return restartGate
+      }
+      return Promise.resolve()
+    },
+    fileHistoryPages: (url) => {
+      if (url.searchParams.has('page_token')) {
+        continuationRequests.push(url)
+        return {
+          status: 409,
+          json: { error: 'position conflict', code: 'file_history_page_conflict' },
+        }
+      }
+      initialRequests.push(url)
+      initialCount += 1
+      if (initialCount === 1) {
+        return {
+          json: historyPageResponse({
+            entries: oldEntries,
+            has_next: true,
+            range_exhausted: false,
+            complete: false,
+            next_page_token: 'old-token',
+          }),
+        }
+      }
+      if (initialCount === 2) {
+        return {
+          status: 500,
+          json: { error: 'restart failed transiently', code: 'internal' },
+        }
+      }
+      return {
+        json: historyPageResponse({
+          entries: newEntries,
+          has_next: true,
+          range_exhausted: false,
+          complete: false,
+          next_page_token: 'new-token',
+        }),
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(20)
+  await expect(page.locator('.file-history-entry').first()).toContainText('OLD ENTRY 1')
+  await expect(page.locator('.file-history-entry').last()).toContainText('OLD ENTRY 20')
+
+  // Continuation fails: entries stay readable, error + Restart shown.
+  await page.locator('.file-history-more').click()
+  await expect(page.locator('.file-history-page-error')).toHaveAttribute(
+    'data-error-code',
+    'file_history_page_conflict',
+  )
+  await expect(page.locator('.file-history-entry')).toHaveCount(20)
+  await expect(page.locator('.file-history-restart')).toBeVisible()
+  expect(continuationRequests).toHaveLength(1)
+
+  // First Restart stays in the same panel: while reloading, the old 20 rows
+  // remain; when the fresh first page fails they are STILL preserved with the
+  // new error and Restart remains available.
+  holdNextRestart = true
+  restartGate = new Promise<void>((resolve) => {
+    releaseRestart = resolve
+  })
+  restartStarted = new Promise<void>((resolve) => {
+    markRestartStarted = resolve
+  })
+  await page.locator('.file-history-restart').click()
+  await restartStarted
+  await expect(page.locator('.file-history-restart-loading')).toBeVisible()
+  await expect(page.locator('.file-history-entry')).toHaveCount(20)
+  await expect(page.locator('.file-history-entry').first()).toContainText('OLD ENTRY 1')
+  releaseRestart()
+  await expect(page.locator('.file-history-page-error')).toHaveAttribute(
+    'data-error-code',
+    'internal',
+  )
+  await expect(page.locator('.file-history-page-error')).toContainText('History request failed')
+  await expect(page.locator('.file-history-entry')).toHaveCount(20)
+  await expect(page.locator('.file-history-entry').first()).toContainText('OLD ENTRY 1')
+  await expect(page.locator('.file-history-entry').last()).toContainText('OLD ENTRY 20')
+  await expect(page.locator('.file-history-restart')).toBeVisible()
+  expect(initialRequests).toHaveLength(2)
+
+  // Second Restart succeeds: atomically replaces the list with the fresh
+  // first page (20 new rows, never 40 / never appended to the old session).
+  await page.locator('.file-history-restart').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(20)
+  await expect(page.locator('.file-history-entry').first()).toContainText('NEW ENTRY 1')
+  await expect(page.locator('.file-history-entry').last()).toContainText('NEW ENTRY 20')
+  await expect(page.locator('.file-history-panel')).not.toContainText('OLD ENTRY')
+  await expect(page.locator('.file-history-page-error')).toHaveCount(0)
+  await expect(page.locator('.file-history-restart-loading')).toHaveCount(0)
+  await expect(page.locator('.file-history-body')).toHaveAttribute('data-pages-loaded', '1')
+  await expect(page.locator('.file-history-more')).toBeVisible()
+  expect(initialRequests).toHaveLength(3)
+  for (const url of initialRequests) {
+    expect([...url.searchParams.keys()].sort()).toEqual(['path', 'snapshot_id'])
+    expect(url.searchParams.get('page_token')).toBeNull()
+    expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(url.searchParams.get('path')).toBe('src/systemcalls.c')
+  }
+  expect(continuationRequests).toHaveLength(1)
+})
+
+test('file history pages keyboard Enter keeps focus on pagination and terminal state', async ({
+  page,
+}) => {
+  let release1!: () => void
+  let release2!: () => void
+  const gate1 = new Promise<void>((resolve) => {
+    release1 = resolve
+  })
+  const gate2 = new Promise<void>((resolve) => {
+    release2 = resolve
+  })
+  let started1!: () => void
+  let started2!: () => void
+  const start1 = new Promise<void>((resolve) => {
+    started1 = resolve
+  })
+  const start2 = new Promise<void>((resolve) => {
+    started2 = resolve
+  })
+  const tokenRequests: string[] = []
+  await installMocks(page, {
+    fileHistoryPagesCapability: true,
+    fileHistoryPagesGate: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token) tokenRequests.push(token)
+      if (token === 'tok-1') {
+        started1()
+        return gate1
+      }
+      if (token === 'tok-2') {
+        started2()
+        return gate2
+      }
+      return Promise.resolve()
+    },
+    fileHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token === 'tok-1') {
+        return {
+          json: historyPageResponse({
+            entries: [historyPageEntry('3'.repeat(40), 'KEYBOARD PAGE TWO')],
+            has_next: true,
+            range_exhausted: false,
+            complete: false,
+            next_page_token: 'tok-2',
+          }),
+        }
+      }
+      if (token === 'tok-2') {
+        return {
+          json: historyPageResponse({
+            entries: [historyPageEntry('4'.repeat(40), 'KEYBOARD PAGE THREE')],
+            has_next: false,
+            range_exhausted: true,
+            complete: true,
+            next_page_token: null,
+          }),
+        }
+      }
+      return {
+        json: historyPageResponse({
+          entries: [
+            historyPageEntry('1'.repeat(40), 'KEYBOARD PAGE ONE A'),
+            historyPageEntry('2'.repeat(40), 'KEYBOARD PAGE ONE B'),
+          ],
+          has_next: true,
+          range_exhausted: false,
+          complete: false,
+          next_page_token: 'tok-1',
+        }),
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(2)
+  await page.locator('.file-history-more').focus()
+  await page.keyboard.press('Enter')
+  await start1
+  expect(tokenRequests).toEqual(['tok-1'])
+  await expect(page.locator('.file-history-more')).toHaveAttribute('aria-disabled', 'true')
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'file-history-more',
+      ),
+    ),
+  ).toBe(true)
+  // A second Enter while in-flight is ignored (one request for this page).
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(60)
+  expect(tokenRequests).toEqual(['tok-1'])
+  release1()
+  await expect(page.locator('.file-history-entry')).toHaveCount(3)
+  await expect(page.locator('.file-history-entry').nth(2)).toContainText(
+    'KEYBOARD PAGE TWO',
+  )
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'file-history-more',
+      ),
+    ),
+  ).toBe(true)
+  await expect(page.locator('.file-history-more')).toHaveAttribute('aria-disabled', 'false')
+
+  await page.keyboard.press('Enter')
+  await start2
+  expect(tokenRequests).toEqual(['tok-1', 'tok-2'])
+  release2()
+  await expect(page.locator('.file-history-entry')).toHaveCount(4)
+  await expect(page.locator('.file-history-complete')).toBeVisible()
+  await expect(page.locator('.file-history-more')).toHaveCount(0)
+  const terminalFocus = await page.evaluate(() => {
+    const active = document.activeElement as HTMLElement | null
+    return {
+      isBody: active === document.body,
+      inPanel: active?.closest('.file-history-panel') != null,
+      className: active?.className ?? '',
+    }
+  })
+  expect(terminalFocus.isBody).toBe(false)
+  expect(terminalFocus.inPanel).toBe(true)
+  expect(terminalFocus.className).toContain('file-history-status')
+})
+
+test('history page focus moved elsewhere is not stolen and errors keep focus in panel', async ({
+  page,
+}) => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let started!: () => void
+  const start = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  await installMocks(page, {
+    fileHistoryPagesCapability: true,
+    fileHistoryPagesGate: (url) => {
+      if (url.searchParams.get('page_token') === 'tok-1') {
+        started()
+        return gate
+      }
+      return Promise.resolve()
+    },
+    fileHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token === 'tok-1') {
+        return {
+          json: historyPageResponse({
+            entries: [historyPageEntry('3'.repeat(40), 'MOVED FOCUS PAGE TWO')],
+            has_next: true,
+            range_exhausted: false,
+            complete: false,
+            next_page_token: 'tok-2',
+          }),
+        }
+      }
+      if (token === 'tok-2') {
+        return {
+          status: 409,
+          json: { error: 'position conflict', code: 'file_history_page_conflict' },
+        }
+      }
+      return {
+        json: historyPageResponse({
+          entries: [
+            historyPageEntry('1'.repeat(40), 'MOVED FOCUS PAGE ONE A'),
+            historyPageEntry('2'.repeat(40), 'MOVED FOCUS PAGE ONE B'),
+          ],
+          has_next: true,
+          range_exhausted: false,
+          complete: false,
+          next_page_token: 'tok-1',
+        }),
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-entry')).toHaveCount(2)
+  await page.locator('.file-history-more').focus()
+  await page.keyboard.press('Enter')
+  await start
+  await page.locator('.file-history-close').focus()
+  release()
+  await expect(page.locator('.file-history-entry')).toHaveCount(3)
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'file-history-close',
+      ),
+    ),
+  ).toBe(true)
+
+  await page.locator('.file-history-more').focus()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.file-history-page-error')).toHaveAttribute(
+    'data-error-code',
+    'file_history_page_conflict',
+  )
+  await expect(page.locator('.file-history-entry')).toHaveCount(3)
+  const errorFocus = await page.evaluate(() => {
+    const active = document.activeElement as HTMLElement | null
+    return {
+      isBody: active === document.body,
+      inPanel: active?.closest('.file-history-panel') != null,
+      className: active?.className ?? '',
+    }
+  })
+  expect(errorFocus.isBody).toBe(false)
+  expect(errorFocus.inPanel).toBe(true)
+  expect(errorFocus.className).toContain('file-history-restart')
+})
+
 test('delayed history page response is dropped after switching file and Back', async ({
   page,
 }) => {
@@ -5433,7 +5787,7 @@ test('delayed history page response is dropped after switching file and Back', a
   await page.locator('.file-history-open').click()
   await expect(page.locator('.file-history-entry')).toHaveCount(1)
   await page.locator('.file-history-more').click()
-  await expect(page.locator('.file-history-more')).toBeDisabled()
+  await expect(page.locator('.file-history-more')).toHaveAttribute('aria-disabled', 'true')
   await continuationStarted
 
   // Switch to another file on the same pinned snapshot while the continuation
@@ -5444,6 +5798,10 @@ test('delayed history page response is dropped after switching file and Back', a
   await expect(page.locator('#filebar')).toContainText('two.c')
   await expect(page.locator('.cm-content')).toContainText('void fast')
   const twoUrl = page.url()
+  // Cross-file navigation discards the old list immediately; preserved-list
+  // restart semantics apply only to same-file/same-pin in-panel failures.
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await expect(page.locator('.file-history-entry')).toHaveCount(0)
   release()
   await page.waitForTimeout(120)
   await expect(page.locator('.file-history-panel')).toHaveCount(0)
