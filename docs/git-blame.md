@@ -155,7 +155,12 @@ blame 复用文件历史同一套保护，不重造：
 - 不调用 `fetch`/`checkout`/任何写命令；blame 始终以 `<recorded_commit> -- <path>`
   从对象库读取，不读工作树、不切换 checkout。stderr 读取同样有界（64 KiB 上限
   并持续 drain 防止阻塞）；超时/超输出预算会终止子进程并回收，pipe reader 等待
-  也有上限（500ms grace），避免后代继承 pipe 时 join 无限阻塞。
+  也有上限（500ms grace），避免后代继承 pipe 时 join 无限阻塞。取舍说明：若被
+  终止的 git 进程有后代进程继承了 stdout/stderr pipe 且长期静默不关闭 pipe，
+  bounded 调用仍会在 grace 后 fail-closed 返回，但对应 reader 线程会 detach
+  直到该后代关闭 pipe/退出（线程与读端 fd 在此期间保留）；正常直接调用的
+  `git blame` 不派生持久后代，不会命中该路径。若调用方通过会派生长驻后代且继承
+  pipe 的包装 git 运行长驻 server，应在包装层关闭/不继承多余 pipe 或自行限制。
 
 ## Porcelain 映射与语义边界
 
