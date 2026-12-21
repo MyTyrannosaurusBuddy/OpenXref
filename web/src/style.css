@@ -189,6 +189,10 @@ header {
   margin-left: 4px;
 }
 
+.file-history-open {
+  margin-left: 10px;
+}
+
 .file-permalink {
   margin-left: 10px;
   text-decoration: none;
@@ -205,6 +209,135 @@ header {
 
 .file-permalink-status.error {
   color: var(--error);
+}
+
+.file-history-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.file-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.file-history-title {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.file-history-close {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  border-radius: 3px;
+  padding: 1px 7px;
+  cursor: pointer;
+}
+
+.file-history-close:hover {
+  background: var(--hover);
+}
+
+.file-history-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.file-history-meta,
+.file-history-subject,
+.file-history-range,
+.file-history-path,
+.file-history-complete,
+.file-history-rename-note,
+.file-history-entry-meta {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.file-history-path {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.file-history-partial {
+  color: #9a6700;
+  background: #fff8c5;
+  border: 1px solid #d4a72c;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.file-history-unavailable,
+.file-history-snapshot-mismatch,
+.file-history-error {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.file-history-unavailable {
+  color: #9a6700;
+  background: #fff8c5;
+  border-color: #d4a72c;
+}
+
+.file-history-snapshot-mismatch,
+.file-history-error {
+  color: var(--error);
+  background: #ffebe9;
+  border-color: #ff8182;
+}
+
+.file-history-empty {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 0;
+}
+
+.file-history-entries {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.file-history-entry {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  min-width: 0;
+}
+
+.file-history-entry-top {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.file-history-commit {
+  color: var(--accent);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.file-history-entry-subject {
+  color: var(--text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .snapshot-unavailable {

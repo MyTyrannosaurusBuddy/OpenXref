@@ -76,6 +76,14 @@ jobs:
         run: npm ci && npm run build
       - name: Build release CLI
         run: cargo build --release --locked -p xref-cli
+      - name: Install Playwright Chromium for real-server UI gate
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Real-server file history Playwright gate
+        working-directory: web
+        env:
+          XREF_BIN: ${{ github.workspace }}/target/release/xref
+        run: npx playwright test -c playwright.real.config.ts
       - name: Verify committed scip-java fixture
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-java/verify-committed.sh

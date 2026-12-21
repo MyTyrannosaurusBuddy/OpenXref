@@ -161,6 +161,13 @@ interface MockOptions {
   refsDelayMs?: number
   /** Current backend snapshot id; read per request so a test can switch it. */
   snapshotId?: () => string
+  /** Optional explicit history response/error per request. */
+  fileHistory?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  fileHistoryDelayMs?: number
+  fileHistoryGate?: Promise<void>
+  fileHistoryCapability?: boolean
 }
 
 type RefsFixture = {
@@ -350,12 +357,61 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       })
       return
     }
+    if (p === '/api/v1/file/history') {
+      const delayMs = options.fileHistoryDelayMs ?? 0
+      await delay(delayMs)
+      if (options.fileHistoryGate) await options.fileHistoryGate
+      const path = url.searchParams.get('path') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? snapshotNow
+      const custom =
+        typeof options.fileHistory === 'function'
+          ? options.fileHistory(url)
+          : options.fileHistory
+      if (custom) {
+        await route.fulfill({ status: custom.status ?? 200, json: custom.json })
+        return
+      }
+      await route.fulfill({
+        json: {
+          snapshot_id: snapshot,
+          recorded_commit: 'commit-recorded-1',
+          path,
+          limit: 20,
+          max_commits_scanned: 256,
+          max_output_bytes: 262144,
+          entries: [
+            {
+              commit: 'commit-recorded-1',
+              parents: [],
+              author_name: 'Fixture Author',
+              author_email: 'fixture@example.test',
+              author_time: 1700000001,
+              committer_time: 1700000002,
+              subject: 'Initial fixture history',
+            },
+          ],
+          commits_scanned: 1,
+          output_bytes: 128,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          renames_followed: false,
+          rename_boundary_note:
+            'file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path',
+          incomplete_reasons: [],
+        },
+      })
+      return
+    }
     if (p === '/api/v1/capabilities') {
       await route.fulfill({
         json: {
           snapshot_id: snapshotNow,
           limits: { tree_page_size_max: 500 },
-          features: { tree_direct_children_pagination: true },
+          features: {
+            tree_direct_children_pagination: true,
+            ...(options.fileHistoryCapability === false ? {} : { file_history: true }),
+          },
         },
       })
       return
@@ -4267,6 +4323,372 @@ test('browser Back and explicit return restore query and usable focus; slow rest
   await expect(page.locator('.hit')).toHaveCount(2)
   await expect(page.locator('#xref-resizer')).toBeFocused()
   await expect(page.locator('#search')).not.toBeFocused()
+})
+
+test('file history is explicit, pinned, and renders exact API entries, range and rename boundary', async ({
+  page,
+}) => {
+  const requests: string[] = []
+  const history = {
+    entries: [
+      {
+        commit: '1111111111111111111111111111111111111111',
+        parents: ['0000000000000000000000000000000000000000'],
+        author_name: 'History Author',
+        author_email: 'history@example.test',
+        author_time: 1700000001,
+        committer_time: 1700000002,
+        subject: 'First historical commit',
+      },
+      {
+        commit: '2222222222222222222222222222222222222222',
+        parents: ['1111111111111111111111111111111111111111'],
+        author_name: 'Second Author',
+        author_email: 'second@example.test',
+        author_time: 1701000001,
+        committer_time: 1701000002,
+        subject: 'Second historical commit',
+      },
+    ],
+  }
+  await installMocks(page, {
+    fileHistory: (url) => {
+      requests.push(url.toString())
+      return {
+        json: {
+          snapshot_id: SNAPSHOT,
+          recorded_commit: '1111111111111111111111111111111111111111',
+          path: 'src/systemcalls.c',
+          limit: 20,
+          max_commits_scanned: 256,
+          max_output_bytes: 262144,
+          entries: history.entries,
+          commits_scanned: 2,
+          output_bytes: 512,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          renames_followed: false,
+          rename_boundary_note:
+            'file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path',
+          incomplete_reasons: [],
+        },
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  const initialUrl = page.url()
+  expect(requests).toHaveLength(0)
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-panel')).toBeVisible()
+  await expect(page.locator('.file-history-title')).toHaveText('File history')
+  await expect(page.locator('.file-history-subject')).toContainText(
+    'Recorded commit 1111111111111111111111111111111111111111',
+  )
+  await expect(page.locator('.file-history-subject')).toContainText(`snapshot ${SNAPSHOT}`)
+  await expect(page.locator('.file-history-path')).toHaveText('src/systemcalls.c')
+  await expect(page.locator('.file-history-range')).toContainText('commits scanned 2')
+  await expect(page.locator('.file-history-range')).toContainText('limit 20')
+  await expect(page.locator('.file-history-rename-note')).toContainText(
+    'renames are not followed',
+  )
+  const rows = page.locator('.file-history-entry')
+  await expect(rows).toHaveCount(2)
+  for (let i = 0; i < history.entries.length; i += 1) {
+    const entry = history.entries[i]
+    await expect(rows.nth(i)).toHaveAttribute('data-commit', entry.commit)
+    await expect(rows.nth(i)).toHaveAttribute('data-parents', entry.parents.join(','))
+    await expect(rows.nth(i)).toHaveAttribute('data-author-name', entry.author_name)
+    await expect(rows.nth(i)).toHaveAttribute('data-author-email', entry.author_email)
+    await expect(rows.nth(i)).toHaveAttribute('data-author-time', String(entry.author_time))
+    await expect(rows.nth(i)).toHaveAttribute('data-committer-time', String(entry.committer_time))
+    await expect(rows.nth(i)).toHaveAttribute('data-subject', entry.subject)
+    await expect(rows.nth(i)).toContainText(entry.commit)
+    await expect(rows.nth(i)).toContainText(entry.subject)
+    await expect(rows.nth(i)).toContainText(entry.author_name)
+    await expect(rows.nth(i)).toContainText(new Date(entry.author_time * 1000).toISOString())
+  }
+  expect(requests).toHaveLength(1)
+  const requestUrl = new URL(requests[0])
+  expect(requestUrl.pathname).toContain('/api/v1/file/history')
+  expect(requestUrl.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(requestUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(page.url()).toBe(initialUrl)
+  // File reading view is preserved and history panel has no pagination control.
+  await expect(page.locator('.cm-content')).toContainText('caller')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.file-history-panel button', { hasText: /load more/i })).toHaveCount(0)
+})
+
+test('file history partial, zero, loading, 409 and failure states stay distinct and keep file readable', async ({
+  page,
+}) => {
+  await installMocks(page, {
+    fileHistoryDelayMs: 120,
+    fileHistory: (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      if (path === 'src/systemcalls.c') {
+        return {
+          json: {
+            snapshot_id: SNAPSHOT,
+            recorded_commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            path,
+            limit: 20,
+            max_commits_scanned: 5,
+            max_output_bytes: 262144,
+            entries: [
+              {
+                commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                parents: [],
+                author_name: 'Partial Author',
+                author_email: 'partial@example.test',
+                author_time: 1700000001,
+                committer_time: 1700000002,
+                subject: 'Partial entry',
+              },
+            ],
+            commits_scanned: 5,
+            output_bytes: 100,
+            complete: false,
+            truncated: true,
+            shallow: false,
+            renames_followed: false,
+            rename_boundary_note: 'literal path only; renames are not followed',
+            incomplete_reasons: ['commit_scan_limit_reached'],
+          },
+        }
+      }
+      if (path === 'src/two.c') {
+        return {
+          status: 409,
+          json: {
+            error: 'no fixed authorized local repository root is configured for history',
+            code: 'history_repository_unavailable',
+          },
+        }
+      }
+      if (path === 'src/defs.c') {
+        return {
+          json: {
+            snapshot_id: SNAPSHOT,
+            recorded_commit: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            path,
+            limit: 20,
+            max_commits_scanned: 256,
+            max_output_bytes: 262144,
+            entries: [],
+            commits_scanned: 2,
+            output_bytes: 50,
+            complete: true,
+            truncated: false,
+            shallow: false,
+            renames_followed: false,
+            rename_boundary_note: 'literal path only; renames are not followed',
+            incomplete_reasons: [],
+          },
+        }
+      }
+      if (path === 'src/include.c') {
+        return {
+          status: 409,
+          json: {
+            error: 'index snapshot changed',
+            code: 'snapshot_mismatch',
+          },
+        }
+      }
+      return { status: 500, json: { error: 'history failed', code: 'internal' } }
+    },
+  })
+
+  // Partial 200: loading first, then explicit partial state (not complete, no pagination).
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-loading')).toBeVisible()
+  await expect(page.locator('.file-history-partial')).toBeVisible()
+  await expect(page.locator('.file-history-partial')).toContainText('commit_scan_limit_reached')
+  await expect(page.locator('.file-history-partial')).toContainText('not complete')
+  await expect(page.locator('.file-history-partial')).toContainText('no pagination')
+  await expect(page.locator('.file-history-complete')).toHaveCount(0)
+  await expect(page.locator('.file-history-entry')).toHaveCount(1)
+  await expect(page.locator('.file-history-panel button', { hasText: /load more/i })).toHaveCount(0)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+
+  // Zero entries.
+  await page.goto(`./?path=src/defs.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-empty')).toBeVisible()
+  await expect(page.locator('.file-history-empty')).toContainText('No file history entries')
+  await expect(page.locator('.file-history-entry')).toHaveCount(0)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+
+  // 409 unavailable: explicit typed state, not partial, file still readable.
+  await page.goto(`./?path=src/two.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-unavailable')).toBeVisible()
+  await expect(page.locator('.file-history-unavailable')).toHaveAttribute(
+    'data-error-code',
+    'history_repository_unavailable',
+  )
+  await expect(page.locator('.file-history-unavailable')).toContainText('File history unavailable')
+  await expect(page.locator('.file-history-partial')).toHaveCount(0)
+  await expect(page.locator('.cm-content')).toContainText('fast')
+  await expect(page.locator('#filebar')).toContainText('two.c')
+
+  // 409 snapshot mismatch is distinct from history unavailable and partial.
+  await page.goto(`./?path=src/include.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('include.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-snapshot-mismatch')).toBeVisible()
+  await expect(page.locator('.file-history-snapshot-mismatch')).toHaveAttribute(
+    'data-error-code',
+    'snapshot_mismatch',
+  )
+  await expect(page.locator('.file-history-snapshot-mismatch')).toContainText('Snapshot mismatch')
+  await expect(page.locator('.file-history-partial')).toHaveCount(0)
+  await expect(page.locator('.cm-content')).toContainText('#include')
+  await expect(page.locator('#filebar')).toContainText('include.c')
+
+  // Generic 500 failure state, still keeping the file readable.
+  await page.goto(`./?path=src/eol.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('eol.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-error')).toBeVisible()
+  await expect(page.locator('.file-history-error')).toContainText('HTTP 500')
+  await expect(page.locator('.cm-content')).toContainText('😀x')
+})
+
+test('file history unavailable capability keeps the file readable without a request', async ({
+  page,
+}) => {
+  let historyRequests = 0
+  await installMocks(page, { fileHistoryCapability: false })
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file/history')) historyRequests += 1
+  })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-unavailable')).toBeVisible()
+  await expect(page.locator('.file-history-unavailable')).toHaveAttribute(
+    'data-error-code',
+    'history_capability_unavailable',
+  )
+  expect(historyRequests).toBe(0)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+})
+
+test('delayed history A cannot overwrite another path, closed panel, or Back pinned file', async ({
+  page,
+}) => {
+  let releaseHistory!: () => void
+  const historyGate = new Promise<void>((resolve) => {
+    releaseHistory = resolve
+  })
+  await installMocks(page, {
+    fileHistoryGate: historyGate,
+    fileHistory: (url) => {
+      return {
+        json: {
+          snapshot_id: SNAPSHOT,
+          recorded_commit: 'cccccccccccccccccccccccccccccccccccccccc',
+          path: url.searchParams.get('path') ?? 'src/systemcalls.c',
+          limit: 20,
+          max_commits_scanned: 256,
+          max_output_bytes: 262144,
+          entries: [
+            {
+              commit: 'cccccccccccccccccccccccccccccccccccccccc',
+              parents: [],
+              author_name: 'Stale Author',
+              author_email: 'stale@example.test',
+              author_time: 1700000001,
+              committer_time: 1700000002,
+              subject: 'STALE HISTORY MUST NOT WIN',
+            },
+          ],
+          commits_scanned: 1,
+          output_bytes: 90,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          renames_followed: false,
+          rename_boundary_note: 'literal path only; renames are not followed',
+          incomplete_reasons: [],
+        },
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const started = page.waitForRequest((request) =>
+    request.url().includes('/api/v1/file/history'),
+  )
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-loading')).toBeVisible()
+  await started
+
+  // Switch to another path on the same pinned snapshot while A is pending.
+  await page.locator('#filebar .file-link', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-row', { hasText: 'two.c' })).toBeVisible()
+  await page.locator('.dir-row', { hasText: 'two.c' }).click()
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect(page.locator('.cm-content')).toContainText('void fast')
+  const twoUrl = page.url()
+  expect(new URL(twoUrl).searchParams.get('path')).toBe('src/two.c')
+  expect(new URL(twoUrl).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  releaseHistory()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await expect(page.locator('.file-history-entry')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect(page.locator('.cm-content')).toContainText('void fast')
+  expect(page.url()).toBe(twoUrl)
+
+  // Back restores the original pinned file URL and readable content.
+  await page.goBack()
+  await expect(page.locator('.dir-row', { hasText: 'systemcalls.c' })).toBeVisible()
+  await page.goBack()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  const backUrl = new URL(page.url())
+  expect(backUrl.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(backUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await expect(page).toHaveTitle(/OpenXref/)
+})
+
+test('closing a pending history panel keeps it closed after the response arrives', async ({
+  page,
+}) => {
+  let releaseHistory!: () => void
+  const historyGate = new Promise<void>((resolve) => {
+    releaseHistory = resolve
+  })
+  await installMocks(page, { fileHistoryGate: historyGate })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const beforeUrl = page.url()
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-loading')).toBeVisible()
+  await page.locator('.file-history-close').click()
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  releaseHistory()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await expect(page.locator('.file-history-entry')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  expect(page.url()).toBe(beforeUrl)
 })
 
 test('explicit return entry restores search query and usable keyboard focus', async ({

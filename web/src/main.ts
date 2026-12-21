@@ -74,6 +74,32 @@ interface FileResponse {
   total_lines: number
   lines: string[]
 }
+interface FileHistoryEntry {
+  commit: string
+  parents: string[]
+  author_name: string
+  author_email: string
+  author_time: number
+  committer_time: number
+  subject: string
+}
+interface FileHistoryResponse {
+  snapshot_id: string
+  recorded_commit: string
+  path: string
+  limit: number
+  max_commits_scanned: number
+  max_output_bytes: number
+  entries: FileHistoryEntry[]
+  commits_scanned: number
+  output_bytes: number
+  complete: boolean
+  truncated: boolean
+  shallow: boolean
+  renames_followed: boolean
+  rename_boundary_note: string
+  incomplete_reasons: string[]
+}
 interface TargetLocation {
   path: string
   start_line: number
@@ -218,7 +244,10 @@ interface TreeResponse {
 interface CapabilitiesResponse {
   snapshot_id?: string
   limits?: { tree_page_size_max?: number }
-  features?: { tree_direct_children_pagination?: boolean }
+  features?: {
+    tree_direct_children_pagination?: boolean
+    file_history?: boolean
+  }
 }
 interface FileSymbol {
   symbol_id: number
@@ -265,18 +294,24 @@ document.documentElement.dataset.openxrefCommit = BUILD_COMMIT
 }
 
 class SnapshotError extends Error {
-  constructor(message: string) {
+  readonly status: number
+  readonly code: string
+  constructor(message: string, status = 409, code = 'snapshot_mismatch') {
     super(message)
     this.name = 'SnapshotError'
+    this.status = status
+    this.code = code
   }
 }
 
 class ApiError extends Error {
   readonly status: number
-  constructor(message: string, status: number) {
+  readonly code: string
+  constructor(message: string, status: number, code = '') {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -304,11 +339,20 @@ async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
   if (!r.ok) {
     const body = (await r.json().catch(() => ({ error: r.statusText }))) as {
       error?: string
+      code?: string
     }
     if (r.status === 409) {
-      throw new SnapshotError(body.error || 'index snapshot changed')
+      throw new SnapshotError(
+        body.error || 'index snapshot changed',
+        409,
+        body.code || 'snapshot_mismatch',
+      )
     }
-    throw new ApiError(body.error || r.statusText, r.status)
+    throw new ApiError(
+      body.error || r.statusText,
+      r.status,
+      body.code || 'http_error',
+    )
   }
   const body = (await r.json()) as T & {
     snapshot_id?: unknown
@@ -663,6 +707,18 @@ if (xrefResizerEl) {
 
 let snapshotId = ''
 let currentPath: string | null = null
+/** Explicit file-history panel request ownership; independent of viewEpoch
+ * so opening/closing the panel never invalidates in-flight file/xref/refs
+ * requests for the rendered file. */
+let fileHistoryToken = 0
+let fileHistoryPanel: {
+  token: number
+  path: string
+  snapshot: string
+  epoch: number
+  detail: number
+} | null = null
+let fileHistoryCapability: boolean | null = null
 /** Directory page size when the backend advertises #38 pagination. */
 const DIRECTORY_PAGE_SIZE = 50
 /** Hard client cap on rendered directory rows; reaching it stops pagination. */
@@ -691,8 +747,10 @@ async function loadDirectoryPaginationCapability() {
   directoryPaginationMode = 'unknown'
   directoryPageSizeMax = DIRECTORY_PAGE_SIZE
   directoryCapabilityError = null
+  fileHistoryCapability = null
   try {
     const caps = await api<CapabilitiesResponse>('/api/v1/capabilities')
+    fileHistoryCapability = caps.features?.file_history === true
     if (caps.features?.tree_direct_children_pagination === true) {
       directoryPaginationMode = 'paged'
       const max = caps.limits?.tree_page_size_max
@@ -706,6 +764,7 @@ async function loadDirectoryPaginationCapability() {
     }
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) {
+      fileHistoryCapability = false
       directoryPaginationMode = 'legacy'
       return
     }
@@ -1807,6 +1866,12 @@ function renderFilebar(path: string, start: number, end: number, total: number) 
   filebarEl.appendChild(
     el('span', 'filebar-meta', `lines ${start + 1}–${end} of ${total}`),
   )
+  const history = el('button', 'file-link file-history-open', 'File history')
+  history.type = 'button'
+  history.title = 'Show history for this path at the pinned snapshot'
+  history.setAttribute('aria-label', `Show file history for ${path}`)
+  history.onclick = () => void openFileHistory()
+  filebarEl.appendChild(history)
   const permalink = document.createElement('a')
   permalink.className = 'file-link file-permalink'
   permalink.textContent = 'Copy permalink'
@@ -1993,6 +2058,7 @@ async function loadSpans(
 async function openInclude(target: string, line0: number, quoted: boolean) {
   if (!currentPath) return
   const epoch = viewEpoch
+  dismissFileHistoryPanel()
   // Include resolution is a detail intent: a later symbol click, include
   // click, or navigation must invalidate this response.
   const detail = ++detailEpoch
@@ -2003,7 +2069,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
       `/api/v1/include?path=${qs(currentPath)}&line=${line0}&target=${qs(target)}&quoted=${quoted ? 'true' : 'false'}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== viewEpoch || detail !== detailEpoch) return
+    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel) return
     if (res.status === 'resolved' && !res.truncated && res.targets.length === 1) {
       await openFile(res.targets[0].path)
       return
@@ -2037,7 +2103,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
     }
     xrefEl.appendChild(head)
   } catch (e) {
-    if (epoch === viewEpoch && detail === detailEpoch) {
+    if (epoch === viewEpoch && detail === detailEpoch && !fileHistoryPanel) {
       if (isSnapshotError(e)) {
         showSnapshotError(e)
         return
@@ -2217,8 +2283,233 @@ function scrollToAbsolute(line0: number, smooth = false) {
 // ---------------------------------------------------------------------------
 
 function clearXref() {
+  fileHistoryToken += 1
+  fileHistoryPanel = null
   xrefEl.replaceChildren(el('div', 'xref-empty', 'Cross references appear here.'))
   xrefEl.scrollTop = 0
+}
+
+/** A symbol/include panel action supersedes an open history panel without
+ * touching the file view or incrementing viewEpoch/detailEpoch. */
+function dismissFileHistoryPanel() {
+  if (!fileHistoryPanel) return
+  fileHistoryToken += 1
+  fileHistoryPanel = null
+}
+
+function formatHistoryTime(seconds: number): string {
+  if (!Number.isFinite(seconds)) return String(seconds)
+  return new Date(seconds * 1000).toISOString()
+}
+
+function historyPanelHeader(onClose: () => void): HTMLElement {
+  const head = el('div', 'file-history-head')
+  head.appendChild(el('div', 'file-history-title', 'File history'))
+  const close = el('button', 'file-history-close', 'Close')
+  close.type = 'button'
+  close.setAttribute('aria-label', 'Close file history panel')
+  close.onclick = onClose
+  head.appendChild(close)
+  return head
+}
+
+function renderFileHistoryUnavailable(
+  panel: HTMLElement,
+  code: string,
+  message: string,
+  title = 'File history unavailable',
+) {
+  const body = el('div', 'file-history-body')
+  const box = el(
+    'div',
+    code === 'snapshot_mismatch'
+      ? 'file-history-error file-history-snapshot-mismatch'
+      : 'file-history-error file-history-unavailable',
+    `${title} (${code}): ${message}`,
+  )
+  box.dataset.errorCode = code
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  panel.appendChild(body)
+}
+
+function renderFileHistoryError(panel: HTMLElement, error: unknown) {
+  if (error instanceof SnapshotError) {
+    renderFileHistoryUnavailable(
+      panel,
+      error.code,
+      error.message,
+      error.code === 'snapshot_mismatch'
+        ? 'Snapshot mismatch'
+        : 'File history unavailable',
+    )
+    return
+  }
+  const code = error instanceof ApiError ? error.code || `http_${error.status}` : 'request_failed'
+  const message = error instanceof ApiError ? `HTTP ${error.status}: ${error.message}` : String(error)
+  const body = el('div', 'file-history-body')
+  const box = el('div', 'file-history-error', `File history failed (${code}): ${message}`)
+  box.dataset.errorCode = code
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  panel.appendChild(body)
+}
+
+function renderFileHistory(panel: HTMLElement, res: FileHistoryResponse) {
+  const body = el('div', 'file-history-body')
+  body.dataset.snapshotId = res.snapshot_id
+  body.dataset.path = res.path
+  body.dataset.recordedCommit = res.recorded_commit
+  body.dataset.complete = String(res.complete)
+  body.dataset.truncated = String(res.truncated)
+  body.dataset.renamesFollowed = String(res.renames_followed)
+  body.appendChild(
+    el(
+      'div',
+      'file-history-subject',
+      `Recorded commit ${res.recorded_commit} · snapshot ${res.snapshot_id}`,
+    ),
+  )
+  body.appendChild(el('div', 'file-history-path', res.path))
+  body.appendChild(
+    el(
+      'div',
+      'file-history-range',
+      `Entries ${res.entries.length} · commits scanned ${res.commits_scanned} · output ${res.output_bytes} bytes · limit ${res.limit} · max commits scanned ${res.max_commits_scanned} · max output bytes ${res.max_output_bytes}`,
+    ),
+  )
+  if (!res.complete) {
+    const partial = el(
+      'div',
+      'file-history-partial',
+      `Partial history (${res.incomplete_reasons.join(', ') || 'incomplete'}): results were cut off by a scan/limit cap; this is not complete and no pagination is available.` +
+        (res.shallow ? ' The repository is shallow.' : ''),
+    )
+    partial.dataset.complete = 'false'
+    partial.dataset.incompleteReasons = res.incomplete_reasons.join(',')
+    partial.setAttribute('role', 'status')
+    body.appendChild(partial)
+  } else {
+    body.appendChild(
+      el(
+        'div',
+        'file-history-complete',
+        `Complete within the returned bounds (${res.entries.length} entries).`,
+      ),
+    )
+  }
+  body.appendChild(
+    el(
+      'div',
+      'file-history-rename-note',
+      `${res.rename_boundary_note || 'File history follows this literal repo-relative path only; renames are not followed.'}`,
+    ),
+  )
+  if (res.entries.length === 0) {
+    body.appendChild(
+      el(
+        'div',
+        'file-history-empty',
+        'No file history entries for this path in the pinned snapshot.',
+      ),
+    )
+  } else {
+    const list = el('div', 'file-history-entries')
+    for (const entry of res.entries) {
+      const row = el('div', 'file-history-entry')
+      row.dataset.commit = entry.commit
+      row.dataset.parents = entry.parents.join(',')
+      row.dataset.authorName = entry.author_name
+      row.dataset.authorEmail = entry.author_email
+      row.dataset.authorTime = String(entry.author_time)
+      row.dataset.committerTime = String(entry.committer_time)
+      row.dataset.subject = entry.subject
+      const top = el('div', 'file-history-entry-top')
+      top.appendChild(el('span', 'file-history-commit', entry.commit))
+      top.appendChild(el('span', 'file-history-entry-subject', entry.subject))
+      row.appendChild(top)
+      row.appendChild(
+        el(
+          'div',
+          'file-history-entry-meta',
+          `${entry.author_name} <${entry.author_email}> · author ${formatHistoryTime(entry.author_time)} · commit ${formatHistoryTime(entry.committer_time)}`,
+        ),
+      )
+      list.appendChild(row)
+    }
+    body.appendChild(list)
+  }
+  panel.appendChild(body)
+}
+
+async function openFileHistory() {
+  const path = currentPath
+  const snapshot = snapshotId
+  if (!path || !snapshot) return
+  const epoch = viewEpoch
+  const detail = detailEpoch
+  const token = ++fileHistoryToken
+  fileHistoryPanel = { token, path, snapshot, epoch, detail }
+  const panel = el('div', 'file-history-panel')
+  panel.dataset.path = path
+  panel.dataset.snapshotId = snapshot
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', 'File history')
+  const close = () => {
+    if (fileHistoryPanel?.token !== token) return
+    fileHistoryToken += 1
+    fileHistoryPanel = null
+    clearXref()
+  }
+  panel.appendChild(historyPanelHeader(close))
+  panel.appendChild(
+    el(
+      'div',
+      'file-history-meta',
+      `Pinned snapshot ${snapshot} · path ${path}`,
+    ),
+  )
+  const loading = el('div', 'loading file-history-loading', 'Loading file history…')
+  panel.appendChild(loading)
+  xrefEl.replaceChildren(panel)
+  xrefEl.scrollTop = 0
+  const isCurrent = () =>
+    fileHistoryPanel?.token === token &&
+    token === fileHistoryToken &&
+    epoch === viewEpoch &&
+    detail === detailEpoch &&
+    currentPath === path &&
+    snapshotId === snapshot &&
+    panel.isConnected
+  if (fileHistoryCapability === false) {
+    loading.remove()
+    renderFileHistoryUnavailable(
+      panel,
+      'history_capability_unavailable',
+      'this server does not advertise file_history support; the file remains readable.',
+    )
+    return
+  }
+  try {
+    const res = await api<FileHistoryResponse>(
+      `/api/v1/file/history?path=${qs(path)}&snapshot_id=${qs(snapshot)}`,
+      { path },
+    )
+    if (!isCurrent()) return
+    if (res.snapshot_id !== snapshot || res.path !== path) {
+      throw new SnapshotError(
+        'history response does not match the rendered path/snapshot',
+        409,
+        'snapshot_mismatch',
+      )
+    }
+    loading.remove()
+    renderFileHistory(panel, res)
+  } catch (e) {
+    if (!isCurrent()) return
+    loading.remove()
+    renderFileHistoryError(panel, e)
+  }
 }
 
 async function showXref(
@@ -2228,6 +2519,7 @@ async function showXref(
   autoNavigate = false,
 ) {
   if (!currentPath || epoch !== viewEpoch) return
+  dismissFileHistoryPanel()
   const detail = ++detailEpoch
   xrefEl.replaceChildren(el('div', 'loading', 'Resolving…'))
   xrefEl.scrollTop = 0
@@ -2236,7 +2528,7 @@ async function showXref(
       `/api/v1/xref?path=${qs(currentPath)}&line=${line0}&character=${char0}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== viewEpoch || detail !== detailEpoch) return
+    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel) return
     const target = res.targets.find(
       (candidate) => candidate.symbol_id === res.primary_symbol_id,
     )
@@ -2252,7 +2544,7 @@ async function showXref(
     }
     renderXref(res, detail)
   } catch (e) {
-    if (detail === detailEpoch) {
+    if (detail === detailEpoch && !fileHistoryPanel) {
       if (isSnapshotError(e)) {
         showSnapshotError(e)
         return
