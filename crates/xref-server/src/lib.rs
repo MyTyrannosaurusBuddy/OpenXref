@@ -2690,7 +2690,7 @@ fn validate_blame_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
         if pair.is_empty() {
             continue;
         }
-        let raw_key = pair.split_once('=').map(|(key, _)| key).unwrap_or(pair);
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode_query_component(raw_key).ok_or_else(|| {
             ApiError::bad_request(
                 "invalid query parameters: malformed percent-encoding in query parameter name"
@@ -2703,6 +2703,14 @@ fn validate_blame_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
         ) {
             return Err(ApiError::bad_request(format!(
                 "query parameter {key:?} is not accepted by /api/v1/file/blame; only snapshot_id, path, start_line and end_line are supported and server blame budgets are fixed"
+            )));
+        }
+        // Validate every value's percent escapes and UTF-8 strictly, but keep
+        // the generic extractor's already-decoded value (one form decoding;
+        // never write this validation result back or decode twice).
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
             )));
         }
     }

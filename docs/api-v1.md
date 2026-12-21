@@ -608,7 +608,14 @@ query 白名单严格：只接受 `snapshot_id`/`path`/`start_line`/`end_line`�
 任何 `max_lines`/`max_output_bytes`/`timeout_ms`/`timeout` 等预算参数或
 `repo`/`root`/`commit` 等未知参数（含 percent-encoded 名称）都返回 `400
 bad_request`，不会静默忽略（这是对 §1 全局“未知额外参数忽略”的显式例外，
-使固定预算与固定来源 fail-closed）。`timeout_ms=5000` 是库 Git 子进程选项，
+使固定预算与固定来源 fail-closed）。参数名和 value 都严格校验：`%` 后必须
+随之两位合法 hex 且解码字节必须是有效 UTF-8，否则（包括 `path` 的非法百分号
+转义/无效 UTF-8 以及 `snapshot_id`/`start_line`/`end_line` 的畸形值）在进入
+Git 前返回 `400 bad_request`；校验只做合法性判定，不做二次解码或写回字段，
+保留标准表单一次解码与 `+`→空格语义（`path=src/liter%25ZZ.c` 命中 literal
+`src/liter%ZZ.c`，而 `path=src/liter%ZZ.c` 为 400；`path=src/t%EF%BF%BD.c`
+命中 U+FFFD 文件，而 `path=src/t%FF.c` 为 400）。`timeout_ms=5000` 是库 Git
+子进程选项，
 不是整条 HTTP 请求的 SLO（admission 排队、连接/调度等不在其中），其它路由
 不变。
 
@@ -688,7 +695,13 @@ root 409 `history_repository_unavailable`，partial marker 与有效
 （`shallow_repository`）与固定 256 KiB output cap 200 partial
 （`output_byte_limit_reached`、`complete=false`、`truncated=true`、只返回
 完整前缀、无游标）；并核对 capabilities 新 endpoint/limits/feature。
-复现：`cargo test -p xref-server --test file_blame -- --nocapture`。
+复现：`cargo test -p xref-server --test file_blame -- --nocapture`；
+`crates/xref-server/tests/file_blame_query_encoding.rs` 1 项真实文件编码控制：
+`path=src/liter%25ZZ.c`→200 literal `src/liter%ZZ.c`、`path=src/liter%ZZ.c`→
+400；`path=src/t%EF%BF%BD.c`→200 U+FFFD 文件、`path=src/t%FF.c`→400；
+`%2525` 一次解码不二次解码；中文+空格+加号合法编码正控；所有 400 无 `lines`、
+不进入 Git/仓库不变。复现：
+`cargo test -p xref-server --test file_blame_query_encoding -- --nocapture`。
 
 ## 5. `GET /api/v1/xref/spans`
 
