@@ -1179,6 +1179,12 @@ struct AstCursor {
 struct AstCursorFileContext {
     path: String,
     contributing_values: Vec<String>,
+    /// Per-contributor next scan offset, aligned with `contributing_values`.
+    /// Continuations resume each literal's leftmost-first non-overlapping
+    /// chain from its own offset on the full file text (never re-align a chain
+    /// at a page slice boundary).
+    #[serde(default)]
+    contributor_offsets: Vec<usize>,
     resume_start_byte: usize,
     start_line: u32,
     start_character: u32,
@@ -1253,6 +1259,7 @@ fn ast_file_context_is_usable(
             .contributing_values
             .iter()
             .all(|value| !value.is_empty())
+        && context.contributor_offsets.len() == context.contributing_values.len()
         && total_bytes <= AST_CURSOR_MAX_CONTRIBUTOR_BYTES
         && matches!(
             last_item,
@@ -1448,65 +1455,118 @@ impl AstUtf16Tracker {
     }
 }
 
-fn ast_next_literal(slice: &str, value: &str, from: usize) -> Option<(usize, usize)> {
-    if value.is_empty() || from > slice.len() || !slice.is_char_boundary(from) {
+fn ast_next_literal(text: &str, value: &str, from: usize) -> Option<(usize, usize)> {
+    if value.is_empty() || from > text.len() || !text.is_char_boundary(from) {
         return None;
     }
-    let relative = slice[from..].find(value)?;
+    let relative = text[from..].find(value)?;
     let start = from + relative;
     Some((start, start + value.len()))
 }
 
-/// Generate hit ranges from a file suffix using only the full-file
-/// contributing literal values. Stops after `max_hits` accepted ranges
-/// (bounded by page limit + lookahead), preserving `(start_byte,end_byte)`
-/// order and deduplication identical to the full evaluator.
-fn contributing_hits_from_slice(
-    slice: &str,
-    values: &[String],
-    base_offset: usize,
-    filter_after: Option<(usize, usize)>,
-    max_hits: usize,
+fn ast_next_literal_counted(
+    text: &str,
+    value: &str,
+    from: usize,
     work: &mut AstWorkMetrics,
-) -> Vec<EvalHit> {
+) -> Option<(usize, usize)> {
+    let result = ast_next_literal(text, value, from);
+    let scanned = match result {
+        Some((_, end)) => end.saturating_sub(from),
+        None => text.len().saturating_sub(from.min(text.len())),
+    };
+    work.evaluator_bytes = work.evaluator_bytes.saturating_add(scanned);
+    result
+}
+
+/// Per-contributor chain offsets after a full-file evaluation stopped at
+/// `key`. Each offset is the previous chain occurrence end (or 0), so a later
+/// continuation resumes the exact same leftmost-first non-overlapping chain
+/// on the full text rather than re-aligning at a slice boundary.
+fn literal_offsets_after_key(text: &str, values: &[String], key: (usize, usize)) -> Vec<usize> {
+    values
+        .iter()
+        .map(|value| {
+            let mut offset = 0usize;
+            while let Some((start, end)) = ast_next_literal(text, value, offset) {
+                if (start, end) > key {
+                    break;
+                }
+                offset = end;
+            }
+            offset
+        })
+        .collect()
+}
+
+/// Continue each contributor's literal chain from its own saved offset on the
+/// full file text, merge ranges in `(start_byte,end_byte)` order, and stop
+/// after `limit` accepted hits plus one lookahead hit. Returns selected hits,
+/// the per-contributor offsets to commit for the next page (snapshot after the
+/// last emitted hit, not advanced past the lookahead), and `has_more_in_file`.
+fn contributing_hits_from_offsets(
+    text: &str,
+    values: &[String],
+    offsets: &[usize],
+    filter_after: Option<(usize, usize)>,
+    limit: usize,
+    work: &mut AstWorkMetrics,
+) -> (Vec<EvalHit>, Vec<usize>, bool) {
+    let mut current_offsets = offsets.to_vec();
     let mut heap: BinaryHeap<Reverse<(usize, usize, usize)>> = BinaryHeap::new();
     for (index, value) in values.iter().enumerate() {
-        if let Some((start, end)) = ast_next_literal(slice, value, 0) {
+        let from = current_offsets[index];
+        if let Some((start, end)) = ast_next_literal_counted(text, value, from, work) {
             heap.push(Reverse((start, end, index)));
         }
     }
     let mut out = Vec::new();
     let mut last_seen: Option<(usize, usize)> = None;
-    while out.len() < max_hits {
-        let Some(Reverse((relative_start, relative_end, index))) = heap.pop() else {
-            break;
-        };
+    let mut committed_offsets: Option<Vec<usize>> = None;
+    let mut has_more = false;
+    while let Some(Reverse((start, end, index))) = heap.pop() {
         work.generated_hits = work.generated_hits.saturating_add(1);
-        if let Some((next_start, next_end)) = ast_next_literal(slice, &values[index], relative_end)
+        let range = (start, end);
+        let is_duplicate = last_seen == Some(range);
+        if !is_duplicate {
+            last_seen = Some(range);
+        }
+        let acceptable =
+            !is_duplicate && filter_after.is_none_or(|(start, end)| range > (start, end));
+        if acceptable && out.len() >= limit {
+            has_more = true;
+            break;
+        }
+        current_offsets[index] = end;
+        if let Some((next_start, next_end)) =
+            ast_next_literal_counted(text, &values[index], end, work)
         {
             heap.push(Reverse((next_start, next_end, index)));
         }
-        let range = (relative_start, relative_end);
-        if last_seen == Some(range) {
+        if !acceptable {
             continue;
         }
-        last_seen = Some(range);
-        let start_byte = base_offset + relative_start;
-        let end_byte = base_offset + relative_end;
-        if filter_after.is_none_or(|(start, end)| (start_byte, end_byte) > (start, end)) {
-            out.push(EvalHit {
-                start_byte,
-                end_byte,
-            });
+        out.push(EvalHit {
+            start_byte: start,
+            end_byte: end,
+        });
+        if out.len() == limit {
+            committed_offsets = Some(current_offsets.clone());
         }
     }
-    out
+    let final_offsets = if has_more {
+        committed_offsets.unwrap_or(current_offsets)
+    } else {
+        current_offsets
+    };
+    (out, final_offsets, has_more)
 }
 
 struct AstFileEmission {
     emitted: usize,
     has_more_in_file: bool,
     contributors: Vec<String>,
+    contributor_offsets: Vec<usize>,
     /// `(start_byte, start_line, start_character)` of the last emitted hit.
     last_hit_start: Option<(usize, u32, u32)>,
 }
@@ -1525,79 +1585,93 @@ fn emit_ast_meta(
 ) -> Result<AstFileEmission, ApiError> {
     let bytes = searcher.read_file_meta(meta)?;
     let text = String::from_utf8_lossy(&bytes);
-    let continuation = file_context.filter(|context| context.path == meta.path);
-    let (selected, contributors, tracker_start, has_more_in_file) = if let Some(context) =
-        continuation
-    {
-        let resume_start = context.resume_start_byte;
-        if resume_start > text.len() || !text.is_char_boundary(resume_start) {
-            return Err(ApiError::invalid_cursor(
-                "cursor resume byte is not a valid UTF-8 boundary for this file".into(),
-            ));
-        }
-        let slice = &text[resume_start..];
-        work.evaluator_bytes = work.evaluator_bytes.saturating_add(slice.len());
-        let max_hits = remaining_limit.saturating_add(1);
-        let hits = contributing_hits_from_slice(
-            slice,
-            &context.contributing_values,
-            resume_start,
-            filter_after,
-            max_hits,
-            work,
-        );
-        let has_more = hits.len() > remaining_limit;
-        let selected: Vec<EvalHit> = hits.into_iter().take(remaining_limit).collect();
-        (
-            selected,
-            context.contributing_values.clone(),
-            (resume_start, context.start_line, context.start_character),
-            has_more,
-        )
-    } else {
-        work.evaluator_bytes = work.evaluator_bytes.saturating_add(text.len());
-        let Some(EvalFileHits { hits, contributors }) = compiled
-            .evaluate_file_with_contributors(&meta.path, &text)
-            .map_err(ast_eval_api_error)?
-        else {
-            return Ok(AstFileEmission {
-                emitted: 0,
-                has_more_in_file: false,
-                contributors: Vec::new(),
-                last_hit_start: None,
+    let continuation = file_context.filter(|context| {
+        context.path == meta.path
+            && context.resume_start_byte <= text.len()
+            && text.is_char_boundary(context.resume_start_byte)
+            && context.contributor_offsets.len() == context.contributing_values.len()
+    });
+    let (selected, contributors, contributor_offsets, tracker_start, has_more_in_file) =
+        if let Some(context) = continuation {
+            let resume_start = context.resume_start_byte;
+            let (selected, next_offsets, has_more) = contributing_hits_from_offsets(
+                &text,
+                &context.contributing_values,
+                &context.contributor_offsets,
+                filter_after,
+                remaining_limit,
+                work,
+            );
+            (
+                selected,
+                context.contributing_values.clone(),
+                next_offsets,
+                (resume_start, context.start_line, context.start_character),
+                has_more,
+            )
+        } else {
+            work.evaluator_bytes = work.evaluator_bytes.saturating_add(text.len());
+            let Some(EvalFileHits { hits, contributors }) = compiled
+                .evaluate_file_with_contributors(&meta.path, &text)
+                .map_err(ast_eval_api_error)?
+            else {
+                return Ok(AstFileEmission {
+                    emitted: 0,
+                    has_more_in_file: false,
+                    contributors: Vec::new(),
+                    contributor_offsets: Vec::new(),
+                    last_hit_start: None,
+                });
+            };
+            work.generated_hits = work.generated_hits.saturating_add(hits.len());
+            if hits.is_empty() {
+                matched_files.push(json!({
+                    "path": meta.path,
+                    "hits": [],
+                }));
+                *last_item = Some(AstCursorItem::File {
+                    path: meta.path.clone(),
+                });
+                return Ok(AstFileEmission {
+                    emitted: 1,
+                    has_more_in_file: false,
+                    contributors,
+                    contributor_offsets: Vec::new(),
+                    last_hit_start: None,
+                });
+            }
+            let mut remaining = hits.into_iter().filter(|hit| {
+                filter_after
+                    .is_none_or(|(start, end)| (hit.start_byte, hit.end_byte) > (start, end))
             });
-        };
-        work.generated_hits = work.generated_hits.saturating_add(hits.len());
-        if hits.is_empty() {
-            matched_files.push(json!({
-                "path": meta.path,
-                "hits": [],
-            }));
-            *last_item = Some(AstCursorItem::File {
-                path: meta.path.clone(),
-            });
-            return Ok(AstFileEmission {
-                emitted: 1,
-                has_more_in_file: false,
+            let mut selected = Vec::new();
+            for hit in remaining.by_ref().take(remaining_limit) {
+                selected.push(hit);
+            }
+            let has_more = remaining.next().is_some();
+            let offsets = if has_more {
+                let last_key = selected
+                    .last()
+                    .map(|hit| (hit.start_byte, hit.end_byte))
+                    .unwrap_or((0, 0));
+                literal_offsets_after_key(&text, &contributors, last_key)
+            } else {
+                Vec::new()
+            };
+            (
+                selected,
                 contributors,
-                last_hit_start: None,
-            });
-        }
-        let mut remaining = hits.into_iter().filter(|hit| {
-            filter_after.is_none_or(|(start, end)| (hit.start_byte, hit.end_byte) > (start, end))
-        });
-        let mut selected = Vec::new();
-        for hit in remaining.by_ref().take(remaining_limit) {
-            selected.push(hit);
-        }
-        let has_more = remaining.next().is_some();
-        (selected, contributors, (0usize, 0u32, 0u32), has_more)
-    };
+                offsets,
+                (0usize, 0u32, 0u32),
+                has_more,
+            )
+        };
     if selected.is_empty() {
         return Ok(AstFileEmission {
             emitted: 0,
             has_more_in_file: false,
             contributors,
+            contributor_offsets,
             last_hit_start: None,
         });
     }
@@ -1631,6 +1705,7 @@ fn emit_ast_meta(
         emitted: selected.len(),
         has_more_in_file,
         contributors,
+        contributor_offsets,
         last_hit_start,
     })
 }
@@ -2074,6 +2149,7 @@ fn v1_search_ast_in_with_clock_work(
                                 AstCursorFileContext {
                                     path: meta.path.clone(),
                                     contributing_values: emission.contributors.clone(),
+                                    contributor_offsets: emission.contributor_offsets.clone(),
                                     resume_start_byte,
                                     start_line,
                                     start_character,
@@ -2244,6 +2320,7 @@ fn v1_search_ast_in_with_clock_work(
                                 AstCursorFileContext {
                                     path: meta.path.clone(),
                                     contributing_values: emission.contributors.clone(),
+                                    contributor_offsets: emission.contributor_offsets.clone(),
                                     resume_start_byte,
                                     start_line,
                                     start_character,
@@ -5925,6 +6002,186 @@ mod tests {
         assert_eq!(per_page_scanned[0], per_page_scanned[10]);
     }
 
+    fn ast_test_page_items(page: &Value) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        for file in page["files"].as_array().unwrap() {
+            let path = file["path"].as_str().unwrap().to_string();
+            let hits = file["hits"].as_array().unwrap();
+            if hits.is_empty() {
+                out.push((path, Value::Null));
+            } else {
+                for hit in hits {
+                    out.push((path.clone(), hit.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_ast_pages(
+        searcher: &Searcher,
+        snapshot: &str,
+        q: &str,
+        limit: usize,
+    ) -> Vec<(String, Value)> {
+        let mut cursor: Option<String> = None;
+        let mut out = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            let Json(page) = v1_search_ast_in_with_deadline(
+                searcher,
+                V1SearchAst {
+                    q: q.to_string(),
+                    snapshot_id: Some(snapshot.to_string()),
+                    limit: Some(limit),
+                    cursor: cursor.clone(),
+                },
+                AstPlannerBudget::default(),
+                Instant::now().checked_add(Duration::from_secs(10)),
+                MAX_AST_SCAN_FILES,
+            )
+            .unwrap();
+            out.extend(ast_test_page_items(&page));
+            cursor = page["next_cursor"].as_str().map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+            pages += 1;
+            assert!(pages < 10_000, "paginated AST cursor did not terminate");
+        }
+        out
+    }
+
+    #[test]
+    fn search_ast_cursor_pages_match_oneshot_for_chain_overlap_and_compound_cases() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("chain.c"), "ababa\nababa\n").unwrap();
+        std::fs::write(root.path().join("aaaa.c"), "aaaa\n").unwrap();
+        std::fs::write(root.path().join("pos.c"), "gate aba bab\n").unwrap();
+        std::fs::write(root.path().join("neg_veto.c"), "gate bab veto\n").unwrap();
+        std::fs::write(root.path().join("neg_nogate.c"), "aba bab\n").unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let snapshot = searcher.snapshot_id().to_string();
+
+        for (query, limits) in [
+            ("aba OR bab", vec![1usize, 2, 3]),
+            ("aa OR a", vec![3]),
+            ("gate AND (aba OR bab) AND NOT veto", vec![1, 2, 3]),
+        ] {
+            let one_shot = collect_ast_pages(&searcher, &snapshot, query, 500);
+            assert!(!one_shot.is_empty(), "{query}");
+            for limit in limits {
+                let paged = collect_ast_pages(&searcher, &snapshot, query, limit);
+                assert_eq!(
+                    paged, one_shot,
+                    "page order/content mismatch for {query:?} limit={limit}"
+                );
+                let unique: HashSet<String> = paged
+                    .iter()
+                    .map(|(path, item)| format!("{path}:{item}"))
+                    .collect();
+                assert_eq!(
+                    unique.len(),
+                    paged.len(),
+                    "duplicate item for {query:?} limit={limit}"
+                );
+            }
+        }
+        // Negative samples never appear for the compound query.
+        let compound = collect_ast_pages(
+            &searcher,
+            &snapshot,
+            "gate AND (aba OR bab) AND NOT veto",
+            1,
+        );
+        assert!(compound.iter().all(|(path, _)| path == "pos.c"));
+    }
+
+    #[test]
+    fn search_ast_random_ast_and_corpus_pages_match_oneshot_oracle() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+
+        fn lcg(state: &mut u64) -> u64 {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *state
+        }
+        fn random_term(state: &mut u64) -> String {
+            const TOKENS: &[&str] = &[
+                "a", "aa", "ab", "ba", "aba", "bab", "cat", "dog", "gate", "veto",
+            ];
+            const PATHS: &[&str] = &["f0", "f1", "f2", "nomatch"];
+            if lcg(state).is_multiple_of(5) {
+                format!("file:{}", PATHS[(lcg(state) as usize) % PATHS.len()])
+            } else {
+                TOKENS[(lcg(state) as usize) % TOKENS.len()].to_string()
+            }
+        }
+        fn random_expr(state: &mut u64, depth: u32) -> String {
+            if depth == 0 || lcg(state).is_multiple_of(3) {
+                let term = random_term(state);
+                return if lcg(state).is_multiple_of(4) {
+                    format!("NOT {term}")
+                } else {
+                    term
+                };
+            }
+            let left = random_expr(state, depth - 1);
+            let op = if lcg(state).is_multiple_of(3) {
+                "OR"
+            } else {
+                "AND"
+            };
+            let right = random_expr(state, depth - 1);
+            format!("({left} {op} {right})")
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        let mut state = 0x5eed_1234_abcd_9876u64;
+        const TOKENS: &[&str] = &[
+            "a", "aa", "ab", "ba", "aba", "bab", "cat", "dog", "gate", "veto",
+        ];
+        for file_index in 0..12 {
+            let mut content = String::new();
+            for _ in 0..60 {
+                let token = TOKENS[(lcg(&mut state) as usize) % TOKENS.len()];
+                content.push_str(token);
+                content.push(if lcg(&mut state).is_multiple_of(4) {
+                    '\n'
+                } else {
+                    ' '
+                });
+            }
+            std::fs::write(root.path().join(format!("f{file_index:02}.c")), content).unwrap();
+        }
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let snapshot = searcher.snapshot_id().to_string();
+
+        for query_index in 0..12 {
+            let query = format!(
+                "({}) AND ({})",
+                random_expr(&mut state, 2),
+                random_expr(&mut state, 1)
+            );
+            // Parser errors would indicate a bug in the deterministic generator.
+            let one_shot = collect_ast_pages(&searcher, &snapshot, &query, 500);
+            for limit in [1usize, 2, 5] {
+                let paged = collect_ast_pages(&searcher, &snapshot, &query, limit);
+                assert_eq!(
+                    paged, one_shot,
+                    "random AST page mismatch query#{query_index} {query:?} limit={limit}"
+                );
+            }
+        }
+    }
+
     fn run_ast_with_work(searcher: &Searcher, p: V1SearchAst) -> (Value, AstWorkMetrics) {
         let mut work = AstWorkMetrics::default();
         let mut now = || Instant::now();
@@ -6026,16 +6283,25 @@ mod tests {
         }
         let resumed = &works[1..];
         assert!(!resumed.is_empty());
+        // Each continuation resumes every contributor chain from its own
+        // offset on the full text; per-page scanned bytes stay bounded by
+        // (limit + lookahead) line spans instead of growing with page index.
+        assert!(resumed
+            .iter()
+            .all(|work| work.evaluator_bytes <= line_len * 12));
         assert!(resumed
             .windows(2)
-            .all(|pair| { pair[1].evaluator_bytes < pair[0].evaluator_bytes }));
+            .all(|pair| pair[1].evaluator_bytes <= pair[0].evaluator_bytes + line_len));
         assert!(resumed[resumed.len() - 1].evaluator_bytes < works[0].evaluator_bytes / 2);
         let max_generated = resumed
             .iter()
             .map(|work| work.generated_hits)
             .max()
             .unwrap();
-        assert_eq!(max_generated, 12, "limit=10 => <=11 generated + 1 skipped");
+        assert!(
+            (10..=11).contains(&max_generated),
+            "limit=10 => at most 10 emitted + 1 lookahead generated, got {max_generated}"
+        );
         let utf16_bound = line_len * 10 + 3 * 10 + line_len;
         let first_resumed_utf16 = resumed[0].utf16_prefix_bytes;
         assert!(first_resumed_utf16 <= utf16_bound);
@@ -6257,6 +6523,7 @@ mod tests {
         let oversized_context = AstCursorFileContext {
             path: "tok.c".into(),
             contributing_values: vec!["a".repeat(AST_CURSOR_MAX_CONTRIBUTOR_BYTES + 1024)],
+            contributor_offsets: vec![0],
             resume_start_byte: 0,
             start_line: 0,
             start_character: 0,

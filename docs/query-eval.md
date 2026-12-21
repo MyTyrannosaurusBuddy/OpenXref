@@ -173,12 +173,14 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
   typed 拒绝），响应 `next_cursor`/`partial`/`exhausted`；cap 截断可续，期限
   仍 typed 504 不可续；`complete=false` 仅表示本页不是全集（页满有下一页）或
   `truncated=true`（预算/cap 工作截断），不等于数据被丢弃，按 `next_cursor`
-  续页；文件内续页携带 `file_context`（全量求值的正向贡献文本值 + UTF-16
-  起点），只对 `&text[resume_start_byte..]` 切片生成后缀命中，保留完整文件
-  AND/OR/NOT 真值、同起点不同结束与跨行/重叠命中；UTF-16 位置增量推进，生成
-  范围数按页上限+lookahead 有界。`file_context` 为空/超限/不一致时忽略并回退
-  整文件求值（不 400），编码侧不发不可用 context。不提供 offset、总数、相关度
-  排序或 origin refs 变更。
+  续页；文件内续页携带 `file_context`（全量求值的正向贡献文本值 + 每
+  contributor 续扫 offset + UTF-16 起点），在完整文本上从各 contributor 自己的
+  offset 继续其 leftmost-first 非重叠链，不按页边界重新对齐链（避免 `aba OR
+  bab`/`aa OR a` 重复/漏报），保留完整文件 AND/OR/NOT 真值、同起点不同结束与
+  跨行/重叠命中；提交 offsets 停在最后输出命中后不越过 lookahead；UTF-16 位置
+  增量推进，生成范围数按页上限+lookahead 有界。`file_context` 为空/超限/不一致
+  时忽略并回退整文件求值（不 400），编码侧不发不可用 context。不提供 offset、
+  总数、相关度排序或 origin refs 变更。
 - 复用 `parse_query_ast`、`CompiledQueryAst`（编译一次 path regex 的流式
   exact 语义，与 `evaluate_query_ast` 同一 `eval_expr_on_file` 实现）与
   `Searcher::plan_query_ast_candidates_with_budget`。返回 `files[{path,hits[]}]`

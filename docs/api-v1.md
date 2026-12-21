@@ -315,14 +315,18 @@ hits 按 `(start_byte,end_byte)` 排序去重）、`next_cursor`（无更多/不
 `snapshot_mismatch`，换 query（AST digest 不符）409 `cursor_query_mismatch`，
 当前重算 planner 模式与游标 `plan_mode` 不符（例如预算变化导致降级）409
 `cursor_plan_mismatch`。游标内部另含 `file_context`（仅文件内续页时出现）：
-保存该文件全量求值得到的参与正向命中文本值集合、`resume_start_byte` 与该处
-UTF-16 `(start_line,start_character)`；续页以 `&text[resume_start_byte..]` 切片
-+ 这些贡献值生成后缀命中（过滤 `(start_byte,end_byte) > last_item`），从而
-保留跨切片边界的完整文件 AND/OR/NOT 真值（如 `alpha AND beta` 中 alpha 在
-游标前、beta 在游标后不会丢失），同起点不同结束 `(640,643)→(640,644)` 与
-跨行/重叠匹配均按全序无重无漏；UTF-16 位置从游标保存位置按命中顺序增量推进
-（不每 hit 从文件头数换行），生成范围数按页上限 + lookahead 有界截断。
-首次进入某文件仍需完整求值以确定文件真值与贡献值；只有文件内续页走后缀切片。
+保存该文件全量求值得到的参与正向命中文本值集合 `contributing_values`、与之一一
+对应的每条 literal 续扫位置 `contributor_offsets`、`resume_start_byte` 及该处
+UTF-16 `(start_line,start_character)`。续页**在每个 contributor 自己的 offset
+上从完整文件文本继续其 leftmost-first 非重叠匹配链**（不按页边界重新对齐链，
+避免 `aba OR bab` / `aa OR a` 等重叠 literal 的重复/漏报），把各链当前下一命中
+有序归并、过滤 `(start_byte,end_byte) > last_item` 并合并去重；`file_context`
+携带完整文件求值的正向贡献值，保留 `alpha AND beta` 中 alpha 在游标前、beta 在
+游标后的真值。提交给下一页的 offsets 快照停在最后已输出命中之后、不越过
+lookahead；同起点不同结束 `(640,643)→(640,644)`、跨行/重叠匹配均按全序无重无漏。
+UTF-16 位置从游标保存位置按命中顺序增量推进（不每 hit 从文件头数换行），生成
+范围数按页上限 + 1 个 lookahead 有界截断。首次进入某文件仍需完整求值以确定
+文件真值与贡献值；只有文件内续页走 per-contributor 链续扫。
 `file_context` 是优化提示：为空、贡献值超 64 KiB 或与 `last_item`/`resume`
 不一致时解码侧忽略它并回退整文件求值（不返回 400），编码侧也不会发出不可用
 context；只有游标结构损坏/未知字段/版本不符/错 pin/错 query/错 plan mode
@@ -362,11 +366,11 @@ complete=true`，不查询 `files` 表；有限候选只按候选路径经 `file
   不做相关度排序或总数保证。
 - **文件内续页工作量**（内部证据计数，不含 planner 工作量、不是耗时基准）：
   单文件 1,200 hits、limit=10 走 120 页时，第 1 页完整求值 1 次
-  （evaluator_bytes=全文、generated_hits=1200）；其后 119 页每页只传后缀切片
-  给贡献值求值（evaluator_bytes 随页序严格递减、最后页 < 全文一半），
-  `generated_hits` 每页 ≤12（limit+1 lookahead + 1 个同起点已输出跳过），
-  UTF-16 前缀遍历量每页有界（约 10 行跨度，非累计文件前缀）；1200 hits 与
-  独立 oracle 逐项一致。
+  （evaluator_bytes=全文、generated_hits=1200）；其后 119 页每页从各自
+  contributor offset 续扫，`evaluator_bytes` 只计该页各链实际扫描字节（≤12 个
+  行跨度，不随页序增长；最后页 < 全文一半），`generated_hits` 每页 ≤11
+  （10 个输出 + 1 个 lookahead），UTF-16 前缀遍历量每页有界（约 10 行跨度，
+  非累计文件前缀）；1200 hits 与独立 oracle 逐项一致。
 
 测试：`crates/xref-server/tests/search_ast.rs` 6 项真实 HTTP fixture 用例：
 `search_ast_cursor_pages_match_full_oracle_including_over_500_hits_and_boundaries`
@@ -422,16 +426,22 @@ full-scan（短字面量 `t`，每文件 2 hit）60 页每页 `scanned_files` �
 逐 hit 无重。
 `search_ast_mid_file_cursor_slices_evaluator_and_bounds_utf16_work` 给文件内
 深页工作量证据：单文件 1,200 hits、limit=10 共 120 页；第 1 页
-`evaluator_bytes=全文`/`generated_hits=1200`，续页 `evaluator_bytes` 严格递减、
-`generated_hits` 最大 12、`utf16_prefix_bytes` 每页有界（≤10 行跨度+命中长度）
-且不随页序增长；1200 hits 与独立 oracle 精确一致。
+`evaluator_bytes=全文`/`generated_hits=1200`，续页 `evaluator_bytes` 按各
+contributor 链本页实际扫描字节计、每页 ≤12 行跨度且不增长（最后页 < 全文一半），
+`generated_hits` 最大 11（10 输出 + 1 lookahead），`utf16_prefix_bytes` 每页
+有界（≤10 行跨度+命中长度）且不随页序增长；1200 hits 与独立 oracle 精确一致。
 `search_ast_mid_file_resume_preserves_overlaps_multiline_and_compound_truth`
 覆盖同起点不同结束 `(0,2)/(0,3)/(2,4)`、跨行字面短语 `"aa\nbeta"`、以及
 `alpha AND beta` 在游标前 alpha/游标后 beta 时 page 2 仍按完整文件真值输出全部
 5 hits；`search_ast_oversized_or_empty_file_context_falls_back_without_400`
 把游标 `file_context.contributing_values` 人工改成 >64 KiB 或空值后连续翻页不出现
 400、回退整文件求值且 30 hits 与 oracle 无重无漏；编码侧不输出超限 context。
-复现：
+`search_ast_cursor_pages_match_oneshot_for_chain_overlap_and_compound_cases`
+按集合+顺序与一次查全对拍：`aba OR bab` over `"ababa\nababa\n"`（limit=1/2/3）、
+`aa OR a` over `"aaaa\n"`（limit=3）、`gate AND (aba OR bab) AND NOT veto`
+（正样本 + veto/无 gate 两负样本）；`search_ast_random_ast_and_corpus_pages_match_oneshot_oracle`
+用固定种子 12 文件语料 × 12 随机 AND/OR/NOT/path AST × limit=1/2/5 全部逐页
+与一次查全集合+顺序完全一致。复现：
 `cargo test -p xref-server --test search_ast -- --nocapture`、
 `cargo test -p xref-server --lib search_ast -- --nocapture` 与
 `cargo test -p xref-index --lib file_metas_by_paths -- --nocapture`。
