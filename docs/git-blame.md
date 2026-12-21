@@ -1,8 +1,9 @@
 # 固定快照单文件行范围只读 Git blame 库接口（#77）
 
-本契约只覆盖 `xref-index::history` 的 library 层固定快照 blame 接口。
-不改 HTTP、Web、MCP、diff、发布或 history 分页；不提供源码全文、commit
-message 或 UI。
+本契约覆盖 `xref-index::history` 的 library 层固定快照 blame 接口；最小 HTTP
+adapter `GET /api/v1/file/blame`（#78）见 `docs/api-v1.md` §4.3，它只做薄桥接，
+不重写本库。不做 Web、MCP、diff、发布或 history 分页；不提供源码全文、
+commit message 或 UI。
 
 ## API
 

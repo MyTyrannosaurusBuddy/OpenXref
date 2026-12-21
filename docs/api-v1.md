@@ -50,7 +50,8 @@
   检查点超过 5 s 执行期限（`retryable=false`），与未开始排队的 `503 busy`
   区分；这是服务端主动中止本次 worker 执行，不是上游网关故障。错误码已加入
   `error.schema.json`。
-- 未知的额外 query 参数为向前兼容而忽略；改变检索/身份语义的已知 filter
+- 未知的额外 query 参数为向前兼容而忽略（`GET /api/v1/file/blame` 例外：
+  该路由拒绝任何未知/预算参数，见 §4.3）；改变检索/身份语义的已知 filter
   仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
   是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
   支持并用 `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
@@ -214,15 +215,18 @@ dry-run、自动 rollback）仍是后续工作。
 
 返回 version/limits/feature negotiation：
 `api_version`、`snapshot_id`、`index_format`、`build`、`endpoints[]`、
-`limits`（search/search execution deadline/offset/file lines/file symbols/refs/relationships/file history/symbols/files/spans）、
+`limits`（search/search execution deadline/offset/file lines/file symbols/refs/relationships/file history/file blame/symbols/files/spans）、
 `features`（full text、query AST text/path、definition/symbol/file search、file path prefix cursor、refs、relationships、
 refs keyset cursor、include、workspace/snapshot catalog、file outline、
-file history）以及 `languages[]`。关系端点限额为
+file history、file blame）以及 `languages[]`。关系端点限额为
 `relationship_limit_default=20`、`relationship_limit_max=100`；文件历史限额为
 `history_limit_default=20`/`history_limit_max=100`、
 `history_commit_scan_default=256`/`history_commit_scan_max=4096`、
 `history_output_bytes_default=262144`/`history_output_bytes_max=1048576`，
-且 `features.file_history=true`。
+且 `features.file_history=true`；固定快照 blame 限额为
+`blame_max_lines=200`、`blame_max_output_bytes=262144`、
+`blame_timeout_ms=5000`（服务端固定、请求不可调），且
+`features.file_blame=true`、`endpoints` 包含 `/api/v1/file/blame`。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
 `filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
@@ -498,10 +502,10 @@ outline 面向导航，默认不返回 `kind=variable` 与 `kind=field`：函数
 ## 4.2 `GET /api/v1/file/history`
 
 固定提交的单文件最近历史只读 HTTP 入口（#70），桥接库
-`xref-index::history::recent_file_history_for_snapshot`；本 HTTP 入口不做
-blame、diff、UI、rename follow、跨项目历史、自动 fetch 或历史索引，也不提供
-多文件/目录历史或分页 cursor（library 层固定快照 blame 见 `docs/git-blame.md`，
-无 HTTP 入口）。
+`xref-index::history::recent_file_history_for_snapshot`；本入口不做 diff、
+UI、rename follow、跨项目历史、自动 fetch 或历史索引，也不提供多文件/目录
+历史、blame 或分页 cursor。固定快照的有界行范围 blame 是独立的
+`GET /api/v1/file/blame`（§4.3，桥接 `docs/git-blame.md` 库接口）。
 
 请求：**必填显式** `snapshot_id`、`path`（规范化 repo 相对路径：非空、`/`
 分隔、无绝对路径/`..`/`.`/空段/反斜杠/控制字符、长度 <=4096 字节），可选
@@ -582,6 +586,109 @@ HTTP router 用例：pin B 只见 A、pin C 见 C/A、pin D 见 D/C/A，逐字�
 对象 409 `history_object_missing`；partial marker 409；非 Git 授权 root；请求
 附带 `repo`/`root`/`commit` 未知参数不改变固定来源；并核对 capabilities。
 复现：`cargo test -p xref-server --test file_history -- --nocapture`。
+
+## 4.3 `GET /api/v1/file/blame`
+
+固定快照单文件有界 1-based 闭区间只读 Git blame HTTP 入口（#78），是
+`docs/git-blame.md` 中 `pinned_file_blame_for_snapshot` 的薄 adapter，不重写
+Git blame 库，不做 Web、MCP、diff、分页或大仓结论。
+
+请求：**必填** `snapshot_id`、`path`、`start_line`、`end_line`。
+`start_line`/`end_line` 是 **1-based closed** 区间；`path` 是规范化
+repo-relative 路径（与 history 相同：非空、`/` 分隔、无绝对路径/`..`/`.`/
+空段/反斜杠/控制字符、长度 <=4096 字节）。缺少/空 `snapshot_id` 返回 `400
+bad_request`；缺少其它必填字段或 malformed/重复已知参数同样 `400
+bad_request`。不匹配 loaded snapshot（含旧/错 pin）返回 `409
+snapshot_mismatch`，绝不切换 CURRENT/HEAD 或回落到当前代。
+
+服务端固定预算：`max_lines=200`、`max_output_bytes=262144`（256 KiB）、
+`timeout_ms=5000`，与 `xref-index::history::FileBlameOptions::default()`
+（#77 默认）一致，**v1 请求不接受任何预算扩大或覆盖参数**。本路由对
+query 白名单严格：只接受 `snapshot_id`/`path`/`start_line`/`end_line`；
+任何 `max_lines`/`max_output_bytes`/`timeout_ms`/`timeout` 等预算参数或
+`repo`/`root`/`commit` 等未知参数（含 percent-encoded 名称）都返回 `400
+bad_request`，不会静默忽略（这是对 §1 全局“未知额外参数忽略”的显式例外，
+使固定预算与固定来源 fail-closed）。`timeout_ms=5000` 是库 Git 子进程选项，
+不是整条 HTTP 请求的 SLO（admission 排队、连接/调度等不在其中），其它路由
+不变。
+
+固定提交与本地仓来源：
+
+- blame 只使用当前已加载 reader 的不可变 manifest `source_revision`
+  （`kind=git`、`status=clean`、完整 commit）作为 recorded commit；不使用 live
+  HEAD、工作树文件或请求传入的任意 revision，也不从 CURRENT 换代。
+  dirty/unknown/legacy/非 Git 快照返回 `409 snapshot_revision_unavailable`，
+  不是空 `200 complete`。
+- 仓库根与 history 完全一致：显式 `ServerOptions.root`（`xref serve --root`
+  或程序化构造）优先；未显式传 root 时每次查询回退到已加载 immutable
+  manifest 的记录 `root`，绝不从 cwd/可写路径推断；两者皆缺返回 `409
+  history_repository_unavailable`。请求没有任何自定义 root/revision 参数。
+- 底层复用 #77 只读保护：Git >=2.45 + `GIT_NO_LAZY_FETCH=1`、有效
+  partial/promisor 配置拒绝、有效 `blame.*` 配置（`blame.ignoreRevsFile` 等）
+  typed `UnsupportedConfiguration` 拒绝、只读 `blame --line-porcelain -L ...
+  <commit> -- <path>`（无 `-M`/`-C`）、bounded 子进程时间/stdout 读取；
+  不 fetch/checkout、不写工作树/对象库、不从工作树取源码。
+
+响应（200）：`snapshot_id`、`recorded_commit`、`path`、`start_line`、
+`end_line`、`max_lines`、`max_output_bytes`、`timeout_ms`、
+`lines[]`（按快照行号升序；每项仅 `line_number`（1-based snapshot）、
+`commit`（porcelain 来源 commit OID）、`source_path`（porcelain filename
+原样解转义，不归一化成请求路径）、`original_line`（1-based 来源原行号））、
+`output_bytes`、`complete`、`truncated`、`shallow`、
+`moves_copies_followed=false`、`attribution_note`、`incomplete_reasons[]`
+（`output_byte_limit_reached`、`timeout_reached`、`shallow_repository`）。
+不返回源码文本、作者、提交消息，不制造 `cursor`/`next_cursor`/`next_offset`
+或分页。
+
+部分结果（200 partial）：库子进程输出字节或时间预算触发时返回 `200` 且
+`complete=false`、`truncated=true`、对应 `incomplete_reasons`，只包含截断前
+以 LF 终止且行号连续的完整 porcelain 记录；shallow 仓库返回 `200` 且
+`shallow=true`、`complete=false`、`truncated=false`、
+`incomplete_reasons=["shallow_repository"]`（完整区分与 history 一致：
+`complete = incomplete_reasons.is_empty()`）。任何截断/不完整结果绝不标
+`complete=true`，也绝不返回空 lines + complete 来伪装成功。区间/EOF/配置等
+失败均返回 typed 错误而非 partial。
+
+错误映射：
+
+- `400 bad_request`：缺/空 `snapshot_id`、缺必填参数/malformed/重复参数、
+  未知/预算 query 参数、非法 `path`（`InvalidPath`）、非法或越界区间
+  （`InvalidLineRange`、`LineRangeTooLarge`、`LineOutOfRange`；含 0 行号、
+  `start_line > end_line`、区间超过 `max_lines=200`、越过 EOF）。
+- `404 not_found`：路径在 recorded commit 不是 tracked blob
+  （`History(PathUnavailable)`）。
+- `409 snapshot_mismatch`：`snapshot_id` 不是 loaded snapshot（含旧 pin）。
+- `409 snapshot_revision_unavailable`：dirty/unknown/legacy/非 Git 快照或
+  manifest recorded commit 格式非法（`SnapshotRevisionUnavailable` /
+  `InvalidCommitId`）。
+- `409 history_repository_unavailable`：授权 root 不是单一 Git worktree
+  top-level（`NotGitRepository`）或未配置。
+- `409 history_repository_unsupported`：partial/promisor clone
+  （`UnsupportedRepository`）或存在有效 `blame.*` 配置
+  （`UnsupportedConfiguration`）。
+- `409 history_object_missing`：recorded commit/祖先/tree/object 缺失或不可读
+  （`CommitUnavailable` / `MissingObject`）。
+- `500 history_git_unsupported`：Git <2.45 或无法解析版本
+  （`UnsupportedGitVersion`）；`500 internal`：`MalformedOutput`、`GitCommand`
+  或固定服务端选项校验失败（`InvalidMaxLines`/`InvalidOutputByteCap`/
+  `InvalidTimeoutMs`，正常不可达）。
+
+测试：`crates/xref-server/tests/file_blame.rs` 4 项真实临时 Git fixture +
+HTTP router 用例：真实路径 `src/中文 空格 file.c` 的 A/B 两个独立 pin 的
+单行（2..2/3..3）与多行（1..4/1..5）响应与同 pin
+`pinned_file_blame_for_snapshot` 结果逐字段（含 lines 四项、output_bytes、
+complete/truncated/shallow/incomplete_reasons/moves_copies_followed）对拍；
+未 pin C 提交 + live 脏工作树/untracked 不影响 A/B 且 `.git`/工作树逐字节
+不变；错 pin 409；缺参数/坏区间/0/start>end/超 200/起点与终点越 EOF/缺路径/
+坏路径/未知与预算参数（含 percent-encoded、repo/root/commit）400；dirty/
+legacy/非 Git 快照 409 `snapshot_revision_unavailable`，非 Git root 与无
+root 409 `history_repository_unavailable`，partial marker 与有效
+`blame.ignoreRevsFile` 409 `history_repository_unsupported` 且不 fetch/不改仓库，
+缺 tree 对象 409 `history_object_missing`；shallow 200 partial
+（`shallow_repository`）与固定 256 KiB output cap 200 partial
+（`output_byte_limit_reached`、`complete=false`、`truncated=true`、只返回
+完整前缀、无游标）；并核对 capabilities 新 endpoint/limits/feature。
+复现：`cargo test -p xref-server --test file_blame -- --nocapture`。
 
 ## 5. `GET /api/v1/xref/spans`
 

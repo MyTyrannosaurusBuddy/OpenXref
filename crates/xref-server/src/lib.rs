@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{FromRequestParts, Query, State},
+    extract::{FromRequestParts, Query, RawQuery, State},
     http::header::{HeaderValue, CACHE_CONTROL},
     http::request::Parts,
     http::StatusCode,
@@ -35,9 +35,11 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use xref_index::history::{
-    recent_file_history_for_snapshot, FileHistoryEntry, FileHistoryOptions, HistoryError,
-    DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_COMMITS_SCANNED, DEFAULT_MAX_OUTPUT_BYTES,
-    MAX_COMMITS_SCANNED, MAX_HISTORY_LIMIT, MAX_OUTPUT_BYTES,
+    pinned_file_blame_for_snapshot, recent_file_history_for_snapshot, BlameError, FileBlameOptions,
+    FileHistoryEntry, FileHistoryOptions, HistoryError, DEFAULT_BLAME_MAX_LINES,
+    DEFAULT_BLAME_MAX_OUTPUT_BYTES, DEFAULT_BLAME_TIMEOUT_MS, DEFAULT_HISTORY_LIMIT,
+    DEFAULT_MAX_COMMITS_SCANNED, DEFAULT_MAX_OUTPUT_BYTES, MAX_COMMITS_SCANNED, MAX_HISTORY_LIMIT,
+    MAX_OUTPUT_BYTES,
 };
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, QueryError,
@@ -745,11 +747,11 @@ pub fn effective_workers(requested: usize, available: usize) -> usize {
 
 pub struct ServerOptions {
     /// Explicit operator-authorized local repository root (`--root`) for the
-    /// read-only file history endpoint. `None` means no explicit override:
-    /// each history request falls back to the **loaded generation's** non-empty
-    /// manifest `root` (same snapshot, no pre-read CURRENT), and fails closed
-    /// with `history_repository_unavailable` without running Git when absent.
-    /// Non-history startup/serving stays compatible.
+    /// read-only file history and blame endpoints. `None` means no explicit
+    /// override: each request falls back to the **loaded generation's**
+    /// non-empty manifest `root` (same snapshot, no pre-read CURRENT), and
+    /// fails closed with `history_repository_unavailable` without running Git
+    /// when absent. Other routes' startup/serving stays compatible.
     pub root: Option<PathBuf>,
     pub index_dir: PathBuf,
     pub static_dir: Option<PathBuf>,
@@ -879,6 +881,7 @@ fn router_with_workers_settings(
         .route("/api/v1/search/ast", get(v1_search_ast))
         .route("/api/v1/file", get(v1_file))
         .route("/api/v1/file/history", get(v1_file_history))
+        .route("/api/v1/file/blame", get(v1_file_blame))
         .route("/api/v1/file/symbols", get(v1_file_symbols))
         .route("/api/v1/tree", get(v1_tree))
         .route("/api/v1/include", get(v1_include))
@@ -2565,6 +2568,27 @@ fn history_entry_json(entry: &FileHistoryEntry) -> Value {
     })
 }
 
+fn authorized_history_root(
+    searcher: &Searcher,
+    configured_root: Option<PathBuf>,
+    operation: &str,
+) -> Result<PathBuf, ApiError> {
+    configured_root
+        .or_else(|| searcher.source_root().map(Path::to_path_buf))
+        .ok_or_else(|| {
+            ApiError::history_repository_unavailable(format!(
+                "no fixed authorized local repository root is configured for {operation}"
+            ))
+        })
+}
+
+fn source_revision_manifest(searcher: &Searcher) -> Value {
+    match searcher.source_revision_metadata() {
+        Some(source) => json!({ "source_revision": source }),
+        None => json!({}),
+    }
+}
+
 /// `GET /api/v1/file/history` — bounded read-only recent history for one
 /// literal repo-relative path, starting at the clean commit recorded in the
 /// pinned immutable snapshot. The repository root is fixed by the server
@@ -2582,22 +2606,13 @@ fn v1_file_history_in(
         ));
     }
     check_snapshot(searcher, Some(snapshot_id))?;
-    let repo_root = configured_root
-        .or_else(|| searcher.source_root().map(Path::to_path_buf))
-        .ok_or_else(|| {
-            ApiError::history_repository_unavailable(
-                "no fixed authorized local repository root is configured for history".to_string(),
-            )
-        })?;
+    let repo_root = authorized_history_root(searcher, configured_root, "history")?;
     let options = FileHistoryOptions {
         limit: p.limit.unwrap_or(DEFAULT_HISTORY_LIMIT),
         max_commits_scanned: p.max_commits_scanned.unwrap_or(DEFAULT_MAX_COMMITS_SCANNED),
         max_output_bytes: p.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
     };
-    let manifest = match searcher.source_revision_metadata() {
-        Some(source) => json!({ "source_revision": source }),
-        None => json!({}),
-    };
+    let manifest = source_revision_manifest(searcher);
     let history = recent_file_history_for_snapshot(&repo_root, &manifest, &p.path, options)
         .map_err(history_api_error)?;
     Ok(Json(json!({
@@ -2621,6 +2636,162 @@ fn v1_file_history_in(
             .map(|reason| reason.as_str())
             .collect::<Vec<_>>(),
     })))
+}
+
+#[derive(Deserialize)]
+struct V1FileBlame {
+    path: String,
+    snapshot_id: Option<String>,
+    start_line: usize,
+    end_line: usize,
+}
+
+fn percent_decode_query_component(raw: &str) -> Option<String> {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return None;
+                }
+                let high = hex(bytes[index + 1])?;
+                let low = hex(bytes[index + 2])?;
+                out.push((high << 4) | low);
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn validate_blame_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let raw_key = pair.split_once('=').map(|(key, _)| key).unwrap_or(pair);
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(
+            key.as_str(),
+            "snapshot_id" | "path" | "start_line" | "end_line"
+        ) {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/file/blame; only snapshot_id, path, start_line and end_line are supported and server blame budgets are fixed"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn v1_file_blame(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1FileBlame>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_blame_query_parameters(raw.as_deref())?;
+    let configured_root = st.history_repo_root.clone();
+    run(&st, move |s| v1_file_blame_in(s, p, configured_root)).await
+}
+
+/// `GET /api/v1/file/blame` — bounded read-only line-range blame for one
+/// normalized repo-relative path at the clean commit recorded in the pinned
+/// immutable snapshot. Budgets are fixed to the library defaults (200 lines /
+/// 256 KiB / 5 s); request parameters cannot add budgets or select a
+/// repository/revision. 5 s is a library subprocess option, not an HTTP SLO.
+fn v1_file_blame_in(
+    searcher: &Searcher,
+    p: V1FileBlame,
+    configured_root: Option<PathBuf>,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().map(str::trim).unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/file/blame and must be non-empty".to_string(),
+        ));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let repo_root = authorized_history_root(searcher, configured_root, "blame")?;
+    let manifest = source_revision_manifest(searcher);
+    let options = FileBlameOptions::default();
+    let blame = pinned_file_blame_for_snapshot(
+        &repo_root,
+        &manifest,
+        &p.path,
+        p.start_line,
+        p.end_line,
+        options,
+    )
+    .map_err(blame_api_error)?;
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "recorded_commit": blame.recorded_commit,
+        "path": blame.path,
+        "start_line": blame.start_line,
+        "end_line": blame.end_line,
+        "max_lines": blame.max_lines,
+        "max_output_bytes": blame.max_output_bytes,
+        "timeout_ms": blame.timeout_ms,
+        "lines": blame.lines.iter().map(|line| json!({
+            "line_number": line.line_number,
+            "commit": line.commit,
+            "source_path": line.source_path,
+            "original_line": line.original_line,
+        })).collect::<Vec<_>>(),
+        "output_bytes": blame.output_bytes,
+        "complete": blame.complete,
+        "truncated": blame.truncated,
+        "shallow": blame.shallow,
+        "moves_copies_followed": blame.moves_copies_followed,
+        "attribution_note": blame.attribution_note,
+        "incomplete_reasons": blame
+            .incomplete_reasons
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect::<Vec<_>>(),
+    })))
+}
+
+fn blame_api_error(error: BlameError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        BlameError::History(inner) => history_api_error(inner),
+        BlameError::InvalidLineRange { .. }
+        | BlameError::LineRangeTooLarge { .. }
+        | BlameError::LineOutOfRange { .. } => ApiError::bad_request(message),
+        BlameError::UnsupportedConfiguration { .. } => {
+            ApiError::history_repository_unsupported(message)
+        }
+        BlameError::InvalidMaxLines { .. }
+        | BlameError::InvalidOutputByteCap { .. }
+        | BlameError::InvalidTimeoutMs { .. }
+        | BlameError::MalformedOutput { .. } => ApiError::internal(message),
+    }
 }
 
 /// Shared bounded file-window read used by GET /file and POST /context.
@@ -4617,6 +4788,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/search/ast",
             "/api/v1/file",
             "/api/v1/file/history",
+            "/api/v1/file/blame",
             "/api/v1/file/symbols",
             "/api/v1/tree",
             "/api/v1/include",
@@ -4646,6 +4818,9 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "history_commit_scan_max": MAX_COMMITS_SCANNED,
             "history_output_bytes_default": DEFAULT_MAX_OUTPUT_BYTES,
             "history_output_bytes_max": MAX_OUTPUT_BYTES,
+            "blame_max_lines": DEFAULT_BLAME_MAX_LINES,
+            "blame_max_output_bytes": DEFAULT_BLAME_MAX_OUTPUT_BYTES,
+            "blame_timeout_ms": DEFAULT_BLAME_TIMEOUT_MS,
             "symbols_limit_max": 500,
             "files_limit_max": 500,
             "spans_max": MAX_SPANS,
@@ -4671,6 +4846,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "snapshot_catalog": true,
             "file_outline": true,
             "file_history": true,
+            "file_blame": true,
             "tree_direct_children_pagination": true,
             "refs_keyset_cursor": true,
             "context_batch": true,

@@ -137,8 +137,8 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
   或缩小查询范围；这是有界性的有意代价。
 - 库内文件历史 + #70 最小只读 HTTP 入口；不证明 Git 对象签名/可信历史，
   不跟随 replace refs（`GIT_NO_REPLACE_OBJECTS=1`），本 history 接口不提供
-  blame/diff 内容、跨仓或 UI 入口（library 固定快照 blame 见
-  `docs/git-blame.md`，无 HTTP/UI）。HTTP 入口（`GET /api/v1/file/history`，必填显式
+  blame/diff 内容、跨仓或 UI 入口（固定快照 blame 库见 `docs/git-blame.md`，
+  HTTP adapter 见 `docs/api-v1.md` §4.3）。HTTP 入口（`GET /api/v1/file/history`，必填显式
   `snapshot_id` + `path`，可选 `limit`/`max_commits_scanned`/
   `max_output_bytes`）只读绑定服务端启动时固定的授权本地仓 root（或程序化
   构造未传 root 时回退到 immutable manifest 的 `root`）；请求不能选择仓库
