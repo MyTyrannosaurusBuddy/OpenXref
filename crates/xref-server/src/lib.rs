@@ -1190,10 +1190,11 @@ fn v1_search_ast_in_with_scan_limit(
 
 fn ast_check_deadline(
     deadline: Option<Instant>,
+    now: &mut dyn FnMut() -> Instant,
     scanned_files: usize,
     candidate_files: usize,
 ) -> Result<(), ApiError> {
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+    if deadline.is_some_and(|deadline| now() >= deadline) {
         let error: anyhow::Error = SearchDeadlineExceeded {
             scanned_files,
             candidate_files,
@@ -1279,13 +1280,25 @@ fn v1_search_ast_in_with_deadline(
     deadline: Option<Instant>,
     max_scan_files: usize,
 ) -> Result<Json<Value>, ApiError> {
+    let mut now = || Instant::now();
+    v1_search_ast_in_with_clock(searcher, p, budget, deadline, max_scan_files, &mut now)
+}
+
+fn v1_search_ast_in_with_clock(
+    searcher: &Searcher,
+    p: V1SearchAst,
+    budget: AstPlannerBudget,
+    deadline: Option<Instant>,
+    max_scan_files: usize,
+    now: &mut dyn FnMut() -> Instant,
+) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
-    ast_check_deadline(deadline, 0, 0)?;
+    ast_check_deadline(deadline, now, 0, 0)?;
     let ast = parse_query_ast(&p.q).map_err(|error| {
         ApiError::bad_request(format!("invalid query AST ({}): {error}", error.kind()))
     })?;
     let compiled = CompiledQueryAst::compile(&ast).map_err(ast_eval_api_error)?;
-    ast_check_deadline(deadline, 0, 0)?;
+    ast_check_deadline(deadline, now, 0, 0)?;
     let plan = searcher
         .plan_query_ast_candidates_with_budget(&ast, budget)
         .map_err(ast_eval_api_error)?;
@@ -1294,7 +1307,7 @@ fn v1_search_ast_in_with_deadline(
         .as_ref()
         .map(Vec::len)
         .unwrap_or_else(|| searcher.file_count());
-    ast_check_deadline(deadline, 0, candidate_files)?;
+    ast_check_deadline(deadline, now, 0, candidate_files)?;
     let mut scanned_files = 0usize;
     let mut matched_files: Vec<Value> = Vec::new();
     let mut scan_cap_hit = false;
@@ -1303,6 +1316,7 @@ fn v1_search_ast_in_with_deadline(
             if paths.is_empty() {
                 // Empty exact candidates return without touching any file
                 // metadata query or the full `files` table.
+                ast_check_deadline(deadline, now, 0, 0)?;
                 return Ok(Json(ast_search_response(
                     searcher,
                     matched_files,
@@ -1319,14 +1333,14 @@ fn v1_search_ast_in_with_deadline(
                     scan_cap_hit = true;
                     break;
                 }
-                ast_check_deadline(deadline, scanned_files, candidate_files)?;
+                ast_check_deadline(deadline, now, scanned_files, candidate_files)?;
                 let remaining = max_scan_files - scanned_files;
                 let take = remaining.min(AST_FILE_METAS_CHUNK);
                 let end = (path_index + take).min(paths.len());
                 let requested = &paths[path_index..end];
                 let metas = searcher.store().file_metas_by_paths(requested)?;
                 for meta in &metas {
-                    ast_check_deadline(deadline, scanned_files, candidate_files)?;
+                    ast_check_deadline(deadline, now, scanned_files, candidate_files)?;
                     scanned_files += 1;
                     evaluate_ast_meta(searcher, &compiled, meta, &mut matched_files)?;
                 }
@@ -1349,7 +1363,7 @@ fn v1_search_ast_in_with_deadline(
                     scan_cap_hit = true;
                     break;
                 }
-                ast_check_deadline(deadline, scanned_files, candidate_files)?;
+                ast_check_deadline(deadline, now, scanned_files, candidate_files)?;
                 let remaining = max_scan_files - scanned_files;
                 let take = remaining.min(AST_FILE_METAS_CHUNK);
                 let page = searcher.file_metas_in_order_page(offset, take);
@@ -1358,7 +1372,7 @@ fn v1_search_ast_in_with_deadline(
                 }
                 let fetched = page.len();
                 for meta in &page {
-                    ast_check_deadline(deadline, scanned_files, candidate_files)?;
+                    ast_check_deadline(deadline, now, scanned_files, candidate_files)?;
                     scanned_files += 1;
                     evaluate_ast_meta(searcher, &compiled, meta, &mut matched_files)?;
                 }
@@ -1370,6 +1384,9 @@ fn v1_search_ast_in_with_deadline(
             }
         }
     }
+    // The deadline may expire during the final file evaluation (or while a
+    // capped scan ends); never return a 200 result after expiry.
+    ast_check_deadline(deadline, now, scanned_files, candidate_files)?;
     Ok(Json(ast_search_response(
         searcher,
         matched_files,
@@ -4764,6 +4781,91 @@ mod tests {
         assert_eq!(capped["truncated"], true);
         assert_eq!(capped["partial_reason"], "ast_scan_file_limit_reached");
         assert_eq!(capped["files"].as_array().unwrap().len(), 260);
+    }
+
+    fn run_ast_with_ticking_clock(
+        searcher: &Searcher,
+        snapshot: &str,
+        q: &str,
+        max_scan_files: usize,
+        deadline_offset: Duration,
+    ) -> Result<Json<Value>, ApiError> {
+        let base = Instant::now();
+        let deadline = base.checked_add(deadline_offset);
+        let mut tick = 0u64;
+        let mut now = || {
+            let value = base + Duration::from_secs(tick);
+            tick += 1;
+            value
+        };
+        v1_search_ast_in_with_clock(
+            searcher,
+            V1SearchAst {
+                q: q.to_string(),
+                snapshot_id: Some(snapshot.to_string()),
+            },
+            AstPlannerBudget::default(),
+            deadline,
+            max_scan_files,
+            &mut now,
+        )
+    }
+
+    #[test]
+    fn search_ast_deadline_expiring_during_last_evaluation_returns_504_on_both_paths() {
+        let (root, idx, snapshot) = build_search_fixture();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+
+        // Finite candidates: 5 files. Fake clock ticks once per deadline check:
+        // 0 snapshot, 1 compile, 2 plan, 3 chunk, 4..8 each file, 9 final.
+        // Deadline at 8.5s passes the last file check (8s) and fails only at
+        // the common final check (9s): must be typed 504, not 200 complete.
+        let crossing = run_ast_with_ticking_clock(
+            &searcher,
+            &snapshot,
+            "needle",
+            10,
+            Duration::from_millis(8_500),
+        )
+        .unwrap_err();
+        assert_eq!(crossing.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(crossing.code, "search_deadline_exceeded");
+        assert!(crossing.message.contains("deadline exceeded"));
+
+        let Json(ok) = run_ast_with_ticking_clock(
+            &searcher,
+            &snapshot,
+            "needle",
+            10,
+            Duration::from_secs(100),
+        )
+        .unwrap();
+        assert_eq!(ok["complete"], true);
+        assert_eq!(ok["truncated"], false);
+        assert_eq!(ok["full_scan"], false);
+        assert_eq!(ok["candidate_files"], 5);
+        assert_eq!(ok["scanned_files"], 5);
+        assert_eq!(ok["files"].as_array().unwrap().len(), 5);
+
+        // Full-scan cap branch: query "a" forces full scan, max_scan=2 stops
+        // after 2 of 5 files. Ticks: 0 snapshot, 1 compile, 2 plan, 3 page,
+        // 4 file0, 5 file1, 6 final. Deadline at 5.5s passes file1 (5s) and
+        // fails the final check (6s): typed 504 instead of a capped 200.
+        let cap_crossing =
+            run_ast_with_ticking_clock(&searcher, &snapshot, "a", 2, Duration::from_millis(5_500))
+                .unwrap_err();
+        assert_eq!(cap_crossing.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(cap_crossing.code, "search_deadline_exceeded");
+
+        let Json(cap_ok) =
+            run_ast_with_ticking_clock(&searcher, &snapshot, "a", 2, Duration::from_secs(100))
+                .unwrap();
+        assert_eq!(cap_ok["complete"], false);
+        assert_eq!(cap_ok["truncated"], true);
+        assert_eq!(cap_ok["partial_reason"], "ast_scan_file_limit_reached");
+        assert_eq!(cap_ok["candidate_files"], 5);
+        assert_eq!(cap_ok["scanned_files"], 2);
+        assert_eq!(cap_ok["full_scan"], true);
     }
 
     fn test_state_with_static(

@@ -296,10 +296,11 @@ hits 按 `(start_byte,end_byte)` 排序去重）、`candidate_files`、`scanned_
 planner（每次请求使用进程配置预算，默认 `DEFAULT_AST_PLANNER_BUDGET`）与
 `CompiledQueryAst`（path regex 编译一次）；有 `MAX_AST_SCAN_FILES=10000`
 评估文件硬上限。**执行期限**：共享 HTTP search 5 s 期限在请求进入时（parse/
-compile/规划之前）起算并检查，parse/compile 后、规划后及每个文件评估前都
-检查，超时返回 typed `504 search_deadline_exceeded`；单次 parse/compile/
-planner 调用内部不可抢占（planner 自身有预算），但已过期后不会开始文件扫描
-或返回计划结果。**有界工作**：空精确候选（`files=Some([])`）只做期限检查，
+compile/规划之前）起算并检查，parse/compile 后、规划后、每个文件评估前及
+**所有结果返回前（含最后一次评估跨越期限与 cap 提前结束）**都检查，超时返回
+typed `504 search_deadline_exceeded`；单次 parse/compile/planner 调用内部不可
+抢占（planner 自身有预算），但已过期后不会开始文件扫描或返回计划结果，也绝不
+在最后一次评估期间过期后仍以 200 返回。**有界工作**：空精确候选（`files=Some([])`）只做期限检查，
 随后直接返回 `files=[]/candidate_files=0/scanned_files=0/full_scan=false/
 complete=true`，不查询 `files` 表；有限候选只按候选路径经 `files.path_key`
 唯一索引分块批量取 `FileMeta`（每批 ≤256，不物化全表）；`full_scan`（正常或
@@ -333,6 +334,13 @@ complete=true`，不查询 `files` 表；有限候选只按候选路径经 `file
 `search_ast_full_scan_pages_are_sorted_and_scan_cap_is_exact` 用 300 文件
 fixture 验证 full-scan 内存分页（跨 256 批）路径排序、全部扫描 `complete=true`
 与上限 260 时精确扫描 260/300 且 `ast_scan_file_limit_reached`。
+`crates/xref-server/src/lib.rs` 单测
+`search_ast_deadline_expiring_during_last_evaluation_returns_504_on_both_paths`
+用每次检查递增固定秒数的可注入 fake clock（无 sleep）：有限候选 5 文件 deadline
+卡在最后一次评估后、返回前过期 → typed 504（未过期对照 `complete=true`/
+`scanned_files=5`）；full-scan cap 分支 max_scan=2 的第 2 个文件评估后、返回前
+过期 → typed 504（未过期对照 `complete=false`/`truncated=true`/
+`partial_reason="ast_scan_file_limit_reached"`/`scanned_files=2`）。
 `crates/xref-index/src/store.rs` 单测
 `file_metas_by_paths_uses_path_key_index_and_preserves_input_order` 验证候选批量
 查询使用 `path_key` 唯一索引（`EXPLAIN QUERY PLAN` 非 `SCAN files`）、保持
