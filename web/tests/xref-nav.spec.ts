@@ -4510,6 +4510,9 @@ test('file history partial, zero, loading, 409 and failure states stay distinct 
   await expect(page.locator('.file-history-loading')).toBeVisible()
   await expect(page.locator('.file-history-partial')).toBeVisible()
   await expect(page.locator('.file-history-partial')).toContainText('commit_scan_limit_reached')
+  await expect(page.locator('.file-history-partial')).toContainText(
+    'cut off by a scan/entry/output cap',
+  )
   await expect(page.locator('.file-history-partial')).toContainText('not complete')
   await expect(page.locator('.file-history-partial')).toContainText('no pagination')
   await expect(page.locator('.file-history-complete')).toHaveCount(0)
@@ -4562,6 +4565,118 @@ test('file history partial, zero, loading, 409 and failure states stay distinct 
   await expect(page.locator('.file-history-error')).toBeVisible()
   await expect(page.locator('.file-history-error')).toContainText('HTTP 500')
   await expect(page.locator('.cm-content')).toContainText('😀x')
+})
+
+test('file history partial wording differentiates shallow clone from scan cap', async ({
+  page,
+}) => {
+  const historyResponse = (
+    path: string,
+    overrides: Partial<{
+      complete: boolean
+      truncated: boolean
+      shallow: boolean
+      incomplete_reasons: string[]
+    }>,
+  ) => ({
+    status: 200,
+    json: {
+      snapshot_id: SNAPSHOT,
+      recorded_commit: 'dddddddddddddddddddddddddddddddddddddddd',
+      path,
+      limit: 20,
+      max_commits_scanned: 1,
+      max_output_bytes: 262144,
+      entries: [],
+      commits_scanned: 1,
+      output_bytes: 40,
+      complete: true,
+      truncated: false,
+      shallow: false,
+      renames_followed: false,
+      rename_boundary_note: 'literal path only; renames are not followed',
+      incomplete_reasons: [],
+      ...overrides,
+    },
+  })
+  await installMocks(page, {
+    fileHistory: (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      if (path === 'src/systemcalls.c') {
+        return historyResponse(path, {
+          complete: false,
+          truncated: false,
+          shallow: true,
+          incomplete_reasons: ['shallow_repository'],
+        })
+      }
+      if (path === 'src/defs.c') {
+        return historyResponse(path, {
+          complete: false,
+          truncated: true,
+          shallow: false,
+          incomplete_reasons: ['commit_scan_limit_reached'],
+        })
+      }
+      return historyResponse(path, {
+        complete: false,
+        truncated: false,
+        shallow: false,
+        incomplete_reasons: ['custom_reason'],
+      })
+    },
+  })
+
+  // Shallow clone: incomplete but NOT capped; must not claim scan/limit cap.
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-history-open').click()
+  const shallow = page.locator('.file-history-partial')
+  await expect(shallow).toBeVisible()
+  await expect(shallow).toHaveAttribute('data-complete', 'false')
+  await expect(shallow).toHaveAttribute(
+    'data-incomplete-reasons',
+    'shallow_repository',
+  )
+  await expect(shallow).toContainText('shallow_repository')
+  await expect(shallow).toContainText('shallow clone')
+  await expect(shallow).toContainText('history may be incomplete')
+  await expect(shallow).not.toContainText(/cap/i)
+  await expect(shallow).not.toContainText(/cut off/i)
+  await expect(shallow).toContainText('not complete')
+  await expect(shallow).toContainText('no pagination')
+
+  // Positive control: full clone hitting max_commits_scanned -> truncated cap.
+  await page.goto(`./?path=src/defs.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await page.locator('.file-history-open').click()
+  const capped = page.locator('.file-history-partial')
+  await expect(capped).toBeVisible()
+  await expect(capped).toHaveAttribute('data-complete', 'false')
+  await expect(capped).toHaveAttribute(
+    'data-incomplete-reasons',
+    'commit_scan_limit_reached',
+  )
+  await expect(capped).toContainText('commit_scan_limit_reached')
+  await expect(capped).toContainText('cut off by a scan/entry/output cap')
+  await expect(capped).not.toContainText('shallow')
+  await expect(capped).toContainText('not complete')
+  await expect(capped).toContainText('no pagination')
+
+  // Unknown/other reason: only state incomplete, do not assert a cap.
+  await page.goto(`./?path=src/two.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await page.locator('.file-history-open').click()
+  const other = page.locator('.file-history-partial')
+  await expect(other).toBeVisible()
+  await expect(other).toHaveAttribute('data-incomplete-reasons', 'custom_reason')
+  await expect(other).toContainText('custom_reason')
+  await expect(other).not.toContainText(/cap/i)
+  await expect(other).not.toContainText(/cut off/i)
+  await expect(other).toContainText('the result is incomplete')
+  await expect(other).toContainText('not complete')
+  await expect(other).toContainText('no pagination')
+  await expect(page.locator('.cm-content')).toContainText('fast')
 })
 
 test('file history unavailable capability keeps the file readable without a request', async ({

@@ -2379,11 +2379,31 @@ function renderFileHistory(panel: HTMLElement, res: FileHistoryResponse) {
     ),
   )
   if (!res.complete) {
+    const reasons = res.incomplete_reasons
+    const capReasons = new Set([
+      'limit_reached',
+      'commit_scan_limit_reached',
+      'output_byte_limit_reached',
+    ])
+    const capped = res.truncated || reasons.some((reason) => capReasons.has(reason))
+    const shallow = res.shallow || reasons.includes('shallow_repository')
+    const otherReasons = reasons.filter(
+      (reason) => !capReasons.has(reason) && reason !== 'shallow_repository',
+    )
+    const details: string[] = []
+    if (capped) details.push('results were cut off by a scan/entry/output cap')
+    if (shallow) {
+      details.push(
+        'the repository is a shallow clone, so history may be incomplete',
+      )
+    }
+    if (otherReasons.length > 0 || (!capped && !shallow)) {
+      details.push('the result is incomplete')
+    }
     const partial = el(
       'div',
       'file-history-partial',
-      `Partial history (${res.incomplete_reasons.join(', ') || 'incomplete'}): results were cut off by a scan/limit cap; this is not complete and no pagination is available.` +
-        (res.shallow ? ' The repository is shallow.' : ''),
+      `Partial history (${reasons.join(', ') || 'incomplete'}): ${details.join('; ')}; this is not complete and no pagination is available.`,
     )
     partial.dataset.complete = 'false'
     partial.dataset.incompleteReasons = res.incomplete_reasons.join(',')
