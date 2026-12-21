@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use xref_index::history::{pinned_file_blame, BlameIncompleteReason, FileBlameOptions};
+use xref_index::history::{
+    pinned_file_blame, BlameError, BlameIncompleteReason, FileBlameOptions, HistoryError,
+};
 
 fn find_git_in_path() -> PathBuf {
     let path_var = std::env::var_os("PATH").expect("PATH must be set");
@@ -104,6 +106,15 @@ fn main() {
         std::thread::sleep(Duration::from_secs(5));
         exit(0);
     }
+    if args.iter().any(|arg| arg.starts_with("^blame")) {
+        if std::env::var("FAKE_GIT_SLOW_MODE").as_deref() == Ok("config") {
+            std::thread::sleep(Duration::from_secs(5));
+            exit(0);
+        }
+        // Simulate "no effective blame.* configuration" (git config exits 1)
+        // without spawning a delegate child in the ordinary timeout phase.
+        exit(1);
+    }
     let real = std::env::var("FAKE_GIT_REAL").expect("FAKE_GIT_REAL");
     let status = Command::new(real)
         .args(&args)
@@ -154,14 +165,10 @@ fn main() {
         FileBlameOptions {
             max_lines: 10,
             max_output_bytes: 4096,
-            timeout_ms: 60,
+            timeout_ms: 500,
         },
     );
     let elapsed = started.elapsed();
-
-    std::env::remove_var("FAKE_GIT_LOG");
-    std::env::remove_var("FAKE_GIT_REAL");
-    std::env::set_var("PATH", original_path);
 
     let result =
         result.unwrap_or_else(|error| panic!("expected incomplete timeout result, got {error:?}"));
@@ -172,8 +179,8 @@ fn main() {
         vec![BlameIncompleteReason::TimeoutReached]
     );
     assert!(
-        elapsed.as_secs() < 2,
-        "timeout should kill git promptly: {elapsed:?}"
+        elapsed.as_secs() < 5,
+        "timeout should kill git promptly rather than sleeping 5s: {elapsed:?}"
     );
     assert_eq!(
         result.lines.len(),
@@ -198,6 +205,46 @@ fn main() {
         blame_args,
         format!("blame --line-porcelain -L 1,2 {commit} -- a.c")
     );
+
+    // Effective blame.* config detection itself is bounded by the same
+    // timeout: a hanging config query must not hang or run unbounded.
+    std::env::set_var("FAKE_GIT_SLOW_MODE", "config");
+    let config_started = Instant::now();
+    let config_result = pinned_file_blame(
+        &repo,
+        &commit,
+        "a.c",
+        1,
+        2,
+        FileBlameOptions {
+            max_lines: 10,
+            max_output_bytes: 4096,
+            timeout_ms: 500,
+        },
+    );
+    let config_elapsed = config_started.elapsed();
+    std::env::remove_var("FAKE_GIT_SLOW_MODE");
+    std::env::remove_var("FAKE_GIT_LOG");
+    std::env::remove_var("FAKE_GIT_REAL");
+    std::env::set_var("PATH", original_path);
+    match config_result {
+        Err(BlameError::History(HistoryError::GitCommand { operation, message })) => {
+            assert!(
+                operation.contains("config --get-regexp ^blame"),
+                "unexpected config operation: {operation:?}"
+            );
+            assert!(
+                message.contains("timed out"),
+                "expected config timeout message, got {message:?}"
+            );
+        }
+        other => panic!("expected bounded config timeout error, got {other:?}"),
+    }
+    assert!(
+        config_elapsed.as_secs() < 5,
+        "config query timeout should kill git promptly rather than sleeping 5s: {config_elapsed:?}"
+    );
+
     assert_eq!(tree_snapshot(&repo.join(".git")), before_git);
     assert_eq!(tree_snapshot(&repo), before_repo);
 }

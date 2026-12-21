@@ -36,7 +36,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -635,6 +635,7 @@ fn run_git_bounded(
     let stderr_pipe = child.stderr.take();
     let stdout_limit_flag = Arc::new(AtomicBool::new(false));
     let stdout_flag_reader = Arc::clone(&stdout_limit_flag);
+    let (stdout_tx, stdout_rx) = mpsc::channel();
     let stdout_thread = thread::spawn(move || {
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -656,8 +657,9 @@ fn run_git_bounded(
                 Err(_) => break,
             }
         }
-        (buffer, exceeded)
+        let _ = stdout_tx.send((buffer, exceeded));
     });
+    let (stderr_tx, stderr_rx) = mpsc::channel();
     let stderr_thread = stderr_pipe.map(|mut pipe| {
         thread::spawn(move || {
             let mut buffer = Vec::new();
@@ -676,7 +678,7 @@ fn run_git_bounded(
                     Err(_) => break,
                 }
             }
-            buffer
+            let _ = stderr_tx.send(buffer);
         })
     });
 
@@ -711,11 +713,34 @@ fn run_git_bounded(
         let remaining = deadline.saturating_duration_since(now);
         thread::sleep(remaining.min(Duration::from_millis(5)));
     };
-    let (stdout, stdout_reader_truncated) =
-        stdout_thread.join().unwrap_or_else(|_| (Vec::new(), true));
-    let stderr_bytes = stderr_thread
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
+    let reader_grace = Duration::from_millis(500);
+    let (stdout, stdout_reader_truncated, stdout_stalled) =
+        match stdout_rx.recv_timeout(reader_grace) {
+            Ok((buffer, exceeded)) => {
+                let _ = stdout_thread.join();
+                (buffer, exceeded, false)
+            }
+            Err(_) => {
+                // A descendant may have inherited the pipe; never let pipe
+                // draining turn a bounded timeout into an unbounded hang.
+                drop(stdout_thread);
+                (Vec::new(), false, true)
+            }
+        };
+    let stderr_bytes = match stderr_thread {
+        Some(handle) => match stderr_rx.recv_timeout(reader_grace) {
+            Ok(buffer) => {
+                let _ = handle.join();
+                buffer
+            }
+            Err(_) => {
+                drop(handle);
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    let timed_out = timed_out || stdout_stalled;
     let stdout_truncated = stdout_reader_truncated || killed_for_output;
     let success =
         !timed_out && !stdout_truncated && status.map(|exit| exit.success()).unwrap_or(false);
@@ -1028,21 +1053,33 @@ fn verify_repo_root(repo_root: &Path) -> Result<(), HistoryError> {
     Ok(())
 }
 
-fn config_query_absent(output: &GitOutput) -> bool {
-    !output.success
-        && output.exit_code == Some(1)
-        && output.stdout.is_empty()
-        && output.stderr.is_empty()
+fn config_query_absent_fields(
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    stderr: &str,
+) -> bool {
+    !success && exit_code == Some(1) && stdout.is_empty() && stderr.is_empty()
 }
 
-fn ensure_no_blame_configuration(repo_root: &Path) -> Result<(), BlameError> {
+fn config_query_absent(output: &GitOutput) -> bool {
+    config_query_absent_fields(
+        output.success,
+        output.exit_code,
+        &output.stdout,
+        &output.stderr,
+    )
+}
+
+fn ensure_no_blame_configuration(repo_root: &Path, timeout_ms: u64) -> Result<(), BlameError> {
     // Effective config includes repo local/worktree, global, system, includes
     // and inherited GIT_CONFIG_* environment. Query all blame.* keys with a
-    // fixed read-only pattern; fail closed before invoking blame so
-    // blame.ignoreRevsFile (which is resolved against the worktree) and other
-    // attribution/output-changing keys can never read the worktree or drift
-    // same-pin results, even when the referenced file is missing.
-    let output = run_git(
+    // fixed read-only pattern under the same wall-clock and output bounds as
+    // blame itself; fail closed before invoking blame so blame.ignoreRevsFile
+    // (which is resolved against the worktree) and other attribution/output-
+    // changing keys can never read the worktree or drift same-pin results,
+    // even when the referenced file is missing.
+    let output = run_git_bounded(
         repo_root,
         "config --get-regexp ^blame\\.",
         &[
@@ -1051,11 +1088,16 @@ fn ensure_no_blame_configuration(repo_root: &Path) -> Result<(), BlameError> {
             BLAME_CONFIG_PATTERN.to_string(),
         ],
         MAX_REV_PARSE_OUTPUT_BYTES,
+        timeout_ms,
     )?;
-    if output.stdout_truncated {
+    if output.timed_out || output.stdout_truncated {
         return Err(BlameError::History(HistoryError::GitCommand {
             operation: "config --get-regexp ^blame\\.",
-            message: "git config output exceeded bound".to_string(),
+            message: if output.timed_out {
+                format!("git config query timed out after {timeout_ms} ms")
+            } else {
+                "git config output exceeded bound".to_string()
+            },
         }));
     }
     if output.success {
@@ -1082,7 +1124,12 @@ fn ensure_no_blame_configuration(repo_root: &Path) -> Result<(), BlameError> {
             message: "git config exited successfully with empty output".to_string(),
         }));
     }
-    if !config_query_absent(&output) {
+    if !config_query_absent_fields(
+        output.success,
+        output.exit_code,
+        &output.stdout,
+        &output.stderr,
+    ) {
         return Err(BlameError::History(HistoryError::GitCommand {
             operation: "config --get-regexp ^blame\\.",
             message: if output.stderr.is_empty() {
@@ -1679,7 +1726,7 @@ pub fn pinned_file_blame(
     ensure_supported_git_version()?;
     verify_repo_root(repo_root)?;
     ensure_not_partial_clone(repo_root)?;
-    ensure_no_blame_configuration(repo_root)?;
+    ensure_no_blame_configuration(repo_root, options.timeout_ms)?;
     let shallow = repository_is_shallow(repo_root)?;
     verify_commit(repo_root, &recorded_commit)?;
     verify_path_at_commit(repo_root, &recorded_commit, path)?;

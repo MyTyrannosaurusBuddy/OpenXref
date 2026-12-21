@@ -127,8 +127,10 @@ blame 复用文件历史同一套保护，不重造：
   `History(UnsupportedRepository)`，不 fetch；
 - **有效 `blame.*` 配置隔离**：调用 blame 前用固定只读形状
   `git config --get-regexp ^blame\.`（白名单只接受这一固定内部 pattern，不接受
-  调用方参数）读取 effective config（含 repo local/worktree、global、system、
-  include 及继承的 `GIT_CONFIG_*` 环境）。只要存在任一有效 `blame.*` 键
+  调用方参数；同样走 bounded 子进程，应用 `timeout_ms` 与
+  `MAX_REV_PARSE_OUTPUT_BYTES`，超时/截断返回 typed `GitCommand`）读取
+  effective config（含 repo local/worktree、global、system、include 及继承的
+  `GIT_CONFIG_*` 环境）。只要存在任一有效 `blame.*` 键
   （包括但不限于 `blame.ignoreRevsFile`、`blame.showRoot`、
   `blame.blankBoundary`、`blame.markUnblamableLines`、`blame.markIgnoredLines`、
   `blame.showEmail`、`blame.date`、`blame.coloring` 及未来同前缀键），立即返回
@@ -148,7 +150,8 @@ blame 复用文件历史同一套保护，不重造：
   `--line-porcelain` 的源码内容行被丢弃、不进入返回值；
 - 不调用 `fetch`/`checkout`/任何写命令；blame 始终以 `<recorded_commit> -- <path>`
   从对象库读取，不读工作树、不切换 checkout。stderr 读取同样有界（64 KiB 上限
-  并持续 drain 防止阻塞）；超时/超输出预算会终止子进程并回收。
+  并持续 drain 防止阻塞）；超时/超输出预算会终止子进程并回收，pipe reader 等待
+  也有上限（500ms grace），避免后代继承 pipe 时 join 无限阻塞。
 
 ## Porcelain 映射与语义边界
 
@@ -213,9 +216,11 @@ cargo test -p xref-index --lib history
   config 检测同样 typed 拒绝；清空后基线正常。
 - `crates/xref-index/tests/git_blame_timeout.rs`：
   `pinned_blame_timeout_kills_child_and_returns_typed_incomplete_result` 用真实
-  进程边界 fake git（先输出一条完整 porcelain 记录再 sleep）验证 60ms 子进程
+  进程边界 fake git（先输出一条完整 porcelain 记录再 sleep）验证 500ms 子进程
   时间上限返回 `complete=false`/`truncated=true`/`TimeoutReached`、保留已解析
-  行、及时杀子进程、精确调用参数无 `-M`/`-C`，仓库与 `.git` 不变。
+  行、及时杀子进程、精确调用参数无 `-M`/`-C`，仓库与 `.git` 不变；同一测试
+  还让 `config --get-regexp ^blame\.` 挂起，验证有效配置检测同样在时限内终止并
+  返回 typed `GitCommand` 超时错误。
 - `crates/xref-index/tests/git_history_version.rs` 扩展验证 blame 同样继承
   Git >=2.45 版本门槛（2.44 在仓库命令前拒绝、2.45 通过并调用 read-only blame）。
 - `history.rs` 单测 `blame_options_ranges_parser_and_read_only_args_are_strict`
