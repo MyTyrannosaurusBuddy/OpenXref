@@ -1528,6 +1528,10 @@ fn basename_top_k_searcher_validates_query_and_matches_snapshot_oracle() {
         "a/100%_literal.c",
         "a/a_b.c",
         "a/axb.c",
+        "a/file.c",
+        "b/File.c",
+        "u1/café.c",
+        "u2/cafe\u{0301}.c",
         "root.c",
     ];
     for path in paths {
@@ -1570,6 +1574,11 @@ fn basename_top_k_searcher_validates_query_and_matches_snapshot_oracle() {
         "100%_literal.c",
         "a_b.c",
         "axb.c",
+        "file.c",
+        "File.c",
+        "café.c",
+        "cafe\u{0301}.c",
+        "cafe.c",
         "root.c",
         "missing.c",
         "dup%",
@@ -1610,6 +1619,22 @@ fn basename_top_k_searcher_validates_query_and_matches_snapshot_oracle() {
         .entries
         .iter()
         .all(|entry| entry.path == "a/axb.c"));
+    for (basename, expected_path) in [
+        ("file.c", "a/file.c"),
+        ("File.c", "b/File.c"),
+        ("café.c", "u1/café.c"),
+        ("cafe\u{0301}.c", "u2/cafe\u{0301}.c"),
+    ] {
+        let page = assert_page(basename, Some(10), "case and unicode literal");
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_path],
+            "literal basename {basename:?}"
+        );
+    }
     let missing = assert_page("no_such.c", Some(10), "missing basename");
     assert!(missing.entries.is_empty());
     assert!(!missing.truncated);

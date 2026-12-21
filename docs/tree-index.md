@@ -222,9 +222,12 @@
     （build_ms 约 10k ~0.1s / 100k ~1.2s 的本机 debug 观测，不是 release
     benchmark 或 AOSP 生产结论）。
   - `basename_top_k_searcher_validates_query_and_matches_snapshot_oracle`：
-    真实临时索引（`a/dup.c`、`b/dup.c`、空格、字面 `%`/`_`、`axb.c`、根文件）
-    用 `store().all_files()` oracle 对拍 default/1/2/20/100 limit；验证默认 20、
-    `truncated`/`K+1`、逐项 work；拒绝 limit 0/101、空串、`/`、`\`、NUL、
+    真实临时索引（同名异目录 `a/dup.c`/`b/dup.c`、大小写 `a/file.c`/`b/File.c`、
+    组合/分解 Unicode `u1/café.c`/`u2/cafe\u{0301}.c`、空格 `a/space name.c`、
+    字面 `%`/`_` `a/100%_literal.c`/`a/a_b.c`/`a/axb.c`、根文件）用
+    `store().all_files()` oracle 对拍 default/1/2/20/100 limit；验证默认 20、
+    `truncated`/`K+1`、大小写与组合/分解 Unicode 各自只命中字面相同 basename
+    （`cafe.c` 无命中）、逐项 work；拒绝 limit 0/101、空串、`/`、`\`、NUL、
     4097 字节，4096 字节合法返回空；basename-only 查询不把 `dup%`/`d_p.c`
     当作通配符。
   - `basename_top_k_incremental_rename_isolates_old_pinned_snapshot`：真实
