@@ -210,7 +210,9 @@ on the command line. Actual execution requires a host that can run the
 bundles' packaged binary; a cross-platform `--dry-run` verifies bundle
 identity only. Fixed bundle SHAs, commands, and the Linux actual-run evidence
 plus native Windows x86_64 fixed-package actual-run (#69: 21→22
-reject/rollback-read and 22→22 read/rollback) are recorded in
+reject/rollback-read and 22→22 read/rollback) and native macOS arm64
+fixed-package actual-run (#73: same two modes on GitHub macos-latest,
+`host_platform: darwin/arm64`) are recorded in
 `docs/release-external-checksums.md`.
 
 ## Source and user data

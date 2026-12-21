@@ -397,8 +397,50 @@ bash deploy/release/upgrade-rollback-smoke.sh --dry-run \
   CURRENT 与旧 generation 树的逐字节不变由门禁的 `old-index-unchanged` /
   `rollback-index-unchanged` 检查记录。该实跑只验证这两对本地 Windows 包，
   未修改发布流程/tag/迁移，未重跑 Linux 或 macOS。
-- **macOS**：未实跑（无 macOS 主机与固定 macOS bundle）；`--dry-run` 逻辑平台
-  无关但未在 macOS 上执行，不报绿。
+- **原生 macOS arm64 实跑（#73，GitHub 原生 `macos-latest` runner，
+  workflow run `50749379458`，工作流提交 `d8b79fb`）**：在同一个
+  macOS arm64 runner 上，为固定提交分别建 clean detached worktree，执行各
+  commit 的 `web: npm ci && npm run build`、`GITHUB_SHA="" cargo build --release
+  --locked -p xref-cli`、`deploy/release/package.sh ci-<short> macos <dist>`
+  打出三份本地归档（`package.sh` 校验 clean HEAD/binary 自报一致；未修改发布
+  流程/tag/迁移/签名），再以现有 `upgrade-rollback-smoke.sh` 实跑两组原生
+  Gate。主机：macOS 26.7.3 arm64（Darwin 25.6.0 arm64）、Rust 1.99.1、
+  Node v22.24.0、Python 3.15.3；`host_platform: darwin/arm64`，`dry_run:
+  false`，`golden_sha256: 89b8602f1ec876f48f289f65db71a1de5c9324df56006a1d7904754c38ac46b9`，
+  两次最终成功行均为 `upgrade rollback smoke ok`。
+
+  | 角色 | 归档 | archive SHA-256 | build SHA | format | extractor |
+  |---|---|---|---|---|---|
+  | 旧包（format 21） | `openxref-ci-89b9297-macos.tar.gz` | `4e6519ff240f2fddf110ab0d24f9008db1db8c859a164fb474ade28e0b59d30c` | `89b9297136df453f8e68260beae228bc852c9f08` | 21 | 43 |
+  | 旧包（format 22） | `openxref-ci-c2fad54-macos.tar.gz` | `cc2ac313055fb3e41f7d15c2a157a2ec28b0e88efd64e7c55db38ed3a2db6d88` | `c2fad5449f14003ec95d00125d267972d1fdf599` | 22 | 43 |
+  | 新包（format 22） | `openxref-ci-25a86c7-macos.tar.gz` | `c20e0cf3152ecf7c1f1fcae211b88acf6b02e92b45c744bd2400c4702bef3d8e` | `25a86c791f2e1ecdd0427e72d20341a4b58012fb` | 22 | 43 |
+
+  两次实跑均使用**同一个新包 digest** `c20e0cf3152ecf7c1f1fcae211b88acf6b02e92b45c744bd2400c4702bef3d8e`：
+
+  - 21→22（`mode: unsupported-format-reject`，`old_generation:
+    gen-1797837596327`）：`checks: archive-verify, old-index, content-golden,
+    sidecars-validated, new-format-rejected, old-index-unchanged,
+    rollback-old-read, rollback-index-unchanged`；`sqlite_sidecars:
+    generations/gen-1797837596327/index.sqlite-shm=32768;...-wal=0`；新包
+    CLI/serve 均拒绝 format 21 且旧索引树逐字节未变，旧包回退读取 golden
+    搜索/文件/`snapshot_id` 通过。
+  - 22→22（`mode: same-format-read`，`old_generation:
+    gen-1797837597502`）：`checks: archive-verify, old-index, content-golden,
+    sidecars-validated, new-read, old-index-unchanged, rollback-old-read,
+    rollback-index-unchanged`；`sqlite_sidecars:
+    generations/gen-1797837597502/index.sqlite-shm=32768;...-wal=0`；新包
+    CLI/serve 读取旧代通过 golden，旧包回退同样通过，CURRENT/索引树前后
+    逐字节未变。
+
+  原始 Gate 日志与上述三份归档、`archive-sha256.txt`、`host-info.txt` 保存在
+  GitHub Actions artifact `openxref-macos-upgrade-gate`（run `50749379458`）
+  与本地副本 `C:\Users\wxj\AppData\Local\Temp\opencode\openxref-73\`；完整日志
+  同时附在 issue #73 评论。该验证工作流为独立手动
+  `.github/workflows/macos-upgrade-gate.yml`，只用于构建固定位点并实跑既有
+  Gate（早期两次手册 workflow 失败原因分别是未清 `GITHUB_SHA` 导致 build.rs
+  拒绝错误 stamp 与验证步骤误写 `host_platform: macos/` 而 Python 报告
+  `darwin/arm64`，均非 Gate 缺口且已修正）；未改 release workflow/tag/签名/
+  迁移，未重跑 Linux/Windows。
 
 限制：门禁只验证给定两个同平台 package 的读取/拒绝/回退，不验证新包对旧索引
 执行 `xref index`/迁移、跨平台打包矩阵或签名/发布；真实运行要求宿主可执行包内
@@ -407,7 +449,8 @@ extractor 版本及固定 fixture 内容，版本或内容变化须显式更新 
 测试期望；文件/命中文本按 CRLF/CR→LF 规范化比较（path/行窗/snapshot_id 精确），
 不验证行尾字节本身；身份信任锚仍是当前仓库的 `verify-archive.sh`/
 `verify-manifest.py` 和 `RELEASE-INFO.json`（同 D 切片威胁模型，不是可复现构建或
-签名证明）。真实实跑已覆盖 Linux x86_64 WSL2（固定 Linux 包）与原生
-Windows x86_64（#69 固定 Windows 包：21→22 拒绝/旧包回读、22→22 读回/回退）；
-macOS 未运行。CI 的 `Release gate unit tests` 运行 15 项 hermetic 测试；未改
-package/install dry-run 或 release workflow 主干。
+签名证明）。真实实跑已覆盖 Linux x86_64 WSL2（固定 Linux 包）、原生
+Windows x86_64（#69 固定 Windows 包：21→22 拒绝/旧包回读、22→22 读回/回退）
+与原生 macOS arm64（#73 GitHub `macos-latest` runner 固定 macOS 包：两组同样
+模式通过，见上）；CI 的 `Release gate unit tests` 运行 15 项 hermetic 测试；
+未改 package/install dry-run 或 release workflow 主干。
