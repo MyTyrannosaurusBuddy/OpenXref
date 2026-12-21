@@ -295,30 +295,51 @@ hits 按 `(start_byte,end_byte)` 排序去重）、`candidate_files`、`scanned_
 `full_scan`、`complete`、`truncated`、`partial_reason`。执行复用保守候选
 planner（每次请求使用进程配置预算，默认 `DEFAULT_AST_PLANNER_BUDGET`）与
 `CompiledQueryAst`（path regex 编译一次）；有 `MAX_AST_SCAN_FILES=10000`
-评估文件硬上限并共享 HTTP search 5 s 执行期限（超时 504
-`search_deadline_exceeded`）。**预算降级**：候选 planner 预算耗尽时返回
+评估文件硬上限。**执行期限**：共享 HTTP search 5 s 期限在请求进入时（parse/
+compile/规划之前）起算并检查，parse/compile 后、规划后及每个文件评估前都
+检查，超时返回 typed `504 search_deadline_exceeded`；单次 parse/compile/
+planner 调用内部不可抢占（planner 自身有预算），但已过期后不会开始文件扫描
+或返回计划结果。**有界工作**：空精确候选（`files=Some([])`）只做期限检查，
+随后直接返回 `files=[]/candidate_files=0/scanned_files=0/full_scan=false/
+complete=true`，不查询 `files` 表；有限候选只按候选路径经 `files.path_key`
+唯一索引分块批量取 `FileMeta`（每批 ≤256，不物化全表）；`full_scan`（正常或
+预算降级）从已加载不可变 snapshot 的 `(path,id)` 排序内存页分批读取
+`FileMeta`（每批 ≤256，受期限与扫描硬上限约束），不使用 `Store::all_files()`
+全表 SQL 也不做每请求全量排序；已解析 `FileMeta` 直接按快照 content pack
+读内容，不再逐文件 SQL 查路径。**预算降级**：候选 planner 预算耗尽时返回
 `full_scan=true` 并回退完整扫描（不截断候选列表、不静默漏报，所有实际匹配
 仍返回），但明确 `complete=false`、`truncated=true`、
 `partial_reason="candidate_planner_budget_exhausted"`；扫描文件上限触发
 `ast_scan_file_limit_reached`、`complete=false`/`truncated=true`。绝不把预算
 耗尽或 work 截断报成 `complete=true`。
 
-测试：`crates/xref-server/tests/search_ast.rs` 2 项真实 HTTP fixture 用例：
+测试：`crates/xref-server/tests/search_ast.rs` 3 项真实 HTTP fixture 用例：
 `search_ast_http_matches_independent_exact_oracle_and_keeps_legacy_search` 用
 测试内独立递归 oracle 核对 11 条 AND/OR/NOT/混合与 path-only 查询、Unicode
 `猫` 精确字节/UTF-16 范围、path-only 空 hits、不支持字段/pattern 的 typed
 400（正文含稳定 `<kind>`）、非法 path regex 400、旧 snapshot pin 409、legacy
-`/search` 响应形状/大小写语义不变与 capabilities；以及
-`search_ast_candidate_budget_degradation_is_complete_false_but_never_misses`
+`/search` 响应形状/大小写语义不变与 capabilities；
+`search_ast_empty_candidates_do_not_touch_files_table` 在加载后把 SQLite
+`files` 表改名，空候选仍返回 `200/complete=true/files=[]`，证明未触达任何
+`files` 表查询；`search_ast_candidate_budget_degradation_is_complete_false_but_never_misses`
 用低 planner 预算触发 full-scan 降级但结果仍与 oracle 相等且
 `complete=false`/`truncated=true`/`partial_reason` 明确。
 `crates/xref-server/src/lib.rs` 单测
 `search_ast_scan_limit_and_deadline_never_report_complete` 用小 scan cap 直接
 触发 `MAX_AST_SCAN_FILES` 语义：返回已评估文件、`complete=false`/
 `truncated=true`/`partial_reason="ast_scan_file_limit_reached"`，正常 cap 时全量
-`complete=true`，deadline 过期映射为 typed `504 search_deadline_exceeded`。复现：
-`cargo test -p xref-server --test search_ast -- --nocapture` 与
-`cargo test -p xref-server --lib search_ast_scan_limit -- --nocapture`。
+`complete=true`；deadline 过期映射 typed `504 search_deadline_exceeded`，且
+已过期期限下非法查询也返回 504 而非 parser 400，证明期限覆盖 parse/规划之前。
+`search_ast_full_scan_pages_are_sorted_and_scan_cap_is_exact` 用 300 文件
+fixture 验证 full-scan 内存分页（跨 256 批）路径排序、全部扫描 `complete=true`
+与上限 260 时精确扫描 260/300 且 `ast_scan_file_limit_reached`。
+`crates/xref-index/src/store.rs` 单测
+`file_metas_by_paths_uses_path_key_index_and_preserves_input_order` 验证候选批量
+查询使用 `path_key` 唯一索引（`EXPLAIN QUERY PLAN` 非 `SCAN files`）、保持
+输入顺序且空入参零查询。复现：
+`cargo test -p xref-server --test search_ast -- --nocapture`、
+`cargo test -p xref-server --lib search_ast -- --nocapture` 与
+`cargo test -p xref-index --lib file_metas_by_paths -- --nocapture`。
 
 `highlight_start`/`highlight_end` 是服务端实际正则命中在 `text` 内的
 0-based UTF-16 半开区间，已经处理 snippet 居中截取、省略号和 Unicode。

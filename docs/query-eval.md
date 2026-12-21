@@ -177,12 +177,19 @@ HTTP/CLI/trigram/UI，不新增符号字段、图或分页，也不声称端到�
   `partial_reason="candidate_planner_budget_exhausted"`；评估有
   `MAX_AST_SCAN_FILES=10000` 硬上限与共享 search 5 s 执行期限，触达扫描上限即
   incomplete（`ast_scan_file_limit_reached`），期限触发 typed 504，均不报 complete。
-  无新分页/语义字段/UI。
+  期限从请求进入（parse/compile/规划前）起算并检查前后节点（单次 parse/compile/
+  planner 调用不中途抢占，planner 自身有预算）。空精确候选只做期限检查后直接
+  返回空结果、不查询 `files` 表；有限候选只按候选路径经 `path_key` 唯一索引分块
+  取 `FileMeta`；full-scan 从已加载快照的 `(path,id)` 排序内存页分批读取，不做
+  全表 SQL/每请求全排序。无新分页/语义字段/UI。
 - 真实 HTTP 测试：`cargo test -p xref-server --test search_ast -- --nocapture`
   用独立小语料 oracle 核对布尔/Unicode/path-only、不支持字段/pattern 稳定
-  kind 400、非法 path regex 400、旧 pin 409、legacy `/search` 不变与低预算降级；
-  `cargo test -p xref-server --lib search_ast_scan_limit -- --nocapture` 用小 scan
-  cap 验证扫描上限 incomplete 与 deadline typed 504。
+  kind 400、非法 path regex 400、旧 pin 409、legacy `/search` 不变、低预算降级，
+  并用改名 `files` 表 canary 证明空候选不触达文件表；
+  `cargo test -p xref-server --lib search_ast -- --nocapture` 验证 300 文件
+  full-scan 分页/扫描上限精确截断与期限覆盖 parse/规划前；
+  `cargo test -p xref-index --lib file_metas_by_paths -- --nocapture` 验证候选
+  路径批量查询使用 `path_key` 索引且保持输入顺序。
 
 ## 明确未交付
 

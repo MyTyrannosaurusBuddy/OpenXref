@@ -324,6 +324,42 @@ async fn search_ast_http_matches_independent_exact_oracle_and_keeps_legacy_searc
 }
 
 #[tokio::test]
+async fn search_ast_empty_candidates_do_not_touch_files_table() {
+    let (_root, idx) = fixture(CORPUS);
+    let pool = SearcherPool::open(idx.path(), 1).unwrap();
+    let snapshot = pool.snapshot_id().to_string();
+    let app = xref_server::router_with_workers(pool, None, 1, Vec::new());
+
+    // Deterministic canary: after the snapshot is loaded, rename the SQLite
+    // `files` table in a separate connection. Empty candidate planning works
+    // from the loaded snapshot; if the handler ran all_files()/any files
+    // table query it would now fail with "no such table: files".
+    let sqlite = idx
+        .path()
+        .join("generations")
+        .join(&snapshot)
+        .join("index.sqlite");
+    let conn = rusqlite::Connection::open(&sqlite).unwrap();
+    conn.execute_batch("ALTER TABLE files RENAME TO files_unavailable")
+        .unwrap();
+    drop(conn);
+
+    let (status, response) = get(
+        &app,
+        &query_uri("/api/v1/search/ast", "file:no-such-dir/", &snapshot),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["files"], json!([]));
+    assert_eq!(response["candidate_files"], 0);
+    assert_eq!(response["scanned_files"], 0);
+    assert_eq!(response["full_scan"], false);
+    assert_eq!(response["complete"], true);
+    assert_eq!(response["truncated"], false);
+    assert!(response["partial_reason"].is_null());
+}
+
+#[tokio::test]
 async fn search_ast_candidate_budget_degradation_is_complete_false_but_never_misses() {
     let (_root, idx) = fixture(CORPUS);
     let query = "alpha AND NOT forbidden";

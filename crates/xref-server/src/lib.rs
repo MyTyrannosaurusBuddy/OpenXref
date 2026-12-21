@@ -1182,76 +1182,72 @@ fn v1_search_ast_in_with_scan_limit(
     search_deadline: Duration,
     max_scan_files: usize,
 ) -> Result<Json<Value>, ApiError> {
-    check_snapshot(searcher, p.snapshot_id.as_deref())?;
-    let ast = parse_query_ast(&p.q).map_err(|error| {
-        ApiError::bad_request(format!("invalid query AST ({}): {error}", error.kind()))
-    })?;
-    let compiled = CompiledQueryAst::compile(&ast).map_err(ast_eval_api_error)?;
-    let plan = searcher
-        .plan_query_ast_candidates_with_budget(&ast, budget)
-        .map_err(ast_eval_api_error)?;
+    // The execution deadline starts before parse/compile/planning, not only
+    // when the file-content scan begins.
     let deadline = Instant::now().checked_add(search_deadline);
-    let mut metas = searcher.store().all_files()?;
-    metas.sort_by(|a, b| a.path.cmp(&b.path));
-    let candidate_files = plan.files.as_ref().map(Vec::len).unwrap_or(metas.len());
-    let selected: Vec<&FileMeta> = match &plan.files {
-        Some(paths) => {
-            let by_path: HashMap<&str, &FileMeta> = metas
-                .iter()
-                .map(|meta| (meta.path.as_str(), meta))
-                .collect();
-            paths
-                .iter()
-                .filter_map(|path| by_path.get(path.as_str()).copied())
-                .collect()
+    v1_search_ast_in_with_deadline(searcher, p, budget, deadline, max_scan_files)
+}
+
+fn ast_check_deadline(
+    deadline: Option<Instant>,
+    scanned_files: usize,
+    candidate_files: usize,
+) -> Result<(), ApiError> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        let error: anyhow::Error = SearchDeadlineExceeded {
+            scanned_files,
+            candidate_files,
         }
-        None => metas.iter().collect(),
-    };
-    let mut scanned_files = 0usize;
-    let mut matched_files: Vec<Value> = Vec::new();
-    let mut scan_cap_hit = false;
-    for meta in selected {
-        if scanned_files >= max_scan_files {
-            scan_cap_hit = true;
-            break;
-        }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            let error: anyhow::Error = SearchDeadlineExceeded {
-                scanned_files,
-                candidate_files,
-            }
-            .into();
-            return Err(error.into());
-        }
-        scanned_files += 1;
-        let bytes = searcher.read_file(&meta.path)?;
-        let text = String::from_utf8_lossy(&bytes);
-        if let Some(hits) = compiled
-            .evaluate_file(&meta.path, &text)
-            .map_err(ast_eval_api_error)?
-        {
-            let hits: Vec<Value> = hits
-                .into_iter()
-                .map(|hit| {
-                    let (sl, sc) = byte_to_utf16_position(&text, hit.start_byte);
-                    let (el, ec) = byte_to_utf16_position(&text, hit.end_byte);
-                    json!({
-                        "start_byte": hit.start_byte,
-                        "end_byte": hit.end_byte,
-                        "start_line": sl,
-                        "start_character": sc,
-                        "end_line": el,
-                        "end_character": ec,
-                    })
-                })
-                .collect();
-            matched_files.push(json!({
-                "path": meta.path,
-                "hits": hits,
-            }));
-        }
+        .into();
+        return Err(error.into());
     }
-    let budget_hit = plan.budget_hit;
+    Ok(())
+}
+
+fn evaluate_ast_meta(
+    searcher: &Searcher,
+    compiled: &CompiledQueryAst,
+    meta: &FileMeta,
+    matched_files: &mut Vec<Value>,
+) -> Result<(), ApiError> {
+    let bytes = searcher.read_file_meta(meta)?;
+    let text = String::from_utf8_lossy(&bytes);
+    if let Some(hits) = compiled
+        .evaluate_file(&meta.path, &text)
+        .map_err(ast_eval_api_error)?
+    {
+        let hits: Vec<Value> = hits
+            .into_iter()
+            .map(|hit| {
+                let (sl, sc) = byte_to_utf16_position(&text, hit.start_byte);
+                let (el, ec) = byte_to_utf16_position(&text, hit.end_byte);
+                json!({
+                    "start_byte": hit.start_byte,
+                    "end_byte": hit.end_byte,
+                    "start_line": sl,
+                    "start_character": sc,
+                    "end_line": el,
+                    "end_character": ec,
+                })
+            })
+            .collect();
+        matched_files.push(json!({
+            "path": meta.path,
+            "hits": hits,
+        }));
+    }
+    Ok(())
+}
+
+fn ast_search_response(
+    searcher: &Searcher,
+    matched_files: Vec<Value>,
+    candidate_files: usize,
+    scanned_files: usize,
+    full_scan: bool,
+    budget_hit: bool,
+    scan_cap_hit: bool,
+) -> Value {
     let truncated = budget_hit || scan_cap_hit;
     let partial_reason = match (budget_hit, scan_cap_hit) {
         (true, true) => Some("candidate_planner_budget_exhausted;ast_scan_file_limit_reached"),
@@ -1259,7 +1255,7 @@ fn v1_search_ast_in_with_scan_limit(
         (false, true) => Some("ast_scan_file_limit_reached"),
         (false, false) => None,
     };
-    Ok(Json(json!({
+    json!({
         "snapshot_id": searcher.snapshot_id(),
         "files": matched_files,
         "complete": !truncated,
@@ -1267,8 +1263,122 @@ fn v1_search_ast_in_with_scan_limit(
         "partial_reason": partial_reason,
         "candidate_files": candidate_files,
         "scanned_files": scanned_files,
-        "full_scan": plan.full_scan,
-    })))
+        "full_scan": full_scan,
+    })
+}
+
+/// Metadata lookup chunk size for finite AST candidate sets. Candidate paths
+/// are fetched only through the unique `files.path_key` index in bounded
+/// batches; the full `files` table is never materialized for candidates.
+const AST_FILE_METAS_CHUNK: usize = 256;
+
+fn v1_search_ast_in_with_deadline(
+    searcher: &Searcher,
+    p: V1SearchAst,
+    budget: AstPlannerBudget,
+    deadline: Option<Instant>,
+    max_scan_files: usize,
+) -> Result<Json<Value>, ApiError> {
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    ast_check_deadline(deadline, 0, 0)?;
+    let ast = parse_query_ast(&p.q).map_err(|error| {
+        ApiError::bad_request(format!("invalid query AST ({}): {error}", error.kind()))
+    })?;
+    let compiled = CompiledQueryAst::compile(&ast).map_err(ast_eval_api_error)?;
+    ast_check_deadline(deadline, 0, 0)?;
+    let plan = searcher
+        .plan_query_ast_candidates_with_budget(&ast, budget)
+        .map_err(ast_eval_api_error)?;
+    let candidate_files = plan
+        .files
+        .as_ref()
+        .map(Vec::len)
+        .unwrap_or_else(|| searcher.file_count());
+    ast_check_deadline(deadline, 0, candidate_files)?;
+    let mut scanned_files = 0usize;
+    let mut matched_files: Vec<Value> = Vec::new();
+    let mut scan_cap_hit = false;
+    match &plan.files {
+        Some(paths) => {
+            if paths.is_empty() {
+                // Empty exact candidates return without touching any file
+                // metadata query or the full `files` table.
+                return Ok(Json(ast_search_response(
+                    searcher,
+                    matched_files,
+                    0,
+                    0,
+                    plan.full_scan,
+                    plan.budget_hit,
+                    false,
+                )));
+            }
+            let mut path_index = 0usize;
+            while path_index < paths.len() {
+                if scanned_files >= max_scan_files {
+                    scan_cap_hit = true;
+                    break;
+                }
+                ast_check_deadline(deadline, scanned_files, candidate_files)?;
+                let remaining = max_scan_files - scanned_files;
+                let take = remaining.min(AST_FILE_METAS_CHUNK);
+                let end = (path_index + take).min(paths.len());
+                let requested = &paths[path_index..end];
+                let metas = searcher.store().file_metas_by_paths(requested)?;
+                for meta in &metas {
+                    ast_check_deadline(deadline, scanned_files, candidate_files)?;
+                    scanned_files += 1;
+                    evaluate_ast_meta(searcher, &compiled, meta, &mut matched_files)?;
+                }
+                path_index = end;
+                if path_index < paths.len() && scanned_files >= max_scan_files {
+                    scan_cap_hit = true;
+                    break;
+                }
+            }
+        }
+        None => {
+            // Full-scan fallback (normal or planner-budget degraded) streams
+            // metadata from the already loaded immutable snapshot in
+            // deterministic (path, id) order: bounded pages, no full-table SQL
+            // query, and no per-request full sort.
+            let total = searcher.file_count();
+            let mut offset = 0usize;
+            while offset < total {
+                if scanned_files >= max_scan_files {
+                    scan_cap_hit = true;
+                    break;
+                }
+                ast_check_deadline(deadline, scanned_files, candidate_files)?;
+                let remaining = max_scan_files - scanned_files;
+                let take = remaining.min(AST_FILE_METAS_CHUNK);
+                let page = searcher.file_metas_in_order_page(offset, take);
+                if page.is_empty() {
+                    break;
+                }
+                let fetched = page.len();
+                for meta in &page {
+                    ast_check_deadline(deadline, scanned_files, candidate_files)?;
+                    scanned_files += 1;
+                    evaluate_ast_meta(searcher, &compiled, meta, &mut matched_files)?;
+                }
+                offset += fetched;
+                if offset < total && scanned_files >= max_scan_files {
+                    scan_cap_hit = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Json(ast_search_response(
+        searcher,
+        matched_files,
+        candidate_files,
+        scanned_files,
+        plan.full_scan,
+        plan.budget_hit,
+        scan_cap_hit,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -4572,6 +4682,88 @@ mod tests {
         assert_eq!(expired.status, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(expired.code, "search_deadline_exceeded");
         assert!(expired.message.contains("deadline exceeded"));
+
+        // Deadline is checked before parse/compile/planning: an otherwise
+        // invalid query must return typed 504, not a parser error, once the
+        // already-expired deadline is in force.
+        let expired_before_parse = v1_search_ast_in_with_deadline(
+            &searcher,
+            V1SearchAst {
+                q: "lang:c".into(),
+                snapshot_id: Some(snapshot.clone()),
+            },
+            AstPlannerBudget::default(),
+            Some(Instant::now() - Duration::from_secs(1)),
+            5,
+        )
+        .unwrap_err();
+        assert_eq!(expired_before_parse.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(expired_before_parse.code, "search_deadline_exceeded");
+    }
+
+    #[test]
+    fn search_ast_full_scan_pages_are_sorted_and_scan_cap_is_exact() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+        use xref_index::search::Searcher;
+
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        for index in 0..300 {
+            std::fs::write(
+                root.path().join(format!("f{index:03}.c")),
+                format!("int a{index}(void) {{ return 0; }}\n"),
+            )
+            .unwrap();
+        }
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let pool = SearcherPool::open(idx.path(), 1).unwrap();
+        let snapshot = pool.snapshot_id().to_string();
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let query = || V1SearchAst {
+            q: "a".into(),
+            snapshot_id: Some(snapshot.clone()),
+        };
+
+        // Short literal => conservative full scan over snapshot metadata pages.
+        let Json(full) = v1_search_ast_in_with_deadline(
+            &searcher,
+            query(),
+            AstPlannerBudget::default(),
+            Instant::now().checked_add(Duration::from_secs(5)),
+            300,
+        )
+        .unwrap();
+        assert_eq!(full["full_scan"], true);
+        assert_eq!(full["candidate_files"], 300);
+        assert_eq!(full["scanned_files"], 300);
+        assert_eq!(full["complete"], true);
+        assert_eq!(full["truncated"], false);
+        let paths: Vec<&str> = full["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths.len(), 300);
+        assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(paths[0], "f000.c");
+        assert_eq!(paths[299], "f299.c");
+
+        // Cap below total: exactly cap files scanned, incomplete explicitly.
+        let Json(capped) = v1_search_ast_in_with_deadline(
+            &searcher,
+            query(),
+            AstPlannerBudget::default(),
+            Instant::now().checked_add(Duration::from_secs(5)),
+            260,
+        )
+        .unwrap();
+        assert_eq!(capped["candidate_files"], 300);
+        assert_eq!(capped["scanned_files"], 260);
+        assert_eq!(capped["complete"], false);
+        assert_eq!(capped["truncated"], true);
+        assert_eq!(capped["partial_reason"], "ast_scan_file_limit_reached");
+        assert_eq!(capped["files"].as_array().unwrap().len(), 260);
     }
 
     fn test_state_with_static(

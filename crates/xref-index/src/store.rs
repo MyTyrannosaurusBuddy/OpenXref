@@ -2346,6 +2346,50 @@ impl Store {
             .optional()?)
     }
 
+    /// Fetch metadata for an explicit bounded set of file paths using the
+    /// unique `files.path_key` index. Returns only rows for paths that exist,
+    /// preserving the input path order; never scans the full `files` table.
+    /// Callers should pass bounded chunks (see `FILE_METAS_BY_PATHS_CHUNK`).
+    pub fn file_metas_by_paths(&self, paths: &[String]) -> Result<Vec<FileMeta>> {
+        const CHUNK: usize = 500;
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut found: HashMap<String, FileMeta> = HashMap::with_capacity(paths.len());
+        for chunk in paths.chunks(CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, doc_id, path, lang, size, hash, is_ascii, content_pack, content_offset, content_length, mtime
+                 FROM files WHERE path_key IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let keys: Vec<String> = chunk.iter().map(|path| path_lookup_key(path)).collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(keys), |r| {
+                Ok(FileMeta {
+                    id: r.get(0)?,
+                    doc_id: r.get(1)?,
+                    path: r.get(2)?,
+                    lang: r.get(3)?,
+                    size: r.get::<_, i64>(4)? as u64,
+                    hash: r.get(5)?,
+                    is_ascii: r.get::<_, i32>(6)? != 0,
+                    content_pack: r.get(7)?,
+                    content_offset: r.get::<_, i64>(8)? as u64,
+                    content_length: r.get::<_, i64>(9)? as u64,
+                    mtime: r.get(10)?,
+                })
+            })?;
+            for row in rows {
+                let meta = row?;
+                found.insert(meta.path.clone(), meta);
+            }
+        }
+        Ok(paths
+            .iter()
+            .filter_map(|path| found.get(path).cloned())
+            .collect())
+    }
+
     /// Symbols defined in one file (for the code viewer).
     pub fn symbols_in_file(&self, file_id: i64, limit: usize) -> Result<Vec<SymbolAt>> {
         self.outline_symbols_in_file(file_id, limit, true, true)
@@ -5383,6 +5427,43 @@ mod tests {
             format!("{actual:?}"),
             format!("{expected:?}"),
             "postings result must match the exact fallback semantics field by field"
+        );
+    }
+
+    #[test]
+    fn file_metas_by_paths_uses_path_key_index_and_preserves_input_order() {
+        let (_d, mut s) = tmp_store();
+        for index in 0..300u32 {
+            add_file_with_doc(&mut s, &format!("f{index:03}.c"), index);
+        }
+        let requested = vec![
+            "f250.c".to_string(),
+            "f001.c".to_string(),
+            "missing.c".to_string(),
+            "f010.c".to_string(),
+        ];
+        let metas = s.file_metas_by_paths(&requested).unwrap();
+        let paths: Vec<&str> = metas.iter().map(|meta| meta.path.as_str()).collect();
+        assert_eq!(paths, vec!["f250.c", "f001.c", "f010.c"]);
+        assert!(s.file_metas_by_paths(&[]).unwrap().is_empty());
+
+        let mut stmt = s
+            .conn()
+            .prepare("EXPLAIN QUERY PLAN SELECT id FROM files WHERE path_key IN (?1, ?2)")
+            .unwrap();
+        let details: Vec<String> = stmt
+            .query_map(["a.c", "b.c"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let plan = details.join("; ");
+        assert!(
+            plan.contains("USING INDEX") || plan.contains("USING COVERING INDEX"),
+            "candidate lookup must use the path_key unique index, got: {plan}"
+        );
+        assert!(
+            !plan.contains("SCAN files"),
+            "candidate lookup must not scan the full files table, got: {plan}"
         );
     }
 

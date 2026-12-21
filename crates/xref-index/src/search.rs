@@ -73,6 +73,10 @@ pub struct SnapshotData {
     doc_states: HashMap<u32, crate::segments::DocState>,
     content: HashMap<String, Mmap>,
     files: HashMap<i64, FileMeta>,
+    /// All file ids in deterministic `(path, id)` order, built once at load
+    /// so full-scan callers can page metadata without re-sorting or running a
+    /// full-table SQL query per request.
+    file_scan_order: Vec<i64>,
     /// Shared immutable directory index built once from `files`.
     tree_index: PathDirectoryIndex,
     doc_to_file: HashMap<u32, i64>,
@@ -548,12 +552,21 @@ pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<Snapsho
             );
         }
     }
+    let mut file_scan_order: Vec<i64> = files.keys().copied().collect();
+    file_scan_order.sort_by(|a, b| {
+        files
+            .get(a)
+            .map(|meta| meta.path.as_str())
+            .cmp(&files.get(b).map(|meta| meta.path.as_str()))
+            .then_with(|| a.cmp(b))
+    });
     let tree_index = PathDirectoryIndex::from_files(&files);
     Ok(Arc::new(SnapshotData {
         segments,
         doc_states,
         content,
         files,
+        file_scan_order,
         tree_index,
         doc_to_file,
         generation: generation.to_string(),
@@ -1211,10 +1224,32 @@ impl Searcher {
             .store
             .file_by_path(rel)?
             .with_context(|| format!("file not found: {rel}"))?;
+        self.read_file_meta(&meta)
+    }
+
+    /// Read content bytes for an already-resolved snapshot `FileMeta` without
+    /// another SQLite lookup.
+    pub fn read_file_meta(&self, meta: &FileMeta) -> Result<Vec<u8>> {
         let bytes = self
-            .content_bytes(&meta)
-            .with_context(|| format!("content missing for {rel}"))?;
+            .content_bytes(meta)
+            .with_context(|| format!("content missing for {}", meta.path))?;
         Ok(bytes.to_vec())
+    }
+
+    /// A bounded page of `FileMeta` in deterministic `(path, id)` order from
+    /// the already-loaded immutable snapshot. Clones at most `limit` metadata
+    /// rows; no full-table SQL query or per-request full sort is performed.
+    pub fn file_metas_in_order_page(&self, start: usize, limit: usize) -> Vec<FileMeta> {
+        if limit == 0 || start >= self.snapshot.file_scan_order.len() {
+            return Vec::new();
+        }
+        let end = start
+            .saturating_add(limit)
+            .min(self.snapshot.file_scan_order.len());
+        self.snapshot.file_scan_order[start..end]
+            .iter()
+            .filter_map(|id| self.snapshot.files.get(id).cloned())
+            .collect()
     }
 
     fn content_bytes(&self, meta: &FileMeta) -> Option<&[u8]> {
