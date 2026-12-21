@@ -12,7 +12,9 @@
 //!   <commit> -- <path>`, plus strictly shaped read-only `config --get`)
 //!   with optional locks disabled, literal pathspecs, lazy fetch disabled
 //!   (`GIT_NO_LAZY_FETCH=1`), no fetch/checkout, and no writes to the
-//!   worktree, index, refs or objects;
+//!   worktree, index, refs or objects; effective `blame.*` configuration is
+//!   detected read-only and rejected explicitly before blame runs (so
+//!   `blame.ignoreRevsFile` can never read the worktree or drift a pin);
 //! - partial/promisor clones are rejected explicitly (`UnsupportedRepository`)
 //!   rather than allowed to lazily fetch missing objects and report complete;
 //! - history has bounded commit scan count, returned entry count and metadata
@@ -76,6 +78,7 @@ const ALLOWED_READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
 const MAX_BLAME_STDERR_BYTES: usize = 64 * 1024;
 const READ_ONLY_CONFIG_KEYS: &[&str] = &["extensions.partialClone"];
 const PROMISOR_CONFIG_PATTERN: &str = r"^remote\..*\.promisor$";
+const BLAME_CONFIG_PATTERN: &str = r"^blame\.";
 const GIT_NO_LAZY_FETCH_MIN_VERSION: (u32, u32) = (2, 45);
 const GIT_NO_LAZY_FETCH_MIN_VERSION_LABEL: &str = "2.45";
 const MAX_REV_LIST_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -318,6 +321,8 @@ pub enum BlameError {
         end_line: usize,
         total_lines: Option<usize>,
     },
+    #[error("unsupported effective git blame configuration {key}: {reason}")]
+    UnsupportedConfiguration { key: String, reason: String },
     #[error("malformed git blame porcelain output: {reason}")]
     MalformedOutput { reason: String },
 }
@@ -431,7 +436,7 @@ fn validate_read_only_git_args(args: &[String]) -> Result<(), String> {
                         || (key.starts_with("remote.") && key.ends_with(".promisor")))
             }
             [_, flag, key] if flag == "--get-regexp" => {
-                valid_key(key) && key == PROMISOR_CONFIG_PATTERN
+                valid_key(key) && (key == PROMISOR_CONFIG_PATTERN || key == BLAME_CONFIG_PATTERN)
             }
             [_, query_type, flag, key] if query_type == "--type=bool" && flag == "--get-regexp" => {
                 valid_key(key) && key == PROMISOR_CONFIG_PATTERN
@@ -820,8 +825,16 @@ fn parse_git_blame_porcelain(
             continue;
         }
         let is_last_unterminated = index + 1 == segments.len() && !ends_with_newline;
-        if allow_partial && is_last_unterminated && !raw_line.starts_with(b"\t") {
-            continue;
+        if is_last_unterminated {
+            if allow_partial {
+                // A porcelain record is complete only once its trailing
+                // content line has its terminating LF. Never accept a
+                // truncated last line, including a tab-prefixed content line.
+                continue;
+            }
+            return Err(BlameError::MalformedOutput {
+                reason: "unterminated blame output line at end of output".to_string(),
+            });
         }
         if raw_line.starts_with(b"\t") {
             let Some(record) = pending.take() else {
@@ -1020,6 +1033,66 @@ fn config_query_absent(output: &GitOutput) -> bool {
         && output.exit_code == Some(1)
         && output.stdout.is_empty()
         && output.stderr.is_empty()
+}
+
+fn ensure_no_blame_configuration(repo_root: &Path) -> Result<(), BlameError> {
+    // Effective config includes repo local/worktree, global, system, includes
+    // and inherited GIT_CONFIG_* environment. Query all blame.* keys with a
+    // fixed read-only pattern; fail closed before invoking blame so
+    // blame.ignoreRevsFile (which is resolved against the worktree) and other
+    // attribution/output-changing keys can never read the worktree or drift
+    // same-pin results, even when the referenced file is missing.
+    let output = run_git(
+        repo_root,
+        "config --get-regexp ^blame\\.",
+        &[
+            "config".to_string(),
+            "--get-regexp".to_string(),
+            BLAME_CONFIG_PATTERN.to_string(),
+        ],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+    )?;
+    if output.stdout_truncated {
+        return Err(BlameError::History(HistoryError::GitCommand {
+            operation: "config --get-regexp ^blame\\.",
+            message: "git config output exceeded bound".to_string(),
+        }));
+    }
+    if output.success {
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some(line) = text.lines().find(|line| !line.trim().is_empty()) {
+            let key = line
+                .split_whitespace()
+                .next()
+                .unwrap_or("blame.*")
+                .to_string();
+            return Err(BlameError::UnsupportedConfiguration {
+                key,
+                reason: "effective blame configuration can change attribution or read a worktree file; remove blame.* configuration for pinned blame".to_string(),
+            });
+        }
+        if !text.trim().is_empty() {
+            return Err(BlameError::UnsupportedConfiguration {
+                key: "blame.*".to_string(),
+                reason: "effective blame configuration is not empty".to_string(),
+            });
+        }
+        return Err(BlameError::History(HistoryError::GitCommand {
+            operation: "config --get-regexp ^blame\\.",
+            message: "git config exited successfully with empty output".to_string(),
+        }));
+    }
+    if !config_query_absent(&output) {
+        return Err(BlameError::History(HistoryError::GitCommand {
+            operation: "config --get-regexp ^blame\\.",
+            message: if output.stderr.is_empty() {
+                "git config --get-regexp ^blame\\. failed".to_string()
+            } else {
+                output.stderr.clone()
+            },
+        }));
+    }
+    Ok(())
 }
 
 fn ensure_not_partial_clone(repo_root: &Path) -> Result<(), HistoryError> {
@@ -1606,6 +1679,7 @@ pub fn pinned_file_blame(
     ensure_supported_git_version()?;
     verify_repo_root(repo_root)?;
     ensure_not_partial_clone(repo_root)?;
+    ensure_no_blame_configuration(repo_root)?;
     let shallow = repository_is_shallow(repo_root)?;
     verify_commit(repo_root, &recorded_commit)?;
     verify_path_at_commit(repo_root, &recorded_commit, path)?;
@@ -1807,6 +1881,7 @@ mod tests {
             vec!["config", "--get", "extensions.partialClone"],
             vec!["config", "--get-all", "remote.origin.promisor"],
             vec!["config", "--get-regexp", PROMISOR_CONFIG_PATTERN],
+            vec!["config", "--get-regexp", BLAME_CONFIG_PATTERN],
             vec![
                 "config",
                 "--type=bool",
@@ -1838,6 +1913,8 @@ mod tests {
             vec!["config", "--get"],
             vec!["config", "--get", "extensions.partialClone", "extra"],
             vec!["config", "--get-regexp", "^.*$"],
+            vec!["config", "--get-regexp", "^blame\\..*"],
+            vec!["config", "--get", "blame.ignoreRevsFile=evil"],
             vec!["config", "--type=bool", "--get", PROMISOR_CONFIG_PATTERN],
             vec!["config", "--type=bool", "--get-regexp", "^.*$"],
             vec![

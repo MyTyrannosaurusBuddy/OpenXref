@@ -553,6 +553,170 @@ fn bad_ranges_eof_options_errors_and_budgets_are_typed_and_not_complete() {
     );
 }
 
+fn raw_git_blame_stdout(repo: &Path, args: &[&str]) -> Vec<u8> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(repo)
+        .args(["--no-optional-locks", "--literal-pathspecs"])
+        .args(args);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[test]
+fn output_byte_cap_boundaries_only_return_records_ended_by_lf() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write(&repo, "a.c", "one\ntwo\n");
+    let commit = commit_all(&repo, "initial");
+    let raw = raw_git_blame_stdout(
+        &repo,
+        &[
+            "blame",
+            "--line-porcelain",
+            "-L",
+            "1,2",
+            &commit,
+            "--",
+            "a.c",
+        ],
+    );
+    let tab_offset = raw
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .expect("first content tab");
+    let first_record_end = raw[tab_offset..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|offset| tab_offset + offset + 1)
+        .expect("first content newline");
+    assert!(
+        first_record_end < raw.len(),
+        "fixture must have a second record"
+    );
+    let oracle = oracle_blame(&repo, &commit, "a.c", 1, 2);
+    let cases = [
+        (tab_offset, 0usize, "before tab"),
+        (tab_offset + 1, 0, "tab only"),
+        (first_record_end - 1, 0, "missing final LF"),
+        (first_record_end, 1, "exact record LF"),
+    ];
+    for (cap, expected_lines, label) in cases {
+        let result = pinned_file_blame(
+            &repo,
+            &commit,
+            "a.c",
+            1,
+            2,
+            FileBlameOptions {
+                max_output_bytes: cap,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{label} cap={cap}: unexpected error {error:?}"));
+        assert!(!result.complete, "{label} cap={cap} must not be complete");
+        assert!(result.truncated, "{label} cap={cap} must be truncated");
+        assert_eq!(
+            result.incomplete_reasons,
+            vec![BlameIncompleteReason::OutputByteLimitReached],
+            "{label}"
+        );
+        assert_eq!(result.output_bytes, cap, "{label}");
+        assert_eq!(
+            result.lines.len(),
+            expected_lines,
+            "{label} cap={cap} returned incomplete porcelain: {:?}",
+            result.lines
+        );
+        if expected_lines == 1 {
+            assert_eq!(result.lines, vec![oracle.lines[0].clone()]);
+        }
+    }
+}
+
+#[test]
+fn effective_blame_config_is_rejected_and_worktree_ignore_file_states_do_not_drift() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write(&repo, "a.c", "one\ntwo\n");
+    let commit_a = commit_all(&repo, "A");
+    write(&repo, "a.c", "one\ntwo B\n");
+    let commit_b = commit_all(&repo, "B");
+    assert_ne!(commit_a, commit_b);
+
+    // Control: normal pinned blame attributes line 2 to B.
+    let normal =
+        pinned_file_blame(&repo, &commit_b, "a.c", 1, 2, FileBlameOptions::default()).unwrap();
+    assert!(normal.complete);
+    assert_eq!(normal.lines[1].commit, commit_b);
+
+    // Configure a worktree-resolved ignore file and check all three states:
+    // empty file, file containing B (would change attribution), missing file
+    // (would make raw git blame fail). Detection must reject before running
+    // blame so same-pin results never drift and missing file is not GitCommand.
+    let ignore_rel = "worktree-ignore-revs.txt";
+    git(&repo, &["config", "blame.ignoreRevsFile", ignore_rel]);
+    fs::write(repo.join(ignore_rel), "").unwrap();
+    let empty_error =
+        pinned_file_blame(&repo, &commit_b, "a.c", 1, 2, FileBlameOptions::default()).unwrap_err();
+    fs::write(repo.join(ignore_rel), format!("{commit_b}\n")).unwrap();
+    let filled_error =
+        pinned_file_blame(&repo, &commit_b, "a.c", 1, 2, FileBlameOptions::default()).unwrap_err();
+    fs::remove_file(repo.join(ignore_rel)).unwrap();
+    let missing_error =
+        pinned_file_blame(&repo, &commit_b, "a.c", 1, 2, FileBlameOptions::default()).unwrap_err();
+    for error in [&empty_error, &filled_error, &missing_error] {
+        match error {
+            BlameError::UnsupportedConfiguration { key, .. } => {
+                assert!(
+                    key.to_ascii_lowercase().contains("blame.ignorerevsfile"),
+                    "unexpected config key: {key:?}"
+                );
+            }
+            other => panic!("expected typed UnsupportedConfiguration, got {other:?}"),
+        }
+    }
+    git(&repo, &["config", "--unset", "blame.ignoreRevsFile"]);
+
+    // Other attribution/output-changing blame.* config keys are rejected too.
+    for (key, value) in [
+        ("blame.showRoot", "true"),
+        ("blame.blankBoundary", "true"),
+        ("blame.markUnblamableLines", "true"),
+        ("blame.markIgnoredLines", "true"),
+        ("blame.date", "short"),
+        ("blame.coloring", "always"),
+        ("blame.showEmail", "true"),
+    ] {
+        git(&repo, &["config", key, value]);
+        let error = pinned_file_blame(&repo, &commit_b, "a.c", 1, 2, FileBlameOptions::default())
+            .unwrap_err();
+        match error {
+            BlameError::UnsupportedConfiguration { key: reported, .. } => {
+                assert!(
+                    reported.to_ascii_lowercase().contains("blame."),
+                    "unexpected reported key for {key}: {reported:?}"
+                );
+            }
+            other => panic!("expected unsupported config for {key}, got {other:?}"),
+        }
+        git(&repo, &["config", "--unset", key]);
+    }
+
+    // Removing the config restores normal pinned attribution.
+    let restored =
+        pinned_file_blame(&repo, &commit_b, "a.c", 1, 2, FileBlameOptions::default()).unwrap();
+    assert!(restored.complete);
+    assert_eq!(restored.lines[1].commit, commit_b);
+}
+
 #[test]
 fn shallow_is_explicit_incomplete_and_partial_or_non_git_are_rejected_without_writes() {
     let tmp = tempfile::tempdir().unwrap();

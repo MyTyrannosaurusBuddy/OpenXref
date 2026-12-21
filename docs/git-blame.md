@@ -96,8 +96,9 @@ pub struct FileBlame {
   绝不当作部分成功或完整结果。
 - `max_output_bytes` / `timeout_ms` 触发时返回 `Ok(FileBlame)`，但
   `truncated=true`、`complete=false`、`incomplete_reasons` 含对应原因；只包含
-  截断前完整解析并保持行号连续的 porcelain 记录。`complete =
-  incomplete_reasons.is_empty()`，`truncated = output_truncated || timed_out`。
+  截断前**以 LF 终止**的完整解析记录并保持行号连续；未终止的尾行（包括 tab
+  前缀的内容行）一律不接纳。`complete = incomplete_reasons.is_empty()`，
+  `truncated = output_truncated || timed_out`。
 - shallow 仓库返回 `Ok(FileBlame)` 且 `shallow=true`、`complete=false`、
   `truncated=false`、`incomplete_reasons=["shallow_repository"]`（与 history
   adapter 的 shallow 语义一致，不声称完整）。
@@ -108,6 +109,8 @@ pub struct FileBlame {
     `SnapshotRevisionUnavailable` 等（`#[error(transparent)]`）；
   - `InvalidMaxLines`、`InvalidOutputByteCap`、`InvalidTimeoutMs`：options 非法；
   - `InvalidLineRange`、`LineRangeTooLarge`、`LineOutOfRange`；
+  - `UnsupportedConfiguration { key, reason }`：存在有效 `blame.*` 配置时在
+    spawn blame 前 fail-closed 拒绝（见下节）；
   - `MalformedOutput`：porcelain 输出缺失/损坏/非预期字段。
 - 缺对象、缺 commit、路径不可用、非 Git、脏/legacy/non-Git 快照均为 typed
   error，绝不返回空且 `complete=true` 的伪造结果。
@@ -122,6 +125,17 @@ blame 复用文件历史同一套保护，不重造：
   （`config --type=bool --get-regexp` Git 布尔语义：false/no/off/0/空串不拒绝，
   true/yes/on/1/隐式 true 拒绝）；partial/promisor clone 返回
   `History(UnsupportedRepository)`，不 fetch；
+- **有效 `blame.*` 配置隔离**：调用 blame 前用固定只读形状
+  `git config --get-regexp ^blame\.`（白名单只接受这一固定内部 pattern，不接受
+  调用方参数）读取 effective config（含 repo local/worktree、global、system、
+  include 及继承的 `GIT_CONFIG_*` 环境）。只要存在任一有效 `blame.*` 键
+  （包括但不限于 `blame.ignoreRevsFile`、`blame.showRoot`、
+  `blame.blankBoundary`、`blame.markUnblamableLines`、`blame.markIgnoredLines`、
+  `blame.showEmail`、`blame.date`、`blame.coloring` 及未来同前缀键），立即返回
+  typed `BlameError::UnsupportedConfiguration { key, reason }`，不启动 blame。
+  因此 `blame.ignoreRevsFile` 指向工作树文件（空文件 / 内容变化 / 文件缺失三种
+  状态）都不会读取工作树、不会改变同一 pin 的归属，也不会退化成缺失文件的
+  `GitCommand` 失败；调用方需移除相应 `blame.*` 配置后再查询固定快照 blame；
 - 校验 `rev-parse --show-toplevel`、`rev-parse --is-shallow-repository`、
   `cat-file -t`（recorded commit）与 `ls-tree -z <commit> -- <path>`（路径
   必须是该 commit 的 blob）后再调用 blame；
@@ -155,6 +169,7 @@ blame 复用文件历史同一套保护，不重造：
 
 ```bash
 cargo test -p xref-index --test git_blame -- --nocapture
+cargo test -p xref-index --test git_blame_config_env -- --nocapture
 cargo test -p xref-index --test git_blame_timeout -- --nocapture
 cargo test -p xref-index --test git_history_version -- --nocapture
 cargo test -p xref-index --lib history
@@ -178,6 +193,24 @@ cargo test -p xref-index --lib history
     `extensions.partialClone` 返回 `UnsupportedRepository` 且仓库不变，显式
     false 仍允许；缺 tree 对象返回 `MissingObject`；非 Git 返回
     `NotGitRepository`。
+  - `effective_blame_config_is_rejected_and_worktree_ignore_file_states_do_not_drift`：
+    设置 repo local `blame.ignoreRevsFile` 指向工作树文件，覆盖空文件、写入 B
+    SHA（若直接运行 git blame 会改变同 pin 归属）、删除文件（若直接运行 git
+    blame 会报缺失文件错误）三种状态：library 均在 spawn blame 前返回 typed
+    `UnsupportedConfiguration`（key 对应 `blame.ignoreRevsFile`），不读工作树、
+    不漂移、不退化成 `GitCommand`；另逐一验证 `blame.showRoot`/
+    `blankBoundary`/`markUnblamableLines`/`markIgnoredLines`/`date`/`coloring`/
+    `showEmail` 同样拒绝；移除配置后恢复正常归属。
+  - `output_byte_cap_boundaries_only_return_records_ended_by_lf`：用真实 git
+    blame 原始输出计算四个 cap 边界——tab 前、只含 tab、内容行少最后一个 LF、
+    精确到记录终止 LF：前三者返回 0 条完整记录，精确 LF 返回 1 条且
+    `complete=false`/`truncated=true`/`OutputByteLimitReached`（未终止尾行，
+    包括 tab 内容行，绝不当完整记录）。
+- `crates/xref-index/tests/git_blame_config_env.rs`：
+  `effective_global_and_system_blame_config_are_rejected_without_worktree_reads`
+  用有效 `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` 分别注入
+  `blame.ignoreRevsFile`（缺失工作树文件）与 `blame.showRoot`，验证 effective
+  config 检测同样 typed 拒绝；清空后基线正常。
 - `crates/xref-index/tests/git_blame_timeout.rs`：
   `pinned_blame_timeout_kills_child_and_returns_typed_incomplete_result` 用真实
   进程边界 fake git（先输出一条完整 porcelain 记录再 sleep）验证 60ms 子进程
@@ -186,5 +219,7 @@ cargo test -p xref-index --lib history
 - `crates/xref-index/tests/git_history_version.rs` 扩展验证 blame 同样继承
   Git >=2.45 版本门槛（2.44 在仓库命令前拒绝、2.45 通过并调用 read-only blame）。
 - `history.rs` 单测 `blame_options_ranges_parser_and_read_only_args_are_strict`
-  覆盖 options/range 边界、blame 参数白名单、C-quoted 非 ASCII `filename`
-  解码、`source_path` 不归一化、截断 porcelain 解析与 EOF 行数解析。
+  覆盖 options/range 边界、blame 参数白名单、固定只读
+  `config --get-regexp ^blame\.` 白名单（拒绝调用方任意 pattern/赋值）、
+  C-quoted 非 ASCII `filename` 解码、`source_path` 不归一化、截断 porcelain
+  解析与 EOF 行数解析。
