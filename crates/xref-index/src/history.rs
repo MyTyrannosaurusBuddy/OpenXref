@@ -464,6 +464,10 @@ fn new_git_command() -> Command {
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("LC_ALL", "C")
+        // GIT_CONFIG only redirects `git config`, not other Git commands.
+        // Remove it from every child so read-only config checks and blame/
+        // history see the same repository/global/system configuration view.
+        .env_remove("GIT_CONFIG")
         .stdin(Stdio::null());
     command
 }

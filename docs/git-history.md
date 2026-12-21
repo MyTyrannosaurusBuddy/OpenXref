@@ -49,7 +49,9 @@ adapter 只调用 Git plumbing：`rev-parse --show-toplevel`、
 
 - `git --no-optional-locks --literal-pathspecs -C <repo> ...`，并设置
   `GIT_OPTIONAL_LOCKS=0`、`GIT_TERMINAL_PROMPT=0`、`GIT_NO_REPLACE_OBJECTS=1`、
-  `GIT_LITERAL_PATHSPECS=1`、`GIT_NO_LAZY_FETCH=1`、`GIT_PAGER=cat`、`LC_ALL=C`；
+  `GIT_LITERAL_PATHSPECS=1`、`GIT_NO_LAZY_FETCH=1`、`GIT_PAGER=cat`、`LC_ALL=C`
+  并移除旧式 `GIT_CONFIG`（仅重定向 `git config`，否则会让只读配置检测与
+  Git 执行看到不同配置视图）；
 - 启动先执行 `git --version`，要求 Git >= **2.45**（上游 v2.45.0 才引入
   `GIT_NO_LAZY_FETCH` 环境变量处理，v2.36/v2.44 均没有；这是对 2.36–2.44 的
   兼容性收窄，需升级 Git 才能使用文件历史）；低于或不识别版本返回 typed

@@ -147,7 +147,11 @@ blame 复用文件历史同一套保护，不重造：
   被 allowlist 拒绝；每条命令继续设置 `GIT_OPTIONAL_LOCKS=0`、
   `GIT_TERMINAL_PROMPT=0`、`GIT_NO_REPLACE_OBJECTS=1`、
   `GIT_LITERAL_PATHSPECS=1`、`GIT_NO_LAZY_FETCH=1`、`GIT_PAGER=cat`、`LC_ALL=C`，
-  `--line-porcelain` 的源码内容行被丢弃、不进入返回值；
+  并在共享 wrapper `new_git_command()` 中 `env_remove("GIT_CONFIG")`：旧式
+  `GIT_CONFIG` 只重定向 `git config` 而不影响其它 Git 命令，移除后只读配置检测
+  （partial/promisor 与 `blame.*`）与 blame/history 执行始终看到同一
+  repo/global/system 配置视图，不会因调用方环境变量被拆分；`--line-porcelain`
+  的源码内容行被丢弃、不进入返回值；
 - 不调用 `fetch`/`checkout`/任何写命令；blame 始终以 `<recorded_commit> -- <path>`
   从对象库读取，不读工作树、不切换 checkout。stderr 读取同样有界（64 KiB 上限
   并持续 drain 防止阻塞）；超时/超输出预算会终止子进程并回收，pipe reader 等待
@@ -173,6 +177,7 @@ blame 复用文件历史同一套保护，不重造：
 ```bash
 cargo test -p xref-index --test git_blame -- --nocapture
 cargo test -p xref-index --test git_blame_config_env -- --nocapture
+cargo test -p xref-index --test git_blame_config_env_git_config -- --nocapture
 cargo test -p xref-index --test git_blame_timeout -- --nocapture
 cargo test -p xref-index --test git_history_version -- --nocapture
 cargo test -p xref-index --lib history
@@ -214,6 +219,13 @@ cargo test -p xref-index --lib history
   用有效 `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` 分别注入
   `blame.ignoreRevsFile`（缺失工作树文件）与 `blame.showRoot`，验证 effective
   config 检测同样 typed 拒绝；清空后基线正常。
+- `crates/xref-index/tests/git_blame_config_env_git_config.rs`（独立进程）：
+  `git_config_selector_cannot_split_config_check_from_blame_or_partial_protection`
+  在进程级设置旧式 `GIT_CONFIG` 指向空配置：①普通仓仍成功；②仓内真实配置
+  `blame.ignoreRevsFile` 时工作树空/填入 B SHA/缺失三态仍全部 typed
+  `UnsupportedConfiguration`；③真实 `--filter=tree:0` partial/promisor clone 与
+  `extensions.partialClone` 标记仓在 blame 与 history 两条路径仍返回
+  `UnsupportedRepository`，`GIT_TRACE` 无 fetch/git-remote、`.git` 逐字节不变。
 - `crates/xref-index/tests/git_blame_timeout.rs`：
   `pinned_blame_timeout_kills_child_and_returns_typed_incomplete_result` 用真实
   进程边界 fake git（先输出一条完整 porcelain 记录再 sleep）验证 500ms 子进程
