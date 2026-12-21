@@ -256,7 +256,9 @@ id + blake3 keyed MAC 绑定 snapshot_id/path/位置序号，页面响应原样�
 一个成功、其余 409 conflict（终态清理后 410 unavailable）；会话有界容量/
 空闲过期/最长存活，终态/失败/过期/重启清理，失败映射 typed HTTP error 不
 返回空成功；全部请求仍走现有 `run()` admission + `spawn_blocking`，Git 工作
-不占全局 session map 锁。实现/测试细节见 `docs/api-v1.md` §4.5 与
+不占全局 session map 锁；`HEAD` 在新路由显式 405 + `Allow: GET` 且零副作用
+（不打开/推进会话、不预留容量、不消费 token、不跑 Git）。实现/测试细节见
+`docs/api-v1.md` §4.5 与
 `crates/xref-server/tests/file_history_pages.rs`、
 `crates/xref-cli/tests/file_history_pages_serve.rs`；#83 库接口与 one-shot
 HTTP 行为保持不变。

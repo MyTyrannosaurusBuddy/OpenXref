@@ -1,10 +1,13 @@
 //! HTTP contract tests for the loopback-opt-in paged file-history adapter (#84).
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -167,6 +170,92 @@ async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, value)
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let Some(line_end) = find_subsequence(data, b"\r\n") else {
+            return out;
+        };
+        let line = std::str::from_utf8(&data[..line_end]).unwrap_or("");
+        let Ok(size) = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+        else {
+            return out;
+        };
+        data = &data[line_end + 2..];
+        if size == 0 || data.len() < size + 2 {
+            return out;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+}
+
+fn raw_http(port: u16, method: &str, path: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let header_end = find_subsequence(&raw, b"\r\n\r\n").expect("HTTP headers");
+    let headers_text = std::str::from_utf8(&raw[..header_end]).unwrap();
+    let status = headers_text
+        .split("\r\n")
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("HTTP status");
+    let mut headers = Vec::new();
+    let mut chunked = false;
+    let mut content_length = None;
+    for line in headers_text.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+            if name == "content-length" {
+                content_length = value.parse::<usize>().ok();
+            }
+            headers.push((name, value));
+        }
+    }
+    let mut body = raw[header_end + 4..].to_vec();
+    if method != "HEAD" {
+        if chunked {
+            body = decode_chunked(&body);
+        } else if let Some(length) = content_length {
+            body.truncate(length.min(body.len()));
+        }
+    }
+    (status, headers, body)
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
 }
 
 fn query_encode(raw: &str) -> String {
@@ -941,6 +1030,95 @@ async fn file_history_pages_expiry_capacity_and_terminal_cleanup_use_injected_cl
     assert_eq!(status, StatusCode::OK, "{fresh}");
     assert_eq!(fresh["complete"], true);
     assert_eq!(fresh["next_page_token"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_history_pages_head_is_405_allow_get_without_side_effects_over_real_tcp() {
+    let fx = fixture();
+    let options = FileHistoryPagesOptions {
+        max_active_sessions: 1,
+        ..Default::default()
+    };
+    let (app, snap) = app_with_pages(
+        &fx.index,
+        Some(&fx.generation),
+        Some(fx.repo.clone()),
+        Some(options),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let expected_pages = library_pages(
+        &fx.repo,
+        &fx.manifest,
+        TARGET,
+        FileHistorySessionOptions::default(),
+        1,
+    );
+
+    // HEAD on first request: 405 + Allow: GET, no session/capacity side effect.
+    let (status, headers, body) = raw_http(port, "HEAD", &initial_uri(&snap, TARGET, Some(1)));
+    assert_eq!(status, 405);
+    assert_eq!(header_value(&headers, "allow"), Some("GET"));
+    assert!(body.is_empty());
+    // With max_active_sessions=1, if the HEAD had executed the GET handler and
+    // created a session, this GET would be 429 capacity_reached.
+    let (status, _, body) = raw_http(port, "GET", &initial_uri(&snap, TARGET, Some(1)));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let page1: Value = serde_json::from_slice(&body).unwrap();
+    let token1 = page1["next_page_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        page1,
+        expected_page_json(&expected_pages[0], &snap, Some(&token1))
+    );
+
+    // While the one capacity slot is occupied by the active session, HEAD on
+    // a fresh initial request must still be handled by the zero-side-effect
+    // HEAD rejector (405), not by the GET capacity path (429), and HEAD on a
+    // live continuation token must not consume page 2 or the token.
+    let (status, headers, _) = raw_http(port, "HEAD", &initial_uri(&snap, TARGET, Some(1)));
+    assert_eq!(status, 405);
+    assert_eq!(header_value(&headers, "allow"), Some("GET"));
+    let (status, headers, body) = raw_http(port, "HEAD", &token_uri(&token1));
+    assert_eq!(status, 405);
+    assert_eq!(header_value(&headers, "allow"), Some("GET"));
+    assert!(body.is_empty());
+
+    let (status, _, body) = raw_http(port, "GET", &token_uri(&token1));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let page2: Value = serde_json::from_slice(&body).unwrap();
+    let token2 = page2["next_page_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        page2,
+        expected_page_json(&expected_pages[1], &snap, Some(&token2))
+    );
+    let (status, _, body) = raw_http(port, "GET", &token_uri(&token2));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let page3: Value = serde_json::from_slice(&body).unwrap();
+    let token3 = page3["next_page_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        page3,
+        expected_page_json(&expected_pages[2], &snap, Some(&token3))
+    );
+    let (status, _, body) = raw_http(port, "GET", &token_uri(&token3));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let page4: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(page4, expected_page_json(&expected_pages[3], &snap, None));
+    let mut entries = Vec::new();
+    for page in [&page1, &page2, &page3, &page4] {
+        entries.extend(page["entries"].as_array().unwrap().iter().cloned());
+    }
+    let oracle =
+        recent_file_history_for_snapshot(&fx.repo, &fx.manifest, TARGET, Default::default())
+            .unwrap();
+    assert_eq!(
+        Value::Array(entries),
+        serde_json::to_value(&oracle.entries).unwrap()
+    );
+    assert_eq!(page4["complete"], true);
+    server.abort();
 }
 
 #[tokio::test]

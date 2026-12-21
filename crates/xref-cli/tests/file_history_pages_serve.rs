@@ -184,6 +184,41 @@ fn http_get(port: u16, path: &str) -> io::Result<(u16, Value)> {
     Ok((status, value))
 }
 
+fn http_head(port: u16, path: &str) -> io::Result<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+    let request = format!(
+        "HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let header_end = find_subsequence(&raw, b"\r\n\r\n").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP response headers")
+    })?;
+    let headers = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid headers"))?;
+    let status = headers
+        .split("\r\n")
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid status line"))?;
+    let allow = headers
+        .split("\r\n")
+        .skip(1)
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("allow")
+                .then(|| value.trim().to_string())
+        })
+        .unwrap_or_default();
+    Ok((status, allow))
+}
+
 struct Server(Option<Child>);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -489,6 +524,88 @@ fn cli_serve_file_history_pages_requires_loopback_and_explicit_opt_in() {
     assert_eq!(page["complete"], true);
     assert_eq!(page["next_page_token"], Value::Null);
     assert_eq!(page["entries"].as_array().unwrap().len(), 3);
+    drop(server);
+}
+
+#[test]
+fn cli_serve_file_history_pages_head_is_405_allow_get_without_consuming_page() {
+    let fx = fixture();
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port = free_port();
+    let server = start_server(
+        binary,
+        &fx.index,
+        &fx.repo,
+        port,
+        &["--file-history-pages"],
+        "127.0.0.1",
+        None,
+    );
+    let expected = library_pages(&fx.repo, &fx.manifest, 1);
+
+    // HEAD on the first request is explicitly rejected and has no handler
+    // execution/session/capacity side effect; the following GET still opens a
+    // fresh complete session at page 1.
+    let (status, allow) = http_head(port, &initial_uri(&fx.generation, TARGET, 1)).unwrap();
+    assert_eq!(status, 405);
+    assert!(
+        allow.split(',').any(|method| method.trim() == "GET"),
+        "expected Allow: GET, got {allow:?}"
+    );
+    let (status, page1) = http_get(port, &initial_uri(&fx.generation, TARGET, 1)).unwrap();
+    assert_eq!(status, 200, "{page1}");
+    let token1 = page1["next_page_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        page1,
+        expected_page_json(&expected[0], &fx.generation, Some(&token1))
+    );
+
+    // HEAD on a live continuation position must not consume the page/token;
+    // GET with the exact same token afterwards still returns page 2 and the
+    // full traversal matches the fixed-SHA #83 oracle.
+    let (status, allow) = http_head(port, &token_uri(&token1)).unwrap();
+    assert_eq!(status, 405);
+    assert!(
+        allow.split(',').any(|method| method.trim() == "GET"),
+        "expected Allow: GET, got {allow:?}"
+    );
+    let mut bodies = vec![page1];
+    let mut token = Some(token1);
+    while let Some(current) = token {
+        let (status, body) = http_get(port, &token_uri(&current)).unwrap();
+        assert_eq!(status, 200, "{body}");
+        let next = body["next_page_token"].as_str().map(str::to_string);
+        if bodies.len() == 1 {
+            // This is page 2 with token1; compare exact expected page.
+            let expected_token = next.as_deref();
+            assert_eq!(
+                body,
+                expected_page_json(&expected[1], &fx.generation, expected_token)
+            );
+        }
+        token = next;
+        bodies.push(body);
+    }
+    assert_eq!(bodies.len(), expected.len());
+    for (index, (body, expected_page)) in bodies.iter().zip(expected.iter()).enumerate() {
+        let token = body["next_page_token"].as_str();
+        assert_eq!(
+            *body,
+            expected_page_json(expected_page, &fx.generation, token),
+            "page {index}"
+        );
+    }
+    let entries: Vec<Value> = bodies
+        .iter()
+        .flat_map(|body| body["entries"].as_array().unwrap().iter().cloned())
+        .collect();
+    let oracle_entries: Vec<Value> = expected
+        .iter()
+        .flat_map(|page| page.entries.iter().cloned())
+        .map(|entry| serde_json::to_value(entry).unwrap())
+        .collect();
+    assert_eq!(Value::Array(entries), Value::Array(oracle_entries));
+    assert_eq!(bodies.last().unwrap()["complete"], true);
     drop(server);
 }
 

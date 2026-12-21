@@ -13,6 +13,8 @@ use std::time::Instant;
 
 use axum::{
     extract::{RawQuery, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use serde::Deserialize;
@@ -453,6 +455,19 @@ fn file_history_page_json(
             .collect::<Vec<_>>(),
         "next_page_token": next_page_token,
     })
+}
+
+/// `HEAD /api/v1/file/history/pages` is explicitly rejected with `405` and
+/// `Allow: GET`. It must never fall through to the stateful GET handler:
+/// axum's automatic HEAD-to-GET fallback would execute the handler, consume a
+/// page/token, and strip the response body. This handler extracts no state and
+/// touches no store/session/Git: zero side effects by construction.
+pub(crate) async fn file_history_pages_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
 }
 
 pub(crate) async fn v1_file_history_pages(

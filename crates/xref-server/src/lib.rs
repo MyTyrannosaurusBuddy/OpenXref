@@ -1027,7 +1027,8 @@ fn router_with_workers_settings(
         .route("/api/v1/file/history", get(v1_file_history))
         .route(
             FILE_HISTORY_PAGES_ENDPOINT,
-            get(file_history_pages::v1_file_history_pages),
+            get(file_history_pages::v1_file_history_pages)
+                .head(file_history_pages::file_history_pages_head_not_allowed),
         )
         .route("/api/v1/file/blame", get(v1_file_blame))
         .route("/api/v1/file/diff", get(v1_file_diff))

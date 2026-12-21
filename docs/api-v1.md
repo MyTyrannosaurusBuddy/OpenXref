@@ -985,6 +985,14 @@ new serving pool/reader lease 均在固定 pair 生命周期内持有；不 fetc
 decoded key（含编码变体）一律 `400 bad_request`；校验只判定，不写回字段，
 不二次解码。空 query、重复参数、未知参数不会像 §4.2 那样被忽略。
 
+**HTTP 方法语义**：本路由只接受 `GET`；`HEAD` 被显式拒绝为
+`405 Method Not Allowed` + `Allow: GET`，且**零副作用**——不会落到 axum 默认
+HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进会话、消费
+`page_token` 并剥掉响应体，导致白丢一页），也不打开会话、不预留容量名额、
+不推进 `next_seq`、不消费 token、不运行任何 Git 命令。首次与续页位置的 HEAD
+都返回同一 405 + `Allow: GET`，随后对同一位置 GET 仍成功且分页拼接不变。
+既有无状态只读 GET（one-shot history/blame/diff 等）本票不改。
+
 **固定 pin、预算与只读**：
 
 - 首次请求在已加载 generation 的 immutable manifest `source_revision`
@@ -1084,8 +1092,8 @@ decoded key（含编码变体）一律 `400 bad_request`；校验只判定，不
 
 **测试**：
 
-- `crates/xref-server/tests/file_history_pages.rs` 6 项真实临时 Git +
-  HTTP router 用例：
+- `crates/xref-server/tests/file_history_pages.rs` 7 项真实临时 Git +
+  HTTP router/TCP 用例：
   1. `file_history_pages_disabled_opt_in_capabilities_and_strict_query_encoding`
      （默认禁用 409、capabilities feature/endpoint/limits、既有 one-shot 回归、
      首次/续页严格白名单与编码/重复/未知/预算/root/commit/revision 拒绝、
@@ -1107,15 +1115,24 @@ decoded key（含编码变体）一律 `400 bad_request`；校验只判定，不
      max_active=1 名额）；
   6. `file_history_pages_concurrent_duplicate_token_yields_one_page_and_one_conflict`
      （同 token 并发续页恰一个 200 + 一个 409 conflict；获胜新 token 继续取完
-     余页，拼接 entries 无重无漏等于固定 SHA oracle）。
+     余页，拼接 entries 无重无漏等于固定 SHA oracle）；
+  7. `file_history_pages_head_is_405_allow_get_without_side_effects_over_real_tcp`
+     （真实 loopback TCP + max_active_sessions=1：首次 HEAD 405 + `Allow: GET`
+     且零 body，随后 GET 仍 200（若 HEAD 执过 GET handler 创建会话会 429）；
+     容量被占用时 HEAD 首次仍 405 而非 429；续页位置 HEAD 405 + Allow GET 后
+     同 token GET 仍返回第 2 页，继续到终态拼接 entries 等于固定 SHA oracle）。
   复现：`cargo test -p xref-server --test file_history_pages -- --nocapture`。
-- `crates/xref-cli/tests/file_history_pages_serve.rs` 2 项真实 TCP `xref serve`
+- `crates/xref-cli/tests/file_history_pages_serve.rs` 3 项真实 TCP `xref serve`
   进程用例：
   1. `cli_serve_file_history_pages_requires_loopback_and_explicit_opt_in`
      （`--file-history-pages --bind 0.0.0.0` 启动失败含 loopback 原因；默认禁用
      route 409 + capabilities false + one-shot 200；显式启用 loopback 后
      capabilities true/limits、literal `%`+中文+空格路径首屏 complete）；
-  2. `cli_serve_file_history_pages_real_tcp_matches_oracle_trace_current_move_and_restart`
+  2. `cli_serve_file_history_pages_head_is_405_allow_get_without_consuming_page`
+     （真实 TCP `xref serve`：首次 HEAD 405 + Allow GET 后 GET 首屏仍正常；对活跃
+     续页位置 HEAD 405 + Allow GET 后，原 token GET 仍返回第 2 页，后续到终态
+     逐页对拍 #83 固定 SHA library page 且拼接 entries 等于 oracle）；
+  3. `cli_serve_file_history_pages_real_tcp_matches_oracle_trace_current_move_and_restart`
      （真实 serve + 真实 Git：page_size=1 四页逐字段对拍 #83 固定 SHA library、
      首屏后发布新 generation/移动 CURRENT/改脏工作树继续旧 pin；多页 page_size=3
      对拍；`GIT_TRACE` 证明整会话仅一次 `rev-list`、每 commit `diff-tree` 恰一次、
