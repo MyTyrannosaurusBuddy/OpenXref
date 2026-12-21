@@ -729,10 +729,26 @@ xref serve -i .xref -r /path/to/local/git/repo --snapshot gen-NEW \
 
 - 方向固定：`old` = `--file-diff-old-snapshot <generation>` 指定的保留代，
   `new` = 本次 serve 的 serving snapshot（默认 `CURRENT`，或显式 `--snapshot`
-  指定的 retained generation）。启动时通过既有 `SearcherPool::open_generation`
-  只读加载 old 并持有其 reader lease（不修改 `CURRENT`、不新开扫描/抓取）；
-  old generation 缺失/不兼容/非法会在启动失败（不静默回退），且失败不修改
-  `CURRENT` 或仓库。
+  指定的 retained generation）。启用固定 diff pair 时，**两端都必须持有对应实际
+  加载 generation 的 reader lease**（fail-closed，不允许静默降级为无 lease）：
+  - old 通过 `SearcherPool::open_generation_with_required_lease` 只读加载并
+    持有 lease（不修改 `CURRENT`、不新开扫描/抓取）；缺失/不兼容/非法会在
+    启动失败，且失败不修改 `CURRENT` 或仓库；
+  - new 在默认 `CURRENT` 路径先用 `open_current_with_required_lease` 只解析
+    **一次** `CURRENT` 得到 generation id，再以该实际 generation 装载并取得
+    lease（不会在 `open()` 之后再次读取 `CURRENT`）；显式 `--snapshot` 同样走
+    `open_generation_with_required_lease`；
+  - 任一端 lease 创建失败（例如 index 只读或 `.reader-leases` 注册表路径不可用）
+    时启动直接失败并返回带原因的 error，不会出现“以为有 lease 实际无保护”的
+    静默状态；失败路径会释放已取得的临时 lease；
+  - 未启用 diff 的普通服务路径保持原语义不变：默认 `CURRENT` 用
+    `SearcherPool::open`（不新增 lease），显式 `--snapshot` 用
+    `open_generation`（lease 获取失败沿用既有 advisory 降级），不创建
+    `.reader-leases` 注册表。
+  - 运行期间两端 lease 在 `gc-plan --json` 的 `active_reader_information` 中
+    可见（old 与 new 均为活跃 lease）；`CURRENT` 推进到新代后两端 lease 仍保持
+    原 generation 不变；进程退出后 OS 文件锁释放，诊断不再把二者列为 active
+    （遗留租约文件按既有 stale-lease 规则忽略）。
 - 启动时一次性捕获两端身份与不可变 manifest（root / source_revision /
   workspace_repositories）；之后运行中移动 `CURRENT` 到新代（如 C）、改动
   工作树/HEAD 或生成新 generation 都不会改变固定 pair。请求不是快照发现或
@@ -831,8 +847,9 @@ hunk（缺少必需 `\ No newline at end of file` 标记或截断的末 hunk 不
 
 **只读与准入**：handler 仅做 query/参数/pin/root 校验，调用 #80
 `pinned_file_diff_for_snapshots`，经既有 `run()` admission + `spawn_blocking`
-执行（不在 async handler 直接跑 Git 子进程）；old 保留代 pool/reader lease
-随固定 pair 存活；不 fetch/checkout、不写工作树/对象库、不重新实现 Git diff。
+执行（不在 async handler 直接跑 Git 子进程）；old 保留代 pool/reader lease 与
+new serving pool/reader lease 均在固定 pair 生命周期内持有；不 fetch/checkout、
+不写工作树/对象库、不重新实现 Git diff。
 
 **测试**：
 
@@ -857,10 +874,24 @@ hunk（缺少必需 `\ No newline at end of file` 标记或截断的末 hunk 不
   （literal percent/U+FFFD/double-percent/plus 正控；畸形转义/无效 UTF-8/
   畸形 key/重复/未知预算编码 key 400；畸形 query 在未配置 pair 前仍 400；
   仓库不变）。
-- `crates/xref-cli/tests/file_diff_serve.rs` 3 项真实 `xref serve` 进程 +
-  TCP HTTP：`cli_serve_file_diff_enables_fixed_pair_and_matches_pinned_diff`、
-  `cli_serve_without_file_diff_pair_keeps_route_unavailable_and_existing_routes`、
-  `cli_serve_missing_file_diff_old_generation_fails_startup`。
+- `crates/xref-cli/tests/file_diff_serve.rs` 5 项真实 `xref serve` 进程 +
+  TCP HTTP + 只读 `gc-plan --json` 生命周期验证：
+  - `cli_serve_file_diff_enables_fixed_pair_and_matches_pinned_diff`：默认
+    `CURRENT` 为 new + `--file-diff-old-snapshot` 为 old；启动后 `gc-plan`
+    显示 old/new 两端各 1 个 active lease；追加 C 并推进 `CURRENT` 后两端仍为
+    原 A/B lease（不漂移、不出现 C lease），diff 仍按 A→B 返回、`new=gen_c`
+    409；杀掉/退出进程后 `gc-plan` 的 active_readers 变为 0。
+  - `cli_serve_file_diff_with_explicit_snapshot_leases_both_ends`：显式
+    `--snapshot B` + `--file-diff-old-snapshot A` 的正对照，diff 200 且两端
+    lease 可见，退出后释放。
+  - `cli_serve_without_file_diff_pair_keeps_route_unavailable_and_existing_routes`：
+    未启用 diff 时不创建 `.reader-leases`、`gc-plan` 报告 registry unavailable，
+    路由 409 unavailable 且 file/history 正常。
+  - `cli_serve_missing_file_diff_old_generation_fails_startup`：old generation
+    缺失启动失败（CURRENT 不变，已取得的 new lease 释放）。
+  - `cli_serve_file_diff_fails_closed_when_reader_lease_unavailable`：阻断
+    `.reader-leases` 注册表路径时启用 diff 启动 fail-closed 报 reader lease
+    错误；同一阻断下未启用 diff 的服务仍正常启动服务。
 - 复现：
   `cargo test -p xref-server --test file_diff -- --nocapture`；
   `cargo test -p xref-server --test file_diff_query_encoding -- --nocapture`；

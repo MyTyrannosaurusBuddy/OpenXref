@@ -127,6 +127,36 @@ impl SearcherPool {
         Self::from_snapshot_with_lease(snapshot, workers, lease)
     }
 
+    /// Load one explicit retained generation read-only and require its
+    /// advisory local reader lease. Unlike [`Self::open_generation`], lease
+    /// acquisition failure is fail-closed instead of degrading to unleased
+    /// serving. Used by the fixed file-diff HTTP pair so both ends are always
+    /// leased while the server lives. Never reads or writes CURRENT.
+    pub fn open_generation_with_required_lease(
+        index_dir: &Path,
+        generation: &str,
+        workers: usize,
+    ) -> Result<Arc<Self>> {
+        let snapshot = load_generation(index_dir, generation)?;
+        let lease = crate::retention::ReaderLease::acquire(index_dir, generation)
+            .with_context(|| format!("acquire reader lease for generation '{generation}'"))?;
+        Self::from_snapshot_with_lease(snapshot, workers, Some(lease))
+    }
+
+    /// Resolve CURRENT exactly once to its generation id, then load that
+    /// actual generation with a required reader lease. Never re-reads CURRENT
+    /// after loading and never degrades to an unleased serving pool.
+    pub fn open_current_with_required_lease(index_dir: &Path, workers: usize) -> Result<Arc<Self>> {
+        let current = fs::read_to_string(index_dir.join("CURRENT"))
+            .context("read CURRENT (is the index built?)")?;
+        let generation = current.trim().to_string();
+        if generation.is_empty() {
+            anyhow::bail!("CURRENT is empty; rebuild with `xref index`");
+        }
+        Self::open_generation_with_required_lease(index_dir, &generation, workers)
+            .map_err(|error| anyhow::anyhow!("load CURRENT generation '{generation}': {error:#}"))
+    }
+
     fn from_snapshot(snapshot: Arc<SnapshotData>, workers: usize) -> Result<Arc<Self>> {
         Self::from_snapshot_with_lease(snapshot, workers, None)
     }

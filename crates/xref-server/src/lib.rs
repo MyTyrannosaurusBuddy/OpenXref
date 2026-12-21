@@ -831,9 +831,10 @@ pub fn router_with_workers_and_history_root(
 
 /// Build the axum app with an operator-configured fixed snapshot pair for
 /// `GET /api/v1/file/diff`: `pool` is the serving `new` snapshot and `old_pool`
-/// is a loaded retained `old` generation (keeping its reader lease alive).
-/// `None` keeps the diff route disabled while all existing routes behave as
-/// before.
+/// is a loaded retained `old` generation (callers serving the fixed pair
+/// should load both ends with reader leases; `serve()` enforces required
+/// leases fail-closed). `None` keeps the diff route disabled while all existing
+/// routes behave as before.
 pub fn router_with_workers_and_file_diff_pair(
     pool: Arc<SearcherPool>,
     old_pool: Option<Arc<SearcherPool>>,
@@ -1018,16 +1019,44 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
     // Clamp before the pool opens any connection: a huge worker setting must
     // not create thousands of SQLite connections at startup.
     let workers = opts.workers.clamp(1, MAX_WORKERS);
-    let pool = match opts.snapshot.as_deref() {
-        Some(generation) => SearcherPool::open_generation(&opts.index_dir, generation, workers)
-            .with_context(|| format!("open requested retained generation '{generation}'"))?,
-        None => SearcherPool::open(&opts.index_dir, workers)?,
+    let diff_enabled = opts.file_diff_old_snapshot.is_some();
+    // When the fixed diff pair is enabled, both serving (new) and old retained
+    // snapshots must hold reader leases for their actual loaded generations
+    // (fail-closed if a lease cannot be acquired). Diff-disabled serving keeps
+    // the existing startup semantics: CURRENT via open() (no lease), explicit
+    // --snapshot via open_generation() (best-effort lease).
+    let pool = if diff_enabled {
+        match opts.snapshot.as_deref() {
+            Some(generation) => SearcherPool::open_generation_with_required_lease(
+                &opts.index_dir,
+                generation,
+                workers,
+            )
+            .with_context(|| {
+                format!(
+                    "open requested retained generation '{generation}' with required reader lease"
+                )
+            })?,
+            None => SearcherPool::open_current_with_required_lease(&opts.index_dir, workers)
+                .context(
+                    "open CURRENT serving snapshot with required reader lease for file diff",
+                )?,
+        }
+    } else {
+        match opts.snapshot.as_deref() {
+            Some(generation) => SearcherPool::open_generation(&opts.index_dir, generation, workers)
+                .with_context(|| format!("open requested retained generation '{generation}'"))?,
+            None => SearcherPool::open(&opts.index_dir, workers)?,
+        }
     };
     let old_diff_pool = match opts.file_diff_old_snapshot.as_deref() {
         Some(old_snapshot) => Some(
-            SearcherPool::open_generation(&opts.index_dir, old_snapshot, 1).with_context(|| {
-                format!("open file diff old retained generation '{old_snapshot}'")
-            })?,
+            SearcherPool::open_generation_with_required_lease(&opts.index_dir, old_snapshot, 1)
+                .with_context(|| {
+                    format!(
+                        "open file diff old retained generation '{old_snapshot}' with required reader lease"
+                    )
+                })?,
         ),
         None => None,
     };

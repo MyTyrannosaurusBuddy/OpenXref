@@ -189,6 +189,98 @@ fn start_server(binary: &str, index: &Path, repo: &Path, port: u16, extra_args: 
     }
 }
 
+fn gc_plan(binary: &str, index: &Path) -> Value {
+    let output = Command::new(binary)
+        .args(["gc-plan", "-i"])
+        .arg(index)
+        .arg("--json")
+        .output()
+        .expect("run gc-plan");
+    assert!(
+        output.status.success(),
+        "gc-plan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "gc-plan stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("gc-plan JSON")
+}
+
+fn active_reader_generations(plan: &Value) -> Vec<String> {
+    plan["active_reader_information"]["readers"]
+        .as_array()
+        .map(|readers| {
+            readers
+                .iter()
+                .map(|reader| {
+                    reader["generation"]
+                        .as_str()
+                        .expect("active reader generation")
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn wait_active_readers(binary: &str, index: &Path, expected: usize) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let plan = gc_plan(binary, index);
+        if plan["active_reader_information"]["available"] == true
+            && plan["active_reader_information"]["active_readers"] == expected
+        {
+            return plan;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected} active readers, got {plan}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn assert_serve_startup_fails(
+    binary: &str,
+    index: &Path,
+    repo: &Path,
+    extra_args: &[&str],
+    expected_stderr: &str,
+) {
+    let port = free_port();
+    let mut command = Command::new(binary);
+    command.args(["serve", "-i"]).arg(index).arg("-r").arg(repo);
+    command.args(extra_args);
+    let mut child = command
+        .args(["-p", &port.to_string(), "--bind", "127.0.0.1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn xref serve");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("xref serve did not fail startup as expected");
+            }
+            None => thread::sleep(Duration::from_millis(25)),
+        }
+    };
+    assert!(!status.success(), "startup must fail: {extra_args:?}");
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(expected_stderr),
+        "expected stderr containing {expected_stderr:?}, got: {stderr}"
+    );
+}
+
 fn query_encode(raw: &str) -> String {
     raw.bytes()
         .map(|byte| {
@@ -237,7 +329,7 @@ fn cli_serve_file_diff_enables_fixed_pair_and_matches_pinned_diff() {
     let (_tmp, repo, index, gen_a, commit_a, gen_b, commit_b) = fixture();
     let port = free_port();
     let binary = env!("CARGO_BIN_EXE_xref");
-    let _server = start_server(
+    let server = start_server(
         binary,
         &index,
         &repo,
@@ -276,6 +368,94 @@ fn cli_serve_file_diff_enables_fixed_pair_and_matches_pinned_diff() {
     assert_eq!(caps["features"]["file_diff"], true);
     assert_eq!(caps["limits"]["diff_max_output_bytes"], 262_144);
     assert_eq!(caps["limits"]["diff_max_lines"], 2_000);
+
+    // Default CURRENT new snapshot holds a real reader lease for the actual
+    // loaded generation, together with the old retained generation.
+    let plan = wait_active_readers(binary, &index, 2);
+    let mut active = active_reader_generations(&plan);
+    active.sort();
+    let mut expected = vec![gen_a.clone(), gen_b.clone()];
+    expected.sort();
+    assert_eq!(active, expected, "{plan}");
+
+    // Advancing CURRENT to a new generation C while the server lives does not
+    // drift the pair or drop/transfer the A/B leases.
+    write(&repo, PINNED_PATH, "C advanced after startup\n");
+    let commit_c = commit_all(&repo, "C after server startup");
+    let gen_c = build_generation(&repo, &index);
+    assert_ne!(gen_b, gen_c);
+    assert_ne!(commit_b, commit_c);
+    let plan_after_c = gc_plan(binary, &index);
+    assert_eq!(
+        plan_after_c["active_reader_information"]["available"], true,
+        "{plan_after_c}"
+    );
+    assert_eq!(
+        plan_after_c["active_reader_information"]["active_readers"], 2,
+        "{plan_after_c}"
+    );
+    let mut active_after_c = active_reader_generations(&plan_after_c);
+    active_after_c.sort();
+    assert_eq!(active_after_c, expected, "{plan_after_c}");
+    assert!(!active_after_c.contains(&gen_c));
+    let (status, after_c) = http_get(
+        port,
+        &format!("/api/v1/file/diff?old_snapshot_id={gen_a}&new_snapshot_id={gen_b}&path={path}"),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{after_c}");
+    assert_eq!(after_c, body);
+    let (status, moved_pin) = http_get(
+        port,
+        &format!("/api/v1/file/diff?old_snapshot_id={gen_a}&new_snapshot_id={gen_c}&path={path}"),
+    )
+    .unwrap();
+    assert_eq!(status, 409, "{moved_pin}");
+    assert_eq!(moved_pin["code"], "snapshot_mismatch");
+
+    // Process exit releases both active leases (gc-plan observes zero active
+    // readers; any stale files are ignored because their OS locks are gone).
+    drop(server);
+    let after_exit = wait_active_readers(binary, &index, 0);
+    assert_eq!(
+        after_exit["active_reader_information"]["active_readers"], 0,
+        "{after_exit}"
+    );
+}
+
+#[test]
+fn cli_serve_file_diff_with_explicit_snapshot_leases_both_ends() {
+    let (_tmp, repo, index, gen_a, commit_a, gen_b, commit_b) = fixture();
+    let port = free_port();
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let server = start_server(
+        binary,
+        &index,
+        &repo,
+        port,
+        &["--snapshot", &gen_b, "--file-diff-old-snapshot", &gen_a],
+    );
+    let path = query_encode(PINNED_PATH);
+    let (status, body) = http_get(
+        port,
+        &format!("/api/v1/file/diff?old_snapshot_id={gen_a}&new_snapshot_id={gen_b}&path={path}"),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["old_snapshot_id"], gen_a);
+    assert_eq!(body["new_snapshot_id"], gen_b);
+    assert_eq!(body["old_commit"], commit_a);
+    assert_eq!(body["new_commit"], commit_b);
+
+    let plan = wait_active_readers(binary, &index, 2);
+    let mut active = active_reader_generations(&plan);
+    active.sort();
+    let mut expected = vec![gen_a.clone(), gen_b.clone()];
+    expected.sort();
+    assert_eq!(active, expected, "{plan}");
+
+    drop(server);
+    wait_active_readers(binary, &index, 0);
 }
 
 #[test]
@@ -283,7 +463,18 @@ fn cli_serve_without_file_diff_pair_keeps_route_unavailable_and_existing_routes(
     let (_tmp, repo, index, gen_a, _commit_a, gen_b, _commit_b) = fixture();
     let port = free_port();
     let binary = env!("CARGO_BIN_EXE_xref");
-    let _server = start_server(binary, &index, &repo, port, &[]);
+    let server = start_server(binary, &index, &repo, port, &[]);
+    // Diff-disabled serving must not create any reader lease (existing
+    // non-diff startup semantics are unchanged).
+    assert!(
+        !index.join(".reader-leases").exists(),
+        "diff-disabled serve must not create a reader lease registry"
+    );
+    let plan = gc_plan(binary, &index);
+    assert_eq!(
+        plan["active_reader_information"]["available"], false,
+        "{plan}"
+    );
     let path = query_encode(PINNED_PATH);
     let (status, error) = http_get(
         port,
@@ -321,49 +512,59 @@ fn cli_serve_without_file_diff_pair_keeps_route_unavailable_and_existing_routes(
         .unwrap()
         .iter()
         .any(|line| line == "line2 bravo B"));
+    drop(server);
 }
 
 #[test]
 fn cli_serve_missing_file_diff_old_generation_fails_startup() {
     let (_tmp, repo, index, _gen_a, _commit_a, gen_b, _commit_b) = fixture();
-    let port = free_port();
     let binary = env!("CARGO_BIN_EXE_xref");
-    let mut child = Command::new(binary)
-        .args(["serve", "-i"])
-        .arg(&index)
-        .arg("-r")
-        .arg(&repo)
-        .args(["--file-diff-old-snapshot", "gen-does-not-exist"])
-        .args(["-p", &port.to_string(), "--bind", "127.0.0.1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn xref serve");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        match child.try_wait().unwrap() {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("xref serve did not fail startup for missing old generation");
-            }
-            None => thread::sleep(Duration::from_millis(25)),
-        }
-    };
-    assert!(
-        !status.success(),
-        "missing old generation must fail startup"
-    );
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("open file diff old retained generation 'gen-does-not-exist'"),
-        "unexpected startup error: {stderr}"
+    assert_serve_startup_fails(
+        binary,
+        &index,
+        &repo,
+        &["--file-diff-old-snapshot", "gen-does-not-exist"],
+        "open file diff old retained generation 'gen-does-not-exist'",
     );
     // CURRENT remains B; startup failure never edits CURRENT or repository.
     assert_eq!(
         fs::read_to_string(index.join("CURRENT")).unwrap().trim(),
         gen_b
     );
+    // The new-side required lease acquired during startup is released on the
+    // failed startup path too.
+    let plan = gc_plan(binary, &index);
+    assert!(
+        plan["active_reader_information"]["available"] == false
+            || plan["active_reader_information"]["active_readers"] == 0,
+        "{plan}"
+    );
+}
+
+#[test]
+fn cli_serve_file_diff_fails_closed_when_reader_lease_unavailable() {
+    let (_tmp, repo, index, gen_a, _commit_a, _gen_b, _commit_b) = fixture();
+    let binary = env!("CARGO_BIN_EXE_xref");
+    // Block the advisory lease registry path with a regular file: normal
+    // open_generation() would silently degrade to an unleased pool, but the
+    // fixed diff pair requires leases for both ends and must fail startup.
+    let blocker = index.join(".reader-leases");
+    fs::write(&blocker, b"lease registry unavailable").unwrap();
+    assert_serve_startup_fails(
+        binary,
+        &index,
+        &repo,
+        &["--file-diff-old-snapshot", &gen_a],
+        "reader lease",
+    );
+    assert_eq!(fs::read(&blocker).unwrap(), b"lease registry unavailable");
+
+    // With diff disabled, the same blocked registry does not change existing
+    // startup/serving behavior (no lease is required or attempted for CURRENT).
+    let port = free_port();
+    let server = start_server(binary, &index, &repo, port, &[]);
+    let (status, health) = http_get(port, "/api/v1/health").unwrap();
+    assert_eq!(status, 200, "{health}");
+    assert_eq!(fs::read(&blocker).unwrap(), b"lease registry unavailable");
+    drop(server);
 }
