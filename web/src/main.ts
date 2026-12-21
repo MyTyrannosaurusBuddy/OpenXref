@@ -100,6 +100,30 @@ interface FileHistoryResponse {
   rename_boundary_note: string
   incomplete_reasons: string[]
 }
+interface FileBlameLine {
+  line_number: number
+  commit: string
+  source_path: string
+  original_line: number
+}
+interface FileBlameResponse {
+  snapshot_id: string
+  recorded_commit: string
+  path: string
+  start_line: number
+  end_line: number
+  max_lines: number
+  max_output_bytes: number
+  timeout_ms: number
+  lines: FileBlameLine[]
+  output_bytes: number
+  complete: boolean
+  truncated: boolean
+  shallow: boolean
+  moves_copies_followed: boolean
+  attribution_note: string
+  incomplete_reasons: string[]
+}
 interface TargetLocation {
   path: string
   start_line: number
@@ -247,6 +271,7 @@ interface CapabilitiesResponse {
   features?: {
     tree_direct_children_pagination?: boolean
     file_history?: boolean
+    file_blame?: boolean
   }
 }
 interface FileSymbol {
@@ -719,6 +744,23 @@ let fileHistoryPanel: {
   detail: number
 } | null = null
 let fileHistoryCapability: boolean | null = null
+/** Explicit blame-panel request ownership; independent of viewEpoch so
+ * opening/closing the panel never invalidates in-flight file/xref/refs
+ * requests. A token is reused for stale path/range/pin/closed-panel drops. */
+let fileBlameToken = 0
+let fileBlamePanel: {
+  token: number
+  path: string
+  snapshot: string
+  startLine: number
+  endLine: number
+  loadedStart: number
+  loadedEnd: number
+  epoch: number
+  detail: number
+} | null = null
+let fileBlameCapability: boolean | null = null
+const FILE_BLAME_MAX_LINES = 200
 /** Directory page size when the backend advertises #38 pagination. */
 const DIRECTORY_PAGE_SIZE = 50
 /** Hard client cap on rendered directory rows; reaching it stops pagination. */
@@ -748,9 +790,11 @@ async function loadDirectoryPaginationCapability() {
   directoryPageSizeMax = DIRECTORY_PAGE_SIZE
   directoryCapabilityError = null
   fileHistoryCapability = null
+  fileBlameCapability = null
   try {
     const caps = await api<CapabilitiesResponse>('/api/v1/capabilities')
     fileHistoryCapability = caps.features?.file_history === true
+    fileBlameCapability = caps.features?.file_blame === true
     if (caps.features?.tree_direct_children_pagination === true) {
       directoryPaginationMode = 'paged'
       const max = caps.limits?.tree_page_size_max
@@ -765,6 +809,7 @@ async function loadDirectoryPaginationCapability() {
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) {
       fileHistoryCapability = false
+      fileBlameCapability = false
       directoryPaginationMode = 'legacy'
       return
     }
@@ -776,6 +821,11 @@ async function loadDirectoryPaginationCapability() {
 }
 /** Absolute source line (0-based) of the first line in the editor. */
 let currentStartLine = 0
+/** Exclusive 0-based end line of the currently loaded file window. */
+let currentEndLine = 0
+/** 1-based last real Git line number in the loaded window. The file API's
+ * trailing empty split entry for a final newline is not a Git line. */
+let currentBlameEndLine = 0
 let currentTotalLines = 0
 /** Bumped for every view intent: file, search, welcome, or history restore.
  * Stale file/search responses must never commit UI or write a URL. */
@@ -1027,6 +1077,7 @@ async function runSearch(
   searchInput.value = query
   if (record) recordState({ q: query, mode }, 'push')
   currentPath = null
+  currentEndLine = 0
   clearXref()
   clearSpanDecorations()
   show('results')
@@ -1507,6 +1558,7 @@ async function showDirectory(path: string, record = true) {
   const epoch = ++viewEpoch
   ++detailEpoch
   currentPath = null
+  currentEndLine = 0
   clearXref()
   clearSpanDecorations()
   show('results')
@@ -1872,6 +1924,12 @@ function renderFilebar(path: string, start: number, end: number, total: number) 
   history.setAttribute('aria-label', `Show file history for ${path}`)
   history.onclick = () => void openFileHistory()
   filebarEl.appendChild(history)
+  const blame = el('button', 'file-link file-blame-open', 'File blame')
+  blame.type = 'button'
+  blame.title = 'Show line attribution for the loaded lines at the pinned snapshot'
+  blame.setAttribute('aria-label', `Show file blame for ${path}`)
+  blame.onclick = () => void openFileBlame()
+  filebarEl.appendChild(blame)
   const permalink = document.createElement('a')
   permalink.className = 'file-link file-permalink'
   permalink.textContent = 'Copy permalink'
@@ -2059,6 +2117,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
   if (!currentPath) return
   const epoch = viewEpoch
   dismissFileHistoryPanel()
+  dismissFileBlamePanel()
   // Include resolution is a detail intent: a later symbol click, include
   // click, or navigation must invalidate this response.
   const detail = ++detailEpoch
@@ -2069,7 +2128,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
       `/api/v1/include?path=${qs(currentPath)}&line=${line0}&target=${qs(target)}&quoted=${quoted ? 'true' : 'false'}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel) return
+    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel || fileBlamePanel) return
     if (res.status === 'resolved' && !res.truncated && res.targets.length === 1) {
       await openFile(res.targets[0].path)
       return
@@ -2103,7 +2162,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
     }
     xrefEl.appendChild(head)
   } catch (e) {
-    if (epoch === viewEpoch && detail === detailEpoch && !fileHistoryPanel) {
+    if (epoch === viewEpoch && detail === detailEpoch && !fileHistoryPanel && !fileBlamePanel) {
       if (isSnapshotError(e)) {
         showSnapshotError(e)
         return
@@ -2147,6 +2206,7 @@ async function openFile(
   // Old content may still be on screen until the new file arrives; it must
   // not accept clicks that would use the new request's coordinates.
   currentPath = null
+  currentEndLine = 0
   clearXref()
   clearSpanDecorations()
   try {
@@ -2199,6 +2259,12 @@ async function openFile(
       document.activeElement === focusRow
     currentPath = path
     currentStartLine = res.start_line
+    currentEndLine = res.end_line
+    const trailingSyntheticEmpty =
+      res.end_line === res.total_lines &&
+      res.lines.length > 0 &&
+      res.lines[res.lines.length - 1] === ''
+    currentBlameEndLine = trailingSyntheticEmpty ? res.end_line - 1 : res.end_line
     currentTotalLines = res.total_lines
     gutterOffset = res.start_line
     show('editor')
@@ -2285,6 +2351,8 @@ function scrollToAbsolute(line0: number, smooth = false) {
 function clearXref() {
   fileHistoryToken += 1
   fileHistoryPanel = null
+  fileBlameToken += 1
+  fileBlamePanel = null
   xrefEl.replaceChildren(el('div', 'xref-empty', 'Cross references appear here.'))
   xrefEl.scrollTop = 0
 }
@@ -2295,6 +2363,14 @@ function dismissFileHistoryPanel() {
   if (!fileHistoryPanel) return
   fileHistoryToken += 1
   fileHistoryPanel = null
+}
+
+/** A symbol/include or history panel action supersedes an open blame panel
+ * without touching the file view or incrementing viewEpoch/detailEpoch. */
+function dismissFileBlamePanel() {
+  if (!fileBlamePanel) return
+  fileBlameToken += 1
+  fileBlamePanel = null
 }
 
 function formatHistoryTime(seconds: number): string {
@@ -2466,6 +2542,7 @@ async function openFileHistory() {
   const path = currentPath
   const snapshot = snapshotId
   if (!path || !snapshot) return
+  dismissFileBlamePanel()
   const epoch = viewEpoch
   const detail = detailEpoch
   const token = ++fileHistoryToken
@@ -2532,6 +2609,362 @@ async function openFileHistory() {
   }
 }
 
+interface BlameRequestContext {
+  path: string
+  snapshot: string
+  startLine: number
+  endLine: number
+  loadedStart1: number
+  loadedEnd1: number
+}
+
+function currentBlameContext(): BlameRequestContext | null {
+  const path = currentPath
+  const snapshot = snapshotId
+  if (!path || !snapshot) return null
+  if (
+    !Number.isFinite(currentStartLine) ||
+    !Number.isFinite(currentEndLine) ||
+    !Number.isFinite(currentTotalLines)
+  ) {
+    return null
+  }
+  const loadedStart1 = currentStartLine + 1
+  const loadedEnd1 = Math.min(currentBlameEndLine, currentTotalLines)
+  if (
+    currentStartLine < 0 ||
+    currentEndLine <= currentStartLine ||
+    currentBlameEndLine < loadedStart1 ||
+    loadedEnd1 < loadedStart1
+  ) {
+    return null
+  }
+  const startLine = loadedStart1
+  const endLine = Math.min(loadedEnd1, startLine + FILE_BLAME_MAX_LINES - 1)
+  if (endLine < startLine || endLine - startLine + 1 > FILE_BLAME_MAX_LINES) {
+    return null
+  }
+  return { path, snapshot, startLine, endLine, loadedStart1, loadedEnd1 }
+}
+
+function blamePanelHeader(onClose: () => void): HTMLElement {
+  const head = el('div', 'file-blame-head')
+  head.appendChild(el('div', 'file-blame-title', 'File blame'))
+  const close = el('button', 'file-blame-close', 'Close')
+  close.type = 'button'
+  close.setAttribute('aria-label', 'Close file blame panel')
+  close.onclick = onClose
+  head.appendChild(close)
+  return head
+}
+
+function renderFileBlameUnavailable(
+  panel: HTMLElement,
+  code: string,
+  message: string,
+  title = 'File blame unavailable',
+) {
+  const body = el('div', 'file-blame-body')
+  const mismatch = code === 'snapshot_mismatch'
+  const box = el(
+    'div',
+    mismatch
+      ? 'file-blame-error file-blame-snapshot-mismatch'
+      : 'file-blame-error file-blame-unavailable',
+    `${title} (${code}): ${message}`,
+  )
+  box.dataset.errorCode = code
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  panel.appendChild(body)
+}
+
+function renderFileBlameError(panel: HTMLElement, error: unknown) {
+  if (error instanceof SnapshotError) {
+    renderFileBlameUnavailable(
+      panel,
+      error.code,
+      error.message,
+      error.code === 'snapshot_mismatch' ? 'Snapshot mismatch' : 'File blame unavailable',
+    )
+    return
+  }
+  const code = error instanceof ApiError ? error.code || `http_${error.status}` : 'request_failed'
+  const message = error instanceof ApiError ? `HTTP ${error.status}: ${error.message}` : String(error)
+  renderFileBlameUnavailable(
+    panel,
+    code,
+    message,
+    code === 'snapshot_mismatch' ? 'Snapshot mismatch' : 'File blame unavailable',
+  )
+}
+
+function renderFileBlame(
+  panel: HTMLElement,
+  res: FileBlameResponse,
+  context: BlameRequestContext,
+) {
+  const body = el('div', 'file-blame-body')
+  body.dataset.snapshotId = res.snapshot_id
+  body.dataset.path = res.path
+  body.dataset.recordedCommit = res.recorded_commit
+  body.dataset.startLine = String(res.start_line)
+  body.dataset.endLine = String(res.end_line)
+  body.dataset.loadedStartLine = String(context.loadedStart1)
+  body.dataset.loadedEndLine = String(context.loadedEnd1)
+  body.dataset.complete = String(res.complete)
+  body.dataset.truncated = String(res.truncated)
+  body.dataset.shallow = String(res.shallow)
+  body.dataset.movesCopiesFollowed = String(res.moves_copies_followed)
+  body.appendChild(
+    el(
+      'div',
+      'file-blame-subject',
+      `Recorded commit ${res.recorded_commit} · snapshot ${res.snapshot_id}`,
+    ),
+  )
+  body.appendChild(el('div', 'file-blame-path', res.path))
+  body.appendChild(
+    el(
+      'div',
+      'file-blame-range',
+      `Loaded window lines ${context.loadedStart1}–${context.loadedEnd1} · blame request lines ${res.start_line}–${res.end_line} · returned ${res.lines.length} lines (max ${res.max_lines}; no full-file scan or pagination).`,
+    ),
+  )
+  if (!res.complete) {
+    const reasons = res.incomplete_reasons ?? []
+    const capReasons = new Set(['output_byte_limit_reached', 'timeout_reached'])
+    const cap = res.truncated || reasons.some((reason) => capReasons.has(reason))
+    const shallow = res.shallow || reasons.includes('shallow_repository')
+    const otherReasons = reasons.filter(
+      (reason) => !capReasons.has(reason) && reason !== 'shallow_repository',
+    )
+    const partial = el('div', 'file-blame-partial')
+    partial.dataset.complete = 'false'
+    partial.dataset.incompleteReasons = reasons.join(',')
+    partial.setAttribute('role', 'status')
+    partial.appendChild(
+      el(
+        'div',
+        'file-blame-partial-reasons',
+        `Partial blame (${reasons.join(', ') || 'incomplete'}):`,
+      ),
+    )
+    if (cap) {
+      partial.appendChild(
+        el(
+          'div',
+          'file-blame-partial-cap',
+          'results were cut off by an output/time cap; this is not complete and no pagination is available.',
+        ),
+      )
+    }
+    if (shallow) {
+      partial.appendChild(
+        el(
+          'div',
+          'file-blame-partial-shallow',
+          'the repository is a shallow clone, so line attribution may be incomplete; this is not complete.',
+        ),
+      )
+    }
+    if (otherReasons.length > 0 || (!cap && !shallow)) {
+      partial.appendChild(
+        el(
+          'div',
+          'file-blame-partial-other',
+          'the result is incomplete; this is not complete and no pagination is available.',
+        ),
+      )
+    }
+    body.appendChild(partial)
+  } else {
+    body.appendChild(
+      el(
+        'div',
+        'file-blame-complete',
+        `Complete within the returned bounds (${res.lines.length} lines).`,
+      ),
+    )
+  }
+  body.appendChild(
+    el(
+      'div',
+      'file-blame-note',
+      res.attribution_note ||
+        'Default Git blame semantics; no -M/-C move/copy detection; source paths are shown verbatim.',
+    ),
+  )
+  if (res.lines.length === 0) {
+    body.appendChild(
+      el(
+        'div',
+        'file-blame-empty',
+        res.complete
+          ? 'No attribution lines returned for this range.'
+          : 'No complete attribution lines were returned before the cutoff.',
+      ),
+    )
+  } else {
+    const list = el('div', 'file-blame-lines')
+    for (const line of res.lines) {
+      const row = el('div', 'file-blame-line')
+      row.dataset.lineNumber = String(line.line_number)
+      row.dataset.commit = line.commit
+      row.dataset.sourcePath = line.source_path
+      row.dataset.originalLine = String(line.original_line)
+      row.appendChild(
+        el('span', 'file-blame-line-number', String(line.line_number)),
+      )
+      row.appendChild(el('span', 'file-blame-line-commit', line.commit))
+      row.appendChild(el('span', 'file-blame-line-source', line.source_path))
+      row.appendChild(
+        el(
+          'span',
+          'file-blame-line-original',
+          `original line ${line.original_line}`,
+        ),
+      )
+      list.appendChild(row)
+    }
+    body.appendChild(list)
+  }
+  panel.appendChild(body)
+}
+
+async function openFileBlame() {
+  dismissFileHistoryPanel()
+  const path = currentPath
+  const snapshot = snapshotId
+  const context = path && snapshot ? currentBlameContext() : null
+  const epoch = viewEpoch
+  const detail = detailEpoch
+  const token = ++fileBlameToken
+  const panel = el('div', 'file-blame-panel')
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', 'File blame')
+  if (!context) {
+    fileBlamePanel = {
+      token,
+      path: path ?? '',
+      snapshot: snapshot ?? '',
+      startLine: 0,
+      endLine: 0,
+      loadedStart: currentStartLine,
+      loadedEnd: currentEndLine,
+      epoch,
+      detail,
+    }
+    panel.dataset.path = path ?? ''
+    panel.dataset.snapshotId = snapshot ?? ''
+    const close = () => {
+      if (fileBlamePanel?.token !== token) return
+      fileBlameToken += 1
+      fileBlamePanel = null
+      clearXref()
+    }
+    panel.appendChild(blamePanelHeader(close))
+    renderFileBlameUnavailable(
+      panel,
+      'blame_invalid_range',
+      'no pinned snapshot, rendered path, or loaded line range is available for blame; no request was sent.',
+    )
+    xrefEl.replaceChildren(panel)
+    xrefEl.scrollTop = 0
+    return
+  }
+  const loadedStart0 = currentStartLine
+  const loadedEnd0 = currentEndLine
+  const loadedBlameEnd0 = currentBlameEndLine
+  fileBlamePanel = {
+    token,
+    path: context.path,
+    snapshot: context.snapshot,
+    startLine: context.startLine,
+    endLine: context.endLine,
+    loadedStart: loadedStart0,
+    loadedEnd: loadedEnd0,
+    epoch,
+    detail,
+  }
+  panel.dataset.path = context.path
+  panel.dataset.snapshotId = context.snapshot
+  panel.dataset.startLine = String(context.startLine)
+  panel.dataset.endLine = String(context.endLine)
+  panel.dataset.loadedStartLine = String(context.loadedStart1)
+  panel.dataset.loadedEndLine = String(context.loadedEnd1)
+  const close = () => {
+    if (fileBlamePanel?.token !== token) return
+    fileBlameToken += 1
+    fileBlamePanel = null
+    clearXref()
+  }
+  panel.appendChild(blamePanelHeader(close))
+  panel.appendChild(
+    el(
+      'div',
+      'file-blame-meta',
+      `Pinned snapshot ${context.snapshot} · path ${context.path}`,
+    ),
+  )
+  panel.appendChild(
+    el(
+      'div',
+      'file-blame-request-range',
+      `Loaded window lines ${context.loadedStart1}–${context.loadedEnd1}; fetching blame for lines ${context.startLine}–${context.endLine} (max ${FILE_BLAME_MAX_LINES} loaded lines; no full-file scan or pagination).`,
+    ),
+  )
+  const loading = el('div', 'loading file-blame-loading', 'Loading line attribution…')
+  panel.appendChild(loading)
+  xrefEl.replaceChildren(panel)
+  xrefEl.scrollTop = 0
+  const isCurrent = () =>
+    fileBlamePanel?.token === token &&
+    token === fileBlameToken &&
+    epoch === viewEpoch &&
+    detail === detailEpoch &&
+    currentPath === context.path &&
+    snapshotId === context.snapshot &&
+    currentStartLine === loadedStart0 &&
+    currentEndLine === loadedEnd0 &&
+    currentBlameEndLine === loadedBlameEnd0 &&
+    panel.isConnected
+  if (fileBlameCapability === false) {
+    loading.remove()
+    renderFileBlameUnavailable(
+      panel,
+      'blame_capability_unavailable',
+      'this server does not advertise file_blame support; the file remains readable.',
+    )
+    return
+  }
+  try {
+    const res = await api<FileBlameResponse>(
+      `/api/v1/file/blame?snapshot_id=${qs(context.snapshot)}&path=${qs(context.path)}&start_line=${context.startLine}&end_line=${context.endLine}`,
+      { path: context.path },
+    )
+    if (!isCurrent()) return
+    if (
+      res.snapshot_id !== context.snapshot ||
+      res.path !== context.path ||
+      res.start_line !== context.startLine ||
+      res.end_line !== context.endLine
+    ) {
+      throw new SnapshotError(
+        'blame response does not match the rendered path/snapshot/range',
+        409,
+        'snapshot_mismatch',
+      )
+    }
+    loading.remove()
+    renderFileBlame(panel, res, context)
+  } catch (e) {
+    if (!isCurrent()) return
+    loading.remove()
+    renderFileBlameError(panel, e)
+  }
+}
+
 async function showXref(
   line0: number,
   char0: number,
@@ -2540,6 +2973,7 @@ async function showXref(
 ) {
   if (!currentPath || epoch !== viewEpoch) return
   dismissFileHistoryPanel()
+  dismissFileBlamePanel()
   const detail = ++detailEpoch
   xrefEl.replaceChildren(el('div', 'loading', 'Resolving…'))
   xrefEl.scrollTop = 0
@@ -2548,7 +2982,7 @@ async function showXref(
       `/api/v1/xref?path=${qs(currentPath)}&line=${line0}&character=${char0}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel) return
+    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel || fileBlamePanel) return
     const target = res.targets.find(
       (candidate) => candidate.symbol_id === res.primary_symbol_id,
     )
@@ -2564,7 +2998,7 @@ async function showXref(
     }
     renderXref(res, detail)
   } catch (e) {
-    if (detail === detailEpoch && !fileHistoryPanel) {
+    if (detail === detailEpoch && !fileHistoryPanel && !fileBlamePanel) {
       if (isSnapshotError(e)) {
         showSnapshotError(e)
         return

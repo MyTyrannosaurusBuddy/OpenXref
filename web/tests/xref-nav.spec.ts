@@ -168,6 +168,13 @@ interface MockOptions {
   fileHistoryDelayMs?: number
   fileHistoryGate?: Promise<void>
   fileHistoryCapability?: boolean
+  /** Optional explicit blame response/error per request. */
+  fileBlame?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  fileBlameDelayMs?: number
+  fileBlameGate?: Promise<void>
+  fileBlameCapability?: boolean
 }
 
 type RefsFixture = {
@@ -286,6 +293,21 @@ async function installMocks(page: Page, options: MockOptions = {}) {
     }
     if (p === '/api/v1/file') {
       const path = url.searchParams.get('path') ?? ''
+      if (path === 'src/empty.c') {
+        await route.fulfill({
+          json: {
+            snapshot_id: snapshotNow,
+            path,
+            lang: 'c',
+            encoding: 'utf-8-lossy',
+            start_line: 0,
+            end_line: 0,
+            total_lines: 0,
+            lines: [],
+          },
+        })
+        return
+      }
       const content =
         path === 'src/defs.c'
           ? DEFS
@@ -403,6 +425,55 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       })
       return
     }
+    if (p === '/api/v1/file/blame') {
+      const delayMs = options.fileBlameDelayMs ?? 0
+      await delay(delayMs)
+      if (options.fileBlameGate) await options.fileBlameGate
+      const path = url.searchParams.get('path') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? snapshotNow
+      const startLine = Number(url.searchParams.get('start_line') ?? '1')
+      const endLine = Number(url.searchParams.get('end_line') ?? String(startLine))
+      const custom =
+        typeof options.fileBlame === 'function'
+          ? options.fileBlame(url)
+          : options.fileBlame
+      if (custom) {
+        await route.fulfill({ status: custom.status ?? 200, json: custom.json })
+        return
+      }
+      const lines = []
+      const last = Math.min(endLine, startLine + 7)
+      for (let line = startLine; line <= last; line += 1) {
+        lines.push({
+          line_number: line,
+          commit: line % 2 === 0 ? 'b'.repeat(40) : 'a'.repeat(40),
+          source_path: path,
+          original_line: line,
+        })
+      }
+      await route.fulfill({
+        json: {
+          snapshot_id: snapshot,
+          recorded_commit: 'a'.repeat(40),
+          path,
+          start_line: startLine,
+          end_line: endLine,
+          max_lines: 200,
+          max_output_bytes: 262144,
+          timeout_ms: 5000,
+          lines,
+          output_bytes: 512,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          moves_copies_followed: false,
+          attribution_note:
+            'default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim',
+          incomplete_reasons: [],
+        },
+      })
+      return
+    }
     if (p === '/api/v1/capabilities') {
       await route.fulfill({
         json: {
@@ -411,6 +482,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           features: {
             tree_direct_children_pagination: true,
             ...(options.fileHistoryCapability === false ? {} : { file_history: true }),
+            ...(options.fileBlameCapability === false ? {} : { file_blame: true }),
           },
         },
       })
@@ -4800,6 +4872,579 @@ test('closing a pending history panel keeps it closed after the response arrives
   await page.waitForTimeout(100)
   await expect(page.locator('.file-history-panel')).toHaveCount(0)
   await expect(page.locator('.file-history-entry')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  expect(page.url()).toBe(beforeUrl)
+})
+
+test('file blame is explicit, uses the rendered pin/path/loaded range, and renders ordered attribution', async ({
+  page,
+}) => {
+  const requests: string[] = []
+  const lines = [1, 2, 3, 4, 5].map((line) => ({
+    line_number: line,
+    commit: line === 2 ? '2'.repeat(40) : '1'.repeat(40),
+    source_path: line === 2 ? 'src/source from porcelain.c' : 'src/systemcalls.c',
+    original_line: line + 10,
+  }))
+  await installMocks(page, {
+    fileBlameDelayMs: 80,
+    fileBlame: (url) => {
+      requests.push(url.toString())
+      return {
+        json: {
+          snapshot_id: SNAPSHOT,
+          recorded_commit: '1'.repeat(40),
+          path: url.searchParams.get('path') ?? '',
+          start_line: Number(url.searchParams.get('start_line')),
+          end_line: Number(url.searchParams.get('end_line')),
+          max_lines: 200,
+          max_output_bytes: 262144,
+          timeout_ms: 5000,
+          lines,
+          output_bytes: 512,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          moves_copies_followed: false,
+          attribution_note:
+            'default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection',
+          incomplete_reasons: [],
+        },
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const initialUrl = page.url()
+  expect(requests).toHaveLength(0)
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-panel')).toBeVisible()
+  await expect(page.locator('.file-blame-loading')).toBeVisible()
+  await expect(page.locator('.file-blame-title')).toHaveText('File blame')
+  await expect(page.locator('.file-blame-line')).toHaveCount(5)
+  expect(requests).toHaveLength(1)
+  const requestUrl = new URL(requests[0])
+  expect(requestUrl.pathname).toContain('/api/v1/file/blame')
+  // Exactly four query parameters: no budget/root/commit/extra parameter.
+  expect([...requestUrl.searchParams.keys()].sort()).toEqual([
+    'end_line',
+    'path',
+    'snapshot_id',
+    'start_line',
+  ])
+  expect(requestUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requestUrl.searchParams.get('path')).toBe('src/systemcalls.c')
+  // Loaded window lines 1-5 (the trailing empty split for final newline is
+  // not a Git line) -> 1-based closed range 1..5.
+  expect(requestUrl.searchParams.get('start_line')).toBe('1')
+  expect(requestUrl.searchParams.get('end_line')).toBe('5')
+  await expect(page.locator('.file-blame-subject')).toContainText(
+    `Recorded commit ${'1'.repeat(40)}`,
+  )
+  await expect(page.locator('.file-blame-subject')).toContainText(`snapshot ${SNAPSHOT}`)
+  await expect(page.locator('.file-blame-path')).toHaveText('src/systemcalls.c')
+  const range = page.locator('.file-blame-range')
+  await expect(range).toContainText('Loaded window lines 1–5')
+  await expect(range).toContainText('blame request lines 1–5')
+  await expect(range).toContainText('returned 5 lines')
+  await expect(range).toContainText('max 200')
+  await expect(range).toContainText('no full-file scan or pagination')
+  await expect(page.locator('.file-blame-note')).toContainText('no -M/-C')
+  const rows = page.locator('.file-blame-line')
+  for (let i = 0; i < lines.length; i += 1) {
+    const row = rows.nth(i)
+    const entry = lines[i]
+    await expect(row).toHaveAttribute('data-line-number', String(entry.line_number))
+    await expect(row).toHaveAttribute('data-commit', entry.commit)
+    await expect(row).toHaveAttribute('data-source-path', entry.source_path)
+    await expect(row).toHaveAttribute('data-original-line', String(entry.original_line))
+    await expect(row.locator('.file-blame-line-number')).toHaveText(String(entry.line_number))
+    await expect(row.locator('.file-blame-line-commit')).toHaveText(entry.commit)
+    await expect(row.locator('.file-blame-line-source')).toHaveText(entry.source_path)
+    await expect(row.locator('.file-blame-line-original')).toContainText(
+      `original line ${entry.original_line}`,
+    )
+    await expect(row.locator('a, button')).toHaveCount(0)
+  }
+  await expect(page.locator('.file-blame-partial')).toHaveCount(0)
+  await expect(page.locator('.file-blame-complete')).toContainText('Complete within the returned bounds')
+  await expect(page.locator('.file-blame-panel button', { hasText: /load more|next/i })).toHaveCount(0)
+  expect(page.url()).toBe(initialUrl)
+  await expect(page.locator('.cm-content')).toContainText('caller')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+
+  // Closing restores the empty panel without touching the file/URL.
+  await page.locator('.file-blame-close').click()
+  await expect(page.locator('.file-blame-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  expect(page.url()).toBe(initialUrl)
+
+  // Existing history panel still works; opening one panel closes the other.
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-panel')).toBeVisible()
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-panel')).toBeVisible()
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-panel')).toBeVisible()
+  await expect(page.locator('.file-blame-panel')).toHaveCount(0)
+})
+
+test('file blame partial keeps returned lines and separates shallow from output/time caps', async ({
+  page,
+}) => {
+  const response = (
+    url: URL,
+    path: string,
+    overrides: Partial<{
+      complete: boolean
+      truncated: boolean
+      shallow: boolean
+      incomplete_reasons: string[]
+      lines: Array<Record<string, unknown>>
+    }>,
+  ) => {
+    const startLine = Number(url.searchParams.get('start_line'))
+    const endLine = Number(url.searchParams.get('end_line'))
+    const requestedLines = []
+    for (let line = startLine; line <= Math.min(endLine, startLine + 1); line += 1) {
+      requestedLines.push({
+        line_number: line,
+        commit: line % 2 === 0 ? 'b'.repeat(40) : 'a'.repeat(40),
+        source_path: path,
+        original_line: line,
+      })
+    }
+    return {
+      status: 200,
+      json: {
+        snapshot_id: SNAPSHOT,
+        recorded_commit: 'a'.repeat(40),
+        path,
+        start_line: startLine,
+        end_line: endLine,
+        max_lines: 200,
+        max_output_bytes: 262144,
+        timeout_ms: 5000,
+        lines: requestedLines,
+        output_bytes: 128,
+        complete: true,
+        truncated: false,
+        shallow: false,
+        moves_copies_followed: false,
+        attribution_note: 'default git blame semantics; no -M/-C move/copy detection',
+        incomplete_reasons: [],
+        ...overrides,
+      },
+    }
+  }
+  await installMocks(page, {
+    fileBlame: (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      if (path === 'src/systemcalls.c') {
+        return response(url, path, {
+          complete: false,
+          truncated: false,
+          shallow: true,
+          incomplete_reasons: ['shallow_repository'],
+        })
+      }
+      if (path === 'src/defs.c') {
+        return response(url, path, {
+          complete: false,
+          truncated: true,
+          shallow: false,
+          incomplete_reasons: ['output_byte_limit_reached'],
+          lines: [
+            { line_number: 1, commit: 'c'.repeat(40), source_path: path, original_line: 1 },
+          ],
+        })
+      }
+      return response(url, path, {
+        complete: false,
+        truncated: true,
+        shallow: true,
+        incomplete_reasons: ['shallow_repository', 'timeout_reached'],
+      })
+    },
+  })
+
+  // Shallow-only partial: incomplete, returned lines kept, no cap wording.
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-blame-open').click()
+  const shallow = page.locator('.file-blame-partial')
+  await expect(shallow).toBeVisible()
+  await expect(shallow).toHaveAttribute('data-complete', 'false')
+  await expect(shallow).toHaveAttribute('data-incomplete-reasons', 'shallow_repository')
+  await expect(shallow.locator('.file-blame-partial-reasons')).toContainText(
+    'shallow_repository',
+  )
+  await expect(shallow.locator('.file-blame-partial-shallow')).toContainText('shallow clone')
+  await expect(shallow.locator('.file-blame-partial-shallow')).toContainText(
+    'line attribution may be incomplete',
+  )
+  await expect(shallow.locator('.file-blame-partial-cap')).toHaveCount(0)
+  await expect(shallow).not.toContainText(/cap/i)
+  await expect(shallow).not.toContainText(/cut off/i)
+  await expect(shallow).toContainText('not complete')
+  await expect(page.locator('.file-blame-complete')).toHaveCount(0)
+  await expect(page.locator('.file-blame-line')).toHaveCount(2)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+
+  // Output/time cap partial: explicit cap wording, not shallow.
+  await page.goto(`./?path=src/defs.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await page.locator('.file-blame-open').click()
+  const capped = page.locator('.file-blame-partial')
+  await expect(capped).toBeVisible()
+  await expect(capped).toHaveAttribute('data-incomplete-reasons', 'output_byte_limit_reached')
+  await expect(capped.locator('.file-blame-partial-cap')).toContainText('output/time cap')
+  await expect(capped.locator('.file-blame-partial-cap')).toContainText('not complete')
+  await expect(capped.locator('.file-blame-partial-cap')).toContainText('no pagination')
+  await expect(capped.locator('.file-blame-partial-shallow')).toHaveCount(0)
+  await expect(capped).not.toContainText('shallow')
+  await expect(capped).toContainText('output_byte_limit_reached')
+  await expect(page.locator('.file-blame-line')).toHaveCount(1)
+
+  // Both shallow and cap/timeout reasons can coexist and both lines remain.
+  await page.goto(`./?path=src/two.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await page.locator('.file-blame-open').click()
+  const both = page.locator('.file-blame-partial')
+  await expect(both).toBeVisible()
+  await expect(both).toHaveAttribute(
+    'data-incomplete-reasons',
+    'shallow_repository,timeout_reached',
+  )
+  await expect(both.locator('.file-blame-partial-shallow')).toBeVisible()
+  await expect(both.locator('.file-blame-partial-cap')).toBeVisible()
+  await expect(both.locator('.file-blame-partial-reasons')).toContainText('timeout_reached')
+  await expect(page.locator('.file-blame-line')).toHaveCount(2)
+})
+
+test('file blame failure states stay distinct and keep the file readable', async ({
+  page,
+}) => {
+  let mode = 'snapshot_mismatch'
+  const responses: Record<string, { status: number; json: Record<string, unknown> }> = {
+    snapshot_mismatch: {
+      status: 409,
+      json: { error: 'index snapshot changed', code: 'snapshot_mismatch' },
+    },
+    unavailable: {
+      status: 409,
+      json: { error: 'no fixed authorized local repository root is configured for blame', code: 'history_repository_unavailable' },
+    },
+    unsupported: {
+      status: 409,
+      json: { error: 'effective blame.* config is unsupported', code: 'history_repository_unsupported' },
+    },
+    object_missing: {
+      status: 409,
+      json: { error: 'blob missing', code: 'history_object_missing' },
+    },
+    server_error: {
+      status: 500,
+      json: { error: 'blame failed', code: 'internal' },
+    },
+    not_found: {
+      status: 404,
+      json: { error: 'path not found in snapshot', code: 'not_found' },
+    },
+  }
+  await installMocks(page, { fileBlame: () => responses[mode] })
+
+  // 409 snapshot mismatch is distinct from other unavailable errors.
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-snapshot-mismatch')).toBeVisible()
+  await expect(page.locator('.file-blame-snapshot-mismatch')).toHaveAttribute(
+    'data-error-code',
+    'snapshot_mismatch',
+  )
+  await expect(page.locator('.file-blame-snapshot-mismatch')).toContainText('Snapshot mismatch')
+  await expect(page.locator('.file-blame-unavailable')).toHaveCount(0)
+  await expect(page.locator('.file-blame-line')).toHaveCount(0)
+  await expect(page.locator('.file-blame-empty')).toHaveCount(0)
+  await expect(page.locator('.file-blame-partial')).toHaveCount(0)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+
+  for (const [key, expectedCode, expectedText] of [
+    ['unavailable', 'history_repository_unavailable', 'File blame unavailable'],
+    ['unsupported', 'history_repository_unsupported', 'File blame unavailable'],
+    ['object_missing', 'history_object_missing', 'File blame unavailable'],
+    ['server_error', 'internal', 'HTTP 500'],
+    ['not_found', 'not_found', 'HTTP 404'],
+  ] as const) {
+    mode = key
+    await page.goto(`./?path=src/two.c&snapshot_id=${SNAPSHOT}`)
+    await expect(page.locator('#filebar')).toContainText('two.c')
+    await page.locator('.file-blame-open').click()
+    const box = page.locator('.file-blame-unavailable')
+    await expect(box).toBeVisible()
+    await expect(box).toHaveAttribute('data-error-code', expectedCode)
+    await expect(box).toContainText(expectedText)
+    await expect(page.locator('.file-blame-snapshot-mismatch')).toHaveCount(0)
+    await expect(page.locator('.file-blame-line')).toHaveCount(0)
+    await expect(page.locator('.file-blame-empty')).toHaveCount(0)
+    await expect(page.locator('#filebar')).toContainText('two.c')
+    await expect(page.locator('.cm-content')).toContainText('void fast')
+    await expect(page.locator('.file-blame-close')).toBeVisible()
+  }
+
+  // An old-pin response (200 with wrong snapshot_id) is rejected as mismatch,
+  // not rendered over the pinned view.
+  mode = 'snapshot_mismatch'
+  await page.goto(`./?path=src/two.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await installMocks(page, {
+    fileBlame: () => ({
+      json: {
+        snapshot_id: 'old-pin-snapshot',
+        recorded_commit: 'a'.repeat(40),
+        path: 'src/two.c',
+        start_line: 1,
+        end_line: 2,
+        max_lines: 200,
+        max_output_bytes: 262144,
+        timeout_ms: 5000,
+        lines: [{ line_number: 1, commit: 'a'.repeat(40), source_path: 'src/two.c', original_line: 1 }],
+        output_bytes: 64,
+        complete: true,
+        truncated: false,
+        shallow: false,
+        moves_copies_followed: false,
+        attribution_note: 'default semantics',
+        incomplete_reasons: [],
+      },
+    }),
+  })
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-snapshot-mismatch')).toBeVisible()
+  await expect(page.locator('.file-blame-line')).toHaveCount(0)
+  await expect(page.locator('.cm-content')).toContainText('void fast')
+})
+
+test('file blame capability unavailable and invalid loaded range send no request', async ({
+  page,
+}) => {
+  let requests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file/blame')) requests += 1
+  })
+  await installMocks(page, { fileBlameCapability: false })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-unavailable')).toBeVisible()
+  await expect(page.locator('.file-blame-unavailable')).toHaveAttribute(
+    'data-error-code',
+    'blame_capability_unavailable',
+  )
+  expect(requests).toBe(0)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+
+  await installMocks(page)
+  await page.goto(`./?path=src/empty.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('empty.c')
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-unavailable')).toBeVisible()
+  await expect(page.locator('.file-blame-unavailable')).toHaveAttribute(
+    'data-error-code',
+    'blame_invalid_range',
+  )
+  expect(requests).toBe(0)
+})
+
+test('delayed blame response cannot overwrite another path, closed panel, or Back file', async ({
+  page,
+}) => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let requests = 0
+  await installMocks(page, {
+    fileBlameGate: gate,
+    fileBlame: (url) => {
+      requests += 1
+      const path = url.searchParams.get('path') ?? ''
+      return {
+        json: {
+          snapshot_id: SNAPSHOT,
+          recorded_commit: 'a'.repeat(40),
+          path,
+          start_line: 1,
+          end_line: Number(url.searchParams.get('end_line')),
+          max_lines: 200,
+          max_output_bytes: 262144,
+          timeout_ms: 5000,
+          lines: [
+            { line_number: 1, commit: 'a'.repeat(40), source_path: path, original_line: 1 },
+          ],
+          output_bytes: 64,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          moves_copies_followed: false,
+          attribution_note: 'STALE BLAME TEXT MUST NOT WIN',
+          incomplete_reasons: [],
+        },
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const started = page.waitForRequest((request) =>
+    request.url().includes('/api/v1/file/blame'),
+  )
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-loading')).toBeVisible()
+  await started
+
+  // Switch to another path on the same pinned snapshot while A is pending.
+  await page.locator('#filebar .file-link', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-row', { hasText: 'two.c' })).toBeVisible()
+  await page.locator('.dir-row', { hasText: 'two.c' }).click()
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect(page.locator('.cm-content')).toContainText('void fast')
+  const twoUrl = page.url()
+  release()
+  await page.waitForTimeout(100)
+  expect(requests).toBe(1)
+  await expect(page.locator('.file-blame-panel')).toHaveCount(0)
+  await expect(page.locator('.file-blame-line')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect(page.locator('.cm-content')).toContainText('void fast')
+  expect(page.url()).toBe(twoUrl)
+
+  // Back returns to the directory, then the original pinned file readable.
+  await page.goBack()
+  await expect(page.locator('.dir-row', { hasText: 'systemcalls.c' })).toBeVisible()
+  await page.goBack()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  const backUrl = new URL(page.url())
+  expect(backUrl.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(backUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await expect(page.locator('.file-blame-panel')).toHaveCount(0)
+})
+
+test('delayed old-range blame response cannot overwrite a new loaded range of the same file', async ({
+  page,
+}) => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const requests: URL[] = []
+  await installMocks(page, {
+    fileBlameGate: gate,
+    fileBlame: (url) => {
+      requests.push(url)
+      const path = url.searchParams.get('path') ?? ''
+      const start = Number(url.searchParams.get('start_line'))
+      const end = Number(url.searchParams.get('end_line'))
+      const lines = []
+      for (let line = start; line <= Math.min(end, start + 3); line += 1) {
+        lines.push({
+          line_number: line,
+          commit: 'a'.repeat(40),
+          source_path: path,
+          original_line: line,
+        })
+      }
+      return {
+        json: {
+          snapshot_id: SNAPSHOT,
+          recorded_commit: 'a'.repeat(40),
+          path,
+          start_line: start,
+          end_line: end,
+          max_lines: 200,
+          max_output_bytes: 262144,
+          timeout_ms: 5000,
+          lines,
+          output_bytes: 64,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          moves_copies_followed: false,
+          attribution_note: 'range race fixture',
+          incomplete_reasons: [],
+        },
+      }
+    },
+  })
+  await openApp(page)
+  await page.locator('#search').fill('early')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit').first()).toHaveAttribute('aria-label', /src\/huge\.c/)
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('huge.c')
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6000')
+  const oldStarted = page.waitForRequest((request) =>
+    request.url().includes('/api/v1/file/blame'),
+  )
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-loading')).toBeVisible()
+  await oldStarted
+
+  // Reopen the same path in a different bounded line window while old range
+  // (1..200) blame request is still pending.
+  await page.locator('#search').fill('late')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit').first()).toHaveAttribute('aria-label', /src\/huge\.c/)
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('lines 5001–6000 of 6000')
+  release()
+  await page.waitForTimeout(100)
+  expect(requests).toHaveLength(1)
+  await expect(page.locator('.file-blame-panel')).toHaveCount(0)
+
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-line')).toHaveCount(4)
+  expect(requests).toHaveLength(2)
+  expect(requests[0].searchParams.get('start_line')).toBe('1')
+  expect(requests[0].searchParams.get('end_line')).toBe('200')
+  expect(requests[1].searchParams.get('start_line')).toBe('5001')
+  expect(requests[1].searchParams.get('end_line')).toBe('5200')
+  await expect(page.locator('.file-blame-range')).toContainText('Loaded window lines 5001–6000')
+  await expect(page.locator('.file-blame-range')).toContainText('blame request lines 5001–5200')
+  await expect(page.locator('.file-blame-line').first()).toHaveAttribute('data-line-number', '5001')
+})
+
+test('closing a pending blame panel keeps it closed after the response arrives', async ({
+  page,
+}) => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await installMocks(page, { fileBlameGate: gate })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const beforeUrl = page.url()
+  const started = page.waitForRequest((request) =>
+    request.url().includes('/api/v1/file/blame'),
+  )
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-loading')).toBeVisible()
+  await started
+  await page.locator('.file-blame-close').click()
+  await expect(page.locator('.file-blame-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  release()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.file-blame-panel')).toHaveCount(0)
+  await expect(page.locator('.file-blame-line')).toHaveCount(0)
   await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
   await expect(page.locator('.cm-content')).toContainText('panic')
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
