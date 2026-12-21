@@ -978,6 +978,166 @@ fn paged_rename_boundary_and_literal_special_paths_match_one_shot_semantics() {
 }
 
 #[test]
+fn failed_session_is_permanently_poisoned_after_missing_object_mid_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write(&repo, "src/a.c", "v1\n");
+    let a = commit_all(&repo, "A oldest");
+    write(&repo, "src/a.c", "v2\n");
+    let b = commit_all(&repo, "B");
+    write(&repo, "src/a.c", "v3\n");
+    let c = commit_all(&repo, "C");
+    write(&repo, "src/a.c", "v4\n");
+    let d = commit_all(&repo, "D newest");
+    let oracle = recent_file_history(&repo, &d, "src/a.c", FileHistoryOptions::default()).unwrap();
+    assert!(oracle.complete);
+    assert_eq!(
+        oracle
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![d.as_str(), c.as_str(), b.as_str(), a.as_str()]
+    );
+    let sizes: Vec<usize> = oracle
+        .entries
+        .iter()
+        .map(|entry| serde_json::to_vec(entry).unwrap().len())
+        .collect();
+
+    // Open binds the bounded commit sequence while all four objects exist.
+    let mut session =
+        open_file_history_session(&repo, &d, "src/a.c", FileHistorySessionOptions::default())
+            .unwrap();
+    let a_object = repo
+        .join(".git")
+        .join("objects")
+        .join(&a[..2])
+        .join(&a[2..]);
+    assert!(a_object.is_file());
+    let a_bytes = fs::read(&a_object).unwrap();
+    fs::remove_file(&a_object).unwrap();
+
+    // One page processes D and C successfully, then diff-tree for B needs its
+    // missing parent A and fails. The failing page is not returned; consumed
+    // counters cover only D/C, even though D/C were collected locally.
+    let first_error = match session.next_page(4) {
+        Ok(page) => panic!("missing A must fail the page, got {page:?}"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&first_error, HistoryError::MissingObject { reason, .. } if reason.contains(&a)),
+        "expected MissingObject mentioning missing {a}, got {first_error:?}"
+    );
+    assert_eq!(session.commits_scanned(), 2);
+    assert_eq!(session.output_bytes(), sizes[0] + sizes[1]);
+
+    // Restoring the missing object must NOT make the poisoned session resume
+    // or return a success page: every later call returns the same typed error
+    // without spawning Git, even for invalid/other page sizes.
+    fs::write(&a_object, &a_bytes).unwrap();
+    assert_eq!(session.next_page(4), Err(first_error.clone()));
+    assert_eq!(session.next_page(1), Err(first_error.clone()));
+    assert_eq!(session.next_page(0), Err(first_error.clone()));
+    assert_eq!(session.commits_scanned(), 2);
+    assert_eq!(session.output_bytes(), sizes[0] + sizes[1]);
+
+    // A fresh session after restoring A is complete and includes D/C/B/A, so
+    // D/C were never silently skipped into a later complete page.
+    let mut fresh =
+        open_file_history_session(&repo, &d, "src/a.c", FileHistorySessionOptions::default())
+            .unwrap();
+    let pages = collect_session_pages(&mut fresh, 2);
+    assert_eq!(concat_entries(&pages), oracle.entries);
+    let final_page = pages.last().unwrap();
+    assert!(final_page.complete);
+    assert!(final_page.range_exhausted);
+    assert!(!final_page.has_next);
+    assert_eq!(final_page.commits_scanned, oracle.commits_scanned);
+    assert_eq!(final_page.output_bytes, oracle.output_bytes);
+}
+
+fn relative_repo_root_child_scenario() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    let repo = root.join("repo");
+    let canary = root.join("canary");
+    fs::create_dir_all(&canary).unwrap();
+    init_repo(&repo);
+    write(&repo, "src/a.c", "v1\n");
+    let first = commit_all(&repo, "first hit");
+    write(&repo, "other.txt", "other\n");
+    commit_all(&repo, "sparse non-hit");
+    write(&repo, "src/a.c", "v2\n");
+    let second = commit_all(&repo, "second hit");
+    write(&repo, "other.txt", "other 2\n");
+    let head = commit_all(&repo, "head non-hit");
+    let absolute_repo = repo.canonicalize().unwrap();
+    let oracle = recent_file_history(
+        &absolute_repo,
+        &head,
+        "src/a.c",
+        FileHistoryOptions::default(),
+    )
+    .unwrap();
+    assert!(oracle.complete);
+    assert_eq!(
+        oracle
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![second.as_str(), first.as_str()]
+    );
+
+    let original_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&root).unwrap();
+    let mut session = open_file_history_session(
+        Path::new("repo"),
+        &head,
+        "src/a.c",
+        FileHistorySessionOptions::default(),
+    )
+    .unwrap();
+    // Moving CWD after open must not break later pages: the session bound the
+    // canonical absolute root at open.
+    std::env::set_current_dir(&canary).unwrap();
+    let pages = collect_session_pages(&mut session, 1);
+    assert_eq!(concat_entries(&pages), oracle.entries);
+    let final_page = pages.last().unwrap();
+    assert!(final_page.complete);
+    assert!(final_page.range_exhausted);
+    assert!(!final_page.has_next);
+    assert_eq!(final_page.commits_scanned, oracle.commits_scanned);
+    assert_eq!(final_page.output_bytes, oracle.output_bytes);
+    std::env::set_current_dir(&original_cwd).unwrap();
+}
+
+#[test]
+fn relative_repo_root_is_bound_at_open_across_cwd_changes_in_child_process() {
+    if std::env::var_os("XREF_PAGED_RELATIVE_ROOT_CHILD").is_some() {
+        relative_repo_root_child_scenario();
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let output = Command::new(&exe)
+        .arg("--exact")
+        .arg("relative_repo_root_is_bound_at_open_across_cwd_changes_in_child_process")
+        .arg("--nocapture")
+        .env("XREF_PAGED_RELATIVE_ROOT_CHILD", "1")
+        .output()
+        .expect("spawn independent child test process");
+    assert!(
+        output.status.success(),
+        "relative-root child process failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn session_rejects_invalid_inputs_dirty_legacy_non_git_and_missing_objects() {
     let tmp = tempfile::tempdir().unwrap();
 

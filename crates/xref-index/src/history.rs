@@ -308,8 +308,11 @@ pub struct FileHistory {
 }
 
 /// One page from an in-process [`FileHistorySession`]. `commits_scanned` and
-/// `output_bytes` are cumulative over the whole session; the page-level
-/// `page_size` is not a truncation. `has_next` means this session still has
+/// `output_bytes` are cumulative consumed values over the whole session; on
+/// successful pages they equal delivered cumulative values, while a failed
+/// session returns no page and never reports `complete=true` (see
+/// [`FileHistorySession`]). The page-level `page_size` is not a truncation.
+/// `has_next` means this session still has
 /// uninspected commits in its bounded fixed sequence (the next page may be
 /// empty for a sparse path). `range_exhausted` means every commit in the
 /// session's fixed bounded rev-list range has been inspected; it can be true
@@ -337,12 +340,20 @@ pub struct FileHistoryPage {
 }
 
 /// Opaque, process-local read-only file-history paging session. Opening binds
-/// the authorized repository root, fixed clean-snapshot commit, normalized
-/// literal path, and session budgets; it captures the bounded commit sequence
-/// with one `rev-list` call. Subsequent [`Self::next_page`] calls only inspect
-/// commits not previously inspected and never re-run `rev-list` or re-query
-/// an inspected commit. The session is intentionally neither serializable nor
+/// an already-canonicalized absolute authorized repository root, fixed
+/// clean-snapshot commit, normalized literal path, and session budgets; it
+/// captures the bounded commit sequence with one `rev-list` call. Subsequent
+/// [`Self::next_page`] calls pass that absolute root via `git -C`, so they do
+/// not depend on the caller's current working directory, only inspect commits
+/// not previously inspected, and never re-run `rev-list` or re-query an
+/// inspected commit. The session is intentionally neither serializable nor
 /// persisted, and it does not re-anchor to HEAD/CURRENT/worktree changes.
+///
+/// A Git/object error poisons the session permanently: the failing page is
+/// not returned, already-inspected work from that call is not rolled back into
+/// `commits_scanned`/`output_bytes`, and every later [`Self::next_page`] call
+/// returns the same stored typed error without spawning Git. The session must
+/// not be reused after an error; open a fresh session to retry.
 #[derive(Debug)]
 pub struct FileHistorySession {
     repo_root: PathBuf,
@@ -357,6 +368,7 @@ pub struct FileHistorySession {
     output_bytes: usize,
     shallow: bool,
     output_limit_reached: bool,
+    failed_error: Option<HistoryError>,
 }
 
 impl FileHistorySession {
@@ -376,22 +388,40 @@ impl FileHistorySession {
         self.max_output_bytes
     }
 
-    /// Cumulative commits inspected across all pages returned by this session.
+    /// Cumulative commits processed by this session (consumed scan budget).
+    /// On a failed session this can include commits inspected in the aborted
+    /// page whose entries were never delivered; it is not a delivered-entry
+    /// count. On successful pages it matches the processed count.
     pub fn commits_scanned(&self) -> usize {
         self.commits_scanned
     }
 
-    /// Cumulative serialized entry JSON bytes returned by this session.
+    /// Cumulative serialized entry JSON bytes accounted toward this session's
+    /// output budget (consumed bytes). On a failed session this can include
+    /// accepted entries from the aborted page that were never delivered; it
+    /// never includes an entry rejected for exceeding the cap. On successful
+    /// pages it equals delivered cumulative bytes.
     pub fn output_bytes(&self) -> usize {
         self.output_bytes
     }
 
-    /// Return the next page of at most `page_size` entries. Page size is
-    /// validated on every call (`1..=MAX_HISTORY_PAGE_SIZE`). Once the session
-    /// is terminal (range exhausted, scan cap, or output cap), further calls
-    /// are idempotent empty terminal pages with the same cumulative budgets
-    /// and partial reasons.
+    /// Return the next page of at most `page_size` entries. If the session has
+    /// already failed with a Git/object error, every call returns that same
+    /// typed error without spawning Git (even if the object was restored or
+    /// page_size is invalid). Page size is validated on every non-failed call
+    /// (`1..=MAX_HISTORY_PAGE_SIZE`). Once the session is terminal (range
+    /// exhausted, scan cap, or output cap), further calls are idempotent empty
+    /// terminal pages with the same cumulative budgets and partial reasons.
+    ///
+    /// If a Git/object error occurs mid-page, the session stores that error
+    /// and returns it; locally collected entries are discarded and already
+    /// consumed work remains in `commits_scanned`/`output_bytes`. The session
+    /// can never return a later success page or `complete=true`; open a fresh
+    /// session to retry.
     pub fn next_page(&mut self, page_size: usize) -> Result<FileHistoryPage, HistoryError> {
+        if let Some(error) = &self.failed_error {
+            return Err(error.clone());
+        }
         if !(1..=MAX_HISTORY_PAGE_SIZE).contains(&page_size) {
             return Err(HistoryError::InvalidLimit {
                 limit: page_size,
@@ -403,13 +433,25 @@ impl FileHistorySession {
             let Some(commit) = self.commits.get(self.next_index).cloned() else {
                 break;
             };
-            let touches = commit_touches_path(&self.repo_root, &commit, &self.path)?;
+            let touches = match commit_touches_path(&self.repo_root, &commit, &self.path) {
+                Ok(touches) => touches,
+                Err(error) => {
+                    self.failed_error = Some(error.clone());
+                    return Err(error);
+                }
+            };
             if !touches {
                 self.next_index += 1;
                 self.commits_scanned += 1;
                 continue;
             }
-            let entry = fetch_commit_entry(&self.repo_root, &commit)?;
+            let entry = match fetch_commit_entry(&self.repo_root, &commit) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.failed_error = Some(error.clone());
+                    return Err(error);
+                }
+            };
             let Some(entry) = entry else {
                 self.next_index += 1;
                 self.commits_scanned += 1;
@@ -1486,7 +1528,7 @@ fn validate_path(path: &str) -> Result<(), HistoryError> {
     Ok(())
 }
 
-fn verify_repo_root(repo_root: &Path) -> Result<(), HistoryError> {
+fn verify_and_canonicalize_repo_root(repo_root: &Path) -> Result<PathBuf, HistoryError> {
     if !repo_root.is_dir() {
         return Err(HistoryError::NotGitRepository {
             reason: "repository root is not a directory".to_string(),
@@ -1530,7 +1572,11 @@ fn verify_repo_root(repo_root: &Path) -> Result<(), HistoryError> {
             reason: "repository root is not the top-level of its git worktree".to_string(),
         });
     }
-    Ok(())
+    Ok(root_canon)
+}
+
+fn verify_repo_root(repo_root: &Path) -> Result<(), HistoryError> {
+    verify_and_canonicalize_repo_root(repo_root).map(|_| ())
 }
 
 fn config_query_absent_fields(
@@ -2165,16 +2211,16 @@ pub fn open_file_history_session(
         })?;
     validate_path(path)?;
     ensure_supported_git_version()?;
-    verify_repo_root(repo_root)?;
-    ensure_not_partial_clone(repo_root)?;
-    let shallow = repository_is_shallow(repo_root)?;
-    verify_commit(repo_root, &recorded_commit)?;
-    verify_path_at_commit(repo_root, &recorded_commit, path)?;
-    let mut commits = list_ancestors(repo_root, &recorded_commit, options.max_commits_scanned)?;
+    let repo_root = verify_and_canonicalize_repo_root(repo_root)?;
+    ensure_not_partial_clone(&repo_root)?;
+    let shallow = repository_is_shallow(&repo_root)?;
+    verify_commit(&repo_root, &recorded_commit)?;
+    verify_path_at_commit(&repo_root, &recorded_commit, path)?;
+    let mut commits = list_ancestors(&repo_root, &recorded_commit, options.max_commits_scanned)?;
     let has_more_ancestry = commits.len() > options.max_commits_scanned;
     commits.truncate(options.max_commits_scanned);
     Ok(FileHistorySession {
-        repo_root: repo_root.to_path_buf(),
+        repo_root,
         recorded_commit,
         path: path.to_string(),
         max_commits_scanned: options.max_commits_scanned,
@@ -2186,6 +2232,7 @@ pub fn open_file_history_session(
         output_bytes: 0,
         shallow,
         output_limit_reached: false,
+        failed_error: None,
     })
 }
 

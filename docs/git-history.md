@@ -149,7 +149,10 @@ loop {
   规范化 literal path（<=4096 字节，无绝对路径/`..`/`.`/空段/反斜杠/控制
   字符）、Git >=2.45、单一 worktree top-level、非 partial/promisor clone、
   clean 快照 `source_revision`（dirty/unknown/legacy/非 Git 返回 typed
-  `SnapshotRevisionUnavailable`）、recorded commit 与路径 blob。随后仅用一次
+  `SnapshotRevisionUnavailable`）、recorded commit 与路径 blob。**repo_root
+  在 open 时即 canonicalize 为已验证的绝对根并保存**，打开及之后所有 Git
+  调用都用该绝对根 `git -C <absolute-root>`，不再依赖调用进程 CWD（打开后切
+  CWD 不影响分页；相对 repo 路径只在 open 时解析一次）。随后仅用一次
   `rev-list --max-count=max_commits_scanned+1` 捕获有界祖先序列（最多保存
   `max_commits_scanned` 个 commit id，并记录是否仍有更早祖先），不预取任何
   commit metadata 或命中结果。之后不再读 HEAD/CURRENT/工作树/新 generation；
@@ -173,10 +176,11 @@ loop {
   可以是空 entries 的正常页（不报错、不重置预算）。
 - **页字段**：`recorded_commit`、`path`、`page_size`、
   `max_commits_scanned`、`max_output_bytes`、`entries[]`（与
-  `FileHistoryEntry` 相同）、`commits_scanned`（会话累计）、`output_bytes`
-  （会话累计）、`has_next`、`range_exhausted`、`complete`、`truncated`、
-  `shallow`、`renames_followed=false`、`rename_boundary_note`、
-  `incomplete_reasons[]`。
+  `FileHistoryEntry` 相同）、`commits_scanned`（会话累计**已消耗**扫描计数）、
+  `output_bytes`（会话累计**已消耗**输出字节）、`has_next`、`range_exhausted`、
+  `complete`、`truncated`、`shallow`、`renames_followed=false`、
+  `rename_boundary_note`、`incomplete_reasons[]`。成功页上两者等于已交付
+  累计值；失败会话不返回页（见下）。
 - **两种结束语义分开**：
   - `has_next`：本会话的固定有界序列中仍有未检查 commit，且 output cap 尚未
     触发；调用方可以继续取下一页。下一页可能因稀疏路径而 entries 为空；若
@@ -208,6 +212,20 @@ loop {
   - **终态幂等**：会话进入终态（完整、scan cap、output cap）后再次调用
     `next_page` 返回空 entries 的终态页，累计计数与 reasons 不变，不再发起
     任何 Git 查询。
+- **页中 Git/对象错误 → 永久稳定失败态**：`next_page` 循环中任一
+  `diff-tree`/`cat-file` Git 或对象错误会立即把该 typed 错误保存进会话并返回
+  本次错误；失败页本地已收集的 entries 不交付，已成功处理迭代推进的
+  `next_index`/`commits_scanned`/`output_bytes` 不回滚（这些计数是**已消耗**
+  而非已交付；失败 commit 自身与后续 commit 不计入）。之后该会话**任何**
+  `next_page`（无论对象是否恢复、无论 page_size 是否合法）都只返回同一个
+  存储的 typed 错误，不再 spawn Git，绝不返回成功页或 `complete=true`；调用方
+  必须丢弃该会话并重新 open 新会话重试。该契约同时保证已检查记录不会在失败
+  后悄悄消失并被后续完整页跳过。
+- **同类模式体检（#83 返工记录，不改既有行为）**：`pinned_file_blame*` /
+  `pinned_file_diff*` 不持有跨调用的 repo_root 对象，只在单次同步调用内用
+  调用方传入的 `repo_root` 调 `git -C`；本票未改其行为。若未来需要防护
+  “单次调用期间别处同时改进程 CWD”的边缘场景，可比照本会话在入口统一
+  canonicalize，另开票处理。
 - **语义对拍**：在一次性 oracle 自身可表示的范围内（entries 不超过
   `limit`、扫描不截断、输出预算足够），任意页大小拼接的 entries 逐字段等于
   固定 commit 的一次性 `recent_file_history` 结果且无重无漏；页大小 1/2/3/6/
@@ -218,8 +236,9 @@ loop {
 - **错误**：非法页大小返回既有 typed `HistoryError::InvalidLimit`（`limit`
   为 page_size，`max=100`）；打开时会话 options 复用
   `InvalidCommitScanCap`/`InvalidOutputByteCap`，缺 commit/tree/祖先对象返回
-  `CommitUnavailable`/`MissingObject`，打开后分页过程中缺对象也在该页返回
-  typed `MissingObject`（不返回空 complete）；partial/promisor 配置仍按 #68
+  `CommitUnavailable`/`MissingObject`，打开后分页过程中缺对象在该页返回
+  typed `MissingObject` 并将会话置为上述永久失败态（不返回空/不完整成功页，
+  后续同会话调用只返回同一错误）；partial/promisor 配置仍按 #68
   规则 `UnsupportedRepository` 拒绝，Git 版本/只读 config 保护完全复用既有
   `run_git` 白名单与环境隔离。
 
@@ -295,7 +314,7 @@ false/no/off/0/空串与 true/yes/on/1/隐式 true 布尔语义；同名文件�
 参数形状（写入型 config 调用在 spawn 前拒绝、测试工作区不存在仍被拒绝）、
 `GIT_NO_LAZY_FETCH` env 与 Git 版本解析/2.44 拒绝/2.45 通过。
 
-#83 新增 `crates/xref-index/tests/git_history_paged.rs` 8 项真实临时 Git
+#83 新增 `crates/xref-index/tests/git_history_paged.rs` 10 项真实临时 Git
 fixture 用例：
 - `paged_history_matches_oracle_and_separates_page_end_from_exhaustion`（多页
   大小拼接逐项对拍一次性 oracle，页满不等于范围查完，末页空页/恰在页末；
@@ -315,6 +334,14 @@ fixture 用例：
 - `paged_rename_boundary_and_literal_special_paths_match_one_shot_semantics`
   （rename 不跟随/旧路径 PathUnavailable/`a[1].txt`/`-dash.txt`/中文空格%
   路径与 oracle 一致）；
+- `failed_session_is_permanently_poisoned_after_missing_object_mid_page`
+  （一页内 D/C/B 成功、A 缺对象失败：失败页不返回，consumed 计数为 D/C/B 的
+  扫描/字节且不含 A；恢复 A 后及不同/非法 page_size 重复调用仍返回同一
+  `MissingObject`、计数不变、不返回成功页或 complete；重新 open 新会话才
+  完整返回 D/C/B/A）；
+- `relative_repo_root_is_bound_at_open_across_cwd_changes_in_child_process`
+  （独立子进程内用相对路径 `repo` 打开 → 切 CWD 到 canary → 分页结果/计数与
+  绝对路径一次性 oracle 逐项一致，不污染父测试 CWD）；
 - `session_rejects_invalid_inputs_dirty_legacy_non_git_and_missing_objects`
   （非法 options/页大小/commit/path、PathUnavailable、缺 commit、非 Git、
   dirty/legacy manifest、partial marker、打开时缺祖先和分页中途缺对象的
