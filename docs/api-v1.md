@@ -231,7 +231,10 @@ diff 限额为 `diff_context_lines=3`、`diff_max_output_bytes=262144`、
 `diff_max_lines=2000`、`diff_timeout_ms=5000`（服务端固定、请求不可调），
 `endpoints` 包含 `/api/v1/file/diff`，`features.file_diff` 如实反映本进程是否
 经 `--file-diff-old-snapshot` 配置了固定快照对（未配置为 `false`，路由返回
-`409 file_diff_unavailable`）。
+`409 file_diff_unavailable`）。启用时 capabilities 还带可选只读字段
+`file_diff_pair: { old_snapshot_id, new_snapshot_id }`（仅两个 snapshot ID，
+不含本地路径/凭据；未启用时该字段省略），供 Web diff 面板在请求前确认
+“能力就绪且当前加载 snapshot 等于 pair 的 new”。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
 `filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
@@ -753,6 +756,8 @@ xref serve -i .xref -r /path/to/local/git/repo --snapshot gen-NEW \
   workspace_repositories）；之后运行中移动 `CURRENT` 到新代（如 C）、改动
   工作树/HEAD 或生成新 generation 都不会改变固定 pair。请求不是快照发现或
   加载接口，不能改变 pair、打开 generation、选择 Git 路径或 revision。
+  capabilities 的可选只读 `file_diff_pair` 仅暴露这两个 snapshot ID（无路径/
+  凭据，未启用时省略），供 Web 面板在发请求前判断可用性。
 - 授权仓库根沿用 history/blame：显式 `--root` / `ServerOptions.root` 优先；
   未显式传时使用已加载 serving snapshot 的 immutable manifest `root`；两者
   皆缺返回 `409 history_repository_unavailable`，绝不从 cwd/请求 root 推断。
@@ -892,6 +897,34 @@ new serving pool/reader lease 均在固定 pair 生命周期内持有；不 fetc
   - `cli_serve_file_diff_fails_closed_when_reader_lease_unavailable`：阻断
     `.reader-leases` 注册表路径时启用 diff 启动 fail-closed 报 reader lease
     错误；同一阻断下未启用 diff 的服务仍正常启动服务。
+- Web 文件阅读页最小只读文本 diff 面板（#82，前端 `web/src/main.ts`）：
+  仅在 capabilities `features.file_diff=true` 且 `file_diff_pair` 两个非空
+  snapshot ID 存在、并且当前已加载文件 `snapshotId == file_diff_pair.new_snapshot_id`
+  时可用；否则点击 `File diff` 只显示 typed 不可用状态（`diff_capability_unavailable`
+  或 `diff_snapshot_not_pair_new`），**不发任何请求**。点击后仅发一次
+  `GET /api/v1/file/diff`，query 恰为 `old_snapshot_id`/`new_snapshot_id`/`path`
+  （path 使用 `encodeURIComponent`，不含预算/root/commit/snapshot_id），不重试、
+  不从搜索/HEAD/错误文案拼 pin。面板显示 old→new 方向、两端 pin/commit、固定预算、
+  有序 hunk（old/new 起止行与 header）及逐行两侧行号、`+`/`-`/context/
+  no_newline 标记与文本（全部 `textContent`，不使用 `innerHTML`，`<`/`&`/`img`
+  等按纯文本呈现）；区分同 blob、无完整可显示 hunk、完整、partial（按
+  `incomplete_reasons` 分开展示 output/line/time cap 与 shallow，可同时出现并保留
+  已返回完整 hunk）、typed 409（`snapshot_mismatch`/`file_diff_unavailable`/
+  `file_diff_repository_identity_mismatch`/`file_diff_unsupported_change`/
+  `file_diff_non_text_blob`/`file_diff_input_too_large` 等不同标题与
+  `data-error-code`）及 400/500，不把截断/shallow 标完整也不伪造空成功。
+  独立 `fileDiffToken` + 捕获 `viewEpoch`/`detailEpoch`/`currentPath`/`snapshotId`/
+  两端 pin，切文件、关闭面板、Back/Forward、打开 history/blame/xref 均使旧请求
+  失效；与 history/blame 面板互斥且不递增 viewEpoch/detailEpoch；文件阅读、搜索、
+  history/blame、permalink 与 URL 语义保持不变。
+  测试：`web/tests/xref-nav.spec.ts` 6 项 hermetic
+  （`file diff is explicit...`、`file diff distinguishes same blob...`、
+  `file diff maps typed 409...`、`delayed file diff response...`、
+  `closing a pending file diff panel...`、`opening history while file diff is pending...`）
+  加真实 `web/tests/file-diff-real.e2e.ts` 3 项（enabled A/B DOM 与同 pair HTTP
+  逐字段、源码文本安全、history/blame 回归；same blob/real typed 409/real shallow
+  partial；unconfigured 零请求），由 `playwright.real.config.ts` 的
+  `test:ui:real` 运行。
 - 复现：
   `cargo test -p xref-server --test file_diff -- --nocapture`；
   `cargo test -p xref-server --test file_diff_query_encoding -- --nocapture`；

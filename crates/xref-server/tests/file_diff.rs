@@ -493,6 +493,22 @@ async fn file_diff_http_matches_library_for_fixed_pair_and_ignores_c_dirty_and_c
     assert_eq!(caps["limits"]["diff_max_output_bytes"], 262_144);
     assert_eq!(caps["limits"]["diff_max_lines"], 2_000);
     assert_eq!(caps["limits"]["diff_timeout_ms"], 5_000);
+    assert_eq!(
+        caps["file_diff_pair"],
+        json!({
+            "old_snapshot_id": gen_a,
+            "new_snapshot_id": gen_b,
+        })
+    );
+    let pair_keys = caps["file_diff_pair"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(pair_keys.len(), 2);
+    assert!(caps["file_diff_pair"].get("root").is_none());
+    assert!(caps["file_diff_pair"].get("path").is_none());
 }
 
 #[tokio::test]
@@ -526,6 +542,7 @@ async fn file_diff_http_unconfigured_is_typed_unavailable_and_existing_routes_wo
     let (status, caps) = get(&app, "/api/v1/capabilities").await;
     assert_eq!(status, StatusCode::OK, "{caps}");
     assert_eq!(caps["features"]["file_diff"], false);
+    assert!(caps.get("file_diff_pair").is_none());
     assert_eq!(caps["features"]["file_history"], true);
     assert_eq!(caps["features"]["file_blame"], true);
     assert_eq!(caps["limits"]["diff_max_output_bytes"], 262_144);

@@ -2,7 +2,11 @@ import { defineConfig } from '@playwright/test'
 
 export default defineConfig({
   testDir: './tests',
-  testMatch: ['**/file-history-real.e2e.ts', '**/file-blame-real.e2e.ts'],
+  testMatch: [
+    '**/file-history-real.e2e.ts',
+    '**/file-blame-real.e2e.ts',
+    '**/file-diff-real.e2e.ts',
+  ],
   timeout: 120_000,
   expect: { timeout: 15_000 },
   fullyParallel: false,

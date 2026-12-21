@@ -190,7 +190,8 @@ header {
 }
 
 .file-history-open,
-.file-blame-open {
+.file-blame-open,
+.file-diff-open {
   margin-left: 10px;
 }
 
@@ -483,6 +484,191 @@ header {
 
 .file-blame-line-original {
   font-size: 11px;
+}
+
+.file-diff-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.file-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.file-diff-title {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.file-diff-close {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  border-radius: 3px;
+  padding: 1px 7px;
+  cursor: pointer;
+}
+
+.file-diff-close:hover {
+  background: var(--hover);
+}
+
+.file-diff-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.file-diff-meta,
+.file-diff-direction,
+.file-diff-note,
+.file-diff-complete {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.file-diff-direction {
+  color: var(--text);
+}
+
+.file-diff-path {
+  color: var(--text);
+  font-weight: 600;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.file-diff-partial {
+  color: #9a6700;
+  background: #fff8c5;
+  border: 1px solid #d4a72c;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.file-diff-partial-cap,
+.file-diff-partial-shallow,
+.file-diff-partial-other {
+  margin-top: 3px;
+}
+
+.file-diff-error {
+  border: 1px solid #ff8182;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  color: var(--error);
+  background: #ffebe9;
+}
+
+.file-diff-error.file-diff-unavailable {
+  color: #9a6700;
+  background: #fff8c5;
+  border-color: #d4a72c;
+}
+
+.file-diff-snapshot-mismatch {
+  color: var(--error);
+  background: #ffebe9;
+  border-color: #ff8182;
+}
+
+.file-diff-same-blob {
+  color: #116329;
+  background: #dafbe1;
+  border: 1px solid #4ac26b;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.file-diff-empty {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.file-diff-hunks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.file-diff-hunk {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.file-diff-hunk-header {
+  color: var(--accent);
+  background: var(--panel-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.file-diff-lines {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.file-diff-line {
+  display: grid;
+  grid-template-columns: 3.2em 3.2em 1.2em minmax(0, 1fr);
+  gap: 4px;
+  padding: 1px 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.file-diff-line-old,
+.file-diff-line-new {
+  color: var(--muted);
+  text-align: right;
+  user-select: none;
+}
+
+.file-diff-line-marker {
+  color: var(--muted);
+  user-select: none;
+}
+
+.file-diff-line-deletion {
+  background: #ffebe9;
+  color: #cf222e;
+}
+
+.file-diff-line-addition {
+  background: #dafbe1;
+  color: #116329;
+}
+
+.file-diff-line-no-newline {
+  color: var(--muted);
+  font-style: italic;
 }
 
 .snapshot-unavailable {

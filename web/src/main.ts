@@ -124,6 +124,42 @@ interface FileBlameResponse {
   attribution_note: string
   incomplete_reasons: string[]
 }
+interface FileDiffLine {
+  kind: string
+  old_line: number | null
+  new_line: number | null
+  text: string
+}
+interface FileDiffHunk {
+  old_start: number
+  old_lines: number
+  new_start: number
+  new_lines: number
+  header: string
+  lines: FileDiffLine[]
+}
+interface FileDiffResponse {
+  old_snapshot_id: string
+  new_snapshot_id: string
+  path: string
+  old_commit: string
+  new_commit: string
+  old_blob: string
+  new_blob: string
+  same_blob: boolean
+  context_lines: number
+  max_output_bytes: number
+  max_lines: number
+  timeout_ms: number
+  hunks: FileDiffHunk[]
+  output_bytes: number
+  line_count: number
+  complete: boolean
+  truncated: boolean
+  shallow: boolean
+  diff_note: string
+  incomplete_reasons: string[]
+}
 interface TargetLocation {
   path: string
   start_line: number
@@ -272,6 +308,11 @@ interface CapabilitiesResponse {
     tree_direct_children_pagination?: boolean
     file_history?: boolean
     file_blame?: boolean
+    file_diff?: boolean
+  }
+  file_diff_pair?: {
+    old_snapshot_id?: unknown
+    new_snapshot_id?: unknown
   }
 }
 interface FileSymbol {
@@ -760,6 +801,20 @@ let fileBlamePanel: {
   detail: number
 } | null = null
 let fileBlameCapability: boolean | null = null
+/** Explicit read-only fixed-pair diff panel request ownership; independent of
+ * viewEpoch so opening/closing never invalidates in-flight file/xref/refs. */
+let fileDiffToken = 0
+let fileDiffPanel: {
+  token: number
+  path: string
+  snapshot: string
+  oldPin: string
+  newPin: string
+  epoch: number
+  detail: number
+} | null = null
+let fileDiffCapability: boolean | null = null
+let fileDiffPair: { oldSnapshotId: string; newSnapshotId: string } | null = null
 const FILE_BLAME_MAX_LINES = 200
 /** Directory page size when the backend advertises #38 pagination. */
 const DIRECTORY_PAGE_SIZE = 50
@@ -785,16 +840,41 @@ function directoryRowLimit(): number {
     : DIRECTORY_ROW_LIMIT
 }
 
+function parseFileDiffPair(caps: CapabilitiesResponse): {
+  oldSnapshotId: string
+  newSnapshotId: string
+} | null {
+  if (caps.features?.file_diff !== true) return null
+  const pair = caps.file_diff_pair
+  if (
+    !pair ||
+    typeof pair.old_snapshot_id !== 'string' ||
+    typeof pair.new_snapshot_id !== 'string' ||
+    !pair.old_snapshot_id ||
+    !pair.new_snapshot_id
+  ) {
+    return null
+  }
+  return {
+    oldSnapshotId: pair.old_snapshot_id,
+    newSnapshotId: pair.new_snapshot_id,
+  }
+}
+
 async function loadDirectoryPaginationCapability() {
   directoryPaginationMode = 'unknown'
   directoryPageSizeMax = DIRECTORY_PAGE_SIZE
   directoryCapabilityError = null
   fileHistoryCapability = null
   fileBlameCapability = null
+  fileDiffCapability = null
+  fileDiffPair = null
   try {
     const caps = await api<CapabilitiesResponse>('/api/v1/capabilities')
     fileHistoryCapability = caps.features?.file_history === true
     fileBlameCapability = caps.features?.file_blame === true
+    fileDiffCapability = caps.features?.file_diff === true
+    fileDiffPair = parseFileDiffPair(caps)
     if (caps.features?.tree_direct_children_pagination === true) {
       directoryPaginationMode = 'paged'
       const max = caps.limits?.tree_page_size_max
@@ -810,11 +890,15 @@ async function loadDirectoryPaginationCapability() {
     if (e instanceof ApiError && e.status === 404) {
       fileHistoryCapability = false
       fileBlameCapability = false
+      fileDiffCapability = false
+      fileDiffPair = null
       directoryPaginationMode = 'legacy'
       return
     }
     // Transient failure (5xx/network/parse): never silently downgrade to the
     // unbounded legacy directory request; expose an explicit retryable error.
+    fileDiffCapability = false
+    fileDiffPair = null
     directoryPaginationMode = 'error'
     directoryCapabilityError = String(e)
   }
@@ -1930,6 +2014,12 @@ function renderFilebar(path: string, start: number, end: number, total: number) 
   blame.setAttribute('aria-label', `Show file blame for ${path}`)
   blame.onclick = () => void openFileBlame()
   filebarEl.appendChild(blame)
+  const diff = el('button', 'file-link file-diff-open', 'File diff')
+  diff.type = 'button'
+  diff.title = 'Show the fixed-snapshot old→new text diff for this path'
+  diff.setAttribute('aria-label', `Show file diff for ${path}`)
+  diff.onclick = () => void openFileDiff()
+  filebarEl.appendChild(diff)
   const permalink = document.createElement('a')
   permalink.className = 'file-link file-permalink'
   permalink.textContent = 'Copy permalink'
@@ -2118,6 +2208,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
   const epoch = viewEpoch
   dismissFileHistoryPanel()
   dismissFileBlamePanel()
+  dismissFileDiffPanel()
   // Include resolution is a detail intent: a later symbol click, include
   // click, or navigation must invalidate this response.
   const detail = ++detailEpoch
@@ -2128,7 +2219,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
       `/api/v1/include?path=${qs(currentPath)}&line=${line0}&target=${qs(target)}&quoted=${quoted ? 'true' : 'false'}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel || fileBlamePanel) return
+    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel || fileBlamePanel || fileDiffPanel) return
     if (res.status === 'resolved' && !res.truncated && res.targets.length === 1) {
       await openFile(res.targets[0].path)
       return
@@ -2162,7 +2253,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
     }
     xrefEl.appendChild(head)
   } catch (e) {
-    if (epoch === viewEpoch && detail === detailEpoch && !fileHistoryPanel && !fileBlamePanel) {
+    if (epoch === viewEpoch && detail === detailEpoch && !fileHistoryPanel && !fileBlamePanel && !fileDiffPanel) {
       if (isSnapshotError(e)) {
         showSnapshotError(e)
         return
@@ -2353,6 +2444,8 @@ function clearXref() {
   fileHistoryPanel = null
   fileBlameToken += 1
   fileBlamePanel = null
+  fileDiffToken += 1
+  fileDiffPanel = null
   xrefEl.replaceChildren(el('div', 'xref-empty', 'Cross references appear here.'))
   xrefEl.scrollTop = 0
 }
@@ -2371,6 +2464,14 @@ function dismissFileBlamePanel() {
   if (!fileBlamePanel) return
   fileBlameToken += 1
   fileBlamePanel = null
+}
+
+/** A symbol/include/history/blame action supersedes an open diff panel
+ * without touching the file view or incrementing viewEpoch/detailEpoch. */
+function dismissFileDiffPanel() {
+  if (!fileDiffPanel) return
+  fileDiffToken += 1
+  fileDiffPanel = null
 }
 
 function formatHistoryTime(seconds: number): string {
@@ -2543,6 +2644,7 @@ async function openFileHistory() {
   const snapshot = snapshotId
   if (!path || !snapshot) return
   dismissFileBlamePanel()
+  dismissFileDiffPanel()
   const epoch = viewEpoch
   const detail = detailEpoch
   const token = ++fileHistoryToken
@@ -2834,6 +2936,7 @@ function renderFileBlame(
 
 async function openFileBlame() {
   dismissFileHistoryPanel()
+  dismissFileDiffPanel()
   const path = currentPath
   const snapshot = snapshotId
   const context = path && snapshot ? currentBlameContext() : null
@@ -2965,6 +3068,398 @@ async function openFileBlame() {
   }
 }
 
+function diffPanelHeader(onClose: () => void): HTMLElement {
+  const head = el('div', 'file-diff-head')
+  head.appendChild(el('div', 'file-diff-title', 'File diff'))
+  const close = el('button', 'file-diff-close', 'Close')
+  close.type = 'button'
+  close.setAttribute('aria-label', 'Close file diff panel')
+  close.onclick = onClose
+  head.appendChild(close)
+  return head
+}
+
+function fileDiffErrorTitle(code: string): string {
+  switch (code) {
+    case 'snapshot_mismatch':
+      return 'Snapshot mismatch'
+    case 'file_diff_unavailable':
+      return 'File diff unavailable'
+    case 'file_diff_repository_identity_mismatch':
+    case 'repository_identity_mismatch':
+      return 'Repository identity mismatch'
+    case 'file_diff_unsupported_change':
+    case 'unsupported_change':
+      return 'Unsupported change'
+    case 'file_diff_non_text_blob':
+    case 'non_text_blob':
+      return 'Non-text file'
+    case 'file_diff_input_too_large':
+    case 'input_too_large':
+      return 'File too large'
+    case 'history_repository_unsupported':
+      return 'Unsupported repository configuration'
+    case 'history_repository_unavailable':
+      return 'Repository unavailable'
+    case 'history_object_missing':
+      return 'Git object missing'
+    case 'snapshot_revision_unavailable':
+      return 'Snapshot revision unavailable'
+    case 'history_git_unsupported':
+      return 'Git version unsupported'
+    case 'bad_request':
+      return 'Invalid diff request'
+    default:
+      return 'File diff unavailable'
+  }
+}
+
+function renderFileDiffUnavailable(
+  panel: HTMLElement,
+  code: string,
+  message: string,
+  title = fileDiffErrorTitle(code),
+) {
+  const body = el('div', 'file-diff-body')
+  const box = el(
+    'div',
+    code === 'snapshot_mismatch'
+      ? 'file-diff-error file-diff-snapshot-mismatch'
+      : 'file-diff-error file-diff-unavailable',
+    `${title} (${code}): ${message}`,
+  )
+  box.dataset.errorCode = code
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  panel.appendChild(body)
+}
+
+function renderFileDiffError(panel: HTMLElement, error: unknown) {
+  if (error instanceof SnapshotError) {
+    const code = error.code || 'snapshot_mismatch'
+    renderFileDiffUnavailable(panel, code, error.message, fileDiffErrorTitle(code))
+    return
+  }
+  const code = error instanceof ApiError ? error.code || `http_${error.status}` : 'request_failed'
+  const message =
+    error instanceof ApiError
+      ? `HTTP ${error.status}: ${error.message}`
+      : String(error)
+  renderFileDiffUnavailable(panel, code, message, fileDiffErrorTitle(code))
+}
+
+function renderFileDiffHunk(hunk: FileDiffHunk): HTMLElement {
+  const box = el('div', 'file-diff-hunk')
+  box.dataset.oldStart = String(hunk.old_start)
+  box.dataset.oldLines = String(hunk.old_lines)
+  box.dataset.newStart = String(hunk.new_start)
+  box.dataset.newLines = String(hunk.new_lines)
+  box.appendChild(el('div', 'file-diff-hunk-header', hunk.header))
+  const lines = el('div', 'file-diff-lines')
+  for (const line of hunk.lines) {
+    const kind =
+      line.kind === 'context' ||
+      line.kind === 'deletion' ||
+      line.kind === 'addition' ||
+      line.kind === 'no_newline'
+        ? line.kind
+        : 'unknown'
+    const row = el(
+      'div',
+      `file-diff-line file-diff-line-${kind.replace(/_/g, '-')}`,
+    )
+    row.dataset.kind = line.kind
+    row.dataset.oldLine = line.old_line == null ? '' : String(line.old_line)
+    row.dataset.newLine = line.new_line == null ? '' : String(line.new_line)
+    const marker =
+      kind === 'addition'
+        ? '+'
+        : kind === 'deletion'
+          ? '-'
+          : kind === 'no_newline'
+            ? '\\'
+            : kind === 'context'
+              ? ' '
+              : '?'
+    row.appendChild(
+      el('span', 'file-diff-line-old', line.old_line == null ? '' : String(line.old_line)),
+    )
+    row.appendChild(
+      el('span', 'file-diff-line-new', line.new_line == null ? '' : String(line.new_line)),
+    )
+    row.appendChild(el('span', 'file-diff-line-marker', marker))
+    row.appendChild(el('span', 'file-diff-line-text', line.text))
+    lines.appendChild(row)
+  }
+  box.appendChild(lines)
+  return box
+}
+
+function renderFileDiff(panel: HTMLElement, res: FileDiffResponse) {
+  const body = el('div', 'file-diff-body')
+  body.dataset.oldSnapshotId = res.old_snapshot_id
+  body.dataset.newSnapshotId = res.new_snapshot_id
+  body.dataset.path = res.path
+  body.dataset.oldCommit = res.old_commit
+  body.dataset.newCommit = res.new_commit
+  body.dataset.oldBlob = res.old_blob
+  body.dataset.newBlob = res.new_blob
+  body.dataset.sameBlob = String(res.same_blob)
+  body.dataset.contextLines = String(res.context_lines)
+  body.dataset.maxOutputBytes = String(res.max_output_bytes)
+  body.dataset.maxLines = String(res.max_lines)
+  body.dataset.timeoutMs = String(res.timeout_ms)
+  body.dataset.outputBytes = String(res.output_bytes)
+  body.dataset.lineCount = String(res.line_count)
+  body.dataset.complete = String(res.complete)
+  body.dataset.truncated = String(res.truncated)
+  body.dataset.shallow = String(res.shallow)
+  const reasons = res.incomplete_reasons ?? []
+  body.dataset.incompleteReasons = reasons.join(',')
+  body.appendChild(
+    el(
+      'div',
+      'file-diff-direction',
+      `old snapshot ${res.old_snapshot_id} (${res.old_commit}) → new snapshot ${res.new_snapshot_id} (${res.new_commit})`,
+    ),
+  )
+  body.appendChild(el('div', 'file-diff-path', res.path))
+  body.appendChild(
+    el(
+      'div',
+      'file-diff-meta',
+      `Fixed server budget: ${res.context_lines}-line context · max ${res.max_output_bytes} output bytes · max ${res.max_lines} lines · ${res.timeout_ms} ms timeout.`,
+    ),
+  )
+  const capReasons = new Set([
+    'output_byte_limit_reached',
+    'line_limit_reached',
+    'timeout_reached',
+  ])
+  const incomplete = !res.complete || res.truncated || res.shallow || reasons.length > 0
+  if (incomplete) {
+    const cap = res.truncated || reasons.some((reason) => capReasons.has(reason))
+    const shallow = res.shallow || reasons.includes('shallow_repository')
+    const otherReasons = reasons.filter(
+      (reason) => !capReasons.has(reason) && reason !== 'shallow_repository',
+    )
+    const partial = el('div', 'file-diff-partial')
+    partial.dataset.complete = 'false'
+    partial.dataset.incompleteReasons = reasons.join(',')
+    partial.setAttribute('role', 'status')
+    partial.appendChild(
+      el(
+        'div',
+        'file-diff-partial-reasons',
+        `Partial diff (${reasons.join(', ') || 'incomplete'}):`,
+      ),
+    )
+    if (cap) {
+      partial.appendChild(
+        el(
+          'div',
+          'file-diff-partial-cap',
+          `results were cut off or incomplete under the fixed output/line/time budget (${reasons.filter((reason) => capReasons.has(reason)).join(', ') || 'budget incomplete'}); this is not complete, only complete hunks were returned, and no pagination is available.`,
+        ),
+      )
+    }
+    if (shallow) {
+      partial.appendChild(
+        el(
+          'div',
+          'file-diff-partial-shallow',
+          'the repository is a shallow clone, so diff completeness may be affected; this is not complete.',
+        ),
+      )
+    }
+    if (otherReasons.length > 0 || (!cap && !shallow)) {
+      partial.appendChild(
+        el(
+          'div',
+          'file-diff-partial-other',
+          'the result is incomplete; this is not complete and no pagination is available.',
+        ),
+      )
+    }
+    body.appendChild(partial)
+  } else {
+    body.appendChild(
+      el(
+        'div',
+        'file-diff-complete',
+        `Complete within the fixed server bounds (${res.hunks.length} hunks).`,
+      ),
+    )
+  }
+  if (res.same_blob) {
+    body.appendChild(
+      el(
+        'div',
+        'file-diff-same-blob',
+        'Same blob at old and new snapshots: no text differences.',
+      ),
+    )
+  } else if (res.hunks.length === 0) {
+    body.appendChild(
+      el(
+        'div',
+        'file-diff-empty',
+        incomplete
+          ? 'No complete hunks were returned before the cutoff; this is not a complete diff.'
+          : 'No hunks were returned for this path.',
+      ),
+    )
+  } else {
+    const hunks = el('div', 'file-diff-hunks')
+    for (const hunk of res.hunks) {
+      hunks.appendChild(renderFileDiffHunk(hunk))
+    }
+    body.appendChild(hunks)
+  }
+  body.appendChild(
+    el(
+      'div',
+      'file-diff-note',
+      res.diff_note ||
+        'Fixed server-side single-file text diff; external diff and textconv are disabled.',
+    ),
+  )
+  panel.appendChild(body)
+}
+
+async function openFileDiff() {
+  dismissFileHistoryPanel()
+  dismissFileBlamePanel()
+  const path = currentPath
+  const snapshot = snapshotId
+  const pair = fileDiffPair
+  const epoch = viewEpoch
+  const detail = detailEpoch
+  const token = ++fileDiffToken
+  const panel = el('div', 'file-diff-panel')
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', 'File diff')
+  panel.dataset.path = path ?? ''
+  panel.dataset.snapshotId = snapshot ?? ''
+  if (pair) {
+    panel.dataset.oldSnapshotId = pair.oldSnapshotId
+    panel.dataset.newSnapshotId = pair.newSnapshotId
+  }
+  fileDiffPanel = {
+    token,
+    path: path ?? '',
+    snapshot: snapshot ?? '',
+    oldPin: pair?.oldSnapshotId ?? '',
+    newPin: pair?.newSnapshotId ?? '',
+    epoch,
+    detail,
+  }
+  const close = () => {
+    if (fileDiffPanel?.token !== token) return
+    fileDiffToken += 1
+    fileDiffPanel = null
+    clearXref()
+  }
+  const showPanel = () => {
+    xrefEl.replaceChildren(panel)
+    xrefEl.scrollTop = 0
+  }
+  if (!path || !snapshot) {
+    panel.appendChild(diffPanelHeader(close))
+    renderFileDiffUnavailable(
+      panel,
+      'diff_invalid_context',
+      'no pinned snapshot or rendered path is available for diff; no request was sent.',
+      'File diff unavailable',
+    )
+    showPanel()
+    return
+  }
+  if (fileDiffCapability !== true || !pair) {
+    panel.appendChild(diffPanelHeader(close))
+    renderFileDiffUnavailable(
+      panel,
+      'diff_capability_unavailable',
+      'this server does not advertise a fixed file_diff snapshot pair; no request was sent and the file remains readable.',
+      'File diff unavailable',
+    )
+    showPanel()
+    return
+  }
+  if (snapshot !== pair.newSnapshotId) {
+    panel.appendChild(diffPanelHeader(close))
+    renderFileDiffUnavailable(
+      panel,
+      'diff_snapshot_not_pair_new',
+      `loaded snapshot ${snapshot} is not the configured diff pair new snapshot ${pair.newSnapshotId}; no request was sent.`,
+      'File diff unavailable',
+    )
+    showPanel()
+    return
+  }
+  const oldPin = pair.oldSnapshotId
+  const newPin = pair.newSnapshotId
+  fileDiffPanel = {
+    token,
+    path,
+    snapshot,
+    oldPin,
+    newPin,
+    epoch,
+    detail,
+  }
+  panel.dataset.oldSnapshotId = oldPin
+  panel.dataset.newSnapshotId = newPin
+  panel.appendChild(diffPanelHeader(close))
+  panel.appendChild(
+    el(
+      'div',
+      'file-diff-meta',
+      `old snapshot ${oldPin} → new snapshot ${newPin} · path ${path} · fixed server budget`,
+    ),
+  )
+  const loading = el('div', 'loading file-diff-loading', 'Loading file diff…')
+  panel.appendChild(loading)
+  showPanel()
+  const isCurrent = () =>
+    fileDiffPanel?.token === token &&
+    token === fileDiffToken &&
+    epoch === viewEpoch &&
+    detail === detailEpoch &&
+    currentPath === path &&
+    snapshotId === snapshot &&
+    fileDiffPair?.oldSnapshotId === oldPin &&
+    fileDiffPair?.newSnapshotId === newPin &&
+    panel.isConnected
+  try {
+    // requireSnapshot=false keeps the request to exactly these three query
+    // parameters; the fixed pair supplies both pins and the response has no
+    // single snapshot_id for api()'s default pin check.
+    const res = await api<FileDiffResponse>(
+      `/api/v1/file/diff?old_snapshot_id=${qs(oldPin)}&new_snapshot_id=${qs(newPin)}&path=${qs(path)}`,
+      { requireSnapshot: false, path },
+    )
+    if (!isCurrent()) return
+    if (
+      res.old_snapshot_id !== oldPin ||
+      res.new_snapshot_id !== newPin ||
+      res.path !== path
+    ) {
+      throw new SnapshotError(
+        'diff response does not match the rendered path/snapshot pair',
+        409,
+        'snapshot_mismatch',
+      )
+    }
+    loading.remove()
+    renderFileDiff(panel, res)
+  } catch (e) {
+    if (!isCurrent()) return
+    loading.remove()
+    renderFileDiffError(panel, e)
+  }
+}
+
 async function showXref(
   line0: number,
   char0: number,
@@ -2974,6 +3469,7 @@ async function showXref(
   if (!currentPath || epoch !== viewEpoch) return
   dismissFileHistoryPanel()
   dismissFileBlamePanel()
+  dismissFileDiffPanel()
   const detail = ++detailEpoch
   xrefEl.replaceChildren(el('div', 'loading', 'Resolving…'))
   xrefEl.scrollTop = 0
@@ -2982,7 +3478,7 @@ async function showXref(
       `/api/v1/xref?path=${qs(currentPath)}&line=${line0}&character=${char0}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel || fileBlamePanel) return
+    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel || fileBlamePanel || fileDiffPanel) return
     const target = res.targets.find(
       (candidate) => candidate.symbol_id === res.primary_symbol_id,
     )
@@ -2998,7 +3494,7 @@ async function showXref(
     }
     renderXref(res, detail)
   } catch (e) {
-    if (detail === detailEpoch && !fileHistoryPanel && !fileBlamePanel) {
+    if (detail === detailEpoch && !fileHistoryPanel && !fileBlamePanel && !fileDiffPanel) {
       if (isSnapshotError(e)) {
         showSnapshotError(e)
         return

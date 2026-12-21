@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 
 const SNAPSHOT = 'fixture-snapshot-1'
+const OLD_SNAPSHOT = 'fixture-snapshot-old'
 
 const SYSTEMCALLS = `void panic(const char *msg);
 
@@ -175,6 +176,14 @@ interface MockOptions {
   fileBlameDelayMs?: number
   fileBlameGate?: Promise<void>
   fileBlameCapability?: boolean
+  /** Optional explicit fixed-pair diff response/error per request. */
+  fileDiff?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  fileDiffDelayMs?: number
+  fileDiffGate?: Promise<void> | (() => Promise<void>)
+  fileDiffCapability?: boolean
+  fileDiffPair?: { old_snapshot_id: string; new_snapshot_id: string } | null
 }
 
 type RefsFixture = {
@@ -474,7 +483,67 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       })
       return
     }
+    if (p === '/api/v1/file/diff') {
+      const delayMs = options.fileDiffDelayMs ?? 0
+      await delay(delayMs)
+      if (options.fileDiffGate) {
+        const gate =
+          typeof options.fileDiffGate === 'function'
+            ? options.fileDiffGate()
+            : options.fileDiffGate
+        await gate
+      }
+      const oldPin = url.searchParams.get('old_snapshot_id') ?? ''
+      const newPin = url.searchParams.get('new_snapshot_id') ?? ''
+      const path = url.searchParams.get('path') ?? ''
+      const custom =
+        typeof options.fileDiff === 'function' ? options.fileDiff(url) : options.fileDiff
+      if (custom) {
+        await route.fulfill({ status: custom.status ?? 200, json: custom.json })
+        return
+      }
+      await route.fulfill({
+        json: {
+          old_snapshot_id: oldPin,
+          new_snapshot_id: newPin,
+          path,
+          old_commit: 'a'.repeat(40),
+          new_commit: 'b'.repeat(40),
+          old_blob: '1'.repeat(40),
+          new_blob: '2'.repeat(40),
+          same_blob: false,
+          context_lines: 3,
+          max_output_bytes: 262144,
+          max_lines: 2000,
+          timeout_ms: 5000,
+          hunks: [
+            {
+              old_start: 1,
+              old_lines: 2,
+              new_start: 1,
+              new_lines: 2,
+              header: '@@ -1,2 +1,2 @@',
+              lines: [
+                { kind: 'context', old_line: 1, new_line: 1, text: 'line one' },
+                { kind: 'deletion', old_line: 2, new_line: null, text: 'old two' },
+                { kind: 'addition', old_line: null, new_line: 2, text: 'new two' },
+              ],
+            },
+          ],
+          output_bytes: 128,
+          line_count: 3,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          diff_note: 'fixed server-side single-file text diff',
+          incomplete_reasons: [],
+        },
+      })
+      return
+    }
     if (p === '/api/v1/capabilities') {
+      const diffPair = options.fileDiffPair ?? null
+      const diffEnabled = options.fileDiffCapability ?? diffPair !== null
       await route.fulfill({
         json: {
           snapshot_id: snapshotNow,
@@ -483,7 +552,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             tree_direct_children_pagination: true,
             ...(options.fileHistoryCapability === false ? {} : { file_history: true }),
             ...(options.fileBlameCapability === false ? {} : { file_blame: true }),
+            file_diff: diffEnabled,
           },
+          ...(diffPair ? { file_diff_pair: diffPair } : {}),
         },
       })
       return
@@ -5475,4 +5546,564 @@ test('explicit return entry restores search query and usable keyboard focus', as
   await expect(page.locator('#search')).toBeFocused()
   await page.keyboard.press('ArrowDown')
   await expect(page.locator('.hit').first()).toBeFocused()
+})
+
+test('file diff is explicit, uses capability pair and rendered path, and renders ordered hunks as plain text', async ({
+  page,
+}) => {
+  const DIFF_PATH = 'src/中文 空格%字面.c'
+  const requests: URL[] = []
+  const hunks = [
+    {
+      old_start: 1,
+      old_lines: 3,
+      new_start: 1,
+      new_lines: 3,
+      header: '@@ -1,3 +1,3 @@',
+      lines: [
+        { kind: 'context', old_line: 1, new_line: 1, text: 'line one' },
+        { kind: 'deletion', old_line: 2, new_line: null, text: 'old <tag> & "quoted"' },
+        {
+          kind: 'addition',
+          old_line: null,
+          new_line: 2,
+          text: 'new <img src=x onerror=alert(1)> & safe',
+        },
+        { kind: 'context', old_line: 3, new_line: 3, text: 'line three' },
+      ],
+    },
+    {
+      old_start: 10,
+      old_lines: 2,
+      new_start: 10,
+      new_lines: 2,
+      header: '@@ -10,2 +10,2 @@ heading',
+      lines: [
+        { kind: 'context', old_line: 10, new_line: 10, text: 'ten' },
+        { kind: 'deletion', old_line: 11, new_line: null, text: 'ten old' },
+        { kind: 'addition', old_line: null, new_line: 11, text: 'ten new' },
+        {
+          kind: 'no_newline',
+          old_line: null,
+          new_line: null,
+          text: 'No newline at end of file',
+        },
+      ],
+    },
+  ]
+  await installMocks(page, {
+    fileDiffPair: { old_snapshot_id: OLD_SNAPSHOT, new_snapshot_id: SNAPSHOT },
+    fileDiffDelayMs: 60,
+    fileDiff: (url) => {
+      requests.push(url)
+      return {
+        json: {
+          old_snapshot_id: OLD_SNAPSHOT,
+          new_snapshot_id: SNAPSHOT,
+          path: DIFF_PATH,
+          old_commit: 'a'.repeat(40),
+          new_commit: 'b'.repeat(40),
+          old_blob: '1'.repeat(40),
+          new_blob: '2'.repeat(40),
+          same_blob: false,
+          context_lines: 3,
+          max_output_bytes: 262144,
+          max_lines: 2000,
+          timeout_ms: 5000,
+          hunks,
+          output_bytes: 256,
+          line_count: 8,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          diff_note: 'fixed server-side single-file text diff',
+          incomplete_reasons: [],
+        },
+      }
+    },
+  })
+  await page.goto(
+    `./?path=${encodeURIComponent(DIFF_PATH)}&line=1&snapshot_id=${SNAPSHOT}`,
+  )
+  await expect(page.locator('#filebar')).toContainText('中文 空格%字面.c')
+  const initialUrl = page.url()
+  expect(requests).toHaveLength(0)
+  await page.locator('.file-diff-open').click()
+  await expect(page.locator('.file-diff-panel')).toBeVisible()
+  await expect(page.locator('.file-diff-loading')).toBeVisible()
+  await expect(page.locator('.file-diff-hunk')).toHaveCount(2)
+  await expect(page.locator('.file-diff-loading')).toHaveCount(0)
+  await expect(page.locator('.file-diff-title')).toHaveText('File diff')
+  expect(requests).toHaveLength(1)
+  const requestUrl = requests[0]
+  expect(requestUrl.pathname).toContain('/api/v1/file/diff')
+  expect([...requestUrl.searchParams.keys()].sort()).toEqual([
+    'new_snapshot_id',
+    'old_snapshot_id',
+    'path',
+  ])
+  expect(requestUrl.searchParams.get('old_snapshot_id')).toBe(OLD_SNAPSHOT)
+  expect(requestUrl.searchParams.get('new_snapshot_id')).toBe(SNAPSHOT)
+  expect(requestUrl.searchParams.get('path')).toBe(DIFF_PATH)
+  await expect(page.locator('.file-diff-direction')).toContainText(
+    `old snapshot ${OLD_SNAPSHOT}`,
+  )
+  await expect(page.locator('.file-diff-direction')).toContainText(
+    `new snapshot ${SNAPSHOT}`,
+  )
+  await expect(page.locator('.file-diff-path')).toHaveText(DIFF_PATH)
+  await expect(page.locator('.file-diff-complete')).toContainText('Complete')
+  await expect(page.locator('.file-diff-partial')).toHaveCount(0)
+  await expect(page.locator('.file-diff-same-blob')).toHaveCount(0)
+  await expect(page.locator('.file-diff-empty')).toHaveCount(0)
+  const hunkRows = page.locator('.file-diff-hunk')
+  for (let h = 0; h < hunks.length; h += 1) {
+    const expectedHunk = hunks[h]
+    const hunk = hunkRows.nth(h)
+    await expect(hunk).toHaveAttribute('data-old-start', String(expectedHunk.old_start))
+    await expect(hunk).toHaveAttribute('data-old-lines', String(expectedHunk.old_lines))
+    await expect(hunk).toHaveAttribute('data-new-start', String(expectedHunk.new_start))
+    await expect(hunk).toHaveAttribute('data-new-lines', String(expectedHunk.new_lines))
+    await expect(hunk.locator('.file-diff-hunk-header')).toHaveText(expectedHunk.header)
+    const lineRows = hunk.locator('.file-diff-line')
+    await expect(lineRows).toHaveCount(expectedHunk.lines.length)
+    for (let i = 0; i < expectedHunk.lines.length; i += 1) {
+      const line = expectedHunk.lines[i]
+      const row = lineRows.nth(i)
+      await expect(row).toHaveAttribute('data-kind', line.kind)
+      await expect(row).toHaveAttribute(
+        'data-old-line',
+        line.old_line == null ? '' : String(line.old_line),
+      )
+      await expect(row).toHaveAttribute(
+        'data-new-line',
+        line.new_line == null ? '' : String(line.new_line),
+      )
+      await expect(row.locator('.file-diff-line-old')).toHaveText(
+        line.old_line == null ? '' : String(line.old_line),
+      )
+      await expect(row.locator('.file-diff-line-new')).toHaveText(
+        line.new_line == null ? '' : String(line.new_line),
+      )
+      const marker =
+        line.kind === 'addition'
+          ? '+'
+          : line.kind === 'deletion'
+            ? '-'
+            : line.kind === 'no_newline'
+              ? '\\'
+              : ' '
+      await expect(row.locator('.file-diff-line-marker')).toHaveText(marker)
+      await expect(row.locator('.file-diff-line-text')).toHaveText(line.text)
+      await expect(row.locator('a, button')).toHaveCount(0)
+    }
+  }
+  // Source text is rendered as text nodes, never parsed as HTML.
+  await expect(page.locator('.file-diff-panel img')).toHaveCount(0)
+  await expect(page.locator('.file-diff-panel script')).toHaveCount(0)
+  await expect(page.locator('.file-diff-panel')).toContainText(
+    '<img src=x onerror=alert(1)> & safe',
+  )
+  expect(page.url()).toBe(initialUrl)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  await expect(page.locator('#filebar')).toContainText('中文 空格%字面.c')
+
+  // Existing history/blame panels remain available and mutually exclusive.
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-panel')).toBeVisible()
+  await expect(page.locator('.file-diff-panel')).toHaveCount(0)
+  await page.locator('.file-diff-open').click()
+  await expect(page.locator('.file-diff-panel')).toBeVisible()
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-panel')).toBeVisible()
+  await expect(page.locator('.file-diff-panel')).toHaveCount(0)
+  await page.locator('.file-diff-open').click()
+  await expect(page.locator('.file-diff-panel')).toBeVisible()
+  await expect(page.locator('.file-blame-panel')).toHaveCount(0)
+  await page.locator('.file-diff-close').click()
+  await expect(page.locator('.file-diff-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  expect(page.url()).toBe(initialUrl)
+})
+
+test('file diff distinguishes same blob, no complete hunks, and partial incomplete reasons', async ({
+  page,
+}) => {
+  const pair = { old_snapshot_id: OLD_SNAPSHOT, new_snapshot_id: SNAPSHOT }
+  let mode: 'same' | 'no_hunks' | 'partial' = 'same'
+  const hunk = {
+    old_start: 1,
+    old_lines: 1,
+    new_start: 1,
+    new_lines: 1,
+    header: '@@ -1 +1 @@',
+    lines: [
+      { kind: 'deletion', old_line: 1, new_line: null, text: 'old' },
+      { kind: 'addition', old_line: null, new_line: 1, text: 'new' },
+    ],
+  }
+  await installMocks(page, {
+    fileDiffPair: pair,
+    fileDiff: () => {
+      const base = {
+        old_snapshot_id: OLD_SNAPSHOT,
+        new_snapshot_id: SNAPSHOT,
+        path: 'src/systemcalls.c',
+        old_commit: 'a'.repeat(40),
+        new_commit: 'b'.repeat(40),
+        old_blob: '1'.repeat(40),
+        new_blob: '2'.repeat(40),
+        same_blob: false,
+        context_lines: 3,
+        max_output_bytes: 262144,
+        max_lines: 2000,
+        timeout_ms: 5000,
+        hunks: [] as Array<Record<string, unknown>>,
+        output_bytes: 0,
+        line_count: 0,
+        complete: true,
+        truncated: false,
+        shallow: false,
+        diff_note: 'fixed server-side single-file text diff',
+        incomplete_reasons: [] as string[],
+      }
+      if (mode === 'same') {
+        return { json: { ...base, same_blob: true } }
+      }
+      if (mode === 'no_hunks') {
+        return {
+          json: {
+            ...base,
+            complete: false,
+            truncated: true,
+            incomplete_reasons: ['line_limit_reached'],
+          },
+        }
+      }
+      return {
+        json: {
+          ...base,
+          hunks: [hunk],
+          output_bytes: 128,
+          line_count: 2,
+          complete: false,
+          truncated: true,
+          shallow: true,
+          incomplete_reasons: [
+            'output_byte_limit_reached',
+            'timeout_reached',
+            'shallow_repository',
+          ],
+        },
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&line=1&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+
+  // Same blob is an explicit no-text-diff state, not an empty error.
+  await page.locator('.file-diff-open').click()
+  await expect(page.locator('.file-diff-same-blob')).toBeVisible()
+  await expect(page.locator('.file-diff-same-blob')).toContainText('Same blob')
+  await expect(page.locator('.file-diff-complete')).toBeVisible()
+  await expect(page.locator('.file-diff-empty')).toHaveCount(0)
+  await expect(page.locator('.file-diff-partial')).toHaveCount(0)
+  await expect(page.locator('.file-diff-hunks')).toHaveCount(0)
+  await page.locator('.file-diff-close').click()
+
+  // Different blobs with no provably complete hunk after a line cap.
+  mode = 'no_hunks'
+  await page.locator('.file-diff-open').click()
+  await expect(page.locator('.file-diff-empty')).toBeVisible()
+  await expect(page.locator('.file-diff-empty')).toContainText('No complete hunks')
+  const noHunksPartial = page.locator('.file-diff-partial')
+  await expect(noHunksPartial).toBeVisible()
+  await expect(noHunksPartial.locator('.file-diff-partial-reasons')).toContainText(
+    'line_limit_reached',
+  )
+  await expect(noHunksPartial.locator('.file-diff-partial-cap')).toContainText(
+    'line_limit_reached',
+  )
+  await expect(noHunksPartial.locator('.file-diff-partial-cap')).toContainText('not complete')
+  await expect(noHunksPartial.locator('.file-diff-partial-shallow')).toHaveCount(0)
+  await expect(page.locator('.file-diff-complete')).toHaveCount(0)
+  await expect(page.locator('.file-diff-same-blob')).toHaveCount(0)
+  await expect(page.locator('.file-diff-hunks')).toHaveCount(0)
+  await page.locator('.file-diff-close').click()
+
+  // Cap + shallow reasons can coexist and returned complete hunks stay shown.
+  mode = 'partial'
+  await page.locator('.file-diff-open').click()
+  const partial = page.locator('.file-diff-partial')
+  await expect(partial).toBeVisible()
+  await expect(partial.locator('.file-diff-partial-reasons')).toContainText(
+    'output_byte_limit_reached',
+  )
+  await expect(partial.locator('.file-diff-partial-reasons')).toContainText('timeout_reached')
+  await expect(partial.locator('.file-diff-partial-reasons')).toContainText('shallow_repository')
+  await expect(partial.locator('.file-diff-partial-cap')).toContainText(
+    'output_byte_limit_reached',
+  )
+  await expect(partial.locator('.file-diff-partial-cap')).toContainText('timeout_reached')
+  await expect(partial.locator('.file-diff-partial-cap')).toContainText('not complete')
+  await expect(partial.locator('.file-diff-partial-shallow')).toBeVisible()
+  await expect(partial.locator('.file-diff-partial-shallow')).toContainText('shallow clone')
+  await expect(page.locator('.file-diff-complete')).toHaveCount(0)
+  await expect(page.locator('.file-diff-hunk')).toHaveCount(1)
+  await expect(page.locator('.file-diff-line')).toHaveCount(2)
+  await expect(page.locator('.file-diff-body')).toHaveAttribute('data-complete', 'false')
+  await expect(page.locator('.file-diff-body')).toHaveAttribute('data-truncated', 'true')
+  await expect(page.locator('.file-diff-body')).toHaveAttribute('data-shallow', 'true')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+})
+
+test('file diff maps typed 409 errors distinctly and capability/pin preconditions send no request', async ({
+  page,
+}) => {
+  let pageDiffRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file/diff')) pageDiffRequests += 1
+  })
+
+  // Capability false (with or without a pair) sends no request.
+  await installMocks(page, { fileDiffCapability: false })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-diff-open').click()
+  const capabilityBox = page.locator('.file-diff-unavailable')
+  await expect(capabilityBox).toBeVisible()
+  await expect(capabilityBox).toHaveAttribute('data-error-code', 'diff_capability_unavailable')
+  expect(pageDiffRequests).toBe(0)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+
+  // Capability has a pair whose new pin is not the currently loaded snapshot:
+  // no request, no fallback or pin fabrication.
+  await installMocks(page, {
+    fileDiffPair: { old_snapshot_id: OLD_SNAPSHOT, new_snapshot_id: 'other-snapshot' },
+  })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-diff-open').click()
+  const mismatchBox = page.locator('.file-diff-unavailable')
+  await expect(mismatchBox).toBeVisible()
+  await expect(mismatchBox).toHaveAttribute('data-error-code', 'diff_snapshot_not_pair_new')
+  expect(pageDiffRequests).toBe(0)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+
+  // Typed server errors each render a distinct title/code with no fake diff.
+  let currentCode = 'snapshot_mismatch'
+  let currentStatus = 409
+  let mockCalls = 0
+  const cases = [
+    { code: 'snapshot_mismatch', status: 409, title: 'Snapshot mismatch' },
+    { code: 'file_diff_unavailable', status: 409, title: 'File diff unavailable' },
+    {
+      code: 'file_diff_repository_identity_mismatch',
+      status: 409,
+      title: 'Repository identity mismatch',
+    },
+    { code: 'file_diff_unsupported_change', status: 409, title: 'Unsupported change' },
+    { code: 'file_diff_non_text_blob', status: 409, title: 'Non-text file' },
+    { code: 'file_diff_input_too_large', status: 409, title: 'File too large' },
+    { code: 'bad_request', status: 400, title: 'Invalid diff request' },
+  ]
+  await installMocks(page, {
+    fileDiffPair: { old_snapshot_id: OLD_SNAPSHOT, new_snapshot_id: SNAPSHOT },
+    fileDiff: () => {
+      mockCalls += 1
+      return {
+        status: currentStatus,
+        json: {
+          error: `fixture error for ${currentCode}`,
+          code: currentCode,
+          retryable: false,
+        },
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const beforeUrl = page.url()
+  for (const entry of cases) {
+    currentCode = entry.code
+    currentStatus = entry.status
+    await page.locator('.file-diff-open').click()
+    const box = page.locator('.file-diff-error')
+    await expect(box).toBeVisible()
+    await expect(box).toHaveAttribute('data-error-code', entry.code)
+    await expect(box).toContainText(entry.title)
+    await expect(box).toContainText(`(${entry.code})`)
+    await expect(page.locator('.file-diff-hunks')).toHaveCount(0)
+    await expect(page.locator('.file-diff-complete')).toHaveCount(0)
+    await expect(page.locator('.file-diff-partial')).toHaveCount(0)
+    await expect(page.locator('.file-diff-same-blob')).toHaveCount(0)
+    await expect(page.locator('.file-diff-empty')).toHaveCount(0)
+    await expect(page.locator('.cm-content')).toContainText('panic')
+    await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+    expect(page.url()).toBe(beforeUrl)
+    await page.locator('.file-diff-close').click()
+    await expect(page.locator('.file-diff-panel')).toHaveCount(0)
+  }
+  expect(mockCalls).toBe(cases.length)
+  expect(pageDiffRequests).toBe(cases.length)
+})
+
+test('delayed file diff response cannot overwrite another path or Back file', async ({
+  page,
+}) => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let requests = 0
+  await installMocks(page, {
+    fileDiffPair: { old_snapshot_id: OLD_SNAPSHOT, new_snapshot_id: SNAPSHOT },
+    fileDiffGate: gate,
+    fileDiff: (url) => {
+      requests += 1
+      const path = url.searchParams.get('path') ?? ''
+      return {
+        json: {
+          old_snapshot_id: OLD_SNAPSHOT,
+          new_snapshot_id: SNAPSHOT,
+          path,
+          old_commit: 'a'.repeat(40),
+          new_commit: 'b'.repeat(40),
+          old_blob: '1'.repeat(40),
+          new_blob: '2'.repeat(40),
+          same_blob: false,
+          context_lines: 3,
+          max_output_bytes: 262144,
+          max_lines: 2000,
+          timeout_ms: 5000,
+          hunks: [
+            {
+              old_start: 1,
+              old_lines: 1,
+              new_start: 1,
+              new_lines: 1,
+              header: '@@ -1 +1 @@',
+              lines: [
+                {
+                  kind: 'deletion',
+                  old_line: 1,
+                  new_line: null,
+                  text: 'STALE DIFF MUST NOT WIN',
+                },
+              ],
+            },
+          ],
+          output_bytes: 64,
+          line_count: 1,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          diff_note: 'STALE DIFF MUST NOT WIN',
+          incomplete_reasons: [],
+        },
+      }
+    },
+  })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const started = page.waitForRequest((request) =>
+    request.url().includes('/api/v1/file/diff'),
+  )
+  await page.locator('.file-diff-open').click()
+  await expect(page.locator('.file-diff-loading')).toBeVisible()
+  await started
+
+  // Switch to another path on the same pinned snapshot while A is pending.
+  await page.locator('#filebar .file-link', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-row', { hasText: 'two.c' })).toBeVisible()
+  await page.locator('.dir-row', { hasText: 'two.c' }).click()
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect(page.locator('.cm-content')).toContainText('void fast')
+  const twoUrl = page.url()
+  release()
+  await page.waitForTimeout(100)
+  expect(requests).toBe(1)
+  await expect(page.locator('.file-diff-panel')).toHaveCount(0)
+  await expect(page.locator('.file-diff-line')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  await expect(page.locator('#filebar')).toContainText('two.c')
+  await expect(page.locator('.cm-content')).toContainText('void fast')
+  expect(page.url()).toBe(twoUrl)
+
+  // Back returns to the directory, then the original pinned file readable.
+  await page.goBack()
+  await expect(page.locator('.dir-row', { hasText: 'systemcalls.c' })).toBeVisible()
+  await page.goBack()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  const backUrl = new URL(page.url())
+  expect(backUrl.searchParams.get('path')).toBe('src/systemcalls.c')
+  expect(backUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await expect(page.locator('.file-diff-panel')).toHaveCount(0)
+})
+
+test('closing a pending file diff panel keeps it closed after the response arrives', async ({
+  page,
+}) => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await installMocks(page, {
+    fileDiffPair: { old_snapshot_id: OLD_SNAPSHOT, new_snapshot_id: SNAPSHOT },
+    fileDiffGate: gate,
+  })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const beforeUrl = page.url()
+  const started = page.waitForRequest((request) =>
+    request.url().includes('/api/v1/file/diff'),
+  )
+  await page.locator('.file-diff-open').click()
+  await expect(page.locator('.file-diff-loading')).toBeVisible()
+  await started
+  await page.locator('.file-diff-close').click()
+  await expect(page.locator('.file-diff-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  release()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.file-diff-panel')).toHaveCount(0)
+  await expect(page.locator('.file-diff-line')).toHaveCount(0)
+  await expect(page.locator('.xref-empty')).toContainText('Cross references appear here')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  expect(page.url()).toBe(beforeUrl)
+})
+
+test('opening history while file diff is pending drops the stale diff response', async ({
+  page,
+}) => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await installMocks(page, {
+    fileDiffPair: { old_snapshot_id: OLD_SNAPSHOT, new_snapshot_id: SNAPSHOT },
+    fileDiffGate: gate,
+  })
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  const started = page.waitForRequest((request) =>
+    request.url().includes('/api/v1/file/diff'),
+  )
+  await page.locator('.file-diff-open').click()
+  await expect(page.locator('.file-diff-loading')).toBeVisible()
+  await started
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-panel')).toBeVisible()
+  await expect(page.locator('.file-diff-panel')).toHaveCount(0)
+  release()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.file-diff-panel')).toHaveCount(0)
+  await expect(page.locator('.file-diff-line')).toHaveCount(0)
+  await expect(page.locator('.file-history-panel')).toBeVisible()
+  await expect(page.locator('.file-history-entry')).not.toHaveCount(0)
+  await expect(page.locator('.cm-content')).toContainText('panic')
 })

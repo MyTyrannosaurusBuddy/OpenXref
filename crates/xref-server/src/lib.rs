@@ -5099,7 +5099,7 @@ struct V1Workspace {
 
 async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
     let build = xref_index::build_info();
-    Ok(Json(json!({
+    let mut caps = json!({
         "api_version": "v1",
         "snapshot_id": st.pool.snapshot_id(),
         "index_format": xref_index::pipeline::INDEX_FORMAT,
@@ -5187,7 +5187,16 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "cors": st.cors_enabled,
         },
         "languages": xref_index::language_capabilities(),
-    })))
+    });
+    if let Some(pair) = &st.file_diff_pair {
+        // Read-only pair identity for the Web diff panel: snapshot IDs only,
+        // never local paths or credentials; omitted entirely when disabled.
+        caps["file_diff_pair"] = json!({
+            "old_snapshot_id": pair.old_snapshot_id,
+            "new_snapshot_id": pair.new_snapshot_id,
+        });
+    }
+    Ok(Json(caps))
 }
 
 async fn v1_workspace(

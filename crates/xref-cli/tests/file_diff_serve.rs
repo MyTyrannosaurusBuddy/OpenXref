@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use xref_index::pipeline::{build_index, IndexOptions};
 
 const PINNED_PATH: &str = "src/中文 空格 file.c";
@@ -368,6 +368,10 @@ fn cli_serve_file_diff_enables_fixed_pair_and_matches_pinned_diff() {
     assert_eq!(caps["features"]["file_diff"], true);
     assert_eq!(caps["limits"]["diff_max_output_bytes"], 262_144);
     assert_eq!(caps["limits"]["diff_max_lines"], 2_000);
+    assert_eq!(
+        caps["file_diff_pair"],
+        json!({ "old_snapshot_id": gen_a, "new_snapshot_id": gen_b })
+    );
 
     // Default CURRENT new snapshot holds a real reader lease for the actual
     // loaded generation, together with the old retained generation.
@@ -488,6 +492,7 @@ fn cli_serve_without_file_diff_pair_keeps_route_unavailable_and_existing_routes(
     let (status, caps) = http_get(port, "/api/v1/capabilities").unwrap();
     assert_eq!(status, 200, "{caps}");
     assert_eq!(caps["features"]["file_diff"], false);
+    assert!(caps.get("file_diff_pair").is_none());
     assert_eq!(caps["features"]["file_history"], true);
     assert_eq!(caps["features"]["file_blame"], true);
 
