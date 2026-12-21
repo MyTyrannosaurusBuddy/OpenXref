@@ -91,6 +91,14 @@ XREF_BIN=/path/to/xref python3 tools/test_bench_mcp_workflow.py -v
 
 ## 机器可读 JSON 字段定义
 
+报告输出口径（fail-closed）：**stdout 是主报告通道**。即使 `--output` 已成功
+写出完整成功报告，只要 stdout 写入失败即视为报告未送达，`write_output` 返回
+False 且 `main` 以非零退出（最小 `report_output_failed` 严格 JSON 会尝试写到
+stderr）。若 `--output` 写入失败，stdout 会被替换为最小
+`report_output_failed` 严格 JSON 错误报告，`main` 以非零退出；此时目标
+`--output` 文件可能不存在、不完整或保留旧内容，不能视为有效成功报告。调用方
+不应在看到非零退出码时依赖 `--output` 中的内容。
+
 单次 stdout 输出（同时可 `--output` 写文件）包含：
 
 - `schema`、`ok`、`status`、`error`（失败时含 `code`/`message`）。
