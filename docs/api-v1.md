@@ -1660,6 +1660,38 @@ Unicode 归一化，也不新增全表扫描、重排、SQL 元数据读取或�
 `features.file_basename_top_k=true`，`limits.basename_limit_default=20`、
 `limits.basename_limit_max=100`。
 
+**Web 显式「精确文件名」模式（#88，`web/src/main.ts` / `style.css` / `index.html`）**：
+仅在 `capabilities.features.file_basename_top_k === true` 时启用并显示下拉选项；
+未启用时选项 disabled+hidden，直接访问 `?q=...&mode=basename` 显示明确的
+`.basename-unavailable` 提示（声明缺少 capability、无回退），**不发任何**
+`/api/v1/files/basename`、`/api/v1/files` 或 `/api/v1/search` 请求，也不静默
+回落 substring/full-text。显式提交时只发送 #87 白名单的 `snapshot_id` 与
+`basename`（默认 limit 省略、无 path/prefix/offset/cursor/预算字段），`basename`
+用 `encodeURIComponent` 仅编码一次；不 trim、不拆词、不转大小写、不做 Unicode
+归一化、不解释 `%`/`_`/`*`（中文、空格、字面 `%`/`_` 与非法输入均按原样发给
+API，400 由前端 `.basename-error` 显示服务端错误文本）。返回条目按 API 顺序
+逐项渲染完整路径（`.basename-hit`，无本地排序、无 `file_id`），`truncated=true`
+显示 `.basename-truncated` 说明且**不显示 Load more/分页按钮**；空结果为
+`.loading` 空状态。搜索使用独立请求序号 + 捕获 query/mode/pin/epoch，晚到的
+旧查询/模式/pin/文件响应不会覆盖当前视图；409 `snapshot_mismatch`（或 200
+携带错 pin）显示明确错误与“不回落当前快照”，并沿用全局 Reload 状态；打开结果
+使用该响应的固定 `snapshot_id`（文件请求显式带该 pin）。URL 遵循现有搜索
+`?q=...&mode=basename` 启动/分享/Back 规则（同 pin 回退恢复输入与结果；带
+`snapshot_id` 的 pin URL 仍按全局 pinned rule 校验），不新增自动补全或每键
+请求。默认 Full 与 File path（substring + limit/offset 分页）行为、请求与
+兼容性不变。
+
+测试：`web/tests/xref-nav.spec.ts` 新增 6 项 hermetic（严格 2 参数请求与一次
+编码/完整路径/无 trim/大小写/Unicode/`%_*`、截断无 Load more/空/400/409/
+错 pin、能力关闭直接链接零请求、响应 pin 打开与 Arrow/Tab/Enter/点击/Back/
+直接链接、延迟旧响应跨 query/mode/file、原 Full/File offset 分页回归）；
+`web/tests/file-basename-real.e2e.ts` 5 项真实 Git + 实际 TCP `xref serve` +
+Chromium（双固定代 A/B pin 隔离与 HTTP #87 正控逐项对拍、中文/空格/字面
+`%`/`_` 与重名/空/25 文件默认 K=20 截断、NFC/NFD 与大小写、点击/Arrow+Tab+
+Enter、直接链接/Back、真实 capability 关闭与真实 pin 变化 409、延迟旧响应、
+Full/File path `page_file_` 105 文件 offset=100 分页回归）。复现：
+`cd web && npm run test:ui` 与 `cd web && XREF_BIN=... npx playwright test -c playwright.real.config.ts file-basename-real.e2e.ts`。
+
 **测试**（`crates/xref-server/tests/file_basename.rs` 2 项、
 `crates/xref-cli/tests/file_basename_serve.rs` 2 项）：
 

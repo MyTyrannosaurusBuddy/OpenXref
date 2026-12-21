@@ -191,6 +191,11 @@ interface MockOptions {
   fileDiffGate?: Promise<void> | (() => Promise<void>)
   fileDiffCapability?: boolean
   fileDiffPair?: { old_snapshot_id: string; new_snapshot_id: string } | null
+  /** Exact filename mode capability (#88). */
+  fileBasenameCapability?: boolean
+  fileBasename?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
 }
 
 type RefsFixture = {
@@ -378,6 +383,29 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           ],
           next_offset: null,
           complete: true,
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/files/basename') {
+      const custom =
+        typeof options.fileBasename === 'function'
+          ? options.fileBasename(url)
+          : options.fileBasename
+      if (custom) {
+        await route.fulfill({
+          status: custom.status ?? 200,
+          json: custom.json,
+        })
+        return
+      }
+      await route.fulfill({
+        json: {
+          snapshot_id: snapshotNow,
+          basename: url.searchParams.get('basename') ?? '',
+          limit: 20,
+          files: [],
+          truncated: false,
         },
       })
       return
@@ -590,6 +618,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               : {}),
             ...(options.fileBlameCapability === false ? {} : { file_blame: true }),
             file_diff: diffEnabled,
+            file_basename_top_k: options.fileBasenameCapability === true,
           },
           ...(diffPair ? { file_diff_pair: diffPair } : {}),
         },
@@ -7332,4 +7361,518 @@ test('opening history while file diff is pending drops the stale diff response',
   await expect(page.locator('.file-history-panel')).toBeVisible()
   await expect(page.locator('.file-history-entry')).not.toHaveCount(0)
   await expect(page.locator('.cm-content')).toContainText('panic')
+})
+
+function basenameResponse(
+  snapshot_id: string,
+  basename: string,
+  paths: string[],
+  truncated = false,
+  limit = 20,
+) {
+  return {
+    snapshot_id,
+    basename,
+    limit,
+    files: paths.map((path, index) => ({
+      path,
+      lang: path.endsWith('.c') ? 'c' : null,
+      size: 100 + index,
+      mtime: 1,
+    })),
+    truncated,
+  }
+}
+
+test('exact filename mode sends only snapshot_id and basename and renders literal rows', async ({
+  page,
+}) => {
+  const literal = '重复 文件%_名.c'
+  const basenameRequests: URL[] = []
+  const rawRequests: string[] = []
+  const fallbackRequests: string[] = []
+  await installMocks(page, {
+    fileBasenameCapability: true,
+    fileBasename: (url) => {
+      basenameRequests.push(url)
+      const basename = url.searchParams.get('basename') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (basename === 'bad/path') {
+        return {
+          status: 400,
+          json: {
+            error: 'basename query must not contain path separators',
+            code: 'bad_request',
+          },
+        }
+      }
+      if (basename === 'dup_many.c') {
+        return {
+          json: basenameResponse(
+            snapshot,
+            basename,
+            Array.from(
+              { length: 20 },
+              (_, index) => `dir${String(index).padStart(2, '0')}/dup_many.c`,
+            ),
+            true,
+          ),
+        }
+      }
+      if (basename === 'missing.c' || basename === '  A b%_*  ') {
+        return { json: basenameResponse(snapshot, basename, []) }
+      }
+      if (basename === literal) {
+        return {
+          json: basenameResponse(snapshot, basename, [
+            `a/${literal}`,
+            `b/${literal}`,
+            `c/${literal}`,
+          ]),
+        }
+      }
+      return { json: basenameResponse(snapshot, basename, []) }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/files/basename') rawRequests.push(request.url())
+    if (pathname === '/api/v1/files' || pathname === '/api/v1/search') {
+      fallbackRequests.push(request.url())
+    }
+  })
+  await openApp(page)
+  const option = page.locator('#search-mode-basename')
+  expect(
+    await option.evaluate((el: HTMLOptionElement) => ({
+      disabled: el.disabled,
+      hidden: el.hidden,
+    })),
+  ).toEqual({ disabled: false, hidden: false })
+  await page.selectOption('#search-mode', 'basename')
+  await page.locator('#search').fill(literal)
+  await page.locator('#search').press('Enter')
+
+  await expect(page.locator('.basename-hit .tx')).toHaveText([
+    `a/${literal}`,
+    `b/${literal}`,
+    `c/${literal}`,
+  ])
+  await expect(page.locator('.meta')).toContainText('Exact filename · 3 files')
+  await expect(page.locator('.meta')).toContainText(SNAPSHOT)
+  await expect(page.locator('.basename-hit').first()).toContainText('a/')
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  await expect(page.locator('.basename-truncated')).toHaveCount(0)
+  const sent = basenameRequests.at(-1)!
+  expect([...sent.searchParams.keys()].sort()).toEqual(['basename', 'snapshot_id'])
+  expect(sent.searchParams.get('basename')).toBe(literal)
+  expect(sent.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(sent.searchParams.get('limit')).toBeNull()
+  expect(sent.searchParams.get('path')).toBeNull()
+  expect(sent.searchParams.get('offset')).toBeNull()
+  expect(sent.searchParams.get('cursor')).toBeNull()
+  expect(rawRequests.at(-1)).toContain(`basename=${encodeURIComponent(literal)}`)
+  expect(rawRequests.at(-1)).not.toContain('%2525')
+  const searchUrl = new URL(page.url())
+  expect(searchUrl.searchParams.get('q')).toBe(literal)
+  expect(searchUrl.searchParams.get('mode')).toBe('basename')
+
+  // Default K=20 truncated response: 20 rows, explicit truncation notice and
+  // never a Load more/pagination control.
+  await page.locator('#search').fill('dup_many.c')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.basename-hit')).toHaveCount(20)
+  await expect(page.locator('.basename-truncated')).toBeVisible()
+  await expect(page.locator('.basename-truncated')).toContainText('Truncated')
+  await expect(page.locator('.basename-truncated')).toContainText('no Load more')
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  await expect(page.locator('.meta')).toContainText('truncated at 20')
+
+  // Empty result is a distinct 200 empty state.
+  await page.locator('#search').fill('missing.c')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.basename-hit')).toHaveCount(0)
+  await expect(page.locator('.loading')).toContainText(
+    'No files with this exact filename.',
+  )
+  await expect(page.locator('.basename-truncated')).toHaveCount(0)
+  await expect(page.locator('.meta')).toContainText('Exact filename · 0 files')
+
+  // No trimming, case folding, Unicode normalization or wildcard conversion:
+  // the literal string including leading/trailing spaces and `%_*` is sent.
+  const padded = '  A b%_*  '
+  await page.locator('#search').fill(padded)
+  await page.locator('#search').press('Enter')
+  expect(basenameRequests.at(-1)!.searchParams.get('basename')).toBe(padded)
+  await expect(page.locator('#search')).toHaveValue(padded)
+  expect(new URL(page.url()).searchParams.get('q')).toBe(padded)
+
+  // Invalid basename is displayed honestly as typed 400 with the server message
+  // and no fallback to substring/full-text search.
+  await page.locator('#search').fill('bad/path')
+  await page.locator('#search').press('Enter')
+  const error = page.locator('.basename-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '400')
+  await expect(error).toHaveAttribute('data-error-code', 'bad_request')
+  await expect(error).toContainText('Invalid exact filename (400 bad_request)')
+  await expect(error).toContainText('basename query must not contain path separators')
+  await expect(page.locator('.basename-hit')).toHaveCount(0)
+  expect(fallbackRequests).toEqual([])
+})
+
+test('exact filename mode is capability gated and direct links show unavailable without requests', async ({
+  page,
+}) => {
+  await installMocks(page, { fileBasenameCapability: false })
+  const requests: string[] = []
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/search'
+    ) {
+      requests.push(pathname)
+    }
+  })
+  await openApp(page)
+  const option = page.locator('#search-mode-basename')
+  expect(
+    await option.evaluate((el: HTMLOptionElement) => ({
+      disabled: el.disabled,
+      hidden: el.hidden,
+    })),
+  ).toEqual({ disabled: true, hidden: true })
+
+  await page.goto('./?q=dup.c&mode=basename')
+  await expect(page.locator('.basename-unavailable')).toBeVisible()
+  await expect(page.locator('.basename-unavailable .error')).toContainText(
+    'Exact filename search is unavailable on this server.',
+  )
+  await expect(page.locator('.basename-unavailable-note')).toContainText(
+    'features.file_basename_top_k',
+  )
+  await expect(page.locator('.basename-unavailable-note')).toContainText(
+    'no fallback to full-text or file-path substring search',
+  )
+  await expect(page.locator('.basename-hit')).toHaveCount(0)
+  await expect(page.locator('#search')).toHaveValue('dup.c')
+  await expect(page.locator('#search-mode')).toHaveValue('basename')
+  const url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('dup.c')
+  expect(url.searchParams.get('mode')).toBe('basename')
+  expect(requests).toEqual([])
+})
+
+test('exact filename mode opens with the response pin and restores keyboard/Back/direct URL state', async ({
+  page,
+}) => {
+  const literal = '重复 文件%_名.c'
+  await installMocks(page, {
+    fileBasenameCapability: true,
+    fileBasename: (url) => {
+      const basename = url.searchParams.get('basename') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      return {
+        json: basenameResponse(
+          snapshot,
+          basename,
+          [`a/${basename}`, `b/${basename}`],
+        ),
+      }
+    },
+  })
+  const fileRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/file') fileRequests.push(url)
+  })
+  await page.goto(`./?q=${encodeURIComponent(literal)}&mode=basename`)
+  await expect(page.locator('.basename-hit')).toHaveCount(2)
+  await expect(page.locator('.basename-hit .tx')).toHaveText([
+    `a/${literal}`,
+    `b/${literal}`,
+  ])
+  await expect(page.locator('#search')).toHaveValue(literal)
+  await expect(page.locator('#search-mode')).toHaveValue('basename')
+  const directUrl = new URL(page.url())
+  expect(directUrl.searchParams.get('q')).toBe(literal)
+  expect(directUrl.searchParams.get('mode')).toBe('basename')
+
+  // ArrowDown -> first row, Tab -> second row, Enter -> opens exactly the
+  // focused row with the response pin.
+  await page.locator('#search').focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.basename-hit').nth(0)).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.basename-hit').nth(1)).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#filebar')).toContainText(`b/${literal}`)
+  await expect(page.locator('#editor')).toBeVisible()
+  expect(fileRequests.length).toBeGreaterThan(0)
+  expect(
+    fileRequests.every(
+      (url) =>
+        url.searchParams.get('snapshot_id') === SNAPSHOT &&
+        (url.searchParams.has('path') || url.searchParams.has('start_line')),
+    ),
+  ).toBe(true)
+  expect(
+    fileRequests.some((url) => url.searchParams.get('path') === `b/${literal}`),
+  ).toBe(true)
+  const openUrl = new URL(page.url())
+  expect(openUrl.searchParams.get('path')).toBe(`b/${literal}`)
+  expect(openUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Back restores the same-pin exact input and rows; a mouse click opens the
+  // first row with the same response pin.
+  await page.goBack()
+  await expect(page.locator('.basename-hit')).toHaveCount(2)
+  await expect(page.locator('#search')).toHaveValue(literal)
+  await expect(page.locator('#search-mode')).toHaveValue('basename')
+  const backUrl = new URL(page.url())
+  expect(backUrl.searchParams.get('q')).toBe(literal)
+  expect(backUrl.searchParams.get('mode')).toBe('basename')
+  await page.locator('.basename-hit').first().click()
+  await expect(page.locator('#filebar')).toContainText(`a/${literal}`)
+  expect(
+    fileRequests.some((url) => url.searchParams.get('path') === `a/${literal}`),
+  ).toBe(true)
+})
+
+test('exact filename mode reports 409 and mismatched response pins without fallback', async ({
+  page,
+}) => {
+  const basenameRequests: URL[] = []
+  const fallbackRequests: string[] = []
+  await installMocks(page, {
+    fileBasenameCapability: true,
+    fileBasename: (url) => {
+      basenameRequests.push(url)
+      const basename = url.searchParams.get('basename') ?? ''
+      if (basename === 'wrong-pin.c') {
+        return {
+          status: 409,
+          json: {
+            error: 'snapshot fixture-snapshot-1 is not the loaded snapshot',
+            code: 'snapshot_mismatch',
+          },
+        }
+      }
+      if (basename === 'late-pin.c') {
+        return {
+          json: {
+            snapshot_id: 'other-snapshot',
+            basename,
+            limit: 20,
+            files: [
+              { path: 'a/late.c', lang: 'c', size: 10, mtime: 1 },
+            ],
+            truncated: false,
+          },
+        }
+      }
+      return { json: basenameResponse(SNAPSHOT, basename, []) }
+    },
+  })
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/files' || pathname === '/api/v1/search') {
+      fallbackRequests.push(request.url())
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'basename')
+  await page.locator('#search').fill('wrong-pin.c')
+  await page.locator('#search').press('Enter')
+  const error = page.locator('.basename-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText('Snapshot mismatch (409 snapshot_mismatch)')
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('.basename-hit')).toHaveCount(0)
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+  await expect(page.locator('#stats button')).toHaveText('Reload')
+  expect(basenameRequests).toHaveLength(1)
+  expect(basenameRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // A 200 carrying another snapshot pin is a SnapshotError and never commits
+  // rows; the request pin remains the loaded pin, never an auto-retry.
+  await page.locator('#search').fill('late-pin.c')
+  await page.locator('#search').press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(page.locator('.basename-hit')).toHaveCount(0)
+  expect(basenameRequests).toHaveLength(2)
+  expect(
+    basenameRequests.every(
+      (url) => url.searchParams.get('snapshot_id') === SNAPSHOT,
+    ),
+  ).toBe(true)
+  expect(fallbackRequests).toEqual([])
+})
+
+test('exact filename mode drops delayed stale responses across query, mode and file', async ({
+  page,
+}) => {
+  await installMocks(page, { fileBasenameCapability: true })
+  let holdNext = false
+  let releaseHold: () => void = () => {}
+  let markHeld: () => void = () => {}
+  let held: Promise<void> = Promise.resolve()
+  const basenameRequests: string[] = []
+  const armHold = () => {
+    holdNext = true
+    held = new Promise<void>((resolve) => {
+      releaseHold = resolve
+    })
+    return new Promise<void>((resolve) => {
+      markHeld = resolve
+    })
+  }
+  await page.route('**/api/v1/files/basename**', async (route) => {
+    const url = new URL(route.request().url())
+    const basename = url.searchParams.get('basename') ?? ''
+    const snapshot = url.searchParams.get('snapshot_id') ?? SNAPSHOT
+    basenameRequests.push(basename)
+    if (holdNext) {
+      holdNext = false
+      const gate = held
+      markHeld()
+      await gate
+      await route.fulfill({
+        json: basenameResponse(snapshot, basename, ['stale/old.c']),
+      })
+      return
+    }
+    await route.fulfill({
+      json: basenameResponse(snapshot, basename, [`rendered/${basename}`]),
+    })
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'basename')
+
+  // 1) Late old query response cannot overwrite the newer exact query.
+  let started = armHold()
+  await page.locator('#search').fill('slow-query.c')
+  await page.locator('#search').press('Enter')
+  await started
+  await page.locator('#search').fill('fast-query.c')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.basename-hit .tx')).toHaveText(
+    'rendered/fast-query.c',
+  )
+  releaseHold()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.basename-hit .tx')).toHaveText(
+    'rendered/fast-query.c',
+  )
+  expect(new URL(page.url()).searchParams.get('q')).toBe('fast-query.c')
+
+  // 2) Late exact response cannot overwrite a mode switch to File path.
+  started = armHold()
+  await page.locator('#search').fill('slow-mode.c')
+  await page.locator('#search').press('Enter')
+  await started
+  await page.selectOption('#search-mode', 'file')
+  await page.locator('#search').fill('kern')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.file-hit')).toContainText('systemcalls.c')
+  releaseHold()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.file-hit')).toContainText('systemcalls.c')
+  await expect(page.locator('.basename-hit')).toHaveCount(0)
+  const modeUrl = new URL(page.url())
+  expect(modeUrl.searchParams.get('mode')).toBe('file')
+  expect(modeUrl.searchParams.get('q')).toBe('kern')
+
+  // 3) Late exact response cannot overwrite opening a file from the tree.
+  await page.selectOption('#search-mode', 'basename')
+  await page.locator('#search').fill('warm.c')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.basename-hit .tx')).toHaveText('rendered/warm.c')
+  started = armHold()
+  await page.locator('#search').fill('slow-file.c')
+  await page.locator('#search').press('Enter')
+  await started
+  await page.locator('.tree-file', { hasText: 'README.md' }).click()
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(page.locator('#editor')).toBeVisible()
+  releaseHold()
+  await page.waitForTimeout(100)
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#results')).toBeHidden()
+  expect(new URL(page.url()).searchParams.get('path')).toBe('README.md')
+  expect(basenameRequests).toEqual([
+    'slow-query.c',
+    'fast-query.c',
+    'slow-mode.c',
+    'kern',
+    'warm.c',
+    'slow-file.c',
+  ])
+})
+
+test('exact filename mode leaves default full-text and File path substring pagination unchanged', async ({
+  page,
+}) => {
+  await installMocks(page, { fileBasenameCapability: true })
+  const searchRequests: URL[] = []
+  const fileRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/search') searchRequests.push(url)
+  })
+  await page.route(/\/api\/v1\/files\?/, async (route) => {
+    const url = new URL(route.request().url())
+    fileRequests.push(url)
+    const offset = Number(url.searchParams.get('offset') ?? '0')
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        files: [
+          {
+            path: `src/match_${offset}.c`,
+            lang: 'c',
+            size: 10,
+            mtime: 1,
+          },
+        ],
+        next_offset: offset === 0 ? 100 : null,
+        complete: offset !== 0,
+      },
+    })
+  })
+  await openApp(page)
+  await page.locator('#search').fill('panic')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit').first()).toContainText('panic')
+  expect(searchRequests.at(-1)!.searchParams.get('q')).toBe('panic')
+  expect(searchRequests.at(-1)!.searchParams.get('limit')).toBe('100')
+  expect(searchRequests.at(-1)!.searchParams.get('offset')).toBe('0')
+  expect(searchRequests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.selectOption('#search-mode', 'file')
+  await page.locator('#search').fill('match')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.file-hit .tx')).toHaveText('src/match_0.c')
+  await expect(page.locator('.search-more')).toBeVisible()
+  expect(fileRequests.at(-1)!.searchParams.get('path')).toBe('match')
+  expect(fileRequests.at(-1)!.searchParams.get('limit')).toBe('100')
+  expect(fileRequests.at(-1)!.searchParams.get('offset')).toBe('0')
+  expect(fileRequests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await page.locator('.search-more').click()
+  await expect(page.locator('.file-hit .tx')).toHaveText([
+    'src/match_0.c',
+    'src/match_100.c',
+  ])
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  expect(fileRequests.at(-1)!.searchParams.get('offset')).toBe('100')
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('file')
 })

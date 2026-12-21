@@ -7,6 +7,7 @@ export default defineConfig({
     '**/file-history-pages-real.e2e.ts',
     '**/file-blame-real.e2e.ts',
     '**/file-diff-real.e2e.ts',
+    '**/file-basename-real.e2e.ts',
   ],
   timeout: 120_000,
   expect: { timeout: 15_000 },

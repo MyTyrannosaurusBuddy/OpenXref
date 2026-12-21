@@ -64,6 +64,14 @@ interface FileSearchResponse {
   next_offset: number | null
   complete: boolean
 }
+/** One #87 exact-basename Top-K response; no total, cursor or work fields. */
+interface FileBasenameResponse {
+  snapshot_id: string
+  basename: string
+  limit: number
+  files: FileHit[]
+  truncated: boolean
+}
 interface FileResponse {
   snapshot_id: string
   path: string
@@ -331,6 +339,7 @@ interface CapabilitiesResponse {
     file_history_pages?: boolean
     file_blame?: boolean
     file_diff?: boolean
+    file_basename_top_k?: boolean
   }
   file_diff_pair?: {
     old_snapshot_id?: unknown
@@ -406,6 +415,9 @@ class ApiError extends Error {
 interface ApiOptions {
   /** Stats is the bootstrap call; every other snapshot API must be pinned. */
   requireSnapshot?: boolean
+  /** Explicit pin captured by a caller (e.g. an exact-basename response pin
+   * used when opening a result) instead of reading the current global pin. */
+  expectedSnapshot?: string
   path?: string
   /** Expected clamped window for /file and /spans responses. */
   window?: { start: number; end: number }
@@ -415,7 +427,7 @@ async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
   const pinned = options.requireSnapshot !== false
   // Capture the identity BEFORE the request; never compare a late response to
   // a newer global snapshot that was selected after this request started.
-  const expected = pinned ? snapshotId : null
+  const expected = pinned ? (options.expectedSnapshot ?? snapshotId) : null
   if (pinned && !expected) {
     throw new SnapshotError('snapshot not initialized')
   }
@@ -556,7 +568,10 @@ interface UrlState {
 }
 
 function normalizeSearchMode(value: string | null | undefined): SearchMode {
-  return value === 'defs' || value === 'symbol' || value === 'file'
+  return value === 'defs' ||
+    value === 'symbol' ||
+    value === 'file' ||
+    value === 'basename'
     ? value
     : 'full'
 }
@@ -632,10 +647,15 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-function fileUrlState(path: string, line1: number, char1?: number): UrlState {
+function fileUrlState(
+  path: string,
+  line1: number,
+  char1?: number,
+  pin: string = snapshotId,
+): UrlState {
   const state: UrlState = { path, line: line1 }
   if (char1 !== undefined) state.char = char1
-  if (snapshotId) state.snapshot = snapshotId
+  if (pin) state.snapshot = pin
   return state
 }
 
@@ -674,6 +694,9 @@ function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
 
 const searchInput = document.getElementById('search') as HTMLInputElement
 const searchModeEl = document.getElementById('search-mode') as HTMLSelectElement
+const searchModeBasenameEl = document.getElementById(
+  'search-mode-basename',
+) as HTMLOptionElement | null
 let searchMode: SearchMode = 'full'
 const statsEl = document.getElementById('stats') as HTMLDivElement
 const treeEl = document.getElementById('tree') as HTMLElement
@@ -808,6 +831,8 @@ let fileHistoryPanel: {
 } | null = null
 let fileHistoryCapability: boolean | null = null
 let fileHistoryPagesCapability: boolean | null = null
+/** Exact filename search is opt-in via capabilities `features.file_basename_top_k`. */
+let fileBasenameCapability = false
 /** Independent ownership for the stateful #84 paged history session. It is
  * deliberately separate from fileHistoryToken: closing and reopening the
  * same path gets a fresh identity and can never reuse/continue an old
@@ -916,16 +941,20 @@ async function loadDirectoryPaginationCapability() {
   directoryCapabilityError = null
   fileHistoryCapability = null
   fileHistoryPagesCapability = null
+  fileBasenameCapability = false
   fileBlameCapability = null
   fileDiffCapability = null
   fileDiffPair = null
+  syncExactFilenameModeOption()
   try {
     const caps = await api<CapabilitiesResponse>('/api/v1/capabilities')
     fileHistoryCapability = caps.features?.file_history === true
     fileHistoryPagesCapability = caps.features?.file_history_pages === true
+    fileBasenameCapability = caps.features?.file_basename_top_k === true
     fileBlameCapability = caps.features?.file_blame === true
     fileDiffCapability = caps.features?.file_diff === true
     fileDiffPair = parseFileDiffPair(caps)
+    syncExactFilenameModeOption()
     if (caps.features?.tree_direct_children_pagination === true) {
       directoryPaginationMode = 'paged'
       const max = caps.limits?.tree_page_size_max
@@ -941,20 +970,33 @@ async function loadDirectoryPaginationCapability() {
     if (e instanceof ApiError && e.status === 404) {
       fileHistoryCapability = false
       fileHistoryPagesCapability = false
+      fileBasenameCapability = false
       fileBlameCapability = false
       fileDiffCapability = false
       fileDiffPair = null
       directoryPaginationMode = 'legacy'
+      syncExactFilenameModeOption()
       return
     }
     // Transient failure (5xx/network/parse): never silently downgrade to the
     // unbounded legacy directory request; expose an explicit retryable error.
     fileHistoryPagesCapability = false
+    fileBasenameCapability = false
     fileDiffCapability = false
     fileDiffPair = null
     directoryPaginationMode = 'error'
     directoryCapabilityError = String(e)
+    syncExactFilenameModeOption()
   }
+}
+
+/** Only expose the Exact filename mode option when the server advertises
+ * `features.file_basename_top_k === true`; direct mode=basename links are
+ * still recognized and show an explicit unavailable state without requests. */
+function syncExactFilenameModeOption() {
+  if (!searchModeBasenameEl) return
+  searchModeBasenameEl.disabled = !fileBasenameCapability
+  searchModeBasenameEl.hidden = !fileBasenameCapability
 }
 /** Absolute source line (0-based) of the first line in the editor. */
 let currentStartLine = 0
@@ -1186,18 +1228,80 @@ function show(which: 'welcome' | 'results' | 'editor') {
 // Search
 // ---------------------------------------------------------------------------
 
+type SearchMode = 'full' | 'defs' | 'symbol' | 'file' | 'basename'
+
+/** Exact filename mode keeps the query literally (including leading/trailing
+ * spaces, case, composed/decomposed Unicode and `%`, `_`, `*`); other modes
+ * keep their existing trim behavior. */
+function searchQueryForMode(raw: string, mode: SearchMode): string {
+  return mode === 'basename' ? raw : raw.trim()
+}
+
+function showExactFilenameUnavailable() {
+  currentPath = null
+  clearXref()
+  clearSpanDecorations()
+  show('results')
+  resultsEl.replaceChildren()
+  const box = el('div', 'basename-unavailable')
+  box.setAttribute('role', 'alert')
+  box.appendChild(
+    el('div', 'error', 'Exact filename search is unavailable on this server.'),
+  )
+  box.appendChild(
+    el(
+      'div',
+      'basename-unavailable-note',
+      'The server does not advertise features.file_basename_top_k; no fallback to full-text or file-path substring search was performed.',
+    ),
+  )
+  resultsEl.appendChild(box)
+}
+
+function renderExactFilenameError(error: unknown, pin: string) {
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const message = error instanceof Error ? error.message : String(error)
+  const box = el('div', 'basename-error error')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  if (status === 400) {
+    box.textContent = `Invalid exact filename (400 ${code}): ${message}`
+  } else if (status === 409) {
+    box.textContent =
+      `Snapshot mismatch (409 ${code}): ${message}. ` +
+      `No fallback to the current snapshot was performed (requested pin ${pin}).`
+  } else {
+    box.textContent = `Exact filename search failed (${status || 'network'} ${code}): ${message}`
+  }
+  resultsEl.replaceChildren(box)
+}
+
 async function runSearch(
   q: string,
   record = true,
   mode: SearchMode = searchMode,
   opts: { restoreSearchFocus?: boolean } = {},
 ) {
-  const query = q.trim()
+  mode = normalizeSearchMode(mode)
+  const query = searchQueryForMode(q, mode)
   if (!query) return
   if (!snapshotId) {
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return
   }
+  const requestPin = snapshotId
+  const requestId = ++searchRequestSeq
   restoreNormalStats()
   searchMode = mode
   searchModeEl.value = mode
@@ -1218,14 +1322,29 @@ async function runSearch(
   clearXref()
   clearSpanDecorations()
   show('results')
+  if (mode === 'basename' && !fileBasenameCapability) {
+    showExactFilenameUnavailable()
+    return
+  }
   resultsEl.replaceChildren(el('div', 'loading', 'Searching…'))
+  const isStale = () =>
+    epoch !== viewEpoch ||
+    requestId !== searchRequestSeq ||
+    searchMode !== mode ||
+    searchQuery !== query ||
+    snapshotId !== requestPin
   try {
-    const res = await fetchSearchPage(mode, query, 0)
-    if (epoch !== viewEpoch) return
+    const res = await fetchSearchPage(mode, query, 0, requestPin)
+    if (isStale()) return
     renderSearchPage(mode, res, false)
     if (opts.restoreSearchFocus) restoreSearchFocus(epoch)
   } catch (e) {
-    if (epoch !== viewEpoch) return
+    if (isStale()) return
+    if (mode === 'basename') {
+      renderExactFilenameError(e, requestPin)
+      if (isSnapshotError(e)) showSnapshotError(e)
+      return
+    }
     if (isSnapshotError(e)) {
       showSnapshotError(e)
       return
@@ -1234,15 +1353,16 @@ async function runSearch(
   }
 }
 
-type SearchMode = 'full' | 'defs' | 'symbol' | 'file'
 type SearchPage =
   | { kind: 'full'; res: SearchResponse }
   | { kind: 'symbols'; res: SymbolSearchResponse }
   | { kind: 'files'; res: FileSearchResponse }
+  | { kind: 'basename'; res: FileBasenameResponse }
 
 let searchQuery = ''
 let searchOffset = 0
 let searchShown = 0
+let searchRequestSeq = 0
 let resultFocusIndex = 0
 
 function restoreSearchFocus(epoch: number) {
@@ -1300,23 +1420,37 @@ async function fetchSearchPage(
   mode: SearchMode,
   query: string,
   offset: number,
+  requestPin: string = snapshotId,
 ): Promise<SearchPage> {
-  const pin = snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''
+  if (mode === 'basename') {
+    if (!requestPin) throw new SnapshotError('snapshot not initialized')
+    // Exactly the two #87 whitelist parameters: no limit/offset/path/prefix/
+    // cursor/budget fields; basename is encoded exactly once via qs().
+    const res = await api<FileBasenameResponse>(
+      `/api/v1/files/basename?snapshot_id=${qs(requestPin)}&basename=${qs(query)}`,
+      { expectedSnapshot: requestPin },
+    )
+    return { kind: 'basename', res }
+  }
+  const pin = requestPin ? `&snapshot_id=${qs(requestPin)}` : ''
   if (mode === 'defs' || mode === 'symbol') {
     const role = mode === 'defs' ? '&role=definition' : ''
     const res = await api<SymbolSearchResponse>(
       `/api/v1/symbols?name=${qs(query)}&limit=100&offset=${offset}${role}${pin}`,
+      { expectedSnapshot: requestPin },
     )
     return { kind: 'symbols', res }
   }
   if (mode === 'file') {
     const res = await api<FileSearchResponse>(
       `/api/v1/files?path=${qs(query)}&limit=100&offset=${offset}${pin}`,
+      { expectedSnapshot: requestPin },
     )
     return { kind: 'files', res }
   }
   const res = await api<SearchResponse>(
     `/api/v1/search?q=${qs(query)}&limit=100&offset=${offset}${pin}`,
+    { expectedSnapshot: requestPin },
   )
   return { kind: 'full', res }
 }
@@ -1332,6 +1466,9 @@ async function loadMoreSearch() {
   const query = searchQuery
   const mode = searchMode
   const offset = searchOffset
+  const requestPin = snapshotId
+  // Exact filename responses have no pagination/Load more.
+  if (mode === 'basename') return
   if (
     searchPending &&
     searchPending.query === query &&
@@ -1349,18 +1486,19 @@ async function loadMoreSearch() {
     button.textContent = 'Loading…'
   }
   try {
-    const res = await fetchSearchPage(mode, query, offset)
+    const res = await fetchSearchPage(mode, query, offset, requestPin)
     if (
       epoch !== viewEpoch ||
       searchQuery !== query ||
       searchMode !== mode ||
-      searchOffset !== offset
+      searchOffset !== offset ||
+      snapshotId !== requestPin
     ) {
       return
     }
     renderSearchPage(mode, res, true)
   } catch (e) {
-    if (epoch !== viewEpoch) return
+    if (epoch !== viewEpoch || snapshotId !== requestPin) return
     if (isSnapshotError(e)) {
       showSnapshotError(e)
       return
@@ -1376,8 +1514,9 @@ async function loadMoreSearch() {
 }
 
 function doSearch() {
-  const q = searchInput.value.trim()
-  if (q) void runSearch(q, true, normalizeSearchMode(searchModeEl.value))
+  const mode = normalizeSearchMode(searchModeEl.value)
+  const q = searchQueryForMode(searchInput.value, mode)
+  if (q) void runSearch(q, true, mode)
 }
 
 function searchMeta(text: string, append: boolean) {
@@ -1431,7 +1570,9 @@ function highlightRange(
   return fragment
 }
 
-function searchPageCursor(page: SearchPage): { next: number | null; complete: boolean } {
+function searchPageCursor(
+  page: Exclude<SearchPage, { kind: 'basename' }>,
+): { next: number | null; complete: boolean } {
   if (page.kind === 'full') {
     return { next: page.res.next_offset, complete: page.res.complete }
   }
@@ -1439,6 +1580,14 @@ function searchPageCursor(page: SearchPage): { next: number | null; complete: bo
 }
 
 function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
+  if (page.kind === 'basename') {
+    if (!append) {
+      resultFocusIndex = 0
+      resultsEl.replaceChildren()
+    }
+    renderBasenameResults(page.res)
+    return
+  }
   const cursor = searchPageCursor(page)
   const offset = append ? searchOffset : 0
   if (
@@ -1654,6 +1803,48 @@ function renderFileResults(res: FileSearchResponse, append: boolean) {
     resultsEl.appendChild(el('div', 'loading', 'No files.'))
   }
   finishSearchPage(res.next_offset, append)
+}
+
+function renderBasenameResults(res: FileBasenameResponse) {
+  searchShown = res.files.length
+  // No next_offset/complete/Load more exists for #87. Order is exactly the
+  // API's full-path byte order; rows show complete paths to disambiguate
+  // duplicate basenames.
+  searchMeta(
+    `Exact filename · ${res.files.length} files` +
+      `${res.truncated ? ` · truncated at ${res.limit}` : ''} · ${res.snapshot_id}`,
+    false,
+  )
+  for (const file of res.files) {
+    const row = el('button', 'hit file-hit basename-hit')
+    row.append(
+      el('span', 'ln', file.lang ?? 'file'),
+      el('span', 'tx', file.path),
+    )
+    registerResultRow(row, `Open file ${file.path}`, (intent) =>
+      openFile(file.path, undefined, undefined, {
+        focusOnCommitted: intent,
+        // Open with the pin from this exact response, never a fallback to
+        // CURRENT or whatever pin may be current later.
+        snapshot: res.snapshot_id,
+      }),
+    )
+    resultsEl.appendChild(row)
+  }
+  if (res.truncated) {
+    const notice = el(
+      'div',
+      'basename-truncated',
+      `Truncated: showing the first ${res.limit} exact matches. More files share this exact filename; this mode has no Load more or pagination.`,
+    )
+    notice.setAttribute('role', 'status')
+    resultsEl.appendChild(notice)
+  }
+  if (res.files.length === 0) {
+    resultsEl.appendChild(
+      el('div', 'loading', 'No files with this exact filename.'),
+    )
+  }
 }
 
 function formatBytes(size: number | null | undefined): string {
@@ -1987,12 +2178,13 @@ function appendFilebarNote(note: string) {
   if (meta) meta.textContent = `${meta.textContent} · ${note}`
 }
 
-async function loadOutline(path: string, epoch: number) {
+async function loadOutline(path: string, epoch: number, pin: string = snapshotId) {
   outlineListEl.replaceChildren(el('div', 'loading', 'Loading outline…'))
   try {
     const res = await api<{ snapshot_id: string; symbols: FileSymbol[]; truncated: boolean }>(
-      `/api/v1/file/symbols?path=${qs(path)}&limit=2000&include_variables=false&include_fields=false`,
-      { path },
+      `/api/v1/file/symbols?path=${qs(path)}&limit=2000&include_variables=false&include_fields=false` +
+        (pin ? `&snapshot_id=${qs(pin)}` : ''),
+      { path, expectedSnapshot: pin },
     )
     if (epoch !== viewEpoch || currentPath !== path) return
     // Defensive: an older server may still return variables or fields.
@@ -2227,12 +2419,13 @@ async function loadSpans(
   start: number,
   end: number,
   epoch: number,
+  pin: string = snapshotId,
 ) {
   try {
     const res = await api<XrefSpansResponse>(
       `/api/v1/xref/spans?path=${qs(path)}&start_line=${start}&end_line=${end}` +
-        (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
-      { path, window: { start, end } },
+        (pin ? `&snapshot_id=${qs(pin)}` : ''),
+      { path, window: { start, end }, expectedSnapshot: pin },
     )
     if (epoch !== viewEpoch || currentPath !== path) return
     const spansTruncated = res.spans_truncated === true
@@ -2328,6 +2521,9 @@ interface OpenFileOptions {
   /** Explicit keyboard result-row intent that may hand focus to the editor
    * only when this open wins and commits successfully. */
   focusOnCommitted?: KeyboardOpenIntent | null
+  /** Pin captured from the result response (exact filename mode). When
+   * omitted, the existing loaded-snapshot pin is used. */
+  snapshot?: string
 }
 
 /**
@@ -2340,7 +2536,8 @@ async function openFile(
   targetChar?: number,
   opts: OpenFileOptions = {},
 ): Promise<OpenFileResult> {
-  if (!snapshotId) {
+  const requestedPin = opts.snapshot ?? snapshotId
+  if (!requestedPin) {
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return { status: 'failed' }
   }
@@ -2357,8 +2554,12 @@ async function openFile(
     const fetchFile = async (start: number, end: number) => {
       const res = await api<FileResponse>(
         `/api/v1/file?path=${qs(path)}&start_line=${start}&end_line=${end}` +
-          (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
-        { path, window: { start, end } },
+          `&snapshot_id=${qs(requestedPin)}`,
+        {
+          path,
+          window: { start, end },
+          expectedSnapshot: requestedPin,
+        },
       )
       if (res.lines.length !== res.end_line - res.start_line) {
         throw new SnapshotError('file response line count does not match its window')
@@ -2413,7 +2614,7 @@ async function openFile(
     gutterOffset = res.start_line
     show('editor')
     renderFilebar(path, res.start_line, res.end_line, res.total_lines)
-    void loadOutline(path, epoch)
+    void loadOutline(path, epoch, requestedPin)
     view.dispatch({
       changes: {
         from: 0,
@@ -2429,6 +2630,7 @@ async function openFile(
       path,
       (targetLine !== undefined ? targetLine : 0) + 1,
       urlChar !== undefined ? urlChar + 1 : undefined,
+      requestedPin,
     )
     if (opts.recordHistory !== false) {
       recordState(state, 'push')
@@ -2444,7 +2646,7 @@ async function openFile(
       }
     }
     if (shouldFocusEditor) view.focus()
-    void loadSpans(path, res.start_line, res.end_line, epoch)
+    void loadSpans(path, res.start_line, res.end_line, epoch, requestedPin)
     return { status: 'committed', fileEpoch: epoch, detailEpoch: detail }
   } catch (e) {
     if (epoch !== viewEpoch) return { status: 'superseded' }
@@ -4673,7 +4875,8 @@ async function applyUrlState(
   // user's new search/file while a slow restore is still pending.
   ++viewEpoch
   ++detailEpoch
-  const q = state.q?.trim() ?? ''
+  const mode = normalizeSearchMode(state.mode)
+  const q = searchQueryForMode(state.q ?? '', mode)
   searchInput.value = q
   // History restoration must obey the same no-fallback contract as initial
   // bootstrap: a pinned URL that does not match the loaded snapshot never
@@ -4690,7 +4893,7 @@ async function applyUrlState(
   } else if (state.dir !== undefined) {
     await showDirectory(state.dir, false)
   } else if (q) {
-    await runSearch(q, false, normalizeSearchMode(state.mode), {
+    await runSearch(q, false, mode, {
       restoreSearchFocus: opts.restoreSearchFocus === true,
     })
   } else {
@@ -4794,9 +4997,10 @@ resultsEl.addEventListener('keydown', (event) => {
 })
 
 searchModeEl.addEventListener('change', () => {
-  const q = searchInput.value.trim()
+  const mode = normalizeSearchMode(searchModeEl.value)
+  const q = searchQueryForMode(searchInput.value, mode)
   if (!q) return
-  void runSearch(q, true, normalizeSearchMode(searchModeEl.value))
+  void runSearch(q, true, mode)
 })
 
 async function bootstrap() {
