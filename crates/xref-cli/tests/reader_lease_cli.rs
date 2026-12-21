@@ -241,6 +241,18 @@ fn two_process_reader_lease_protects_old_generation_and_survives_b_publish() {
     let plan = gc_plan(binary, index.path());
     assert_eq!(plan["current_generation"], gen_b.as_str());
     assert_eq!(plan["active_reader_information"]["available"], true);
+    assert_eq!(
+        plan["active_reader_information"]["coverage_complete"],
+        false
+    );
+    assert_eq!(
+        plan["active_reader_information"]["unregistered_readers_possible"],
+        true
+    );
+    assert!(plan["blocked_reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("reader_registry_coverage_incomplete")));
     assert_eq!(plan["active_reader_information"]["active_readers"], 2);
     let readers = plan["active_reader_information"]["readers"]
         .as_array()
@@ -281,13 +293,17 @@ fn two_process_reader_lease_protects_old_generation_and_survives_b_publish() {
     drop(orphan_lease);
     let plan = gc_plan(binary, index.path());
     assert_eq!(plan["active_reader_information"]["active_readers"], 1);
-    let orphans: Vec<&str> = plan["orphan_candidates"]
-        .as_array()
-        .unwrap()
+    let orphan_entries = plan["orphan_candidates"].as_array().unwrap();
+    let orphans: Vec<&str> = orphan_entries
         .iter()
         .map(|entry| entry["generation"].as_str().unwrap())
         .collect();
     assert_eq!(orphans, vec![orphan.as_str()]);
+    assert_eq!(orphan_entries[0]["reclaimable"], false);
+    assert_eq!(
+        orphan_entries[0]["reason"],
+        "not_observed_in_reader_registry; coverage incomplete, unregistered readers may still hold this generation"
+    );
 
     // Abnormal process exit (kill without Drop): the stale lease file remains
     // but its OS lock is released, so diagnostics ignores it and never marks

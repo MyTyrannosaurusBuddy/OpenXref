@@ -162,10 +162,16 @@ pub struct ActiveReaderLease {
 }
 
 const READER_LEASE_UNAVAILABLE_REASON: &str = "local reader lease registry is absent or unavailable; an explicit retained reader may be serving without a lease (for example on a read-only index), so active reader information cannot be proven";
+const READER_REGISTRY_COVERAGE_NOTE: &str = "local reader lease registry is advisory and observed only; explicit retained readers whose lease could not be created (for example on a read-only index) are not registered, so coverage is incomplete and active_readers is an observed lower bound";
+const ORPHAN_UNOBSERVED_REASON: &str = "not_observed_in_reader_registry; coverage incomplete, unregistered readers may still hold this generation";
 
 #[derive(Debug, Default)]
 struct ReaderLeaseScan {
     registry_available: bool,
+    /// Advisory local leases can never prove that every retained reader is
+    /// registered (a reader may have degraded to unleased serving), so
+    /// coverage stays explicitly incomplete in this slice.
+    coverage_complete: bool,
     active: Vec<ActiveReaderLease>,
     stale_ignored: usize,
 }
@@ -288,6 +294,7 @@ fn scan_reader_leases(index_dir: &Path) -> Result<ReaderLeaseScan> {
     });
     Ok(ReaderLeaseScan {
         registry_available: true,
+        coverage_complete: false,
         active,
         stale_ignored,
     })
@@ -898,7 +905,14 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
         .collect();
 
     // Orphan generations' own outgoing cross-generation references are
-    // reported even though they do not enter the protected closure.
+    // reported even though they do not enter the protected closure. When
+    // reader coverage is not complete, describe only what was observed and
+    // never assert that the generation is unreachable or reclaimable.
+    let orphan_reason = if lease_scan.registry_available && lease_scan.coverage_complete {
+        "not_reachable_from_current_or_explicit_retained_roots"
+    } else {
+        ORPHAN_UNOBSERVED_REASON
+    };
     let orphan_candidates: Vec<Value> = parsed
         .iter()
         .filter(|(generation, _)| !protected.contains_key(*generation))
@@ -921,7 +935,8 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
                 "generation": generation,
                 "bytes": info.bytes,
                 "diagnostic_only": true,
-                "reason": "not_reachable_from_current_or_explicit_retained_roots",
+                "reclaimable": false,
+                "reason": orphan_reason,
                 "cross_generation_dependencies": cross_generation_dependencies,
             })
         })
@@ -975,10 +990,17 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
         .map(|(_, info)| info.bytes)
         .sum();
 
-    // Derived from the actual report rather than a hard-coded constant.
+    // Derived from the actual report state. `available` means only that the
+    // local lease registry could be scanned; it never proves complete reader
+    // coverage because advisory lease creation may fail and degrade to
+    // unleased serving.
     let active_reader_information = if lease_scan.registry_available {
         json!({
             "available": true,
+            "registry_scan_available": true,
+            "coverage_complete": lease_scan.coverage_complete,
+            "unregistered_readers_possible": true,
+            "coverage_note": READER_REGISTRY_COVERAGE_NOTE,
             "active_readers": lease_scan.active.len(),
             "readers": lease_scan.active.iter().map(|lease| json!({
                 "generation": lease.generation,
@@ -991,6 +1013,10 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
     } else {
         json!({
             "available": false,
+            "registry_scan_available": false,
+            "coverage_complete": lease_scan.coverage_complete,
+            "unregistered_readers_possible": true,
+            "coverage_note": READER_REGISTRY_COVERAGE_NOTE,
             "active_readers": Value::Null,
             "readers": Value::Null,
             "stale_leases_ignored": Value::Null,
@@ -1000,6 +1026,8 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
     let mut blocked_reasons: Vec<&str> = Vec::new();
     if !lease_scan.registry_available {
         blocked_reasons.push("active_reader_information_unavailable");
+    } else if !lease_scan.coverage_complete {
+        blocked_reasons.push("reader_registry_coverage_incomplete");
     }
     if !orphan_dependencies.is_empty() {
         blocked_reasons.push("orphan_cross_generation_dependencies_present");
@@ -1015,7 +1043,7 @@ fn diagnostic_plan_inner<F: FnOnce(&Path), G: FnOnce(&Path)>(
         "safe_to_delete": false,
         "actionable_cleanup_list": false,
         "blocked_reasons": blocked_reasons,
-        "note": "Diagnostic dependency closure and disk estimate only. This command does not create, delete, or modify CURRENT, files, catalogs, or generations; it opens the builder lock read-only and never rolls back journals. Active local reader leases protect their generation and dependencies when the lease registry is available; an absent registry is reported as active_reader_information_unavailable rather than proven zero readers. Orphan candidates and stale lease files remain diagnostic only and are not an actionable cleanup list; no deletion is performed.",
+        "note": "Diagnostic dependency closure and disk estimate only. This command does not create, delete, or modify CURRENT, files, catalogs, or generations; it opens the builder lock read-only and never rolls back journals. Active local reader leases protect their generation and dependencies when the lease registry is available; an absent registry is reported as active_reader_information_unavailable and an existing registry only proves registry-only coverage (coverage_complete=false, unregistered readers may still exist), so orphan candidates are never described as confirmed reclaimable or actionable and no deletion is performed.",
         "current_generation": current,
         "retained_roots": requested_roots.into_iter().collect::<Vec<_>>(),
         "protected_generations": protected_generations,

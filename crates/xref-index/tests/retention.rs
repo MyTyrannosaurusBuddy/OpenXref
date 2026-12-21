@@ -146,6 +146,18 @@ fn diagnostic_plan_protects_shared_dependencies_and_never_modifies_files() {
     // No lease registry exists: diagnostics must not claim proven zero active
     // readers, because an explicit retained reader may serve unleased.
     assert_eq!(plan["active_reader_information"]["available"], false);
+    assert_eq!(
+        plan["active_reader_information"]["registry_scan_available"],
+        false
+    );
+    assert_eq!(
+        plan["active_reader_information"]["coverage_complete"],
+        false
+    );
+    assert_eq!(
+        plan["active_reader_information"]["unregistered_readers_possible"],
+        true
+    );
     assert!(plan["active_reader_information"]["active_readers"].is_null());
     assert!(plan["active_reader_information"]["readers"].is_null());
     assert!(plan["active_reader_information"]["stale_leases_ignored"].is_null());
@@ -283,6 +295,22 @@ fn reader_leases_protect_orphans_for_multiple_readers_and_ignore_stale_files() {
 
     let plan = diagnostic_plan(idx.path(), &[]).unwrap();
     assert_eq!(plan["active_reader_information"]["available"], true);
+    assert_eq!(
+        plan["active_reader_information"]["registry_scan_available"],
+        true
+    );
+    assert_eq!(
+        plan["active_reader_information"]["coverage_complete"],
+        false
+    );
+    assert_eq!(
+        plan["active_reader_information"]["unregistered_readers_possible"],
+        true
+    );
+    assert_eq!(
+        plan["blocked_reasons"],
+        serde_json::json!(["reader_registry_coverage_incomplete"])
+    );
     assert_eq!(plan["active_reader_information"]["active_readers"], 3);
     let readers = plan["active_reader_information"]["readers"]
         .as_array()
@@ -372,6 +400,15 @@ fn reader_leases_protect_orphans_for_multiple_readers_and_ignore_stale_files() {
     let orphans = plan["orphan_candidates"].as_array().unwrap();
     assert_eq!(orphans.len(), 1);
     assert_eq!(orphans[0]["generation"], orphan.as_str());
+    assert_eq!(orphans[0]["reclaimable"], false);
+    assert_eq!(
+        orphans[0]["reason"],
+        "not_observed_in_reader_registry; coverage incomplete, unregistered readers may still hold this generation"
+    );
+    assert!(plan["blocked_reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("reader_registry_coverage_incomplete")));
     assert_eq!(tree_snapshot(idx.path()), with_stale_before);
     assert_eq!(
         fs::read(idx.path().join("CURRENT")).unwrap(),
@@ -381,6 +418,83 @@ fn reader_leases_protect_orphans_for_multiple_readers_and_ignore_stale_files() {
     fs::remove_file(&stale_path).unwrap();
     fs::remove_dir(&stale_gen_dir).unwrap();
     fs::remove_dir(&lease_dir).unwrap();
+}
+
+#[test]
+fn registry_present_with_degraded_reader_stays_observation_only() {
+    let (_root, idx, gen_a, _gen_b, orphan) = fixture();
+    let current_before = fs::read(idx.path().join("CURRENT")).unwrap();
+
+    // A retained reader that cannot create its lease (blocked registry path)
+    // degrades to serving unleased. Then the registry becomes available and
+    // another reader registers normally while the degraded reader stays up.
+    let blocker = idx.path().join(".reader-leases");
+    fs::write(&blocker, b"lease registry unavailable").unwrap();
+    let degraded_reader = SearcherPool::open_generation(idx.path(), &orphan, 1).unwrap();
+    assert_eq!(degraded_reader.snapshot_id(), orphan);
+    let held = degraded_reader.acquire().expect("pooled searcher");
+    assert!(String::from_utf8_lossy(&held.read_file("a.c").unwrap()).contains("return 1"));
+    fs::remove_file(&blocker).unwrap();
+    let active = ReaderLease::acquire(idx.path(), &gen_a).unwrap();
+    assert!(active.path().is_file());
+
+    let plan = diagnostic_plan(idx.path(), &[]).unwrap();
+    assert!(String::from_utf8_lossy(&held.read_file("a.c").unwrap()).contains("return 1"));
+    assert_eq!(plan["active_reader_information"]["available"], true);
+    assert_eq!(
+        plan["active_reader_information"]["registry_scan_available"],
+        true
+    );
+    assert_eq!(
+        plan["active_reader_information"]["coverage_complete"],
+        false
+    );
+    assert_eq!(
+        plan["active_reader_information"]["unregistered_readers_possible"],
+        true
+    );
+    assert!(plan["active_reader_information"]["coverage_note"]
+        .as_str()
+        .unwrap()
+        .contains("incomplete"));
+    // Observed registry reader is still listed/protected.
+    assert_eq!(plan["active_reader_information"]["active_readers"], 1);
+    assert_eq!(
+        plan["active_reader_information"]["readers"][0]["generation"],
+        gen_a.as_str()
+    );
+    // Registry exists but coverage is not complete: distinct blocked reason,
+    // not the missing-registry reason.
+    let blocked = plan["blocked_reasons"].as_array().unwrap();
+    assert!(blocked.contains(&serde_json::json!("reader_registry_coverage_incomplete")));
+    assert!(!blocked.contains(&serde_json::json!("active_reader_information_unavailable")));
+    // The degraded reader's generation is still listed as a diagnostic orphan
+    // candidate, but only as an observation with explicit non-reclaimable
+    // wording; it is never asserted unreachable or actionable.
+    let orphans = plan["orphan_candidates"].as_array().unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0]["generation"], orphan.as_str());
+    assert_eq!(orphans[0]["diagnostic_only"], true);
+    assert_eq!(orphans[0]["reclaimable"], false);
+    assert_eq!(
+        orphans[0]["reason"],
+        "not_observed_in_reader_registry; coverage incomplete, unregistered readers may still hold this generation"
+    );
+    assert_eq!(plan["safe_to_delete"], false);
+    assert_eq!(plan["actionable_cleanup_list"], false);
+    assert_eq!(
+        fs::read(idx.path().join("CURRENT")).unwrap(),
+        current_before
+    );
+
+    drop(held);
+    drop(degraded_reader);
+    drop(active);
+    assert!(!idx.path().join(".reader-leases").exists());
+    assert_eq!(
+        fs::read(idx.path().join("CURRENT")).unwrap(),
+        current_before
+    );
 }
 
 #[test]

@@ -533,14 +533,14 @@ fn main() -> Result<()> {
                     })
                     .unwrap_or_default();
                 println!(
-                    "active_reader_information: available (active={}, stale_ignored={}, readers=[{}])",
+                    "active_reader_information: available (registry_scan=available, coverage=incomplete, unregistered_readers_possible=true, active={}, stale_ignored={}, readers=[{}])",
                     info["active_readers"].as_u64().unwrap_or(0),
                     info["stale_leases_ignored"].as_u64().unwrap_or(0),
                     readers.join(", ")
                 );
             } else {
                 println!(
-                    "active_reader_information: unavailable ({})",
+                    "active_reader_information: unavailable (coverage=incomplete, unregistered_readers_possible=true, {})",
                     info["reason"].as_str().unwrap_or("missing")
                 );
             }

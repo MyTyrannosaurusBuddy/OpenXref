@@ -11,10 +11,13 @@ reader（`SearcherPool::open_generation` / `xref serve --snapshot <gen>`）会�
 只读服务但不持租约，不阻塞读路径。诊断读取活跃租约并把对应 generation 及其
 依赖闭包加入保护；租约目录不存在时如实报告
 `active_reader_information.available=false` 与
-`blocked_reasons=["active_reader_information_unavailable"]`，不声称已证明零
-活跃 reader。正常释放后移除租约，异常退出后 OS 释放文件锁、遗留租约文件被
-视为 stale 而不保护任何代，也不被诊断删除或自动清理。租约仅限本机文件系统
-OS 文件锁，不是分布式锁。
+`blocked_reasons` 中的 `active_reader_information_unavailable`，不声称已证明零
+活跃 reader。**`available` 仅表示本地注册表扫描可用，从不表示活跃读者覆盖
+完整**：advisory 租约可能因索引只读等原因创建失败而降级为无租约服务，因此
+JSON 始终显式给出 `coverage_complete=false`、`unregistered_readers_possible=true`；
+注册表存在时也仅报告观察到的 reader 下界，未注册 reader 仍可能存在。正常释放
+后移除租约，异常退出后 OS 释放文件锁、遗留租约文件被视为 stale 而不保护任何
+代，也不被诊断删除或自动清理。租约仅限本机文件系统 OS 文件锁，不是分布式锁。
 
 ## 用法
 
@@ -57,23 +60,32 @@ xref gc-plan -i /path/to/index            # 人读摘要
    `CURRENT.tmp` 或指纹变化即拒绝（无锁文件时无法阻止未遵守锁协议的写者，属于
    已声明边界）。
 4. 扫描 `.reader-leases/<generation>/*.lease`（只读，**不创建/不删除**）：
-   - 目录不存在：`active_reader_information.available=false`、`reason` 说明
-     无法证明活跃 reader、`blocked_reasons` 加
+   - 目录不存在：`active_reader_information.available=false`（`registry_scan_available=false`）、
+     `reason` 说明无法证明活跃 reader、`blocked_reasons` 加
      `active_reader_information_unavailable`（不假设零 reader）；
-   - 目录存在：lease 文件由显式 retained reader 创建后立即持有 OS 独占文件锁，
-     路径/文件名编码 generation、pid、lease_id，诊断不读取锁定文件内容
-     （Windows 独占锁下另一句柄不可读）。`File::try_lock_shared` 返回
-     `WouldBlock` 视为活跃 reader；成功取得共享锁视为 stale（异常退出遗留，未
-     持独占锁），计数 `stale_leases_ignored` 后释放；探测其他错误、非法目录/
-     文件名或活锁 lease 元数据结构错误均 fail closed。
+   - 目录存在：仅表示注册表可扫描（`available=true`、
+     `registry_scan_available=true`），**不表示覆盖完整**：
+     `coverage_complete=false`、`unregistered_readers_possible=true`，`blocked_reasons`
+     加独立原因 `reader_registry_coverage_incomplete`（与缺失注册表的
+     `active_reader_information_unavailable` 分流，不混用）。lease 文件由显式
+     retained reader 创建后立即持有 OS 独占文件锁，路径/文件名编码
+     generation、pid、lease_id，诊断不读取锁定文件内容（Windows 独占锁下另一
+     句柄不可读）。`File::try_lock_shared` 返回 `WouldBlock` 视为活跃 reader；
+     成功取得共享锁视为 stale（异常退出遗留，未持独占锁），计数
+     `stale_leases_ignored` 后释放；探测其他错误、非法目录/文件名或活锁 lease
+     元数据结构错误均 fail closed。
    - 活跃 reader 的 generation 加入保护集合，原因 `active_reader_lease`；
      正常 `ReaderLease` drop（含 `SearcherPool::open_generation` 释放）解锁并
      删除自己的 lease 文件与空目录。
    - 租约是 advisory：`SearcherPool::open_generation` 建租约失败时降级为无租约
-     并照常只读服务（不拒绝 serve）；因此索引只读或目录无法写时，诊断在注册表
-     不存在的情况下保守报 unavailable。若 `.reader-leases` 已存在但个别 reader
-     建租约失败，诊断只能列出已注册的活跃 reader，不能证明所有 retained reader
-     都持租约——这是本地 advisory 机制的明确边界。
+     并照常只读服务（不拒绝 serve）；因此即使 `.reader-leases` 存在（例如另有
+     其他代读者持租约或残留 stale 文件），诊断也只能列出已注册的活跃 reader，
+     不能证明所有 retained reader 都持租约，也不能把未观察到注册的旧代描述为
+     已确认可回收。`orphan_candidates` 每项固定 `diagnostic_only=true`、
+     `reclaimable=false`；覆盖不完整时 `reason` 只能是纯观察描述
+     `not_observed_in_reader_registry; coverage incomplete, unregistered readers may still hold this generation`，
+     不使用“不可达”否定断言；只有未来具备覆盖完整保证（`coverage_complete=true`）
+     时才允许恢复 `not_reachable_from_current_or_explicit_retained_roots` 表述。
 5. 保护闭包根为 `CURRENT`、显式 `--retain` roots 与 `active_reader_lease`
    generation；沿每个受保护 generation 的 segments / content packs 传递跨代
    依赖（指向其他 generation 的 segment 文件或 pack 文件），将目标 generation
@@ -91,21 +103,28 @@ xref gc-plan -i /path/to/index            # 人读摘要
 机器 JSON 关键字段：`schema_version=1`、`kind=openxref-retained-gc-diagnostic`、
 `diagnostic_only`、`safe_to_delete=false`、`actionable_cleanup_list=false`、
 `blocked_reasons`（按实际报告推导，非硬编码：lease 注册表不存在时加
-`active_reader_information_unavailable`；存在孤儿跨代引用时加
-`orphan_cross_generation_dependencies_present`；存在 orphan 候选时加
-`orphan_candidates_present`）、`current_generation`、`retained_roots`、
+`active_reader_information_unavailable`；注册表存在但仅 registry-only 扫描、
+覆盖不完整时加独立的 `reader_registry_coverage_incomplete`（两者不混用）；
+存在孤儿跨代引用时加 `orphan_cross_generation_dependencies_present`；存在
+orphan 候选时加 `orphan_candidates_present`）、`current_generation`、
+`retained_roots`、
 `protected_generations[]`（`generation/reasons/bytes`，reasons 可含
 `current`/`explicit_retained_root`/`active_reader_lease`/
 `segment_referenced_by:<src>`/`content_pack_referenced_by:<src>`）、
 `dependencies.{segments,content_packs}[]`（`kind/generation/file/bytes/referenced_by`）、
-`orphan_candidates[]`（含 `cross_generation_dependencies[]`）、
+`orphan_candidates[]`（含 `reclaimable=false`、`diagnostic_only=true`、
+`reason` 及 `cross_generation_dependencies[]`）、
 `orphan_dependencies[]`、`disk_estimate`、`active_reader_information`
-（注册表存在时 `{available:true, active_readers, readers:[{generation,pid,lease_id}],
+（注册表存在时 `{available:true, registry_scan_available:true,
+coverage_complete:false, unregistered_readers_possible:true,
+coverage_note:"...", active_readers, readers:[{generation,pid,lease_id}],
 stale_leases_ignored, reason:null}`；不存在时
-`{available:false, active_readers:null, readers:null,
-stale_leases_ignored:null, reason:"..."}`）、`note`。文本输出对应显示
-`active_reader_information: available (active=N, stale_ignored=M, readers=[...])`
-或 `active_reader_information: unavailable (...)`。
+`{available:false, registry_scan_available:false, coverage_complete:false,
+unregistered_readers_possible:true, coverage_note:"...",
+active_readers:null, readers:null, stale_leases_ignored:null,
+reason:"..."}`）、`note`。文本输出对应显示
+`active_reader_information: available (registry_scan=available, coverage=incomplete, unregistered_readers_possible=true, active=N, stale_ignored=M, readers=[...])`
+或 `active_reader_information: unavailable (coverage=incomplete, unregistered_readers_possible=true, ...)`。
 
 ### stale 租约清理责任与 `.reader-leases` 身份
 
@@ -124,13 +143,18 @@ stale_leases_ignored:null, reason:"..."}`）、`note`。文本输出对应显示
 
 ## 测试与实测
 
-- `crates/xref-index/tests/retention.rs` **4/4 通过**（独立真实 fixture；含
+- `crates/xref-index/tests/retention.rs` **5/5 通过**（独立真实 fixture；含
   `reader_leases_protect_orphans_for_multiple_readers_and_ignore_stale_files`：
   多 reader 同代/跨代并存、lease 保护 orphan 及其依赖、逐个正常释放后候选
   恢复与字节清理、模拟异常退出 stale 文件被忽略且诊断不删除、CURRENT 字节
-  不变；以及 `reader_lease_acquisition_failure_degrades_without_blocking_retained_read`：
+  不变；`reader_lease_acquisition_failure_degrades_without_blocking_retained_read`：
   `.reader-leases` 不可用时 `open_generation` 仍打开并读旧代内容、仓库零写入、
-  损坏注册表 fail closed、无注册表诊断报 `active_reader_information_unavailable`）：
+  损坏注册表 fail closed、无注册表诊断报 `active_reader_information_unavailable`；
+  以及 `registry_present_with_degraded_reader_stays_observation_only`：
+  注册表存在且另一 reader 正常持 lease，同时另一个 retained reader 降级无租约
+  读旧代 → `coverage_complete=false`/`unregistered_readers_possible=true`、
+  `blocked_reasons` 含独立 `reader_registry_coverage_incomplete` 而非缺失原因、
+  orphan 候选只带纯观察 reason 与 `reclaimable=false`，CURRENT 字节不变）：
   - A 建库 → 仅修改 `a.c` 建 B，验证 B manifest 引用 A 的未变内容 pack 和 A
     的 trigram segment；复制 A 为 `gen-orphan-fixture` 孤立代；
   - 默认计划保护 B（`current`）与 A（跨代 segment/content_pack 引用原因），
@@ -185,9 +209,13 @@ stale_leases_ignored:null, reason:"..."}`）、`note`。文本输出对应显示
   仅保护显式 retained reader（`xref serve --snapshot` / `SearcherPool::open_generation`），
   普通 `serve`（CURRENT）不创建 lease；租约是本地 OS 文件锁 advisory 机制，
   建租约失败时 retained reader 降级无租约继续只读服务（不阻塞读路径），
-  注册表不存在时诊断保守报 `active_reader_information_unavailable`；
-  不适用于不持锁的外部进程/网络文件系统/分布式场景，任何 orphan 候选仍不是
-  自动安全删除集合，删除仍需后续独立设计与保护。
+  注册表不存在时诊断保守报 `active_reader_information_unavailable`，注册表
+  存在时也仅表示注册表扫描可用（`coverage_complete=false`、
+  `unregistered_readers_possible=true`，`blocked_reasons` 报
+  `reader_registry_coverage_incomplete`），orphan 候选固定
+  `reclaimable=false` 且 reason 只描述注册表观察；不适用于不持锁的外部进程/
+  网络文件系统/分布式场景，任何 orphan 候选仍不是自动安全删除集合，删除仍需
+  后续独立设计与保护。
 - stale lease 文件当前不自动清理（只读诊断不能删除；避免误删并发状态），
   由运维/后续受控 GC 在确认无活跃持有者后手工清理；`stale_leases_ignored`
   暴露累积量。租约目录只影响显式 retained reader 的本地进程保护，不改变
