@@ -1665,8 +1665,9 @@ impl Searcher {
     /// bytes ascending, symbol_id ascending)` order and contain only identity
     /// fields (no location lookup/join/filter).
     ///
-    /// The query walks the existing `idx_symbols_name` order with a bounded
-    /// keyset cursor and an independent hard scan budget
+    /// The query streams one bounded ordered cursor over the existing
+    /// `idx_symbols_name` order (no re-seek/keyset loop) and applies an
+    /// independent hard scan budget
     /// [`MAX_SYMBOL_SUBSTRING_SCAN_ROWS`]; it never uses `LIKE`, `OFFSET`,
     /// `COUNT(*)`, an unbounded scan or a temporary sort. The explicit
     /// `outcome` separates [`SymbolSubstringOutcome::Complete`] (cursor

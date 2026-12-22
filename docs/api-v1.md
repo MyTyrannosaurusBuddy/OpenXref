@@ -52,9 +52,10 @@
   `error.schema.json`。
 - 未知的额外 query 参数为向前兼容而忽略（`GET /api/v1/file/blame`、
   `GET /api/v1/file/diff`、`GET /api/v1/files/basename`、
-  `GET /api/v1/files/basename-prefix`、`GET /api/v1/symbols/name-prefix` 与
-  `GET /api/v1/symbols/location`
-  例外：这些路由拒绝任何未知/预算参数，见 §4.3、§4.4、§8.2、§8.3、§8.4、§8.5）；
+  `GET /api/v1/files/basename-prefix`、`GET /api/v1/symbols/name-prefix`、
+  `GET /api/v1/symbols/location` 与 `GET /api/v1/symbols/name-substring`
+  例外：这些路由拒绝任何未知/预算参数，见 §4.3、§4.4、§8.2、§8.3、§8.4、
+  §8.5、§8.8）；
   改变检索/身份语义的已知 filter 仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
   是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
   支持并用 `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
@@ -263,6 +264,19 @@ basename 前缀查询 #90 的 `/api/v1/files/basename-prefix` 也列入 `endpoin
 固定快照单身份位置查询 #105 的 `/api/v1/symbols/location` 也列入
 `endpoints`，`features.symbol_location_by_id=true`；既有 `symbol_search`、
 `symbol_name_prefix_top_k`、`symbols_limit_max` 等字段保持不变。详见 §8.5。
+固定快照符号名子串查询 #109 的 `/api/v1/symbols/name-substring` 也列入
+`endpoints`；`features.symbol_name_substring_top_k` 如实反映本进程是否经
+`--symbol-name-substring` 显式 opt-in（默认 `false`，路由返回
+`409 symbol_name_substring_unavailable`）；`limits` 增加
+`symbol_name_substring_limit_default=20`、
+`symbol_name_substring_limit_max=100`、
+`symbol_name_substring_max_bytes=4096`、
+`symbol_name_substring_scan_rows=4096`（独立单游标扫描上限，不随 K 或无关
+符号数扩大）；顶层 `symbol_name_substring` 对象给出 `enabled`、
+`loopback_only=true`、`scan_row_budget=4096`、
+`covers_large_index_full_scan=false` 与 `limitation` 说明（4096 行有界单游标
+扫描不是大库全量字面搜索，`budget_exhausted` 为部分结果，不能当成“查无此
+符号”）。既有字段保持不变。详见 §8.8。
 固定快照单目录历史 #93 的 `/api/v1/directory/history` 也列入 `endpoints`，
 独立 `features.directory_history=true`，`limits` 增加
 `directory_history_commit_scan_default=256`、
@@ -3053,6 +3067,142 @@ URL 协议、候选排序，不做模糊、qualified、分页、跨索引或自�
   立复跑通过。复现：
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts symbol-prefix-suggestions-real.e2e.ts symbol-prefix-real.e2e.ts`
   与 `cd web && npm run test:ui`。
+
+## 8.8 `GET /api/v1/symbols/name-substring`（#109 固定快照符号名子串 Top-K，显式 opt-in）
+
+独立只读路由 `GET /api/v1/symbols/name-substring`（无路由冲突，未占用既有
+路径），薄转发到已验收的 #108
+`Searcher::symbol_name_substring_top_k(snapshot_id, substring, Some(limit))`
+**一次**；不额外扫描、排序、找位置或补结果，也不读取/切换 CURRENT 或工作树。
+不改默认搜索、旧 `/api/v1/symbols`、#103 `/api/v1/symbols/name-prefix`
+（前缀语义）、#105 `/api/v1/symbols/location`、`/api/v1/refs` 或
+`/api/v1/relationships`；不接 Web/MCP/CLI 查询消费者，不做输入建议、分页、
+qualified、模糊、跨项目或新索引/schema/`INDEX_FORMAT` 变更。
+
+**显式启用与 loopback 边界**：
+
+- 默认关闭：未启用时路由仍注册，但 `GET` 返回 typed
+  `409 symbol_name_substring_unavailable`（`retryable=false`，错误码已加入
+  `docs/api/schemas/error.schema.json`），无 `entries`/`outcome`/`work`。
+- `xref serve --symbol-name-substring` 显式启用；启用时 `serve()` 在打开任何
+  index pool/router **之前**校验 `--bind` 地址必须是 loopback，否则启动立即
+  失败（stderr 含 `loopback`），即使索引路径不存在也先报 loopback 错误。
+  程序化嵌入可用
+  `xref_server::router_with_workers_and_symbol_name_substring(..., true)`；旧
+  router 构造函数保持默认关闭。
+- 该边界复用现有 opt-in/loopback 服务边界，但路由自身不改变旧接口默认行为。
+
+**请求**：严格只接受 `snapshot_id`、`substring`、可选 `limit` 三个参数。
+
+- **严格三参数白名单与一次编码**：key 与 value 都严格 percent-decode 一次 +
+  有效 UTF-8 校验，只判定不写回，不二次解码。未知参数（含 `offset`/
+  `cursor`/`prefix`/`name`/`role`/`path` 及编码 key）、重复 decoded key（含
+  编码变体）、畸形 `%`、非法/截断 UTF-8 一律 typed `400 bad_request`。
+  `substring` 经一次 form/URL 解码后原样按 UTF-8 字面使用：**不 trim、不折叠
+  大小写、不做 Unicode 归一化（NFC/NFD 不同字节保持不同）**，空格字面；
+  `+` 按 form 解码为空格，字面 `+` 用 `%2B`，字面 `%` 用 `%25`；`%`、`_`、
+  `*`、`+` 均为普通字符（非通配符）。
+- **子串校验（沿用 #108 判据）**：`substring` 缺失/空串、含 NUL（如
+  `%00`）、超过 4096 UTF-8 字节映射 `400 bad_request`，不 clamp；4096 字节
+  边界合法。
+- **`limit`**：严格十进制整数，默认 20，范围 `1..=100`，不 clamp；`0`、`101`、
+  空、非数字、`+1`/`%2B1`、小数、负数、前导空格/溢出、重复参数均
+  `400 bad_request`。
+- **pin 优先**：`snapshot_id` 必填且非空（缺失/空为 `400 bad_request`）；与
+  当前已加载快照不一致（含旧 pin）为 typed `409 snapshot_mismatch`，由
+  `check_snapshot` 在 `limit`/`substring` 取值校验和库查询之前判定；错 pin
+  同时带非法 `substring`/`limit` 仍为 409。绝不切 CURRENT、读工作树或回落。
+- **错误映射**：库 `InvalidSubstring`/`InvalidLimit` → `400 bad_request`；
+  `SnapshotMismatch` → `409 snapshot_mismatch`；`Storage`/库内部错误 →
+  通用 `500 internal`（`retryable=false`，响应不含 SQL、路径、库错误原文）。
+- **HEAD**：显式 `HEAD` handler 返回 `405 Method Not Allowed` +
+  `Allow: GET`、空 body，不提取 query、不执行数据库查询、零副作用；随后 GET
+  结果不变（禁用状态下同样 405 而非穿透 GET）。
+
+**返回（200）**：精确 5 个顶层字段：`snapshot_id`（实际已加载 pin）、
+`substring`（回显字面 UTF-8）、`limit`（生效 K）、`entries[]` 与明确三态
+`outcome`：
+
+- `entries[]` 每项只含 #108 身份字段
+  `symbol_id,name,scheme,kind,lang,container`（SQL NULL 时为 JSON `null`），
+  按 `name` UTF-8 字节升序再 `symbols.id` 升序；同名不同身份不合并；不
+  join/返回/伪造位置，不按可导航性过滤。
+- `outcome` 原样透出 #108 三态，绝不压平：
+  - `"complete"`：有序游标读尽，无更多匹配；**完整空结果**为
+    `entries: []` + `outcome: "complete"`；
+  - `"truncated"`：已观察到第 K+1 个匹配，`entries` 为前 K 个，可证还有更多；
+  - `"budget_exhausted"`：独立扫描预算 4096 行先到，`entries` 为预算内已看到
+    的匹配（可为空，也可在预算结束前有命中），**是否还有更多未知**。即使
+    `entries` 为空也**不是“查无此符号”**，绝不被映射成 404 或 `complete`。
+- 不返回 `total`/`cursor`/`next_cursor`/`work`/`SymbolSubstringTopKWork`/
+  位置字段；`budget_exhausted` 仍为 HTTP 200 部分结果。
+
+**Capabilities**：`endpoints` 包含 `/api/v1/symbols/name-substring`；
+`features.symbol_name_substring_top_k` 与顶层 `symbol_name_substring.enabled`
+如实区分禁用/已启用；`limits` 增加
+`symbol_name_substring_limit_default=20`、
+`symbol_name_substring_limit_max=100`、
+`symbol_name_substring_max_bytes=4096`、
+`symbol_name_substring_scan_rows=4096`；顶层 `symbol_name_substring` 对象
+固定声明 `loopback_only=true`、`scan_row_budget=4096`、
+`covers_large_index_full_scan=false` 与 `limitation` 文案，明确独立扫描上限
+4096 行以及**未覆盖大库全量**（不是大库无扫描/全量字面搜索，`budget_exhausted`
+为部分结果）。既有 `symbol_name_prefix_top_k`、`symbol_location_by_id`、
+`symbols_limit_max` 等字段保持不变。
+
+**测试与复现**：
+
+- `crates/xref-server/tests/symbol_name_substring.rs` **4 passed**：
+  - `symbols_name_substring_disabled_by_default_is_typed_unavailable_and_head_405`
+    （默认关闭 typed 409 unavailable、HEAD 405+`Allow: GET`、capabilities
+    禁用态与 4096/未覆盖大库限制声明、旧 symbols 路由不变、CURRENT/
+    generations 不变）；
+  - `symbols_name_substring_matches_library_oracle_strict_query_and_regressions`
+    （真实临时索引与 #108 库逐项对拍完整 JSON/字段/顺序：完整空结果
+    `complete`+[]、K/K+1/默认 20/max 100、25 个同名异身份不合并、字面
+    大小写/Unicode NFC/NFD/中文/空格/`%_*+`/`+` 与 `%2B`/`%25`/`%2525`
+    一次编码、orphan 无位置、4096 边界合法、非法子串/limit、缺/空/错 pin
+    （错 pin 先于输入校验 409）、严格三参数白名单 400、HEAD 405 零副作用
+    后 GET 不变、旧 symbols/refs/relationships/name-prefix/location 回归、
+    CURRENT/generations 不变、capabilities 启用态与限制）；
+  - `symbols_name_substring_budget_exhausted_is_partial_not_no_such_symbol`
+    （插入 4096 个 `aaa_*` 后接 `zzz_needle_late`：直接 DB 证明匹配真实存在
+    且位于前 4096 行预算外；查询 `needle_late` 返回 200 +
+    `outcome:"budget_exhausted"` + `entries:[]`，绝不 404/complete；查询
+    `aaa_0001` 预算结束前有命中仍为 `budget_exhausted`；`aaa_` limit 20 提前
+    K+1 为 `truncated` 且 scanned_rows < 4096；全部与 #108 库 oracle 逐项
+    对拍）；
+  - `symbols_name_substring_storage_failure_is_sanitized_500`（真实路由删除
+    `symbols` 表触发存储错误 → 500 `internal` 脱敏，不泄露 `no such table`/
+    SQLite/SQL/索引路径，无 entries/outcome/work）。
+- `crates/xref-server/src/lib.rs` 单测
+  `symbol_name_substring_error_mapping_splits_400_409_and_sanitized_500`
+  **1 passed**（InvalidLimit/InvalidSubstring→400、SnapshotMismatch→409、
+  Storage 注入 SQL/路径/密钥→500 `internal` 脱敏且 JSON/消息不泄露原文、
+  三态 outcome 字符串精确映射）。
+- `crates/xref-cli/tests/symbol_name_substring_serve.rs` **3 passed**：
+  - `cli_serve_symbol_name_substring_requires_loopback_and_explicit_opt_in`
+    （`--symbol-name-substring` 搭配非 loopback `--bind 0.0.0.0` 在 pool/router
+    打开前失败，且不存在索引也先报 loopback；默认关闭 capabilities/typed 409
+    unavailable/HEAD 405/旧 symbols、name-prefix 可用；显式启用后
+    capabilities 开启、GET 与 #108 库 oracle 对拍、HEAD 405 后 GET 不变）；
+  - `cli_serve_symbol_name_substring_real_git_two_generations_oracle_and_errors`
+    （真实 Git A/B/C + 实际 TCP `xref serve --snapshot` + #108 库 oracle：A/B
+    rename/remove/add 逐代对拍、完整空结果、K/K+1、同名 25 身份、Unicode/
+    空格/字面字符一次编码、脏工作树隔离、A/B 互用错 pin 与 pin C 409、非法
+    参数 400、旧 symbols/refs/relationships/name-prefix/location 回归、CURRENT
+    与 generation 目录不被请求改写）；
+  - `cli_serve_symbol_name_substring_budget_exhausted_real_tcp`（真实 Git A/B
+    + 实际 TCP `xref serve`：同一小代 A 查询为 complete+[]；大代 B 注入
+    4096 行后 `zzz_needle_late` 预算外确有匹配，查询 `needle_late` 得 200
+    `budget_exhausted`+[] 非 404/complete，`aaa_0001` 命中在预算内仍 partial，
+    `aaa_` limit 20 为 truncated；全程与 #108 库 oracle 及直接 DB 真相对拍）。
+- 复现：
+  - `cargo test -p xref-server --test symbol_name_substring -- --nocapture`
+  - `cargo test -p xref-server --lib symbol_name_substring_error_mapping -- --nocapture`
+  - `cargo test -p xref-cli --test symbol_name_substring_serve -- --nocapture`
+  - `cargo test -p xref-index --test symbol_name_substring -- --nocapture`
+  - `cargo test -p xref-index --doc`
 
 ## 9. `GET /api/v1/refs`
 

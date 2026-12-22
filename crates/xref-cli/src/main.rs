@@ -177,6 +177,10 @@ enum Cmd {
         /// GET /api/v1/directory/history/pages; requires a loopback --bind address.
         #[arg(long = "directory-history-pages")]
         directory_history_pages: bool,
+        /// Explicitly enable the loopback-only bounded symbol-name substring
+        /// route GET /api/v1/symbols/name-substring; requires a loopback --bind address.
+        #[arg(long = "symbol-name-substring")]
+        symbol_name_substring: bool,
         /// Directory with the built web UI (index.html).
         #[arg(long)]
         static_dir: Option<PathBuf>,
@@ -600,6 +604,7 @@ fn main() -> Result<()> {
             file_diff_old_snapshot,
             file_history_pages,
             directory_history_pages,
+            symbol_name_substring,
             static_dir,
             cors_origin,
         } => {
@@ -621,6 +626,7 @@ fn main() -> Result<()> {
                 file_diff_old_snapshot,
                 file_history_pages,
                 directory_history_pages,
+                symbol_name_substring,
                 cors_origins: cors_origin,
             })?;
         }

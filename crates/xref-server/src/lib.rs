@@ -49,10 +49,12 @@ use xref_index::history::{
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, BasenamePrefixQueryError,
     QueryError, SearchDeadlineExceeded, Searcher, SearcherPool, SymbolLocationQueryError,
-    SymbolLocationResolution, SymbolPrefixQueryError, TreeEntry, TreePageCursor,
-    DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
-    DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
-    MAX_SYMBOL_PREFIX_LIMIT,
+    SymbolLocationResolution, SymbolPrefixQueryError, SymbolSubstringOutcome,
+    SymbolSubstringQueryError, TreeEntry, TreePageCursor, DEFAULT_AST_PLANNER_BUDGET,
+    DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT, DEFAULT_SYMBOL_PREFIX_LIMIT,
+    DEFAULT_SYMBOL_SUBSTRING_LIMIT, MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
+    MAX_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_SUBSTRING_BYTES, MAX_SYMBOL_SUBSTRING_LIMIT,
+    MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
 };
 use xref_index::store::{
     FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
@@ -88,6 +90,10 @@ const MAX_FILE_LINES: usize = 5_000;
 const DEFAULT_FILE_LINES: usize = 2_000;
 const MAX_SPANS: usize = 20_000;
 const MAX_TREE_DEPTH: usize = 3;
+/// Independent loopback-opt-in HTTP route for #108 literal symbol-name
+/// substring Top-K (#109). Registered always; disabled by default with typed
+/// `symbol_name_substring_unavailable` and `features.symbol_name_substring_top_k=false`.
+pub const SYMBOL_NAME_SUBSTRING_ENDPOINT: &str = "/api/v1/symbols/name-substring";
 /// Cooperative full-text search execution deadline (from worker start, not
 /// admission queue wait). Queue waiting remains governed by queue_timeout.
 const DEFAULT_SEARCH_EXECUTION_DEADLINE_MS: u64 = 5_000;
@@ -452,6 +458,10 @@ pub struct AppState {
     /// `None` keeps the route disabled with typed
     /// `directory_history_pages_unavailable`.
     directory_history_pages: Option<Arc<directory_history_pages::DirectoryHistoryPageStore>>,
+    /// Explicit operator opt-in for the loopback-only #108 substring route
+    /// `GET /api/v1/symbols/name-substring`. `false` keeps the route disabled
+    /// with typed `symbol_name_substring_unavailable`.
+    symbol_name_substring: bool,
     readiness_cache: Mutex<Option<ReadinessCache>>,
 }
 
@@ -484,6 +494,7 @@ impl AppState {
             None,
             None,
             None,
+            false,
         )
     }
 
@@ -506,6 +517,7 @@ impl AppState {
             None,
             None,
             None,
+            false,
         )
     }
 
@@ -522,6 +534,7 @@ impl AppState {
         file_diff_pair: Option<Arc<FileDiffPair>>,
         file_history_pages: Option<Arc<file_history_pages::FileHistoryPageStore>>,
         directory_history_pages: Option<Arc<directory_history_pages::DirectoryHistoryPageStore>>,
+        symbol_name_substring: bool,
     ) -> Arc<Self> {
         let queue_timeout = queue_timeout.unwrap_or_else(|| {
             let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
@@ -548,6 +561,7 @@ impl AppState {
             file_diff_pair,
             file_history_pages,
             directory_history_pages,
+            symbol_name_substring,
             readiness_cache: Mutex::new(None),
         })
     }
@@ -834,6 +848,12 @@ pub struct ServerOptions {
     /// `directory_history_pages_unavailable`; when enabled, `serve()` requires
     /// a loopback bind address and refuses non-loopback startup.
     pub directory_history_pages: bool,
+    /// Explicit operator opt-in for the loopback-only #108 route
+    /// `GET /api/v1/symbols/name-substring`. `false` keeps the route disabled
+    /// with typed `symbol_name_substring_unavailable`; when enabled, `serve()`
+    /// requires a loopback bind address and refuses non-loopback startup
+    /// before opening any index pool/router.
+    pub symbol_name_substring: bool,
     /// Exact origins allowed for cross-origin requests. Empty = CORS off.
     pub cors_origins: Vec<String>,
 }
@@ -900,6 +920,7 @@ pub fn router_with_workers_and_file_diff_pair(
         old_pool,
         None,
         None,
+        false,
     )
 }
 
@@ -928,6 +949,7 @@ pub fn router_with_workers_and_file_history_pages(
         None,
         file_history_pages,
         None,
+        false,
     )
 }
 
@@ -957,6 +979,7 @@ pub fn router_with_workers_and_directory_history_pages(
         None,
         None,
         directory_history_pages,
+        false,
     )
 }
 
@@ -985,6 +1008,37 @@ pub fn router_with_workers_and_paged_histories(
         None,
         file_history_pages,
         directory_history_pages,
+        false,
+    )
+}
+
+/// Build the axum app with explicit opt-in for the loopback-only #108 literal
+/// symbol-name substring route (`GET /api/v1/symbols/name-substring`). This is
+/// the programmatic-equivalent explicit opt-in to `--symbol-name-substring`;
+/// `false` keeps the route disabled with typed
+/// `symbol_name_substring_unavailable`. Callers embedding the router on a
+/// network listener are responsible for applying the same loopback-only
+/// access boundary as `serve()`.
+pub fn router_with_workers_and_symbol_name_substring(
+    pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    history_repo_root: Option<PathBuf>,
+    symbol_name_substring: bool,
+) -> Router {
+    router_with_workers_settings(
+        pool,
+        static_dir,
+        workers,
+        cors_origins,
+        history_repo_root,
+        None,
+        None,
+        None,
+        None,
+        None,
+        symbol_name_substring,
     )
 }
 
@@ -1009,6 +1063,7 @@ pub fn router_with_workers_and_limits(
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -1032,6 +1087,7 @@ pub fn router_with_workers_and_ast_budget(
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -1077,6 +1133,7 @@ fn router_with_workers_settings(
     old_diff_pool: Option<Arc<SearcherPool>>,
     file_history_pages: Option<FileHistoryPagesOptions>,
     directory_history_pages: Option<DirectoryHistoryPagesOptions>,
+    symbol_name_substring: bool,
 ) -> Router {
     let workers = effective_workers(workers, pool.workers());
     let file_diff_pair = old_diff_pool.map(|old| file_diff_pair_from_pools(&pool, old));
@@ -1107,6 +1164,7 @@ fn router_with_workers_settings(
         file_diff_pair,
         file_history_pages,
         directory_history_pages,
+        symbol_name_substring,
     );
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
@@ -1143,6 +1201,10 @@ fn router_with_workers_settings(
         .route(
             "/api/v1/symbols/location",
             get(v1_symbols_location).head(v1_symbols_location_head_not_allowed),
+        )
+        .route(
+            SYMBOL_NAME_SUBSTRING_ENDPOINT,
+            get(v1_symbols_name_substring).head(v1_symbols_name_substring_head_not_allowed),
         )
         .route("/api/v1/files", get(v1_files))
         .route("/api/v1/files/prefix", get(v1_files_prefix))
@@ -1193,6 +1255,14 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
     let addr: SocketAddr = format!("{}:{}", opts.bind, opts.port)
         .parse()
         .map_err(|e| anyhow::anyhow!("bad bind address: {e}"))?;
+    // Explicit opt-in loopback validation happens before opening any index
+    // pool or building the router (#84 lesson): a non-loopback bind must fail
+    // immediately even when the index is unavailable.
+    if opts.symbol_name_substring && !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "--symbol-name-substring enables the loopback-only symbol name substring endpoint and requires a loopback --bind address; got {addr}"
+        );
+    }
     if opts.file_history_pages && !addr.ip().is_loopback() {
         anyhow::bail!(
             "--file-history-pages enables the loopback-only paged history endpoint and requires a loopback --bind address; got {addr}"
@@ -1261,6 +1331,7 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
             .then(FileHistoryPagesOptions::default),
         opts.directory_history_pages
             .then(DirectoryHistoryPagesOptions::default),
+        opts.symbol_name_substring,
     );
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
@@ -5425,6 +5496,183 @@ fn v1_symbols_name_prefix_in(
     })))
 }
 
+/// `HEAD /api/v1/symbols/name-substring` is explicitly rejected with `405`
+/// and `Allow: GET`, with zero query extraction or database work.
+async fn v1_symbols_name_substring_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+#[derive(Deserialize)]
+struct V1SymbolsNameSubstring {
+    snapshot_id: Option<String>,
+    substring: Option<String>,
+    limit: Option<String>,
+}
+
+/// Strict query whitelist and encoding check for
+/// `GET /api/v1/symbols/name-substring`: only `snapshot_id`, `substring` and
+/// `limit` are accepted; keys and values must each decode once as valid UTF-8
+/// with valid percent escapes. Validation never writes the decoded value
+/// back, so the generic extractor's single form decoding remains untouched
+/// and there is no second decode. Unknown, duplicate and malformed
+/// parameters are typed 400.
+fn validate_symbols_name_substring_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "snapshot_id" | "substring" | "limit") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/symbols/name-substring; only snapshot_id, substring and limit are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/symbols/name-substring"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict decimal `limit` for the symbol-name-substring endpoint: default 20,
+/// accepted range 1..=100, never clamped. Empty, signed (`+1`), fractional,
+/// non-digit and out-of-range values are typed 400.
+fn parse_symbol_name_substring_limit(raw: Option<&str>) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_SYMBOL_SUBSTRING_LIMIT);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_SYMBOL_SUBSTRING_LIMIT}"
+        )));
+    }
+    let limit: usize = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_SYMBOL_SUBSTRING_LIMIT}"
+        ))
+    })?;
+    if !(1..=MAX_SYMBOL_SUBSTRING_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit {limit} must be between 1 and {MAX_SYMBOL_SUBSTRING_LIMIT}; values are not clamped"
+        )));
+    }
+    Ok(limit)
+}
+
+/// Split #108 typed library errors for HTTP: invalid limit/substring stay
+/// typed 400, snapshot pin mismatch is typed 409, and storage/internal
+/// failures are a generic 500 that never echoes SQL, paths or other internal
+/// error text.
+fn symbol_name_substring_api_error(error: SymbolSubstringQueryError) -> ApiError {
+    match error {
+        SymbolSubstringQueryError::InvalidLimit { .. }
+        | SymbolSubstringQueryError::InvalidSubstring { .. } => {
+            ApiError::bad_request(error.to_string())
+        }
+        SymbolSubstringQueryError::SnapshotMismatch { .. } => ApiError::conflict(error.to_string()),
+        SymbolSubstringQueryError::Storage { .. } => {
+            ApiError::internal("symbol name substring query failed".to_string())
+        }
+    }
+}
+
+/// Map the three explicit #108 terminal states verbatim to stable wire
+/// strings. `BudgetExhausted` is a partial result and must never be flattened
+/// to 404 or `complete`.
+fn symbol_name_substring_outcome_str(outcome: SymbolSubstringOutcome) -> &'static str {
+    match outcome {
+        SymbolSubstringOutcome::Complete => "complete",
+        SymbolSubstringOutcome::Truncated => "truncated",
+        SymbolSubstringOutcome::BudgetExhausted => "budget_exhausted",
+    }
+}
+
+async fn v1_symbols_name_substring(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1SymbolsNameSubstring>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_symbols_name_substring_query_parameters(raw.as_deref())?;
+    if !st.symbol_name_substring {
+        return Err(ApiError::symbol_name_substring_unavailable(
+            "GET /api/v1/symbols/name-substring is not enabled on this server; start xref serve with --symbol-name-substring on a loopback bind address to enable the loopback-only bounded literal substring endpoint"
+                .to_string(),
+        ));
+    }
+    run(&st, move |s| v1_symbols_name_substring_in(s, p)).await
+}
+
+/// Read-only literal symbol-name substring Top-K endpoint over the
+/// already-loaded immutable snapshot (#109). The adapter only calls the pinned
+/// #108 library query `Searcher::symbol_name_substring_top_k` once; it does
+/// not sort, filter, scan, locate or augment results, and never opens or
+/// switches the index. The explicit library outcome is surfaced verbatim as
+/// `complete` / `truncated` / `budget_exhausted`. No total/cursor/work/
+/// location is exposed.
+fn v1_symbols_name_substring_in(
+    searcher: &Searcher,
+    p: V1SymbolsNameSubstring,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/symbols/name-substring and must be non-empty"
+                .to_string(),
+        ));
+    }
+    // Pin validation happens before any limit/substring value handling or
+    // library scan. A wrong pin is typed 409 and never falls back to CURRENT
+    // or reads the worktree.
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let limit = parse_symbol_name_substring_limit(p.limit.as_deref())?;
+    let substring = p.substring.as_deref().unwrap_or("");
+    let page = searcher
+        .symbol_name_substring_top_k(snapshot_id, substring, Some(limit))
+        .map_err(symbol_name_substring_api_error)?;
+    let entries: Vec<Value> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "symbol_id": entry.symbol_id,
+                "name": &entry.name,
+                "scheme": &entry.scheme,
+                "kind": &entry.kind,
+                "lang": &entry.lang,
+                "container": &entry.container,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": &page.snapshot_id,
+        "substring": &page.substring,
+        "limit": page.limit,
+        "entries": entries,
+        "outcome": symbol_name_substring_outcome_str(page.outcome),
+    })))
+}
+
 /// `HEAD /api/v1/symbols/location` is explicitly rejected with `405` and
 /// `Allow: GET`, with zero query extraction, location lookup or side effects.
 async fn v1_symbols_location_head_not_allowed() -> Response {
@@ -6102,6 +6350,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/symbols",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
+            SYMBOL_NAME_SUBSTRING_ENDPOINT,
             "/api/v1/files",
             "/api/v1/files/prefix",
             "/api/v1/files/basename",
@@ -6154,6 +6403,10 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "symbols_limit_max": 500,
             "symbol_name_prefix_limit_default": DEFAULT_SYMBOL_PREFIX_LIMIT,
             "symbol_name_prefix_limit_max": MAX_SYMBOL_PREFIX_LIMIT,
+            "symbol_name_substring_limit_default": DEFAULT_SYMBOL_SUBSTRING_LIMIT,
+            "symbol_name_substring_limit_max": MAX_SYMBOL_SUBSTRING_LIMIT,
+            "symbol_name_substring_max_bytes": MAX_SYMBOL_SUBSTRING_BYTES,
+            "symbol_name_substring_scan_rows": MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
             "files_limit_max": 500,
             "basename_limit_default": DEFAULT_BASENAME_LIMIT,
             "basename_limit_max": MAX_BASENAME_LIMIT,
@@ -6175,6 +6428,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "symbol_search": true,
             "symbol_name_prefix_top_k": true,
             "symbol_location_by_id": true,
+            "symbol_name_substring_top_k": st.symbol_name_substring,
             "file_path_search": true,
             "file_path_prefix_cursor": true,
             "file_basename_top_k": true,
@@ -6195,6 +6449,13 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "refs_keyset_cursor": true,
             "context_batch": true,
             "cors": st.cors_enabled,
+        },
+        "symbol_name_substring": {
+            "enabled": st.symbol_name_substring,
+            "loopback_only": true,
+            "scan_row_budget": MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
+            "covers_large_index_full_scan": false,
+            "limitation": "Bounded single-cursor literal substring scan of at most 4096 symbol rows per query; outcome budget_exhausted is partial and does not prove a symbol is absent, and this is not a full-index substring search for large indexes.",
         },
         "languages": xref_index::language_capabilities(),
     });
@@ -6865,6 +7126,13 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             code: "directory_history_pages_unavailable",
+            message,
+        }
+    }
+    fn symbol_name_substring_unavailable(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "symbol_name_substring_unavailable",
             message,
         }
     }
@@ -8605,6 +8873,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
     }
 
@@ -9086,6 +9355,66 @@ mod tests {
         assert!(!error.contains("SELECT"), "{body}");
         assert!(!error.contains("private"), "{body}");
         assert!(!error.contains("secret-token"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn symbol_name_substring_error_mapping_splits_400_409_and_sanitized_500() {
+        let invalid_limit =
+            symbol_name_substring_api_error(SymbolSubstringQueryError::InvalidLimit {
+                limit: 0,
+                max: 100,
+            });
+        assert_eq!(invalid_limit.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_limit.code, "bad_request");
+        let invalid_substring =
+            symbol_name_substring_api_error(SymbolSubstringQueryError::InvalidSubstring {
+                message: "empty".to_string(),
+            });
+        assert_eq!(invalid_substring.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_substring.code, "bad_request");
+        let mismatch =
+            symbol_name_substring_api_error(SymbolSubstringQueryError::SnapshotMismatch {
+                requested: "pin-A".to_string(),
+                loaded: "pin-B".to_string(),
+            });
+        assert_eq!(mismatch.status, StatusCode::CONFLICT);
+        assert_eq!(mismatch.code, "snapshot_mismatch");
+        let storage = symbol_name_substring_api_error(SymbolSubstringQueryError::Storage {
+            message: "SELECT name FROM symbols failed near /private/index.sqlite secret-token"
+                .to_string(),
+        });
+        assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(storage.code, "internal");
+        assert!(!storage.message.contains("SELECT"));
+        assert!(!storage.message.contains("private"));
+        assert!(!storage.message.contains("secret-token"));
+        let response = storage.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "internal");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("entries").is_none());
+        assert!(body.get("outcome").is_none());
+        assert!(body.get("work").is_none());
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("SELECT"), "{body}");
+        assert!(!error.contains("private"), "{body}");
+        assert!(!error.contains("secret-token"), "{body}");
+        assert_eq!(
+            symbol_name_substring_outcome_str(SymbolSubstringOutcome::Complete),
+            "complete"
+        );
+        assert_eq!(
+            symbol_name_substring_outcome_str(SymbolSubstringOutcome::Truncated),
+            "truncated"
+        );
+        assert_eq!(
+            symbol_name_substring_outcome_str(SymbolSubstringOutcome::BudgetExhausted),
+            "budget_exhausted"
+        );
     }
 
     #[tokio::test]

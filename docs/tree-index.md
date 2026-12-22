@@ -582,8 +582,12 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
     - `cargo test -p xref-index --test symbol_name_substring -- --nocapture` → **3 passed**
     - `cargo test -p xref-index --doc` → **5 passed**（含新增 `compile_fail`）
 - 明确未覆盖/不宣称：不改持久 schema 或 `INDEX_FORMAT`、不使用预计算
-  n-gram/子串索引、不宣称大库无扫描或 release 性能/SLO；不做 HTTP/Web/MCP/
-  CLI、qualified/fuzzy/大小写折叠/分页/跨仓/位置选择，也不接入输入建议。
+  n-gram/子串索引、不宣称大库无扫描或 release 性能/SLO；本库切片不做
+  HTTP/Web/MCP/CLI、qualified/fuzzy/大小写折叠/分页/跨仓/位置选择，也不接入
+  输入建议（后续 #109 仅新增独立显式 opt-in、loopback-only、默认关闭的只读
+  HTTP `GET /api/v1/symbols/name-substring` 薄转发该库查询，不改本库实现或
+  语义；并顺手把 `Searcher::symbol_name_substring_top_k` rustdoc 里遗留的
+  “bounded keyset cursor” 措辞修正为单条有界流式游标描述）。
 
 ## 固定快照单身份位置定位（#104）
 
