@@ -48,9 +48,10 @@ use xref_index::history::{
 };
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, BasenamePrefixQueryError,
-    QueryError, SearchDeadlineExceeded, Searcher, SearcherPool, TreeEntry, TreePageCursor,
-    DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
-    MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
+    QueryError, SearchDeadlineExceeded, Searcher, SearcherPool, SymbolPrefixQueryError, TreeEntry,
+    TreePageCursor, DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
+    DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
+    MAX_SYMBOL_PREFIX_LIMIT,
 };
 use xref_index::store::{
     FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
@@ -1134,6 +1135,10 @@ fn router_with_workers_settings(
         .route("/api/v1/xref", get(v1_xref))
         .route("/api/v1/context", post(v1_context))
         .route("/api/v1/symbols", get(v1_symbols))
+        .route(
+            "/api/v1/symbols/name-prefix",
+            get(v1_symbols_name_prefix).head(v1_symbols_name_prefix_head_not_allowed),
+        )
         .route("/api/v1/files", get(v1_files))
         .route("/api/v1/files/prefix", get(v1_files_prefix))
         .route(
@@ -5262,6 +5267,159 @@ fn v1_files_basename_prefix_in(
     })))
 }
 
+/// `HEAD /api/v1/symbols/name-prefix` is explicitly rejected with `405` and
+/// `Allow: GET`, with zero query extraction or database work.
+async fn v1_symbols_name_prefix_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+#[derive(Deserialize)]
+struct V1SymbolsNamePrefix {
+    snapshot_id: Option<String>,
+    prefix: Option<String>,
+    limit: Option<String>,
+}
+
+/// Strict query whitelist and encoding check for
+/// `GET /api/v1/symbols/name-prefix`: only `snapshot_id`, `prefix` and `limit`
+/// are accepted; keys and values must each decode once as valid UTF-8 with
+/// valid percent escapes. Validation never writes the decoded value back, so
+/// the generic extractor's single form decoding remains untouched and there
+/// is no second decode. Unknown, duplicate and malformed parameters are typed
+/// 400.
+fn validate_symbols_name_prefix_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "snapshot_id" | "prefix" | "limit") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/symbols/name-prefix; only snapshot_id, prefix and limit are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/symbols/name-prefix"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict decimal `limit` for the symbol-name-prefix endpoint: default 20,
+/// accepted range 1..=100, never clamped. Empty, signed (`+1`), fractional,
+/// non-digit and out-of-range values are typed 400.
+fn parse_symbol_name_prefix_limit(raw: Option<&str>) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_SYMBOL_PREFIX_LIMIT);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_SYMBOL_PREFIX_LIMIT}"
+        )));
+    }
+    let limit: usize = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_SYMBOL_PREFIX_LIMIT}"
+        ))
+    })?;
+    if !(1..=MAX_SYMBOL_PREFIX_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit {limit} must be between 1 and {MAX_SYMBOL_PREFIX_LIMIT}; values are not clamped"
+        )));
+    }
+    Ok(limit)
+}
+
+/// Split #102 typed library errors for HTTP: invalid query/limit stay typed
+/// 400, snapshot pin mismatch is typed 409, and storage/internal failures are
+/// a generic 500 that never echoes SQL, paths or other internal error text.
+fn symbol_name_prefix_api_error(error: SymbolPrefixQueryError) -> ApiError {
+    match error {
+        SymbolPrefixQueryError::InvalidLimit { .. }
+        | SymbolPrefixQueryError::InvalidPrefix { .. } => ApiError::bad_request(error.to_string()),
+        SymbolPrefixQueryError::SnapshotMismatch { .. } => ApiError::conflict(error.to_string()),
+        SymbolPrefixQueryError::Storage { .. } => {
+            ApiError::internal("symbol name prefix query failed".to_string())
+        }
+    }
+}
+
+async fn v1_symbols_name_prefix(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1SymbolsNamePrefix>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_symbols_name_prefix_query_parameters(raw.as_deref())?;
+    run(&st, move |s| v1_symbols_name_prefix_in(s, p)).await
+}
+
+/// Read-only symbol-name-prefix Top-K endpoint over the already-loaded
+/// immutable snapshot (#103). The adapter only calls the pinned #102 library
+/// query `Searcher::symbol_name_prefix_top_k`; it does not sort, filter, scan
+/// or open/switch the index. Invalid prefix/limit errors map to typed 400,
+/// snapshot mismatches to typed 409 without fallback, and library storage
+/// failures to a generic 500. No total/cursor/work/location is exposed.
+fn v1_symbols_name_prefix_in(
+    searcher: &Searcher,
+    p: V1SymbolsNamePrefix,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/symbols/name-prefix and must be non-empty"
+                .to_string(),
+        ));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let limit = parse_symbol_name_prefix_limit(p.limit.as_deref())?;
+    let prefix = p.prefix.as_deref().unwrap_or("");
+    let page = searcher
+        .symbol_name_prefix_top_k(snapshot_id, prefix, Some(limit))
+        .map_err(symbol_name_prefix_api_error)?;
+    let entries: Vec<Value> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "symbol_id": entry.symbol_id,
+                "name": &entry.name,
+                "scheme": &entry.scheme,
+                "kind": &entry.kind,
+                "lang": &entry.lang,
+                "container": &entry.container,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "prefix": &page.prefix,
+        "limit": page.limit,
+        "entries": entries,
+        "truncated": page.truncated,
+    })))
+}
+
 #[derive(Deserialize)]
 struct V1Refs {
     symbol_id: i64,
@@ -5748,6 +5906,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/xref/spans",
             "/api/v1/context",
             "/api/v1/symbols",
+            "/api/v1/symbols/name-prefix",
             "/api/v1/files",
             "/api/v1/files/prefix",
             "/api/v1/files/basename",
@@ -5798,6 +5957,8 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "diff_max_lines": DEFAULT_DIFF_MAX_LINES,
             "diff_timeout_ms": DEFAULT_DIFF_TIMEOUT_MS,
             "symbols_limit_max": 500,
+            "symbol_name_prefix_limit_default": DEFAULT_SYMBOL_PREFIX_LIMIT,
+            "symbol_name_prefix_limit_max": MAX_SYMBOL_PREFIX_LIMIT,
             "files_limit_max": 500,
             "basename_limit_default": DEFAULT_BASENAME_LIMIT,
             "basename_limit_max": MAX_BASENAME_LIMIT,
@@ -5817,6 +5978,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "query_ast_text_path": true,
             "definition_search": true,
             "symbol_search": true,
+            "symbol_name_prefix_top_k": true,
             "file_path_search": true,
             "file_path_prefix_cursor": true,
             "file_basename_top_k": true,
@@ -8676,6 +8838,50 @@ mod tests {
                 .contains("snapshot metadata is missing"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn symbol_name_prefix_error_mapping_splits_400_409_and_sanitized_500() {
+        let invalid_limit = symbol_name_prefix_api_error(SymbolPrefixQueryError::InvalidLimit {
+            limit: 0,
+            max: 100,
+        });
+        assert_eq!(invalid_limit.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_limit.code, "bad_request");
+        let invalid_prefix = symbol_name_prefix_api_error(SymbolPrefixQueryError::InvalidPrefix {
+            message: "empty".to_string(),
+        });
+        assert_eq!(invalid_prefix.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_prefix.code, "bad_request");
+        let mismatch = symbol_name_prefix_api_error(SymbolPrefixQueryError::SnapshotMismatch {
+            requested: "pin-A".to_string(),
+            loaded: "pin-B".to_string(),
+        });
+        assert_eq!(mismatch.status, StatusCode::CONFLICT);
+        assert_eq!(mismatch.code, "snapshot_mismatch");
+        let storage = symbol_name_prefix_api_error(SymbolPrefixQueryError::Storage {
+            message: "SELECT name FROM symbols failed near /private/index.sqlite secret-token"
+                .to_string(),
+        });
+        assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(storage.code, "internal");
+        assert!(!storage.message.contains("SELECT"));
+        assert!(!storage.message.contains("private"));
+        assert!(!storage.message.contains("secret-token"));
+        let response = storage.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "internal");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("entries").is_none());
+        assert!(body.get("work").is_none());
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("SELECT"), "{body}");
+        assert!(!error.contains("private"), "{body}");
+        assert!(!error.contains("secret-token"), "{body}");
     }
 
     #[tokio::test]

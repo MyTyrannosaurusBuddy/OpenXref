@@ -51,10 +51,10 @@
   区分；这是服务端主动中止本次 worker 执行，不是上游网关故障。错误码已加入
   `error.schema.json`。
 - 未知的额外 query 参数为向前兼容而忽略（`GET /api/v1/file/blame`、
-  `GET /api/v1/file/diff`、`GET /api/v1/files/basename` 与
-  `GET /api/v1/files/basename-prefix` 例外：这些路由拒绝任何未知/预算参数，
-  见 §4.3、§4.4、§8.2、§8.3）；改变检索/身份语义的已知 filter
-  仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
+  `GET /api/v1/file/diff`、`GET /api/v1/files/basename`、
+  `GET /api/v1/files/basename-prefix` 与 `GET /api/v1/symbols/name-prefix`
+  例外：这些路由拒绝任何未知/预算参数，见 §4.3、§4.4、§8.2、§8.3、§8.4）；
+  改变检索/身份语义的已知 filter 仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
   是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
   支持并用 `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
 
@@ -255,6 +255,10 @@ basename 前缀查询 #90 的 `/api/v1/files/basename-prefix` 也列入 `endpoin
 `features.file_basename_prefix_top_k=true`，`limits` 增加
 `basename_prefix_limit_default=20`、`basename_prefix_limit_max=100`（既有
 `file_basename_top_k`/`basename_limit_*` 保持不变）。详见 §8.3。
+固定快照符号名前缀查询 #103 的 `/api/v1/symbols/name-prefix` 也列入
+`endpoints`，`features.symbol_name_prefix_top_k=true`，`limits` 增加
+`symbol_name_prefix_limit_default=20`、`symbol_name_prefix_limit_max=100`
+（既有 `symbol_search`、`symbols_limit_max=500` 等字段保持不变）。详见 §8.4。
 固定快照单目录历史 #93 的 `/api/v1/directory/history` 也列入 `endpoints`，
 独立 `features.directory_history=true`，`limits` 增加
 `directory_history_commit_scan_default=256`、
@@ -1692,12 +1696,26 @@ blame；不做旧提交跳转、rename 追踪、自动预取或滚动加载。
   被忽略，失败保留旧行并再次显示 reload。末页/重启成功仅当 `Load more`/面板
   操作区持有焦点时把焦点交给 `.directory-history-status`/新按钮，用户已移走
   的焦点不抢。
+- **空闲面板复用与首屏失败重试（#101 P2 返工）**：同目录、同 pin、同
+  `viewEpoch`/`detailEpoch`、同面板 `token` 且当前分页 session 已成功加载首屏
+  （`pagesLoaded > 0`、`bodyEl` 仍连接、session 仍 current 且非
+  inFlight/restarting）时，重复激活目录栏 `Directory history` 入口直接复用
+  现有面板：保留已加载条目、进度文本、分页 session/token，不发新请求、不
+  `replaceChildren`、不重置续页位置；仅当激活来自该入口或中性
+  `<body>`/`documentElement` 时把已设 `tabIndex=-1` 的面板聚焦（`.directory-history-panel:focus`
+  有可见 outline），若用户焦点已移到其它元素则不抢焦点。关闭后重开、显式
+  `Reload`、切换目录/pin 或 `viewEpoch`/`detailEpoch` 变化仍启动新面板/新
+  session（现有身份检查不放宽）。仅从未成功加载首屏的分页失败面板追加
+  `.directory-history-retry`（`Retry directory history`）显式重试入口，点击后
+  以固定原 `snapshot_id` + 规范 path 走新 session；不自动重试、不回落 #94
+  one-shot/CURRENT，续页失败仍只有既有 `.directory-history-reload`，不改
+  #94 单次历史行为。
 - **失效/晚响应**：独立 `directoryHistoryPageToken` session identity + 面板
   token + 捕获 `viewEpoch`/`detailEpoch`/`currentPath`/`snapshotId`/规范 path；
   关闭/重开、切目录/文件、Back/Forward、切代/错 pin 均使旧响应无效，不能复活
   面板或追加到新列表。关闭恢复入口焦点；面板操作/错误/续页均不改 URL/history
   或目录列表行。
-- **测试**：`web/tests/xref-nav.spec.ts` 新增 10 项 hermetic：`directory
+- **测试**：`web/tests/xref-nav.spec.ts` 新增 11 项 hermetic：`directory
   history pages use strict #96 query shapes, append in order, and ignore
   duplicate clicks`（严格两参数首屏/单 `page_token` 续页/三页追加/同步重复
   点击/末页 complete/焦点/token 不泄露）；`directory history pages
@@ -1713,7 +1731,13 @@ blame；不做旧提交跳转、rename 追踪、自动预取或滚动加载。
   a new session and drops old delayed continuation`；`directory history pages
   drop late responses after close, directory switch, file open and
   Back/Forward`；`directory history pages require both pages capability and
-  the directory history entry`。全套 `npm run test:ui` **205 passed**。
+  the directory history entry`；#101 P2 返工新增 `directory history pages
+  reuse an idle loaded panel without new requests and first-page failure retry
+  starts a fresh session`（首屏 500 仅显式 `.directory-history-retry` 无自动
+  重试/回落，点击重试后新 session 成功；加载两页保持可续后重复鼠标/键盘
+  激活条目/进度/请求数不变且面板聚焦，焦点移到 Close 时不抢；原 Load more
+  仍用原 token 续第三页；关闭重开仍为新 session 首屏请求）。全套
+  `npm run test:ui` **206 passed**。
   新增真实 `web/tests/directory-history-pages-real.e2e.ts` 2 项（真实 Git
   双代 + 实际 TCP `xref serve --directory-history-pages` loopback + Chromium）：
   `directory history pages match #96 baseline across three pages for literal
@@ -1727,7 +1751,9 @@ blame；不做旧提交跳转、rename 追踪、自动预取或滚动加载。
   legacy 请求；无 `--directory-history-pages` 的真实 server 仍 #94 单次历史，
   capability 为 false、无 Load more）。real e2e 回归 16 项通过（新 directory
   history pages 2 + 原 directory-history-real 4 + file-history-pages-real 4 +
-  file-basename-real 6）；`npm run test:build-base` 通过。复现：
+  file-basename-real 6）；#101 P2 返工复跑 `npm run test:ui` **206 passed**，
+  `directory-history-pages-real.e2e.ts` 2 + `directory-history-real.e2e.ts` 4
+  = **6 passed**，`npm run test:build-base` 通过。复现：
   `cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts directory-history-pages-real.e2e.ts directory-history-real.e2e.ts file-history-pages-real.e2e.ts file-basename-real.e2e.ts`。
 
@@ -2315,7 +2341,7 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
   正常 #98 提交）、`filename prefix suggestion selection Enter ignores repeated
   keydown and next non-repeat keydown clears the guard`（#97 同构慢文件重复
   Enter 不通到显式 #91；无 keyup 时下一非 repeat keydown 清除，新鲜 Enter
-  正常提交）。全套 `npm run test:ui` **205 passed**（含 #88/#91/#97/File
+  正常提交）。全套 `npm run test:ui` **206 passed**（含 #88/#91/#97/File
   path/Full 既有回归）。
   `web/tests/file-path-prefix-real.e2e.ts` 现有 5 项真实 Git + 实际 TCP
   `xref serve` + Chromium：#98 原 2 项（`src/al` 首屏对拍 #74 且不命中
@@ -2640,10 +2666,86 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
   顺序对拍、重名、中文/空格/字面 `%`、键盘与点击使用响应 pin、普通 Enter 显式
   #91 无 limit、deep link；B 代 rename/new pin 隔离与 unavailable pin 零请求）。
   既有 #91 的 8 项 hermetic + 6 项 real e2e 保持通过；当前全套
-  `npm run test:ui` **205 passed**（含 #98/#99/#100/#101 与共用固定模式历史提交门禁），
+  `npm run test:ui` **206 passed**（含 #98/#99/#100/#101 与共用固定模式历史提交门禁），
   `npm run test:build-base` 通过，新 real e2e 2 项与 #91 real e2e 6 项通过。
   复现：`cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-suggestions-real.e2e.ts`。
+
+## 8.4 `GET /api/v1/symbols/name-prefix`（#103 固定快照符号名前缀 Top-K）
+
+独立只读路由，薄转发到已验收的 #102
+`Searcher::symbol_name_prefix_top_k(snapshot_id, prefix, Some(limit))`；不改旧
+`/api/v1/symbols`（子串/offset，见 §7）、`/api/v1/refs` 或
+`/api/v1/relationships` 的参数、排序、字段或兼容性，不做 Web/MCP/CLI、位置
+选择、qualified name、跨项目、模糊/substring、游标/总数/分页或索引格式变更。
+路由不重排、不重扫、不过滤（不加可导航过滤），只序列化库查询结果。
+
+**请求**：必填 `snapshot_id`（必须等于当前已加载快照）与非空字面 `prefix`；
+可选严格十进制 `limit`（默认 20，范围 `1..=100`）。
+
+- **严格三参数白名单与一次编码**：只接受 `snapshot_id`、`prefix`、`limit`；
+  key 与 value 都严格 percent-decode + 有效 UTF-8 校验一次，只判定不写回，
+  不二次解码。未知参数（含 `offset`/`cursor`/`name`/`role`/`path` 及编码 key）、
+  重复 decoded key（含编码变体）、畸形 `%`、非法/截断 UTF-8 一律 typed
+  `400 bad_request`。`prefix` 经一次 form/URL 解码后按 UTF-8 字节字面匹配：
+  不 trim、不转大小写、不做 Unicode 归一化（NFC/NFD 保持不同），不把
+  `%`/`_`/`*` 当通配符；`+` form 解码为空格，字面 `+` 用 `%2B`、字面 `%`
+  用 `%25`（与 #90 同口径）；`snapshot_id`/`prefix` 的值只用于判定/转发，
+  不写回原始 query。
+- **pin 与非法输入**：缺或空 `snapshot_id` 为 `400 bad_request`；与已加载
+  快照不一致（含旧 pin）为 `409 snapshot_mismatch`，由 `check_snapshot` 在
+  输入校验之前判定，绝不读取/切换 CURRENT、不回落或打开工作树。`prefix`
+  缺失/空串、含 NUL、超过 4096 UTF-8 字节沿用 #102 库判据并映射为 typed
+  `400 bad_request`（4096 字节边界合法）；`limit` 十进制 `1..=100`，缺省
+  20，`0`/`101`/空/非数字/`+1`（含 `%2B1`）/小数/负数/溢出/重复均 typed
+  `400 bad_request`，不 clamp。库返回的 `InvalidPrefix`/`InvalidLimit` 为
+  400；库 `SnapshotMismatch` 为 409 `snapshot_mismatch`；`Storage` 等库内/
+  存储错误映射为通用 `500 internal`（`retryable=false`），响应不包含 SQL、
+  路径或内部错误原文。
+- **HEAD**：显式 `405 Method Not Allowed` + `Allow: GET`，空 body，不执行
+  query 提取或数据库查询、零副作用；随后 GET 结果不变。
+- **返回（200）**：仅以下 5 个顶层字段：`snapshot_id`（实际已加载 pin）、
+  `prefix`（回显字面 UTF-8 前缀）、`limit`（生效 K）、`entries[]`、
+  `truncated`（K+1 行 lookahead；恰好 K 不截断）。每项只含 #102 现有身份
+  字段 `symbol_id,name,scheme,kind,lang,container`（`container` 为 SQL NULL
+  时 JSON `null`），按 `name` UTF-8 字节升序再 `symbols.id` 升序，同名不同
+  身份（不同 id/scheme/kind/lang/container）不合并；不 join `symbol_locations`、
+  不伪造/返回位置、不按可导航性过滤（无位置的外部/orphan 身份仍可作为候选
+  返回）。不返回 `total`/`cursor`/`next_cursor`/`work`/`SymbolPrefixTopKWork`
+  或位置字段；条目 `symbol_id` 只在响应 `snapshot_id` 下可解释。
+- **Capabilities**：`endpoints` 包含 `/api/v1/symbols/name-prefix`；
+  `features.symbol_name_prefix_top_k=true`；
+  `limits.symbol_name_prefix_limit_default=20`、
+  `symbol_name_prefix_limit_max=100`；既有 `features.symbol_search`、
+  `limits.symbols_limit_max=500` 等字段保持不变。
+- **测试**：
+  - `crates/xref-server/tests/symbol_name_prefix.rs`
+    `symbols_name_prefix_http_matches_library_oracle_and_strict_query_contract`：
+    真实临时索引（由 `Store::open_rw` 注入任意符号身份并保留 C 源符号）与
+    #102 库逐项对拍完整 JSON/字段/顺序，覆盖 25 个同名异 scheme/kind/lang/
+    container 身份（default 20/K=1/24/25/100、不合并）、7/8 K/K+1、大小写、
+    Unicode NFC/NFD/中文/空格、字面 `%`/`_`/`*`/`+` 与 `%2B`/`%25`/`%2525`
+    一次编码、无位置 orphan、无命中、4096 字节边界合法、非法前缀/limit、
+    缺/空/错 pin（错 pin 先于输入校验，409）、HEAD 405+`Allow: GET`、
+    CURRENT/generations 不变、旧 `symbols`/`refs`/`relationships` 路由回归与
+    capabilities。复现：`cargo test -p xref-server --test symbol_name_prefix -- --nocapture`。
+  - `crates/xref-server/src/lib.rs` 单测
+    `symbol_name_prefix_error_mapping_splits_400_409_and_sanitized_500`：直接
+    验证错误分流 helper：`InvalidLimit`/`InvalidPrefix`→400、`SnapshotMismatch`
+    →409、`Storage`→500 `internal` 且 JSON/消息不泄露注入的 SQL/路径/密钥
+    原文、`retryable=false`、无 `entries`/`work`。复现：
+    `cargo test -p xref-server --lib symbol_name_prefix_error_mapping -- --nocapture`。
+  - `crates/xref-cli/tests/symbol_name_prefix_serve.rs` 2 项真实 Git + 实际
+    TCP `xref serve` + 同代 #102 库 oracle：`cli_serve_symbols_name_prefix_real_git_two_generations_oracle_and_errors`
+    （A/B/C 固定代；A 含 `alpha_old/alpha_keep/alpha_remove/alpha_extra/Alpha_case`，
+    B 改名 `alpha_new`/移除 `alpha_remove`/新增 `alpha_added` 并保留其余；A/B
+    各自逐项对拍 K/K+1/default20/max100、同名不同身份、Unicode/空格/字面
+    `+%_*`/无命中/orphan；B 发布、CURRENT 移动、脏工作树后 A 仍只读 A、B 只读
+    B；A/B 互用错 pin 与 pin C 409；非法参数/重复/编码 400；HEAD 405；旧
+    `symbols`/`refs`/`relationships` 路由回归；CURRENT 与 generation 目录集合
+    不被请求改写）与 `cli_serve_symbols_name_prefix_head_405_and_capabilities`
+    （HEAD 405+Allow GET 后 GET 不变；capabilities endpoint/feature/limits）。
+    复现：`cargo test -p xref-cli --test symbol_name_prefix_serve -- --nocapture`。
 
 ## 9. `GET /api/v1/refs`
 
