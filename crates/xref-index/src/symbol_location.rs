@@ -1,0 +1,798 @@
+//! Fixed-snapshot selected-symbol identity location lookup (#104).
+//!
+//! This module is library-only. The public entry point is the pinned
+//! [`crate::search::Searcher::symbol_location_by_id`] method; the low-level
+//! SQLite helper stays `pub(crate)` so external callers cannot mix loaded
+//! snapshot metadata or bypass the explicit snapshot pin check.
+//!
+//! The lookup is exact by `symbol_id` only (never by name, alias, another
+//! snapshot or the worktree). It uses the existing `symbols` primary key and
+//! `idx_symloc_symbol` index, inspects at most [`MAX_SYMBOL_LOCATION_ROWS`]
+//! location rows for that identity (reporting the actual access count), and
+//! verifies file/location ownership against the already-loaded snapshot before
+//! returning a location. It never changes [`crate::pipeline::INDEX_FORMAT`].
+//!
+//! The low-level helper is crate-private; external callers must use the pinned
+//! [`crate::search::Searcher::symbol_location_by_id`] entry:
+//!
+//! ```compile_fail
+//! use xref_index::symbol_location::query_symbol_location_by_id;
+//! ```
+
+use rusqlite::{params, Connection, OptionalExtension};
+use thiserror::Error;
+
+use crate::search::Searcher;
+use crate::store::FileMeta;
+
+/// Hard upper bound on location rows inspected for one symbol identity.
+///
+/// A definition is returned as soon as the lowest valid definition row is
+/// found in ascending `location_id` order. When no valid definition exists,
+/// all candidate rows are inspected (up to this bound) to choose the
+/// lowest-id valid declaration/other readable location. If a 4097th row
+/// exists while no valid definition has been selected, the query fails closed
+/// with [`SymbolLocationQueryError::LocationLimitExceeded`] instead of
+/// silently skipping a possible higher-priority row.
+pub const MAX_SYMBOL_LOCATION_ROWS: usize = 4096;
+
+/// Identity fields of the selected symbol in the pinned snapshot.
+///
+/// These are the same identity fields used by #102's candidate contract; no
+/// name/alias lookup or merging is performed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolIdentity {
+    pub snapshot_id: String,
+    pub symbol_id: i64,
+    pub name: String,
+    pub scheme: String,
+    pub kind: String,
+    pub lang: String,
+    pub container: Option<String>,
+}
+
+/// One deterministically selected, ownership-validated stored location for a
+/// symbol identity.
+///
+/// `start_byte`/`end_byte` are the stored 0-based UTF-8 byte offsets,
+/// half-open `[start_byte, end_byte)`, into the pinned snapshot file content.
+/// `line`/`col`/`end_line`/`end_col` are the raw stored display-cache values
+/// from `symbol_locations`: **1-based line and 1-based byte column** (the same
+/// convention as the indexer's `Pos`). They are returned verbatim, never
+/// converted to 0-based values and never masqueraded as UTF-16 positions.
+/// `role` is the raw stored role (`definition`, `declaration` or another
+/// stored non-empty role); a non-definition location is never relabeled as a
+/// definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolLocation {
+    pub location_id: i64,
+    pub path: String,
+    pub role: String,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+/// Work counters for one bounded single-identity location lookup.
+///
+/// `symbol_rows_accessed` is the primary-key probe count (0 or 1). For a
+/// known symbol it is 1; `location_rows_accessed` counts only candidate rows
+/// whose `symbol_id` equals the requested identity (never other symbols),
+/// and `invalid_location_rows_skipped` counts candidate rows rejected by
+/// ownership/coordinate validation. `sqlite_vm_steps` is the measured SQLite
+/// VM-step total for the identity and location statements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SymbolLocationWork {
+    pub algorithm: &'static str,
+    pub symbol_rows_accessed: usize,
+    pub location_rows_accessed: usize,
+    pub invalid_location_rows_skipped: usize,
+    pub sqlite_vm_steps: usize,
+}
+
+/// Typed outcome for a known symbol identity.
+///
+/// Unknown `symbol_id` is a separate typed error
+/// ([`SymbolLocationQueryError::UnknownSymbol`]); a known identity with no
+/// readable local location (orphan/external/all candidate rows rejected) is
+/// [`SymbolLocationResolution::NoReadableLocation`], distinct from both a
+/// location and an unknown id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SymbolLocationResolution {
+    Located {
+        identity: SymbolIdentity,
+        location: SymbolLocation,
+        work: SymbolLocationWork,
+    },
+    NoReadableLocation {
+        identity: SymbolIdentity,
+        work: SymbolLocationWork,
+    },
+}
+
+/// Typed errors for the fixed-snapshot single-identity location lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SymbolLocationQueryError {
+    #[error(
+        "symbol location snapshot pin {requested:?} does not match loaded snapshot {loaded:?}"
+    )]
+    SnapshotMismatch { requested: String, loaded: String },
+    #[error("symbol {symbol_id} does not exist in snapshot {snapshot_id}")]
+    UnknownSymbol { snapshot_id: String, symbol_id: i64 },
+    #[error(
+        "symbol {symbol_id} in snapshot {snapshot_id} exceeds the {limit}-row location inspection bound"
+    )]
+    LocationLimitExceeded {
+        snapshot_id: String,
+        symbol_id: i64,
+        limit: usize,
+    },
+    #[error("symbol location query storage error: {message}")]
+    Storage { message: String },
+}
+
+const SYMBOL_LOCATION_ALGORITHM: &str = "sqlite_symbol_locations_identity_index";
+
+/// Exact identity probe by `symbols.id` primary key. Never probes by name,
+/// alias or another generation.
+pub(crate) const SYMBOL_IDENTITY_BY_ID_SQL: &str = "\
+SELECT id, name, scheme, kind, lang, container
+FROM symbols
+WHERE id = ?1";
+
+/// Candidate locations for one exact identity, in stable location-id order.
+/// `idx_symloc_symbol` bounds the scan to the requested symbol's rows; the
+/// `files` probe is a primary-key lookup. No temp B-tree or other-symbol scan
+/// is used. Bad/orphan file rows still surface through the LEFT JOIN so they
+/// can be counted and skipped rather than treated as jumpable.
+pub(crate) const SYMBOL_LOCATION_CANDIDATES_SQL: &str = "\
+SELECT l.id, l.file_id, l.role, l.start_byte, l.end_byte,
+       l.line, l.col, l.end_line, l.end_col,
+       f.path, f.hash, f.size, f.content_pack
+FROM symbol_locations l
+LEFT JOIN files f ON f.id = l.file_id
+WHERE l.symbol_id = ?1
+ORDER BY l.id ASC
+LIMIT ?2";
+
+fn storage_error(error: rusqlite::Error) -> SymbolLocationQueryError {
+    SymbolLocationQueryError::Storage {
+        message: error.to_string(),
+    }
+}
+
+/// Strict normalized repo-relative path check for a loaded file record.
+/// Rejects absolute/drive/UNC/traversal/empty-component paths and control
+/// bytes; Unicode, spaces and literal `%` stay ordinary characters.
+pub(crate) fn is_safe_repo_relative_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 4096
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if path.starts_with('/') || path.contains('\\') || path.contains(':') {
+        return false;
+    }
+    path.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// UTF-8 boundary check from bytes alone (O(1)); avoids converting or
+/// scanning the whole file for a single location.
+pub(crate) fn is_utf8_boundary(bytes: &[u8], position: usize) -> bool {
+    position <= bytes.len() && (position == bytes.len() || (bytes[position] & 0xC0) != 0x80)
+}
+
+struct LocationCandidateRow {
+    location_id: i64,
+    file_id: i64,
+    role: String,
+    start_byte: i64,
+    end_byte: i64,
+    line: i64,
+    col: i64,
+    end_line: i64,
+    end_col: i64,
+    db_path: Option<String>,
+    db_hash: Option<String>,
+    db_size: Option<i64>,
+    db_content_pack: Option<String>,
+}
+
+fn read_candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocationCandidateRow> {
+    Ok(LocationCandidateRow {
+        location_id: row.get(0)?,
+        file_id: row.get(1)?,
+        role: row.get(2)?,
+        start_byte: row.get(3)?,
+        end_byte: row.get(4)?,
+        line: row.get(5)?,
+        col: row.get(6)?,
+        end_line: row.get(7)?,
+        end_col: row.get(8)?,
+        db_path: row.get(9)?,
+        db_hash: row.get(10)?,
+        db_size: row.get(11)?,
+        db_content_pack: row.get(12)?,
+    })
+}
+
+fn validate_candidate(searcher: &Searcher, row: LocationCandidateRow) -> Option<SymbolLocation> {
+    // Raw stored role: non-empty, no NUL/control bytes; never rewritten.
+    if row.role.is_empty() || row.role.contains('\0') || row.role.chars().any(char::is_control) {
+        return None;
+    }
+    let start_byte = u32::try_from(row.start_byte).ok()?;
+    let end_byte = u32::try_from(row.end_byte).ok()?;
+    let line = u32::try_from(row.line).ok()?;
+    let col = u32::try_from(row.col).ok()?;
+    let end_line = u32::try_from(row.end_line).ok()?;
+    let end_col = u32::try_from(row.end_col).ok()?;
+    if start_byte >= end_byte {
+        return None;
+    }
+    // Stored display cache is 1-based line / 1-based byte column; reject
+    // impossible values without recomputing or converting them.
+    if line == 0 || col == 0 || end_line == 0 || end_col == 0 || end_line < line {
+        return None;
+    }
+    if end_line == line && end_col <= col {
+        return None;
+    }
+
+    let db_path = row.db_path?;
+    let db_hash = row.db_hash?;
+    let db_size_i64 = row.db_size?;
+    let db_content_pack = row.db_content_pack?;
+    if db_size_i64 < 0 {
+        return None;
+    }
+    let db_size = db_size_i64 as u64;
+
+    // Ownership against the already-loaded snapshot: the file id, path,
+    // hash, size and pack must agree with the snapshot's loaded FileMeta.
+    let meta: &FileMeta = searcher.loaded_file_meta(row.file_id)?;
+    if meta.path != db_path
+        || meta.hash != db_hash
+        || meta.size != db_size
+        || meta.content_pack != db_content_pack
+    {
+        return None;
+    }
+    if !is_safe_repo_relative_path(&meta.path) {
+        return None;
+    }
+    // Lexical root containment when the immutable manifest records a root;
+    // no worktree/filesystem access is performed.
+    if let Some(root) = searcher.source_root() {
+        let joined = root.join(&meta.path);
+        if xref_core::path::normalize_path(root, &joined).as_deref() != Some(meta.path.as_str()) {
+            return None;
+        }
+    }
+
+    let bytes = searcher.loaded_file_bytes(meta)?;
+    if bytes.len() as u64 != meta.size {
+        return None;
+    }
+    let start = start_byte as usize;
+    let end = end_byte as usize;
+    if end > bytes.len() || !is_utf8_boundary(bytes, start) || !is_utf8_boundary(bytes, end) {
+        return None;
+    }
+
+    Some(SymbolLocation {
+        location_id: row.location_id,
+        path: meta.path.clone(),
+        role: row.role,
+        start_byte,
+        end_byte,
+        line,
+        col,
+        end_line,
+        end_col,
+    })
+}
+
+/// Crate-internal low-level lookup used by the pinned public `Searcher` entry
+/// and module work-count tests. Unknown id is an error; a known identity with
+/// no readable location returns `NoReadableLocation`. Every candidate row is
+/// scoped to the requested identity and validated against the loaded snapshot.
+pub(crate) fn query_symbol_location_by_id(
+    searcher: &Searcher,
+    symbol_id: i64,
+) -> Result<SymbolLocationResolution, SymbolLocationQueryError> {
+    let conn: &Connection = searcher.store().conn();
+    let snapshot_id = searcher.snapshot_id().to_string();
+
+    // 1. Prove the identity exists in this snapshot by primary-key lookup.
+    let mut identity_stmt = conn
+        .prepare(SYMBOL_IDENTITY_BY_ID_SQL)
+        .map_err(storage_error)?;
+    let identity_row: Option<(i64, String, String, String, String, Option<String>)> = identity_stmt
+        .query_row(params![symbol_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .optional()
+        .map_err(storage_error)?;
+    let symbol_steps = identity_stmt
+        .get_status(rusqlite::StatementStatus::VmStep)
+        .max(0) as usize;
+    drop(identity_stmt);
+
+    let Some((id, name, scheme, kind, lang, container)) = identity_row else {
+        return Err(SymbolLocationQueryError::UnknownSymbol {
+            snapshot_id,
+            symbol_id,
+        });
+    };
+    let identity = SymbolIdentity {
+        snapshot_id: snapshot_id.clone(),
+        symbol_id: id,
+        name,
+        scheme,
+        kind,
+        lang,
+        container,
+    };
+
+    // 2. Inspect only this identity's location rows (bounded hard cap).
+    let requested_limit = MAX_SYMBOL_LOCATION_ROWS.saturating_add(1) as i64;
+    let mut location_stmt = conn
+        .prepare(SYMBOL_LOCATION_CANDIDATES_SQL)
+        .map_err(storage_error)?;
+    let mut location_rows_accessed = 0usize;
+    let mut invalid_location_rows_skipped = 0usize;
+    let mut chosen: Option<SymbolLocation> = None;
+    let mut location_limit_exceeded = false;
+    {
+        let mut rows = location_stmt
+            .query(params![symbol_id, requested_limit])
+            .map_err(storage_error)?;
+        loop {
+            let Some(row) = rows.next().map_err(storage_error)? else {
+                break;
+            };
+            if location_rows_accessed == MAX_SYMBOL_LOCATION_ROWS {
+                location_limit_exceeded = true;
+                break;
+            }
+            location_rows_accessed += 1;
+            let candidate = read_candidate_row(row).map_err(storage_error)?;
+            let Some(location) = validate_candidate(searcher, candidate) else {
+                invalid_location_rows_skipped += 1;
+                continue;
+            };
+            if location.role == "definition" {
+                // Rows arrive in ascending location-id order; the first valid
+                // definition is the deterministic lowest-id definition.
+                chosen = Some(location);
+                break;
+            }
+            let replace = match &chosen {
+                None => true,
+                Some(current) => {
+                    let new_priority = if location.role == "declaration" {
+                        1u8
+                    } else {
+                        2u8
+                    };
+                    let current_priority = if current.role == "declaration" {
+                        1u8
+                    } else {
+                        2u8
+                    };
+                    (new_priority, location.location_id) < (current_priority, current.location_id)
+                }
+            };
+            if replace {
+                chosen = Some(location);
+            }
+        }
+    }
+    let location_steps = location_stmt
+        .get_status(rusqlite::StatementStatus::VmStep)
+        .max(0) as usize;
+    drop(location_stmt);
+
+    if location_limit_exceeded {
+        return Err(SymbolLocationQueryError::LocationLimitExceeded {
+            snapshot_id,
+            symbol_id,
+            limit: MAX_SYMBOL_LOCATION_ROWS,
+        });
+    }
+    let work = SymbolLocationWork {
+        algorithm: SYMBOL_LOCATION_ALGORITHM,
+        symbol_rows_accessed: 1,
+        location_rows_accessed,
+        invalid_location_rows_skipped,
+        sqlite_vm_steps: symbol_steps.saturating_add(location_steps),
+    };
+    Ok(match chosen {
+        Some(location) => SymbolLocationResolution::Located {
+            identity,
+            location,
+            work,
+        },
+        None => SymbolLocationResolution::NoReadableLocation { identity, work },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{build_index, IndexOptions};
+    use crate::store::Store;
+    use std::fs;
+    use std::path::Path;
+
+    fn plan_details(conn: &Connection, sql: &str, params: &[i64]) -> String {
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&explain).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap();
+        rows.map(|row| row.unwrap()).collect::<Vec<_>>().join("; ")
+    }
+
+    #[test]
+    fn validation_helpers_reject_absolute_traversal_control_and_mid_utf8_offsets() {
+        for good in ["a.c", "src/a b.c", "src/中文 空格%目录.c", "a/b/c.c"] {
+            assert!(is_safe_repo_relative_path(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../outside.c",
+            "src/../outside.c",
+            "src//a.c",
+            "src/./a.c",
+            "src\\a.c",
+            "C:/outside.c",
+            "src/a\0.c",
+            "src/a\n.c",
+        ] {
+            assert!(!is_safe_repo_relative_path(bad), "{bad:?}");
+        }
+        let bytes = "é".as_bytes(); // C3 A9
+        assert!(is_utf8_boundary(bytes, 0));
+        assert!(!is_utf8_boundary(bytes, 1));
+        assert!(is_utf8_boundary(bytes, 2));
+        assert!(!is_utf8_boundary(bytes, 3));
+    }
+
+    #[test]
+    fn query_plan_uses_identity_primary_key_and_symbol_location_index_without_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep().join("symbol-location-plan.sqlite");
+        let store = Store::create(&path).unwrap();
+        let identity_plan = plan_details(store.conn(), SYMBOL_IDENTITY_BY_ID_SQL, &[1]);
+        eprintln!("[symbol-location] identity plan: {identity_plan}");
+        assert!(
+            identity_plan.contains("SEARCH symbols USING INTEGER PRIMARY KEY"),
+            "{identity_plan}"
+        );
+        assert!(!identity_plan.contains("SCAN"), "{identity_plan}");
+
+        let location_plan = plan_details(store.conn(), SYMBOL_LOCATION_CANDIDATES_SQL, &[1, 4097]);
+        eprintln!("[symbol-location] location plan: {location_plan}");
+        assert!(
+            location_plan.contains("SEARCH l USING INDEX idx_symloc_symbol"),
+            "{location_plan}"
+        );
+        assert!(
+            location_plan.contains("SEARCH f USING INTEGER PRIMARY KEY"),
+            "{location_plan}"
+        );
+        assert!(!location_plan.contains("SCAN"), "{location_plan}");
+        assert!(
+            !location_plan.to_ascii_uppercase().contains("TEMP B-TREE"),
+            "{location_plan}"
+        );
+    }
+
+    fn build_searcher_with_unrelated(
+        unrelated: usize,
+        target_locations: usize,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Searcher, i64) {
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        let content = "int seed_symbol(void) { return 0; }\n";
+        fs::write(root.path().join("seed.c"), content).unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let gen = fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let db = idx
+            .path()
+            .join("generations")
+            .join(&gen)
+            .join("index.sqlite");
+        let target_id;
+        {
+            let mut store = Store::open_rw(&db).unwrap();
+            let file_id: i64 = store
+                .conn()
+                .query_row("SELECT id FROM files WHERE path='seed.c'", [], |r| r.get(0))
+                .unwrap();
+            // Target identity with valid locations; insert locations first so
+            // the target symbol id can be referenced from the location row.
+            target_id = store
+                .upsert_symbol(
+                    "l1",
+                    "mass_target",
+                    None,
+                    "c",
+                    "mass_target",
+                    "function",
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    "l1",
+                )
+                .unwrap();
+            for i in 0..target_locations {
+                store
+                    .insert_symbol_location(
+                        target_id,
+                        file_id,
+                        0,
+                        3,
+                        1,
+                        1,
+                        1,
+                        4,
+                        if i == 0 { "definition" } else { "declaration" },
+                    )
+                    .unwrap();
+            }
+            let tx = store.conn();
+            tx.execute_batch("BEGIN").unwrap();
+            {
+                let mut sym_stmt = tx
+                    .prepare(
+                        "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,container,origin,confidence)
+                         VALUES('l1',?1,NULL,'c',?2,'function',NULL,'l1','heuristic')",
+                    )
+                    .unwrap();
+                let mut loc_stmt = tx
+                    .prepare(
+                        "INSERT INTO symbol_locations(symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role,origin)
+                         VALUES(?1,?2,0,3,1,1,1,4,'definition','l1')",
+                    )
+                    .unwrap();
+                for i in 0..unrelated {
+                    let key = format!("unrelated_key_{i:06}");
+                    let name = format!("unrelated_{i:06}");
+                    sym_stmt.execute(params![key, name]).unwrap();
+                    let id = tx.last_insert_rowid();
+                    loc_stmt.execute(params![id, file_id]).unwrap();
+                }
+            }
+            tx.execute_batch("COMMIT").unwrap();
+        }
+        let searcher = Searcher::open_generation(Path::new(""), idx.path(), &gen).unwrap();
+        (root, idx, searcher, target_id)
+    }
+
+    #[test]
+    fn ten_k_to_hundred_k_unrelated_symbols_and_locations_stay_bounded_with_index_plan() {
+        let mut measurements = Vec::new();
+        for count in [10_000usize, 100_000usize] {
+            let (_root, _idx, searcher, target_id) = build_searcher_with_unrelated(count, 1);
+            let pin = searcher.snapshot_id();
+            let resolution = searcher.symbol_location_by_id(pin, target_id).unwrap();
+            let SymbolLocationResolution::Located {
+                identity,
+                location,
+                work,
+            } = resolution
+            else {
+                panic!("target symbol must be located");
+            };
+            assert_eq!(identity.snapshot_id, pin);
+            assert_eq!(identity.symbol_id, target_id);
+            assert_eq!(identity.name, "mass_target");
+            assert_eq!(location.location_id > 0, true);
+            assert_eq!(location.path, "seed.c");
+            assert_eq!(location.role, "definition");
+            assert_eq!(
+                (location.start_byte, location.end_byte),
+                (0, 3),
+                "0-based half-open byte range"
+            );
+            assert_eq!(
+                (
+                    location.line,
+                    location.col,
+                    location.end_line,
+                    location.end_col
+                ),
+                (1, 1, 1, 4),
+                "stored 1-based line/byte-column display cache is preserved"
+            );
+            assert_eq!(work.algorithm, SYMBOL_LOCATION_ALGORITHM);
+            assert_eq!(work.symbol_rows_accessed, 1);
+            assert_eq!(work.location_rows_accessed, 1);
+            assert_eq!(work.invalid_location_rows_skipped, 0);
+            assert!(work.sqlite_vm_steps > 0);
+            let plan = plan_details(
+                searcher.store().conn(),
+                SYMBOL_LOCATION_CANDIDATES_SQL,
+                &[target_id, 4097],
+            );
+            assert!(plan.contains("idx_symloc_symbol"), "{plan}");
+            assert!(!plan.contains("SCAN"), "{plan}");
+            assert!(!plan.to_ascii_uppercase().contains("TEMP B-TREE"), "{plan}");
+            eprintln!(
+                "[symbol-location] rows={count} plan={plan} vm_steps={} accessed={}/{}",
+                work.sqlite_vm_steps, work.location_rows_accessed, work.symbol_rows_accessed
+            );
+            measurements.push((count, work.sqlite_vm_steps));
+        }
+        let (small_count, small_steps) = measurements[0];
+        let (large_count, large_steps) = measurements[1];
+        assert_eq!((small_count, large_count), (10_000, 100_000));
+        assert!(
+            large_steps <= small_steps + 100,
+            "10k->100k unrelated symbols/locations must not raise VM steps: {small_steps} -> {large_steps}"
+        );
+        assert!(large_steps < 2_000, "bounded VM steps: {large_steps}");
+    }
+
+    fn build_minimal_index() -> (tempfile::TempDir, tempfile::TempDir, String, i64) {
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("seed.c"),
+            "int seed_symbol(void) { return 0; }\n",
+        )
+        .unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let gen = fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let db = idx
+            .path()
+            .join("generations")
+            .join(&gen)
+            .join("index.sqlite");
+        let store = Store::open(&db).unwrap();
+        let file_id: i64 = store
+            .conn()
+            .query_row("SELECT id FROM files WHERE path='seed.c'", [], |r| r.get(0))
+            .unwrap();
+        (root, idx, gen, file_id)
+    }
+
+    #[test]
+    fn declaration_only_target_is_measured_and_selects_lowest_location_id() {
+        let (_root, idx, gen, file_id) = build_minimal_index();
+        let db = idx
+            .path()
+            .join("generations")
+            .join(&gen)
+            .join("index.sqlite");
+        let (symbol_id, first_location_id) = {
+            let mut store = Store::open_rw(&db).unwrap();
+            let symbol_id = store
+                .upsert_symbol(
+                    "l1",
+                    "decl_many",
+                    None,
+                    "c",
+                    "decl_many",
+                    "function",
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    "l1",
+                )
+                .unwrap();
+            let mut first = None;
+            for _ in 0..30 {
+                store
+                    .insert_symbol_location(symbol_id, file_id, 0, 3, 1, 1, 1, 4, "declaration")
+                    .unwrap();
+                if first.is_none() {
+                    first = Some(store.conn().last_insert_rowid());
+                }
+            }
+            (symbol_id, first.unwrap())
+        };
+        let searcher = Searcher::open_generation(Path::new(""), idx.path(), &gen).unwrap();
+        let pin = searcher.snapshot_id();
+        let SymbolLocationResolution::Located { location, work, .. } =
+            searcher.symbol_location_by_id(pin, symbol_id).unwrap()
+        else {
+            panic!("expected declaration fallback");
+        };
+        assert_eq!(location.role, "declaration");
+        assert_eq!(location.location_id, first_location_id);
+        assert_eq!(work.algorithm, SYMBOL_LOCATION_ALGORITHM);
+        assert_eq!(work.symbol_rows_accessed, 1);
+        assert_eq!(work.location_rows_accessed, 30);
+        assert_eq!(work.invalid_location_rows_skipped, 0);
+        assert!(work.sqlite_vm_steps > 0);
+    }
+
+    #[test]
+    fn location_scan_fails_closed_above_hard_cap() {
+        let (_root, idx, gen, file_id) = build_minimal_index();
+        let db = idx
+            .path()
+            .join("generations")
+            .join(&gen)
+            .join("index.sqlite");
+        let symbol_id = {
+            let mut store = Store::open_rw(&db).unwrap();
+            let symbol_id = store
+                .upsert_symbol(
+                    "l1",
+                    "too_many_locations",
+                    None,
+                    "c",
+                    "too_many_locations",
+                    "function",
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    "l1",
+                )
+                .unwrap();
+            let conn = store.conn();
+            conn.execute_batch("BEGIN").unwrap();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "INSERT INTO symbol_locations
+                         (symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role,origin)
+                         VALUES(?1,?2,0,3,1,1,1,4,'declaration','l1')",
+                    )
+                    .unwrap();
+                for _ in 0..=MAX_SYMBOL_LOCATION_ROWS {
+                    stmt.execute(params![symbol_id, file_id]).unwrap();
+                }
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            symbol_id
+        };
+        let searcher = Searcher::open_generation(Path::new(""), idx.path(), &gen).unwrap();
+        let pin = searcher.snapshot_id();
+        match searcher.symbol_location_by_id(pin, symbol_id) {
+            Err(SymbolLocationQueryError::LocationLimitExceeded {
+                snapshot_id,
+                symbol_id: got,
+                limit,
+            }) => {
+                assert_eq!(snapshot_id, pin);
+                assert_eq!(got, symbol_id);
+                assert_eq!(limit, MAX_SYMBOL_LOCATION_ROWS);
+            }
+            other => panic!("expected typed LocationLimitExceeded, got {other:?}"),
+        }
+    }
+}

@@ -21,6 +21,10 @@ use crate::store::{
     FileMeta, RelationshipDirection, RelationshipPage, RelationshipQueryError, Store,
     DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
 };
+pub use crate::symbol_location::{
+    SymbolIdentity, SymbolLocation, SymbolLocationQueryError, SymbolLocationResolution,
+    SymbolLocationWork, MAX_SYMBOL_LOCATION_ROWS,
+};
 pub use crate::symbol_prefix::{
     SymbolPrefixEntry, SymbolPrefixQueryError, SymbolPrefixTopKPage, SymbolPrefixTopKWork,
     DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_BYTES, MAX_SYMBOL_PREFIX_LIMIT,
@@ -1328,6 +1332,18 @@ impl Searcher {
         pack.get(start..end)
     }
 
+    /// Loaded-snapshot file metadata for ownership validation (#104). This is
+    /// crate-private so external callers cannot mix a Store with another
+    /// snapshot's metadata through the location helper.
+    pub(crate) fn loaded_file_meta(&self, file_id: i64) -> Option<&FileMeta> {
+        self.snapshot.files.get(&file_id)
+    }
+
+    /// Loaded-snapshot immutable file bytes for ownership validation (#104).
+    pub(crate) fn loaded_file_bytes(&self, meta: &FileMeta) -> Option<&[u8]> {
+        self.content_bytes(meta)
+    }
+
     /// Directory listing derived from the immutable snapshot directory index.
     pub fn tree(&self, prefix: &str, depth: usize) -> Vec<TreeEntry> {
         self.tree_with_work(prefix, depth).0
@@ -1523,6 +1539,43 @@ impl Searcher {
             truncated,
             work,
         })
+    }
+
+    /// Bounded fixed-snapshot single-identity location lookup (#104).
+    ///
+    /// `snapshot_id` is a required explicit pin and must equal this loaded
+    /// searcher's snapshot; a mismatch returns typed
+    /// [`SymbolLocationQueryError::SnapshotMismatch`] and never switches to
+    /// CURRENT, consults the worktree, or looks up by name/alias in another
+    /// snapshot. The lookup is exact by `symbol_id` only: an unknown id is a
+    /// separate typed [`SymbolLocationQueryError::UnknownSymbol`], while a
+    /// known identity with no readable local location (orphan/external or
+    /// only rejected candidate rows) returns
+    /// [`SymbolLocationResolution::NoReadableLocation`].
+    ///
+    /// Candidate rows are restricted to this identity through
+    /// `idx_symloc_symbol`, inspected in ascending stable location-id order up
+    /// to [`MAX_SYMBOL_LOCATION_ROWS`], and validated against the already-loaded
+    /// snapshot (file identity/hash/size/pack, normalized repo-relative path,
+    /// manifest-root containment, half-open byte bounds and UTF-8 boundaries).
+    /// Selected policy: a valid `definition` wins; otherwise the lowest-id
+    /// valid `declaration`, then the lowest-id valid other readable role, is
+    /// returned with its raw stored role (never relabeled as definition).
+    /// `work` reports the exact identity/location row access counts and SQLite
+    /// VM steps; no full candidate list or batch lookup is performed, and no
+    /// conversion to 0-based UTF-16 line/character coordinates is done.
+    pub fn symbol_location_by_id(
+        &self,
+        snapshot_id: &str,
+        symbol_id: i64,
+    ) -> std::result::Result<SymbolLocationResolution, SymbolLocationQueryError> {
+        if snapshot_id != self.snapshot_id() {
+            return Err(SymbolLocationQueryError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id().to_string(),
+            });
+        }
+        crate::symbol_location::query_symbol_location_by_id(self, symbol_id)
     }
 }
 

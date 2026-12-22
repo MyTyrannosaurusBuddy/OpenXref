@@ -11,6 +11,7 @@ pub mod search;
 pub mod segments;
 mod source;
 pub mod store;
+pub mod symbol_location;
 pub mod symbol_prefix;
 pub mod tree_index;
 
@@ -23,6 +24,10 @@ pub use search::{
 pub use store::{
     RelationshipDirection, RelationshipEdge, RelationshipPage, RelationshipQueryError, Store,
     DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
+};
+pub use symbol_location::{
+    SymbolIdentity, SymbolLocation, SymbolLocationQueryError, SymbolLocationResolution,
+    SymbolLocationWork, MAX_SYMBOL_LOCATION_ROWS,
 };
 pub use symbol_prefix::{
     SymbolPrefixEntry, SymbolPrefixQueryError, SymbolPrefixTopKPage, SymbolPrefixTopKWork,

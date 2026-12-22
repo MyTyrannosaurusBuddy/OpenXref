@@ -1,11 +1,12 @@
-# Tree 直接子项目录索引、路径前缀 Top-K、精确/前缀 basename Top-K、大目录有界分页与符号名前缀 Top-K（#38/#60/#86/#89/#102）
+# Tree 直接子项目录索引、路径前缀 Top-K、精确/前缀 basename Top-K、大目录有界分页、符号名前缀 Top-K 与单身份位置定位（#38/#60/#86/#89/#102/#104）
 
 本文件包含已验收的 `PathDirectoryIndex` 直接孩子索引、“大目录的有界直接孩子
 分页”切片、库内“规范化路径前缀 Quick Open 有界 Top-K”切片（#60）、库内
 “精确 basename Top-K”切片（#86，选型 A：快照构建时预排序的 basename bucket）、
 库内“basename 前缀 Top-K”切片（#89，共享有序 basename 键序列 + 预排序
-bucket），以及库内“固定快照符号名前缀 Top-K 候选身份查询”切片（#102，
-复用 `symbols.name` SQLite 索引的有界字节范围查询）。
+bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切片（#102，
+复用 `symbols.name` SQLite 索引的有界字节范围查询），以及库内“固定快照单
+身份位置定位”切片（#104，按显式 `symbol_id` 精确查询并验证其可读本地位置）。
 旧 `/api/v1/tree` 请求（无 `limit`/`cursor`）响应与行为保持兼容；显式 opt-in
 分页只支持 `depth=1`，不做递归分页、autocomplete、substring 或 UI 改造。
 更深 `depth` 仍支持且与旧实现逐项一致。
@@ -462,6 +463,110 @@ bucket），以及库内“固定快照符号名前缀 Top-K 候选身份查询�
 - 明确未覆盖：无 HTTP/Web/MCP/remote API、qualified name、跳转位置选择、
   可导航过滤、跨项目、fuzzy/substring/大小写折叠、total/分页/游标、持久化索引
   迁移或 release 性能/SLO 承诺。
+
+## 固定快照单身份位置定位（#104）
+
+- **范围**：仅 `xref-index` 库内入口，解决“选中某个 `symbol_id` 后按同一快照
+  定位这个精确身份”的一个位置；不做新 HTTP/Web/MCP、自动补全、候选列表或
+  批量位置查询，不改旧 Symbol/refs/关系 API、SQLite schema/INDEX_FORMAT 或
+  工作树/CURRENT。
+- **公开 API（只带 pin）**：新增 `crates/xref-index/src/symbol_location.rs`，
+  唯一公共入口为
+  `Searcher::symbol_location_by_id(snapshot_id, symbol_id) -> Result<SymbolLocationResolution, SymbolLocationQueryError>`。
+  `snapshot_id` 必须显式给出并先与已加载快照比较：不匹配/空 pin 返回 typed
+  `SnapshotMismatch { requested, loaded }`（即使 id 未知也先报错），绝不切换
+  CURRENT、不读工作树、不按同名/别名/另一个快照兜底。低层
+  `query_symbol_location_by_id` 为 `pub(crate)`，模块文档的 `compile_fail`
+  doctest 锁定仓外无法绕过 pin 调用低层 helper。类型/常量经
+  `xref_index::symbol_location`、`xref_index::search` 与 crate root 导出。
+- **结果与错误区分**：`SymbolLocationResolution` 是带穷尽分支的 typed 结果：
+  - `Located { identity: SymbolIdentity { snapshot_id, symbol_id, name, scheme,
+    kind, lang, container }, location: SymbolLocation, work: SymbolLocationWork }`
+  - `NoReadableLocation { identity, work }`（已知身份但无本地可读位置：
+    orphan/external、无 `symbol_locations` 行或全部候选行未通过归属校验）
+  - 未知 `symbol_id` 是独立 typed 错误
+    `SymbolLocationQueryError::UnknownSymbol { snapshot_id, symbol_id }`，与
+    “已知但无位置”严格区分；另有
+    `LocationLimitExceeded { snapshot_id, symbol_id, limit }`（超过 4096 行
+    候选上限且尚未选出有效定义，fail-closed）与 `Storage { message }`。
+- **位置选择与角色**：只按目标 `symbol_id` 的 `symbol_locations` 行（`WHERE
+  l.symbol_id=?1 ORDER BY l.id ASC`）确定性选择：有效 `definition` 优先（按
+  location id 升序，遇到首个有效定义即返回）；否则最低 location id 的有效
+  `declaration`；否则最低 location id 的其它非空可读 `role`。返回的 `role`
+  是存储原值，绝不把声明/其它 role 改写成 `definition`；`location_id` 为稳定
+  存储 id。不返回完整候选列表/多定义展开。
+- **坐标口径**：`SymbolLocation` 的 `start_byte`/`end_byte` 是存储真值：
+  **0-based UTF-8 字节偏移半开区间 `[start_byte, end_byte)`**。`line`/`col`/
+  `end_line`/`end_col` 原样返回 `symbol_locations` 的存储展示缓存（与
+  tree-sitter/SCIP `Pos` 一致：**1-based 行号、1-based 字节列**），不伪装成
+  0-based，也不换算成 UTF-16；调用方需按明确单位使用。Rustdoc 对每个字段重复
+  标注单位。
+- **已装载索引归属校验（坏行跳过、不跳假位置）**：候选行只在
+  `symbol_locations` 中按 `idx_symloc_symbol` 访问目标 id，`LEFT JOIN files`
+  按主键查文件。对每行验证：role 非空/无控制字符；字节偏移、line/col 为有效
+  非负 u32 且 `start_byte < end_byte`、1-based 坐标正值与起止顺序合理；文件行
+  存在且与**已装载快照** `FileMeta` 的 `path/hash/size/content_pack` 完全
+  一致；`path` 是严格的规范化 repo-relative 路径（拒绝绝对路径、盘符/冒号、
+  反斜杠、空段、`.`/`..`、NUL/控制字符）；manifest 有 root 时另行词法验证
+  `root.join(path)` 归一到同一相对路径（不访问工作树/文件系统）；从已装载
+  content pack 取字节验证 `end_byte` 不越界且起止都是 UTF-8 字符边界（O(1)
+  边界检查）。未通过的行计入 `invalid_location_rows_skipped` 并继续找下一
+  候选；因此根外、旧代/混用元数据或坏字节记录都不会被返回为可跳位置。
+- **SQL 查询计划与工作量**：身份探针
+  `SELECT ... FROM symbols WHERE id=?1` 计划为
+  `SEARCH symbols USING INTEGER PRIMARY KEY (rowid=?)`；位置候选
+  `SELECT ... FROM symbol_locations l LEFT JOIN files f ON f.id=l.file_id
+  WHERE l.symbol_id=?1 ORDER BY l.id ASC LIMIT ?2` 计划为
+  `SEARCH l USING INDEX idx_symloc_symbol (symbol_id=?)` +
+  `SEARCH f USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN`，无 `SCAN`、无
+  `TEMP B-TREE`。无确定性定义时最多读取 4096 行目标身份候选（4097 行则
+  `LocationLimitExceeded`）；定义在首行即提前返回不多读。`work` 报告
+  `algorithm="sqlite_symbol_locations_identity_index"`、
+  `symbol_rows_accessed`（1）、`location_rows_accessed`（实际读取候选行数，
+  含坏行）、`invalid_location_rows_skipped` 与两条语句 `StatementStatus::VmStep`
+  之和。10k→100k 大量无关 symbols+locations 实测均只访问目标 1 行身份 +
+  1 行位置，SQLite VM steps 均 **44**（本机 debug 观测，不是 release SLO）。
+- **测试与回归**：
+  - 模块单测 `crates/xref-index/src/symbol_location.rs` **5 passed**：
+    `validation_helpers_reject_absolute_traversal_control_and_mid_utf8_offsets`、
+    `query_plan_uses_identity_primary_key_and_symbol_location_index_without_scans`、
+    `ten_k_to_hundred_k_unrelated_symbols_and_locations_stay_bounded_with_index_plan`、
+    `declaration_only_target_is_measured_and_selects_lowest_location_id`、
+    `location_scan_fails_closed_above_hard_cap`。10k/100k 实测 `accessed=1/1`、
+    `vm_steps=44/44`，query plan 见上。复现：
+    `cargo test -p xref-index --lib symbol_location::tests -- --nocapture`。
+  - 集成测试 `crates/xref-index/tests/symbol_location.rs` **1 passed**：
+    `symbol_location_two_real_git_generations_oracle_priority_bad_rows_and_pins`
+    — 真实 Git 两代 A/B：A 有 `shared_name`（`src/dual_a.c` 与 `src/dual_b.c`
+    两个同名异身份）、`api_fn` 头文件声明/实现、`old_name`（`src/rename.c`）、
+    `removed_name`（`src/removed.c`）、`keep_name`；B 改名 `renamed_name`/
+    `src/renamed.c`、删除 `removed_name`、新增 `added_name`/`src/added.c`；
+    `CURRENT` 指向 B，随后写脏工作树/未追踪 `dirty_name`。在真实已构建代
+    SQLite 注入受控身份/位置：`ctrl_prio`（低 id declaration vs 高 id
+    definition→definition）、`ctrl_tie`（两 definition 取低 location id）、
+    `ctrl_decl`（低 id reference vs 高 id declaration→declaration 原 role）、
+    `ctrl_other`（仅 reference→原 role 非 definition）、`ctrl_bad_fallback`
+    （坏 definition 越界→跳过后回落 declaration）、`ctrl_all_bad`（根外
+    `../outside.c` copied file、越界、缺失 file_id、line=0、é 中间字节、
+    空 role 共 6 行→NoReadableLocation 且 skipped=6）、`ctrl_orphan`/
+    `ctrl_empty`（NoReadableLocation）、未知 id（UnknownSymbol）；独立 SQLite
+    oracle（直接读 manifest/content pack + `symbol_locations LEFT JOIN files`
+    按 `CASE role WHEN definition 0 WHEN declaration 1 ELSE 2, id` 独立校验）
+    对 A/B 两代全部 symbols 逐项对拍 identity/location 字段。另验证：旧 A
+    searcher 在 B 发布/CURRENT 移动/工作树变脏后仍定位 A 旧路径；B 新代路径
+    正确；B 上旧 A symbol id 不返回 A 旧身份/路径；A/B 交叉错 pin typed
+    `SnapshotMismatch`；旧 snapshot A 元数据 + B Store 混用（`from_snapshot`）
+    时 B-only `added_name` 不变成可跳位置（归属校验拒绝）。复现：
+    `cargo test -p xref-index --test symbol_location -- --nocapture`。
+  - 回归实跑：`cargo test -p xref-index --lib` **171 passed**；
+    `cargo test -p xref-index --test tree_index` **14 passed**；
+    `cargo test -p xref-index --test symbol_name_prefix` **2 passed**；
+    `cargo test -p xref-index --doc` **4 passed**（含新增 compile_fail 与 #89/#102）；
+    `cargo test -p xref-server --test api_v1` **85 passed**（旧 Symbol/refs/
+    relationships API 回归）；`cargo fmt --all -- --check` 通过。
+- **明确未覆盖**：无 HTTP/Web/MCP/CLI 消费者、无自动补全、无完整候选列表/
+  多定义展开、无批量位置查询、无位置来源 origin 合并/选择参数、无持久化 schema/
+  INDEX_FORMAT 变更、无 release 延迟/SLO 承诺。
 
 ## 对拍与隔离测试
 
