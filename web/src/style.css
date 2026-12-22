@@ -385,6 +385,154 @@ header {
   overflow-wrap: anywhere;
 }
 
+.dir-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 8px;
+}
+
+.directory-history-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.directory-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.directory-history-title {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.directory-history-close {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  border-radius: 3px;
+  padding: 1px 7px;
+  cursor: pointer;
+}
+
+.directory-history-close:hover {
+  background: var(--hover);
+}
+
+.directory-history-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.directory-history-meta,
+.directory-history-recorded,
+.directory-history-range,
+.directory-history-path,
+.directory-history-complete,
+.directory-history-rename-note,
+.directory-history-entry-meta,
+.directory-history-has-next,
+.directory-history-empty-partial {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.directory-history-path {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.directory-history-partial {
+  color: #9a6700;
+  background: #fff8c5;
+  border: 1px solid #d4a72c;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.directory-history-partial-scan,
+.directory-history-partial-output,
+.directory-history-partial-shallow,
+.directory-history-partial-other {
+  margin-top: 4px;
+  color: inherit;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.directory-history-unavailable,
+.directory-history-snapshot-mismatch,
+.directory-history-error {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.directory-history-unavailable {
+  color: #9a6700;
+  background: #fff8c5;
+  border-color: #d4a72c;
+}
+
+.directory-history-snapshot-mismatch,
+.directory-history-error {
+  color: var(--error);
+  background: #ffebe9;
+  border-color: #ff8182;
+}
+
+.directory-history-empty {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 0;
+}
+
+.directory-history-entries {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.directory-history-entry {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  min-width: 0;
+}
+
+.directory-history-entry-top {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.directory-history-commit {
+  color: var(--accent);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.directory-history-entry-subject {
+  color: var(--text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .file-blame-panel {
   display: flex;
   flex-direction: column;

@@ -116,6 +116,25 @@ interface FileHistoryResponse {
   rename_boundary_note: string
   incomplete_reasons: string[]
 }
+/** One bounded first-parent directory history response (#93). */
+interface DirectoryHistoryResponse {
+  snapshot_id: string
+  recorded_commit: string
+  path: string
+  max_commits_scanned: number
+  max_output_bytes: number
+  entries: FileHistoryEntry[]
+  commits_scanned: number
+  output_bytes: number
+  has_next: boolean
+  range_exhausted: boolean
+  complete: boolean
+  truncated: boolean
+  shallow: boolean
+  renames_followed: boolean
+  rename_boundary_note: string
+  incomplete_reasons: string[]
+}
 /** One page from the opt-in #84 /api/v1/file/history/pages adapter. */
 interface FileHistoryPageResponse {
   snapshot_id: string
@@ -345,6 +364,7 @@ interface CapabilitiesResponse {
     tree_direct_children_pagination?: boolean
     file_history?: boolean
     file_history_pages?: boolean
+    directory_history?: boolean
     file_blame?: boolean
     file_diff?: boolean
     file_basename_top_k?: boolean
@@ -845,6 +865,16 @@ let fileHistoryPanel: {
 } | null = null
 let fileHistoryCapability: boolean | null = null
 let fileHistoryPagesCapability: boolean | null = null
+/** Independent #93 directory-history panel capability/request ownership. */
+let directoryHistoryCapability = false
+let directoryHistoryToken = 0
+let directoryHistoryPanel: {
+  token: number
+  path: string
+  snapshot: string
+  epoch: number
+  detail: number
+} | null = null
 /** Exact filename search is opt-in via capabilities `features.file_basename_top_k`. */
 let fileBasenameCapability = false
 /** Filename-prefix search has its own capability bit (#90/#91). */
@@ -957,6 +987,7 @@ async function loadDirectoryPaginationCapability() {
   directoryCapabilityError = null
   fileHistoryCapability = null
   fileHistoryPagesCapability = null
+  directoryHistoryCapability = false
   fileBasenameCapability = false
   fileBasenamePrefixCapability = false
   fileBlameCapability = null
@@ -967,6 +998,7 @@ async function loadDirectoryPaginationCapability() {
     const caps = await api<CapabilitiesResponse>('/api/v1/capabilities')
     fileHistoryCapability = caps.features?.file_history === true
     fileHistoryPagesCapability = caps.features?.file_history_pages === true
+    directoryHistoryCapability = caps.features?.directory_history === true
     fileBasenameCapability = caps.features?.file_basename_top_k === true
     fileBasenamePrefixCapability = caps.features?.file_basename_prefix_top_k === true
     fileBlameCapability = caps.features?.file_blame === true
@@ -988,6 +1020,7 @@ async function loadDirectoryPaginationCapability() {
     if (e instanceof ApiError && e.status === 404) {
       fileHistoryCapability = false
       fileHistoryPagesCapability = false
+      directoryHistoryCapability = false
       fileBasenameCapability = false
       fileBasenamePrefixCapability = false
       fileBlameCapability = false
@@ -1000,6 +1033,7 @@ async function loadDirectoryPaginationCapability() {
     // Transient failure (5xx/network/parse): never silently downgrade to the
     // unbounded legacy directory request; expose an explicit retryable error.
     fileHistoryPagesCapability = false
+    directoryHistoryCapability = false
     fileBasenameCapability = false
     fileBasenamePrefixCapability = false
     fileDiffCapability = false
@@ -2073,6 +2107,7 @@ async function showDirectory(path: string, record = true) {
     if (epoch !== viewEpoch) return
     resultsEl.replaceChildren()
     resultsEl.appendChild(directoryBar(path))
+    appendDirectoryHistoryEntry(path, epoch, resultsEl)
     if (!paginate) {
       const note = el(
         'div',
@@ -2839,6 +2874,8 @@ function clearXref() {
   fileBlamePanel = null
   fileDiffToken += 1
   fileDiffPanel = null
+  directoryHistoryToken += 1
+  directoryHistoryPanel = null
   xrefEl.replaceChildren(el('div', 'xref-empty', 'Cross references appear here.'))
   xrefEl.scrollTop = 0
 }
@@ -3034,6 +3071,368 @@ function renderFileHistoryEntryRow(entry: FileHistoryEntry): HTMLElement {
     ),
   )
   return row
+}
+
+function appendDirectoryHistoryEntry(
+  path: string,
+  epoch: number,
+  container: HTMLElement,
+) {
+  if (!path || directoryHistoryCapability !== true) return
+  const actions = el('div', 'dir-actions')
+  const open = el('button', 'file-link directory-history-open', 'Directory history')
+  open.type = 'button'
+  open.title = 'Show first-parent history for this directory at the pinned snapshot'
+  open.setAttribute('aria-label', `Show directory history for ${path}`)
+  open.onclick = () => {
+    if (epoch !== viewEpoch || currentPath !== null || !snapshotId) return
+    void openDirectoryHistory(path, open)
+  }
+  actions.appendChild(open)
+  container.appendChild(actions)
+}
+
+function validateDirectoryHistoryResponse(
+  res: DirectoryHistoryResponse,
+  path: string,
+  snapshot: string,
+): void {
+  if (!res || res.snapshot_id !== snapshot || res.path !== path) {
+    throw new SnapshotError(
+      'directory history response does not match the rendered directory/snapshot',
+      409,
+      'snapshot_mismatch',
+    )
+  }
+  if (!Array.isArray(res.entries)) {
+    throw new Error('directory history response has no entries array')
+  }
+}
+
+function renderDirectoryHistoryPartial(
+  res: DirectoryHistoryResponse,
+): HTMLElement {
+  const reasons = Array.isArray(res.incomplete_reasons)
+    ? res.incomplete_reasons
+    : []
+  const scan = reasons.includes('commit_scan_limit_reached')
+  const output = reasons.includes('output_byte_limit_reached')
+  const shallow = res.shallow === true || reasons.includes('shallow_repository')
+  const otherReasons = reasons.filter(
+    (reason) =>
+      reason !== 'commit_scan_limit_reached' &&
+      reason !== 'output_byte_limit_reached' &&
+      reason !== 'shallow_repository',
+  )
+  const block = el(
+    'div',
+    'directory-history-partial',
+    `Partial directory history (${reasons.join(', ') || 'incomplete'}): this is not complete.`,
+  )
+  block.dataset.complete = 'false'
+  block.dataset.incompleteReasons = reasons.join(',')
+  block.dataset.truncated = String(res.truncated)
+  block.dataset.shallow = String(res.shallow)
+  block.setAttribute('role', 'status')
+  if (scan) {
+    block.appendChild(
+      el(
+        'div',
+        'directory-history-partial-scan',
+        'Scan cap (commit_scan_limit_reached): not all commits were checked.',
+      ),
+    )
+  }
+  if (output) {
+    block.appendChild(
+      el(
+        'div',
+        'directory-history-partial-output directory-history-partial-bytes',
+        'Output byte cap (output_byte_limit_reached): output was truncated.',
+      ),
+    )
+  }
+  if (shallow) {
+    block.appendChild(
+      el(
+        'div',
+        'directory-history-partial-shallow',
+        'Shallow clone (shallow_repository): history may be incomplete.',
+      ),
+    )
+  }
+  if (otherReasons.length > 0) {
+    block.appendChild(
+      el(
+        'div',
+        'directory-history-partial-other',
+        `Other incomplete reason: ${otherReasons.join(', ')}`,
+      ),
+    )
+  } else if (res.truncated && !scan && !output) {
+    block.appendChild(
+      el(
+        'div',
+        'directory-history-partial-other',
+        'Output was truncated by a server cap.',
+      ),
+    )
+  }
+  return block
+}
+
+function renderDirectoryHistoryEntry(entry: FileHistoryEntry): HTMLElement {
+  const row = el('div', 'directory-history-entry')
+  row.dataset.commit = entry.commit
+  row.dataset.parents = entry.parents.join(',')
+  row.dataset.authorName = entry.author_name
+  row.dataset.authorEmail = entry.author_email
+  row.dataset.authorTime = String(entry.author_time)
+  row.dataset.committerTime = String(entry.committer_time)
+  row.dataset.subject = entry.subject
+  const top = el('div', 'directory-history-entry-top')
+  top.appendChild(el('span', 'directory-history-commit', entry.commit))
+  top.appendChild(
+    el('span', 'directory-history-entry-subject', entry.subject),
+  )
+  row.appendChild(top)
+  row.appendChild(
+    el(
+      'div',
+      'directory-history-entry-meta',
+      `${entry.author_name} <${entry.author_email}> · author ${formatHistoryTime(entry.author_time)} · commit ${formatHistoryTime(entry.committer_time)}`,
+    ),
+  )
+  return row
+}
+
+function renderDirectoryHistory(
+  panel: HTMLElement,
+  res: DirectoryHistoryResponse,
+) {
+  const body = el('div', 'directory-history-body')
+  body.dataset.snapshotId = res.snapshot_id
+  body.dataset.path = res.path
+  body.dataset.recordedCommit = res.recorded_commit
+  body.dataset.complete = String(res.complete)
+  body.dataset.truncated = String(res.truncated)
+  body.dataset.shallow = String(res.shallow)
+  body.dataset.hasNext = String(res.has_next)
+  body.dataset.rangeExhausted = String(res.range_exhausted)
+  body.dataset.renamesFollowed = String(res.renames_followed)
+  body.appendChild(
+    el(
+      'div',
+      'directory-history-recorded',
+      `Recorded commit ${res.recorded_commit} · snapshot ${res.snapshot_id}`,
+    ),
+  )
+  body.appendChild(el('div', 'directory-history-path', res.path))
+  body.appendChild(
+    el(
+      'div',
+      'directory-history-range',
+      `Entries ${res.entries.length} · commits scanned ${res.commits_scanned} · output ${res.output_bytes} bytes · max commits scanned ${res.max_commits_scanned} · max output bytes ${res.max_output_bytes}`,
+    ),
+  )
+  if (!res.complete) {
+    body.appendChild(renderDirectoryHistoryPartial(res))
+  } else {
+    body.appendChild(
+      el(
+        'div',
+        'directory-history-complete',
+        `Complete within the returned bounds (${res.entries.length} entries).`,
+      ),
+    )
+  }
+  if (res.has_next) {
+    body.appendChild(
+      el(
+        'div',
+        'directory-history-has-next',
+        'More commits remain uninspected within the returned bounds (has_next=true); this view does not provide pagination.',
+      ),
+    )
+  }
+  body.appendChild(
+    el(
+      'div',
+      'directory-history-rename-note',
+      res.rename_boundary_note ||
+        'Directory history follows this literal repo-relative directory path only; directory renames are not followed.',
+    ),
+  )
+  if (res.entries.length === 0) {
+    if (res.complete) {
+      body.appendChild(
+        el(
+          'div',
+          'directory-history-empty',
+          'No directory history entries for this directory in the pinned snapshot.',
+        ),
+      )
+    } else {
+      body.appendChild(
+        el(
+          'div',
+          'directory-history-empty-partial',
+          'No entries were returned in this partial result; this is not a complete empty history.',
+        ),
+      )
+    }
+  } else {
+    const list = el('div', 'directory-history-entries')
+    for (const entry of res.entries) {
+      list.appendChild(renderDirectoryHistoryEntry(entry))
+    }
+    body.appendChild(list)
+  }
+  panel.appendChild(body)
+}
+
+function renderDirectoryHistoryError(
+  panel: HTMLElement,
+  error: unknown,
+  snapshot: string,
+) {
+  let code = 'request_failed'
+  let status: number | null = null
+  let title = 'Directory history failed'
+  let message = String(error)
+  if (error instanceof SnapshotError) {
+    code = error.code || 'snapshot_mismatch'
+    status = error.status
+    const titles: Record<string, string> = {
+      snapshot_mismatch: 'Snapshot mismatch',
+      history_object_missing: 'History object missing',
+      snapshot_revision_unavailable: 'Snapshot revision unavailable',
+      history_repository_unavailable: 'History repository unavailable',
+      history_repository_unsupported: 'History repository unsupported',
+    }
+    title = titles[code] ?? 'Directory history unavailable'
+    message = error.message
+    if (code === 'snapshot_mismatch') {
+      message =
+        `${message}. No fallback to the current snapshot was performed (requested pin ${snapshot}).`
+    }
+  } else if (error instanceof ApiError) {
+    code = error.code || `http_${error.status}`
+    status = error.status
+    title =
+      error.status === 404
+        ? 'Directory unavailable'
+        : error.status >= 500
+          ? 'Directory history failed'
+          : 'Directory history request rejected'
+    if (code === 'history_object_missing') title = 'History object missing'
+    if (code === 'snapshot_revision_unavailable') title = 'Snapshot revision unavailable'
+    message = `HTTP ${error.status}: ${error.message}`
+  }
+  const body = el('div', 'directory-history-body')
+  const box = el(
+    'div',
+    code === 'snapshot_mismatch'
+      ? 'directory-history-error directory-history-snapshot-mismatch'
+      : status === 404 || code === 'history_object_missing'
+        ? 'directory-history-error directory-history-unavailable'
+        : 'directory-history-error',
+    `${title} (${code}): ${message}`,
+  )
+  box.dataset.errorCode = code
+  if (status !== null) box.dataset.httpStatus = String(status)
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  panel.appendChild(body)
+}
+
+async function openDirectoryHistory(
+  path: string,
+  entry: HTMLButtonElement,
+) {
+  const snapshot = snapshotId
+  if (!path || !snapshot || directoryHistoryCapability !== true) return
+  if (currentPath !== null) return
+  const epoch = viewEpoch
+  const detail = detailEpoch
+  if (
+    directoryHistoryPanel &&
+    directoryHistoryPanel.path === path &&
+    directoryHistoryPanel.snapshot === snapshot &&
+    directoryHistoryPanel.epoch === epoch &&
+    directoryHistoryPanel.detail === detail &&
+    directoryHistoryPanel.token === directoryHistoryToken &&
+    xrefEl.querySelector(
+      '.directory-history-panel .directory-history-loading',
+    )
+  ) {
+    return
+  }
+  const token = ++directoryHistoryToken
+  directoryHistoryPanel = { token, path, snapshot, epoch, detail }
+  const panel = el('div', 'directory-history-panel')
+  panel.dataset.path = path
+  panel.dataset.snapshotId = snapshot
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', 'Directory history')
+  const close = () => {
+    if (directoryHistoryPanel?.token !== token) return
+    directoryHistoryToken += 1
+    directoryHistoryPanel = null
+    xrefEl.replaceChildren(
+      el('div', 'xref-empty', 'Cross references appear here.'),
+    )
+    xrefEl.scrollTop = 0
+    if (epoch === viewEpoch && entry.isConnected) entry.focus()
+  }
+  const head = el('div', 'directory-history-head')
+  head.appendChild(el('div', 'directory-history-title', 'Directory history'))
+  const closeButton = el('button', 'directory-history-close', 'Close')
+  closeButton.type = 'button'
+  closeButton.setAttribute('aria-label', 'Close directory history panel')
+  closeButton.onclick = close
+  head.appendChild(closeButton)
+  panel.appendChild(head)
+  panel.appendChild(
+    el(
+      'div',
+      'directory-history-meta',
+      `Pinned snapshot ${snapshot} · directory ${path}`,
+    ),
+  )
+  const loading = el(
+    'div',
+    'loading directory-history-loading',
+    'Loading directory history…',
+  )
+  panel.appendChild(loading)
+  xrefEl.replaceChildren(panel)
+  xrefEl.scrollTop = 0
+  const isCurrent = () =>
+    directoryHistoryToken === token &&
+    directoryHistoryPanel?.token === token &&
+    epoch === viewEpoch &&
+    detail === detailEpoch &&
+    snapshotId === snapshot &&
+    currentPath === null &&
+    panel.isConnected
+  try {
+    // Exactly snapshot_id + path, encoded once; budgets are intentionally
+    // omitted so the server uses the library defaults, and no other query
+    // parameters are ever sent.
+    const res = await api<DirectoryHistoryResponse>(
+      `/api/v1/directory/history?snapshot_id=${qs(snapshot)}&path=${qs(path)}`,
+      { requireSnapshot: false, path },
+    )
+    if (!isCurrent()) return
+    validateDirectoryHistoryResponse(res, path, snapshot)
+    loading.remove()
+    renderDirectoryHistory(panel, res)
+  } catch (e) {
+    if (!isCurrent()) return
+    loading.remove()
+    renderDirectoryHistoryError(panel, e, snapshot)
+  }
 }
 
 function canUseFileHistoryPages(path: string, snapshot: string): boolean {

@@ -9,6 +9,7 @@ export default defineConfig({
     '**/file-diff-real.e2e.ts',
     '**/file-basename-real.e2e.ts',
     '**/file-basename-prefix-real.e2e.ts',
+    '**/directory-history-real.e2e.ts',
   ],
   timeout: 120_000,
   expect: { timeout: 15_000 },

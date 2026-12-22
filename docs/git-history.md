@@ -331,7 +331,9 @@ loop {
   `directory_first_parent_history_for_snapshot` 的薄 adapter（不重排/过滤/扫表、
   不改本库语义）；严格 query 白名单/编码、预算不 clamp、错 pin/目录/对象/内层
   错误 typed 分流、HEAD 显式 405 + `Allow: GET` 零副作用、独立 capability 与
-  limits 详见 `docs/api-v1.md` §4.6 与 §2.4。
+  limits 详见 `docs/api-v1.md` §4.6 与 §2.4。Web 非根目录显式只读面板（#94，
+  `web/src/main.ts`，独立 `directoryHistoryToken`、普通文本 entries、只读
+  partial/错误/竞态与零自动请求约束）亦见 §4.6 Web 段。
 - **测试与回归**：`crates/xref-index/tests/git_directory_history.rs` 8 项真实
   临时 Git：独立 oracle（`git rev-list --first-parent` + 每 commit 目标 tree
   OID/`rev-parse`+`cat-file -t`，`git show` metadata 逐字段）对拍递归子目录、

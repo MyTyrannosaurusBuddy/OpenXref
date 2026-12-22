@@ -1309,6 +1309,36 @@ incomplete_reasons.is_empty()`，任何 budget limit 都不当作完整。
 `directory_history_output_bytes_max=1048576`；既有 `history_*`、
 `file_history`、`file_history_pages` 与其它字段保持不变。
 
+**Web 目录历史面板（#94，`web/src/main.ts` / `index.html` / `style.css`）**：
+仅非根目录浏览视图在 `capabilities.features.directory_history === true` 时显示
+显式 `Directory history` 入口（根目录/能力缺失不渲染入口）；打开
+目录、刷新、聚焦、只浏览或分页滚动均不自动读取，只有显式点击才发一次请求。
+点击时捕获当前已呈现目录的原始 `path` 与固定 `snapshot`，请求恰为
+`GET /api/v1/directory/history?snapshot_id=<pin>&path=<literal>`（`encodeURIComponent`
+一次编码，中文/空格/字面 `%` 保持字面），不发送预算/`limit`/cursor/
+`next_page_token`/`repo`/`root`/`commit`，使用服务端 #92 默认预算；响应校验
+`path`/`snapshot_id`（不符按 `snapshot_mismatch` 呈现，不重试/不回落 CURRENT）。
+面板显示在右侧 xref 区域，目录列表留在 results，错误绝不清空目录行；按 API
+顺序显示首父链 entries（复用提交 metadata）与锚定 `recorded_commit`，所有
+提交标题/作者等以 `textContent` 普通文本呈现（`innerHTML` 为 0）；shallow、
+scan、output 原因分别展示且可同时存在，空 partial 不显示完整空历史文案，
+`has_next` 只作说明不提供 Load more/续页；`404 not_found`（目录缺失/非 tree）、
+`409 history_object_missing`、`409 snapshot_mismatch`、`snapshot_revision_unavailable`
+等错误显式带 `data-error-code`/`data-http-status` 且不重试。独立
+`directoryHistoryToken` + 捕获 `viewEpoch`/`detailEpoch`/path/snapshot 在关闭、
+切目录、打开文件、Back/Forward 后丢弃旧响应，不改 URL、不抢焦点；关闭后焦点
+回入口且目录仍可浏览；不改变 URL/历史栈/目录分页与既有 #75/#85 文件历史。
+测试：`web/tests/xref-nav.spec.ts` 6 项 hermetic（仅两参数/一次编码/普通文本/
+顺序/关闭焦点；capability 缺失零请求；根目录与只浏览零请求；shallow/scan/output/
+组合/空 partial 分开且无 Load more；404/缺对象/响应错 pin/服务错 pin 错误且
+保留目录行；延迟响应关闭/切目录/打开文件/Back-Forward 不覆盖/不改 URL/不抢
+焦点）与 `web/tests/directory-history-real.e2e.ts` 4 项真实 Git + TCP
+`xref serve` + Chromium（保留代 A/B 逐条对拍同 pin #93 JSON、中文/空格/字面
+`%` 路径、后续 C/dirty 不混入；模拟 shallow/scan/output/组合/空 partial/错误 +
+capability/root/只浏览零请求；延迟响应四类竞态；文件历史与目录列表分页冒烟）。
+复现：`cd web && npm run test:ui`（153 项全过）与
+`cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts directory-history-real.e2e.ts`。
+
 **测试**：`crates/xref-server/tests/directory_history.rs` 3 项真实临时 Git +
 HTTP router 用例：A/B/C 固定代（后续 C + dirty/untracked 不泄入）真实首父
 merge/目录删除重建/中文空格 `%`/字面 `%25` 路径，响应与同代 #92

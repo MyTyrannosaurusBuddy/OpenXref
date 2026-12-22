@@ -169,6 +169,11 @@ interface MockOptions {
   fileHistoryDelayMs?: number
   fileHistoryGate?: Promise<void>
   fileHistoryCapability?: boolean
+  /** Independent #93 fixed-snapshot directory history capability/response. */
+  directoryHistoryCapability?: boolean
+  directoryHistory?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
   /** Optional opt-in #84 paged history response/error per request. */
   fileHistoryPagesCapability?: boolean
   fileHistoryPages?:
@@ -641,6 +646,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           features: {
             tree_direct_children_pagination: true,
             ...(options.fileHistoryCapability === false ? {} : { file_history: true }),
+            ...(options.directoryHistoryCapability === false
+              ? {}
+              : { directory_history: true }),
             ...(options.fileHistoryPagesCapability === true
               ? { file_history_pages: true }
               : {}),
@@ -651,6 +659,40 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               options.fileBasenamePrefixCapability === true,
           },
           ...(diffPair ? { file_diff_pair: diffPair } : {}),
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/directory/history') {
+      const path = url.searchParams.get('path') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? snapshotNow
+      const custom =
+        typeof options.directoryHistory === 'function'
+          ? options.directoryHistory(url)
+          : options.directoryHistory
+      if (custom) {
+        await route.fulfill({ status: custom.status ?? 200, json: custom.json })
+        return
+      }
+      await route.fulfill({
+        json: {
+          snapshot_id: snapshot,
+          recorded_commit: 'commit-recorded-1',
+          path,
+          max_commits_scanned: 256,
+          max_output_bytes: 262144,
+          entries: [],
+          commits_scanned: 0,
+          output_bytes: 0,
+          has_next: false,
+          range_exhausted: true,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          renames_followed: false,
+          rename_boundary_note:
+            'directory history is for this literal repo-relative directory path only; directory renames are not followed',
+          incomplete_reasons: [],
         },
       })
       return
@@ -8726,6 +8768,574 @@ test('filename prefix mode preserves nested deployment base and API base', async
     'snapshot_id',
   ])
   expect(requests[0].searchParams.get('prefix')).toBe('dup')
+})
+
+function directoryHistoryResponse(
+  snapshot_id: string,
+  path: string,
+  entries: Array<Record<string, unknown>>,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    snapshot_id,
+    recorded_commit: 'anchor-commit-1',
+    path,
+    max_commits_scanned: 256,
+    max_output_bytes: 262144,
+    entries,
+    commits_scanned: entries.length,
+    output_bytes: entries.length > 0 ? 256 : 0,
+    has_next: false,
+    range_exhausted: true,
+    complete: true,
+    truncated: false,
+    shallow: false,
+    renames_followed: false,
+    rename_boundary_note:
+      'directory history is for this literal repo-relative directory path only; directory renames are not followed and appear as a same-path deletion plus an addition at the new path',
+    incomplete_reasons: [],
+    ...overrides,
+  }
+}
+
+function directoryHistoryEntry(
+  commit: string,
+  subject: string,
+  parents: string[] = [],
+) {
+  return {
+    commit,
+    parents,
+    author_name: 'Directory Author',
+    author_email: 'directory@example.test',
+    author_time: 1700000001,
+    committer_time: 1700000002,
+    subject,
+  }
+}
+
+function directoryHistoryRequests(page: Page): URL[] {
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/directory/history') {
+      requests.push(url)
+    }
+  })
+  return requests
+}
+
+test('directory history is explicit, sends only snapshot_id and path, preserves order and plain text', async ({
+  page,
+}) => {
+  const entries = [
+    directoryHistoryEntry(
+      'commit-2',
+      'Second <img src=x onerror="window.__directoryXss=1"> subject',
+      ['commit-1'],
+    ),
+    directoryHistoryEntry('commit-1', 'Initial & <tag> subject'),
+  ]
+  const responses: URL[] = []
+  await installMocks(page, {
+    directoryHistory: (url) => {
+      responses.push(url)
+      return {
+        json: directoryHistoryResponse(SNAPSHOT, 'src', entries, {
+          recorded_commit: 'anchor-commit-1',
+        }),
+      }
+    },
+  })
+  const requests = directoryHistoryRequests(page)
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.directory-history-open')).toHaveCount(1)
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await page.locator('#search').focus()
+  await page.waitForTimeout(120)
+  expect(requests).toHaveLength(0)
+  expect(responses).toHaveLength(0)
+
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-panel')).toBeVisible()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  expect(requests).toHaveLength(1)
+  expect(responses).toHaveLength(1)
+  const sent = requests[0]
+  expect([...sent.searchParams.keys()].sort()).toEqual(['path', 'snapshot_id'])
+  expect(sent.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(sent.searchParams.get('path')).toBe('src')
+  for (const forbidden of [
+    'limit',
+    'cursor',
+    'next_page_token',
+    'repo',
+    'root',
+    'commit',
+    'max_commits_scanned',
+    'max_output_bytes',
+  ]) {
+    expect(sent.searchParams.get(forbidden)).toBeNull()
+  }
+  expect(sent.toString()).toContain('path=src')
+
+  await expect(page.locator('.directory-history-recorded')).toContainText(
+    'anchor-commit-1',
+  )
+  await expect(page.locator('.directory-history-recorded')).toContainText(SNAPSHOT)
+  await expect(page.locator('.directory-history-path')).toHaveText('src')
+  await expect(page.locator('.directory-history-commit')).toHaveText([
+    'commit-2',
+    'commit-1',
+  ])
+  await expect(page.locator('.directory-history-entry-subject')).toHaveText([
+    entries[0].subject as string,
+    entries[1].subject as string,
+  ])
+  await expect(page.locator('.directory-history-entry img')).toHaveCount(0)
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __directoryXss?: unknown }).__directoryXss,
+    ),
+  ).toBeUndefined()
+  await expect(page.locator('.directory-history-partial')).toHaveCount(0)
+  await expect(page.locator('.directory-history-complete')).toContainText(
+    'Complete within the returned bounds (2 entries)',
+  )
+  await expect(page.locator('.directory-history-panel .search-more')).toHaveCount(0)
+  await expect(page.locator('.directory-history-panel .dir-more')).toHaveCount(0)
+  const urlBeforeClose = page.url()
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-open')).toBeFocused()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  expect(page.url()).toBe(urlBeforeClose)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+})
+
+test('directory history capability missing hides the entry and sends zero requests', async ({
+  page,
+}) => {
+  await installMocks(page, { directoryHistoryCapability: false })
+  const requests = directoryHistoryRequests(page)
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.directory-history-open')).toHaveCount(0)
+  await page.waitForTimeout(120)
+  expect(requests).toHaveLength(0)
+  await page.goto('./?dir=src/nested')
+  await expect(page.locator('.dir-row')).toHaveCount(1)
+  await expect(page.locator('.directory-history-open')).toHaveCount(0)
+  expect(requests).toHaveLength(0)
+})
+
+test('directory history root directory and browse-only interactions send zero requests', async ({
+  page,
+}) => {
+  const responses: URL[] = []
+  await installMocks(page, {
+    directoryHistory: (url) => {
+      responses.push(url)
+      return { json: directoryHistoryResponse(SNAPSHOT, 'src', []) }
+    },
+  })
+  const requests = directoryHistoryRequests(page)
+  await page.goto('./?dir=')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.directory-history-open')).toHaveCount(0)
+  await page.waitForTimeout(100)
+  expect(requests).toHaveLength(0)
+
+  await page.locator('.dir-row', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.directory-history-open')).toBeVisible()
+  await page.locator('#search').focus()
+  await page.locator('.dir-row', { hasText: 'nested' }).click()
+  await expect(page.locator('.dir-row')).toHaveCount(1)
+  await expect(page.locator('.directory-history-open')).toBeVisible()
+  await page.waitForTimeout(120)
+  expect(requests).toHaveLength(0)
+  expect(responses).toHaveLength(0)
+})
+
+test('directory history displays shallow, scan and output partial reasons separately and never calls an empty partial empty history', async ({
+  page,
+}) => {
+  const entry = directoryHistoryEntry('commit-partial', 'Partial commit')
+  let response = directoryHistoryResponse(SNAPSHOT, 'src/nested', [], {
+    recorded_commit: 'anchor-partial',
+    commits_scanned: 1,
+    output_bytes: 0,
+    complete: false,
+    truncated: true,
+    shallow: true,
+    has_next: true,
+    range_exhausted: false,
+    incomplete_reasons: [
+      'commit_scan_limit_reached',
+      'output_byte_limit_reached',
+      'shallow_repository',
+    ],
+  })
+  await installMocks(page, {
+    directoryHistory: (url) => {
+      if ((url.searchParams.get('path') ?? '') === 'src/nested') {
+        return { json: response }
+      }
+      return {
+        json: directoryHistoryResponse(SNAPSHOT, 'src', []),
+      }
+    },
+  })
+  await page.goto('./?dir=src/nested')
+  await expect(page.locator('.directory-history-open')).toBeVisible()
+  await page.locator('.directory-history-open').click()
+
+  const partial = page.locator('.directory-history-partial')
+  await expect(partial).toBeVisible()
+  await expect(partial).toHaveAttribute('data-complete', 'false')
+  await expect(partial).toHaveAttribute(
+    'data-incomplete-reasons',
+    'commit_scan_limit_reached,output_byte_limit_reached,shallow_repository',
+  )
+  await expect(partial).toHaveAttribute('data-truncated', 'true')
+  await expect(partial).toHaveAttribute('data-shallow', 'true')
+  await expect(page.locator('.directory-history-partial-scan')).toContainText(
+    'commit_scan_limit_reached',
+  )
+  await expect(page.locator('.directory-history-partial-output')).toContainText(
+    'output_byte_limit_reached',
+  )
+  await expect(page.locator('.directory-history-partial-shallow')).toContainText(
+    'shallow_repository',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-complete',
+    'false',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-truncated',
+    'true',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-shallow',
+    'true',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-has-next',
+    'true',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-range-exhausted',
+    'false',
+  )
+  await expect(page.locator('.directory-history-empty')).toHaveCount(0)
+  await expect(page.locator('.directory-history-empty-partial')).toContainText(
+    'not a complete empty history',
+  )
+  await expect(page.locator('.directory-history-complete')).toHaveCount(0)
+  await expect(page.locator('.directory-history-has-next')).toContainText(
+    'has_next=true',
+  )
+  await expect(
+    page.locator('.directory-history-panel button', { hasText: /load more/i }),
+  ).toHaveCount(0)
+  await expect(page.locator('.directory-history-panel .search-more')).toHaveCount(0)
+
+  // Scan-only with an entry.
+  await page.locator('.directory-history-close').click()
+  response = directoryHistoryResponse(SNAPSHOT, 'src/nested', [entry], {
+    complete: false,
+    truncated: true,
+    has_next: false,
+    range_exhausted: false,
+    incomplete_reasons: ['commit_scan_limit_reached'],
+  })
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-partial-scan')).toBeVisible()
+  await expect(page.locator('.directory-history-partial-output')).toHaveCount(0)
+  await expect(page.locator('.directory-history-partial-shallow')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  await expect(page.locator('.directory-history-empty-partial')).toHaveCount(0)
+
+  // Output-only with no entries remains an explicit partial, not empty history.
+  await page.locator('.directory-history-close').click()
+  response = directoryHistoryResponse(SNAPSHOT, 'src/nested', [], {
+    complete: false,
+    truncated: true,
+    has_next: true,
+    range_exhausted: false,
+    output_bytes: 0,
+    incomplete_reasons: ['output_byte_limit_reached'],
+  })
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-partial-output')).toBeVisible()
+  await expect(page.locator('.directory-history-partial-scan')).toHaveCount(0)
+  await expect(page.locator('.directory-history-partial-shallow')).toHaveCount(0)
+  await expect(page.locator('.directory-history-empty')).toHaveCount(0)
+  await expect(page.locator('.directory-history-empty-partial')).toBeVisible()
+
+  // Shallow-only partial (truncated=false, range_exhausted=true) with no entries.
+  await page.locator('.directory-history-close').click()
+  response = directoryHistoryResponse(SNAPSHOT, 'src/nested', [], {
+    complete: false,
+    truncated: false,
+    shallow: true,
+    has_next: false,
+    range_exhausted: true,
+    incomplete_reasons: ['shallow_repository'],
+  })
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-partial-shallow')).toBeVisible()
+  await expect(page.locator('.directory-history-partial-scan')).toHaveCount(0)
+  await expect(page.locator('.directory-history-partial-output')).toHaveCount(0)
+  await expect(page.locator('.directory-history-partial')).toHaveAttribute(
+    'data-truncated',
+    'false',
+  )
+  await expect(page.locator('.directory-history-empty')).toHaveCount(0)
+  await expect(page.locator('.directory-history-empty-partial')).toBeVisible()
+
+  // Complete empty control at a different directory is the only state that
+  // shows the real empty-history copy.
+  await page.goto('./?dir=src')
+  await expect(page.locator('.directory-history-open')).toBeVisible()
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-empty')).toContainText(
+    'No directory history entries for this directory',
+  )
+  await expect(page.locator('.directory-history-partial')).toHaveCount(0)
+})
+
+test('directory history errors are explicit and never clear directory rows', async ({
+  page,
+}) => {
+  let mode:
+    | 'not_found'
+    | 'missing'
+    | 'mismatch'
+    | 'snapshot_response'
+    | 'wrong_pin' = 'not_found'
+  await installMocks(page, {
+    directoryHistory: (url) => {
+      const requestedPath = url.searchParams.get('path') ?? ''
+      if (mode === 'snapshot_response') {
+        return {
+          json: directoryHistoryResponse(OLD_SNAPSHOT, requestedPath, []),
+        }
+      }
+      if (mode === 'not_found') {
+        return {
+          status: 404,
+          json: {
+            error: `directory ${requestedPath} does not exist in the recorded commit tree`,
+            code: 'not_found',
+          },
+        }
+      }
+      if (mode === 'missing') {
+        return {
+          status: 409,
+          json: {
+            error: 'git object deadbeef is missing or unreadable: missing tree',
+            code: 'history_object_missing',
+          },
+        }
+      }
+      if (mode === 'mismatch') {
+        return {
+          json: directoryHistoryResponse(SNAPSHOT, 'src/wrong-path', []),
+        }
+      }
+      return {
+        status: 409,
+        json: {
+          error: 'snapshot wrong-pin is not the loaded snapshot fixture-snapshot-1',
+          code: 'snapshot_mismatch',
+        },
+      }
+    },
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.directory-history-open')).toBeVisible()
+
+  await page.locator('.directory-history-open').click()
+  let error = page.locator('.directory-history-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-error-code', 'not_found')
+  await expect(error).toHaveAttribute('data-http-status', '404')
+  await expect(error).toContainText('Directory unavailable (not_found)')
+  await expect(error).toContainText('does not exist')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-open')).toBeFocused()
+
+  mode = 'missing'
+  await page.locator('.directory-history-open').click()
+  error = page.locator('.directory-history-error')
+  await expect(error).toHaveAttribute('data-error-code', 'history_object_missing')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toContainText('History object missing')
+  await expect(error).toContainText('missing tree')
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+
+  await page.locator('.directory-history-close').click()
+  mode = 'mismatch'
+  await page.locator('.directory-history-open').click()
+  error = page.locator('.directory-history-error')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toContainText('Snapshot mismatch (snapshot_mismatch)')
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(error).toContainText(SNAPSHOT)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+
+  await page.locator('.directory-history-close').click()
+  mode = 'snapshot_response'
+  await page.locator('.directory-history-open').click()
+  error = page.locator('.directory-history-error')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toContainText('Snapshot mismatch (snapshot_mismatch)')
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(error).toContainText(SNAPSHOT)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+
+  await page.locator('.directory-history-close').click()
+  mode = 'wrong_pin'
+  await page.locator('.directory-history-open').click()
+  error = page.locator('.directory-history-error')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toContainText('snapshot wrong-pin is not the loaded snapshot')
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.directory-history-open')).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+})
+
+test('directory history delayed responses do not overwrite close, directory switch, file open or Back/Forward or steal focus', async ({
+  page,
+}) => {
+  await installMocks(page)
+  let armHold = false
+  let releaseHold: () => void = () => {}
+  let markStarted: () => void = () => {}
+  let gate: Promise<void> = Promise.resolve()
+  let started: Promise<void> = Promise.resolve()
+  const armResponseHold = () => {
+    armHold = true
+    gate = new Promise<void>((resolve) => {
+      releaseHold = resolve
+    })
+    started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    return started
+  }
+  await page.route('**/api/v1/directory/history**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = url.searchParams.get('path') ?? ''
+    const snapshot = url.searchParams.get('snapshot_id') ?? SNAPSHOT
+    if (armHold) {
+      armHold = false
+      const held = gate
+      markStarted()
+      await held
+    }
+    await route.fulfill({
+      json: directoryHistoryResponse(snapshot, path, [
+        directoryHistoryEntry('commit-late', `Late history for ${path}`),
+      ]),
+    })
+  })
+
+  // 1) Closing while the request is pending ignores the late response and
+  // returns focus to the entry.
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  const closeStarted = armResponseHold()
+  await page.locator('.directory-history-open').click()
+  await closeStarted
+  await expect(page.locator('.directory-history-loading')).toBeVisible()
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-open')).toBeFocused()
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('.directory-history-open')).toBeFocused()
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+
+  // 2) Switching directories while pending drops the old response, keeps the
+  // new directory/URL and does not steal focus.
+  const switchStarted = armResponseHold()
+  await page.locator('.directory-history-open').click()
+  await switchStarted
+  await page.locator('.dir-row', { hasText: 'nested' }).click()
+  await expect(page.locator('.dir-row')).toHaveCount(1)
+  await expect(page.locator('.directory-history-open')).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src/nested')
+  await page.locator('#search').focus()
+  releaseHold()
+  await page.waitForTimeout(120)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src/nested')
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('.dir-row')).toHaveText(/deep\.c/)
+  await expect(page.locator('#search')).toBeFocused()
+
+  // 3) Opening a file while pending drops the old response; file view/URL
+  // remain and focus is not stolen.
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  const fileStarted = armResponseHold()
+  await page.locator('.directory-history-open').click()
+  await fileStarted
+  await page.locator('.dir-row', { hasText: 'systemcalls.c' }).click()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('#editor')).toBeVisible()
+  await page.locator('#search').focus()
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#results')).toBeHidden()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('#search')).toBeFocused()
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/systemcalls.c')
+
+  // 4) Back/Forward to the directory while pending cannot let the old panel
+  // overwrite the current view, URL, or focus.
+  await page.goto('./?dir=')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await page.locator('.dir-row', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  const backStarted = armResponseHold()
+  await page.locator('.directory-history-open').click()
+  await backStarted
+  await page.goBack()
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.directory-history-open')).toHaveCount(0)
+  await page.goForward()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.directory-history-open')).toBeVisible()
+  await page.locator('#search').focus()
+  releaseHold()
+  await page.waitForTimeout(120)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('#search')).toBeFocused()
 })
 
 test('filename prefix mode also invalidates older exact, file and full responses still in flight', async ({
