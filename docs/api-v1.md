@@ -2882,7 +2882,17 @@ URL 协议，不做按键自动补全、模糊/qualified 查询、分页、全�
   symbol_location_mismatch` 丢弃且不打开文件。选中的请求不递增
   `searchRequestSeq`/`viewEpoch`/`detailEpoch`、不写 URL/history/stats；仅
   在 `located` 成功后调用既有固定快照 `openFile`（它才推进视图意图与历史）。
-- **located 复用固定快照文件视图**：按响应 `location.path` 与 1-based
+- **located 复用固定快照文件视图**：符号入口调用 `openFile` 时使用延迟提交
+  （`deferViewCommit`）：在固定 pin 的 `/api/v1/file` 成功返回前不递增
+  `viewEpoch`/`detailEpoch`、不清空 xref/候选/原视图；只有文件成功才提交
+  固定快照文件视图。首次 `/api/v1/file` 失败（如临时 503）由符号入口层显示
+  `.symbol-location-message.symbol-location-error.symbol-location-file-error`
+  （`role=alert`、`data-failure-stage=file`、`data-http-status`/
+  `data-error-code`，`Symbol file open failed ... retry or choose another
+  candidate`）并保留候选列表、可重选重试、保留原 pin/URL/history；在途期间
+  查询/模式/快照/文件/历史变化通过符号入口 token 失效不提交迟到的文件响应。
+  普通文件入口仍保持既有 `openFile` 失败语义（结果区替换为错误），不由本
+  入口改变。按响应 `location.path` 与 1-based
   `location.line` 打开（内部转为 `openFile` 的 0-based line，URL 记录
   `line=<1-based>` 与文件 pin 为候选原 `snapshot_id`）；不传 `char`、不做
   字节列高亮、不做 UTF-16 转换、不使用 `start_byte/end_byte` 计算列。文件
@@ -2919,16 +2929,24 @@ URL 协议，不做按键自动补全、模糊/qualified 查询、分页、全�
   + 捕获的 `searchRequestSeq`/`viewEpoch`/`detailEpoch`/query/mode/pin/候选视图
   对象/行 batch 校验；换查询、换模式（含空草稿 change）、换快照/历史
   Back/Forward、打开文件/目录、409 或清空 xref 时递增/失效并清除正在加载的
-  位置消息；迟到的候选或定位响应被丢弃，不覆盖当前视图、不打开文件、不改
+  位置消息；迟到的候选或定位/文件响应被丢弃，不覆盖当前视图、不打开文件、不改
   URL/history、不抢已移走焦点。候选请求沿用既有 `searchRequestSeq` +
-  captured query/mode/pin/epoch stale 守卫。
-- **测试**：`web/tests/xref-nav.spec.ts` 新增 10 项 hermetic 测试（严格两参数/
+  captured query/mode/pin/epoch stale 守卫；`symbol-prefix` 首屏另有独立
+  `symbolPrefixFirstPage` 身份（requestId/epoch/query/pin/placeholder）并由
+  `isStale()` 校验；离开模式（包括空草稿 change 提前 return）由
+  `invalidateSymbolPrefixLocation` 取消并移除其 `Searching…` 占位，替换为
+  `.symbol-prefix-inactive`（说明需显式重新提交）；切回空草稿不会复活迟到响应，
+  无新查询时不误取消其它模式已有视图/在途请求。
+- **测试**：`web/tests/xref-nav.spec.ts` 新增 13 项 hermetic 测试（严格两参数/
   默认 K/字面前缀/空态/400/未选候选零定位、候选搜索 409/wrong response pin/500
   显式错误无兜底、declaration/definition raw role 与键盘 Tab/Enter、
   no_readable/404/500/limit/409/wrong pin/wrong identity 错误保留候选与恢复、
   双 capability 任一缺失零请求深链接、迟候选与迟定位跨查询/模式/焦点/切换丢弃
   且同选择在途去重、固定 pin 历史/Back/Forward/旧 pin 零请求、旧 Full/File
-  path/Filename prefix 回归；全套 `npm run test:ui` **216 passed**）。
+  path/Filename prefix 回归；以及 #106 复核 P1/P2 三项：空草稿切出取消迟到
+  首屏且切回不复活/显式重提正常、空草稿切换不取消其它模式在途 Full、符号入口
+  `/api/v1/file` 首次 503 保留候选可重试且普通文件入口失败行为不变；全套
+  `npm run test:ui` **219 passed**）。
   `web/tests/symbol-prefix-real.e2e.ts` 4 项真实 Git A/B 双代 + 实际 TCP
   `xref serve --snapshot` + Chromium 测试：真实 #103/#105 HTTP 逐项对拍
   （同名两 ID 两点位/两行、默认 K=20 截断与字面空格/Unicode/`%_*`、声明/

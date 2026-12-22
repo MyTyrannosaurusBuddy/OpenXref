@@ -1052,6 +1052,14 @@ interface SymbolPrefixCandidateView {
 }
 let activeSymbolPrefixCandidates: SymbolPrefixCandidateView | null = null
 let activeSymbolLocationContext: SymbolLocationContext | null = null
+interface SymbolPrefixFirstPageRequest {
+  requestId: number
+  epoch: number
+  query: string
+  pin: string
+  placeholder: HTMLDivElement
+}
+let activeSymbolPrefixFirstPage: SymbolPrefixFirstPageRequest | null = null
 /** Independent ownership for the stateful #84 paged history session. It is
  * deliberately separate from fileHistoryToken: closing and reopening the
  * same path gets a fresh identity and can never reuse/continue an old
@@ -1808,6 +1816,21 @@ async function runSearch(
         }
       : null
   if (pathPrefixFirstPage) activePathPrefixFirstPage = pathPrefixFirstPage
+  // Symbol-prefix first-page cancellation is independent of the selected
+  // candidate location: empty-draft mode switches do not call runSearch, so
+  // this token must be invalidated on leaving the mode and checked by
+  // isStale to drop late candidates/errors without reviving on return.
+  const symbolPrefixFirstPage =
+    mode === 'symbol-prefix'
+      ? {
+          requestId,
+          epoch,
+          query,
+          pin: requestPin,
+          placeholder: loadingPlaceholder,
+        }
+      : null
+  if (symbolPrefixFirstPage) activeSymbolPrefixFirstPage = symbolPrefixFirstPage
   const isStale = () =>
     epoch !== viewEpoch ||
     requestId !== searchRequestSeq ||
@@ -1815,7 +1838,9 @@ async function runSearch(
     searchQuery !== query ||
     snapshotId !== requestPin ||
     (pathPrefixFirstPage !== null &&
-      activePathPrefixFirstPage !== pathPrefixFirstPage)
+      activePathPrefixFirstPage !== pathPrefixFirstPage) ||
+    (symbolPrefixFirstPage !== null &&
+      activeSymbolPrefixFirstPage !== symbolPrefixFirstPage)
   try {
     const res = await fetchSearchPage(mode, query, 0, requestPin)
     if (isStale()) return
@@ -1849,6 +1874,12 @@ async function runSearch(
       activePathPrefixFirstPage === pathPrefixFirstPage
     ) {
       activePathPrefixFirstPage = null
+    }
+    if (
+      symbolPrefixFirstPage !== null &&
+      activeSymbolPrefixFirstPage === symbolPrefixFirstPage
+    ) {
+      activeSymbolPrefixFirstPage = null
     }
   }
 }
@@ -2840,13 +2871,31 @@ function clearSymbolLocationMessage() {
   }
 }
 
-/** Invalidate any in-flight #105 location lookup and clear the transient
- * location message without touching the committed search rows, URL/history,
- * stats or the view/search/detail epoch counters. */
+/** Cancel a symbol-prefix first-page request still showing its Searching…
+ * placeholder when leaving the mode (including empty-draft switches that do
+ * not call runSearch). A fresh explicit submit is required to revive it. */
+function cancelPendingSymbolPrefixFirstPage() {
+  const pending = activeSymbolPrefixFirstPage
+  if (!pending) return
+  activeSymbolPrefixFirstPage = null
+  if (pending.placeholder.parentElement !== resultsEl) return
+  const inactive = el(
+    'div',
+    'path-prefix-inactive symbol-prefix-inactive',
+    'This Symbol name prefix search is no longer active. Submit a new Symbol name prefix search to continue.',
+  )
+  inactive.setAttribute('role', 'status')
+  pending.placeholder.replaceWith(inactive)
+}
+
+/** Invalidate any in-flight symbol-prefix first-page/location lookup and
+ * clear the transient location message without touching other modes'
+ * committed views/requests, URL/history, stats or view/search/detail epochs. */
 function invalidateSymbolPrefixLocation() {
   if (activeSymbolLocationRequest?.row.isConnected) {
     activeSymbolLocationRequest.row.removeAttribute('aria-busy')
   }
+  cancelPendingSymbolPrefixFirstPage()
   symbolLocationRequestSeq += 1
   activeSymbolLocationRequest = null
   activeSymbolPrefixCandidates = null
@@ -2941,6 +2990,7 @@ function renderSymbolLocationError(
   entry: SymbolNamePrefixEntry,
   res: SymbolNamePrefixResponse,
   symbolId: number,
+  stage: 'location' | 'file' = 'location',
 ) {
   clearSymbolLocationMessage()
   const status =
@@ -2962,25 +3012,32 @@ function renderSymbolLocationError(
       : status === 409
         ? 'symbol-location-snapshot-mismatch'
         : 'symbol-location-failed'
+  const stageClass =
+    stage === 'file' ? ' symbol-location-file-error' : ''
   const box = el(
     'div',
-    `symbol-location-message symbol-location-error ${kindClass}`,
+    `symbol-location-message symbol-location-error ${kindClass}${stageClass}`,
   )
   box.setAttribute('role', 'alert')
   box.dataset.locationStatus = 'error'
+  box.dataset.failureStage = stage
   box.dataset.httpStatus = String(status)
   box.dataset.errorCode = code
   box.dataset.snapshotId = res.snapshot_id
   box.dataset.symbolId = String(symbolId)
   box.dataset.symbolName = entry.name
-  if (status === 404) {
-    box.textContent =
-      `Symbol location not found (404 ${code}): ${message}. ` +
-      'The candidate list is preserved; no fallback to the current snapshot, old symbol search, or same-name matching was performed.'
-  } else if (status === 409) {
+  if (status === 409) {
     box.textContent =
       `Snapshot mismatch (409 ${code}): ${message}. ` +
       `No fallback to the current snapshot was performed (requested pin ${res.snapshot_id}). The candidate list is preserved.`
+  } else if (stage === 'file') {
+    box.textContent =
+      `Symbol file open failed (${status || 'network'} ${code}): ${message}. ` +
+      'The candidate list is preserved; retry or choose another candidate. No fallback to the current snapshot, old symbol search, or same-name matching was performed.'
+  } else if (status === 404) {
+    box.textContent =
+      `Symbol location not found (404 ${code}): ${message}. ` +
+      'The candidate list is preserved; no fallback to the current snapshot, old symbol search, or same-name matching was performed.'
   } else {
     box.textContent =
       `Symbol location failed (${status || 'network'} ${code}): ${message}. ` +
@@ -3120,8 +3177,6 @@ async function selectSymbolPrefixCandidate(
         'symbol_location_invalid',
       )
     }
-    loading.remove()
-    activeSymbolLocationRequest = null
     const context: SymbolLocationContext = {
       snapshotId: pin,
       symbolId,
@@ -3136,12 +3191,23 @@ async function selectSymbolPrefixCandidate(
     }
     // Reuse the existing fixed-snapshot file view, opening the returned
     // 1-based line as the existing 0-based editor target. No char/UTF-16
-    // conversion and no byte-column highlight are performed.
-    await openFile(loc.path, loc.line - 1, undefined, {
+    // conversion and no byte-column highlight are performed. This entry
+    // defers view commit until the file fetch succeeds so a failed file read
+    // keeps the candidate list/retry available; ordinary openFile behavior
+    // is unchanged.
+    const opened = await openFile(loc.path, loc.line - 1, undefined, {
       snapshot: pin,
       focusOnCommitted: intent,
       symbolLocation: context,
+      deferViewCommit: true,
+      isStillCurrent: isCurrent,
     })
+    if (opened.status === 'failed') {
+      if (!isCurrent()) return
+      activeSymbolLocationRequest = null
+      renderSymbolLocationError(opened.error, entry, res, symbolId, 'file')
+      if (isSnapshotError(opened.error)) showSnapshotError(opened.error)
+    }
   } catch (e) {
     if (!isCurrent()) return
     activeSymbolLocationRequest = null
@@ -4256,7 +4322,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
 type OpenFileResult =
   | { status: 'committed'; fileEpoch: number; detailEpoch: number }
   | { status: 'superseded' }
-  | { status: 'failed' }
+  | { status: 'failed'; error?: unknown }
 
 interface OpenFileOptions {
   recordHistory?: boolean
@@ -4271,6 +4337,13 @@ interface OpenFileOptions {
   /** Fixed-snapshot selected-symbol context (#106) to display in the file
    * view; omitted/undefined for every pre-existing file open path. */
   symbolLocation?: SymbolLocationContext
+  /** #106 selected-symbol entry: fetch the file without mutating the current
+   * view until success. Failures return the error to the caller and leave the
+   * candidate view intact; ordinary file opens keep their existing behavior. */
+  deferViewCommit?: boolean
+  /** Additional ownership check for deferred opens (symbol entry token,
+   * candidate view, query/mode/pin/row state) evaluated before commit/failure. */
+  isStillCurrent?: () => boolean
 }
 
 /**
@@ -4288,16 +4361,21 @@ async function openFile(
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return { status: 'failed' }
   }
-  restoreNormalStats()
-  const epoch = ++viewEpoch
-  const detail = ++detailEpoch
-  invalidatePathPrefixSearch()
-  // Old content may still be on screen until the new file arrives; it must
-  // not accept clicks that would use the new request's coordinates.
-  currentPath = null
-  currentEndLine = 0
-  clearXref()
-  clearSpanDecorations()
+  const deferred = opts.deferViewCommit === true
+  let epoch = viewEpoch
+  let detail = detailEpoch
+  if (!deferred) {
+    restoreNormalStats()
+    epoch = ++viewEpoch
+    detail = ++detailEpoch
+    invalidatePathPrefixSearch()
+    // Old content may still be on screen until the new file arrives; it must
+    // not accept clicks that would use the new request's coordinates.
+    currentPath = null
+    currentEndLine = 0
+    clearXref()
+    clearSpanDecorations()
+  }
   try {
     const fetchFile = async (start: number, end: number) => {
       const res = await api<FileResponse>(
@@ -4336,7 +4414,22 @@ async function openFile(
         }
       }
     }
-    if (epoch !== viewEpoch) return { status: 'superseded' }
+    if (deferred) {
+      if (!(opts.isStillCurrent?.() ?? false)) return { status: 'superseded' }
+      // Selected-symbol file opens commit the view only after the file fetch
+      // succeeds; failures leave the candidate list, row state, URL/history,
+      // stats and candidate ownership untouched.
+      restoreNormalStats()
+      epoch = ++viewEpoch
+      detail = ++detailEpoch
+      invalidatePathPrefixSearch()
+      currentPath = null
+      currentEndLine = 0
+      clearXref()
+      clearSpanDecorations()
+    } else if (epoch !== viewEpoch) {
+      return { status: 'superseded' }
+    }
     // Evaluate focus handoff before show('editor') hides #results (which
     // would otherwise blur the origin row and change activeElement). Only
     // the explicit keyboard result intent, still focused on its current-batch
@@ -4398,6 +4491,10 @@ async function openFile(
     void loadSpans(path, res.start_line, res.end_line, epoch, requestedPin)
     return { status: 'committed', fileEpoch: epoch, detailEpoch: detail }
   } catch (e) {
+    if (deferred) {
+      if (!(opts.isStillCurrent?.() ?? false)) return { status: 'superseded' }
+      return { status: 'failed', error: e }
+    }
     if (epoch !== viewEpoch) return { status: 'superseded' }
     if (isSnapshotError(e)) {
       showSnapshotError(e)
