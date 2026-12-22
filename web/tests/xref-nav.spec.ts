@@ -12197,6 +12197,337 @@ test('path prefix Load more keeps the first-page response pin and unavailable ol
   expect(fallbackRequests).toEqual([])
 })
 
+test('path prefix invalidation removes stale Load more and more-available meta on empty-draft mode switches and recovers after resubmit', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const cursor = url.searchParams.get('cursor')
+      if (cursor === null) {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            ['paged/first.c', 'paged/second.c'],
+            'CURSOR_INVALIDATE',
+          ),
+        }
+      }
+      if (cursor === 'CURSOR_INVALIDATE') {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            ['paged/third.c'],
+            null,
+          ),
+        }
+      }
+      return {
+        status: 400,
+        json: { error: 'unexpected cursor', code: 'invalid_cursor' },
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (
+      url.pathname.replace(/^\/openxref/, '') === '/api/v1/files/prefix'
+    ) {
+      requests.push(url)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('paged/')
+  await input.press('Enter')
+  const rows = page.locator('.path-prefix-hit .tx')
+  await expect(rows).toHaveText(['paged/first.c', 'paged/second.c'])
+  await expect(page.locator('.path-prefix-more')).toBeVisible()
+  await expect(page.locator('.meta')).toContainText('more available')
+  expect(requests).toHaveLength(1)
+
+  // Clearing the draft and switching mode does not replace the old results
+  // DOM; invalidation itself must retire the Load more control and hint.
+  await input.fill('')
+  await page.selectOption('#search-mode', 'full')
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-end')).toHaveCount(0)
+  const inactive = page.locator('.path-prefix-inactive')
+  await expect(inactive).toBeVisible()
+  await expect(inactive).toContainText('no longer active for Load more')
+  await expect(inactive).toContainText('Submit a new Path prefix search')
+  await expect(rows).toHaveText(['paged/first.c', 'paged/second.c'])
+  await expect(page.locator('#results button')).toHaveCount(2)
+  await expect(page.locator('.meta')).toContainText('Path prefix · 2 files')
+  await expect(page.locator('.meta')).toContainText('search inactive')
+  await expect(page.locator('.meta')).not.toContainText('more available')
+  expect(await page.locator('#results').innerText()).not.toContain('Loading…')
+  expect(await page.locator('#results').innerText()).not.toContain(
+    'more available',
+  )
+  expect(requests).toHaveLength(1)
+
+  // Switching back with an empty draft keeps the control retired; there is
+  // no clickable-but-silent button left behind.
+  await page.selectOption('#search-mode', 'path-prefix')
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  await expect(inactive).toBeVisible()
+  await expect(page.locator('.meta')).not.toContainText('more available')
+  await page.waitForTimeout(100)
+  expect(requests).toHaveLength(1)
+
+  // A fresh explicit submit restores a working continuation and clears the
+  // inactive notice.
+  await input.focus()
+  await input.fill('paged/')
+  await input.press('Enter')
+  await expect(rows).toHaveText(['paged/first.c', 'paged/second.c'])
+  await expect(page.locator('.path-prefix-more')).toBeVisible()
+  await expect(page.locator('.path-prefix-more')).toHaveText('Load more')
+  await expect(page.locator('.path-prefix-inactive')).toHaveCount(0)
+  await expect(page.locator('.meta')).toContainText('more available')
+  expect(requests).toHaveLength(2)
+  await page.locator('.path-prefix-more').click()
+  await expect(rows).toHaveText([
+    'paged/first.c',
+    'paged/second.c',
+    'paged/third.c',
+  ])
+  await expect(page.locator('.path-prefix-end')).toBeVisible()
+  expect(requests).toHaveLength(3)
+})
+
+test('path prefix invalidation during in-flight Load more clears Loading, hands focus to inactive status, and drops late pages across mode, file, directory and history changes', async ({
+  page,
+}) => {
+  let holdCursor: string | null = null
+  let releaseHold: () => void = () => {}
+  let heldPromise: Promise<void> = Promise.resolve()
+  let markHeld: (() => void) | null = null
+  const armHold = (cursor: string) => {
+    holdCursor = cursor
+    heldPromise = new Promise<void>((resolve) => {
+      releaseHold = resolve
+    })
+    return new Promise<void>((resolve) => {
+      markHeld = resolve
+    })
+  }
+  await installMocks(page, { filePathPrefixCapability: true })
+  await page.route('**/api/v1/files/prefix**', async (route) => {
+    const url = new URL(route.request().url())
+    const prefix = url.searchParams.get('prefix') ?? ''
+    const snapshot = url.searchParams.get('snapshot_id') ?? SNAPSHOT
+    const cursor = url.searchParams.get('cursor')
+    if (cursor && cursor === holdCursor) {
+      holdCursor = null
+      const gate = heldPromise
+      const mark = markHeld
+      markHeld = null
+      mark?.()
+      await gate
+      await route.fulfill({
+        json: pathPrefixResponse(
+          snapshot,
+          prefix,
+          [`${prefix}late.c`],
+          null,
+        ),
+      })
+      return
+    }
+    if (cursor === null) {
+      await route.fulfill({
+        json: pathPrefixResponse(
+          snapshot,
+          prefix,
+          [`${prefix}one.c`, `${prefix}two.c`],
+          `CUR:${prefix}`,
+        ),
+      })
+      return
+    }
+    if (cursor === `CUR:${prefix}`) {
+      await route.fulfill({
+        json: pathPrefixResponse(
+          snapshot,
+          prefix,
+          [`${prefix}three.c`],
+          null,
+        ),
+      })
+      return
+    }
+    await route.fulfill({
+      status: 400,
+      json: { error: 'unexpected cursor', code: 'invalid_cursor' },
+    })
+  })
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (
+      url.pathname.replace(/^\/openxref/, '') === '/api/v1/files/prefix'
+    ) {
+      requests.push(url)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  const rows = page.locator('.path-prefix-hit .tx')
+  const more = page.locator('.path-prefix-more')
+  await input.focus()
+  await input.fill('paged/')
+  await input.press('Enter')
+  await expect(rows).toHaveText(['paged/one.c', 'paged/two.c'])
+  await expect(more).toBeVisible()
+  expect(requests).toHaveLength(1)
+
+  // 1) In-flight Load more + empty-draft mode change: remove the Loading
+  // button, keep focus in the results status (not <body>), update meta, and
+  // drop the late page.
+  let wait = armHold('CUR:paged/')
+  await more.focus()
+  await page.keyboard.press('Enter')
+  await wait
+  await expect(more).toHaveText('Loading…')
+  await expect(more).toHaveAttribute('aria-busy', 'true')
+  await expect(more).toHaveAttribute('aria-disabled', 'true')
+  await page.evaluate(() => {
+    const search = document.getElementById('search') as HTMLInputElement
+    search.value = ''
+    const select = document.getElementById('search-mode') as HTMLSelectElement
+    select.value = 'full'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-inactive')).toBeVisible()
+  await expect(page.locator('.path-prefix-inactive')).toContainText(
+    'no longer active for Load more',
+  )
+  await expect(page.locator('.meta')).toContainText('search inactive')
+  await expect(page.locator('.meta')).not.toContainText('more available')
+  await expect(rows).toHaveText(['paged/one.c', 'paged/two.c'])
+  expect(await page.locator('#results').innerText()).not.toContain('Loading…')
+  expect(
+    await page.evaluate(() => {
+      const active = document.activeElement as HTMLElement | null
+      return {
+        isBody: active === document.body,
+        isInactive: active?.classList.contains('path-prefix-inactive') ?? false,
+      }
+    }),
+  ).toEqual({ isBody: false, isInactive: true })
+  expect(requests).toHaveLength(2)
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(rows).toHaveText(['paged/one.c', 'paged/two.c'])
+  await expect(page.locator('.path-prefix-inactive')).toBeVisible()
+  expect(requests).toHaveLength(2)
+
+  // Re-submit recovers and a fresh continuation works.
+  await page.selectOption('#search-mode', 'path-prefix')
+  await input.focus()
+  await input.fill('paged/')
+  await input.press('Enter')
+  await expect(rows).toHaveText(['paged/one.c', 'paged/two.c'])
+  await expect(more).toBeVisible()
+  await expect(page.locator('.path-prefix-inactive')).toHaveCount(0)
+  await expect(page.locator('.meta')).toContainText('more available')
+  expect(requests).toHaveLength(3)
+  await more.click()
+  await expect(rows).toHaveText(['paged/one.c', 'paged/two.c', 'paged/three.c'])
+  await expect(page.locator('.path-prefix-end')).toBeVisible()
+  expect(requests).toHaveLength(4)
+
+  // 2) In-flight Load more + opening a file: no permanent Loading button or
+  // stale append after the file view owns the screen.
+  await input.fill('paged/')
+  await input.press('Enter')
+  await expect(rows).toHaveText(['paged/one.c', 'paged/two.c'])
+  wait = armHold('CUR:paged/')
+  await more.focus()
+  await page.keyboard.press('Enter')
+  await wait
+  await expect(more).toHaveText('Loading…')
+  await page.locator('.tree-file', { hasText: 'README.md' }).click()
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#results')).toBeHidden()
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-inactive')).toHaveCount(1)
+  expect(await page.locator('#results').innerText()).not.toContain('Loading…')
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(2)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('README.md')
+
+  // 3) Directory view reached via history while continuation is in flight:
+  // no stale path-prefix control or Loading state left in the directory view.
+  await page
+    .locator('#filebar .file-link', { hasText: 'README.md' })
+    .click()
+  await expect(page.locator('.dir-row').first()).toBeVisible()
+  expect(new URL(page.url()).searchParams.has('dir')).toBe(true)
+  await input.focus()
+  await input.fill('paged/')
+  await input.press('Enter')
+  await expect(rows).toHaveText(['paged/one.c', 'paged/two.c'])
+  wait = armHold('CUR:paged/')
+  await more.focus()
+  await page.keyboard.press('Enter')
+  await wait
+  await expect(more).toHaveText('Loading…')
+  await page.goBack()
+  await expect(page.locator('.dir-row').first()).toBeVisible()
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  expect(await page.locator('#results').innerText()).not.toContain('Loading…')
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.dir-row').first()).toBeVisible()
+  expect(new URL(page.url()).searchParams.has('dir')).toBe(true)
+
+  // 4) In-flight Load more + history Back/Forward: restored views render a
+  // fresh first page with a normal Load more button, never Loading… or a late
+  // appended page.
+  await page.goto(
+    `./?q=${encodeURIComponent('histA/')}&mode=path-prefix&snapshot_id=${SNAPSHOT}`,
+  )
+  await expect(rows).toHaveText(['histA/one.c', 'histA/two.c'])
+  await input.fill('histB/')
+  await input.press('Enter')
+  await expect(rows).toHaveText(['histB/one.c', 'histB/two.c'])
+  wait = armHold('CUR:histB/')
+  await more.focus()
+  await page.keyboard.press('Enter')
+  await wait
+  await expect(more).toHaveText('Loading…')
+  await page.goBack()
+  await expect(rows).toHaveText(['histA/one.c', 'histA/two.c'])
+  await expect(more).toBeVisible()
+  await expect(more).toHaveText('Load more')
+  await expect(more).toHaveAttribute('aria-disabled', 'false')
+  await expect(more).toHaveAttribute('aria-busy', 'false')
+  await expect(page.locator('.path-prefix-inactive')).toHaveCount(0)
+  expect(await page.locator('#results').innerText()).not.toContain('Loading…')
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(rows).toHaveText(['histA/one.c', 'histA/two.c'])
+  await expect(more).toHaveText('Load more')
+  await expect(more).toHaveAttribute('aria-disabled', 'false')
+  expect(await page.locator('#results').innerText()).not.toContain('Loading…')
+})
+
 for (const pinnedMode of [
   {
     mode: 'basename',

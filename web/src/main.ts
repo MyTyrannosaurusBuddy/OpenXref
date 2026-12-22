@@ -2383,14 +2383,51 @@ let pathPrefixState: PathPrefixSearchState | null = null
 let pathPrefixSessionSeq = 0
 let pathPrefixRequestSeq = 0
 
+/** Retire the visible Path prefix continuation controls when a view intent
+ * invalidates the session, even when the caller keeps the old result DOM
+ * (e.g. an empty-draft mode switch). The button never stays clickable-but-
+ * silent, Loading… is removed, and focus moves to an explicit status when it
+ * was on the removed button instead of falling to <body>. */
+function retirePathPrefixView(state: PathPrefixSearchState) {
+  state.loading = false
+  if (state.tailEl.parentElement !== resultsEl) return
+  const button = state.moreButton
+  const buttonHadFocus =
+    button !== null && document.activeElement === button
+  if (state.errorEl) {
+    state.errorEl.remove()
+    state.errorEl = null
+  }
+  if (state.nextCursor !== null) {
+    searchMeta(
+      `Path prefix · ${state.loadedFiles} files · search inactive · ${state.requestPin}`,
+      true,
+    )
+  }
+  if (state.nextCursor !== null || buttonHadFocus) {
+    const inactive = el(
+      'div',
+      'path-prefix-inactive',
+      'This Path prefix result is no longer active for Load more. Submit a new Path prefix search to continue.',
+    )
+    inactive.setAttribute('role', 'status')
+    inactive.tabIndex = -1
+    state.tailEl.appendChild(inactive)
+    if (buttonHadFocus) inactive.focus({ preventScroll: true })
+  }
+  if (button) button.remove()
+  state.moreButton = null
+}
+
 /** Invalidate the in-memory Path prefix continuation/request. Cursors never
  * enter URL/history; a new view intent starts a fresh session and late
  * Load more responses cannot append to the new view. */
 function invalidatePathPrefixSearch() {
   pathPrefixSessionSeq += 1
   pathPrefixRequestSeq += 1
-  if (pathPrefixState) pathPrefixState.loading = false
+  const state = pathPrefixState
   pathPrefixState = null
+  if (state) retirePathPrefixView(state)
 }
 
 function pathPrefixMeta(state: PathPrefixSearchState): string {

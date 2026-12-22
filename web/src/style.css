@@ -955,7 +955,8 @@ header {
 }
 
 .basename-truncated,
-.path-prefix-end {
+.path-prefix-end,
+.path-prefix-inactive {
   margin: 10px 0 12px;
   padding: 6px 8px;
   border: 1px solid #d4a72c;
@@ -966,13 +967,15 @@ header {
   font-size: 11.5px;
 }
 
-.path-prefix-end {
+.path-prefix-end,
+.path-prefix-inactive {
   border-color: var(--border);
   background: var(--panel);
   color: var(--muted);
 }
 
 .path-prefix-end:focus,
+.path-prefix-inactive:focus,
 .path-prefix-more:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
