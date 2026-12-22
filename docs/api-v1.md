@@ -1648,6 +1648,89 @@ HEAD→GET 自动回退去执行有状态 handler，也不打开会话、不预�
   `cargo test -p xref-cli --test directory_history_serve -- --nocapture`（#93）、
   `cargo test -p xref-cli --test file_history_pages_serve -- --nocapture`（#84）。
 
+**Web 目录历史面板手动续页（#101，`web/src/main.ts` / `style.css`）**：
+纯前端消费者，不改服务端/CLI/API/Git、#85 文件历史、目录树分页、diff 或
+blame；不做旧提交跳转、rename 追踪、自动预取或滚动加载。
+- **门禁与首屏**：仅 `capabilities.features.directory_history_pages === true`
+  且 #94 的非根目录 `Directory history` 入口可用（`features.directory_history
+  === true`、`directoryHistoryPath()` 归一化后非空）时走 #96
+  `/api/v1/directory/history/pages`；根目录保持 #94 无入口/零请求。首屏只发
+  `snapshot_id`（固定渲染 pin）+ 归一化的目录 literal `path`（仅 trim 首尾
+  `/`，保留空格/中文/字面 `%`，一次 `encodeURIComponent`；URL 原始 `dir`
+  拼写不变；不带 `page_size`/其它参数），不回落旧 `/directory/history` 或
+  CURRENT。未启用 `directory_history_pages`（缺 feature、能力查询 404/失败）
+  时保留 #94 单次历史原行为、原警示（`has_next` 提示无分页）且无 Load more；
+  已启用但分页首屏报错（含 409/错 pin/500）只用 `.directory-history-error`
+  显示，不回退旧入口/CURRENT。
+- **手动续页**：`has_next=true` 时显示 `.directory-history-more`（`Load more`）
+  与 `.directory-history-more-status`；点击只发
+  `GET /api/v1/directory/history/pages?page_token=<opaque>` 一个参数（
+  `requireSnapshot:false`，不带 `snapshot_id`/`path`/`page_size`/预算/cursor），
+  沿用会话默认 page_size；`next_page_token` 只保存在当前面板 session 内存，
+  不进 URL/history/DOM/可见文本。原序追加 `.directory-history-entry`，不清旧行、
+  不本地重排/去重；`aria-disabled`+`aria-busy` 保持按钮可聚焦，in-flight
+  guard 忽略重复点击/Enter，成功后换新 token。DOM `.directory-history-body`
+  带 `data-snapshot-id`/`data-path`/`data-recorded-commit`/`data-complete`/
+  `data-truncated`/`data-shallow`/`data-has-next`/`data-range-exhausted`/
+  `data-renames-followed`/`data-pages-loaded`/`data-page-size`/
+  `data-incomplete-reasons`，`.directory-history-range` 显示
+  `Entries N (P pages) ... page size ...`。
+- **末页/部分/错误与显式重读**：按 `has_next`/`complete`/`incomplete_reasons`
+  区分：`has_next=true` 显示更多状态/按钮；`has_next=false` 且 `complete=true`
+  隐藏按钮并显示 `.directory-history-complete`（穷尽）；被 scan/output/shallow
+  截断显示 `.directory-history-partial`（原因分离/并存）及
+  `.directory-history-terminal-partial`，不显示 complete；空页显示
+  `.directory-history-page-empty`（总条目为 0 时再按 complete 区分
+  `.directory-history-empty` 与 `.directory-history-empty-partial`）。Load more
+  失败（409/410/500/网络/响应错 pin）保留已有行、显示
+  `.directory-history-page-error`（`data-error-code`/`data-http-status`，
+  `role=alert`）与 `.directory-history-reload`（`Reload directory history`），
+  不自动重试、不复用旧 token、不从头读、不回落旧入口/CURRENT；按钮持焦时焦点
+  交给 reload（否则不抢焦点）。点击 reload 显式发起新的首屏请求（仍用固定原
+  `snapshot_id` + 规范 path；不消费旧 token），成功前保留旧行与面板，成功
+  后原子替换为新首屏；同一面板 reload/入口重复触发在 restarting/inFlight 期间
+  被忽略，失败保留旧行并再次显示 reload。末页/重启成功仅当 `Load more`/面板
+  操作区持有焦点时把焦点交给 `.directory-history-status`/新按钮，用户已移走
+  的焦点不抢。
+- **失效/晚响应**：独立 `directoryHistoryPageToken` session identity + 面板
+  token + 捕获 `viewEpoch`/`detailEpoch`/`currentPath`/`snapshotId`/规范 path；
+  关闭/重开、切目录/文件、Back/Forward、切代/错 pin 均使旧响应无效，不能复活
+  面板或追加到新列表。关闭恢复入口焦点；面板操作/错误/续页均不改 URL/history
+  或目录列表行。
+- **测试**：`web/tests/xref-nav.spec.ts` 新增 10 项 hermetic：`directory
+  history pages use strict #96 query shapes, append in order, and ignore
+  duplicate clicks`（严格两参数首屏/单 `page_token` 续页/三页追加/同步重复
+  点击/末页 complete/焦点/token 不泄露）；`directory history pages
+  capability-off keeps #94 one-shot behavior and root stays zero-request`；
+  `directory history pages normalize literal directory aliases and keep root
+  zero-request`；`directory history pages distinguish exhausted complete,
+  partial caps/shallow and sparse empty pages`；`directory history pages
+  keyboard Enter keeps focus on Load more, terminal status and does not steal
+  moved focus`；`directory history pages preserve rows on errors and reload
+  explicitly without concurrent old-token restart`；`directory history pages
+  keep rows on expired token and wrong-pin responses and first-page errors
+  never fall back to one-shot`；`directory history pages close and reopen uses
+  a new session and drops old delayed continuation`；`directory history pages
+  drop late responses after close, directory switch, file open and
+  Back/Forward`；`directory history pages require both pages capability and
+  the directory history entry`。全套 `npm run test:ui` **205 passed**。
+  新增真实 `web/tests/directory-history-pages-real.e2e.ts` 2 项（真实 Git
+  双代 + 实际 TCP `xref serve --directory-history-pages` loopback + Chromium）：
+  `directory history pages match #96 baseline across three pages for literal
+  alias paths and preserve duplicate/Enter/focus semantics`（48 commits fixture，
+  目标目录 45 条 first-parent commit 默认 page_size=20 分 20+20+5 三页逐项#96
+  对拍；`//TARGET//` 别名 URL 保持而请求 path 规范；同步重复点击只发一次；
+  keyboard Enter 到末页焦点交状态区；token 不进 DOM/URL/history；根目录零入口
+  零请求）与 `two generations keep pages pins isolated, unavailable old pins
+  stay zero-request and disabled pages keep #94 one-shot history`（genA/genB
+  固定 pin 分页首屏各代对拍，serverB 上旧 pin genA 深链接不可用且零 pages/
+  legacy 请求；无 `--directory-history-pages` 的真实 server 仍 #94 单次历史，
+  capability 为 false、无 Load more）。real e2e 回归 16 项通过（新 directory
+  history pages 2 + 原 directory-history-real 4 + file-history-pages-real 4 +
+  file-basename-real 6）；`npm run test:build-base` 通过。复现：
+  `cd web && npm run test:ui` 与
+  `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts directory-history-pages-real.e2e.ts directory-history-real.e2e.ts file-history-pages-real.e2e.ts file-basename-real.e2e.ts`。
+
 ## 5. `GET /api/v1/xref/spans`
 
 请求：`path`、`start_line`、`end_line`、`origin?`、`snapshot_id?`、`cap?`。
@@ -2232,7 +2315,7 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
   正常 #98 提交）、`filename prefix suggestion selection Enter ignores repeated
   keydown and next non-repeat keydown clears the guard`（#97 同构慢文件重复
   Enter 不通到显式 #91；无 keyup 时下一非 repeat keydown 清除，新鲜 Enter
-  正常提交）。全套 `npm run test:ui` **195 passed**（含 #88/#91/#97/File
+  正常提交）。全套 `npm run test:ui` **205 passed**（含 #88/#91/#97/File
   path/Full 既有回归）。
   `web/tests/file-path-prefix-real.e2e.ts` 现有 5 项真实 Git + 实际 TCP
   `xref serve` + Chromium：#98 原 2 项（`src/al` 首屏对拍 #74 且不命中
@@ -2557,7 +2640,7 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
   顺序对拍、重名、中文/空格/字面 `%`、键盘与点击使用响应 pin、普通 Enter 显式
   #91 无 limit、deep link；B 代 rename/new pin 隔离与 unavailable pin 零请求）。
   既有 #91 的 8 项 hermetic + 6 项 real e2e 保持通过；当前全套
-  `npm run test:ui` **195 passed**（含 #98/#99/#100 与共用固定模式历史提交门禁），
+  `npm run test:ui` **205 passed**（含 #98/#99/#100/#101 与共用固定模式历史提交门禁），
   `npm run test:build-base` 通过，新 real e2e 2 项与 #91 real e2e 6 项通过。
   复现：`cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-suggestions-real.e2e.ts`。

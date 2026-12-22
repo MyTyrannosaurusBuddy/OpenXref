@@ -174,6 +174,15 @@ interface MockOptions {
   directoryHistory?:
     | { status?: number; json: Record<string, unknown> }
     | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  /** Independent #96 fixed-snapshot paged directory history capability/response. */
+  directoryHistoryPagesCapability?: boolean
+  directoryHistoryPages?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  directoryHistoryPagesDelayMs?: number | ((url: URL) => number)
+  directoryHistoryPagesGate?:
+    | Promise<void>
+    | ((url: URL) => Promise<void>)
   /** Optional opt-in #84 paged history response/error per request. */
   fileHistoryPagesCapability?: boolean
   fileHistoryPages?:
@@ -712,6 +721,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             ...(options.directoryHistoryCapability === false
               ? {}
               : { directory_history: true }),
+            ...(options.directoryHistoryPagesCapability === true
+              ? { directory_history_pages: true }
+              : {}),
             ...(options.fileHistoryPagesCapability === true
               ? { file_history_pages: true }
               : {}),
@@ -722,6 +734,54 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               options.fileBasenamePrefixCapability === true,
           },
           ...(diffPair ? { file_diff_pair: diffPair } : {}),
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/directory/history/pages') {
+      const delayMs =
+        typeof options.directoryHistoryPagesDelayMs === 'function'
+          ? options.directoryHistoryPagesDelayMs(url)
+          : options.directoryHistoryPagesDelayMs ?? 0
+      await delay(delayMs)
+      if (options.directoryHistoryPagesGate) {
+        const gate =
+          typeof options.directoryHistoryPagesGate === 'function'
+            ? options.directoryHistoryPagesGate(url)
+            : options.directoryHistoryPagesGate
+        await gate
+      }
+      const custom =
+        typeof options.directoryHistoryPages === 'function'
+          ? options.directoryHistoryPages(url)
+          : options.directoryHistoryPages
+      if (custom) {
+        await route.fulfill({ status: custom.status ?? 200, json: custom.json })
+        return
+      }
+      const path = url.searchParams.get('path') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? snapshotNow
+      await route.fulfill({
+        json: {
+          snapshot_id: snapshot,
+          recorded_commit: 'commit-recorded-1',
+          path,
+          page_size: 20,
+          max_commits_scanned: 256,
+          max_output_bytes: 262144,
+          entries: [],
+          commits_scanned: 0,
+          output_bytes: 0,
+          has_next: false,
+          range_exhausted: true,
+          complete: true,
+          truncated: false,
+          shallow: false,
+          renames_followed: false,
+          rename_boundary_note:
+            'directory history is for this literal repo-relative directory path only; directory renames are not followed',
+          incomplete_reasons: [],
+          next_page_token: null,
         },
       })
       return
@@ -8950,6 +9010,1441 @@ function directoryHistoryRequests(page: Page): URL[] {
   })
   return requests
 }
+
+function directoryHistoryPageResponse(
+  snapshot_id: string,
+  path: string,
+  entries: Array<Record<string, unknown>>,
+  overrides: Record<string, unknown> = {},
+) {
+  return directoryHistoryResponse(snapshot_id, path, entries, {
+    page_size: 20,
+    next_page_token: null,
+    ...overrides,
+  })
+}
+
+function directoryHistoryPageRequests(page: Page): URL[] {
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (
+      url.pathname.replace(/^\/openxref/, '') ===
+      '/api/v1/directory/history/pages'
+    ) {
+      requests.push(url)
+    }
+  })
+  return requests
+}
+
+test('directory history pages use strict #96 query shapes, append in order, and ignore duplicate clicks', async ({
+  page,
+}) => {
+  const pageRequests: URL[] = []
+  let legacyRequests = 0
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const p = url.pathname.replace(/^\/openxref/, '')
+    if (p === '/api/v1/directory/history/pages') pageRequests.push(url)
+    if (p === '/api/v1/directory/history') legacyRequests += 1
+  })
+  const entries = [
+    directoryHistoryEntry('1'.repeat(40), 'DIR PAGE ONE A'),
+    directoryHistoryEntry('2'.repeat(40), 'DIR PAGE ONE B'),
+    directoryHistoryEntry('3'.repeat(40), 'DIR PAGE TWO A'),
+    directoryHistoryEntry('4'.repeat(40), 'DIR PAGE THREE A'),
+  ]
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    directoryHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token === 'dir-tok-1') {
+        return {
+          json: directoryHistoryPageResponse(SNAPSHOT, 'src', [entries[2]], {
+            has_next: true,
+            range_exhausted: false,
+            complete: false,
+            next_page_token: 'dir-tok-2',
+            commits_scanned: 3,
+            output_bytes: 300,
+            page_size: 2,
+          }),
+        }
+      }
+      if (token === 'dir-tok-2') {
+        return {
+          json: directoryHistoryPageResponse(SNAPSHOT, 'src', [entries[3]], {
+            has_next: false,
+            range_exhausted: true,
+            complete: true,
+            next_page_token: null,
+            commits_scanned: 4,
+            output_bytes: 400,
+            page_size: 2,
+          }),
+        }
+      }
+      return {
+        json: directoryHistoryPageResponse(
+          SNAPSHOT,
+          url.searchParams.get('path') ?? 'src',
+          [entries[0], entries[1]],
+          {
+            has_next: true,
+            range_exhausted: false,
+            complete: false,
+            next_page_token: 'dir-tok-1',
+            commits_scanned: 2,
+            output_bytes: 200,
+            page_size: 2,
+            recorded_commit: 'dir-anchor-page',
+          },
+        ),
+      }
+    },
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  const initialUrl = page.url()
+  expect(pageRequests).toHaveLength(0)
+  expect(legacyRequests).toBe(0)
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  expect(pageRequests).toHaveLength(1)
+  expect(legacyRequests).toBe(0)
+  const first = pageRequests[0]
+  expect([...first.searchParams.keys()].sort()).toEqual([
+    'path',
+    'snapshot_id',
+  ])
+  expect(first.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(first.searchParams.get('path')).toBe('src')
+  expect(first.searchParams.has('page_size')).toBe(false)
+  await expect(page.locator('.directory-history-recorded')).toContainText(
+    'dir-anchor-page',
+  )
+  await expect(page.locator('.directory-history-path')).toHaveText('src')
+  await expect(page.locator('.directory-history-range')).toContainText(
+    'Entries 2 (1 page)',
+  )
+  await expect(page.locator('.directory-history-range')).toContainText(
+    'page size 2',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-pages-loaded',
+    '1',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-has-next',
+    'true',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-complete',
+    'false',
+  )
+  await expect(page.locator('.directory-history-more')).toBeVisible()
+  await expect(page.locator('.directory-history-more')).toHaveText('Load more')
+  await expect(page.locator('.directory-history-more-status')).toBeVisible()
+  await expect(page.locator('.directory-history-complete')).toHaveCount(0)
+  await expect(page.locator('.directory-history-partial')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry-subject')).toHaveText([
+    entries[0].subject as string,
+    entries[1].subject as string,
+  ])
+  expect(await page.locator('.directory-history-panel').innerText()).not.toContain(
+    'dir-tok-1',
+  )
+
+  // Drain the click queue synchronously: only one continuation request may
+  // be issued for this page position.
+  await page
+    .locator('.directory-history-more')
+    .evaluate((element: HTMLButtonElement) => {
+      element.click()
+      element.click()
+      element.click()
+    })
+  await expect(page.locator('.directory-history-entry')).toHaveCount(3)
+  expect(pageRequests).toHaveLength(2)
+  const second = pageRequests[1]
+  expect([...second.searchParams.keys()].sort()).toEqual(['page_token'])
+  expect(second.searchParams.get('page_token')).toBe('dir-tok-1')
+  expect(second.searchParams.get('snapshot_id')).toBeNull()
+  expect(second.searchParams.get('path')).toBeNull()
+  expect(second.searchParams.get('page_size')).toBeNull()
+  await expect(page.locator('.directory-history-entry-subject')).toHaveText([
+    entries[0].subject as string,
+    entries[1].subject as string,
+    entries[2].subject as string,
+  ])
+  await expect(page.locator('.directory-history-range')).toContainText(
+    'Entries 3 (2 pages)',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-pages-loaded',
+    '2',
+  )
+  expect(await page.locator('.directory-history-panel').innerText()).not.toContain(
+    'dir-tok-2',
+  )
+  expect(page.url()).toBe(initialUrl)
+
+  await page.locator('.directory-history-more').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(4)
+  expect(pageRequests).toHaveLength(3)
+  const third = pageRequests[2]
+  expect([...third.searchParams.keys()].sort()).toEqual(['page_token'])
+  expect(third.searchParams.get('page_token')).toBe('dir-tok-2')
+  const finalText = await page.locator('.directory-history-panel').innerText()
+  expect(finalText).not.toContain('dir-tok-1')
+  expect(finalText).not.toContain('dir-tok-2')
+  await expect(page.locator('.directory-history-more')).toHaveCount(0)
+  await expect(page.locator('.directory-history-complete')).toBeVisible()
+  await expect(page.locator('.directory-history-complete')).toContainText(
+    'Complete',
+  )
+  await expect(page.locator('.directory-history-partial')).toHaveCount(0)
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-complete',
+    'true',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-has-next',
+    'false',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-pages-loaded',
+    '3',
+  )
+  expect(page.url()).toBe(initialUrl)
+  expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain(
+    'dir-tok-1',
+  )
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-open')).toBeFocused()
+  expect(legacyRequests).toBe(0)
+})
+
+test('directory history pages capability-off keeps #94 one-shot behavior and root stays zero-request', async ({
+  page,
+}) => {
+  const pages = directoryHistoryPageRequests(page)
+  const legacy = directoryHistoryRequests(page)
+  await installMocks(page, {
+    directoryHistoryPagesCapability: false,
+    directoryHistory: (url) => ({
+      json: directoryHistoryResponse(
+        SNAPSHOT,
+        url.searchParams.get('path') ?? '',
+        [directoryHistoryEntry('legacy-1', 'LEGACY ONE')],
+        {
+          has_next: true,
+          complete: false,
+          truncated: true,
+          range_exhausted: true,
+          incomplete_reasons: ['commit_scan_limit_reached'],
+        },
+      ),
+    }),
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  await expect(page.locator('.directory-history-has-next')).toContainText(
+    'does not provide pagination',
+  )
+  await expect(page.locator('.directory-history-more')).toHaveCount(0)
+  await expect(page.locator('.directory-history-reload')).toHaveCount(0)
+  expect(legacy).toHaveLength(1)
+  expect(pages).toHaveLength(0)
+  expect([...legacy[0].searchParams.keys()].sort()).toEqual([
+    'path',
+    'snapshot_id',
+  ])
+
+  await page.goto('./?dir=')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.directory-history-open')).toHaveCount(0)
+  await page.waitForTimeout(120)
+  expect(legacy).toHaveLength(1)
+  expect(pages).toHaveLength(0)
+})
+
+test('directory history pages normalize literal directory aliases and keep root zero-request', async ({
+  page,
+}) => {
+  const literal = 'src/中文 空格%目录'
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    directoryHistoryPages: (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      return {
+        json: directoryHistoryPageResponse(
+          SNAPSHOT,
+          path,
+          [directoryHistoryEntry(`commit-${path}`, `History for ${path}`)],
+          { has_next: false, complete: true },
+        ),
+      }
+    },
+  })
+  const pages = directoryHistoryPageRequests(page)
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = (url.searchParams.get('path') ?? '').replace(
+      /^\/+|\/+$/g,
+      '',
+    )
+    const entries =
+      path === ''
+        ? [
+            { path: literal, dir: true, lang: null },
+            { path: 'README.md', dir: false, lang: 'markdown' },
+          ]
+        : path === literal
+          ? [{ path: `${literal}/file.txt`, dir: false, lang: null }]
+          : []
+    await route.fulfill({
+      json:
+        url.searchParams.get('limit') !== null
+          ? {
+              snapshot_id: SNAPSHOT,
+              entries,
+              complete: true,
+              next_cursor: null,
+            }
+          : { snapshot_id: SNAPSHOT, entries },
+    })
+  })
+  for (const rawDir of [`/${literal}`, `${literal}/`, `//${literal}//`]) {
+    await page.goto(`./?dir=${encodeURIComponent(rawDir)}`)
+    await expect(page.locator('.dir-row').first()).toBeVisible()
+    await expect(page.locator('.directory-history-open')).toBeVisible()
+    const before = page.url()
+    expect(new URL(before).searchParams.get('dir')).toBe(rawDir)
+    const countBefore = pages.length
+    await page.locator('.directory-history-open').click()
+    await expect(page.locator('.directory-history-entry-subject')).toHaveText(
+      `History for ${literal}`,
+    )
+    expect(pages).toHaveLength(countBefore + 1)
+    const sent = pages.at(-1)!
+    expect([...sent.searchParams.keys()].sort()).toEqual([
+      'path',
+      'snapshot_id',
+    ])
+    expect(sent.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(sent.searchParams.get('path')).toBe(literal)
+    expect(sent.searchParams.has('page_size')).toBe(false)
+    expect(sent.toString()).toContain(`path=${encodeURIComponent(literal)}`)
+    expect(page.url()).toBe(before)
+    await page.locator('.directory-history-close').click()
+    await expect(page.locator('.directory-history-open')).toBeFocused()
+  }
+  const countBeforeRoot = pages.length
+  await page.goto('./?dir=%2F')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.directory-history-open')).toHaveCount(0)
+  await page.waitForTimeout(120)
+  expect(pages).toHaveLength(countBeforeRoot)
+})
+
+test('directory history pages distinguish exhausted complete, partial caps/shallow and sparse empty pages', async ({
+  page,
+}) => {
+  const e1 = directoryHistoryEntry('page-e1', 'PAGE ENTRY ONE')
+  const e2 = directoryHistoryEntry('page-e2', 'PAGE ENTRY TWO')
+  let scenario: 'pages' | 'complete-empty' | 'partial-empty' = 'pages'
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    directoryHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      const path = url.searchParams.get('path') ?? 'src'
+      if (scenario === 'complete-empty') {
+        return {
+          json: directoryHistoryPageResponse(SNAPSHOT, path, [], {
+            has_next: false,
+            complete: true,
+            range_exhausted: true,
+          }),
+        }
+      }
+      if (scenario === 'partial-empty') {
+        return {
+          json: directoryHistoryPageResponse(SNAPSHOT, path, [], {
+            has_next: false,
+            complete: false,
+            range_exhausted: true,
+            shallow: true,
+            incomplete_reasons: ['shallow_repository'],
+          }),
+        }
+      }
+      if (token === null) {
+        return {
+          json: directoryHistoryPageResponse(SNAPSHOT, path, [e1], {
+            has_next: true,
+            complete: false,
+            range_exhausted: false,
+            shallow: true,
+            incomplete_reasons: ['shallow_repository'],
+            next_page_token: 'p-1',
+            page_size: 20,
+            commits_scanned: 1,
+            output_bytes: 100,
+          }),
+        }
+      }
+      if (token === 'p-1') {
+        return {
+          json: directoryHistoryPageResponse(SNAPSHOT, path, [], {
+            has_next: true,
+            complete: false,
+            range_exhausted: false,
+            shallow: true,
+            incomplete_reasons: ['shallow_repository'],
+            next_page_token: 'p-2',
+            page_size: 20,
+            commits_scanned: 2,
+            output_bytes: 200,
+          }),
+        }
+      }
+      if (token === 'p-2') {
+        return {
+          json: directoryHistoryPageResponse(SNAPSHOT, path, [e2], {
+            has_next: false,
+            complete: false,
+            range_exhausted: true,
+            truncated: true,
+            shallow: true,
+            incomplete_reasons: [
+              'commit_scan_limit_reached',
+              'output_byte_limit_reached',
+              'shallow_repository',
+            ],
+            next_page_token: null,
+            page_size: 20,
+            commits_scanned: 3,
+            output_bytes: 300,
+          }),
+        }
+      }
+      return {
+        status: 400,
+        json: { error: 'unexpected token', code: 'invalid_page_token' },
+      }
+    },
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  await expect(page.locator('.directory-history-partial')).toBeVisible()
+  await expect(page.locator('.directory-history-partial-shallow')).toBeVisible()
+  await expect(page.locator('.directory-history-more')).toBeVisible()
+  await expect(page.locator('.directory-history-complete')).toHaveCount(0)
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-complete',
+    'false',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-has-next',
+    'true',
+  )
+
+  await page.locator('.directory-history-more').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  await expect(page.locator('.directory-history-page-empty')).toBeVisible()
+  await expect(page.locator('.directory-history-page-empty')).toContainText(
+    'no additional',
+  )
+  await expect(page.locator('.directory-history-more')).toBeVisible()
+  await expect(page.locator('.directory-history-empty')).toHaveCount(0)
+  await expect(page.locator('.directory-history-partial')).toBeVisible()
+
+  await page.locator('.directory-history-more').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  await expect(page.locator('.directory-history-more')).toHaveCount(0)
+  await expect(page.locator('.directory-history-complete')).toHaveCount(0)
+  const partial = page.locator('.directory-history-partial')
+  await expect(partial).toBeVisible()
+  await expect(partial).toHaveAttribute('data-complete', 'false')
+  await expect(partial).toHaveAttribute('data-truncated', 'true')
+  await expect(partial).toHaveAttribute('data-shallow', 'true')
+  await expect(partial).toHaveAttribute(
+    'data-incomplete-reasons',
+    'commit_scan_limit_reached,output_byte_limit_reached,shallow_repository',
+  )
+  await expect(page.locator('.directory-history-partial-scan')).toBeVisible()
+  await expect(page.locator('.directory-history-partial-output')).toBeVisible()
+  await expect(page.locator('.directory-history-partial-shallow')).toBeVisible()
+  await expect(page.locator('.directory-history-terminal-partial')).toBeVisible()
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-truncated',
+    'true',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-shallow',
+    'true',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-has-next',
+    'false',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-range-exhausted',
+    'true',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-pages-loaded',
+    '3',
+  )
+  await expect(page.locator('.directory-history-page-empty')).toHaveCount(0)
+  await expect(page.locator('.directory-history-empty')).toHaveCount(0)
+  await expect(page.locator('.directory-history-empty-partial')).toHaveCount(0)
+  await page.locator('.directory-history-close').click()
+
+  scenario = 'complete-empty'
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('.directory-history-complete')).toBeVisible()
+  await expect(page.locator('.directory-history-page-empty')).toBeVisible()
+  await expect(page.locator('.directory-history-empty')).toContainText(
+    'No directory history entries',
+  )
+  await expect(page.locator('.directory-history-empty-partial')).toHaveCount(0)
+  await expect(page.locator('.directory-history-partial')).toHaveCount(0)
+  await expect(page.locator('.directory-history-more')).toHaveCount(0)
+  await page.locator('.directory-history-close').click()
+
+  scenario = 'partial-empty'
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('.directory-history-complete')).toHaveCount(0)
+  await expect(page.locator('.directory-history-partial')).toBeVisible()
+  await expect(page.locator('.directory-history-partial-shallow')).toBeVisible()
+  await expect(page.locator('.directory-history-terminal-partial')).toBeVisible()
+  await expect(page.locator('.directory-history-page-empty')).toBeVisible()
+  await expect(page.locator('.directory-history-empty')).toHaveCount(0)
+  await expect(page.locator('.directory-history-empty-partial')).toBeVisible()
+  await expect(page.locator('.directory-history-more')).toHaveCount(0)
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+})
+
+test('directory history pages keyboard Enter keeps focus on Load more, terminal status and does not steal moved focus', async ({
+  page,
+}) => {
+  let release1!: () => void
+  const gate1 = new Promise<void>((resolve) => {
+    release1 = resolve
+  })
+  let release2!: () => void
+  const gate2 = new Promise<void>((resolve) => {
+    release2 = resolve
+  })
+  let releaseMoved!: () => void
+  const gateMoved = new Promise<void>((resolve) => {
+    releaseMoved = resolve
+  })
+  let start1!: () => void
+  const started1 = new Promise<void>((resolve) => {
+    start1 = resolve
+  })
+  let start2!: () => void
+  const started2 = new Promise<void>((resolve) => {
+    start2 = resolve
+  })
+  let startMoved!: () => void
+  const startedMoved = new Promise<void>((resolve) => {
+    startMoved = resolve
+  })
+  let initialCount = 0
+  const pages = directoryHistoryPageRequests(page)
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    directoryHistoryPagesGate: (url) => {
+      const token = url.searchParams.get('page_token')
+      if (token === 'tok-1') {
+        start1()
+        return gate1
+      }
+      if (token === 'tok-2') {
+        start2()
+        return gate2
+      }
+      if (token === 'tok-moved') {
+        startMoved()
+        return gateMoved
+      }
+      return Promise.resolve()
+    },
+    directoryHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      const path = url.searchParams.get('path') ?? 'src'
+      if (token === 'tok-1') {
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            path,
+            [directoryHistoryEntry('k-3', 'KEYBOARD PAGE TWO')],
+            {
+              has_next: true,
+              complete: false,
+              range_exhausted: false,
+              next_page_token: 'tok-2',
+              commits_scanned: 3,
+              output_bytes: 300,
+            },
+          ),
+        }
+      }
+      if (token === 'tok-2') {
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            path,
+            [directoryHistoryEntry('k-4', 'KEYBOARD PAGE THREE')],
+            {
+              has_next: false,
+              complete: true,
+              range_exhausted: true,
+              next_page_token: null,
+              commits_scanned: 4,
+              output_bytes: 400,
+            },
+          ),
+        }
+      }
+      if (token === 'tok-moved') {
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            path,
+            [directoryHistoryEntry('m-3', 'MOVED FOCUS PAGE TWO')],
+            {
+              has_next: false,
+              complete: true,
+              range_exhausted: true,
+              next_page_token: null,
+            },
+          ),
+        }
+      }
+      initialCount += 1
+      if (initialCount === 1) {
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            path,
+            [
+              directoryHistoryEntry('k-1', 'KEYBOARD PAGE ONE A'),
+              directoryHistoryEntry('k-2', 'KEYBOARD PAGE ONE B'),
+            ],
+            {
+              has_next: true,
+              complete: false,
+              range_exhausted: false,
+              next_page_token: 'tok-1',
+              commits_scanned: 2,
+              output_bytes: 200,
+            },
+          ),
+        }
+      }
+      return {
+        json: directoryHistoryPageResponse(
+          SNAPSHOT,
+          path,
+          [
+            directoryHistoryEntry('m-1', 'MOVED PAGE ONE A'),
+            directoryHistoryEntry('m-2', 'MOVED PAGE ONE B'),
+          ],
+          {
+            has_next: true,
+            complete: false,
+            range_exhausted: false,
+            next_page_token: 'tok-moved',
+            commits_scanned: 2,
+            output_bytes: 200,
+          },
+        ),
+      }
+    },
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  await page.locator('.directory-history-more').focus()
+  await page.keyboard.press('Enter')
+  await started1
+  expect(pages).toHaveLength(2)
+  expect([...pages[1].searchParams.keys()].sort()).toEqual(['page_token'])
+  expect(pages[1].searchParams.get('page_token')).toBe('tok-1')
+  await expect(page.locator('.directory-history-more')).toHaveText(
+    'Loading more…',
+  )
+  await expect(page.locator('.directory-history-more')).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  )
+  await expect(page.locator('.directory-history-more')).toHaveAttribute(
+    'aria-busy',
+    'true',
+  )
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'directory-history-more',
+      ),
+    ),
+  ).toBe(true)
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(60)
+  expect(pages).toHaveLength(2)
+  release1()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(3)
+  await expect(page.locator('.directory-history-entry').nth(2)).toContainText(
+    'KEYBOARD PAGE TWO',
+  )
+  await expect(page.locator('.directory-history-more')).toHaveText('Load more')
+  await expect(page.locator('.directory-history-more')).toHaveAttribute(
+    'aria-disabled',
+    'false',
+  )
+  await expect(page.locator('.directory-history-more')).toHaveAttribute(
+    'aria-busy',
+    'false',
+  )
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'directory-history-more',
+      ),
+    ),
+  ).toBe(true)
+
+  await page.keyboard.press('Enter')
+  await started2
+  expect(pages).toHaveLength(3)
+  expect(pages[2].searchParams.get('page_token')).toBe('tok-2')
+  release2()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(4)
+  await expect(page.locator('.directory-history-more')).toHaveCount(0)
+  await expect(page.locator('.directory-history-complete')).toBeVisible()
+  const terminalFocus = await page.evaluate(() => {
+    const active = document.activeElement as HTMLElement | null
+    return {
+      isBody: active === document.body,
+      inPanel: active?.closest('.directory-history-panel') != null,
+      className: active?.className ?? '',
+    }
+  })
+  expect(terminalFocus.isBody).toBe(false)
+  expect(terminalFocus.inPanel).toBe(true)
+  expect(terminalFocus.className).toContain('directory-history-status')
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-open')).toBeFocused()
+
+  // User moves focus elsewhere while continuation is pending: completion must
+  // not steal it.
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  await page.locator('.directory-history-more').focus()
+  await page.keyboard.press('Enter')
+  await startedMoved
+  await page.locator('.directory-history-close').focus()
+  releaseMoved()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(3)
+  await expect(page.locator('.directory-history-complete')).toBeVisible()
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'directory-history-close',
+      ),
+    ),
+  ).toBe(true)
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+})
+
+test('directory history pages preserve rows on errors and reload explicitly without concurrent old-token restart', async ({
+  page,
+}) => {
+  const e1 = directoryHistoryEntry('err-e1', 'ERROR ROWS ONE')
+  const e2 = directoryHistoryEntry('err-e2', 'ERROR ROWS TWO')
+  const f1 = directoryHistoryEntry('fresh-e1', 'FRESH ROWS ONE')
+  const f2 = directoryHistoryEntry('fresh-e2', 'FRESH ROWS TWO')
+  let noTokenCount = 0
+  let holdSecondInitial = false
+  let releaseSecond: () => void = () => {}
+  let secondGate: Promise<void> = Promise.resolve()
+  let markSecond: () => void = () => {}
+  let secondStarted: Promise<void> = Promise.resolve()
+  let conflictToken: string | null = null
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    directoryHistoryPagesGate: (url) => {
+      if (!url.searchParams.has('page_token')) {
+        noTokenCount += 1
+        if (noTokenCount === 2 && holdSecondInitial) {
+          holdSecondInitial = false
+          const gate = secondGate
+          markSecond()
+          return gate
+        }
+      }
+      return Promise.resolve()
+    },
+    directoryHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      const path = url.searchParams.get('path') ?? 'src'
+      if (token === null) {
+        if (noTokenCount === 1) {
+          return {
+            json: directoryHistoryPageResponse(SNAPSHOT, path, [e1, e2], {
+              has_next: true,
+              complete: false,
+              range_exhausted: false,
+              next_page_token: 'tok-A',
+              commits_scanned: 2,
+              output_bytes: 200,
+            }),
+          }
+        }
+        return {
+          json: directoryHistoryPageResponse(SNAPSHOT, path, [f1, f2], {
+            has_next: true,
+            complete: false,
+            range_exhausted: false,
+            next_page_token: 'tok-fresh',
+            recorded_commit: 'fresh-anchor',
+            commits_scanned: 10,
+            output_bytes: 1000,
+          }),
+        }
+      }
+      if (token === 'tok-A') {
+        return {
+          status: 500,
+          json: { error: 'temporary page failure', code: 'internal' },
+        }
+      }
+      if (token === 'tok-fresh') {
+        if (conflictToken === 'tok-fresh') {
+          return {
+            status: 409,
+            json: {
+              error: 'position conflict',
+              code: 'directory_history_page_conflict',
+            },
+          }
+        }
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            'src',
+            [directoryHistoryEntry('fresh-e3', 'FRESH ROWS THREE')],
+            {
+              has_next: false,
+              complete: true,
+              range_exhausted: true,
+              next_page_token: null,
+              commits_scanned: 11,
+              output_bytes: 1100,
+            },
+          ),
+        }
+      }
+      return {
+        status: 400,
+        json: { error: 'unexpected token', code: 'invalid_page_token' },
+      }
+    },
+  })
+  const pages = directoryHistoryPageRequests(page)
+  const legacy = directoryHistoryRequests(page)
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  const initialUrl = page.url()
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  expect(pages).toHaveLength(1)
+  expect(legacy).toHaveLength(0)
+
+  await page.locator('.directory-history-more').click()
+  const error = page.locator('.directory-history-page-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(error).toHaveAttribute('data-error-code', 'internal')
+  await expect(error).toContainText('Directory history request failed')
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  await expect(page.locator('.directory-history-more')).toHaveCount(0)
+  await expect(page.locator('.directory-history-reload')).toBeVisible()
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'directory-history-reload',
+      ),
+    ),
+  ).toBe(true)
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-error',
+    'true',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-error-code',
+    'internal',
+  )
+  await page.waitForTimeout(100)
+  expect(pages).toHaveLength(2)
+  expect(legacy).toHaveLength(0)
+  expect(await page.locator('.directory-history-panel').innerText()).not.toContain(
+    'tok-A',
+  )
+
+  // Explicit reload keeps old rows until a fresh first page succeeds, and
+  // repeated triggers while restarting cannot issue concurrent requests.
+  holdSecondInitial = true
+  secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve
+  })
+  secondStarted = new Promise<void>((resolve) => {
+    markSecond = resolve
+  })
+  await page.locator('.directory-history-reload').click()
+  await secondStarted
+  expect(pages).toHaveLength(3)
+  expect([...pages[2].searchParams.keys()].sort()).toEqual([
+    'path',
+    'snapshot_id',
+  ])
+  expect(pages[2].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(pages[2].searchParams.get('path')).toBe('src')
+  await expect(page.locator('.directory-history-reloading')).toBeVisible()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  await expect(page.locator('.directory-history-entry').nth(0)).toContainText(
+    'ERROR ROWS ONE',
+  )
+  await page
+    .locator('.directory-history-open')
+    .evaluate((element: HTMLButtonElement) => {
+      element.click()
+      element.click()
+    })
+  await page.waitForTimeout(60)
+  expect(pages).toHaveLength(3)
+  releaseSecond()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  await expect(page.locator('.directory-history-entry').nth(0)).toContainText(
+    'FRESH ROWS ONE',
+  )
+  await expect(page.locator('.directory-history-panel')).not.toContainText(
+    'ERROR ROWS ONE',
+  )
+  await expect(page.locator('.directory-history-recorded')).toContainText(
+    'fresh-anchor',
+  )
+  await expect(page.locator('.directory-history-reloading')).toHaveCount(0)
+  await expect(page.locator('.directory-history-error')).toHaveCount(0)
+  await expect(page.locator('.directory-history-more')).toBeVisible()
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-pages-loaded',
+    '1',
+  )
+  expect(pages).toHaveLength(3)
+  expect(legacy).toHaveLength(0)
+
+  conflictToken = 'tok-fresh'
+  await page.locator('.directory-history-more').click()
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute(
+    'data-error-code',
+    'directory_history_page_conflict',
+  )
+  await expect(error).toContainText('Directory history page position conflict')
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  await expect(page.locator('.directory-history-entry').nth(0)).toContainText(
+    'FRESH ROWS ONE',
+  )
+  await expect(page.locator('.directory-history-more')).toHaveCount(0)
+  await expect(page.locator('.directory-history-reload')).toBeVisible()
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'directory-history-reload',
+      ),
+    ),
+  ).toBe(true)
+  await page.waitForTimeout(100)
+  expect(pages).toHaveLength(4)
+  expect(legacy).toHaveLength(0)
+  expect(await page.locator('.directory-history-panel').innerText()).not.toContain(
+    'tok-fresh',
+  )
+  expect(page.url()).toBe(initialUrl)
+})
+
+test('directory history pages keep rows on expired token and wrong-pin responses and first-page errors never fall back to one-shot', async ({
+  page,
+}) => {
+  let scenario:
+    | 'expired'
+    | 'wrong-cont'
+    | 'first-500'
+    | 'wrong-first' = 'expired'
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    directoryHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      const path = url.searchParams.get('path') ?? 'src'
+      if (token === 'tok-1') {
+        if (scenario === 'expired') {
+          return {
+            status: 410,
+            json: {
+              error: 'page token expired',
+              code: 'directory_history_page_unavailable',
+            },
+          }
+        }
+        if (scenario === 'wrong-cont') {
+          return {
+            json: directoryHistoryPageResponse(
+              'other-snapshot',
+              'src',
+              [directoryHistoryEntry('bad-cont', 'BAD NEW GEN CONT')],
+              { has_next: false, complete: true, range_exhausted: true },
+            ),
+          }
+        }
+      }
+      if (scenario === 'first-500') {
+        return {
+          status: 500,
+          json: { error: 'first page failure', code: 'internal' },
+        }
+      }
+      if (scenario === 'wrong-first') {
+        return {
+          json: directoryHistoryPageResponse(
+            'other-snapshot',
+            path,
+            [directoryHistoryEntry('bad-first', 'BAD NEW GEN FIRST')],
+            { has_next: false, complete: true, range_exhausted: true },
+          ),
+        }
+      }
+      return {
+        json: directoryHistoryPageResponse(
+          SNAPSHOT,
+          path,
+          [directoryHistoryEntry('keep-1', 'KEEP ROW ONE')],
+          {
+            has_next: true,
+            complete: false,
+            range_exhausted: false,
+            next_page_token: 'tok-1',
+            commits_scanned: 1,
+            output_bytes: 100,
+          },
+        ),
+      }
+    },
+  })
+  const pages = directoryHistoryPageRequests(page)
+  const legacy = directoryHistoryRequests(page)
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  const initialUrl = page.url()
+
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  await page.locator('.directory-history-more').click()
+  let error = page.locator('.directory-history-page-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '410')
+  await expect(error).toHaveAttribute(
+    'data-error-code',
+    'directory_history_page_unavailable',
+  )
+  await expect(error).toContainText('Directory history page unavailable')
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'KEEP ROW ONE',
+  )
+  await expect(page.locator('.directory-history-reload')).toBeVisible()
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'directory-history-reload',
+      ),
+    ),
+  ).toBe(true)
+  await page.waitForTimeout(100)
+  expect(pages).toHaveLength(2)
+  expect(legacy).toHaveLength(0)
+  await expect(page.locator('.directory-history-panel')).not.toContainText(
+    'tok-1',
+  )
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-open')).toBeFocused()
+
+  scenario = 'wrong-cont'
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  await page.locator('.directory-history-more').click()
+  error = page.locator('.directory-history-page-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText('Snapshot mismatch (snapshot_mismatch)')
+  await expect(error).toContainText(
+    `No fallback to the current snapshot was performed (requested pin ${SNAPSHOT})`,
+  )
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'KEEP ROW ONE',
+  )
+  await expect(page.locator('.directory-history-panel')).not.toContainText(
+    'BAD NEW GEN CONT',
+  )
+  await expect(page.locator('.directory-history-reload')).toBeVisible()
+  await page.waitForTimeout(100)
+  expect(pages).toHaveLength(4)
+  expect(legacy).toHaveLength(0)
+  await page.locator('.directory-history-close').click()
+
+  scenario = 'first-500'
+  const beforeFirst500 = pages.length
+  await page.locator('.directory-history-open').click()
+  const firstError = page.locator('.directory-history-error')
+  await expect(firstError).toBeVisible()
+  await expect(firstError).toHaveAttribute('data-error-code', 'internal')
+  await expect(firstError).toContainText('Directory history failed')
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  expect(pages).toHaveLength(beforeFirst500 + 1)
+  expect(legacy).toHaveLength(0)
+  expect(page.url()).toBe(initialUrl)
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-open')).toBeFocused()
+
+  scenario = 'wrong-first'
+  const beforeWrongFirst = pages.length
+  await page.locator('.directory-history-open').click()
+  const wrongFirstError = page.locator('.directory-history-error')
+  await expect(wrongFirstError).toBeVisible()
+  await expect(wrongFirstError).toHaveAttribute(
+    'data-error-code',
+    'snapshot_mismatch',
+  )
+  await expect(wrongFirstError).toContainText('Snapshot mismatch')
+  await expect(wrongFirstError).toContainText(
+    'No fallback to the current snapshot',
+  )
+  await expect(wrongFirstError).toContainText(SNAPSHOT)
+  await expect(page.locator('.directory-history-panel')).not.toContainText(
+    'BAD NEW GEN FIRST',
+  )
+  expect(pages).toHaveLength(beforeWrongFirst + 1)
+  expect(legacy).toHaveLength(0)
+  expect(page.url()).toBe(initialUrl)
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await page.locator('.directory-history-close').click()
+})
+
+test('directory history pages close and reopen uses a new session and drops old delayed continuation', async ({
+  page,
+}) => {
+  let releaseOld!: () => void
+  const oldGate = new Promise<void>((resolve) => {
+    releaseOld = resolve
+  })
+  let startOld!: () => void
+  const oldStarted = new Promise<void>((resolve) => {
+    startOld = resolve
+  })
+  let initialCount = 0
+  const tokenRequests: string[] = []
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    directoryHistoryPagesGate: (url) => {
+      if (url.searchParams.get('page_token') === 'old-token') {
+        startOld()
+        return oldGate
+      }
+      return Promise.resolve()
+    },
+    directoryHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      const path = url.searchParams.get('path') ?? 'src'
+      if (token) {
+        tokenRequests.push(token)
+        if (token === 'old-token') {
+          return {
+            json: directoryHistoryPageResponse(
+              SNAPSHOT,
+              'src',
+              [directoryHistoryEntry('old-late', 'STALE OLD PAGE TWO')],
+              { has_next: false, complete: true, range_exhausted: true },
+            ),
+          }
+        }
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            'src',
+            [directoryHistoryEntry('new-late', 'NEW PAGE TWO')],
+            { has_next: false, complete: true, range_exhausted: true },
+          ),
+        }
+      }
+      initialCount += 1
+      if (initialCount === 1) {
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            path,
+            [directoryHistoryEntry('old-init', 'OLD PAGE ONE')],
+            {
+              has_next: true,
+              complete: false,
+              range_exhausted: false,
+              next_page_token: 'old-token',
+            },
+          ),
+        }
+      }
+      return {
+        json: directoryHistoryPageResponse(
+          SNAPSHOT,
+          path,
+          [directoryHistoryEntry('new-init', 'NEW PAGE ONE')],
+          {
+            has_next: true,
+            complete: false,
+            range_exhausted: false,
+            next_page_token: 'new-token',
+          },
+        ),
+      }
+    },
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'OLD PAGE ONE',
+  )
+  const oldUrl = page.url()
+  await page.locator('.directory-history-more').click()
+  await oldStarted
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-open')).toBeFocused()
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'NEW PAGE ONE',
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-pages-loaded',
+    '1',
+  )
+  releaseOld()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'NEW PAGE ONE',
+  )
+  await expect(page.locator('.directory-history-panel')).not.toContainText(
+    'STALE OLD PAGE TWO',
+  )
+  await expect(page.locator('.directory-history-page-error')).toHaveCount(0)
+  await page.locator('.directory-history-more').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  await expect(page.locator('.directory-history-entry').nth(0)).toContainText(
+    'NEW PAGE ONE',
+  )
+  await expect(page.locator('.directory-history-entry').nth(1)).toContainText(
+    'NEW PAGE TWO',
+  )
+  await expect(page.locator('.directory-history-complete')).toBeVisible()
+  expect(tokenRequests).toEqual(['old-token', 'new-token'])
+  expect(page.url()).toBe(oldUrl)
+})
+
+test('directory history pages drop late responses after close, directory switch, file open and Back/Forward', async ({
+  page,
+}) => {
+  await installMocks(page, { directoryHistoryPagesCapability: true })
+  let holdNext: 'first' | 'continuation' | null = null
+  let releaseHold: () => void = () => {}
+  let gate: Promise<void> = Promise.resolve()
+  let markHeld: (() => void) | null = null
+  const armHold = (kind: 'first' | 'continuation') => {
+    holdNext = kind
+    gate = new Promise<void>((resolve) => {
+      releaseHold = resolve
+    })
+    return new Promise<void>((resolve) => {
+      markHeld = resolve
+    })
+  }
+  await page.route('**/api/v1/directory/history/pages**', async (route) => {
+    const url = new URL(route.request().url())
+    const token = url.searchParams.get('page_token')
+    const path = url.searchParams.get('path') ?? 'src'
+    const kind = token ? 'continuation' : 'first'
+    if (holdNext === kind) {
+      holdNext = null
+      const held = gate
+      const mark = markHeld
+      markHeld = null
+      mark?.()
+      await held
+    }
+    if (token) {
+      await route.fulfill({
+        json: directoryHistoryPageResponse(
+          SNAPSHOT,
+          path,
+          [
+            directoryHistoryEntry(
+              `late-${token}`,
+              `LATE ${token}`,
+            ),
+          ],
+          { has_next: false, complete: true, range_exhausted: true },
+        ),
+      })
+      return
+    }
+    await route.fulfill({
+      json: directoryHistoryPageResponse(
+        SNAPSHOT,
+        path,
+        [directoryHistoryEntry(`init-${path}`, `INIT ${path}`)],
+        {
+          has_next: true,
+          complete: false,
+          range_exhausted: false,
+          next_page_token: `tok-${path}`,
+        },
+      ),
+    })
+  })
+  const pages = directoryHistoryPageRequests(page)
+
+  // 1) Close while the first page is pending.
+  let wait = armHold('first')
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await page.locator('.directory-history-open').click()
+  await wait
+  await expect(page.locator('.directory-history-loading')).toBeVisible()
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-open')).toBeFocused()
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+
+  // 2) Switch directories while a continuation is pending.
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  wait = armHold('continuation')
+  await page.locator('.directory-history-more').click()
+  await wait
+  await page.locator('.dir-row', { hasText: 'nested' }).click()
+  await expect(page.locator('.dir-row')).toHaveCount(1)
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src/nested')
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('.dir-row')).toHaveText(/deep\.c/)
+
+  // 3) Open a file while a continuation is pending.
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  wait = armHold('continuation')
+  await page.locator('.directory-history-more').click()
+  await wait
+  await page.locator('.dir-row', { hasText: 'systemcalls.c' }).click()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  expect(new URL(page.url()).searchParams.get('path')).toBe(
+    'src/systemcalls.c',
+  )
+
+  // 4) Back/Forward while a continuation is pending cannot resurrect the panel.
+  await page.goto('./?dir=')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await page.locator('.dir-row', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(1)
+  wait = armHold('continuation')
+  await page.locator('.directory-history-more').click()
+  await wait
+  await page.goBack()
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('')
+  await page.goForward()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+  expect(pages.length).toBeGreaterThan(0)
+})
+
+test('directory history pages require both pages capability and the directory history entry', async ({
+  page,
+}) => {
+  const pages = directoryHistoryPageRequests(page)
+  const legacy = directoryHistoryRequests(page)
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    directoryHistoryCapability: false,
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.directory-history-open')).toHaveCount(0)
+  await page.locator('#search').focus()
+  await page.waitForTimeout(120)
+  expect(pages).toHaveLength(0)
+  expect(legacy).toHaveLength(0)
+  await page.goto('./?dir=src/nested')
+  await expect(page.locator('.dir-row')).toHaveCount(1)
+  await expect(page.locator('.directory-history-open')).toHaveCount(0)
+  expect(pages).toHaveLength(0)
+  expect(legacy).toHaveLength(0)
+})
 
 test('directory history is explicit, sends only snapshot_id and path, preserves order and plain text', async ({
   page,

@@ -145,6 +145,11 @@ interface DirectoryHistoryResponse {
   rename_boundary_note: string
   incomplete_reasons: string[]
 }
+/** One page from the opt-in #96 /api/v1/directory/history/pages adapter. */
+interface DirectoryHistoryPageResponse extends DirectoryHistoryResponse {
+  page_size: number
+  next_page_token: string | null
+}
 /** One page from the opt-in #84 /api/v1/file/history/pages adapter. */
 interface FileHistoryPageResponse {
   snapshot_id: string
@@ -376,6 +381,7 @@ interface CapabilitiesResponse {
     file_history?: boolean
     file_history_pages?: boolean
     directory_history?: boolean
+    directory_history_pages?: boolean
     file_blame?: boolean
     file_diff?: boolean
     file_basename_top_k?: boolean
@@ -917,6 +923,32 @@ let directoryHistoryPanel: {
   epoch: number
   detail: number
 } | null = null
+let directoryHistoryPagesCapability = false
+/** Independent ownership for the stateful #96 paged directory-history
+ * session. Closing/reopening/leaving the panel gets a fresh identity and can
+ * never reuse/continue an old page_token or accept its late success/error. */
+let directoryHistoryPageToken = 0
+interface DirectoryHistoryPageSession {
+  identity: number
+  panelToken: number
+  path: string
+  snapshot: string
+  epoch: number
+  detail: number
+  nextToken: string | null
+  inFlight: boolean
+  restarting: boolean
+  failed: boolean
+  entries: FileHistoryEntry[]
+  pagesLoaded: number
+  panel: HTMLElement
+  bodyEl: HTMLElement | null
+  rangeEl: HTMLElement | null
+  statusEl: HTMLElement | null
+  listEl: HTMLElement | null
+  controlsEl: HTMLElement | null
+}
+let activeDirectoryHistoryPageSession: DirectoryHistoryPageSession | null = null
 /** Exact filename search is opt-in via capabilities `features.file_basename_top_k`. */
 let fileBasenameCapability = false
 /** Filename-prefix search has its own capability bit (#90/#91). */
@@ -1033,6 +1065,7 @@ async function loadDirectoryPaginationCapability() {
   fileHistoryCapability = null
   fileHistoryPagesCapability = null
   directoryHistoryCapability = false
+  directoryHistoryPagesCapability = false
   fileBasenameCapability = false
   fileBasenamePrefixCapability = false
   filePathPrefixCapability = false
@@ -1045,6 +1078,8 @@ async function loadDirectoryPaginationCapability() {
     fileHistoryCapability = caps.features?.file_history === true
     fileHistoryPagesCapability = caps.features?.file_history_pages === true
     directoryHistoryCapability = caps.features?.directory_history === true
+    directoryHistoryPagesCapability =
+      caps.features?.directory_history_pages === true
     fileBasenameCapability = caps.features?.file_basename_top_k === true
     fileBasenamePrefixCapability = caps.features?.file_basename_prefix_top_k === true
     filePathPrefixCapability =
@@ -1070,6 +1105,7 @@ async function loadDirectoryPaginationCapability() {
       fileHistoryCapability = false
       fileHistoryPagesCapability = false
       directoryHistoryCapability = false
+      directoryHistoryPagesCapability = false
       fileBasenameCapability = false
       fileBasenamePrefixCapability = false
       filePathPrefixCapability = false
@@ -1084,6 +1120,7 @@ async function loadDirectoryPaginationCapability() {
     // unbounded legacy directory request; expose an explicit retryable error.
     fileHistoryPagesCapability = false
     directoryHistoryCapability = false
+    directoryHistoryPagesCapability = false
     fileBasenameCapability = false
     fileBasenamePrefixCapability = false
     filePathPrefixCapability = false
@@ -3853,6 +3890,8 @@ function clearXref() {
   fileDiffPanel = null
   directoryHistoryToken += 1
   directoryHistoryPanel = null
+  directoryHistoryPageToken += 1
+  activeDirectoryHistoryPageSession = null
   xrefEl.replaceChildren(el('div', 'xref-empty', 'Cross references appear here.'))
   xrefEl.scrollTop = 0
 }
@@ -4348,9 +4387,11 @@ async function openDirectoryHistory(
     directoryHistoryPanel.epoch === epoch &&
     directoryHistoryPanel.detail === detail &&
     directoryHistoryPanel.token === directoryHistoryToken &&
-    xrefEl.querySelector(
+    (xrefEl.querySelector(
       '.directory-history-panel .directory-history-loading',
-    )
+    ) ||
+      activeDirectoryHistoryPageSession?.inFlight ||
+      activeDirectoryHistoryPageSession?.restarting)
   ) {
     return
   }
@@ -4365,6 +4406,8 @@ async function openDirectoryHistory(
     if (directoryHistoryPanel?.token !== token) return
     directoryHistoryToken += 1
     directoryHistoryPanel = null
+    directoryHistoryPageToken += 1
+    activeDirectoryHistoryPageSession = null
     xrefEl.replaceChildren(
       el('div', 'xref-empty', 'Cross references appear here.'),
     )
@@ -4394,6 +4437,18 @@ async function openDirectoryHistory(
   panel.appendChild(loading)
   xrefEl.replaceChildren(panel)
   xrefEl.scrollTop = 0
+  if (canUseDirectoryHistoryPages(directoryPath, snapshot)) {
+    void openPagedDirectoryHistory(
+      panel,
+      loading,
+      directoryPath,
+      snapshot,
+      epoch,
+      detail,
+      token,
+    )
+    return
+  }
   const isCurrent = () =>
     directoryHistoryToken === token &&
     directoryHistoryPanel?.token === token &&
@@ -4417,6 +4472,590 @@ async function openDirectoryHistory(
   } catch (e) {
     if (!isCurrent()) return
     loading.remove()
+    renderDirectoryHistoryError(panel, e, snapshot)
+  }
+}
+
+function canUseDirectoryHistoryPages(path: string, snapshot: string): boolean {
+  return (
+    directoryHistoryPagesCapability === true &&
+    directoryHistoryCapability === true &&
+    path.length > 0 &&
+    path === directoryHistoryPath(path) &&
+    snapshot.length > 0 &&
+    snapshot === snapshotId &&
+    currentPath === null
+  )
+}
+
+function isDirectoryHistoryPageSessionCurrent(
+  session: DirectoryHistoryPageSession,
+): boolean {
+  return (
+    directoryHistoryPagesCapability === true &&
+    directoryHistoryCapability === true &&
+    session.identity === directoryHistoryPageToken &&
+    activeDirectoryHistoryPageSession === session &&
+    directoryHistoryPanel?.token === session.panelToken &&
+    directoryHistoryPanel.path === session.path &&
+    directoryHistoryPanel.snapshot === session.snapshot &&
+    session.epoch === viewEpoch &&
+    session.detail === detailEpoch &&
+    currentPath === null &&
+    snapshotId === session.snapshot &&
+    session.panel.isConnected
+  )
+}
+
+function validateDirectoryHistoryPageResponse(
+  res: DirectoryHistoryPageResponse,
+  path: string,
+  snapshot: string,
+): void {
+  if (!res || res.snapshot_id !== snapshot || res.path !== path) {
+    throw new SnapshotError(
+      'directory history page response does not match the rendered directory/snapshot',
+      409,
+      'snapshot_mismatch',
+    )
+  }
+  if (!Array.isArray(res.entries)) {
+    throw new Error('directory history page response has no entries array')
+  }
+  if (
+    res.has_next === true &&
+    (typeof res.next_page_token !== 'string' ||
+      res.next_page_token.length === 0)
+  ) {
+    throw new Error(
+      'directory history page response has_next without next_page_token',
+    )
+  }
+}
+
+function directoryHistoryPageErrorDetails(
+  error: unknown,
+  snapshot: string,
+): { code: string; title: string; message: string; status: number | null } {
+  if (error instanceof SnapshotError) {
+    const code = error.code || 'snapshot_mismatch'
+    const titles: Record<string, string> = {
+      snapshot_mismatch: 'Snapshot mismatch',
+      directory_history_pages_unavailable: 'Paged directory history unavailable',
+      directory_history_page_conflict: 'Directory history page position conflict',
+      directory_history_page_mismatch: 'Directory history page token mismatch',
+      history_object_missing: 'History object missing',
+      snapshot_revision_unavailable: 'Snapshot revision unavailable',
+      history_repository_unavailable: 'History repository unavailable',
+      history_repository_unsupported: 'History repository unsupported',
+    }
+    let message = error.message
+    if (code === 'snapshot_mismatch') {
+      message =
+        `${message}. No fallback to the current snapshot was performed (requested pin ${snapshot}).`
+    }
+    return {
+      code,
+      title: titles[code] ?? 'Directory history request conflict',
+      message,
+      status: error.status,
+    }
+  }
+  if (error instanceof ApiError) {
+    const code = error.code || `http_${error.status}`
+    const titles: Record<string, string> = {
+      invalid_page_token: 'Invalid directory history page token',
+      directory_history_page_unavailable: 'Directory history page unavailable',
+      directory_history_page_conflict: 'Directory history page position conflict',
+      directory_history_page_mismatch: 'Directory history page token mismatch',
+      directory_history_pages_unavailable: 'Paged directory history unavailable',
+      directory_history_pages_capacity_reached:
+        'Directory history page capacity reached',
+      snapshot_mismatch: 'Snapshot mismatch',
+      not_found: 'Directory unavailable',
+      history_object_missing: 'History object missing',
+      snapshot_revision_unavailable: 'Snapshot revision unavailable',
+      history_repository_unavailable: 'History repository unavailable',
+      history_repository_unsupported: 'History repository unsupported',
+    }
+    return {
+      code,
+      title:
+        titles[code] ??
+        (error.status >= 500
+          ? 'Directory history request failed'
+          : error.status === 404
+            ? 'Directory unavailable'
+            : 'Directory history request rejected'),
+      message: `HTTP ${error.status}: ${error.message}`,
+      status: error.status,
+    }
+  }
+  return {
+    code: 'request_failed',
+    title: 'Directory history request failed',
+    message: String(error),
+    status: null,
+  }
+}
+
+function focusDirectoryHistoryFallback(session: DirectoryHistoryPageSession) {
+  if (session.statusEl?.isConnected) {
+    session.statusEl.tabIndex = -1
+    session.statusEl.focus({ preventScroll: true })
+    return
+  }
+  if (session.panel.isConnected) {
+    session.panel.tabIndex = -1
+    session.panel.focus({ preventScroll: true })
+  }
+}
+
+function buildPagedDirectoryHistoryBody(
+  panel: HTMLElement,
+  res: DirectoryHistoryPageResponse,
+  session: DirectoryHistoryPageSession,
+  replaceExisting = false,
+) {
+  const body = el('div', 'directory-history-body')
+  const range = el('div', 'directory-history-range', '')
+  const status = el('div', 'directory-history-status')
+  const list = el('div', 'directory-history-entries')
+  const controls = el('div', 'directory-history-controls')
+  body.appendChild(
+    el(
+      'div',
+      'directory-history-recorded',
+      `Recorded commit ${res.recorded_commit} · snapshot ${res.snapshot_id}`,
+    ),
+  )
+  body.appendChild(el('div', 'directory-history-path', res.path))
+  body.appendChild(range)
+  body.appendChild(status)
+  body.appendChild(
+    el(
+      'div',
+      'directory-history-rename-note',
+      res.rename_boundary_note ||
+        'Directory history follows this literal repo-relative directory path only; directory renames are not followed.',
+    ),
+  )
+  body.appendChild(list)
+  body.appendChild(controls)
+  if (replaceExisting && session.bodyEl?.isConnected) {
+    session.bodyEl.replaceWith(body)
+  } else {
+    panel.appendChild(body)
+  }
+  session.bodyEl = body
+  session.rangeEl = range
+  session.statusEl = status
+  session.listEl = list
+  session.controlsEl = controls
+}
+
+function appendPagedDirectoryHistoryEntries(
+  session: DirectoryHistoryPageSession,
+  entries: FileHistoryEntry[],
+) {
+  if (!session.listEl) return
+  for (const entry of entries) {
+    session.listEl.appendChild(renderDirectoryHistoryEntry(entry))
+  }
+}
+
+function renderPagedDirectoryHistoryStatus(
+  session: DirectoryHistoryPageSession,
+  res: DirectoryHistoryPageResponse,
+) {
+  const status = session.statusEl
+  if (!status) return
+  status.replaceChildren()
+  const reasons = Array.isArray(res.incomplete_reasons)
+    ? res.incomplete_reasons
+    : []
+  const showPartial =
+    res.truncated === true ||
+    res.shallow === true ||
+    reasons.length > 0 ||
+    (res.complete === false && res.has_next !== true)
+  if (showPartial) status.appendChild(renderDirectoryHistoryPartial(res))
+  if (res.has_next === true) {
+    status.appendChild(
+      el(
+        'div',
+        'directory-history-more-status',
+        'More directory history entries are available.',
+      ),
+    )
+  } else if (res.complete === true && !showPartial) {
+    status.appendChild(
+      el(
+        'div',
+        'directory-history-complete',
+        `Complete — all directory history entries for the pinned snapshot were loaded (${session.entries.length} entries across ${session.pagesLoaded} page${session.pagesLoaded === 1 ? '' : 's'}).`,
+      ),
+    )
+  } else {
+    status.appendChild(
+      el(
+        'div',
+        'directory-history-terminal-partial',
+        'No more pages are available; this directory history is partial (not complete).',
+      ),
+    )
+  }
+  if (res.entries.length === 0) {
+    status.appendChild(
+      el(
+        'div',
+        'directory-history-page-empty',
+        session.entries.length === 0
+          ? 'This page returned no directory history entries.'
+          : 'This page returned no additional directory history entries.',
+      ),
+    )
+  }
+  if (session.entries.length === 0) {
+    if (
+      res.complete === true &&
+      res.has_next !== true &&
+      !showPartial
+    ) {
+      status.appendChild(
+        el(
+          'div',
+          'directory-history-empty',
+          'No directory history entries for this directory in the pinned snapshot.',
+        ),
+      )
+    } else {
+      status.appendChild(
+        el(
+          'div',
+          'directory-history-empty-partial',
+          'No entries were returned in this partial result; this is not a complete empty history.',
+        ),
+      )
+    }
+  }
+}
+
+function updatePagedDirectoryHistoryView(
+  session: DirectoryHistoryPageSession,
+  res: DirectoryHistoryPageResponse,
+) {
+  const body = session.bodyEl
+  if (
+    !body ||
+    !session.rangeEl ||
+    !session.statusEl ||
+    !session.controlsEl
+  ) {
+    return
+  }
+  const focusWasOnMore =
+    document.activeElement instanceof HTMLElement &&
+    document.activeElement.classList.contains('directory-history-more')
+  const reasons = Array.isArray(res.incomplete_reasons)
+    ? res.incomplete_reasons
+    : []
+  body.dataset.snapshotId = res.snapshot_id
+  body.dataset.path = res.path
+  body.dataset.recordedCommit = res.recorded_commit
+  body.dataset.complete = String(res.complete)
+  body.dataset.truncated = String(res.truncated)
+  body.dataset.shallow = String(res.shallow)
+  body.dataset.hasNext = String(res.has_next)
+  body.dataset.rangeExhausted = String(res.range_exhausted)
+  body.dataset.renamesFollowed = String(res.renames_followed)
+  body.dataset.pagesLoaded = String(session.pagesLoaded)
+  body.dataset.pageSize = String(res.page_size)
+  body.dataset.incompleteReasons = reasons.join(',')
+  delete body.dataset.error
+  delete body.dataset.errorCode
+  delete body.dataset.restarting
+  session.rangeEl.textContent =
+    `Entries ${session.entries.length} (${session.pagesLoaded} page${session.pagesLoaded === 1 ? '' : 's'})` +
+    ` · commits scanned ${res.commits_scanned} · output ${res.output_bytes} bytes` +
+    ` · page size ${res.page_size}` +
+    ` · max commits scanned ${res.max_commits_scanned}` +
+    ` · max output bytes ${res.max_output_bytes}`
+  renderPagedDirectoryHistoryStatus(session, res)
+  session.controlsEl.replaceChildren()
+  let newMore: HTMLButtonElement | null = null
+  if (
+    !session.failed &&
+    !session.restarting &&
+    res.has_next === true &&
+    typeof session.nextToken === 'string' &&
+    session.nextToken.length > 0
+  ) {
+    const more = el('button', 'file-link directory-history-more', 'Load more')
+    more.type = 'button'
+    more.setAttribute('aria-label', 'Load more directory history entries')
+    more.setAttribute('aria-disabled', 'false')
+    more.setAttribute('aria-busy', 'false')
+    more.onclick = () => void loadMoreDirectoryHistory(session)
+    session.controlsEl.appendChild(more)
+    newMore = more
+  }
+  if (focusWasOnMore) {
+    if (newMore) newMore.focus({ preventScroll: true })
+    else focusDirectoryHistoryFallback(session)
+  }
+}
+
+function renderPagedDirectoryHistoryError(
+  session: DirectoryHistoryPageSession,
+  error: unknown,
+) {
+  const active = document.activeElement
+  const focusWasOperational =
+    active instanceof HTMLElement &&
+    session.panel.contains(active) &&
+    ((session.controlsEl?.contains(active) ?? false) ||
+      (session.statusEl?.contains(active) ?? false) ||
+      active === session.statusEl ||
+      active === session.controlsEl)
+  session.failed = true
+  session.nextToken = null
+  session.inFlight = false
+  session.restarting = false
+  const details = directoryHistoryPageErrorDetails(error, session.snapshot)
+  const status = session.statusEl
+  const controls = session.controlsEl
+  if (!status || !controls) return
+  const box = el(
+    'div',
+    'directory-history-error directory-history-page-error',
+    `${details.title} (${details.code}): ${details.message}`,
+  )
+  box.dataset.errorCode = details.code
+  if (details.status !== null) {
+    box.dataset.httpStatus = String(details.status)
+  }
+  box.setAttribute('role', 'alert')
+  status.replaceChildren(box)
+  const reload = el(
+    'button',
+    'file-link directory-history-reload',
+    'Reload directory history',
+  )
+  reload.type = 'button'
+  reload.title = 'Start again from the first directory history page'
+  reload.setAttribute('aria-label', 'Reload directory history from the first page')
+  reload.setAttribute('aria-disabled', 'false')
+  reload.onclick = () => {
+    if (
+      isDirectoryHistoryPageSessionCurrent(session) &&
+      !session.restarting
+    ) {
+      void restartPagedDirectoryHistory(session)
+    }
+  }
+  controls.replaceChildren(reload)
+  if (session.bodyEl) {
+    session.bodyEl.dataset.errorCode = details.code
+    session.bodyEl.dataset.error = 'true'
+    delete session.bodyEl.dataset.restarting
+  }
+  if (focusWasOperational && isDirectoryHistoryPageSessionCurrent(session)) {
+    reload.focus({ preventScroll: true })
+  }
+}
+
+async function restartPagedDirectoryHistory(
+  session: DirectoryHistoryPageSession,
+) {
+  if (!isDirectoryHistoryPageSessionCurrent(session) || session.restarting) {
+    return
+  }
+  const active = document.activeElement
+  const focusWasOperational =
+    active instanceof HTMLElement &&
+    session.panel.contains(active) &&
+    ((session.controlsEl?.contains(active) ?? false) ||
+      (session.statusEl?.contains(active) ?? false) ||
+      active === session.statusEl ||
+      active === session.controlsEl)
+  const identity = ++directoryHistoryPageToken
+  session.identity = identity
+  session.restarting = true
+  session.failed = false
+  session.nextToken = null
+  session.inFlight = false
+  if (session.bodyEl) {
+    delete session.bodyEl.dataset.error
+    delete session.bodyEl.dataset.errorCode
+    session.bodyEl.dataset.restarting = 'true'
+  }
+  session.statusEl?.replaceChildren(
+    el(
+      'div',
+      'loading directory-history-reloading',
+      'Reloading directory history…',
+    ),
+  )
+  session.controlsEl?.replaceChildren()
+  if (focusWasOperational) focusDirectoryHistoryFallback(session)
+  try {
+    // Explicit reload starts a fresh first page with the fixed original pin;
+    // it never retries/consumes the old opaque token or falls back to CURRENT.
+    const res = await api<DirectoryHistoryPageResponse>(
+      `/api/v1/directory/history/pages?snapshot_id=${qs(session.snapshot)}&path=${qs(session.path)}`,
+      { requireSnapshot: false, path: session.path },
+    )
+    if (
+      !isDirectoryHistoryPageSessionCurrent(session) ||
+      session.identity !== identity
+    ) {
+      return
+    }
+    validateDirectoryHistoryPageResponse(res, session.path, session.snapshot)
+    const activeNow = document.activeElement
+    const keepFocus =
+      activeNow instanceof HTMLElement &&
+      session.panel.contains(activeNow) &&
+      ((session.statusEl?.contains(activeNow) ?? false) ||
+        (session.controlsEl?.contains(activeNow) ?? false) ||
+        activeNow === session.statusEl ||
+        activeNow === session.controlsEl)
+    session.restarting = false
+    session.failed = false
+    session.inFlight = false
+    session.entries = [...res.entries]
+    session.pagesLoaded = 1
+    session.nextToken = res.has_next === true ? res.next_page_token : null
+    buildPagedDirectoryHistoryBody(session.panel, res, session, true)
+    appendPagedDirectoryHistoryEntries(session, res.entries)
+    updatePagedDirectoryHistoryView(session, res)
+    if (keepFocus) {
+      const more =
+        session.controlsEl?.querySelector<HTMLButtonElement>(
+          '.directory-history-more',
+        )
+      if (more) more.focus({ preventScroll: true })
+      else focusDirectoryHistoryFallback(session)
+    }
+  } catch (e) {
+    if (
+      !isDirectoryHistoryPageSessionCurrent(session) ||
+      session.identity !== identity
+    ) {
+      return
+    }
+    renderPagedDirectoryHistoryError(session, e)
+  }
+}
+
+async function loadMoreDirectoryHistory(
+  session: DirectoryHistoryPageSession,
+) {
+  if (!isDirectoryHistoryPageSessionCurrent(session)) return
+  if (session.inFlight || session.failed || session.restarting) return
+  const token = session.nextToken
+  if (typeof token !== 'string' || token.length === 0) return
+  if (!canUseDirectoryHistoryPages(session.path, session.snapshot)) return
+  const identity = session.identity
+  session.inFlight = true
+  const button =
+    session.controlsEl?.querySelector<HTMLButtonElement>(
+      '.directory-history-more',
+    )
+  if (button) {
+    // Keep the button focusable; inFlight + aria-disabled reject duplicate
+    // clicks/Enter without dropping keyboard focus to <body>.
+    button.setAttribute('aria-disabled', 'true')
+    button.setAttribute('aria-busy', 'true')
+    button.textContent = 'Loading more…'
+  }
+  try {
+    // #96 continuation requests accept ONLY page_token; requireSnapshot=false
+    // prevents api() from auto-appending snapshot_id/path/page_size.
+    const res = await api<DirectoryHistoryPageResponse>(
+      `/api/v1/directory/history/pages?page_token=${qs(token)}`,
+      { requireSnapshot: false, path: session.path },
+    )
+    if (
+      !isDirectoryHistoryPageSessionCurrent(session) ||
+      session.identity !== identity ||
+      session.nextToken !== token
+    ) {
+      return
+    }
+    validateDirectoryHistoryPageResponse(res, session.path, session.snapshot)
+    session.inFlight = false
+    session.pagesLoaded += 1
+    session.entries.push(...res.entries)
+    session.nextToken = res.has_next === true ? res.next_page_token : null
+    appendPagedDirectoryHistoryEntries(session, res.entries)
+    updatePagedDirectoryHistoryView(session, res)
+  } catch (e) {
+    if (
+      !isDirectoryHistoryPageSessionCurrent(session) ||
+      session.identity !== identity
+    ) {
+      return
+    }
+    renderPagedDirectoryHistoryError(session, e)
+  }
+}
+
+async function openPagedDirectoryHistory(
+  panel: HTMLElement,
+  loading: HTMLElement,
+  path: string,
+  snapshot: string,
+  epoch: number,
+  detail: number,
+  panelToken: number,
+) {
+  const identity = ++directoryHistoryPageToken
+  const session: DirectoryHistoryPageSession = {
+    identity,
+    panelToken,
+    path,
+    snapshot,
+    epoch,
+    detail,
+    nextToken: null,
+    inFlight: true,
+    restarting: false,
+    failed: false,
+    entries: [],
+    pagesLoaded: 0,
+    panel,
+    bodyEl: null,
+    rangeEl: null,
+    statusEl: null,
+    listEl: null,
+    controlsEl: null,
+  }
+  activeDirectoryHistoryPageSession = session
+  try {
+    // #96 first request: exactly snapshot_id + normalized literal path
+    // (page_size omitted to use server default); no fallback to #94 one-shot.
+    const res = await api<DirectoryHistoryPageResponse>(
+      `/api/v1/directory/history/pages?snapshot_id=${qs(snapshot)}&path=${qs(path)}`,
+      { requireSnapshot: false, path },
+    )
+    if (!isDirectoryHistoryPageSessionCurrent(session)) return
+    validateDirectoryHistoryPageResponse(res, path, snapshot)
+    loading.remove()
+    session.inFlight = false
+    session.pagesLoaded = 1
+    session.entries = [...res.entries]
+    session.nextToken = res.has_next === true ? res.next_page_token : null
+    buildPagedDirectoryHistoryBody(panel, res, session)
+    appendPagedDirectoryHistoryEntries(session, res.entries)
+    updatePagedDirectoryHistoryView(session, res)
+  } catch (e) {
+    if (!isDirectoryHistoryPageSessionCurrent(session)) return
+    loading.remove()
+    session.inFlight = false
+    activeDirectoryHistoryPageSession = null
+    directoryHistoryPageToken += 1
     renderDirectoryHistoryError(panel, e, snapshot)
   }
 }
