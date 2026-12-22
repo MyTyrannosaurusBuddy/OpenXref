@@ -206,6 +206,8 @@ interface MockOptions {
   fileBasenamePrefix?:
     | { status?: number; json: Record<string, unknown> }
     | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  fileBasenamePrefixDelayMs?: number | ((url: URL) => number)
+  fileBasenamePrefixGate?: Promise<void> | ((url: URL) => Promise<void>)
 }
 
 type RefsFixture = {
@@ -421,6 +423,18 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       return
     }
     if (p === '/api/v1/files/basename-prefix') {
+      const delayMs =
+        typeof options.fileBasenamePrefixDelayMs === 'function'
+          ? options.fileBasenamePrefixDelayMs(url)
+          : options.fileBasenamePrefixDelayMs ?? 0
+      await delay(delayMs)
+      if (options.fileBasenamePrefixGate) {
+        const gate =
+          typeof options.fileBasenamePrefixGate === 'function'
+            ? options.fileBasenamePrefixGate(url)
+            : options.fileBasenamePrefixGate
+        await gate
+      }
       const custom =
         typeof options.fileBasenamePrefix === 'function'
           ? options.fileBasenamePrefix(url)
@@ -436,7 +450,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
         json: {
           snapshot_id: snapshotNow,
           prefix: url.searchParams.get('prefix') ?? '',
-          limit: 20,
+          limit: Number(url.searchParams.get('limit') ?? '20'),
           files: [],
           truncated: false,
         },
@@ -8146,6 +8160,24 @@ function basenamePrefixResponse(
   }
 }
 
+async function pauseSuggestionClock(page: Page) {
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:00Z'))
+}
+
+function recordBasenamePrefixRequests(page: Page) {
+  const all: URL[] = []
+  const suggestions: URL[] = []
+  const explicit: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (!url.pathname.endsWith('/api/v1/files/basename-prefix')) return
+    all.push(url)
+    if (url.searchParams.get('limit') === '8') suggestions.push(url)
+    else explicit.push(url)
+  })
+  return { all, suggestions, explicit }
+}
+
 test('filename prefix mode sends only snapshot_id and prefix and renders literal rows', async ({
   page,
 }) => {
@@ -9578,4 +9610,957 @@ test('filename prefix mode also invalidates older exact, file and full responses
   await expect(page.locator('.meta')).toContainText('Filename prefix · 1 files')
   expect(new URL(page.url()).searchParams.get('mode')).toBe('basename-prefix')
   expect(new URL(page.url()).searchParams.get('q')).toBe('fresh-full')
+})
+
+test('filename prefix suggestions debounce, encode literal prefix with limit=8, keep server order and have no side effects', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      if (prefix === 'dup') {
+        return {
+          json: {
+            snapshot_id: snapshot,
+            prefix,
+            limit,
+            files: ['z/dup.c', 'a/dup.c', 'b/dup.c'].map((path, index) => ({
+              path,
+              lang: 'c',
+              size: 100 + index,
+              mtime: 1,
+              file_id: 424242 + index,
+              work: { token: 'HIDDEN_WORK' },
+            })),
+            truncated: false,
+            work: { candidate_entries_accessed: 9, token: 'HIDDEN_WORK' },
+          },
+        }
+      }
+      if (prefix === '  A b%_* 中文  ') {
+        return {
+          json: basenamePrefixResponse(
+            snapshot,
+            prefix,
+            ['zh/中文 空格%字面.c', 'lit/100%_literal.c'],
+            false,
+            limit,
+          ),
+        }
+      }
+      return { json: basenamePrefixResponse(snapshot, prefix, [], false, limit) }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'basename-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  const beforeUrl = page.url()
+  const historyLength = await page.evaluate(() => history.length)
+
+  // Rapid typing within one debounce pause sends at most one request, and
+  // each input pause sends exactly one request once the debounce elapses.
+  await input.fill('d')
+  await input.fill('du')
+  await input.fill('dup')
+  await page.clock.runFor(249)
+  expect(req.suggestions).toHaveLength(0)
+  await page.clock.runFor(1)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  await page.clock.runFor(900)
+  expect(req.suggestions).toHaveLength(1)
+  const first = req.suggestions[0]
+  expect([...first.searchParams.keys()].sort()).toEqual([
+    'limit',
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(first.searchParams.get('limit')).toBe('8')
+  expect(first.searchParams.get('prefix')).toBe('dup')
+  expect(first.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(first.searchParams.has('basename')).toBe(false)
+  expect(first.searchParams.has('path')).toBe(false)
+  expect(first.searchParams.has('offset')).toBe(false)
+  expect(first.searchParams.has('cursor')).toBe(false)
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText([
+    'z/dup.c',
+    'a/dup.c',
+    'b/dup.c',
+  ])
+  await expect(page.locator('#basename-prefix-suggestions')).toBeVisible()
+  await expect(page.locator('#search')).toHaveAttribute('aria-expanded', 'true')
+  const suggestionText = await page
+    .locator('#basename-prefix-suggestions')
+    .innerText()
+  expect(suggestionText).not.toContain('HIDDEN_WORK')
+  expect(suggestionText).not.toContain('424242')
+
+  // Literal prefix bytes (leading/trailing spaces, case, `%`, `_`, `*`, CJK)
+  // are sent once via encodeURIComponent without trim/case/normalization.
+  const padded = '  A b%_* 中文  '
+  await input.fill(padded)
+  await page.clock.runFor(249)
+  expect(req.suggestions).toHaveLength(1)
+  await page.clock.runFor(1)
+  await expect.poll(() => req.suggestions.length).toBe(2)
+  const second = req.suggestions[1]
+  expect([...second.searchParams.keys()].sort()).toEqual([
+    'limit',
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(second.searchParams.get('limit')).toBe('8')
+  expect(second.searchParams.get('prefix')).toBe(padded)
+  expect(second.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(second.toString()).toContain(`prefix=${encodeURIComponent(padded)}`)
+  expect((second.toString().match(/prefix=/g) ?? []).length).toBe(1)
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText([
+    'zh/中文 空格%字面.c',
+    'lit/100%_literal.c',
+  ])
+
+  // Suggestions are passive: no URL, history, committed results or stats side
+  // effects, and Esc closes the list without submitting.
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(historyLength)
+  await expect(page.locator('#welcome')).toBeVisible()
+  await expect(page.locator('#results')).toBeHidden()
+  await expect(page.locator('#filebar')).toBeHidden()
+  expect(req.explicit).toHaveLength(0)
+  await input.press('Escape')
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('#search')).toHaveValue(padded)
+  await expect(page.locator('#search')).toBeFocused()
+  expect(page.url()).toBe(beforeUrl)
+  expect(req.explicit).toHaveLength(0)
+})
+
+test('filename prefix suggestions require capability and a valid pinned snapshot', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: false,
+  })
+  const req = recordBasenamePrefixRequests(page)
+  await page.goto(
+    `./?q=dup&mode=basename-prefix&snapshot_id=${SNAPSHOT}`,
+  )
+  await expect(page.locator('.basename-prefix-unavailable')).toBeVisible()
+  await expect(page.locator('#search')).toHaveValue('dup')
+  await pauseSuggestionClock(page)
+  await page.locator('#search').focus()
+  await page.locator('#search').fill('more')
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(0)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('filename prefix suggestions reject invalid prefixes and unavailable pins without requests', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      return { json: basenamePrefixResponse(snapshot, prefix, [], false, limit) }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'basename-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  for (const value of [
+    '',
+    'a/b',
+    'a\\b',
+    'a\0b',
+    'x'.repeat(4097),
+    '中'.repeat(1366),
+  ]) {
+    await input.evaluate((el, raw) => {
+      const field = el as HTMLInputElement
+      field.focus()
+      field.value = raw
+      field.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          inputType: 'insertText',
+          data: raw,
+          isComposing: false,
+        }),
+      )
+    }, value)
+    await page.clock.runFor(1000)
+    expect(req.suggestions, JSON.stringify(value.slice(0, 12))).toHaveLength(0)
+    await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  }
+
+  // The exact 4096 UTF-8 byte boundary is valid and sends one suggestion
+  // request with limit=8.
+  const boundary = 'x'.repeat(4096)
+  await input.evaluate((el, raw) => {
+    const field = el as HTMLInputElement
+    field.focus()
+    field.value = raw
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        inputType: 'insertText',
+        data: raw,
+        isComposing: false,
+      }),
+    )
+  }, boundary)
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  expect(req.suggestions[0].searchParams.get('prefix')).toBe(boundary)
+  expect(req.suggestions[0].searchParams.get('limit')).toBe('8')
+
+  // With a pinned snapshot unavailable at bootstrap there is no valid pin;
+  // typing a valid prefix must not fall back to CURRENT or request anything.
+  const beforeUnavailable = req.suggestions.length
+  await page.goto(`./?q=dup&mode=basename-prefix&snapshot_id=${OLD_SNAPSHOT}`)
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('#search')).toHaveValue('')
+  await page.locator('#search').focus()
+  await page.locator('#search').fill('fresh')
+  await page.clock.runFor(1000)
+  expect(req.suggestions).toHaveLength(beforeUnavailable)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(OLD_SNAPSHOT)
+})
+
+test('filename prefix suggestions IME composition cancels pending and in-flight requests and ignores composition keys', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  let releaseSlow!: () => void
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve
+  })
+  let markSlowStarted!: () => void
+  const slowStarted = new Promise<void>((resolve) => {
+    markSlowStarted = resolve
+  })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefixGate: (url) => {
+      if (
+        url.searchParams.get('limit') === '8' &&
+        url.searchParams.get('prefix') === 'slow'
+      ) {
+        markSlowStarted()
+        return slowGate
+      }
+      return Promise.resolve()
+    },
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      return {
+        json: basenamePrefixResponse(
+          snapshot,
+          prefix,
+          [`p/${prefix}.c`],
+          false,
+          limit,
+        ),
+      }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'basename-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+
+  // A pending debounce is canceled by compositionstart and never fires.
+  await input.fill('pend')
+  await page.clock.runFor(100)
+  await input.dispatchEvent('compositionstart')
+  await page.clock.runFor(1000)
+  expect(req.suggestions).toHaveLength(0)
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+
+  // Input events during composition (isComposing or composition state) never
+  // schedule suggestion requests.
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = '中'
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: true,
+        inputType: 'insertCompositionText',
+        data: '中',
+      }),
+    )
+  })
+  await page.clock.runFor(1000)
+  expect(req.suggestions).toHaveLength(0)
+  expect(req.explicit).toHaveLength(0)
+
+  // IME candidate Enter/Arrow keys (isComposing or keyCode 229) never submit
+  // or select anything.
+  const urlBefore = page.url()
+  for (const init of [
+    { key: 'Enter', code: 'Enter', keyCode: 229, isComposing: true },
+    { key: 'ArrowDown', code: 'ArrowDown', keyCode: 229, isComposing: true },
+    { key: 'Enter', code: 'Enter', keyCode: 229, isComposing: false },
+  ]) {
+    await input.evaluate((el, eventInit) => {
+      const event = new KeyboardEvent('keydown', {
+        key: eventInit.key,
+        code: eventInit.code,
+        bubbles: true,
+        cancelable: true,
+        isComposing: eventInit.isComposing,
+      })
+      Object.defineProperty(event, 'keyCode', { value: eventInit.keyCode })
+      Object.defineProperty(event, 'which', { value: eventInit.keyCode })
+      el.dispatchEvent(event)
+    }, init)
+  }
+  await page.clock.runFor(500)
+  expect(page.url()).toBe(urlBefore)
+  expect(req.all).toHaveLength(0)
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+
+  // compositionend + the browser input event coalesce into exactly one
+  // request with the literal confirmed text and current fixed pin.
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = '中'
+    field.dispatchEvent(
+      new CompositionEvent('compositionend', { bubbles: true, data: '中' }),
+    )
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertCompositionText',
+        data: '中',
+      }),
+    )
+  })
+  await page.clock.runFor(249)
+  expect(req.suggestions).toHaveLength(0)
+  await page.clock.runFor(1)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  expect(req.suggestions[0].searchParams.get('prefix')).toBe('中')
+  expect(req.suggestions[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(req.suggestions[0].searchParams.get('limit')).toBe('8')
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'p/中.c',
+  )
+  await page.clock.runFor(500)
+  expect(req.suggestions).toHaveLength(1)
+
+  // Starting composition also invalidates an in-flight suggestion response.
+  await input.fill('slow')
+  await page.clock.runFor(250)
+  await slowStarted
+  await input.dispatchEvent('compositionstart')
+  releaseSlow()
+  await page.waitForTimeout(100)
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.basename-prefix-suggestion')).toHaveCount(0)
+  expect(req.suggestions).toHaveLength(2)
+
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = 'done'
+    field.dispatchEvent(
+      new CompositionEvent('compositionend', { bubbles: true, data: 'done' }),
+    )
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertCompositionText',
+        data: 'done',
+      }),
+    )
+  })
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(3)
+  expect(req.suggestions[2].searchParams.get('prefix')).toBe('done')
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'p/done.c',
+  )
+})
+
+test('filename prefix suggestions keyboard selection, click, plain Enter and Tab semantics', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      if (limit === 8) {
+        return {
+          json: basenamePrefixResponse(
+            snapshot,
+            prefix,
+            ['z/dup.c', 'a/dup.c', 'b/dup.c'],
+            false,
+            8,
+          ),
+        }
+      }
+      return {
+        json: basenamePrefixResponse(
+          snapshot,
+          prefix,
+          ['explicit/dup.c'],
+          false,
+          20,
+        ),
+      }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+  const fileRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'basename-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.basename-prefix-suggestion')).toHaveCount(3)
+  const beforeUrl = page.url()
+
+  // Arrow keys move active selection without submitting or changing URL.
+  await input.press('ArrowDown')
+  await expect(page.locator('.basename-prefix-suggestion').nth(0)).toHaveClass(
+    /active/,
+  )
+  await expect(
+    page.locator('.basename-prefix-suggestion').nth(0),
+  ).toHaveAttribute('aria-selected', 'true')
+  await input.press('ArrowDown')
+  await expect(page.locator('.basename-prefix-suggestion').nth(1)).toHaveClass(
+    /active/,
+  )
+  await input.press('ArrowUp')
+  await expect(page.locator('.basename-prefix-suggestion').nth(0)).toHaveClass(
+    /active/,
+  )
+  expect(page.url()).toBe(beforeUrl)
+  expect(req.explicit).toHaveLength(0)
+  expect(fileRequests).toHaveLength(0)
+
+  // Enter on the actively selected suggestion opens that file with the
+  // suggestion response's fixed pin.
+  await input.press('Enter')
+  await expect(page.locator('#filebar')).toContainText('z/dup.c')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  expect(fileRequests).toHaveLength(1)
+  expect(fileRequests[0].searchParams.get('path')).toBe('z/dup.c')
+  expect(fileRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('z/dup.c')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(req.explicit).toHaveLength(0)
+
+  // Plain Enter with no active suggestion still performs #91 explicit submit.
+  await input.focus()
+  await input.fill('')
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.basename-prefix-suggestion')).toHaveCount(3)
+  await input.press('Enter')
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+    'explicit/dup.c',
+  )
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  expect(req.explicit).toHaveLength(1)
+  expect([...req.explicit[0].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  expect(new URL(page.url()).searchParams.get('q')).toBe('dup')
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('basename-prefix')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Tab is not intercepted: it does not select a suggestion, does not submit
+  // and moves focus with the default browser behavior.
+  await input.focus()
+  await input.fill('')
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.basename-prefix-suggestion')).toHaveCount(3)
+  const explicitBeforeTab = req.explicit.length
+  const fileBeforeTab = fileRequests.length
+  const urlBeforeTab = page.url()
+  await input.press('Tab')
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  expect(await page.evaluate(() => document.activeElement?.id)).not.toBe('search')
+  expect(page.url()).toBe(urlBeforeTab)
+  expect(req.explicit).toHaveLength(explicitBeforeTab)
+  expect(fileRequests).toHaveLength(fileBeforeTab)
+
+  // Clicking a suggestion opens that row with the response pin and does not
+  // trigger explicit search.
+  await input.focus()
+  await input.fill('')
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.basename-prefix-suggestion')).toHaveCount(3)
+  const urlBeforeClick = page.url()
+  await page.locator('.basename-prefix-suggestion').nth(2).click()
+  await expect(page.locator('#filebar')).toContainText('b/dup.c')
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  expect(fileRequests.at(-1)!.searchParams.get('path')).toBe('b/dup.c')
+  expect(fileRequests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('b/dup.c')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(req.explicit).toHaveLength(1)
+  expect(urlBeforeClick).not.toBe(page.url())
+})
+
+test('filename prefix suggestions empty, 409, wrong response pin and 500 have no side effects or fallback', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const fallbackRequests: string[] = []
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files/basename'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      if (limit === 8) {
+        if (prefix === 'empty') {
+          return {
+            json: basenamePrefixResponse(snapshot, prefix, [], false, 8),
+          }
+        }
+        if (prefix === 'conflict') {
+          return {
+            status: 409,
+            json: {
+              error: 'snapshot changed',
+              code: 'snapshot_mismatch',
+            },
+          }
+        }
+        if (prefix === 'wrongpin') {
+          return {
+            json: basenamePrefixResponse(
+              'other-snapshot',
+              prefix,
+              ['bad/wrongpin.c'],
+              false,
+              8,
+            ),
+          }
+        }
+        if (prefix === 'fail') {
+          return {
+            status: 500,
+            json: { error: 'internal failure', code: 'internal' },
+          }
+        }
+        return {
+          json: basenamePrefixResponse(
+            snapshot,
+            prefix,
+            [`p/${prefix}.c`],
+            false,
+            8,
+          ),
+        }
+      }
+      return {
+        json: basenamePrefixResponse(
+          snapshot,
+          prefix,
+          [`result/${prefix}.c`],
+          false,
+          20,
+        ),
+      }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'basename-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('seed')
+  await page.clock.runFor(250)
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'p/seed.c',
+  )
+  await input.press('Enter')
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+    'result/seed.c',
+  )
+  const committedUrl = page.url()
+  const historyLength = await page.evaluate(() => history.length)
+  const statsText = await page.locator('#stats').innerText()
+  expect(req.explicit).toHaveLength(1)
+
+  const assertCommittedUnchanged = async () => {
+    await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+      'result/seed.c',
+    )
+    expect(page.url()).toBe(committedUrl)
+    expect(await page.evaluate(() => history.length)).toBe(historyLength)
+    expect(await page.locator('#stats').innerText()).toBe(statsText)
+    expect(fallbackRequests).toEqual([])
+  }
+
+  await input.fill('empty')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(2)
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.basename-prefix-suggestion')).toHaveCount(0)
+  await expect(page.locator('.basename-prefix-suggestion-error')).toHaveCount(0)
+  await assertCommittedUnchanged()
+
+  await input.fill('conflict')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(3)
+  const suggestionError = page.locator('.basename-prefix-suggestion-error')
+  await expect(suggestionError).toBeVisible()
+  await expect(suggestionError).toHaveAttribute('data-http-status', '409')
+  await expect(suggestionError).toHaveAttribute(
+    'data-error-code',
+    'snapshot_mismatch',
+  )
+  await expect(suggestionError).toContainText('no snapshot fallback')
+  await expect(page.locator('.basename-prefix-suggestion')).toHaveCount(0)
+  await page.clock.runFor(1000)
+  expect(req.suggestions).toHaveLength(3)
+  await assertCommittedUnchanged()
+
+  await input.fill('wrongpin')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(4)
+  await expect(suggestionError).toBeVisible()
+  await expect(suggestionError).toHaveAttribute('data-http-status', '409')
+  await expect(suggestionError).toHaveAttribute(
+    'data-error-code',
+    'snapshot_mismatch',
+  )
+  await page.clock.runFor(1000)
+  expect(req.suggestions).toHaveLength(4)
+  await assertCommittedUnchanged()
+
+  await input.fill('fail')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(5)
+  await expect(suggestionError).toBeVisible()
+  await expect(suggestionError).toHaveAttribute('data-http-status', '500')
+  await expect(suggestionError).toHaveAttribute('data-error-code', 'internal')
+  await page.clock.runFor(1000)
+  expect(req.suggestions).toHaveLength(5)
+  await assertCommittedUnchanged()
+
+  await input.fill('ok')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(6)
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'p/ok.c',
+  )
+  await expect(suggestionError).toHaveCount(0)
+  await assertCommittedUnchanged()
+})
+
+test('filename prefix suggestions drop delayed responses and retract on input, mode and file changes', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  let releaseSlow!: () => void
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve
+  })
+  let markSlowStarted!: () => void
+  const slowStarted = new Promise<void>((resolve) => {
+    markSlowStarted = resolve
+  })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefixGate: (url) => {
+      if (
+        url.searchParams.get('limit') === '8' &&
+        url.searchParams.get('prefix') === 'slow'
+      ) {
+        markSlowStarted()
+        return slowGate
+      }
+      return Promise.resolve()
+    },
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      return {
+        json: basenamePrefixResponse(
+          snapshot,
+          prefix,
+          [`p/${prefix}.c`],
+          false,
+          limit,
+        ),
+      }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'basename-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('slow')
+  await page.clock.runFor(250)
+  await slowStarted
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+
+  // New input retracts old suggestions and invalidates the delayed response.
+  await input.fill('fast')
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  await page.clock.runFor(250)
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'p/fast.c',
+  )
+  releaseSlow()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.basename-prefix-suggestions')).toBeVisible()
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'p/fast.c',
+  )
+  expect(req.suggestions).toHaveLength(2)
+
+  // Changing input immediately hides visible suggestions before the next
+  // debounced request is sent.
+  await input.fill('next')
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  await page.clock.runFor(250)
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'p/next.c',
+  )
+
+  // Switching mode retracts suggestions.
+  await page.selectOption('#search-mode', 'full')
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.basename-prefix-suggestion')).toHaveCount(0)
+
+  // Navigation/file change retracts suggestions as well.
+  await input.fill('')
+  await page.selectOption('#search-mode', 'basename-prefix')
+  await input.focus()
+  await input.fill('tree')
+  await page.clock.runFor(250)
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'p/tree.c',
+  )
+  await page.locator('.tree-file', { hasText: 'README.md' }).click()
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.basename-prefix-suggestion')).toHaveCount(0)
+})
+
+test('filename prefix suggestions do not invalidate an in-flight explicit search or change committed view', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  let releaseExplicit!: () => void
+  const explicitGate = new Promise<void>((resolve) => {
+    releaseExplicit = resolve
+  })
+  let markExplicitStarted!: () => void
+  const explicitStarted = new Promise<void>((resolve) => {
+    markExplicitStarted = resolve
+  })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefixGate: (url) => {
+      if (
+        url.searchParams.get('limit') === null &&
+        url.searchParams.get('prefix') === 'slowsearch'
+      ) {
+        markExplicitStarted()
+        return explicitGate
+      }
+      return Promise.resolve()
+    },
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      if (limit === 8) {
+        return {
+          json: basenamePrefixResponse(
+            snapshot,
+            prefix,
+            [`sugg/${prefix}.c`],
+            false,
+            8,
+          ),
+        }
+      }
+      return {
+        json: basenamePrefixResponse(
+          snapshot,
+          prefix,
+          [`explicit/${prefix}.c`],
+          false,
+          20,
+        ),
+      }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'basename-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('slowsearch')
+  await input.press('Enter')
+  await explicitStarted
+  const committedUrl = page.url()
+  const historyLength = await page.evaluate(() => history.length)
+  expect(req.explicit).toHaveLength(1)
+
+  // Suggestions run while the explicit search is still in flight; they must
+  // not bump viewEpoch/detailEpoch or alter URL/history/committed state.
+  await input.fill('quick')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'sugg/quick.c',
+  )
+  expect(page.url()).toBe(committedUrl)
+  expect(await page.evaluate(() => history.length)).toBe(historyLength)
+
+  // Releasing the explicit search still commits its results; the suggestion
+  // request did not invalidate it.
+  releaseExplicit()
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+    'explicit/slowsearch.c',
+  )
+  expect(page.url()).toBe(committedUrl)
+  expect(new URL(page.url()).searchParams.get('q')).toBe('slowsearch')
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('basename-prefix')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await input.press('Escape')
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+    'explicit/slowsearch.c',
+  )
+})
+
+test('filename prefix suggestions preserve deep links, non-suggestion Enter and Back without auto suggestions', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      return {
+        json: basenamePrefixResponse(
+          snapshot,
+          prefix,
+          [limit === 8 ? `sugg/${prefix}.c` : `committed/${prefix}.c`],
+          false,
+          limit,
+        ),
+      }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+  await page.goto(`./?q=old&mode=basename-prefix&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+    'committed/old.c',
+  )
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  expect(req.suggestions).toHaveLength(0)
+  expect(req.explicit).toHaveLength(1)
+  expect([...req.explicit[0].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  const oldUrl = page.url()
+  await pauseSuggestionClock(page)
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('new')
+  await page.clock.runFor(250)
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'sugg/new.c',
+  )
+  expect(req.suggestions).toHaveLength(1)
+  expect(req.explicit).toHaveLength(1)
+  expect(page.url()).toBe(oldUrl)
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+    'committed/old.c',
+  )
+
+  // Plain Enter with no active suggestion records/submits #91 explicitly.
+  await input.press('Enter')
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+    'committed/new.c',
+  )
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  expect(req.explicit).toHaveLength(2)
+  expect(req.explicit[1].searchParams.get('prefix')).toBe('new')
+  expect(req.explicit[1].searchParams.has('limit')).toBe(false)
+  const newUrl = new URL(page.url())
+  expect(newUrl.searchParams.get('q')).toBe('new')
+  expect(newUrl.searchParams.get('mode')).toBe('basename-prefix')
+  expect(newUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Back restores the prior committed search/input and does not auto-open or
+  // request suggestions.
+  await page.goBack()
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+    'committed/old.c',
+  )
+  await expect(input).toHaveValue('old')
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  expect(page.url()).toBe(oldUrl)
+  await page.clock.runFor(1000)
+  expect(req.suggestions).toHaveLength(1)
 })

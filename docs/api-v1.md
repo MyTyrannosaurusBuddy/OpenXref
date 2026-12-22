@@ -2177,7 +2177,8 @@ Full/File path `page_file_` 105 文件 offset=100 分页回归；真实 pinned �
 独立只读路由，复用已验收的 #89 `Searcher::file_basename_prefix_top_k`；不改
 现有 `/api/v1/files/basename`（#87 精确文件名）、`/api/v1/files/prefix`（#74
 完整路径前缀）与 `/api/v1/files`（substring/offset）的参数、排序、字段或
-兼容性。不做 Web、自动补全、模糊、续页、总数或跨快照查询。
+兼容性。HTTP 路由本身不做 Web、模糊、续页、总数或跨快照查询；#97 的 Web
+输入建议是独立前端适配，仅复用本路由（显式 `limit=8`）。
 
 **请求**：必填 `snapshot_id`（必须等于当前已加载快照）与 `prefix`（字面
 basename 前缀，匹配末级文件名，不匹配父目录前缀），可选 `limit`（默认 20，
@@ -2254,8 +2255,10 @@ basename-prefix/basename/files/search 请求，不回落其它模式。显式提
 K=20；无 basename/path/offset/cursor/预算），`prefix` 由 `encodeURIComponent`
 一次编码（字面 `+` 为 `%2B`、空格为 `%20`，`*` 按标准保持原样由服务端一次
 解码按普通字符处理），不 trim、不转大小写、不做 Unicode 归一化、不解释
-`%`/`_`/`*`。显式提交（Enter/模式选择）才请求，无自动补全/每键请求/debounce。
-搜索历史按 #88 返工后的规则记录**请求前捕获的 `requestPin`**：
+`%`/`_`/`*`。显式提交（Enter/模式选择）仍仅发这 2 参数请求（无每键提交/
+自动补全）；#97 的输入建议是独立请求路径（显式 `limit=8`、250ms debounce，
+不改变本显式提交请求形状）。搜索历史按 #88 返工后的规则记录**请求前捕获的
+`requestPin`**：
 `?q=<原文>&mode=basename-prefix&snapshot_id=<requestPin>`（不擦掉已有 pin；
 Full/File/defs/symbol 等其它模式仍不带 pin）；复制链接在别代服务器重开、或
 reload/Back 到旧 pin 历史时按既有 pinned rule 显示 pinned snapshot unavailable，
@@ -2286,6 +2289,55 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
 延迟旧响应跨 prefix/exact/file/file-open、同端口换 B 真实 409 不回落）。
 复现：`cd web && npm run test:ui` 与
 `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-real.e2e.ts`。
+
+**Web「Filename prefix」输入建议（#97，纯前端，无后端改动）**：
+仅复用 #90 `GET /api/v1/files/basename-prefix`；不改 #91 显式提交公式、无模糊
+匹配/分页/其它搜索模式补全/通用组件。
+- **触发门禁**：同时满足 `features.file_basename_prefix_top_k === true`、
+  搜索框聚焦、已固定可用 `snapshot_id`（非空且无 pinned/snapshot error）、
+  当前模式 `basename-prefix`、前缀有效（非空、不含 `/`/`\`/NUL、UTF-8 字节
+  ≤4096，沿用 #90 判据）才排程。非法前缀、未完成 IME、capability 关闭或无效
+  pin 零请求；deep link/Back 不自动触发建议。
+- **请求与防抖**：约 250ms debounce；同一停顿最多一次请求（连打只保留最后
+  一个 timer）；请求严格为 `snapshot_id` + `prefix` + `limit=8`（无
+  basename/path/offset/cursor/预算）；`prefix` 原文不 trim、不转大小写、不做
+  Unicode 归一化、不解释 `%_*` 通配符，一次 `encodeURIComponent` 编码。
+- **IME**：`compositionstart` 取消待发 timer、清空建议并递增独立
+  `basenamePrefixSuggestionSeq` 使在途响应失效；组词期间零请求；
+  `compositionend` 与随后的 `input` 合并为一次以确认原文+当前固定 pin 的请求；
+  keydown `isComposing` 或 `keyCode=229` 的 Enter/方向键不提交、不选择建议。
+- **撤回与竞态**：输入、焦点离开（焦点移到建议内除外）、模式、快照/文件/
+  搜索/导航/Back/失败状态变化均撤回旧建议；沿用独立 request seq + 捕获
+  prefix/pin 检查丢弃慢响应；`snapshot_mismatch`（409 或响应错 pin）只在建议
+  区显示 `.basename-prefix-suggestion-error`（`data-http-status`/
+  `data-error-code`，说明不 fallback）且不自动重试/换 pin/回落 CURRENT；
+  空结果隐藏建议列表。
+- **无副作用**：建议请求/渲染不调用 `recordState`/`pushState`、不修改已提交
+  results/URL/history、不递增 `searchRequestSeq`/`viewEpoch`/`detailEpoch`，
+  不影响在途显式搜索；失败不替换已提交结果。
+- **显示**：建议容器 `#basename-prefix-suggestions` / `.basename-prefix-suggestion`
+  按服务端顺序渲染完整路径 `.tx`（区分重名，无本地重排，不渲染 work/
+  file_id），旁边 `.ln` 仅显示 lang；不含额外响应字段。
+- **键盘/点击**：普通 Enter（无 active suggestion）仍走 #91 显式提交；方向键
+  仅在建议列表内移动 active（不提交、无 URL 副作用）；仅主动选中后 Enter 或
+  点击建议才用**该建议响应中的固定 `snapshot_id`** 调用既有 `openFile`；
+  Esc 关闭建议且不提交（保留输入/焦点，不触发显式搜索）；Tab 不被拦截，默认
+  焦点移动并撤回建议。
+- **测试**：`web/tests/xref-nav.spec.ts` 新增 9 项 hermetic（fake clock + 网络
+  gate 覆盖连打只发一次、limit=8/字面一次编码/完整路径顺序/无副作用/Esc；
+  capability 关闭零请求；空/`/`/`\`/NUL/>4096 字节非法前缀与 unavailable pin
+  零请求 + 4096 边界；IME pending 取消/在途失效/组词键/keyCode229/确认后一次；
+  方向键/Enter 选建议用响应 pin/普通 Enter 显式 #91/Tab/Esc/点击；空/409/
+  响应错 pin/500 无 side effects/fallback/retry；慢响应与输入/模式/文件撤回；
+  建议不使在途显式搜索失效；deep link/非建议 Enter/Back 无自动建议）；
+  `web/tests/file-basename-prefix-suggestions-real.e2e.ts` 新增 2 项真实 Git +
+  实际 TCP `xref serve` + Chromium（A/B 双固定代同代 #90 `limit=8` 完整路径与
+  顺序对拍、重名、中文/空格/字面 `%`、键盘与点击使用响应 pin、普通 Enter 显式
+  #91 无 limit、deep link；B 代 rename/new pin 隔离与 unavailable pin 零请求）。
+  既有 #91 的 8 项 hermetic + 6 项 real e2e 保持通过；`npm run test:ui`
+  **163 passed**，`npm run test:build-base` 通过，新 real e2e 2 项与 #91 real
+  e2e 6 项通过。复现：`cd web && npm run test:ui` 与
+  `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-suggestions-real.e2e.ts`。
 
 ## 9. `GET /api/v1/refs`
 

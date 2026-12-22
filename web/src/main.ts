@@ -543,6 +543,7 @@ function restoreNormalStats() {
 }
 
 function showSnapshotError(error: unknown) {
+  invalidateBasenamePrefixSuggestions()
   if (snapshotErrorShown) return
   snapshotErrorShown = true
   statsEl.replaceChildren()
@@ -723,7 +724,11 @@ function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
 // State
 // ---------------------------------------------------------------------------
 
+const searchFieldEl = document.getElementById('search-field') as HTMLDivElement
 const searchInput = document.getElementById('search') as HTMLInputElement
+const basenamePrefixSuggestionsEl = document.getElementById(
+  'basename-prefix-suggestions',
+) as HTMLDivElement
 const searchModeEl = document.getElementById('search-mode') as HTMLSelectElement
 const searchModeBasenameEl = document.getElementById(
   'search-mode-basename',
@@ -1477,6 +1482,183 @@ let searchOffset = 0
 let searchShown = 0
 let searchRequestSeq = 0
 let resultFocusIndex = 0
+
+// ---------------------------------------------------------------------------
+// Filename prefix input suggestions (#97)
+// ---------------------------------------------------------------------------
+
+const BASENAME_PREFIX_SUGGESTION_DEBOUNCE_MS = 250
+const BASENAME_PREFIX_SUGGESTION_LIMIT = 8
+const BASENAME_PREFIX_SUGGESTION_MAX_BYTES = 4096
+const suggestionTextEncoder = new TextEncoder()
+
+let basenamePrefixSuggestionTimer: number | null = null
+let basenamePrefixSuggestionSeq = 0
+let basenamePrefixSuggestionItems: FileHit[] = []
+let basenamePrefixSuggestionActive = -1
+let basenamePrefixSuggestionPin: string | null = null
+
+function isValidBasenamePrefixSuggestion(prefix: string): boolean {
+  return (
+    prefix.length > 0 &&
+    !prefix.includes('/') &&
+    !prefix.includes('\\') &&
+    !prefix.includes('\0') &&
+    suggestionTextEncoder.encode(prefix).length <=
+      BASENAME_PREFIX_SUGGESTION_MAX_BYTES
+  )
+}
+
+function clearBasenamePrefixSuggestionView() {
+  basenamePrefixSuggestionItems = []
+  basenamePrefixSuggestionActive = -1
+  basenamePrefixSuggestionPin = null
+  basenamePrefixSuggestionsEl.replaceChildren()
+  basenamePrefixSuggestionsEl.hidden = true
+  searchInput.setAttribute('aria-expanded', 'false')
+  searchInput.removeAttribute('aria-activedescendant')
+}
+
+/** Withdraw pending/in-flight suggestions without touching the committed
+ * search view, URL, history or epoch counters. */
+function invalidateBasenamePrefixSuggestions() {
+  basenamePrefixSuggestionSeq += 1
+  if (basenamePrefixSuggestionTimer !== null) {
+    window.clearTimeout(basenamePrefixSuggestionTimer)
+    basenamePrefixSuggestionTimer = null
+  }
+  clearBasenamePrefixSuggestionView()
+}
+
+function suggestionEligible(prefix: string, pin: string): boolean {
+  return (
+    fileBasenamePrefixCapability &&
+    normalizeSearchMode(searchModeEl.value) === 'basename-prefix' &&
+    document.activeElement === searchInput &&
+    !searchImeComposing &&
+    pin.length > 0 &&
+    snapshotId === pin &&
+    !snapshotErrorShown &&
+    isValidBasenamePrefixSuggestion(prefix)
+  )
+}
+
+function scheduleBasenamePrefixSuggestions() {
+  invalidateBasenamePrefixSuggestions()
+  const prefix = searchInput.value
+  const pin = snapshotId
+  if (!suggestionEligible(prefix, pin)) return
+  const seq = basenamePrefixSuggestionSeq
+  basenamePrefixSuggestionTimer = window.setTimeout(() => {
+    basenamePrefixSuggestionTimer = null
+    if (seq !== basenamePrefixSuggestionSeq) return
+    if (!suggestionEligible(prefix, pin)) return
+    void fetchBasenamePrefixSuggestions(prefix, pin, seq)
+  }, BASENAME_PREFIX_SUGGESTION_DEBOUNCE_MS)
+}
+
+function setBasenamePrefixSuggestionActive(index: number) {
+  const count = basenamePrefixSuggestionItems.length
+  const next =
+    count === 0 ? -1 : Math.max(-1, Math.min(count - 1, index))
+  basenamePrefixSuggestionActive = next
+  const rows = Array.from(
+    basenamePrefixSuggestionsEl.querySelectorAll<HTMLButtonElement>(
+      '.basename-prefix-suggestion',
+    ),
+  )
+  rows.forEach((row, rowIndex) => {
+    const active = rowIndex === next
+    row.classList.toggle('active', active)
+    row.setAttribute('aria-selected', active ? 'true' : 'false')
+  })
+  if (next >= 0 && rows[next]) {
+    searchInput.setAttribute('aria-activedescendant', rows[next].id)
+    rows[next].scrollIntoView({ block: 'nearest' })
+  } else {
+    searchInput.removeAttribute('aria-activedescendant')
+  }
+}
+
+function selectBasenamePrefixSuggestion(index: number) {
+  const item = basenamePrefixSuggestionItems[index]
+  const pin = basenamePrefixSuggestionPin
+  if (!item || !pin) return
+  invalidateBasenamePrefixSuggestions()
+  void openFile(item.path, undefined, undefined, { snapshot: pin })
+}
+
+function renderBasenamePrefixSuggestions(res: FileBasenamePrefixResponse) {
+  clearBasenamePrefixSuggestionView()
+  if (res.files.length === 0) return
+  basenamePrefixSuggestionItems = res.files
+  basenamePrefixSuggestionPin = res.snapshot_id
+  res.files.forEach((file, index) => {
+    const row = el('button', 'basename-prefix-suggestion')
+    row.type = 'button'
+    row.tabIndex = -1
+    row.id = `basename-prefix-suggestion-${index}`
+    row.setAttribute('role', 'option')
+    row.setAttribute('aria-selected', 'false')
+    row.dataset.path = file.path
+    row.append(
+      el('span', 'ln', file.lang ?? 'file'),
+      el('span', 'tx', file.path),
+    )
+    row.addEventListener('mousedown', (event) => event.preventDefault())
+    row.onclick = () => selectBasenamePrefixSuggestion(index)
+    basenamePrefixSuggestionsEl.appendChild(row)
+  })
+  basenamePrefixSuggestionsEl.hidden = false
+  searchInput.setAttribute('aria-expanded', 'true')
+}
+
+function showBasenamePrefixSuggestionError(error: unknown) {
+  clearBasenamePrefixSuggestionView()
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const box = el('div', 'basename-prefix-suggestion-error error')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  box.setAttribute('role', 'status')
+  box.textContent =
+    status === 409
+      ? `Filename prefix suggestions failed (409 ${code}); no snapshot fallback was attempted.`
+      : `Filename prefix suggestions failed (${status || 'network'} ${code}).`
+  basenamePrefixSuggestionsEl.replaceChildren(box)
+  basenamePrefixSuggestionsEl.hidden = false
+  searchInput.setAttribute('aria-expanded', 'true')
+}
+
+async function fetchBasenamePrefixSuggestions(
+  prefix: string,
+  pin: string,
+  seq: number,
+) {
+  try {
+    const res = await api<FileBasenamePrefixResponse>(
+      `/api/v1/files/basename-prefix?snapshot_id=${qs(pin)}&prefix=${qs(prefix)}&limit=${BASENAME_PREFIX_SUGGESTION_LIMIT}`,
+      { expectedSnapshot: pin },
+    )
+    if (seq !== basenamePrefixSuggestionSeq) return
+    if (!suggestionEligible(prefix, pin)) return
+    renderBasenamePrefixSuggestions(res)
+  } catch (e) {
+    if (seq !== basenamePrefixSuggestionSeq) return
+    if (!suggestionEligible(prefix, pin)) return
+    showBasenamePrefixSuggestionError(e)
+  }
+}
 
 function restoreSearchFocus(epoch: number) {
   if (epoch !== viewEpoch || searchImeComposing) return
@@ -2866,6 +3048,7 @@ function scrollToAbsolute(line0: number, smooth = false) {
 // ---------------------------------------------------------------------------
 
 function clearXref() {
+  invalidateBasenamePrefixSuggestions()
   fileHistoryToken += 1
   fileHistoryPanel = null
   fileHistoryPageToken += 1
@@ -5417,6 +5600,7 @@ async function applyUrlState(
   // Recording is controlled by the caller (`recordHistory: false` /
   // `record: false`), not by a global suppression that would also drop a
   // user's new search/file while a slow restore is still pending.
+  invalidateBasenamePrefixSuggestions()
   ++viewEpoch
   ++detailEpoch
   const mode = normalizeSearchMode(state.mode)
@@ -5455,19 +5639,66 @@ window.addEventListener('popstate', () => {
 
 searchInput.addEventListener('compositionstart', () => {
   searchImeComposing = true
+  invalidateBasenamePrefixSuggestions()
 })
 searchInput.addEventListener('compositionend', () => {
   searchImeComposing = false
+  scheduleBasenamePrefixSuggestions()
+})
+searchInput.addEventListener('input', (event) => {
+  const composing = (event as InputEvent).isComposing === true
+  if (composing || searchImeComposing) {
+    invalidateBasenamePrefixSuggestions()
+    return
+  }
+  scheduleBasenamePrefixSuggestions()
+})
+searchFieldEl.addEventListener('focusout', (event) => {
+  const next = event.relatedTarget
+  if (next instanceof Node && basenamePrefixSuggestionsEl.contains(next)) return
+  invalidateBasenamePrefixSuggestions()
 })
 
 searchInput.addEventListener('keydown', (e) => {
-  // Never intercept Enter/Escape/ArrowDown while an IME composition is active.
+  // Never intercept Enter/Escape/Arrow keys while an IME composition is active
+  // (including candidate-window keys reported as keyCode 229).
   if (e.isComposing || e.keyCode === 229) return
+  const noModifier = !e.altKey && !e.ctrlKey && !e.metaKey
+  if (!basenamePrefixSuggestionsEl.hidden) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      invalidateBasenamePrefixSuggestions()
+      return
+    }
+    if (
+      noModifier &&
+      (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
+      basenamePrefixSuggestionItems.length > 0
+    ) {
+      e.preventDefault()
+      setBasenamePrefixSuggestionActive(
+        e.key === 'ArrowDown'
+          ? basenamePrefixSuggestionActive + 1
+          : basenamePrefixSuggestionActive - 1,
+      )
+      return
+    }
+    if (
+      noModifier &&
+      e.key === 'Enter' &&
+      basenamePrefixSuggestionActive >= 0 &&
+      basenamePrefixSuggestionItems.length > 0
+    ) {
+      e.preventDefault()
+      selectBasenamePrefixSuggestion(basenamePrefixSuggestionActive)
+      return
+    }
+  }
   if (e.key === 'Enter') {
     void doSearch()
     return
   }
-  if (e.key === 'ArrowDown' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+  if (e.key === 'ArrowDown' && noModifier) {
     const rows = currentResultRows()
     if (rows.length > 0) {
       e.preventDefault()
@@ -5541,6 +5772,7 @@ resultsEl.addEventListener('keydown', (event) => {
 })
 
 searchModeEl.addEventListener('change', () => {
+  invalidateBasenamePrefixSuggestions()
   const mode = normalizeSearchMode(searchModeEl.value)
   const q = searchQueryForMode(searchInput.value, mode)
   if (!q) return

@@ -17,14 +17,25 @@
           <option id="search-mode-basename" value="basename" disabled hidden>Exact filename</option>
           <option id="search-mode-basename-prefix" value="basename-prefix" disabled hidden>Filename prefix</option>
         </select>
-        <input
-          id="search"
-          aria-label="Search code"
-          aria-controls="results"
-          placeholder="Search  foo bar · &quot;exact phrase&quot; · /regex/ · file:*.h · lang:c++ · -path:test/"
-          autocomplete="off"
-          spellcheck="false"
-        />
+        <div id="search-field" class="search-field">
+          <input
+            id="search"
+            aria-label="Search code"
+            aria-controls="results basename-prefix-suggestions"
+            aria-autocomplete="list"
+            aria-expanded="false"
+            placeholder="Search  foo bar · &quot;exact phrase&quot; · /regex/ · file:*.h · lang:c++ · -path:test/"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <div
+            id="basename-prefix-suggestions"
+            class="basename-prefix-suggestions"
+            role="listbox"
+            aria-label="Filename prefix suggestions"
+            hidden
+          ></div>
+        </div>
         <div id="stats"></div>
       </header>
       <main>
