@@ -3,13 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::time::Instant;
 
 use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::{
-    BasenameEntry, BasenameTopKPage, BasenameTopKWork, PathPrefixEntry, PathPrefixWork, Searcher,
-    TreeEntry, TreePageCursor, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
-    MAX_BASENAME_BYTES, MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
+    BasenameEntry, BasenamePrefixQueryError, BasenamePrefixTopKPage, BasenamePrefixTopKWork,
+    BasenameTopKPage, BasenameTopKWork, PathPrefixEntry, PathPrefixWork, Searcher, TreeEntry,
+    TreePageCursor, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT, MAX_BASENAME_BYTES,
+    MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
 };
 use xref_index::store::FileMeta;
 use xref_index::tree_index::PathDirectoryIndex;
@@ -1850,4 +1852,896 @@ fn basename_top_k_incremental_rename_isolates_old_pinned_snapshot() {
             .entries
             .is_empty()
     );
+}
+
+fn naive_basename_prefix_oracle(
+    files: &HashMap<i64, FileMeta>,
+    prefix: &str,
+    limit: usize,
+) -> (Vec<BasenameEntry>, bool, usize) {
+    let mut matches: Vec<(&str, &FileMeta)> = files
+        .values()
+        .filter_map(|meta| {
+            if meta.path.is_empty() {
+                return None;
+            }
+            let basename = meta.path.rsplit('/').next().unwrap_or(meta.path.as_str());
+            basename.starts_with(prefix).then_some((basename, meta))
+        })
+        .collect();
+    matches.sort_by(|(base_a, a), (base_b, b)| {
+        base_a
+            .cmp(base_b)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let total = matches.len();
+    let truncated = total > limit;
+    let entries = matches
+        .into_iter()
+        .take(limit)
+        .map(|(_, meta)| BasenameEntry {
+            file_id: meta.id,
+            path: meta.path.clone(),
+            lang: meta.lang.clone(),
+            size: meta.size,
+            mtime: meta.mtime,
+        })
+        .collect();
+    (entries, truncated, total)
+}
+
+fn lower_bound_probe_bound(key_count: usize) -> usize {
+    if key_count == 0 {
+        0
+    } else {
+        key_count.ilog2() as usize + 1
+    }
+}
+
+fn assert_basename_prefix_work_bound(
+    work: BasenamePrefixTopKWork,
+    expected_limit: usize,
+    total_matches: usize,
+    expected_entries: usize,
+    key_count: usize,
+    label: &str,
+) {
+    assert_eq!(
+        work.algorithm, "sorted_basename_prefix_binary_search",
+        "{label}"
+    );
+    assert_eq!(work.path_comparisons, 0, "{label}");
+    assert_eq!(work.entries_returned, expected_entries, "{label}");
+    let expected_accessed = if total_matches > expected_limit {
+        expected_limit + 1
+    } else {
+        total_matches
+    };
+    assert_eq!(
+        work.candidate_entries_accessed, expected_accessed,
+        "{label}"
+    );
+    assert!(
+        work.candidate_entries_accessed <= expected_limit + 1,
+        "{label}: candidate access must be at most K+1"
+    );
+    assert!(
+        work.matching_keys_visited <= expected_limit + 1,
+        "{label}: matching key visits must be at most K+1"
+    );
+    assert!(
+        work.matching_keys_visited <= work.candidate_entries_accessed,
+        "{label}: every visited key contributes at least one candidate row"
+    );
+    assert!(
+        work.key_lower_bound_probes <= lower_bound_probe_bound(key_count),
+        "{label}: key probes {} exceed lower-bound bound {} for {} keys",
+        work.key_lower_bound_probes,
+        lower_bound_probe_bound(key_count),
+        key_count
+    );
+}
+
+fn assert_basename_prefix_index_query(
+    index: &PathDirectoryIndex,
+    files: &HashMap<i64, FileMeta>,
+    prefix: &str,
+    limit: usize,
+    label: &str,
+) -> (Vec<BasenameEntry>, bool, BasenamePrefixTopKWork, usize) {
+    let (entries, truncated, work) = index
+        .query_basename_prefix_top_k(prefix, limit, files)
+        .unwrap_or_else(|error| panic!("{label} prefix={prefix:?}: {error}"));
+    let (expected, expected_truncated, total) = naive_basename_prefix_oracle(files, prefix, limit);
+    assert_eq!(entries, expected, "{label} prefix={prefix:?}");
+    assert_eq!(
+        truncated, expected_truncated,
+        "{label} prefix={prefix:?} total={total}"
+    );
+    assert_basename_prefix_work_bound(
+        work,
+        limit,
+        total,
+        entries.len(),
+        index.stats().basename_keys,
+        &format!("{label} prefix={prefix:?} limit={limit}"),
+    );
+    (entries, truncated, work, total)
+}
+
+fn assert_searcher_basename_prefix_oracle(
+    searcher: &Searcher,
+    prefix: &str,
+    limit: Option<usize>,
+    label: &str,
+) -> BasenamePrefixTopKPage {
+    let pin = searcher.snapshot_id().to_string();
+    let requested_limit = limit.unwrap_or(DEFAULT_BASENAME_LIMIT);
+    let page = searcher
+        .file_basename_prefix_top_k(&pin, prefix, limit)
+        .unwrap_or_else(|error| panic!("{label} prefix={prefix:?} limit={limit:?}: {error}"));
+    assert_eq!(page.snapshot_id, pin, "{label}");
+    assert_eq!(page.prefix, prefix, "{label}");
+    assert_eq!(page.limit, requested_limit, "{label}");
+    let files: HashMap<i64, FileMeta> = searcher
+        .store()
+        .all_files()
+        .unwrap()
+        .into_iter()
+        .map(|meta| (meta.id, meta))
+        .collect();
+    let (expected, expected_truncated, total) =
+        naive_basename_prefix_oracle(&files, prefix, requested_limit);
+    assert_eq!(
+        page.entries, expected,
+        "{label} prefix={prefix:?} limit={requested_limit}"
+    );
+    assert_eq!(
+        page.truncated, expected_truncated,
+        "{label} prefix={prefix:?} total={total}"
+    );
+    assert_basename_prefix_work_bound(
+        page.work,
+        requested_limit,
+        total,
+        page.entries.len(),
+        searcher.directory_index_stats().basename_keys,
+        &format!("{label} prefix={prefix:?} limit={requested_limit}"),
+    );
+    page
+}
+
+fn run_git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("git {args:?} failed to start: {error}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_git_repo(root: &Path) {
+    fs::create_dir_all(root).unwrap();
+    run_git(root, &["init", "-q"]);
+    run_git(
+        root,
+        &["config", "user.email", "basename-prefix@example.test"],
+    );
+    run_git(root, &["config", "user.name", "Basename Prefix Test"]);
+    run_git(root, &["config", "core.autocrlf", "false"]);
+    run_git(root, &["config", "commit.gpgsign", "false"]);
+}
+
+#[test]
+fn basename_prefix_top_k_100k_matches_oracle_with_common_prefix_and_bounded_work() {
+    #[derive(Debug)]
+    struct Built {
+        files: HashMap<i64, FileMeta>,
+        index: PathDirectoryIndex,
+        build_ms: f64,
+    }
+    fn build_corpus(total: usize) -> Built {
+        let mut target_paths: Vec<String> = Vec::new();
+        // One large same-name bucket.
+        for index in 0..512 {
+            target_paths.push(format!("heavy/{index:04}/sched_heavy.c"));
+        }
+        // A very common prefix spanning many small same-name buckets.
+        for index in 0..512 {
+            let key = format!("sched_common_{index:04}.c");
+            target_paths.push(format!("c0/{index:04}/{key}"));
+            target_paths.push(format!("c1/{index:04}/{key}"));
+        }
+        for index in 0..7 {
+            target_paths.push(format!("b7/{index}/b7.c"));
+        }
+        for index in 0..8 {
+            target_paths.push(format!("b8/{index}/b8.c"));
+        }
+        for path in [
+            "case_upper/Case.c",
+            "case_lower/case.c",
+            "case_extra/caseExtra.c",
+            "unicode_nfc/café.c",
+            "unicode_nfd/cafe\u{0301}.c",
+            "zh/中文.c",
+            "zh_lead/ 中文 文件.c",
+            "trail/a/trailing.c",
+            "trail/b/trailing.c ",
+            "lit/100%_literal.c",
+            "lit/a_b.c",
+            "lit/axb.c",
+            "lit/star*.c",
+            "lit/starX.c",
+            "srcdir/child.c",
+            "other/srcdir_file.c",
+        ] {
+            target_paths.push(path.to_string());
+        }
+        target_paths.sort();
+        target_paths.dedup();
+        let target_count = target_paths.len();
+        assert!(total > target_count + 1000);
+        let mut files = HashMap::new();
+        // Reverse IDs relative to path order so an id-sorted implementation
+        // would fail the within-bucket full-path ordering checks.
+        for (position, path) in target_paths.iter().enumerate() {
+            let id = (target_count - position) as i64;
+            files.insert(id, prefix_test_meta(id, path.clone()));
+        }
+        let filler = total - target_count;
+        for (offset, index) in (0..filler).enumerate() {
+            let id = target_count as i64 + 1 + offset as i64;
+            let path = format!("unrelated/d{:04}/f{index:06}.c", index / 1000);
+            files.insert(id, prefix_test_meta(id, path));
+        }
+        assert_eq!(files.len(), total);
+        let started = Instant::now();
+        let index = PathDirectoryIndex::from_files(&files);
+        let build_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Built {
+            files,
+            index,
+            build_ms,
+        }
+    }
+
+    let ten = build_corpus(10_000);
+    let hundred = build_corpus(100_000);
+    let ten_stats = ten.index.stats();
+    let hundred_stats = hundred.index.stats();
+    let expected_keys_10: HashSet<String> = ten
+        .files
+        .values()
+        .filter(|meta| !meta.path.is_empty())
+        .map(|meta| {
+            meta.path
+                .rsplit('/')
+                .next()
+                .unwrap_or(meta.path.as_str())
+                .to_string()
+        })
+        .collect();
+    let expected_keys_100: HashSet<String> = hundred
+        .files
+        .values()
+        .filter(|meta| !meta.path.is_empty())
+        .map(|meta| {
+            meta.path
+                .rsplit('/')
+                .next()
+                .unwrap_or(meta.path.as_str())
+                .to_string()
+        })
+        .collect();
+    assert_eq!(ten_stats.basename_file_links, 10_000);
+    assert_eq!(hundred_stats.basename_file_links, 100_000);
+    assert_eq!(ten_stats.basename_keys, expected_keys_10.len());
+    assert_eq!(hundred_stats.basename_keys, expected_keys_100.len());
+    assert!(ten_stats.basename_sorted_keys_estimated_heap_bytes > 0);
+    assert!(
+        hundred_stats.basename_sorted_keys_estimated_heap_bytes
+            > ten_stats.basename_sorted_keys_estimated_heap_bytes
+    );
+    assert!(
+        ten_stats.estimated_heap_bytes
+            >= ten_stats.basename_estimated_heap_bytes
+                + ten_stats.basename_sorted_keys_estimated_heap_bytes
+    );
+    assert!(
+        hundred_stats.estimated_heap_bytes
+            >= hundred_stats.basename_estimated_heap_bytes
+                + hundred_stats.basename_sorted_keys_estimated_heap_bytes
+    );
+
+    // (prefix, expected total matching rows)
+    let prefixes = [
+        ("sched_common_", 1024usize),
+        ("sched_heavy", 512),
+        ("b7", 7),
+        ("b8", 8),
+        ("Case", 1),
+        ("case", 2),
+        ("caf", 2),
+        ("café", 1),
+        ("中文", 1),
+        (" 中文", 1),
+        ("trailing.c ", 1),
+        ("trailing.c", 2),
+        ("100%_", 1),
+        ("a_b", 1),
+        ("star", 2),
+        ("star*", 1),
+        ("srcdir", 1),
+        ("missing", 0),
+    ];
+    let mut max_candidate_accessed = 0usize;
+    let mut max_matching_keys = 0usize;
+    let mut max_probes_10k = 0usize;
+    let mut max_probes_100k = 0usize;
+    for (prefix, expected_total) in prefixes {
+        for limit in [1usize, 7, DEFAULT_BASENAME_LIMIT, MAX_BASENAME_LIMIT] {
+            let (entries_10k, truncated_10k, work_10k, total_10k) =
+                assert_basename_prefix_index_query(&ten.index, &ten.files, prefix, limit, "10k");
+            assert_eq!(
+                total_10k, expected_total,
+                "oracle corpus count prefix={prefix:?}"
+            );
+            let (entries_100k, truncated_100k, work_100k, total_100k) =
+                assert_basename_prefix_index_query(
+                    &hundred.index,
+                    &hundred.files,
+                    prefix,
+                    limit,
+                    "100k",
+                );
+            assert_eq!(total_100k, expected_total);
+            assert_eq!(
+                entries_100k, entries_10k,
+                "same target rows at 10k/100k prefix={prefix:?} limit={limit}"
+            );
+            assert_eq!(truncated_100k, truncated_10k);
+            assert_eq!(
+                work_100k.candidate_entries_accessed, work_10k.candidate_entries_accessed,
+                "unrelated keys/rows must not change sequential candidate access"
+            );
+            assert_eq!(
+                work_100k.matching_keys_visited, work_10k.matching_keys_visited,
+                "unrelated keys/rows must not change visited matching keys"
+            );
+            assert_eq!(work_100k.path_comparisons, 0);
+            assert_eq!(work_10k.path_comparisons, 0);
+            assert!(
+                work_100k.key_lower_bound_probes <= work_10k.key_lower_bound_probes + 4,
+                "10x unrelated keys may add only O(log keys) lower-bound probes: 10k={} 100k={} prefix={prefix:?}",
+                work_10k.key_lower_bound_probes,
+                work_100k.key_lower_bound_probes
+            );
+            max_candidate_accessed =
+                max_candidate_accessed.max(work_100k.candidate_entries_accessed);
+            max_matching_keys = max_matching_keys.max(work_100k.matching_keys_visited);
+            max_probes_10k = max_probes_10k.max(work_10k.key_lower_bound_probes);
+            max_probes_100k = max_probes_100k.max(work_100k.key_lower_bound_probes);
+        }
+    }
+
+    // Common-prefix counter evidence: only the rows needed for K+1 lookahead
+    // and the matching keys that contain them are visited, far short of 1024
+    // rows / 512 matching keys.
+    let (common_entries, common_truncated, common_work, _) = assert_basename_prefix_index_query(
+        &ten.index,
+        &ten.files,
+        "sched_common_",
+        7,
+        "common K=7",
+    );
+    assert_eq!(common_entries.len(), 7);
+    assert!(common_truncated);
+    assert_eq!(common_work.candidate_entries_accessed, 8);
+    assert_eq!(common_work.matching_keys_visited, 4);
+    assert_eq!(
+        common_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "c0/0000/sched_common_0000.c",
+            "c1/0000/sched_common_0000.c",
+            "c0/0001/sched_common_0001.c",
+            "c1/0001/sched_common_0001.c",
+            "c0/0002/sched_common_0002.c",
+            "c1/0002/sched_common_0002.c",
+            "c0/0003/sched_common_0003.c",
+        ]
+    );
+    let (_, _, common_20_work, _) = assert_basename_prefix_index_query(
+        &ten.index,
+        &ten.files,
+        "sched_common_",
+        DEFAULT_BASENAME_LIMIT,
+        "common K=20",
+    );
+    assert_eq!(common_20_work.candidate_entries_accessed, 21);
+    assert_eq!(common_20_work.matching_keys_visited, 11);
+    let (_, _, common_100_work, _) = assert_basename_prefix_index_query(
+        &ten.index,
+        &ten.files,
+        "sched_common_",
+        MAX_BASENAME_LIMIT,
+        "common K=100",
+    );
+    assert_eq!(common_100_work.candidate_entries_accessed, 101);
+    assert_eq!(common_100_work.matching_keys_visited, 51);
+
+    // One large same-name bucket: one key visit, K+1 row reads, full-path order.
+    let (heavy_20, heavy_20_truncated, heavy_20_work, _) = assert_basename_prefix_index_query(
+        &ten.index,
+        &ten.files,
+        "sched_heavy",
+        DEFAULT_BASENAME_LIMIT,
+        "heavy K=20",
+    );
+    assert_eq!(heavy_20.len(), 20);
+    assert!(heavy_20_truncated);
+    assert_eq!(heavy_20_work.matching_keys_visited, 1);
+    assert_eq!(heavy_20_work.candidate_entries_accessed, 21);
+    assert_eq!(heavy_20[0].path, "heavy/0000/sched_heavy.c");
+    assert_eq!(heavy_20[1].path, "heavy/0001/sched_heavy.c");
+    assert!(heavy_20[0].path < heavy_20[1].path);
+    assert!(
+        heavy_20[0].file_id > heavy_20[1].file_id,
+        "bucket must be ordered by full path, not file id"
+    );
+    let (_, _, heavy_100_work, _) = assert_basename_prefix_index_query(
+        &ten.index,
+        &ten.files,
+        "sched_heavy",
+        MAX_BASENAME_LIMIT,
+        "heavy K=100",
+    );
+    assert_eq!(heavy_100_work.matching_keys_visited, 1);
+    assert_eq!(heavy_100_work.candidate_entries_accessed, 101);
+
+    // Exact K vs K+1, literal wildcard / case / Unicode byte ordering.
+    let (b7_entries, b7_truncated, b7_work, _) =
+        assert_basename_prefix_index_query(&ten.index, &ten.files, "b7", 7, "exact K");
+    assert_eq!(b7_entries.len(), 7);
+    assert!(!b7_truncated);
+    assert_eq!(b7_work.matching_keys_visited, 1);
+    assert_eq!(b7_work.candidate_entries_accessed, 7);
+    let (b8_entries, b8_truncated, b8_work, _) =
+        assert_basename_prefix_index_query(&ten.index, &ten.files, "b8", 7, "K+1");
+    assert_eq!(b8_entries.len(), 7);
+    assert!(b8_truncated);
+    assert_eq!(b8_work.matching_keys_visited, 1);
+    assert_eq!(b8_work.candidate_entries_accessed, 8);
+    let (caf_entries, _, _, _) =
+        assert_basename_prefix_index_query(&ten.index, &ten.files, "caf", 10, "NFC/NFD");
+    assert_eq!(
+        caf_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["unicode_nfd/cafe\u{0301}.c", "unicode_nfc/café.c"]
+    );
+    let (star_entries, _, _, _) =
+        assert_basename_prefix_index_query(&ten.index, &ten.files, "star", 10, "literal star");
+    assert_eq!(
+        star_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["lit/star*.c", "lit/starX.c"]
+    );
+    let (srcdir_entries, _, _, _) =
+        assert_basename_prefix_index_query(&ten.index, &ten.files, "srcdir", 10, "parent dir");
+    assert_eq!(
+        srcdir_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["other/srcdir_file.c"],
+        "parent directory prefix srcdir/ must not match"
+    );
+
+    // Low-level validation errors are typed as well.
+    assert!(matches!(
+        ten.index.query_basename_prefix_top_k("sched", 0, &ten.files),
+        Err(BasenamePrefixQueryError::InvalidLimit { limit: 0, max }) if max == MAX_BASENAME_LIMIT
+    ));
+    assert!(matches!(
+        ten.index
+            .query_basename_prefix_top_k("sched", MAX_BASENAME_LIMIT + 1, &ten.files),
+        Err(BasenamePrefixQueryError::InvalidLimit { limit, max })
+            if limit == MAX_BASENAME_LIMIT + 1 && max == MAX_BASENAME_LIMIT
+    ));
+    for bad in ["", "a/b", "a\\b", "a\0b"] {
+        assert!(
+            matches!(
+                ten.index.query_basename_prefix_top_k(bad, 10, &ten.files),
+                Err(BasenamePrefixQueryError::InvalidPrefix { .. })
+            ),
+            "bad prefix {bad:?}"
+        );
+    }
+    assert!(matches!(
+        ten.index
+            .query_basename_prefix_top_k(&"x".repeat(MAX_BASENAME_BYTES + 1), 10, &ten.files),
+        Err(BasenamePrefixQueryError::InvalidPrefix { .. })
+    ));
+    let max_len = ten
+        .index
+        .query_basename_prefix_top_k(&"x".repeat(MAX_BASENAME_BYTES), 10, &ten.files)
+        .unwrap();
+    assert!(max_len.0.is_empty());
+    assert!(!max_len.1);
+    assert_eq!(max_len.2.candidate_entries_accessed, 0);
+
+    eprintln!(
+        "basename prefix top-k 100k diagnostic: 10k build_ms={:.3} keys={} sorted_keys_heap={} total_heap={} | 100k build_ms={:.3} keys={} sorted_keys_heap={} total_heap={} | max_candidate_accessed={} max_matching_keys={} max_key_probes_10k={} max_key_probes_100k={}",
+        ten.build_ms,
+        ten_stats.basename_keys,
+        ten_stats.basename_sorted_keys_estimated_heap_bytes,
+        ten_stats.estimated_heap_bytes,
+        hundred.build_ms,
+        hundred_stats.basename_keys,
+        hundred_stats.basename_sorted_keys_estimated_heap_bytes,
+        hundred_stats.estimated_heap_bytes,
+        max_candidate_accessed,
+        max_matching_keys,
+        max_probes_10k,
+        max_probes_100k,
+    );
+}
+
+#[test]
+fn basename_prefix_top_k_searcher_validates_query_and_typed_snapshot_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let paths = [
+        "a/dup.c",
+        "b/dup.c",
+        "a/dup_extra.c",
+        "c/Dup_extra.c",
+        "a/file.c",
+        "b/File.c",
+        "u1/café.c",
+        "u2/cafe\u{0301}.c",
+        "sp/space name.c",
+        "lit/100%_literal.c",
+        "lit/a_b.c",
+        "lit/axb.c",
+        "srcdir/child.c",
+        "other/srcdir_file.c",
+        "root.c",
+    ];
+    for path in paths {
+        write(root.path(), path, &format!("// {path}\n"));
+    }
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+    let loaded_pin = searcher.snapshot_id().to_string();
+
+    for (prefix, limit) in [
+        ("dup", None),
+        ("dup", Some(1)),
+        ("dup", Some(2)),
+        ("dup", Some(3)),
+        ("dup", Some(MAX_BASENAME_LIMIT)),
+        ("Dup", None),
+        ("file", None),
+        ("File", None),
+        ("caf", None),
+        ("café", None),
+        ("space", None),
+        ("100%_", None),
+        ("a_b", None),
+        ("srcdir", None),
+        ("root", None),
+        ("missing", None),
+    ] {
+        assert_searcher_basename_prefix_oracle(&searcher, prefix, limit, "real snapshot");
+    }
+    let dup_default = assert_searcher_basename_prefix_oracle(&searcher, "dup", None, "dup default");
+    assert_eq!(dup_default.limit, DEFAULT_BASENAME_LIMIT);
+    assert_eq!(
+        dup_default
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c", "b/dup.c", "a/dup_extra.c"]
+    );
+    assert!(!dup_default.truncated);
+    let dup_two = assert_searcher_basename_prefix_oracle(&searcher, "dup", Some(2), "dup K=2");
+    assert_eq!(dup_two.entries.len(), 2);
+    assert!(dup_two.truncated);
+    assert_eq!(dup_two.work.matching_keys_visited, 2);
+    assert_eq!(dup_two.work.candidate_entries_accessed, 3);
+    let dup_three = assert_searcher_basename_prefix_oracle(&searcher, "dup", Some(3), "dup K=3");
+    assert_eq!(dup_three.entries.len(), 3);
+    assert!(!dup_three.truncated);
+    let case_upper = assert_searcher_basename_prefix_oracle(&searcher, "Dup", None, "case");
+    assert_eq!(
+        case_upper
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c/Dup_extra.c"]
+    );
+    let srcdir = assert_searcher_basename_prefix_oracle(&searcher, "srcdir", None, "parent dir");
+    assert_eq!(
+        srcdir
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["other/srcdir_file.c"]
+    );
+
+    // Query validation reuses #86 criteria and returns typed errors.
+    for bad_limit in [0usize, MAX_BASENAME_LIMIT + 1] {
+        assert!(
+            matches!(
+                searcher.file_basename_prefix_top_k(&loaded_pin, "dup", Some(bad_limit)),
+                Err(BasenamePrefixQueryError::InvalidLimit { limit, max })
+                    if limit == bad_limit && max == MAX_BASENAME_LIMIT
+            ),
+            "limit {bad_limit}"
+        );
+    }
+    for bad in ["", "a/dup", "a\\dup", "dup\0.c"] {
+        assert!(
+            matches!(
+                searcher.file_basename_prefix_top_k(&loaded_pin, bad, None),
+                Err(BasenamePrefixQueryError::InvalidPrefix { .. })
+            ),
+            "bad prefix {bad:?}"
+        );
+    }
+    assert!(matches!(
+        searcher.file_basename_prefix_top_k(&loaded_pin, &"x".repeat(MAX_BASENAME_BYTES + 1), None),
+        Err(BasenamePrefixQueryError::InvalidPrefix { .. })
+    ));
+    let max_len = searcher
+        .file_basename_prefix_top_k(&loaded_pin, &"x".repeat(MAX_BASENAME_BYTES), Some(10))
+        .unwrap();
+    assert!(max_len.entries.is_empty());
+    assert!(!max_len.truncated);
+    assert_eq!(max_len.work.candidate_entries_accessed, 0);
+    assert_eq!(max_len.work.matching_keys_visited, 0);
+    assert!(max_len.work.key_lower_bound_probes > 0);
+
+    // Explicit wrong pins are typed SnapshotMismatch and never fall back.
+    for wrong in [
+        String::new(),
+        "wrong-snapshot-pin".to_string(),
+        format!("{loaded_pin}-x"),
+    ] {
+        match searcher.file_basename_prefix_top_k(&wrong, "dup", None) {
+            Err(BasenamePrefixQueryError::SnapshotMismatch { requested, loaded }) => {
+                assert_eq!(requested, wrong);
+                assert_eq!(loaded, loaded_pin);
+            }
+            other => panic!("expected typed SnapshotMismatch for {wrong:?}, got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        searcher.file_basename_prefix_top_k("wrong-pin", "dup", Some(0)),
+        Err(BasenamePrefixQueryError::SnapshotMismatch { .. })
+    ));
+}
+
+#[test]
+fn basename_prefix_top_k_real_git_incremental_rename_isolates_snapshots_and_pins() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    init_git_repo(root.path());
+    write(
+        root.path(),
+        "a/rename_me.c",
+        "int rename_old(void) { return 1; }\n",
+    );
+    write(root.path(), "a/dup.c", "int dup_a(void) { return 2; }\n");
+    write(root.path(), "b/dup.c", "int dup_b(void) { return 3; }\n");
+    write(
+        root.path(),
+        "中文/旧名.c",
+        "int unicode_old(void) { return 4; }\n",
+    );
+    run_git(root.path(), &["add", "-A"]);
+    run_git(root.path(), &["commit", "-q", "-m", "generation A"]);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let gen_a = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let old = Searcher::open_generation(Path::new(""), idx.path(), &gen_a).unwrap();
+
+    fs::create_dir_all(root.path().join("z")).unwrap();
+    fs::rename(
+        root.path().join("a/rename_me.c"),
+        root.path().join("a/renamed.c"),
+    )
+    .unwrap();
+    fs::rename(root.path().join("a/dup.c"), root.path().join("z/dup.c")).unwrap();
+    fs::rename(
+        root.path().join("中文/旧名.c"),
+        root.path().join("中文/新名.c"),
+    )
+    .unwrap();
+    write(
+        root.path(),
+        "a/rename_extra.c",
+        "int rename_extra(void) { return 5; }\n",
+    );
+    run_git(root.path(), &["add", "-A"]);
+    run_git(root.path(), &["commit", "-q", "-m", "generation B rename"]);
+    let report = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!report.noop, "Git rename must publish generation B");
+    let gen_b = fs::read_to_string(idx.path().join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(gen_a, gen_b);
+    let new = Searcher::open_generation(Path::new(""), idx.path(), &gen_b).unwrap();
+
+    // A snapshot sees old paths; B sees renamed/new paths; each matches its
+    // own store oracle.
+    let old_rename = assert_searcher_basename_prefix_oracle(&old, "rename", None, "A rename");
+    assert_eq!(
+        old_rename
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/rename_me.c"]
+    );
+    let new_rename = assert_searcher_basename_prefix_oracle(&new, "rename", None, "B rename");
+    assert_eq!(
+        new_rename
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/rename_extra.c", "a/renamed.c"]
+    );
+    assert_eq!(old_rename.snapshot_id, gen_a);
+    assert_eq!(new_rename.snapshot_id, gen_b);
+    let old_dup = assert_searcher_basename_prefix_oracle(&old, "dup", Some(10), "A dup");
+    assert_eq!(
+        old_dup
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c", "b/dup.c"]
+    );
+    let new_dup = assert_searcher_basename_prefix_oracle(&new, "dup", Some(10), "B dup");
+    assert_eq!(
+        new_dup
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b/dup.c", "z/dup.c"]
+    );
+
+    // Dirty worktree after B is invisible to both fixed snapshots.
+    write(
+        root.path(),
+        "dirty/rename_dirty.c",
+        "int dirty_only(void) { return 6; }\n",
+    );
+    write(
+        root.path(),
+        "a/rename_me.c",
+        "int dirty_recreated(void) { return 7; }\n",
+    );
+    let old_dirty = assert_searcher_basename_prefix_oracle(&old, "rename_dirty", None, "A dirty");
+    assert!(old_dirty.entries.is_empty());
+    let new_dirty = assert_searcher_basename_prefix_oracle(&new, "rename_dirty", None, "B dirty");
+    assert!(new_dirty.entries.is_empty());
+    let old_after_b = assert_searcher_basename_prefix_oracle(&old, "dup", Some(10), "A after B");
+    assert_eq!(
+        old_after_b
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/dup.c", "b/dup.c"]
+    );
+    let old_after_b_rename =
+        assert_searcher_basename_prefix_oracle(&old, "rename", None, "A rename after B");
+    assert_eq!(
+        old_after_b_rename
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/rename_me.c"]
+    );
+    let old_unicode = assert_searcher_basename_prefix_oracle(&old, "旧名", None, "A unicode");
+    assert_eq!(
+        old_unicode
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["中文/旧名.c"]
+    );
+    assert_eq!(old_unicode.snapshot_id, gen_a);
+    assert!(
+        assert_searcher_basename_prefix_oracle(&old, "新名", None, "A new absent")
+            .entries
+            .is_empty()
+    );
+    let new_unicode = assert_searcher_basename_prefix_oracle(&new, "新名", None, "B unicode");
+    assert_eq!(
+        new_unicode
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["中文/新名.c"]
+    );
+    assert_eq!(new_unicode.snapshot_id, gen_b);
+    assert!(
+        assert_searcher_basename_prefix_oracle(&new, "旧名", None, "B old absent")
+            .entries
+            .is_empty()
+    );
+
+    // Explicit wrong pins return typed SnapshotMismatch and never fall back
+    // to CURRENT or the other generation.
+    match old.file_basename_prefix_top_k(&gen_b, "rename", None) {
+        Err(BasenamePrefixQueryError::SnapshotMismatch { requested, loaded }) => {
+            assert_eq!(requested, gen_b);
+            assert_eq!(loaded, gen_a);
+        }
+        other => panic!("expected A snapshot mismatch for pin B, got {other:?}"),
+    }
+    match new.file_basename_prefix_top_k(&gen_a, "rename", None) {
+        Err(BasenamePrefixQueryError::SnapshotMismatch { requested, loaded }) => {
+            assert_eq!(requested, gen_a);
+            assert_eq!(loaded, gen_b);
+        }
+        other => panic!("expected B snapshot mismatch for pin A, got {other:?}"),
+    }
+    let current_b = Searcher::open(root.path(), idx.path()).unwrap();
+    match current_b.file_basename_prefix_top_k(&gen_a, "rename", None) {
+        Err(BasenamePrefixQueryError::SnapshotMismatch { requested, loaded }) => {
+            assert_eq!(requested, gen_a);
+            assert_eq!(loaded, gen_b);
+        }
+        other => panic!("expected CURRENT B mismatch for pin A, got {other:?}"),
+    }
+
+    // Roll back CURRENT to A: reopening returns A results and rejects pin B.
+    fs::write(idx.path().join("CURRENT"), &gen_a).unwrap();
+    let reloaded = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(reloaded.snapshot_id(), gen_a);
+    let rollback = assert_searcher_basename_prefix_oracle(&reloaded, "rename", None, "rollback A");
+    assert_eq!(
+        rollback
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a/rename_me.c"]
+    );
+    match reloaded.file_basename_prefix_top_k(&gen_b, "rename", None) {
+        Err(BasenamePrefixQueryError::SnapshotMismatch { requested, loaded }) => {
+            assert_eq!(requested, gen_b);
+            assert_eq!(loaded, gen_a);
+        }
+        other => panic!("expected rollback A mismatch for pin B, got {other:?}"),
+    }
 }

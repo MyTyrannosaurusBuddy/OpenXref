@@ -8,6 +8,8 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use thiserror::Error;
+
 use crate::store::FileMeta;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +44,8 @@ pub struct DirectoryIndexStats {
     pub directory_nodes: usize,
     pub child_dir_links: usize,
     pub file_links: usize,
-    /// Total estimated heap capacity of the directory/path-prefix index and
-    /// the sorted basename bucket index.
+    /// Total estimated heap capacity of the directory/path-prefix index, the
+    /// sorted basename bucket index, and the ordered basename key sequence.
     pub estimated_heap_bytes: usize,
     /// Number of distinct exact basename buckets in the immutable snapshot.
     pub basename_keys: usize,
@@ -53,6 +55,10 @@ pub struct DirectoryIndexStats {
     /// Estimated heap capacity attributed to the basename bucket index:
     /// HashMap table estimate + basename key strings + id vector capacities.
     pub basename_estimated_heap_bytes: usize,
+    /// Estimated heap capacity attributed to the sorted basename key sequence
+    /// used by the prefix query: Vec<String> capacity estimate plus cloned key
+    /// string capacities. In-memory estimate only, not RSS.
+    pub basename_sorted_keys_estimated_heap_bytes: usize,
 }
 
 /// Default and hard cap for bounded path-prefix Quick Open Top-K.
@@ -135,6 +141,81 @@ pub struct BasenameTopKPage {
     pub work: BasenameTopKWork,
 }
 
+/// Typed errors for the basename prefix Top-K library query (#89).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BasenamePrefixQueryError {
+    #[error(
+        "basename prefix query snapshot pin {requested:?} does not match loaded snapshot {loaded:?}"
+    )]
+    SnapshotMismatch { requested: String, loaded: String },
+    #[error("basename limit {limit} must be between 1 and {max}")]
+    InvalidLimit { limit: usize, max: usize },
+    #[error("invalid basename prefix: {message}")]
+    InvalidPrefix { message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BasenamePrefixTopKWork {
+    pub algorithm: &'static str,
+    /// Ordered basename-key lower-bound binary-search probes (key positioning).
+    pub key_lower_bound_probes: usize,
+    /// Matching basename keys visited sequentially after the lower bound; each
+    /// such key has at least one candidate row, so this is <= candidate rows
+    /// and <= `limit + 1`.
+    pub matching_keys_visited: usize,
+    /// Candidate rows read sequentially, including the one `K + 1` row
+    /// lookahead used only to decide truncation; always `<= limit + 1`.
+    pub candidate_entries_accessed: usize,
+    /// Full-path comparisons at query time. Basename buckets are pre-sorted by
+    /// full path at snapshot build, so this is 0 for every query.
+    pub path_comparisons: usize,
+    pub entries_returned: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasenamePrefixTopKPage {
+    /// Actual loaded snapshot id that answered the query.
+    pub snapshot_id: String,
+    /// Echoed literal basename prefix.
+    pub prefix: String,
+    pub limit: usize,
+    /// Matching rows ordered by basename UTF-8 bytes ascending, then full
+    /// normalized path ascending.
+    pub entries: Vec<BasenameEntry>,
+    /// True when at least one additional matching row exists beyond the K
+    /// returned rows (decided by the K+1 row lookahead); exact K is false.
+    pub truncated: bool,
+    pub work: BasenamePrefixTopKWork,
+}
+
+fn validate_basename_limit(limit: usize) -> Result<(), String> {
+    if !(1..=MAX_BASENAME_LIMIT).contains(&limit) {
+        return Err(format!(
+            "basename limit {limit} must be between 1 and {MAX_BASENAME_LIMIT}"
+        ));
+    }
+    Ok(())
+}
+
+/// Shared #86/#89 basename query validation: non-empty, <= 4096 UTF-8 bytes,
+/// no NUL and no `/` or `\` path separator. Matching itself is literal,
+/// case-sensitive, no trim and no Unicode normalization.
+fn validate_basename_literal(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("basename query must not be empty".to_string());
+    }
+    if value.len() > MAX_BASENAME_BYTES {
+        return Err(format!("basename query exceeds {MAX_BASENAME_BYTES} bytes"));
+    }
+    if value.contains('\0') {
+        return Err("basename query must not contain NUL".to_string());
+    }
+    if value.contains('/') || value.contains('\\') {
+        return Err("basename query must not contain path separators".to_string());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 struct DirChildren {
     /// Direct child directory segments, sorted and deduplicated.
@@ -156,6 +237,12 @@ pub struct PathDirectoryIndex {
     /// so basename Top-K is one bucket lookup plus at most K+1 candidate
     /// reads, with no query-time sorting or full-bucket scan.
     basename_order: HashMap<String, Vec<i64>>,
+    /// Distinct basename keys in UTF-8 byte order, built once per snapshot.
+    /// Prefix Top-K binary-searches this sequence for the first key with the
+    /// requested prefix, then walks only matching keys/buckets/rows until K+1
+    /// rows have been considered. Only key strings are cloned; file paths are
+    /// reused from `files` and buckets are reused from `basename_order`.
+    basename_sorted_keys: Vec<String>,
     stats: DirectoryIndexStats,
 }
 
@@ -223,6 +310,8 @@ impl PathDirectoryIndex {
                     .then_with(|| a.cmp(b))
             });
         }
+        let mut basename_sorted_keys: Vec<String> = basename_order.keys().cloned().collect();
+        basename_sorted_keys.sort();
         let mut directory_nodes = 0usize;
         let mut child_dir_links = 0usize;
         let mut file_links = 0usize;
@@ -258,11 +347,18 @@ impl PathDirectoryIndex {
             basename_estimated_heap_bytes += base.capacity();
             basename_estimated_heap_bytes += ids.capacity() * std::mem::size_of::<i64>();
         }
-        estimated_heap_bytes += basename_estimated_heap_bytes;
+        let mut basename_sorted_keys_estimated_heap_bytes =
+            basename_sorted_keys.capacity() * std::mem::size_of::<String>();
+        for key in &basename_sorted_keys {
+            basename_sorted_keys_estimated_heap_bytes += key.capacity();
+        }
+        estimated_heap_bytes +=
+            basename_estimated_heap_bytes + basename_sorted_keys_estimated_heap_bytes;
         Self {
             children,
             path_order,
             basename_order,
+            basename_sorted_keys,
             stats: DirectoryIndexStats {
                 directory_nodes,
                 child_dir_links,
@@ -271,6 +367,7 @@ impl PathDirectoryIndex {
                 basename_keys,
                 basename_file_links,
                 basename_estimated_heap_bytes,
+                basename_sorted_keys_estimated_heap_bytes,
             },
         }
     }
@@ -384,20 +481,11 @@ impl PathDirectoryIndex {
         limit: usize,
         files: &HashMap<i64, FileMeta>,
     ) -> anyhow::Result<(Vec<BasenameEntry>, bool, BasenameTopKWork)> {
-        if !(1..=MAX_BASENAME_LIMIT).contains(&limit) {
-            anyhow::bail!("basename limit {limit} must be between 1 and {MAX_BASENAME_LIMIT}");
+        if let Err(message) = validate_basename_limit(limit) {
+            anyhow::bail!("{message}");
         }
-        if basename.is_empty() {
-            anyhow::bail!("basename query must not be empty");
-        }
-        if basename.len() > MAX_BASENAME_BYTES {
-            anyhow::bail!("basename query exceeds {MAX_BASENAME_BYTES} bytes");
-        }
-        if basename.contains('\0') {
-            anyhow::bail!("basename query must not contain NUL");
-        }
-        if basename.contains('/') || basename.contains('\\') {
-            anyhow::bail!("basename query must not contain path separators");
+        if let Err(message) = validate_basename_literal(basename) {
+            anyhow::bail!("{message}");
         }
         let mut work = BasenameTopKWork {
             algorithm: "sorted_basename_bucket_lookup",
@@ -423,6 +511,81 @@ impl PathDirectoryIndex {
                     size: meta.size,
                     mtime: meta.mtime,
                 });
+            }
+        }
+        work.entries_returned = entries.len();
+        Ok((entries, truncated, work))
+    }
+
+    /// Bounded literal basename-prefix Top-K over the immutable snapshot.
+    ///
+    /// Candidate basenames are the distinct keys in `basename_sorted_keys`
+    /// whose bytes start with `prefix`; ordering is basename UTF-8 byte order
+    /// ascending first, then each bucket's pre-sorted full normalized path
+    /// order ascending. Key positioning is a lower-bound binary search over
+    /// the ordered key sequence; after it, only matching keys and their
+    /// pre-sorted buckets are walked until K rows plus one lookahead row have
+    /// been considered (each visited key contributes at least one row, so
+    /// both visited keys and candidate rows are <= K+1). Parent directory
+    /// prefixes never match because only the final path segment is keyed.
+    pub fn query_basename_prefix_top_k(
+        &self,
+        prefix: &str,
+        limit: usize,
+        files: &HashMap<i64, FileMeta>,
+    ) -> std::result::Result<
+        (Vec<BasenameEntry>, bool, BasenamePrefixTopKWork),
+        BasenamePrefixQueryError,
+    > {
+        if validate_basename_limit(limit).is_err() {
+            return Err(BasenamePrefixQueryError::InvalidLimit {
+                limit,
+                max: MAX_BASENAME_LIMIT,
+            });
+        }
+        if let Err(message) = validate_basename_literal(prefix) {
+            return Err(BasenamePrefixQueryError::InvalidPrefix { message });
+        }
+        let mut work = BasenamePrefixTopKWork {
+            algorithm: "sorted_basename_prefix_binary_search",
+            ..Default::default()
+        };
+        let mut lo = 0usize;
+        let mut hi = self.basename_sorted_keys.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            work.key_lower_bound_probes += 1;
+            if self.basename_sorted_keys[mid].as_str() < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut entries = Vec::with_capacity(limit);
+        let mut truncated = false;
+        'keys: for key in &self.basename_sorted_keys[lo..] {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let Some(ids) = self.basename_order.get(key) else {
+                continue;
+            };
+            work.matching_keys_visited += 1;
+            for &id in ids {
+                work.candidate_entries_accessed += 1;
+                if entries.len() == limit {
+                    truncated = true;
+                    break 'keys;
+                }
+                if let Some(meta) = files.get(&id) {
+                    entries.push(BasenameEntry {
+                        file_id: id,
+                        path: meta.path.clone(),
+                        lang: meta.lang.clone(),
+                        size: meta.size,
+                        mtime: meta.mtime,
+                    });
+                }
             }
         }
         work.entries_returned = entries.len();

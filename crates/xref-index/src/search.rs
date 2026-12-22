@@ -22,8 +22,9 @@ use crate::store::{
     DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
 };
 pub use crate::tree_index::{
-    BasenameEntry, BasenameTopKPage, BasenameTopKWork, DirectoryIndexStats, PathDirectoryIndex,
-    PathPrefixEntry, PathPrefixPage, PathPrefixWork, TreeEntry, TreePageCursor, TreeQueryWork,
+    BasenameEntry, BasenamePrefixQueryError, BasenamePrefixTopKPage, BasenamePrefixTopKWork,
+    BasenameTopKPage, BasenameTopKWork, DirectoryIndexStats, PathDirectoryIndex, PathPrefixEntry,
+    PathPrefixPage, PathPrefixWork, TreeEntry, TreePageCursor, TreeQueryWork,
     DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT, MAX_BASENAME_BYTES, MAX_BASENAME_LIMIT,
     MAX_PATH_PREFIX_LIMIT,
 };
@@ -1431,6 +1432,46 @@ impl Searcher {
                 .query_basename_top_k(basename, limit, &self.snapshot.files)?;
         Ok(BasenameTopKPage {
             basename: basename.to_string(),
+            limit,
+            entries,
+            truncated,
+            work,
+        })
+    }
+
+    /// Bounded literal basename-prefix Top-K over the immutable snapshot
+    /// (#89). `snapshot_id` is a required explicit pin and must equal this
+    /// loaded searcher's snapshot; a mismatch returns typed
+    /// [`BasenamePrefixQueryError::SnapshotMismatch`] and never falls back to
+    /// CURRENT or another generation. The prefix matches only the final path
+    /// segment bytes: case-sensitive, no trim, no Unicode normalization and
+    /// `%`, `_`, `*` are ordinary characters; parent directory names never
+    /// match. Results are ordered by basename UTF-8 bytes ascending, then by
+    /// full normalized path ascending, with a single `K + 1` row lookahead for
+    /// `truncated`. `limit` defaults to [`DEFAULT_BASENAME_LIMIT`] and must be
+    /// `1..=MAX_BASENAME_LIMIT`; invalid input returns typed errors and is
+    /// never clamped. No total count or continuation cursor is returned.
+    pub fn file_basename_prefix_top_k(
+        &self,
+        snapshot_id: &str,
+        prefix: &str,
+        limit: Option<usize>,
+    ) -> std::result::Result<BasenamePrefixTopKPage, BasenamePrefixQueryError> {
+        if snapshot_id != self.snapshot_id() {
+            return Err(BasenamePrefixQueryError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id().to_string(),
+            });
+        }
+        let limit = limit.unwrap_or(DEFAULT_BASENAME_LIMIT);
+        let (entries, truncated, work) = self.snapshot.tree_index.query_basename_prefix_top_k(
+            prefix,
+            limit,
+            &self.snapshot.files,
+        )?;
+        Ok(BasenamePrefixTopKPage {
+            snapshot_id: self.snapshot_id().to_string(),
+            prefix: prefix.to_string(),
             limit,
             entries,
             truncated,
