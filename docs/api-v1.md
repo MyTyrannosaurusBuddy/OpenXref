@@ -1804,6 +1804,52 @@ basename 前缀，匹配末级文件名，不匹配父目录前缀），可选 `
     `cargo test -p xref-server --lib basename_prefix_error_mapping -- --nocapture`、
     `cargo test -p xref-cli --test file_basename_prefix_serve -- --nocapture`。
 
+**Web 显式「Filename prefix」模式（#91，`web/src/main.ts` / `index.html`）**：
+`#search-mode` 新增独立 option `value="basename-prefix"`（标签 `Filename prefix`，
+与 #88 `Exact filename` 的 `basename` 分开）；HTML 初始 `disabled hidden`，
+只有 `capabilities.features.file_basename_prefix_top_k === true` 才启用显示
+（与 `file_basename_top_k` 是独立 capability 位）。未启用时直接访问
+`?q=...&mode=basename-prefix` 显示 `.basename-prefix-unavailable`（同时含
+`.basename-unavailable`，role alert，说明缺少
+`features.file_basename_prefix_top_k` 且无回退），**不发任何**
+basename-prefix/basename/files/search 请求，不回落其它模式。显式提交时只发
+`snapshot_id` 与 `prefix` 两个 query 参数（**不带 `limit`**，使用服务端默认
+K=20；无 basename/path/offset/cursor/预算），`prefix` 由 `encodeURIComponent`
+一次编码（字面 `+` 为 `%2B`、空格为 `%20`，`*` 按标准保持原样由服务端一次
+解码按普通字符处理），不 trim、不转大小写、不做 Unicode 归一化、不解释
+`%`/`_`/`*`。显式提交（Enter/模式选择）才请求，无自动补全/每键请求/debounce。
+搜索历史按 #88 返工后的规则记录**请求前捕获的 `requestPin`**：
+`?q=<原文>&mode=basename-prefix&snapshot_id=<requestPin>`（不擦掉已有 pin；
+Full/File/defs/symbol 等其它模式仍不带 pin）；复制链接在别代服务器重开、或
+reload/Back 到旧 pin 历史时按既有 pinned rule 显示 pinned snapshot unavailable，
+零 basename-prefix 请求、不返回当前代行、不回落 CURRENT；同代 Back 恢复原字面
+输入与列表。结果按 API 顺序渲染完整路径（`.basename-prefix-hit`，无本地排序、
+无 `file_id`/work）；`truncated=true` 显示 `.basename-prefix-truncated` 且无
+Load more/分页；空结果 `.basename-prefix-empty`；400 显示
+`.basename-prefix-error`（`data-http-status=400`/`data-error-code=bad_request`，
+文本 `Invalid filename prefix (400 bad_request): ...`）；409/200 错 pin 显示
+明确 `snapshot_mismatch` 与“不 fallback”提示并沿用全局 Reload；500 internal
+显示服务端错误且不伪造结果。打开结果使用该响应的固定 `snapshot_id`；沿用
+`searchRequestSeq` + 捕获 query/mode/pin/epoch，跨 query/mode（含
+basename ↔ basename-prefix ↔ full ↔ file）/pin/file 的晚到响应全部丢弃。
+既有 #88 Exact filename、Full、File path 及 offset 分页保持兼容；三种部署
+base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
+构建检查，hermetic 测试另覆盖 `/openxref/nested/project/` 嵌套 base。
+
+测试：`web/tests/xref-nav.spec.ts` 新增 8 项 hermetic（严格 2 参数/一次编码/
+无 trim/字面 `+%_*`/截断无 Load more/空/400/capability 独立门禁直接链接零
+请求；pinned 提交 URL/历史/Back/重开；响应 pin 打开+Arrow/Tab/Enter+Back；
+409/200 错 pin/500 无回落；延迟旧 prefix 响应跨 query/exact/file/file-open；
+反向延迟旧 exact/file/full 响应切到 prefix 全部丢弃；嵌套 base）；
+`web/tests/file-basename-prefix-real.e2e.ts` 新增 6 项真实 Git +
+实际 TCP `xref serve` + Chromium（A/B 两固定代 rename/删除/新增 dup、dirty
+工作树、同代 #90 HTTP 正控逐项对拍、常见首字符 `d`、重名、`k20` 恰 K 20/
+`k21` K+1 20+截断、大小写、中文、NFC/NFD、前缀首尾空格、字面 `+%_*`、
+直接链接/键盘/同代 Back、旧 pin 链接在 B 零请求拒绝、capability 关闭零请求、
+延迟旧响应跨 prefix/exact/file/file-open、同端口换 B 真实 409 不回落）。
+复现：`cd web && npm run test:ui` 与
+`cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-real.e2e.ts`。
+
 ## 9. `GET /api/v1/refs`
 
 请求：`symbol_id`、`limit`（默认 **100**，服务端上限 1000）、`offset?`、

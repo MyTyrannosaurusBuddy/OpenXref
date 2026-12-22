@@ -72,6 +72,14 @@ interface FileBasenameResponse {
   files: FileHit[]
   truncated: boolean
 }
+/** One #90 filename-prefix Top-K response; no total, cursor or work fields. */
+interface FileBasenamePrefixResponse {
+  snapshot_id: string
+  prefix: string
+  limit: number
+  files: FileHit[]
+  truncated: boolean
+}
 interface FileResponse {
   snapshot_id: string
   path: string
@@ -340,6 +348,7 @@ interface CapabilitiesResponse {
     file_blame?: boolean
     file_diff?: boolean
     file_basename_top_k?: boolean
+    file_basename_prefix_top_k?: boolean
   }
   file_diff_pair?: {
     old_snapshot_id?: unknown
@@ -572,7 +581,8 @@ function normalizeSearchMode(value: string | null | undefined): SearchMode {
   return value === 'defs' ||
     value === 'symbol' ||
     value === 'file' ||
-    value === 'basename'
+    value === 'basename' ||
+    value === 'basename-prefix'
     ? value
     : 'full'
 }
@@ -697,6 +707,9 @@ const searchInput = document.getElementById('search') as HTMLInputElement
 const searchModeEl = document.getElementById('search-mode') as HTMLSelectElement
 const searchModeBasenameEl = document.getElementById(
   'search-mode-basename',
+) as HTMLOptionElement | null
+const searchModeBasenamePrefixEl = document.getElementById(
+  'search-mode-basename-prefix',
 ) as HTMLOptionElement | null
 let searchMode: SearchMode = 'full'
 const statsEl = document.getElementById('stats') as HTMLDivElement
@@ -834,6 +847,8 @@ let fileHistoryCapability: boolean | null = null
 let fileHistoryPagesCapability: boolean | null = null
 /** Exact filename search is opt-in via capabilities `features.file_basename_top_k`. */
 let fileBasenameCapability = false
+/** Filename-prefix search has its own capability bit (#90/#91). */
+let fileBasenamePrefixCapability = false
 /** Independent ownership for the stateful #84 paged history session. It is
  * deliberately separate from fileHistoryToken: closing and reopening the
  * same path gets a fresh identity and can never reuse/continue an old
@@ -943,19 +958,21 @@ async function loadDirectoryPaginationCapability() {
   fileHistoryCapability = null
   fileHistoryPagesCapability = null
   fileBasenameCapability = false
+  fileBasenamePrefixCapability = false
   fileBlameCapability = null
   fileDiffCapability = null
   fileDiffPair = null
-  syncExactFilenameModeOption()
+  syncBasenameModeOptions()
   try {
     const caps = await api<CapabilitiesResponse>('/api/v1/capabilities')
     fileHistoryCapability = caps.features?.file_history === true
     fileHistoryPagesCapability = caps.features?.file_history_pages === true
     fileBasenameCapability = caps.features?.file_basename_top_k === true
+    fileBasenamePrefixCapability = caps.features?.file_basename_prefix_top_k === true
     fileBlameCapability = caps.features?.file_blame === true
     fileDiffCapability = caps.features?.file_diff === true
     fileDiffPair = parseFileDiffPair(caps)
-    syncExactFilenameModeOption()
+    syncBasenameModeOptions()
     if (caps.features?.tree_direct_children_pagination === true) {
       directoryPaginationMode = 'paged'
       const max = caps.limits?.tree_page_size_max
@@ -972,32 +989,40 @@ async function loadDirectoryPaginationCapability() {
       fileHistoryCapability = false
       fileHistoryPagesCapability = false
       fileBasenameCapability = false
+      fileBasenamePrefixCapability = false
       fileBlameCapability = false
       fileDiffCapability = false
       fileDiffPair = null
       directoryPaginationMode = 'legacy'
-      syncExactFilenameModeOption()
+      syncBasenameModeOptions()
       return
     }
     // Transient failure (5xx/network/parse): never silently downgrade to the
     // unbounded legacy directory request; expose an explicit retryable error.
     fileHistoryPagesCapability = false
     fileBasenameCapability = false
+    fileBasenamePrefixCapability = false
     fileDiffCapability = false
     fileDiffPair = null
     directoryPaginationMode = 'error'
     directoryCapabilityError = String(e)
-    syncExactFilenameModeOption()
+    syncBasenameModeOptions()
   }
 }
 
-/** Only expose the Exact filename mode option when the server advertises
- * `features.file_basename_top_k === true`; direct mode=basename links are
- * still recognized and show an explicit unavailable state without requests. */
-function syncExactFilenameModeOption() {
-  if (!searchModeBasenameEl) return
-  searchModeBasenameEl.disabled = !fileBasenameCapability
-  searchModeBasenameEl.hidden = !fileBasenameCapability
+/** Expose Exact filename / Filename prefix mode entries only when their own
+ * capability bit (`file_basename_top_k` / `file_basename_prefix_top_k`) is
+ * true; direct deep links remain recognized and show an explicit unavailable
+ * state without requests or fallback. */
+function syncBasenameModeOptions() {
+  if (searchModeBasenameEl) {
+    searchModeBasenameEl.disabled = !fileBasenameCapability
+    searchModeBasenameEl.hidden = !fileBasenameCapability
+  }
+  if (searchModeBasenamePrefixEl) {
+    searchModeBasenamePrefixEl.disabled = !fileBasenamePrefixCapability
+    searchModeBasenamePrefixEl.hidden = !fileBasenamePrefixCapability
+  }
 }
 /** Absolute source line (0-based) of the first line in the editor. */
 let currentStartLine = 0
@@ -1229,37 +1254,69 @@ function show(which: 'welcome' | 'results' | 'editor') {
 // Search
 // ---------------------------------------------------------------------------
 
-type SearchMode = 'full' | 'defs' | 'symbol' | 'file' | 'basename'
+type SearchMode =
+  | 'full'
+  | 'defs'
+  | 'symbol'
+  | 'file'
+  | 'basename'
+  | 'basename-prefix'
+type FileBasenameMode = 'basename' | 'basename-prefix'
 
-/** Exact filename mode keeps the query literally (including leading/trailing
- * spaces, case, composed/decomposed Unicode and `%`, `_`, `*`); other modes
- * keep their existing trim behavior. */
-function searchQueryForMode(raw: string, mode: SearchMode): string {
-  return mode === 'basename' ? raw : raw.trim()
+function isFileBasenameMode(mode: SearchMode): mode is FileBasenameMode {
+  return mode === 'basename' || mode === 'basename-prefix'
 }
 
-function showExactFilenameUnavailable() {
+/** Exact filename and filename-prefix modes keep the query literally
+ * (including leading/trailing spaces, case, composed/decomposed Unicode and
+ * `%`, `_`, `*`); other modes keep their existing trim behavior. */
+function searchQueryForMode(raw: string, mode: SearchMode): string {
+  return isFileBasenameMode(mode) ? raw : raw.trim()
+}
+
+function showBasenameModeUnavailable(mode: FileBasenameMode) {
+  const isPrefix = mode === 'basename-prefix'
   currentPath = null
   clearXref()
   clearSpanDecorations()
   show('results')
   resultsEl.replaceChildren()
-  const box = el('div', 'basename-unavailable')
+  const box = el(
+    'div',
+    isPrefix
+      ? 'basename-unavailable basename-prefix-unavailable'
+      : 'basename-unavailable',
+  )
   box.setAttribute('role', 'alert')
   box.appendChild(
-    el('div', 'error', 'Exact filename search is unavailable on this server.'),
+    el(
+      'div',
+      'error',
+      isPrefix
+        ? 'Filename prefix search is unavailable on this server.'
+        : 'Exact filename search is unavailable on this server.',
+    ),
   )
   box.appendChild(
     el(
       'div',
       'basename-unavailable-note',
-      'The server does not advertise features.file_basename_top_k; no fallback to full-text or file-path substring search was performed.',
+      `The server does not advertise ${
+        isPrefix
+          ? 'features.file_basename_prefix_top_k'
+          : 'features.file_basename_top_k'
+      }; no fallback to full-text or file-path substring search was performed.`,
     ),
   )
   resultsEl.appendChild(box)
 }
 
-function renderExactFilenameError(error: unknown, pin: string) {
+function renderBasenameModeError(
+  error: unknown,
+  pin: string,
+  mode: FileBasenameMode,
+) {
+  const isPrefix = mode === 'basename-prefix'
   const status =
     error instanceof SnapshotError
       ? 409
@@ -1273,17 +1330,20 @@ function renderExactFilenameError(error: unknown, pin: string) {
         ? error.code || 'http_error'
         : 'network_error'
   const message = error instanceof Error ? error.message : String(error)
-  const box = el('div', 'basename-error error')
+  const box = el(
+    'div',
+    isPrefix ? 'basename-error basename-prefix-error error' : 'basename-error error',
+  )
   box.dataset.httpStatus = String(status)
   box.dataset.errorCode = code
   if (status === 400) {
-    box.textContent = `Invalid exact filename (400 ${code}): ${message}`
+    box.textContent = `${isPrefix ? 'Invalid filename prefix' : 'Invalid exact filename'} (400 ${code}): ${message}`
   } else if (status === 409) {
     box.textContent =
       `Snapshot mismatch (409 ${code}): ${message}. ` +
       `No fallback to the current snapshot was performed (requested pin ${pin}).`
   } else {
-    box.textContent = `Exact filename search failed (${status || 'network'} ${code}): ${message}`
+    box.textContent = `${isPrefix ? 'Filename prefix search failed' : 'Exact filename search failed'} (${status || 'network'} ${code}): ${message}`
   }
   resultsEl.replaceChildren(box)
 }
@@ -1318,12 +1378,12 @@ async function runSearch(
   searchPending = null
   searchInput.value = query
   if (record) {
-    // Exact filename searches record the pin captured before the request so
-    // copied/reloaded/Back history entries cannot silently fall back to a
-    // different loaded snapshot. Existing Full/File/etc. history semantics
-    // stay unpinned as before.
+    // Explicit filename (exact or prefix) searches record the pin captured
+    // before the request so copied/reloaded/Back history entries cannot
+    // silently fall back to a different loaded snapshot. Existing
+    // Full/File/etc. history semantics stay unpinned as before.
     recordState(
-      mode === 'basename'
+      isFileBasenameMode(mode)
         ? { q: query, mode, snapshot: requestPin }
         : { q: query, mode },
       'push',
@@ -1335,7 +1395,11 @@ async function runSearch(
   clearSpanDecorations()
   show('results')
   if (mode === 'basename' && !fileBasenameCapability) {
-    showExactFilenameUnavailable()
+    showBasenameModeUnavailable(mode)
+    return
+  }
+  if (mode === 'basename-prefix' && !fileBasenamePrefixCapability) {
+    showBasenameModeUnavailable(mode)
     return
   }
   resultsEl.replaceChildren(el('div', 'loading', 'Searching…'))
@@ -1352,8 +1416,8 @@ async function runSearch(
     if (opts.restoreSearchFocus) restoreSearchFocus(epoch)
   } catch (e) {
     if (isStale()) return
-    if (mode === 'basename') {
-      renderExactFilenameError(e, requestPin)
+    if (isFileBasenameMode(mode)) {
+      renderBasenameModeError(e, requestPin, mode)
       if (isSnapshotError(e)) showSnapshotError(e)
       return
     }
@@ -1365,11 +1429,14 @@ async function runSearch(
   }
 }
 
-type SearchPage =
+type OffsetSearchPage =
   | { kind: 'full'; res: SearchResponse }
   | { kind: 'symbols'; res: SymbolSearchResponse }
   | { kind: 'files'; res: FileSearchResponse }
+type SearchPage =
+  | OffsetSearchPage
   | { kind: 'basename'; res: FileBasenameResponse }
+  | { kind: 'basename-prefix'; res: FileBasenamePrefixResponse }
 
 let searchQuery = ''
 let searchOffset = 0
@@ -1444,6 +1511,16 @@ async function fetchSearchPage(
     )
     return { kind: 'basename', res }
   }
+  if (mode === 'basename-prefix') {
+    if (!requestPin) throw new SnapshotError('snapshot not initialized')
+    // Exactly the two #90 whitelist parameters: snapshot_id + prefix, no
+    // limit/offset/basename/path/cursor/budget; prefix encoded exactly once.
+    const res = await api<FileBasenamePrefixResponse>(
+      `/api/v1/files/basename-prefix?snapshot_id=${qs(requestPin)}&prefix=${qs(query)}`,
+      { expectedSnapshot: requestPin },
+    )
+    return { kind: 'basename-prefix', res }
+  }
   const pin = requestPin ? `&snapshot_id=${qs(requestPin)}` : ''
   if (mode === 'defs' || mode === 'symbol') {
     const role = mode === 'defs' ? '&role=definition' : ''
@@ -1479,8 +1556,8 @@ async function loadMoreSearch() {
   const mode = searchMode
   const offset = searchOffset
   const requestPin = snapshotId
-  // Exact filename responses have no pagination/Load more.
-  if (mode === 'basename') return
+  // Explicit filename/prefix responses have no pagination/Load more.
+  if (isFileBasenameMode(mode)) return
   if (
     searchPending &&
     searchPending.query === query &&
@@ -1583,7 +1660,7 @@ function highlightRange(
 }
 
 function searchPageCursor(
-  page: Exclude<SearchPage, { kind: 'basename' }>,
+  page: OffsetSearchPage,
 ): { next: number | null; complete: boolean } {
   if (page.kind === 'full') {
     return { next: page.res.next_offset, complete: page.res.complete }
@@ -1592,12 +1669,13 @@ function searchPageCursor(
 }
 
 function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
-  if (page.kind === 'basename') {
+  if (page.kind === 'basename' || page.kind === 'basename-prefix') {
     if (!append) {
       resultFocusIndex = 0
       resultsEl.replaceChildren()
     }
-    renderBasenameResults(page.res)
+    if (page.kind === 'basename') renderBasenameResults(page.res)
+    else renderBasenamePrefixResults(page.res)
     return
   }
   const cursor = searchPageCursor(page)
@@ -1855,6 +1933,52 @@ function renderBasenameResults(res: FileBasenameResponse) {
   if (res.files.length === 0) {
     resultsEl.appendChild(
       el('div', 'loading', 'No files with this exact filename.'),
+    )
+  }
+}
+
+function renderBasenamePrefixResults(res: FileBasenamePrefixResponse) {
+  searchShown = res.files.length
+  // No next_offset/complete/Load more exists for #90. Order is exactly the
+  // API's basename-then-path byte order; rows show complete paths to
+  // disambiguate duplicate basenames.
+  searchMeta(
+    `Filename prefix · ${res.files.length} files` +
+      `${res.truncated ? ` · truncated at ${res.limit}` : ''} · ${res.snapshot_id}`,
+    false,
+  )
+  for (const file of res.files) {
+    const row = el('button', 'hit file-hit basename-prefix-hit')
+    row.append(
+      el('span', 'ln', file.lang ?? 'file'),
+      el('span', 'tx', file.path),
+    )
+    registerResultRow(row, `Open file ${file.path}`, (intent) =>
+      openFile(file.path, undefined, undefined, {
+        focusOnCommitted: intent,
+        // Open with the pin from this filename-prefix response, never a
+        // fallback to CURRENT or whatever pin may be current later.
+        snapshot: res.snapshot_id,
+      }),
+    )
+    resultsEl.appendChild(row)
+  }
+  if (res.truncated) {
+    const notice = el(
+      'div',
+      'basename-truncated basename-prefix-truncated',
+      `Truncated: showing the first ${res.limit} matching files. More files start with this filename prefix; this mode has no Load more or pagination.`,
+    )
+    notice.setAttribute('role', 'status')
+    resultsEl.appendChild(notice)
+  }
+  if (res.files.length === 0) {
+    resultsEl.appendChild(
+      el(
+        'div',
+        'loading basename-prefix-empty',
+        'No files with this filename prefix.',
+      ),
     )
   }
 }
@@ -2533,8 +2657,8 @@ interface OpenFileOptions {
   /** Explicit keyboard result-row intent that may hand focus to the editor
    * only when this open wins and commits successfully. */
   focusOnCommitted?: KeyboardOpenIntent | null
-  /** Pin captured from the result response (exact filename mode). When
-   * omitted, the existing loaded-snapshot pin is used. */
+  /** Pin captured from the result response (exact filename or filename
+   * prefix mode). When omitted, the existing loaded-snapshot pin is used. */
   snapshot?: string
 }
 
