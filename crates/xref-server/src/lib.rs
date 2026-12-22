@@ -399,8 +399,14 @@ impl AdmissionMetrics {
     }
 }
 
+mod directory_history_pages;
 mod file_history_pages;
 
+pub use directory_history_pages::{
+    DirectoryHistoryPagesOptions, DEFAULT_DIRECTORY_HISTORY_PAGES_IDLE_TIMEOUT_MS,
+    DEFAULT_DIRECTORY_HISTORY_PAGES_MAX_ACTIVE_SESSIONS,
+    DEFAULT_DIRECTORY_HISTORY_PAGES_MAX_LIFETIME_MS, DIRECTORY_HISTORY_PAGES_ENDPOINT,
+};
 pub use file_history_pages::{
     FileHistoryPagesOptions, DEFAULT_FILE_HISTORY_PAGES_IDLE_TIMEOUT_MS,
     DEFAULT_FILE_HISTORY_PAGES_MAX_ACTIVE_SESSIONS, DEFAULT_FILE_HISTORY_PAGES_MAX_LIFETIME_MS,
@@ -440,6 +446,10 @@ pub struct AppState {
     /// `None` keeps the route disabled with typed
     /// `file_history_pages_unavailable`.
     file_history_pages: Option<Arc<file_history_pages::FileHistoryPageStore>>,
+    /// Opt-in process-local sessions for `GET /api/v1/directory/history/pages`.
+    /// `None` keeps the route disabled with typed
+    /// `directory_history_pages_unavailable`.
+    directory_history_pages: Option<Arc<directory_history_pages::DirectoryHistoryPageStore>>,
     readiness_cache: Mutex<Option<ReadinessCache>>,
 }
 
@@ -471,6 +481,7 @@ impl AppState {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -492,6 +503,7 @@ impl AppState {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -507,6 +519,7 @@ impl AppState {
         ast_planner_budget: Option<AstPlannerBudget>,
         file_diff_pair: Option<Arc<FileDiffPair>>,
         file_history_pages: Option<Arc<file_history_pages::FileHistoryPageStore>>,
+        directory_history_pages: Option<Arc<directory_history_pages::DirectoryHistoryPageStore>>,
     ) -> Arc<Self> {
         let queue_timeout = queue_timeout.unwrap_or_else(|| {
             let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
@@ -532,6 +545,7 @@ impl AppState {
             history_repo_root,
             file_diff_pair,
             file_history_pages,
+            directory_history_pages,
             readiness_cache: Mutex::new(None),
         })
     }
@@ -813,6 +827,11 @@ pub struct ServerOptions {
     /// `file_history_pages_unavailable`; when enabled, `serve()` requires a
     /// loopback bind address and refuses non-loopback startup.
     pub file_history_pages: bool,
+    /// Explicit operator opt-in for `GET /api/v1/directory/history/pages`.
+    /// `false` keeps the route disabled with typed
+    /// `directory_history_pages_unavailable`; when enabled, `serve()` requires
+    /// a loopback bind address and refuses non-loopback startup.
+    pub directory_history_pages: bool,
     /// Exact origins allowed for cross-origin requests. Empty = CORS off.
     pub cors_origins: Vec<String>,
 }
@@ -878,6 +897,7 @@ pub fn router_with_workers_and_file_diff_pair(
         None,
         old_pool,
         None,
+        None,
     )
 }
 
@@ -905,6 +925,64 @@ pub fn router_with_workers_and_file_history_pages(
         None,
         None,
         file_history_pages,
+        None,
+    )
+}
+
+/// Build the axum app with an explicitly constructed paged directory-history
+/// store (`GET /api/v1/directory/history/pages`). This is the
+/// programmatic-equivalent explicit opt-in to `--directory-history-pages`;
+/// `None` keeps the route disabled with typed
+/// `directory_history_pages_unavailable`. Callers embedding the router on a
+/// network listener are responsible for applying the same loopback-only access
+/// boundary as `serve()`.
+pub fn router_with_workers_and_directory_history_pages(
+    pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    history_repo_root: Option<PathBuf>,
+    directory_history_pages: Option<DirectoryHistoryPagesOptions>,
+) -> Router {
+    router_with_workers_settings(
+        pool,
+        static_dir,
+        workers,
+        cors_origins,
+        history_repo_root,
+        None,
+        None,
+        None,
+        None,
+        directory_history_pages,
+    )
+}
+
+/// Build the axum app with both paged-history stores explicitly configured.
+/// File and directory session identifiers are type-bound and cannot cross-use;
+/// each store has its own capacity, TTLs and budgets. `None` on either side
+/// keeps that route disabled with its typed unavailable error. The same
+/// loopback-only listener requirement as `serve()` applies to embedders.
+pub fn router_with_workers_and_paged_histories(
+    pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    history_repo_root: Option<PathBuf>,
+    file_history_pages: Option<FileHistoryPagesOptions>,
+    directory_history_pages: Option<DirectoryHistoryPagesOptions>,
+) -> Router {
+    router_with_workers_settings(
+        pool,
+        static_dir,
+        workers,
+        cors_origins,
+        history_repo_root,
+        None,
+        None,
+        None,
+        file_history_pages,
+        directory_history_pages,
     )
 }
 
@@ -928,6 +1006,7 @@ pub fn router_with_workers_and_limits(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -948,6 +1027,7 @@ pub fn router_with_workers_and_ast_budget(
         None,
         None,
         Some(ast_planner_budget),
+        None,
         None,
         None,
     )
@@ -994,10 +1074,13 @@ fn router_with_workers_settings(
     ast_planner_budget: Option<AstPlannerBudget>,
     old_diff_pool: Option<Arc<SearcherPool>>,
     file_history_pages: Option<FileHistoryPagesOptions>,
+    directory_history_pages: Option<DirectoryHistoryPagesOptions>,
 ) -> Router {
     let workers = effective_workers(workers, pool.workers());
     let file_diff_pair = old_diff_pool.map(|old| file_diff_pair_from_pools(&pool, old));
     let file_history_pages = file_history_pages.map(file_history_pages::FileHistoryPageStore::new);
+    let directory_history_pages =
+        directory_history_pages.map(directory_history_pages::DirectoryHistoryPageStore::new);
     let valid_origins: Vec<axum::http::HeaderValue> = cors_origins
         .iter()
         .filter_map(|o| {
@@ -1021,6 +1104,7 @@ fn router_with_workers_settings(
         ast_planner_budget,
         file_diff_pair,
         file_history_pages,
+        directory_history_pages,
     );
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
@@ -1035,6 +1119,11 @@ fn router_with_workers_settings(
             FILE_HISTORY_PAGES_ENDPOINT,
             get(file_history_pages::v1_file_history_pages)
                 .head(file_history_pages::file_history_pages_head_not_allowed),
+        )
+        .route(
+            DIRECTORY_HISTORY_PAGES_ENDPOINT,
+            get(directory_history_pages::v1_directory_history_pages)
+                .head(directory_history_pages::directory_history_pages_head_not_allowed),
         )
         .route("/api/v1/file/blame", get(v1_file_blame))
         .route("/api/v1/file/diff", get(v1_file_diff))
@@ -1091,9 +1180,6 @@ fn router_with_workers_settings(
 
 /// Open the index and serve until the process is stopped.
 pub fn serve(opts: &ServerOptions) -> Result<()> {
-    // Clamp before the pool opens any connection: a huge worker setting must
-    // not create thousands of SQLite connections at startup.
-    let workers = opts.workers.clamp(1, MAX_WORKERS);
     let addr: SocketAddr = format!("{}:{}", opts.bind, opts.port)
         .parse()
         .map_err(|e| anyhow::anyhow!("bad bind address: {e}"))?;
@@ -1102,6 +1188,14 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
             "--file-history-pages enables the loopback-only paged history endpoint and requires a loopback --bind address; got {addr}"
         );
     }
+    if opts.directory_history_pages && !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "--directory-history-pages enables the loopback-only paged directory history endpoint and requires a loopback --bind address; got {addr}"
+        );
+    }
+    // Clamp before the pool opens any connection: a huge worker setting must
+    // not create thousands of SQLite connections at startup.
+    let workers = opts.workers.clamp(1, MAX_WORKERS);
     let diff_enabled = opts.file_diff_old_snapshot.is_some();
     // When the fixed diff pair is enabled, both serving (new) and old retained
     // snapshots must hold reader leases for their actual loaded generations
@@ -1155,6 +1249,8 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
         old_diff_pool,
         opts.file_history_pages
             .then(FileHistoryPagesOptions::default),
+        opts.directory_history_pages
+            .then(DirectoryHistoryPagesOptions::default),
     );
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
@@ -5618,6 +5714,11 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
         .as_ref()
         .map(|store| store.limits())
         .unwrap_or_default();
+    let directory_page_limits = st
+        .directory_history_pages
+        .as_ref()
+        .map(|store| store.limits())
+        .unwrap_or_default();
     let mut caps = json!({
         "api_version": "v1",
         "snapshot_id": st.pool.snapshot_id(),
@@ -5637,6 +5738,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/file/history",
             "/api/v1/directory/history",
             FILE_HISTORY_PAGES_ENDPOINT,
+            DIRECTORY_HISTORY_PAGES_ENDPOINT,
             "/api/v1/file/blame",
             "/api/v1/file/diff",
             "/api/v1/file/symbols",
@@ -5681,6 +5783,13 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "history_pages_max_lifetime_ms": page_limits.max_lifetime_ms,
             "history_pages_commit_scan_limit": page_limits.max_commits_scanned,
             "history_pages_output_bytes_limit": page_limits.max_output_bytes,
+            "directory_history_pages_page_size_default": directory_page_limits.page_size_default,
+            "directory_history_pages_page_size_max": directory_page_limits.page_size_max,
+            "directory_history_pages_max_active_sessions": directory_page_limits.max_active_sessions,
+            "directory_history_pages_idle_timeout_ms": directory_page_limits.idle_timeout_ms,
+            "directory_history_pages_max_lifetime_ms": directory_page_limits.max_lifetime_ms,
+            "directory_history_pages_commit_scan_limit": directory_page_limits.max_commits_scanned,
+            "directory_history_pages_output_bytes_limit": directory_page_limits.max_output_bytes,
             "blame_max_lines": DEFAULT_BLAME_MAX_LINES,
             "blame_max_output_bytes": DEFAULT_BLAME_MAX_OUTPUT_BYTES,
             "blame_timeout_ms": DEFAULT_BLAME_TIMEOUT_MS,
@@ -5721,6 +5830,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "file_history": true,
             "directory_history": true,
             "file_history_pages": st.file_history_pages.is_some(),
+            "directory_history_pages": st.directory_history_pages.is_some(),
             "file_blame": true,
             "file_diff": st.file_diff_pair.is_some(),
             "tree_direct_children_pagination": true,
@@ -6390,6 +6500,41 @@ impl ApiError {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
             code: "file_history_pages_capacity_reached",
+            message,
+        }
+    }
+    fn directory_history_pages_unavailable(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "directory_history_pages_unavailable",
+            message,
+        }
+    }
+    fn directory_history_page_unavailable(message: String) -> Self {
+        Self {
+            status: StatusCode::GONE,
+            code: "directory_history_page_unavailable",
+            message,
+        }
+    }
+    fn directory_history_page_mismatch(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "directory_history_page_mismatch",
+            message,
+        }
+    }
+    fn directory_history_page_conflict(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "directory_history_page_conflict",
+            message,
+        }
+    }
+    fn directory_history_pages_capacity_reached(message: String) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "directory_history_pages_capacity_reached",
             message,
         }
     }
@@ -8088,6 +8233,7 @@ mod tests {
             Some(Duration::from_secs(5)),
             false,
             static_dir,
+            None,
             None,
             None,
             None,

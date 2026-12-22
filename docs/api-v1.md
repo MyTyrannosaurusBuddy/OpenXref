@@ -263,6 +263,19 @@ basename 前缀查询 #90 的 `/api/v1/files/basename-prefix` 也列入 `endpoin
 `directory_history_output_bytes_max=1048576`（与单文件 `history_*` 限额分开，
 请求不能超过硬上限）；既有 `file_history`/`file_history_pages`、`history_*`
 及其它 capability 字段保持不变。详见 §4.6。
+固定快照单目录历史分页 #96 的 `/api/v1/directory/history/pages` 也列入
+`endpoints`，`features.directory_history_pages` 如实反映本进程是否经
+`--directory-history-pages` 显式启用（默认 `false`，路由返回
+`409 directory_history_pages_unavailable`）；`limits` 增加
+`directory_history_pages_page_size_default=20`、
+`directory_history_pages_page_size_max=100`、
+`directory_history_pages_max_active_sessions=32`、
+`directory_history_pages_idle_timeout_ms=300000`、
+`directory_history_pages_max_lifetime_ms=1800000`、
+`directory_history_pages_commit_scan_limit=256`、
+`directory_history_pages_output_bytes_limit=262144`（与 #84 文件分页的独立
+session store/容量/TTL/预算分开，程序化构造可注入等效测试上限，
+capabilities 报告生效值）。详见 §4.7。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
 `filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
@@ -544,6 +557,9 @@ UI、rename follow、跨项目历史、自动 fetch 或历史索引，也不提�
 `GET /api/v1/file/blame`（§4.3，桥接 `docs/git-blame.md` 库接口）。#84 的
 分页历史是独立新入口 `GET /api/v1/file/history/pages`（§4.5，桥接 #83
 `FileHistorySession`）；本 §4.2 的路径、参数、响应与行为保持不变。
+
+#96 的目录分页历史是独立新入口 `GET /api/v1/directory/history/pages`（§4.7，
+桥接 #95 `DirectoryHistorySession`）；本 §4.2 的路径、参数、响应与行为保持不变。
 
 请求：**必填显式** `snapshot_id`、`path`（规范化 repo 相对路径：非空、`/`
 分隔、无绝对路径/`..`/`.`/空段/反斜杠/控制字符、长度 <=4096 字节），可选
@@ -1053,7 +1069,9 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
 - 续页时服务端校验 token 语法、session 存在、loaded snapshot 与 session 绑定
   snapshot 相同、MAC 与 session 绑定的 snapshot/path/position 一致、位置序号
   等于当前待消费位置；任一绑定不匹配/被篡改返回 `409 file_history_page_mismatch`，
-  不重开会话、不消费页、不回落到其它 pin/path。
+  不重开会话、不消费页、不回落到其它 pin/path。把目录分页 token（`dhp1:`）
+  用于本路由也显式返回 `409 file_history_page_mismatch`（不消费页；合法
+  `fhp1:` token 的既有行为不变），详见 §4.7。
 - **会话级单次消费与并发**：每会话有一把进程内互斥锁（只在该会话的
   `next_page` Git 工作期间持有；全局 session map 锁只在查找/插入/删除/清理
   短临界区持有，Git 工作不占全局锁），且每个 token 仅对应一个页位置。
@@ -1365,6 +1383,256 @@ TCP partial（含预算+shallow 原因并存）、缺目标 tree 409 `history_ob
 `cargo test -p xref-server --test directory_history -- --nocapture`、
 `cargo test -p xref-server --lib directory_history_error_mapping -- --nocapture`、
 `cargo test -p xref-cli --test directory_history_serve -- --nocapture`。
+
+## 4.7 `GET /api/v1/directory/history/pages`
+
+固定快照单目录 first-parent 历史的循环分页只读 HTTP 入口（#96），是 #95
+`xref-index::history::{open_directory_history_session_for_snapshot,
+DirectoryHistorySession}` 的薄 HTTP/会话适配层；不重做 Git 扫描/树比较/预算/
+顺序语义，不改 §4.6 `/api/v1/directory/history`、§4.5
+`/api/v1/file/history/pages`、§4.2 `/api/v1/file/history` 或其它 API；不做
+Web、MCP、跨项目、客户端选择 repo/commit、旧版本跳转或 rename 跟随，不提供
+持久化游标/URL/磁盘格式。
+
+**启用与访问边界（仅 loopback）**：
+
+- 默认禁用（`ServerOptions.directory_history_pages=false`，CLI 不传
+  `--directory-history-pages`）：路由保持注册但返回
+  `409 directory_history_pages_unavailable`，
+  `capabilities.features.directory_history_pages=false`。
+- CLI 仅通过显式 `xref serve --directory-history-pages` 启用，且 `serve()` 在
+  打开索引 pool/router 之前校验 `--bind` 必须解析为 loopback IP
+  （`IpAddr::is_loopback()`）；启用时绑定非 loopback 地址直接启动失败，不扩大
+  既有访问边界。程序化嵌入可用
+  `router_with_workers_and_directory_history_pages(..., Some(DirectoryHistoryPagesOptions))`
+  显式构造等效 opt-in，或用
+  `router_with_workers_and_paged_histories(..., file_history_pages,
+  directory_history_pages)` 同时配置两条分页路由；调用方负责同样约束监听地址。
+- 目录分页会话 store 与 #84 文件分页独立：容量、TTL、预算、随机密钥与 token
+  前缀都分开，互不占名额、不能互用 token。
+- `capabilities.limits` 如实报告生效的页大小/容量/TTL/session 预算值（默认：
+  `directory_history_pages_page_size_default=20`、
+  `directory_history_pages_page_size_max=100`、
+  `directory_history_pages_max_active_sessions=32`、
+  `directory_history_pages_idle_timeout_ms=300000`、
+  `directory_history_pages_max_lifetime_ms=1800000`、
+  `directory_history_pages_commit_scan_limit=256`、
+  `directory_history_pages_output_bytes_limit=262144`）。这些是**服务端固定/
+  构造选项**，HTTP 请求无法修改或扩大。
+
+**两种请求形态与严格 query 白名单**：
+
+1. **首次请求（无 `page_token`）**：必填 `snapshot_id`、`path`，可选
+   `page_size`。`path` 为规范 repo 相对 literal 目录路径（非空、非根、
+   `/` 分隔、无 `/` 开头结尾或空段/`.`/`..`/反斜杠/控制字符；中文/空格/字面
+   `%` 由客户端 `encodeURIComponent` 编码一次）。`page_size` 必须是严格十进制
+   整数且 `1..=100`（默认 20），`0`/超上限/非数字/`+1`/小数均
+   `400 bad_request`，不静默 clamp。仅接受这三个参数；**不接受**
+   `max_commits_scanned`/`max_output_bytes`（分页会话必须使用服务端固定
+   #95 默认预算），`limit`/`repo`/`root`/`commit`/`revision`/`cursor` 等未知/
+   预算参数（含 percent-encoded key）一律 `400 bad_request`。缺/空
+   `snapshot_id` 或 `path` 为 `400 bad_request`；`snapshot_id` 不匹配当前
+   loaded snapshot（含旧 pin）为 `409 snapshot_mismatch`；非法路径为
+   `400 bad_request`，在 recorded commit 缺失或不是 tree 为 `404 not_found`。
+2. **续页请求**：query 只允许 `page_token` 一个不透明标识，必填非空。与
+   `snapshot_id`/`path`/`page_size` 组合、其它未知参数、重复 key 均
+   `400 bad_request`；token 语法/格式非法或空为 `400 invalid_page_token`。
+   续页不可更改 page_size 或预算，也不重新打开会话或回落到当前 pin/默认路径。
+
+所有请求的 **key 与 value 都严格做一次 percent-decode + UTF-8 校验**（沿用
+#78/#81/#93 的 `percent_decode_query_component`）：畸形 `%`、非法 UTF-8、
+重复 decoded key（含编码变体）一律 `400 bad_request`；校验只判定，不写回字段，
+不二次解码。空 query、重复参数、未知参数不会像 §4.2 那样被忽略。
+
+**HTTP 方法语义**：本路由只接受 `GET`；`HEAD` 被显式拒绝为
+`405 Method Not Allowed` + `Allow: GET`，且**零副作用**——不会落到 axum 默认
+HEAD→GET 自动回退去执行有状态 handler，也不打开会话、不预留容量名额、不推进
+`next_seq`、不消费 token、不运行任何 Git 命令。首次与续页位置的 HEAD 都返回
+同一 405 + `Allow: GET`，随后对同一位置 GET 仍成功且分页拼接不变。
+
+**固定 pin、预算与只读**：
+
+- 首次请求在已加载 generation 的 immutable manifest `source_revision`
+  （clean/git/完整 commit）与规范 literal 目录路径上打开 #95
+  `DirectoryHistorySession`；会话由 open 一次性绑定 canonical 绝对授权 repo
+  根、固定 commit、path、tree cache 和预算。root 仍沿用 §4.6/#70 的固定授权
+  root/loaded manifest root 规则，HTTP 无 `root`/`repo`/`commit` 参数；请求不会
+  读 live HEAD、CURRENT 或工作树内容，发布新 generation、移动 CURRENT、推进
+  HEAD 或弄脏工作树后，已加载 server 与已建立会话仍只返回原 pin 的结果。
+- 会话累计预算固定为 #95 默认
+  `DirectoryHistorySessionOptions { max_commits_scanned: 256, max_output_bytes:
+  262144 }`（不在 query 暴露，不能扩大）；服务端可将生效上限配置为更严格值并
+  反映在 capabilities（默认值即为生产值）。会话 page_size 在首次请求确定后
+  全程固定；小页不能绕过或重置累计 scan/output 预算。
+- 响应 `200` **原样透出** #95 语义，不压平/改名/重排：`snapshot_id`、
+  `recorded_commit`、`path`、`page_size`、`max_commits_scanned`、
+  `max_output_bytes`、`entries[]`（字段与 §4.2 `FileHistoryEntry` 相同，不含
+  diff/内部 file_id/work 计数）、`commits_scanned`、`output_bytes`、`has_next`、
+  `range_exhausted`、`complete`、`truncated`、`shallow`、
+  `renames_followed=false`、`rename_boundary_note`、`incomplete_reasons[]`
+  （顺序固定 `commit_scan_limit_reached`/`output_byte_limit_reached`/
+  `shallow_repository`，可并存）以及 `next_page_token`（`has_next=true` 时为下一
+  位置的不透明 token 字符串；终态为 `null`）。
+- `commits_scanned`/`output_bytes` 是 #95 的**会话累计 consumed** 语义：成功
+  页上等于已交付累计值；输出上限页中已拒绝的 entry 不计 output_bytes，但扫描
+  计数保留；`has_next=false` 不代表完整（`complete` 仍取决于
+  `range_exhausted` 且 `incomplete_reasons` 为空）。scan cap、1 字节输出上限
+  等 partial 均返回 `200` + `complete=false` + 原因，绝不是空成功；shallow
+  页面 `truncated=false` 但 `complete=false`。稀疏窗口可出现 `has_next=true`
+  但本页 `entries=[]` 的续页。会话结束时（`has_next=false`，无论完整/shallow/
+  scan/output cap）返回 `next_page_token: null` 并立即清理服务端会话。
+
+**不透明标识与会话语义**：
+
+- `next_page_token` 格式为 `dhp1:{session_id}:{seq}:{mac}`：进程内随机 128-bit
+  session id + 位置序号 + 以进程随机 256-bit 密钥计算的 blake3 keyed MAC；
+  MAC 域分离并绑定**类型（目录分页）+ session id + 位置序号 + `snapshot_id` +
+  `path`**。文件分页使用独立 `fhp1:` 前缀和独立 MAC 域/密钥。客户端不可猜测、
+  不可伪造、不可构造跨 pin/跨路径访问；服务端仅在内存保存会话（无持久化、
+  无磁盘/URL cursor、不写索引）；token 不含本地 repo root/凭据，也不序列化
+  `DirectoryHistorySession`。
+- **跨类型拒绝**：把文件分页 token（`fhp1:`）用于本目录路由返回
+  `409 directory_history_page_mismatch`；把目录分页 token（`dhp1:`）用于文件
+  路由返回 `409 file_history_page_mismatch`；均不消费页、不改变 token 所属
+  会话。#84 对合法 `fhp1:` token 的既有行为不变，仅新增该跨类型显式拒绝。
+- 续页时服务端校验 token 语法、session 存在、loaded snapshot 与 session 绑定
+  snapshot 相同、MAC 与 session 绑定的类型/snapshot/path/position 一致、位置
+  序号等于当前待消费位置；任一绑定不匹配/被篡改返回
+  `409 directory_history_page_mismatch`（`seq` 超出当前待消费位置同样
+  mismatch），不重开会话、不消费页、不回落到其它 pin/path。
+- **会话级单次消费与并发**：每会话有一把进程内互斥锁，只在该会话的
+  `next_page` Git 工作期间持有；全局 session map 锁只在查找/插入/删除/清理
+  短临界区持有，Git 工作不占全局锁。每个 token 仅对应一个页位置；同位置重复/
+  并发请求**至多一个**成功返回该页（`200` + 新 `next_page_token`），其它同位置
+  请求不会消费下一页，明确拒绝为 `409 directory_history_page_conflict`。若获胜
+  请求消费的是终态页（已清理会话）或过期/被清理，则旧 token 返回
+  `410 directory_history_page_unavailable`。所有请求仍经既有 `run()` admission
+  + `spawn_blocking`。
+- **结束/失败/过期/重启清理**：终态页、#95 页中 Git/对象失败（如缺 tree/对象）
+  都会立即从 map 删除会话；失败请求将 #95 typed `DirectoryHistoryError` 映射为
+  对应 HTTP 错误（如 `409 history_object_missing`），**不返回空成功页或
+  `complete=true`**；之后重放该 token 返回 `410 directory_history_page_unavailable`
+  （即使缺对象已恢复，旧会话也不复用；需重新发起首次请求创建新会话）。服务
+  重启后所有旧 token 因随机 session map/密钥失效，统一返回
+  `410 directory_history_page_unavailable`（明确 typed 不可用，不回落/不重开）。
+
+**容量、空闲过期与最长存活**：
+
+- 活跃会话数上限默认 32（含进行中的首次请求预留名额；初始并发也不会超限）。
+  满容量时新的首次请求立即返回确定性的
+  `429 directory_history_pages_capacity_reached`（`retryable=false`，不执行 Git、
+  不返回随机失败/部分页）；已有会话续页与完成/过期/失败释放名额后恢复。
+- 每会话有 `idle_timeout_ms`（默认 300000ms，上次成功返回页后计时）与
+  `max_lifetime_ms`（默认 1800000ms，自创建起绝对上限，续页不延长）。每个
+  请求进入 store 时惰性清理满足 `now - last_used >= idle` 或
+  `now - created >= max_lifetime` 的会话；过期 token 返回
+  `410 directory_history_page_unavailable` 并释放容量。时钟/短 TTL/容量可通过
+  `DirectoryHistoryPagesOptions` 注入（测试用假时钟确定性推进，无 sleep 竞态）。
+
+**错误映射**（按变体分流，不统一 400；均不返回 200 空或伪造结果）：
+
+- `400 bad_request`：缺/空必填参数、非法 `page_size`、未知/重复/预算/root/
+  commit/revision 参数、畸形 percent/UTF-8、续页附带额外参数、非法 `path`
+  （`DirectoryHistoryError::History(InvalidPath/InvalidLimit)` 等）。
+- `400 invalid_page_token`：续页 token 语法/格式非法或空。
+- `404 not_found`：`DirectoryUnavailable`（目录在 recorded commit 缺失或不是
+  tree，锚点 open 即拒绝）。
+- `409 snapshot_mismatch`：首次 `snapshot_id` 不匹配 loaded snapshot（旧/错
+  pin；不打开别的代、不回落 CURRENT）。
+- `409 directory_history_pages_unavailable`：本进程未显式启用该路由。
+- `409 directory_history_page_mismatch`：token 绑定类型/snapshot/path/position
+  被篡改或不匹配，或跨类型 token 被用于本路由（不重开/不回落/不消费页）。
+- `409 directory_history_page_conflict`：同位置 token 已被消费/并发重复请求
+  失败（不消费后续页；终态已清理则可能为 410）。
+- `410 directory_history_page_unavailable`：token 未知、已过期、已过最长存活、
+  已终态/失败清理、被容量清理或服务重启后不可用。
+- `429 directory_history_pages_capacity_reached`：活跃会话达到上限（确定性拒绝）。
+- 既有映射：`409 snapshot_revision_unavailable`（dirty/unknown/legacy/非 Git
+  快照或 recorded commit 非法）、`409 history_repository_unavailable`（未配置
+  root 或非 Git/非单一 top-level）、`409 history_repository_unsupported`
+  （partial/promisor 等）、`409 history_object_missing`（缺 commit/祖先 tree/
+  目标 tree/object，含分页中途 parent tree 缺失）、
+  `500 history_git_unsupported`（Git <2.45 或版本不可解析）、`500 internal`
+  （内层不变量/MalformedCommit/Git 命令失败/会话锁异常）。
+- 错误响应沿用共享 `{error,code,retryable}` envelope（`retryable` 仅 503
+  `busy` 为 true）；`docs/api/schemas/error.schema.json` enum 已加入上述新
+  code。审计覆盖：不新增/改变 #93 one-shot、#84 合法 token 续页响应与工具协议。
+
+**测试**：
+
+- `crates/xref-server/tests/directory_history_pages.rs` 9 项真实临时 Git +
+  HTTP router/TCP 用例：
+  1. `directory_history_pages_disabled_opt_in_capabilities_and_strict_query_encoding`
+     （默认禁用 409、capabilities feature/endpoint/limits、既有 #93 one-shot
+     与 #84 默认禁用回归、首次/续页严格白名单与编码/重复/未知/预算/root/
+     commit/revision 拒绝、错 pin/path、literal `%`/中文/空格路径、token
+     篡改/未知/空/重复消费/终态清理与稀疏空终页）；
+  2. `directory_history_pages_match_library_oracle_for_single_and_multi_pages_and_original_pin`
+     （page_size 1/2/3/20/100 每页逐字段与 #95 固定 SHA library page 对拍、页
+     拼接 entries 等于一次性 oracle、首屏后发布新 generation/移动 CURRENT/推进
+     HEAD/改脏工作树仍只读原 pin、repo 不被读取修改）；
+  3. `directory_history_pages_scan_and_output_budgets_are_cumulative_and_terminal`
+     （scan cap 分页：页1正常、页2 bounded 末尾显式 partial/无 token/清理；
+     output cap 1 字节空 partial 非 complete；scan+output 组合原因顺序并存；
+     均与 #95 library 对拍）；
+  4. `directory_history_pages_shallow_missing_tree_and_missing_parent_are_explicit_and_cleaned`
+     （真实 `.git/shallow` 每页 shallow partial 且非 truncated/非 complete、
+     终态空页；open 缺目标 tree typed 409 且释放 max_active=1 预留名额；
+     分页中缺 parent tree → 409 history_object_missing、会话清理、对象恢复后
+     重放仍 410，新请求恢复完整）；
+  5. `directory_history_pages_expiry_capacity_and_terminal_cleanup_use_injected_clock`
+     （假时钟验证 max_active=2 满容量重复 429、同位置旧 token 409、idle 到期
+     410 释放容量、max lifetime 到期 410（含 idle 未到场景）、终态清理释放
+     max_active=1 名额）；
+  6. `directory_history_pages_concurrent_duplicate_token_yields_one_page_and_one_conflict`
+     （同 token 并发续页恰一个 200 + 一个 409 conflict；获胜新 token 继续取完
+     余页，拼接 entries 无重无漏等于固定 SHA oracle）；
+  7. `directory_history_pages_head_is_405_allow_get_without_side_effects_over_real_tcp`
+     （真实 loopback TCP + max_active_sessions=1：首次 HEAD 405 + `Allow: GET`
+     且零 body，随后 GET 仍 200（若 HEAD 执过 GET handler 会 429）；容量被
+     占用时 HEAD 首次仍 405 而非 429；续页位置 HEAD 405 + Allow GET 后同 token
+     GET 仍返回第 2 页，继续到终态拼接 entries 等于固定 SHA oracle）；
+  8. `directory_history_pages_cross_type_tokens_are_rejected_both_ways_without_consuming`
+     （同时启用 #84/#96：文件 token 用于目录路由 409
+     directory_history_page_mismatch 且原文件 token 仍可用、目录 token 用于
+     文件路由 409 file_history_page_mismatch 且原目录 token 仍可用）；
+  9. `directory_history_pages_dirty_partial_and_non_git_map_to_distinct_errors`
+     （dirty 快照 409 snapshot_revision_unavailable、partial marker 409
+     history_repository_unsupported、非 Git root 409 history_repository_unavailable；
+     HEAD 405 与非法 page_size 400 先于历史工作）。
+  复现：`cargo test -p xref-server --test directory_history_pages -- --nocapture`。
+- `crates/xref-cli/tests/directory_history_pages_serve.rs` 4 项真实 TCP `xref serve`
+  进程用例：
+  1. `cli_serve_directory_history_pages_requires_loopback_and_explicit_opt_in`
+     （`--directory-history-pages --bind 0.0.0.0` 启动失败含 loopback 原因；
+     默认禁用 route 409 + capabilities false + #93 one-shot 200 + #84 默认 409；
+     显式启用 loopback 后 capabilities true/limits、literal `%`+中文+空格路径
+     page_size=100 逐字段对拍 #95 complete）；
+  2. `cli_serve_directory_history_pages_head_is_405_allow_get_without_consuming_page`
+     （真实 TCP `xref serve`：首次 HEAD 405 + Allow GET 后 GET 首屏仍正常；对
+     活跃续页位置 HEAD 405 + Allow GET 后，原 token GET 仍返回第 2 页，后续到
+     终态逐页对拍 #95 固定 SHA library page 且拼接 entries 等于 oracle）；
+  3. `cli_serve_directory_history_pages_real_tcp_matches_oracle_trace_current_move_and_restart`
+     （真实 serve + 真实 Git：HEAD/非法参数/错 pin 前 `GIT_TRACE` 无历史 Git
+     工作；保留 `--snapshot B` 下 page_size=1 逐字段对拍 #95，首屏后发布新
+     generation/移动 CURRENT/推进 HEAD/改脏工作树仍只读 B；多页 page_size=2
+     对拍；`GIT_TRACE` 证明整会话仅一次 `rev-list --first-parent --max-count=257`、
+     每 commit ls-tree ≤1、仅命中读 `cat-file commit`、无 fetch/HEAD/
+     diff-tree/diff/blame/blob/checkout/status；#93 one-shot 旧 pin 200、错 pin
+     409；停止并重启 server 后旧活跃 token 410、新 pin 会话逐字段对拍 #95；
+     repo/worktree 字节不变）；
+  4. `cli_serve_directory_history_pages_shallow_missing_tree_and_cross_type_tokens_real_tcp`
+     （同时 `--file-history-pages --directory-history-pages` 真实 TCP 双向跨类型
+     token 409 且原 token 仍可用；真实 shallow 仓库逐页对拍 #95 且每页显式
+     shallow partial/非 complete；真实 TCP 分页中删 parent tree → 409
+     history_object_missing 无空成功、恢复并重放 token 仍 410、新请求完整）。
+  复现：`cargo test -p xref-cli --test directory_history_pages_serve -- --nocapture`。
+- 既有回归：`cargo test -p xref-index --test git_directory_history_paged` /
+  `git_directory_history_paged_trace`（#95 库语义不变）、
+  `cargo test -p xref-server --test directory_history -- --nocapture`（#93）、
+  `cargo test -p xref-server --test file_history_pages -- --nocapture`（#84）、
+  `cargo test -p xref-cli --test directory_history_serve -- --nocapture`（#93）、
+  `cargo test -p xref-cli --test file_history_pages_serve -- --nocapture`（#84）。
 
 ## 5. `GET /api/v1/xref/spans`
 

@@ -315,6 +315,12 @@ fn parse_page_token(raw: &str) -> Result<ParsedPageToken, ApiError> {
     let invalid = || ApiError::invalid_page_token("invalid page_token".to_string());
     let mut parts = raw.split(':');
     let prefix = parts.next().ok_or_else(invalid)?;
+    if prefix == "dhp1" {
+        return Err(ApiError::file_history_page_mismatch(
+            "page_token belongs to /api/v1/directory/history/pages and cannot be used for file history pages"
+                .to_string(),
+        ));
+    }
     let sid = parts.next().ok_or_else(invalid)?;
     let seq_raw = parts.next().ok_or_else(invalid)?;
     let mac = parts.next().ok_or_else(invalid)?;
