@@ -2295,9 +2295,12 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
 匹配/分页/其它搜索模式补全/通用组件。
 - **触发门禁**：同时满足 `features.file_basename_prefix_top_k === true`、
   搜索框聚焦、已固定可用 `snapshot_id`（非空且无 pinned/snapshot error）、
-  当前模式 `basename-prefix`、前缀有效（非空、不含 `/`/`\`/NUL、UTF-8 字节
-  ≤4096，沿用 #90 判据）才排程。非法前缀、未完成 IME、capability 关闭或无效
-  pin 零请求；deep link/Back 不自动触发建议。
+  **视图固定 pin 与已加载 pin 一致**（无显式 pin 的正常浏览等效于已加载
+  pin；history 恢复的不可用旧固定 pin 视图零建议请求且绝不用已加载 pin 顶替，
+  Forward 回有效视图后恢复）、当前模式 `basename-prefix`、前缀有效（非空、
+  不含 `/`/`\`/NUL、UTF-8 字节 ≤4096，沿用 #90 判据）才排程。非法前缀、
+  未完成 IME、capability 关闭或无效 pin 零请求；deep link/Back 不自动触发
+  建议。
 - **请求与防抖**：约 250ms debounce；同一停顿最多一次请求（连打只保留最后
   一个 timer）；请求严格为 `snapshot_id` + `prefix` + `limit=8`（无
   basename/path/offset/cursor/预算）；`prefix` 原文不 trim、不转大小写、不做
@@ -2305,7 +2308,9 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
 - **IME**：`compositionstart` 取消待发 timer、清空建议并递增独立
   `basenamePrefixSuggestionSeq` 使在途响应失效；组词期间零请求；
   `compositionend` 与随后的 `input` 合并为一次以确认原文+当前固定 pin 的请求；
-  keydown `isComposing` 或 `keyCode=229` 的 Enter/方向键不提交、不选择建议。
+  keydown 短路同时读取前端维护的 `searchImeComposing`、事件 `isComposing` 与
+  `keyCode=229`，组词状态下 Enter/方向键（即使合成事件 `isComposing=false`、
+  `keyCode=13/40` 且尚无 compositionend）不提交、不移动结果焦点、不选择建议。
 - **撤回与竞态**：输入、焦点离开（焦点移到建议内除外）、模式、快照/文件/
   搜索/导航/Back/失败状态变化均撤回旧建议；沿用独立 request seq + 捕获
   prefix/pin 检查丢弃慢响应；`snapshot_mismatch`（409 或响应错 pin）只在建议
@@ -2323,19 +2328,22 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
   点击建议才用**该建议响应中的固定 `snapshot_id`** 调用既有 `openFile`；
   Esc 关闭建议且不提交（保留输入/焦点，不触发显式搜索）；Tab 不被拦截，默认
   焦点移动并撤回建议。
-- **测试**：`web/tests/xref-nav.spec.ts` 新增 9 项 hermetic（fake clock + 网络
+- **测试**：`web/tests/xref-nav.spec.ts` 新增 11 项 hermetic（fake clock + 网络
   gate 覆盖连打只发一次、limit=8/字面一次编码/完整路径顺序/无副作用/Esc；
   capability 关闭零请求；空/`/`/`\`/NUL/>4096 字节非法前缀与 unavailable pin
   零请求 + 4096 边界；IME pending 取消/在途失效/组词键/keyCode229/确认后一次；
-  方向键/Enter 选建议用响应 pin/普通 Enter 显式 #91/Tab/Esc/点击；空/409/
-  响应错 pin/500 无 side effects/fallback/retry；慢响应与输入/模式/文件撤回；
-  建议不使在途显式搜索失效；deep link/非建议 Enter/Back 无自动建议）；
+  history 恢复不可用旧固定 pin 后输入零请求且不出现 snapshot_id=B、Forward
+  回有效视图恢复；`searchImeComposing` 活跃时 `isComposing=false`/keyCode13
+  Enter 与 ArrowDown 不提交/不写 URL/不移动结果焦点、compositionend 后建议与
+  显式提交恢复；方向键/Enter 选建议用响应 pin/普通 Enter 显式 #91/Tab/Esc/点击；
+  空/409/响应错 pin/500 无 side effects/fallback/retry；慢响应与输入/模式/文件
+  撤回；建议不使在途显式搜索失效；deep link/非建议 Enter/Back 无自动建议）；
   `web/tests/file-basename-prefix-suggestions-real.e2e.ts` 新增 2 项真实 Git +
   实际 TCP `xref serve` + Chromium（A/B 双固定代同代 #90 `limit=8` 完整路径与
   顺序对拍、重名、中文/空格/字面 `%`、键盘与点击使用响应 pin、普通 Enter 显式
   #91 无 limit、deep link；B 代 rename/new pin 隔离与 unavailable pin 零请求）。
   既有 #91 的 8 项 hermetic + 6 项 real e2e 保持通过；`npm run test:ui`
-  **163 passed**，`npm run test:build-base` 通过，新 real e2e 2 项与 #91 real
+  **165 passed**，`npm run test:build-base` 通过，新 real e2e 2 项与 #91 real
   e2e 6 项通过。复现：`cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-suggestions-real.e2e.ts`。
 

@@ -10564,3 +10564,193 @@ test('filename prefix suggestions preserve deep links, non-suggestion Enter and 
   await page.clock.runFor(1000)
   expect(req.suggestions).toHaveLength(1)
 })
+
+test('filename prefix suggestions stay disabled on a history-restored unavailable pinned snapshot and resume after forward', async ({
+  page,
+}) => {
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      return {
+        json: basenamePrefixResponse(
+          snapshot,
+          prefix,
+          [`p/${prefix}.c`],
+          false,
+          limit,
+        ),
+      }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+
+  // History entry 1 is a pinned old-generation URL that is unavailable on the
+  // loaded (current) server. Entry 2 is normal unpinned loaded-root browsing.
+  await page.goto(
+    `./?q=old&mode=basename-prefix&snapshot_id=${OLD_SNAPSHOT}`,
+  )
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await page.goto('./')
+  await expect(page.locator('#stats')).toContainText('2 files')
+  await page.selectOption('#search-mode', 'basename-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  const beforeBack = req.all.length
+
+  // Back restores the unavailable old pinned view while the loaded snapshot
+  // is still SNAPSHOT; typing a valid prefix must send zero suggestion
+  // requests and must never substitute snapshot_id=SNAPSHOT.
+  await page.goBack()
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    `Pinned snapshot ${OLD_SNAPSHOT} is unavailable`,
+  )
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(
+    OLD_SNAPSHOT,
+  )
+  await input.focus()
+  await input.fill('only')
+  await page.waitForTimeout(500)
+  expect(req.all).toHaveLength(beforeBack)
+  expect(
+    req.suggestions.filter(
+      (url) => url.searchParams.get('snapshot_id') === SNAPSHOT,
+    ),
+  ).toHaveLength(0)
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+
+  // Forward returns to valid loaded-root browsing; suggestions resume with
+  // the loaded snapshot pin and do not mutate the URL.
+  await page.goForward()
+  await expect(page.locator('#stats')).toContainText('2 files')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBeNull()
+  await page.selectOption('#search-mode', 'basename-prefix')
+  await input.focus()
+  await input.fill('only')
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'p/only.c',
+  )
+  expect(req.suggestions).toHaveLength(1)
+  expect(req.suggestions[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBeNull()
+})
+
+test('filename prefix suggestions and #91 submit ignore Enter and arrows while searchImeComposing stays active', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      return {
+        json: basenamePrefixResponse(
+          snapshot,
+          prefix,
+          [limit === 8 ? `p/${prefix}.c` : `committed/${prefix}.c`],
+          false,
+          limit,
+        ),
+      }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'basename-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  const rootUrl = page.url()
+  const press = async (key: string, code: string, keyCode: number) => {
+    await input.evaluate(
+      (el, init) => {
+        const event = new KeyboardEvent('keydown', {
+          key: init.key,
+          code: init.code,
+          bubbles: true,
+          cancelable: true,
+          isComposing: false,
+        })
+        Object.defineProperty(event, 'keyCode', { value: init.keyCode })
+        Object.defineProperty(event, 'which', { value: init.keyCode })
+        el.dispatchEvent(event)
+      },
+      { key, code, keyCode },
+    )
+  }
+
+  // compositionstart -> composing input -> Enter(isComposing=false, keyCode=13)
+  // and ArrowDown without compositionend: nothing submits or writes the URL.
+  await input.dispatchEvent('compositionstart')
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = 'zhong'
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: true,
+        inputType: 'insertCompositionText',
+        data: 'zhong',
+      }),
+    )
+  })
+  await press('Enter', 'Enter', 13)
+  await press('ArrowDown', 'ArrowDown', 40)
+  await page.clock.runFor(1000)
+  expect(page.url()).toBe(rootUrl)
+  expect(req.all).toHaveLength(0)
+  await expect(input).toBeFocused()
+  await expect(page.locator('#welcome')).toBeVisible()
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+
+  // compositionend: suggestions still recover with exactly one request.
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.dispatchEvent(
+      new CompositionEvent('compositionend', { bubbles: true, data: 'zhong' }),
+    )
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertCompositionText',
+        data: 'zhong',
+      }),
+    )
+  })
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  expect(req.suggestions[0].searchParams.get('prefix')).toBe('zhong')
+  expect(req.suggestions[0].searchParams.get('limit')).toBe('8')
+  await expect(page.locator('.basename-prefix-suggestion .tx')).toHaveText(
+    'p/zhong.c',
+  )
+
+  // Normal Enter after compositionend still performs #91 explicit submit.
+  await input.press('Enter')
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+    'committed/zhong.c',
+  )
+  await expect(page.locator('#basename-prefix-suggestions')).toBeHidden()
+  expect(req.explicit).toHaveLength(1)
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  const submittedUrl = page.url()
+  expect(new URL(submittedUrl).searchParams.get('q')).toBe('zhong')
+
+  // While searchImeComposing is active (no compositionend yet), ArrowDown must
+  // not move focus into committed result rows either.
+  await input.focus()
+  await input.dispatchEvent('compositionstart')
+  await press('ArrowDown', 'ArrowDown', 40)
+  await expect(input).toBeFocused()
+  await expect(page.locator('.basename-prefix-hit').first()).not.toBeFocused()
+  expect(page.url()).toBe(submittedUrl)
+  await page.clock.runFor(500)
+  expect(req.explicit).toHaveLength(1)
+})

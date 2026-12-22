@@ -511,6 +511,8 @@ async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
 let snapshotErrorShown = false
 let normalStatsText = ''
 function showPinnedSnapshotUnavailable(pinned: string, current: string) {
+  viewPinnedSnapshotId = pinned
+  viewPinnedSnapshotUnavailable = true
   statsEl.textContent = `Pinned snapshot unavailable · server currently serves ${current}`
   currentPath = null
   clearXref()
@@ -705,6 +707,8 @@ function syncFilePermalink(state: UrlState): void {
 }
 
 function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
+  viewPinnedSnapshotId = state.snapshot ?? null
+  viewPinnedSnapshotUnavailable = false
   const params = new URLSearchParams()
   if (state.q) params.set('q', state.q)
   if (state.mode && state.mode !== 'full') params.set('mode', state.mode)
@@ -856,6 +860,12 @@ if (xrefResizerEl) {
 }
 
 let snapshotId = ''
+/** Explicit pin captured by the current view/URL, or null when the view has
+ * no pin and follows the loaded snapshot. */
+let viewPinnedSnapshotId: string | null = null
+/** True while the current view is a pinned URL whose snapshot is unavailable
+ * on this loaded server; suggestions must never substitute snapshotId. */
+let viewPinnedSnapshotUnavailable = false
 let currentPath: string | null = null
 /** Explicit file-history panel request ownership; independent of viewEpoch
  * so opening/closing the panel never invalidates in-flight file/xref/refs
@@ -1530,6 +1540,11 @@ function invalidateBasenamePrefixSuggestions() {
   clearBasenamePrefixSuggestionView()
 }
 
+function effectiveViewPinnedSnapshot(): string | null {
+  if (viewPinnedSnapshotUnavailable) return null
+  return viewPinnedSnapshotId ?? snapshotId
+}
+
 function suggestionEligible(prefix: string, pin: string): boolean {
   return (
     fileBasenamePrefixCapability &&
@@ -1538,6 +1553,7 @@ function suggestionEligible(prefix: string, pin: string): boolean {
     !searchImeComposing &&
     pin.length > 0 &&
     snapshotId === pin &&
+    effectiveViewPinnedSnapshot() === pin &&
     !snapshotErrorShown &&
     isValidBasenamePrefixSuggestion(prefix)
   )
@@ -5613,6 +5629,8 @@ async function applyUrlState(
     showPinnedSnapshotUnavailable(state.snapshot, snapshotId)
     return
   }
+  viewPinnedSnapshotId = state.snapshot ?? null
+  viewPinnedSnapshotUnavailable = false
   restoreNormalStats()
   if (state.path) {
     const line0 = state.line !== undefined ? state.line - 1 : undefined
@@ -5661,8 +5679,9 @@ searchFieldEl.addEventListener('focusout', (event) => {
 
 searchInput.addEventListener('keydown', (e) => {
   // Never intercept Enter/Escape/Arrow keys while an IME composition is active
-  // (including candidate-window keys reported as keyCode 229).
-  if (e.isComposing || e.keyCode === 229) return
+  // (including candidate-window keys reported as keyCode 229, or synthetic
+  // events that omit isComposing while compositionstart is still active).
+  if (searchImeComposing || e.isComposing || e.keyCode === 229) return
   const noModifier = !e.altKey && !e.ctrlKey && !e.metaKey
   if (!basenamePrefixSuggestionsEl.hidden) {
     if (e.key === 'Escape') {
@@ -5727,7 +5746,7 @@ resultsEl.addEventListener('focusin', (event) => {
 resultsEl.addEventListener('keydown', (event) => {
   // Result navigation is scoped to the results region, never to the editor
   // or search input, and is disabled during IME composition.
-  if (event.isComposing || event.keyCode === 229) return
+  if (searchImeComposing || event.isComposing || event.keyCode === 229) return
   if (event.altKey || event.ctrlKey || event.metaKey) return
   const target =
     event.target instanceof HTMLElement
@@ -5807,6 +5826,8 @@ async function bootstrap() {
     return
   }
   snapshotId = stats.snapshot_id
+  viewPinnedSnapshotId = initial.snapshot ?? null
+  viewPinnedSnapshotUnavailable = false
   await loadDirectoryPaginationCapability()
   let text = `${stats.indexed_files} files · ${stats.symbols} symbols · ${stats.refs} refs · ${stats.generation}`
   if (stats.coverage) {
