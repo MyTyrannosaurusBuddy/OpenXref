@@ -51,8 +51,9 @@
   区分；这是服务端主动中止本次 worker 执行，不是上游网关故障。错误码已加入
   `error.schema.json`。
 - 未知的额外 query 参数为向前兼容而忽略（`GET /api/v1/file/blame`、
-  `GET /api/v1/file/diff` 与 `GET /api/v1/files/basename` 例外：这些路由拒绝
-  任何未知/预算参数，见 §4.3、§4.4、§8.2）；改变检索/身份语义的已知 filter
+  `GET /api/v1/file/diff`、`GET /api/v1/files/basename` 与
+  `GET /api/v1/files/basename-prefix` 例外：这些路由拒绝任何未知/预算参数，
+  见 §4.3、§4.4、§8.2、§8.3）；改变检索/身份语义的已知 filter
   仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
   是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
   支持并用 `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
@@ -250,6 +251,10 @@ capabilities 报告生效值）。详见 §4.5。
 `features.file_basename_top_k=true`，`limits` 增加
 `basename_limit_default=20`、`basename_limit_max=100`（固定库默认/上限，
 请求不能扩大；路由始终只读当前已加载快照）。详见 §8.2。
+basename 前缀查询 #90 的 `/api/v1/files/basename-prefix` 也列入 `endpoints`，
+`features.file_basename_prefix_top_k=true`，`limits` 增加
+`basename_prefix_limit_default=20`、`basename_prefix_limit_max=100`（既有
+`file_basename_top_k`/`basename_limit_*` 保持不变）。详见 §8.3。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
 `filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
@@ -1729,6 +1734,75 @@ Full/File path `page_file_` 105 文件 offset=100 分页回归；真实 pinned �
   集合只来自测试主动构建的 A/B/C。复现：
   `cargo test -p xref-server --test file_basename -- --nocapture` 与
   `cargo test -p xref-cli --test file_basename_serve -- --nocapture`。
+
+## 8.3 `GET /api/v1/files/basename-prefix`（#90 basename 前缀 Top-K）
+
+独立只读路由，复用已验收的 #89 `Searcher::file_basename_prefix_top_k`；不改
+现有 `/api/v1/files/basename`（#87 精确文件名）、`/api/v1/files/prefix`（#74
+完整路径前缀）与 `/api/v1/files`（substring/offset）的参数、排序、字段或
+兼容性。不做 Web、自动补全、模糊、续页、总数或跨快照查询。
+
+**请求**：必填 `snapshot_id`（必须等于当前已加载快照）与 `prefix`（字面
+basename 前缀，匹配末级文件名，不匹配父目录前缀），可选 `limit`（默认 20，
+上限 100）。
+
+- **严格 query 白名单与一次编码**：只接受 `snapshot_id`、`prefix`、`limit`；
+  key 与 value 都严格 percent-decode + 有效 UTF-8 校验一次，只判定不写回，
+  不二次解码。未知/预算参数（含编码 key，如 `offset`、`cursor`、`path`、
+  `basename`）、重复 decoded key（含编码变体）、畸形 `%` 与非法 UTF-8 一律
+  typed `400 bad_request`。`prefix` 经一次 form/URL 解码后按字节字面匹配：
+  中文、空格、前缀首尾空格、`+`（form 解码为空格，字面 `+` 用 `%2B`）、
+  字面 `%`/`_`/`*` 均不二次解释（`%`/`_`/`*` 是普通字符，不 trim、不转大小写、
+  不做 Unicode 归一化；NFC/NFD 保持不同）。例如 `prefix=100%25_` 解码一次为
+  `100%_`；`prefix=double%2525` 解码一次为 `double%25`。
+- **pin 与非法输入**：缺或空 `snapshot_id` 为 `400 bad_request`；与已加载
+  快照不一致（含旧 pin）为 `409 snapshot_mismatch`，绝不打开/切换 index、不
+  回落 CURRENT 或工作树。`prefix` 缺失/空串、含 `/` 或 `\`、含 NUL、超过 4096
+  字节沿用 #89/#86 库层判据并映射为 typed `400 bad_request`（4096 字节合法）。
+  `limit` 与 #87/#84 同口径：十进制 `1..=100`，缺省 20；`0`/`101`/空/非数字/
+  `+1`（含 `%2B1`）/小数/负数/溢出/重复均 typed `400 bad_request`，不 clamp。
+- **错误分流**：库返回的 `BasenamePrefixQueryError::InvalidLimit` /
+  `InvalidPrefix` → typed `400 bad_request`；`SnapshotMismatch` →
+  `409 snapshot_mismatch`（并与请求 pin 的 `check_snapshot` 一致，不回落）；
+  `MissingMetadata { file_id }` 等内层快照不变量错误 → `500 internal`
+  （`retryable=false`），**绝不当成无匹配或 400**；正常一致快照不会触发该
+  不变量错误。HEAD 显式 `405 Method Not Allowed` + `Allow: GET`，空 body、
+  不执行 query 提取或查询、零副作用；随后 GET 结果不变。
+- **返回（200）**：仅以下 5 个顶层字段：`snapshot_id`（实际已加载 pin）、
+  `prefix`（回显字面前缀）、`limit`（生效 limit）、`files[{path,lang,size,mtime}]`
+  （先 basename UTF-8 字节升序，再完整规范化路径字节升序；为 #89 库输出顺序，
+  adapter 不重排/过滤/扫表）、`truncated`（K+1 行 lookahead 语义；恰好 K 不
+  截断）。不返回 total、cursor、complete、`work` 诊断计数或
+  `BasenameEntry.file_id`。
+- **Capabilities**：`endpoints` 包含 `/api/v1/files/basename-prefix`；
+  `features.file_basename_prefix_top_k=true`；
+  `limits.basename_prefix_limit_default=20`、`basename_prefix_limit_max=100`；
+  既有 `features.file_basename_top_k` 与 `basename_limit_default=20`/
+  `basename_limit_max=100` 保持不变。
+- **测试**：
+  - `crates/xref-server/tests/file_basename_prefix.rs`
+    `files_basename_prefix_http_matches_library_oracle_and_strict_query_contract`：
+    真实临时快照（单字前缀 `d`、同名异目录 `dup.c` 多条、Case/case 与
+    File/file、NFC/NFD、中文、`space ` 尾空格与首空格负例、字面 `%`/`_`/`*`、
+    `+`/`%2B`、`double%25` 一次解码、父目录 `srcdir/child.c` 负例、7/8 与
+    25/默认 K 边界）与 #89 库逐项对拍完整 JSON/字段/顺序/work 界限；验证
+    pin 400/409、非法前缀/limit、未知/重复/畸形编码、HEAD 405+Allow GET、
+    capability、CURRENT/generations 不变，以及 `/files/basename`、
+    `/files/prefix`、`/files` 三条旧路由回归。
+  - `crates/xref-server/src/lib.rs` 单测
+    `basename_prefix_error_mapping_splits_400_409_and_500`：直接验证错误分流
+    helper：`InvalidLimit`/`InvalidPrefix` → 400 `bad_request`、
+    `SnapshotMismatch` → 409 `snapshot_mismatch`、`MissingMetadata` → 500
+    `internal`（JSON `retryable=false`、无 `files`），防止不变量错误被当 400/空。
+  - `crates/xref-cli/tests/file_basename_prefix_serve.rs` 2 项真实 Git + 实际
+    TCP `xref serve` + Searcher oracle：A/B 两固定代（B 含 rename/删除/新增
+    同名、dirty 工作树、CURRENT 到 B）上 A/B 各自结果逐项对拍同代 #89 库；
+    覆盖单字 `d`、重复 basename、0/K/K+1、大小写、NFC/NFD、中文、前缀首尾
+    空格、`+`/字面 `%_*`、URL 一次解码（`100%25_`/`double%2525`/`a%2Bb`）、
+    错 pin 409、非法输入、HEAD 405、capabilities 与三条旧路由回归。复现：
+    `cargo test -p xref-server --test file_basename_prefix -- --nocapture`、
+    `cargo test -p xref-server --lib basename_prefix_error_mapping -- --nocapture`、
+    `cargo test -p xref-cli --test file_basename_prefix_serve -- --nocapture`。
 
 ## 9. `GET /api/v1/refs`
 

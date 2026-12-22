@@ -46,8 +46,8 @@ use xref_index::history::{
     DIFF_CONTEXT_LINES, MAX_COMMITS_SCANNED, MAX_HISTORY_LIMIT, MAX_OUTPUT_BYTES,
 };
 use xref_index::search::{
-    byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, QueryError,
-    SearchDeadlineExceeded, Searcher, SearcherPool, TreeEntry, TreePageCursor,
+    byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, BasenamePrefixQueryError,
+    QueryError, SearchDeadlineExceeded, Searcher, SearcherPool, TreeEntry, TreePageCursor,
     DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
     MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
 };
@@ -1045,6 +1045,10 @@ fn router_with_workers_settings(
         .route(
             "/api/v1/files/basename",
             get(v1_files_basename).head(v1_files_basename_head_not_allowed),
+        )
+        .route(
+            "/api/v1/files/basename-prefix",
+            get(v1_files_basename_prefix).head(v1_files_basename_head_not_allowed),
         )
         .route("/api/v1/refs", get(v1_refs))
         .route("/api/v1/relationships", get(v1_relationships))
@@ -4725,10 +4729,10 @@ fn v1_files_prefix_in(searcher: &Searcher, p: V1FilesPrefix) -> Result<Json<Valu
     })))
 }
 
-/// `HEAD /api/v1/files/basename` is explicitly rejected with `405` and
-/// `Allow: GET`. The route is read-only, but rejecting HEAD at the method
-/// router keeps the contract explicit and avoids any implicit HEAD->GET
-/// fallback/extraction work.
+/// `HEAD /api/v1/files/basename` and `HEAD /api/v1/files/basename-prefix` are
+/// explicitly rejected with `405` and `Allow: GET`. Both routes are read-only,
+/// but rejecting HEAD at the method router keeps the contract explicit and
+/// avoids any implicit HEAD->GET fallback/extraction work.
 async fn v1_files_basename_head_not_allowed() -> Response {
     let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
     response
@@ -4855,6 +4859,124 @@ fn v1_files_basename_in(searcher: &Searcher, p: V1FilesBasename) -> Result<Json<
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "basename": &page.basename,
+        "limit": page.limit,
+        "files": files,
+        "truncated": page.truncated,
+    })))
+}
+
+#[derive(Deserialize)]
+struct V1FilesBasenamePrefix {
+    snapshot_id: Option<String>,
+    prefix: Option<String>,
+    limit: Option<String>,
+}
+
+/// Strict query whitelist and encoding check for
+/// `GET /api/v1/files/basename-prefix`: only `snapshot_id`, `prefix` and
+/// `limit` are accepted; keys and values must each decode once as valid UTF-8
+/// with valid percent escapes. Validation never writes the decoded value
+/// back, so the generic extractor's single form decoding remains untouched
+/// and there is no second decode. Unknown, duplicate and malformed parameters
+/// are typed 400.
+fn validate_files_basename_prefix_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "snapshot_id" | "prefix" | "limit") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/files/basename-prefix; only snapshot_id, prefix and limit are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/files/basename-prefix"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Split #89's typed library errors for HTTP: invalid query/limit stay typed
+/// 400, snapshot pin mismatch is typed 409, and internal snapshot-invariant
+/// failures (e.g. missing metadata for an indexed id) are server errors, never
+/// "no match" or 400.
+fn basename_prefix_api_error(error: BasenamePrefixQueryError) -> ApiError {
+    match error {
+        BasenamePrefixQueryError::InvalidLimit { .. }
+        | BasenamePrefixQueryError::InvalidPrefix { .. } => {
+            ApiError::bad_request(error.to_string())
+        }
+        BasenamePrefixQueryError::SnapshotMismatch { .. } => ApiError::conflict(error.to_string()),
+        BasenamePrefixQueryError::MissingMetadata { .. } => ApiError::internal(error.to_string()),
+    }
+}
+
+async fn v1_files_basename_prefix(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1FilesBasenamePrefix>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_files_basename_prefix_query_parameters(raw.as_deref())?;
+    run(&st, move |s| v1_files_basename_prefix_in(s, p)).await
+}
+
+/// Read-only basename-prefix Top-K endpoint over the already-loaded immutable
+/// snapshot (#90). The adapter only calls the pinned #89 library query
+/// `Searcher::file_basename_prefix_top_k`; it does not sort, filter, scan or
+/// open/switch the index. Invalid prefix/limit errors map to typed 400,
+/// snapshot mismatches to typed 409 without fallback, and internal invariant
+/// failures such as MissingMetadata to 5xx. No total/cursor/work/file_id is
+/// exposed in the response.
+fn v1_files_basename_prefix_in(
+    searcher: &Searcher,
+    p: V1FilesBasenamePrefix,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/files/basename-prefix and must be non-empty"
+                .to_string(),
+        ));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let limit = parse_basename_limit(p.limit.as_deref())?;
+    let prefix = p.prefix.as_deref().unwrap_or("");
+    let page = searcher
+        .file_basename_prefix_top_k(snapshot_id, prefix, Some(limit))
+        .map_err(basename_prefix_api_error)?;
+    let files: Vec<Value> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "path": &entry.path,
+                "lang": &entry.lang,
+                "size": entry.size,
+                "mtime": entry.mtime,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "prefix": &page.prefix,
         "limit": page.limit,
         "files": files,
         "truncated": page.truncated,
@@ -5343,6 +5465,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/files",
             "/api/v1/files/prefix",
             "/api/v1/files/basename",
+            "/api/v1/files/basename-prefix",
             "/api/v1/refs",
             "/api/v1/relationships",
             "/api/v1/workspace",
@@ -5381,6 +5504,8 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "files_limit_max": 500,
             "basename_limit_default": DEFAULT_BASENAME_LIMIT,
             "basename_limit_max": MAX_BASENAME_LIMIT,
+            "basename_prefix_limit_default": DEFAULT_BASENAME_LIMIT,
+            "basename_prefix_limit_max": MAX_BASENAME_LIMIT,
             "spans_max": MAX_SPANS,
             "tree_page_size_max": MAX_TREE_PAGE_SIZE,
             "context_items_max": MAX_CONTEXT_ITEMS,
@@ -5398,6 +5523,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "file_path_search": true,
             "file_path_prefix_cursor": true,
             "file_basename_top_k": true,
+            "file_basename_prefix_top_k": true,
             "references": true,
             "relationships": true,
             "include_resolution": true,
@@ -8173,5 +8299,47 @@ mod tests {
         // Empty pages can never make progress.
         assert_eq!(next_page(0, 0, true), Value::Null);
         assert_eq!(next_page(0, 10, false), Value::Null);
+    }
+
+    #[tokio::test]
+    async fn basename_prefix_error_mapping_splits_400_409_and_500() {
+        let invalid_limit = basename_prefix_api_error(BasenamePrefixQueryError::InvalidLimit {
+            limit: 0,
+            max: MAX_BASENAME_LIMIT,
+        });
+        assert_eq!(invalid_limit.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_limit.code, "bad_request");
+        let invalid_prefix = basename_prefix_api_error(BasenamePrefixQueryError::InvalidPrefix {
+            message: "bad prefix".to_string(),
+        });
+        assert_eq!(invalid_prefix.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_prefix.code, "bad_request");
+        let mismatch = basename_prefix_api_error(BasenamePrefixQueryError::SnapshotMismatch {
+            requested: "pin-A".to_string(),
+            loaded: "pin-B".to_string(),
+        });
+        assert_eq!(mismatch.status, StatusCode::CONFLICT);
+        assert_eq!(mismatch.code, "snapshot_mismatch");
+        let missing =
+            basename_prefix_api_error(BasenamePrefixQueryError::MissingMetadata { file_id: 42 });
+        assert_eq!(missing.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(missing.code, "internal");
+        assert!(missing.message.contains("missing"));
+        let response = missing.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "internal");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("files").is_none());
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("snapshot metadata is missing"),
+            "{body}"
+        );
     }
 }
