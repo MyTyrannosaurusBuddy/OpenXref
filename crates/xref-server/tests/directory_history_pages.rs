@@ -1334,6 +1334,55 @@ async fn directory_history_pages_expiry_capacity_and_terminal_cleanup_use_inject
     assert_eq!(fresh["next_page_token"], Value::Null);
 }
 
+#[tokio::test]
+async fn directory_history_pages_idle_deadline_uses_completion_time_not_request_start() {
+    let fx = fixture();
+    let script = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+        vec![
+            1000, 1000, // initial open: capacity reservation + session last_used
+            1020, 1020, 1120, // page 2: lookup, post-lock check, completion
+            1130, 1130, 1140, // page 3: immediate next request
+        ],
+    )));
+    let script_for_options = Arc::clone(&script);
+    let options = DirectoryHistoryPagesOptions {
+        idle_timeout_ms: 100,
+        max_lifetime_ms: 10_000,
+        now_ms: Some(Arc::new(move || {
+            script_for_options
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted clock values")
+        })),
+        ..Default::default()
+    };
+    let (app, snap) = app_with_pages(
+        &fx.index,
+        Some(&fx.generation),
+        Some(fx.repo.clone()),
+        Some(options),
+        None,
+    );
+    let (status, page1) = get(&app, &initial_uri(&snap, TARGET, Some(1))).await;
+    assert_eq!(status, StatusCode::OK, "{page1}");
+    let token1 = page1["next_page_token"].as_str().unwrap().to_string();
+
+    // Page 2 starts at t=1020 (inside the 100ms idle window since 1000) and
+    // completes at t=1120 (after the old idle deadline). The completion time
+    // must become last_used_ms so the immediate next request at t=1130 works.
+    let (status, page2) = get(&app, &token_uri(&token1)).await;
+    assert_eq!(status, StatusCode::OK, "{page2}");
+    assert_eq!(page2["has_next"], true);
+    let token2 = page2["next_page_token"].as_str().unwrap().to_string();
+
+    let (status, page3) = get(&app, &token_uri(&token2)).await;
+    assert_eq!(status, StatusCode::OK, "{page3}");
+    assert_eq!(page3["has_next"], true);
+    assert!(page3["next_page_token"].is_string());
+    assert!(script.lock().unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_history_pages_concurrent_duplicate_token_yields_one_page_and_one_conflict() {
     let fx = fixture();

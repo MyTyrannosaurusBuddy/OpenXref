@@ -1097,8 +1097,11 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
   `max_lifetime_ms`（默认 1800000ms，自创建起绝对上限，续页不延长）。每个
   请求进入 store 时惰性清理满足 `now - last_used >= idle` 或
   `now - created >= max_lifetime` 的会话；过期 token 返回
-  `410 file_history_page_unavailable` 并释放容量。时钟/短 TTL/容量可通过
-  `FileHistoryPagesOptions` 注入（测试用假时钟确定性推进，无 sleep 竞态）。
+  `410 file_history_page_unavailable` 并释放容量。续页在取得会话锁之后重新
+  取时判过期，并在非终页成功后用**完成时刻**刷新 `last_used_ms`；Git/处理耗时
+  不会被算成客户端下一次空闲等待，`created_ms` 与最长寿命仍按创建计算。时钟/
+  短 TTL/容量可通过 `FileHistoryPagesOptions` 注入（测试用假时钟确定性推进，
+  无 sleep 竞态）。
 
 **错误映射**：
 
@@ -1128,7 +1131,7 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
 
 **测试**：
 
-- `crates/xref-server/tests/file_history_pages.rs` 7 项真实临时 Git +
+- `crates/xref-server/tests/file_history_pages.rs` 8 项真实临时 Git +
   HTTP router/TCP 用例：
   1. `file_history_pages_disabled_opt_in_capabilities_and_strict_query_encoding`
      （默认禁用 409、capabilities feature/endpoint/limits、既有 one-shot 回归、
@@ -1156,7 +1159,11 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
      （真实 loopback TCP + max_active_sessions=1：首次 HEAD 405 + `Allow: GET`
      且零 body，随后 GET 仍 200（若 HEAD 执过 GET handler 创建会话会 429）；
      容量被占用时 HEAD 首次仍 405 而非 429；续页位置 HEAD 405 + Allow GET 后
-     同 token GET 仍返回第 2 页，继续到终态拼接 entries 等于固定 SHA oracle）。
+     同 token GET 仍返回第 2 页，继续到终态拼接 entries 等于固定 SHA oracle）；
+  8. `file_history_pages_idle_deadline_uses_completion_time_not_request_start`
+     （脚本注入时钟：第 2 页 t=1020 开始、t=1120 完成跨过 100ms 旧空闲窗口，
+     完成时刻刷新 `last_used_ms`，紧接 t=1130 第 3 页仍成功；旧实现按开始时刻
+     刷新会误 410；真实 idle/max-lifetime 过期由第 5 项覆盖）。
   复现：`cargo test -p xref-server --test file_history_pages -- --nocapture`。
 - `crates/xref-cli/tests/file_history_pages_serve.rs` 3 项真实 TCP `xref serve`
   进程用例：
@@ -1526,7 +1533,10 @@ HEAD→GET 自动回退去执行有状态 handler，也不打开会话、不预�
   `max_lifetime_ms`（默认 1800000ms，自创建起绝对上限，续页不延长）。每个
   请求进入 store 时惰性清理满足 `now - last_used >= idle` 或
   `now - created >= max_lifetime` 的会话；过期 token 返回
-  `410 directory_history_page_unavailable` 并释放容量。时钟/短 TTL/容量可通过
+  `410 directory_history_page_unavailable` 并释放容量。续页在取得会话锁之后
+  重新取时判过期，并在非终页成功后用**完成时刻**刷新 `last_used_ms`；Git/处理
+  耗时不会被算成客户端下一次空闲等待，`created_ms` 与最长寿命仍按创建计算
+  （与 #84 文件分页同步修正，空闲语义一致）。时钟/短 TTL/容量可通过
   `DirectoryHistoryPagesOptions` 注入（测试用假时钟确定性推进，无 sleep 竞态）。
 
 **错误映射**（按变体分流，不统一 400；均不返回 200 空或伪造结果）：
@@ -1560,7 +1570,7 @@ HEAD→GET 自动回退去执行有状态 handler，也不打开会话、不预�
 
 **测试**：
 
-- `crates/xref-server/tests/directory_history_pages.rs` 9 项真实临时 Git +
+- `crates/xref-server/tests/directory_history_pages.rs` 10 项真实临时 Git +
   HTTP router/TCP 用例：
   1. `directory_history_pages_disabled_opt_in_capabilities_and_strict_query_encoding`
      （默认禁用 409、capabilities feature/endpoint/limits、既有 #93 one-shot
@@ -1599,7 +1609,11 @@ HEAD→GET 自动回退去执行有状态 handler，也不打开会话、不预�
   9. `directory_history_pages_dirty_partial_and_non_git_map_to_distinct_errors`
      （dirty 快照 409 snapshot_revision_unavailable、partial marker 409
      history_repository_unsupported、非 Git root 409 history_repository_unavailable；
-     HEAD 405 与非法 page_size 400 先于历史工作）。
+     HEAD 405 与非法 page_size 400 先于历史工作）；
+  10. `directory_history_pages_idle_deadline_uses_completion_time_not_request_start`
+      （脚本注入时钟：第 2 页 t=1020 开始、t=1120 完成跨过 100ms 旧空闲窗口，
+      完成时刻刷新 `last_used_ms`，紧接 t=1130 第 3 页仍成功；旧实现按开始时刻
+      刷新会误 410；真实 idle/max-lifetime 过期由第 5 项覆盖）。
   复现：`cargo test -p xref-server --test directory_history_pages -- --nocapture`。
 - `crates/xref-cli/tests/directory_history_pages_serve.rs` 4 项真实 TCP `xref serve`
   进程用例：

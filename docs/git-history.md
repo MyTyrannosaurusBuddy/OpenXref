@@ -458,8 +458,10 @@ id + blake3 keyed MAC 绑定 snapshot_id/path/位置序号，页面响应原样�
 字段（`has_next`/`range_exhausted`/`complete`/`truncated`/`shallow`/
 `incomplete_reasons` 与 consumed 计数），同位置并发/重复 token 串行后至多
 一个成功、其余 409 conflict（终态清理后 410 unavailable）；会话有界容量/
-空闲过期/最长存活，终态/失败/过期/重启清理，失败映射 typed HTTP error 不
-返回空成功；全部请求仍走现有 `run()` admission + `spawn_blocking`，Git 工作
+空闲过期/最长存活（续页取会话锁后再判过期，非终页成功用完成时刻刷新 idle；
+最长寿命仍按创建计算；与 #96 同步修正），终态/失败/过期/重启清理，失败映射
+typed HTTP error 不返回空成功；全部请求仍走现有 `run()` admission +
+`spawn_blocking`，Git 工作
 不占全局 session map 锁；`HEAD` 在新路由显式 405 + `Allow: GET` 且零副作用
 （不打开/推进会话、不预留容量、不消费 token、不跑 Git）。实现/测试细节见
 `docs/api-v1.md` §4.5 与
@@ -515,8 +517,10 @@ HTTP/会话适配层；不改 #93 单次 `/api/v1/directory/history`、#84 文�
   锁仅短临界区，全部通过 `run()` admission + `spawn_blocking`。
 - 有界活跃容量默认 32（含 pending 初始预留）→ 确定性 429
   `directory_history_pages_capacity_reached`；idle 默认 300000ms、max lifetime
-  默认 1800000ms，惰性 purge；#95 Git/对象失败映射 typed HTTP error 并清理会话
-  （不空成功/不 complete），恢复对象后重放旧 token 仍 410；重启后旧 token 410。
+  默认 1800000ms，惰性 purge；续页在取会话锁后再判过期，非终页成功后用完成时刻
+  刷新 idle（Git/处理耗时不算客户端空闲；最长寿命仍按 created 计算；#84 文件分页
+  同步修正）；#95 Git/对象失败映射 typed HTTP error 并清理会话（不空成功/不
+  complete），恢复对象后重放旧 token 仍 410；重启后旧 token 410。
 - 错误按变体分流：首次错 pin 409 `snapshot_mismatch`，路径缺失/非 tree 404
   `not_found`，缺 tree/对象 409 `history_object_missing`，dirty/legacy/非 Git
   409 `snapshot_revision_unavailable`，partial 409
@@ -524,11 +528,12 @@ HTTP/会话适配层；不改 #93 单次 `/api/v1/directory/history`、#84 文�
   `history_repository_unavailable`，Git<2.45 500 `history_git_unsupported`，
   内层不变量 500 `internal`。错误 envelope 与
   `docs/api/schemas/error.schema.json` enum 已更新。
-- 测试：`crates/xref-server/tests/directory_history_pages.rs` 9 项真实临时 Git
+- 测试：`crates/xref-server/tests/directory_history_pages.rs` 10 项真实临时 Git
   （默认禁用/opt-in/caps/严格 query 与 token、page_size 1/2/3/20/100 逐字段对拍
   #95 与旧 pin/CURRENT/HEAD/dirty 隔离、累计 scan/output 组合 cap、shallow/
-  缺失目标 tree/分页中缺 parent tree 清理、假时钟过期/容量/终态释放、同 token
-  并发 1×200+1×409、真实 TCP HEAD 405 零副作用、双向跨类型 token 拒绝、dirty/
+  缺失目标 tree/分页中缺 parent tree 清理、假时钟过期/容量/终态释放、完成时刻
+  刷新空闲（处理跨过旧 idle 阈值后立即续页仍成功）、同 token 并发
+  1×200+1×409、真实 TCP HEAD 405 零副作用、双向跨类型 token 拒绝、dirty/
   partial/非 Git 错误分流）；`crates/xref-cli/tests/directory_history_pages_serve.rs`
   4 项真实 TCP `xref serve`（loopback/opt-in/caps、HEAD 405+Allow GET 不消费、
   真实 page_size 1/2 #95 对拍 + 保留 B/后续 D+CURRENT+dirty + `GIT_TRACE` 整会话

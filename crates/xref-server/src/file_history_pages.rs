@@ -602,7 +602,6 @@ async fn continue_file_history_page(
                     .to_string(),
             ));
         }
-        let now = store_for_run.now();
         let mut state = session_for_run.state.lock().map_err(|_| {
             ApiError::internal("history page session lock is poisoned".to_string())
         })?;
@@ -611,6 +610,8 @@ async fn continue_file_history_page(
                 "page session is no longer active".to_string(),
             ));
         }
+        // Evaluate idle/max-lifetime after acquiring the per-session lock.
+        let now = store_for_run.now();
         if store_for_run.expired(session_for_run.created_ms, state.last_used_ms, now) {
             state.history = None;
             state.terminal = true;
@@ -655,9 +656,12 @@ async fn continue_file_history_page(
                 return Err(api_error);
             }
         };
-        state.last_used_ms = now;
         let loaded_snapshot = searcher.snapshot_id().to_string();
         if page.has_next {
+            // Refresh idle time only after the page work completes, so Git
+            // processing time is not charged as client idle time on the next
+            // immediate continuation request.
+            state.last_used_ms = store_for_run.now();
             state.next_seq = state.next_seq.saturating_add(1);
             let next_seq = state.next_seq;
             let next_token = store_for_run.make_token(
@@ -673,6 +677,7 @@ async fn continue_file_history_page(
                 Some(next_token),
             )))
         } else {
+            state.last_used_ms = now;
             state.history = None;
             state.terminal = true;
             let sid = session_for_run.sid.clone();
