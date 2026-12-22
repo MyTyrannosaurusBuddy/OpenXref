@@ -763,6 +763,11 @@ const searchModeBasenamePrefixEl = document.getElementById(
   'search-mode-basename-prefix',
 ) as HTMLOptionElement | null
 let searchMode: SearchMode = 'full'
+/** Set when an Enter keydown consumed a selected suggestion so repeated
+ * keydown events from the same held key cannot fall through to explicit
+ * search while the asynchronous file open is still pending. Cleared on keyup
+ * or the next non-repeat keydown. */
+let suggestionEnterConsumed = false
 const statsEl = document.getElementById('stats') as HTMLDivElement
 const treeEl = document.getElementById('tree') as HTMLElement
 const resultsEl = document.getElementById('results') as HTMLDivElement
@@ -6469,6 +6474,14 @@ searchInput.addEventListener('keydown', (e) => {
   // events that omit isComposing while compositionstart is still active).
   if (searchImeComposing || e.isComposing || e.keyCode === 229) return
   const noModifier = !e.altKey && !e.ctrlKey && !e.metaKey
+  // The initial Enter that selected a suggestion owns its repeat keydowns;
+  // suggestions are cleared synchronously, so repeats must not fall through
+  // to doSearch and override the pending file open.
+  if (!e.repeat) suggestionEnterConsumed = false
+  if (e.key === 'Enter' && e.repeat && suggestionEnterConsumed) {
+    e.preventDefault()
+    return
+  }
   if (!basenamePrefixSuggestionsEl.hidden) {
     if (e.key === 'Escape') {
       e.preventDefault()
@@ -6495,6 +6508,7 @@ searchInput.addEventListener('keydown', (e) => {
       basenamePrefixSuggestionItems.length > 0
     ) {
       e.preventDefault()
+      suggestionEnterConsumed = true
       selectBasenamePrefixSuggestion(basenamePrefixSuggestionActive)
       return
     }
@@ -6525,6 +6539,7 @@ searchInput.addEventListener('keydown', (e) => {
       pathPrefixSuggestionItems.length > 0
     ) {
       e.preventDefault()
+      suggestionEnterConsumed = true
       selectPathPrefixSuggestion(pathPrefixSuggestionActive)
       return
     }
@@ -6547,6 +6562,10 @@ searchInput.addEventListener('keydown', (e) => {
     searchInput.value = ''
     searchInput.blur()
   }
+})
+
+window.addEventListener('keyup', (event) => {
+  if (event.key === 'Enter') suggestionEnterConsumed = false
 })
 
 resultsEl.addEventListener('focusin', (event) => {

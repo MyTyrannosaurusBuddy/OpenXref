@@ -14016,6 +14016,203 @@ test('path prefix suggestions do not invalidate an in-flight explicit search or 
   )
 })
 
+test('path prefix suggestion selection Enter ignores repeated keydown until release and fresh Enter still submits', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: pathPrefixResponse(snapshot, prefix, ['z/dup.c', 'a/dup.c']),
+        }
+      }
+      return {
+        json: pathPrefixResponse(snapshot, prefix, ['explicit/dup.c']),
+      }
+    },
+  })
+  const req = recordPathPrefixRequests(page)
+  const fileRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  const releaseFile = await gateFirstFile(page, 'z/dup.c')
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(2)
+  await input.press('ArrowDown')
+  const keydownEnter = async (repeat: boolean) => {
+    await input.evaluate(
+      (el, isRepeat) => {
+        const event = new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          bubbles: true,
+          cancelable: true,
+          repeat: isRepeat,
+        })
+        Object.defineProperty(event, 'keyCode', { value: 13 })
+        Object.defineProperty(event, 'which', { value: 13 })
+        el.dispatchEvent(event)
+      },
+      repeat,
+    )
+  }
+
+  // Initial Enter consumes the selected suggestion; repeated keydowns while
+  // the file response is still pending must not fall through to doSearch.
+  await keydownEnter(false)
+  await expect.poll(() => fileRequests.length).toBe(1)
+  expect(fileRequests[0].searchParams.get('path')).toBe('z/dup.c')
+  expect(fileRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await keydownEnter(true)
+  await keydownEnter(true)
+  await page.waitForTimeout(120)
+  expect(req.explicit).toHaveLength(0)
+  expect(fileRequests).toHaveLength(1)
+  releaseFile()
+  await expect(page.locator('#filebar')).toContainText('z/dup.c')
+  await expect(page.locator('#editor')).toBeVisible()
+  expect(req.explicit).toHaveLength(0)
+  expect(fileRequests).toHaveLength(1)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('z/dup.c')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Releasing the key and pressing a fresh Enter follows normal #98 submit.
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
+  })
+  await input.focus()
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'explicit/dup.c',
+  )
+  expect(req.explicit).toHaveLength(1)
+  expect([...req.explicit[0].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  const url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('dup')
+  expect(url.searchParams.get('mode')).toBe('path-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('filename prefix suggestion selection Enter ignores repeated keydown and next non-repeat keydown clears the guard', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    fileBasenamePrefixCapability: true,
+    fileBasenamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '20')
+      if (limit === 8) {
+        return {
+          json: basenamePrefixResponse(
+            snapshot,
+            prefix,
+            ['z/dup.c', 'a/dup.c'],
+            false,
+            8,
+          ),
+        }
+      }
+      return {
+        json: basenamePrefixResponse(
+          snapshot,
+          prefix,
+          ['explicit/dup.c'],
+          false,
+          20,
+        ),
+      }
+    },
+  })
+  const req = recordBasenamePrefixRequests(page)
+  const fileRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  const releaseFile = await gateFirstFile(page, 'z/dup.c')
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'basename-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.basename-prefix-suggestion')).toHaveCount(2)
+  await input.press('ArrowDown')
+  const keydownEnter = async (repeat: boolean) => {
+    await input.evaluate(
+      (el, isRepeat) => {
+        const event = new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          bubbles: true,
+          cancelable: true,
+          repeat: isRepeat,
+        })
+        Object.defineProperty(event, 'keyCode', { value: 13 })
+        Object.defineProperty(event, 'which', { value: 13 })
+        el.dispatchEvent(event)
+      },
+      repeat,
+    )
+  }
+
+  await keydownEnter(false)
+  await expect.poll(() => fileRequests.length).toBe(1)
+  expect(fileRequests[0].searchParams.get('path')).toBe('z/dup.c')
+  expect(fileRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await keydownEnter(true)
+  await page.waitForTimeout(120)
+  expect(req.explicit).toHaveLength(0)
+  expect(fileRequests).toHaveLength(1)
+  releaseFile()
+  await expect(page.locator('#filebar')).toContainText('z/dup.c')
+  await expect(page.locator('#editor')).toBeVisible()
+  expect(req.explicit).toHaveLength(0)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('z/dup.c')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Without an explicit keyup, the next non-repeat keydown clears the guard
+  // and a fresh plain Enter still performs #91 submit.
+  await input.focus()
+  await input.press('Enter')
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText(
+    'explicit/dup.c',
+  )
+  expect(req.explicit).toHaveLength(1)
+  expect([...req.explicit[0].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  const url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('dup')
+  expect(url.searchParams.get('mode')).toBe('basename-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
 for (const pinnedMode of [
   {
     mode: 'basename',

@@ -2142,7 +2142,12 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
     （prefix/游标/按钮焦点/已追加行不动）；草稿变化不替换已提交结果的原始
     prefix。未选中建议时 Enter 保持 #98 两参数普通提交（无 limit/cursor）；
     方向键移动 active；Enter 仅在显式选中建议时按响应 pin 打开文件，鼠标点击
-    同样用响应 pin；Esc 关闭不提交，Tab 不拦截；IME 合成中不发建议、不劫持
+    同样用响应 pin；Esc 关闭不提交，Tab 不拦截；选中建议的 Enter 使用
+    `suggestionEnterConsumed` 标记拥有同一按住按键的 `repeat=true` keydown，
+    重复事件被消费（`preventDefault`）而不会落到 `doSearch` 覆盖慢文件打开，
+    keyup 或下一次非 repeat keydown 清除，松开后重新按 `repeat=false` Enter
+    仍按既有规则提交（#97 basename 建议同构同修；不全局忽略其它模式 repeat
+    Enter，不改变 IME 短路）；IME 合成中不发建议、不劫持
     Enter/方向键（读取维护的 `searchImeComposing` 并兼容 `isComposing`/
     `keyCode=229`），compositionend+input 合并为一轮防抖。
   - **失效与错误**：切模式、输入变化、失焦、打开文件、目录/历史导航、pin 变更
@@ -2220,8 +2225,15 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
   pin/500 仅建议区错误、不重试/不回落/不改历史/stats/已提交列表/#99 续页焦点）；
   `path prefix suggestions drop delayed out-of-order responses and retract on
   input, blur, mode, file and history changes`；`path prefix suggestions do not
-  invalidate an in-flight explicit search or change committed view`。全套
-  `npm run test:ui` **193 passed**（含 #88/#91/#97/File path/Full 既有回归）。
+  invalidate an in-flight explicit search or change committed view`、`path
+  prefix suggestion selection Enter ignores repeated keydown until release and
+  fresh Enter still submits`（慢文件 gate：初始选中 Enter + 同按键 repeat
+  keydown 仅 1 个文件请求/零显式搜索/最终文件与 URL 匹配；keyup 后新鲜 Enter
+  正常 #98 提交）、`filename prefix suggestion selection Enter ignores repeated
+  keydown and next non-repeat keydown clears the guard`（#97 同构慢文件重复
+  Enter 不通到显式 #91；无 keyup 时下一非 repeat keydown 清除，新鲜 Enter
+  正常提交）。全套 `npm run test:ui` **195 passed**（含 #88/#91/#97/File
+  path/Full 既有回归）。
   `web/tests/file-path-prefix-real.e2e.ts` 现有 5 项真实 Git + 实际 TCP
   `xref serve` + Chromium：#98 原 2 项（`src/al` 首屏对拍 #74 且不命中
   `vendor/src/alpha.c`、File path 子串仍找到 vendor；中文/空格字面 `+%_`；
@@ -2545,7 +2557,7 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
   顺序对拍、重名、中文/空格/字面 `%`、键盘与点击使用响应 pin、普通 Enter 显式
   #91 无 limit、deep link；B 代 rename/new pin 隔离与 unavailable pin 零请求）。
   既有 #91 的 8 项 hermetic + 6 项 real e2e 保持通过；当前全套
-  `npm run test:ui` **193 passed**（含 #98/#99/#100 与共用固定模式历史提交门禁），
+  `npm run test:ui` **195 passed**（含 #98/#99/#100 与共用固定模式历史提交门禁），
   `npm run test:build-base` 通过，新 real e2e 2 项与 #91 real e2e 6 项通过。
   复现：`cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-suggestions-real.e2e.ts`。
