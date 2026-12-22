@@ -90,6 +90,64 @@ interface FilePathPrefixResponse {
   truncated: boolean
   complete: boolean
 }
+/** One #103 fixed-snapshot symbol-name prefix Top-K candidate. */
+interface SymbolNamePrefixEntry {
+  symbol_id: number
+  name: string
+  scheme: string
+  kind: string
+  lang: string
+  container: string | null
+}
+/** One #103 response; entries keep API order and same-name identities are not
+ * merged. No total, cursor or work fields are used. */
+interface SymbolNamePrefixResponse {
+  snapshot_id: string
+  prefix: string
+  limit: number
+  entries: SymbolNamePrefixEntry[]
+  truncated: boolean
+}
+/** One #105 location coordinate; byte offsets are 0-based UTF-8 half-open,
+ * while line/col are stored 1-based line / 1-based byte-column values. */
+interface SymbolLocationPosition {
+  location_id: number
+  path: string
+  role: string
+  start_byte: number
+  end_byte: number
+  line: number
+  col: number
+  end_line: number
+  end_col: number
+}
+/** One #105 single-identity response: located with location, or known
+ * identity with status "no_readable_location" and no location field. */
+interface SymbolLocationResponse {
+  snapshot_id: string
+  symbol_id: number
+  name: string
+  scheme: string
+  kind: string
+  lang: string
+  container: string | null
+  status: 'located' | 'no_readable_location'
+  location?: SymbolLocationPosition
+}
+/** The fixed-snapshot context for a located candidate, rendered in the file
+ * view so the stored raw role (e.g. declaration) is never relabeled. */
+interface SymbolLocationContext {
+  snapshotId: string
+  symbolId: number
+  name: string
+  scheme: string
+  kind: string
+  lang: string
+  container: string | null
+  role: string
+  line: number
+  path: string
+}
 interface FileResponse {
   snapshot_id: string
   path: string
@@ -386,6 +444,10 @@ interface CapabilitiesResponse {
     file_diff?: boolean
     file_basename_top_k?: boolean
     file_basename_prefix_top_k?: boolean
+    /** #103 symbol-name prefix candidates. */
+    symbol_name_prefix_top_k?: boolean
+    /** #105 single-identity location lookup. */
+    symbol_location_by_id?: boolean
   }
   file_diff_pair?: {
     old_snapshot_id?: unknown
@@ -627,7 +689,8 @@ function normalizeSearchMode(value: string | null | undefined): SearchMode {
     value === 'file' ||
     value === 'path-prefix' ||
     value === 'basename' ||
-    value === 'basename-prefix'
+    value === 'basename-prefix' ||
+    value === 'symbol-prefix'
     ? value
     : 'full'
 }
@@ -768,6 +831,9 @@ const searchModeBasenameEl = document.getElementById(
 const searchModeBasenamePrefixEl = document.getElementById(
   'search-mode-basename-prefix',
 ) as HTMLOptionElement | null
+const searchModeSymbolPrefixEl = document.getElementById(
+  'search-mode-symbol-prefix',
+) as HTMLOptionElement | null
 let searchMode: SearchMode = 'full'
 /** Set when an Enter keydown consumed a selected suggestion so repeated
  * keydown events from the same held key cannot fall through to explicit
@@ -779,6 +845,9 @@ const treeEl = document.getElementById('tree') as HTMLElement
 const resultsEl = document.getElementById('results') as HTMLDivElement
 const editorEl = document.getElementById('editor') as HTMLDivElement
 const filebarEl = document.getElementById('filebar') as HTMLDivElement
+const symbolLocationContextEl = document.getElementById(
+  'symbol-location-context',
+) as HTMLDivElement
 const outlineEl = document.getElementById('outline') as HTMLDetailsElement
 const outlineListEl = document.getElementById('outline-list') as HTMLDivElement
 const welcomeEl = document.getElementById('welcome') as HTMLDivElement
@@ -956,6 +1025,33 @@ let fileBasenamePrefixCapability = false
 /** Raw full-path prefix search is enabled only when capabilities.endpoints
  * advertises the #74 route. */
 let filePathPrefixCapability = false
+/** Symbol-name prefix mode (#106) requires both #103 candidates and #105
+ * single-identity location lookup; neither feature degrades to another mode. */
+let symbolNamePrefixCapability = false
+let symbolLocationCapability = false
+function symbolNamePrefixModeAvailable(): boolean {
+  return symbolNamePrefixCapability && symbolLocationCapability
+}
+/** Independent ownership for selecting one candidate and fetching its #105
+ * location. Candidate search responses use the existing search sequencing;
+ * this token lets a newer explicit candidate selection or any view/pin change
+ * drop an older location response without touching result/search state. */
+let symbolLocationRequestSeq = 0
+let activeSymbolLocationRequest: {
+  seq: number
+  snapshotId: string
+  symbolId: number
+  row: HTMLButtonElement
+} | null = null
+interface SymbolPrefixCandidateView {
+  response: SymbolNamePrefixResponse
+  searchSeq: number
+  epoch: number
+  detail: number
+  snapshotId: string
+}
+let activeSymbolPrefixCandidates: SymbolPrefixCandidateView | null = null
+let activeSymbolLocationContext: SymbolLocationContext | null = null
 /** Independent ownership for the stateful #84 paged history session. It is
  * deliberately separate from fileHistoryToken: closing and reopening the
  * same path gets a fresh identity and can never reuse/continue an old
@@ -1069,6 +1165,8 @@ async function loadDirectoryPaginationCapability() {
   fileBasenameCapability = false
   fileBasenamePrefixCapability = false
   filePathPrefixCapability = false
+  symbolNamePrefixCapability = false
+  symbolLocationCapability = false
   fileBlameCapability = null
   fileDiffCapability = null
   fileDiffPair = null
@@ -1085,6 +1183,8 @@ async function loadDirectoryPaginationCapability() {
     filePathPrefixCapability =
       Array.isArray(caps.endpoints) &&
       caps.endpoints.includes('/api/v1/files/prefix')
+    symbolNamePrefixCapability = caps.features?.symbol_name_prefix_top_k === true
+    symbolLocationCapability = caps.features?.symbol_location_by_id === true
     fileBlameCapability = caps.features?.file_blame === true
     fileDiffCapability = caps.features?.file_diff === true
     fileDiffPair = parseFileDiffPair(caps)
@@ -1109,6 +1209,8 @@ async function loadDirectoryPaginationCapability() {
       fileBasenameCapability = false
       fileBasenamePrefixCapability = false
       filePathPrefixCapability = false
+      symbolNamePrefixCapability = false
+      symbolLocationCapability = false
       fileBlameCapability = false
       fileDiffCapability = false
       fileDiffPair = null
@@ -1124,6 +1226,8 @@ async function loadDirectoryPaginationCapability() {
     fileBasenameCapability = false
     fileBasenamePrefixCapability = false
     filePathPrefixCapability = false
+    symbolNamePrefixCapability = false
+    symbolLocationCapability = false
     fileDiffCapability = false
     fileDiffPair = null
     directoryPaginationMode = 'error'
@@ -1149,6 +1253,11 @@ function syncBasenameModeOptions() {
   if (searchModeBasenamePrefixEl) {
     searchModeBasenamePrefixEl.disabled = !fileBasenamePrefixCapability
     searchModeBasenamePrefixEl.hidden = !fileBasenamePrefixCapability
+  }
+  if (searchModeSymbolPrefixEl) {
+    const available = symbolNamePrefixModeAvailable()
+    searchModeSymbolPrefixEl.disabled = !available
+    searchModeSymbolPrefixEl.hidden = !available
   }
 }
 /** Absolute source line (0-based) of the first line in the editor. */
@@ -1374,6 +1483,8 @@ function show(which: 'welcome' | 'results' | 'editor') {
   resultsEl.hidden = which !== 'results'
   editorEl.hidden = which !== 'editor'
   filebarEl.hidden = which !== 'editor'
+  symbolLocationContextEl.hidden =
+    which !== 'editor' || activeSymbolLocationContext === null
   outlineEl.hidden = which !== 'editor'
 }
 
@@ -1389,6 +1500,7 @@ type SearchMode =
   | 'path-prefix'
   | 'basename'
   | 'basename-prefix'
+  | 'symbol-prefix'
 type FileBasenameMode = 'basename' | 'basename-prefix'
 
 function isFileBasenameMode(mode: SearchMode): mode is FileBasenameMode {
@@ -1400,16 +1512,21 @@ function isPathPrefixMode(mode: SearchMode): boolean {
 }
 
 function isLiteralSearchMode(mode: SearchMode): boolean {
-  return isFileBasenameMode(mode) || isPathPrefixMode(mode)
+  return (
+    isFileBasenameMode(mode) ||
+    isPathPrefixMode(mode) ||
+    mode === 'symbol-prefix'
+  )
 }
 
 function isPinnedSearchMode(mode: SearchMode): boolean {
   return isLiteralSearchMode(mode)
 }
 
-/** Exact filename, filename-prefix, and raw path-prefix modes keep the query
- * literally (including leading/trailing spaces, case, composed/decomposed
- * Unicode and `%`, `_`, `*`); other modes keep their existing trim behavior. */
+/** Exact filename, filename-prefix, raw path-prefix and symbol-name prefix
+ * modes keep the query literally (including leading/trailing spaces, case,
+ * composed/decomposed Unicode and `%`, `_`, `*`); other modes keep their
+ * existing trim behavior. */
 function searchQueryForMode(raw: string, mode: SearchMode): string {
   return isLiteralSearchMode(mode) ? raw : raw.trim()
 }
@@ -1477,6 +1594,63 @@ function showPathPrefixModeUnavailable() {
     ),
   )
   resultsEl.appendChild(box)
+}
+
+function showSymbolPrefixModeUnavailable() {
+  currentPath = null
+  clearXref()
+  clearSpanDecorations()
+  show('results')
+  resultsEl.replaceChildren()
+  const box = el(
+    'div',
+    'basename-unavailable symbol-prefix-unavailable',
+  )
+  box.setAttribute('role', 'alert')
+  box.appendChild(
+    el(
+      'div',
+      'error',
+      'Symbol name prefix search is unavailable on this server.',
+    ),
+  )
+  box.appendChild(
+    el(
+      'div',
+      'basename-unavailable-note symbol-prefix-unavailable-note',
+      'The server does not advertise both features.symbol_name_prefix_top_k and features.symbol_location_by_id; no fallback to full-text, symbol substring, or file-path search was performed.',
+    ),
+  )
+  resultsEl.appendChild(box)
+}
+
+function renderSymbolPrefixModeError(error: unknown, pin: string) {
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const message = error instanceof Error ? error.message : String(error)
+  const box = el('div', 'symbol-prefix-error error')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  if (status === 400) {
+    box.textContent = `Invalid symbol name prefix (400 ${code}): ${message}`
+  } else if (status === 409) {
+    box.textContent =
+      `Snapshot mismatch (409 ${code}): ${message}. ` +
+      `No fallback to the current snapshot was performed (requested pin ${pin}).`
+  } else {
+    box.textContent = `Symbol name prefix search failed (${status || 'network'} ${code}): ${message}`
+  }
+  resultsEl.replaceChildren(box)
 }
 
 function renderPathPrefixModeError(error: unknown, pin: string) {
@@ -1569,6 +1743,7 @@ async function runSearch(
   const requestPin = snapshotId
   const requestId = ++searchRequestSeq
   invalidatePathPrefixSearch()
+  invalidateSymbolPrefixLocation()
   restoreNormalStats()
   searchMode = mode
   searchModeEl.value = mode
@@ -1612,6 +1787,10 @@ async function runSearch(
     showPathPrefixModeUnavailable()
     return
   }
+  if (mode === 'symbol-prefix' && !symbolNamePrefixModeAvailable()) {
+    showSymbolPrefixModeUnavailable()
+    return
+  }
   const loadingPlaceholder = el('div', 'loading', 'Searching…')
   resultsEl.replaceChildren(loadingPlaceholder)
   // Path prefix first-page cancellation is independent of the rendered
@@ -1649,6 +1828,11 @@ async function runSearch(
       if (isSnapshotError(e)) showSnapshotError(e)
       return
     }
+    if (mode === 'symbol-prefix') {
+      renderSymbolPrefixModeError(e, requestPin)
+      if (isSnapshotError(e)) showSnapshotError(e)
+      return
+    }
     if (isFileBasenameMode(mode)) {
       renderBasenameModeError(e, requestPin, mode)
       if (isSnapshotError(e)) showSnapshotError(e)
@@ -1678,6 +1862,7 @@ type SearchPage =
   | { kind: 'path-prefix'; res: FilePathPrefixResponse }
   | { kind: 'basename'; res: FileBasenameResponse }
   | { kind: 'basename-prefix'; res: FileBasenamePrefixResponse }
+  | { kind: 'symbol-prefix'; res: SymbolNamePrefixResponse }
 
 let searchQuery = ''
 let searchOffset = 0
@@ -2151,6 +2336,16 @@ async function fetchSearchPage(
     )
     return { kind: 'basename-prefix', res }
   }
+  if (mode === 'symbol-prefix') {
+    if (!requestPin) throw new SnapshotError('snapshot not initialized')
+    // Exactly the two #103 explicit-submit parameters: snapshot_id + literal
+    // once-encoded prefix, using the server default K (no limit/offset/etc.).
+    const res = await api<SymbolNamePrefixResponse>(
+      `/api/v1/symbols/name-prefix?snapshot_id=${qs(requestPin)}&prefix=${qs(query)}`,
+      { expectedSnapshot: requestPin },
+    )
+    return { kind: 'symbol-prefix', res }
+  }
   const pin = requestPin ? `&snapshot_id=${qs(requestPin)}` : ''
   if (mode === 'defs' || mode === 'symbol') {
     const role = mode === 'defs' ? '&role=definition' : ''
@@ -2186,9 +2381,15 @@ async function loadMoreSearch() {
   const mode = searchMode
   const offset = searchOffset
   const requestPin = snapshotId
-  // Explicit filename/prefix responses and Path prefix first page have no
-  // Load more/pagination in this UI.
-  if (isFileBasenameMode(mode) || isPathPrefixMode(mode)) return
+  // Explicit filename/prefix responses, Path prefix first page and symbol
+  // name prefix candidates have no Load more/pagination in this UI.
+  if (
+    isFileBasenameMode(mode) ||
+    isPathPrefixMode(mode) ||
+    mode === 'symbol-prefix'
+  ) {
+    return
+  }
   if (
     searchPending &&
     searchPending.query === query &&
@@ -2317,6 +2518,13 @@ function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
     }
     if (page.kind === 'basename') renderBasenameResults(page.res)
     else renderBasenamePrefixResults(page.res)
+    return
+  }
+  if (page.kind === 'symbol-prefix') {
+    if (append) return
+    resultFocusIndex = 0
+    resultsEl.replaceChildren()
+    renderSymbolPrefixResults(page.res)
     return
   }
   const cursor = searchPageCursor(page)
@@ -2621,6 +2829,329 @@ function renderBasenamePrefixResults(res: FileBasenamePrefixResponse) {
         'No files with this filename prefix.',
       ),
     )
+  }
+}
+
+function clearSymbolLocationMessage() {
+  for (const node of Array.from(
+    resultsEl.querySelectorAll('.symbol-location-message'),
+  )) {
+    node.remove()
+  }
+}
+
+/** Invalidate any in-flight #105 location lookup and clear the transient
+ * location message without touching the committed search rows, URL/history,
+ * stats or the view/search/detail epoch counters. */
+function invalidateSymbolPrefixLocation() {
+  if (activeSymbolLocationRequest?.row.isConnected) {
+    activeSymbolLocationRequest.row.removeAttribute('aria-busy')
+  }
+  symbolLocationRequestSeq += 1
+  activeSymbolLocationRequest = null
+  activeSymbolPrefixCandidates = null
+  clearSymbolLocationMessage()
+}
+
+function renderSymbolPrefixResults(res: SymbolNamePrefixResponse) {
+  searchShown = res.entries.length
+  activeSymbolPrefixCandidates = {
+    response: res,
+    searchSeq: searchRequestSeq,
+    epoch: viewEpoch,
+    detail: detailEpoch,
+    snapshotId,
+  }
+  // No next_offset/complete/Load more exists for #103 candidates. Render in
+  // API order without merging same-name identities; selecting a candidate is
+  // the only action that requests #105.
+  searchMeta(
+    `Symbol name prefix · ${res.entries.length} symbols` +
+      `${res.truncated ? ` · truncated at ${res.limit}` : ''} · ${res.snapshot_id}`,
+    false,
+  )
+  for (const entry of res.entries) {
+    const row = el('button', 'hit symbol-prefix-hit')
+    row.type = 'button'
+    row.dataset.symbolId = String(entry.symbol_id)
+    row.dataset.snapshotId = res.snapshot_id
+    row.dataset.name = entry.name
+    row.dataset.scheme = entry.scheme
+    row.dataset.kind = entry.kind
+    row.dataset.lang = entry.lang
+    row.dataset.container = entry.container ?? ''
+    row.append(
+      el('span', 'ln', entry.kind),
+      el(
+        'span',
+        'tx',
+        `${entry.name} · lang ${entry.lang || '—'} · ${entry.scheme} · container ${entry.container ?? '—'}`,
+      ),
+    )
+    registerResultRow(
+      row,
+      `Locate ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${entry.symbol_id}) in snapshot ${res.snapshot_id}`,
+      (intent) =>
+        selectSymbolPrefixCandidate(entry, res, row, intent),
+    )
+    resultsEl.appendChild(row)
+  }
+  if (res.truncated) {
+    const notice = el(
+      'div',
+      'basename-truncated symbol-prefix-truncated',
+      `Truncated: showing the first ${res.limit} symbol name matches. More symbols share this name prefix; this mode has no Load more or pagination.`,
+    )
+    notice.setAttribute('role', 'status')
+    resultsEl.appendChild(notice)
+  }
+  if (res.entries.length === 0) {
+    resultsEl.appendChild(
+      el(
+        'div',
+        'loading symbol-prefix-empty',
+        'No symbols with this name prefix.',
+      ),
+    )
+  }
+}
+
+function renderSymbolLocationNoReadable(
+  entry: SymbolNamePrefixEntry,
+  res: SymbolNamePrefixResponse,
+  symbolId: number,
+) {
+  clearSymbolLocationMessage()
+  const box = el(
+    'div',
+    'symbol-location-message symbol-location-no-readable',
+  )
+  box.setAttribute('role', 'status')
+  box.dataset.locationStatus = 'no_readable_location'
+  box.dataset.snapshotId = res.snapshot_id
+  box.dataset.symbolId = String(symbolId)
+  box.textContent =
+    `No readable location for ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${symbolId}) in snapshot ${res.snapshot_id}. ` +
+    'The symbol identity exists but this snapshot has no readable source location for it. The candidate list is preserved; choose another candidate or submit a new search. No fallback to the current snapshot, old symbol search, or same-name matching was performed.'
+  resultsEl.appendChild(box)
+}
+
+function renderSymbolLocationError(
+  error: unknown,
+  entry: SymbolNamePrefixEntry,
+  res: SymbolNamePrefixResponse,
+  symbolId: number,
+) {
+  clearSymbolLocationMessage()
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const message = error instanceof Error ? error.message : String(error)
+  const kindClass =
+    status === 404
+      ? 'symbol-location-not-found'
+      : status === 409
+        ? 'symbol-location-snapshot-mismatch'
+        : 'symbol-location-failed'
+  const box = el(
+    'div',
+    `symbol-location-message symbol-location-error ${kindClass}`,
+  )
+  box.setAttribute('role', 'alert')
+  box.dataset.locationStatus = 'error'
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  box.dataset.snapshotId = res.snapshot_id
+  box.dataset.symbolId = String(symbolId)
+  box.dataset.symbolName = entry.name
+  if (status === 404) {
+    box.textContent =
+      `Symbol location not found (404 ${code}): ${message}. ` +
+      'The candidate list is preserved; no fallback to the current snapshot, old symbol search, or same-name matching was performed.'
+  } else if (status === 409) {
+    box.textContent =
+      `Snapshot mismatch (409 ${code}): ${message}. ` +
+      `No fallback to the current snapshot was performed (requested pin ${res.snapshot_id}). The candidate list is preserved.`
+  } else {
+    box.textContent =
+      `Symbol location failed (${status || 'network'} ${code}): ${message}. ` +
+      'The candidate list is preserved; no fallback to the current snapshot, old symbol search, or same-name matching was performed.'
+  }
+  resultsEl.appendChild(box)
+}
+
+async function selectSymbolPrefixCandidate(
+  entry: SymbolNamePrefixEntry,
+  res: SymbolNamePrefixResponse,
+  row: HTMLButtonElement,
+  intent: KeyboardOpenIntent | null,
+) {
+  const pin = res.snapshot_id
+  const symbolId = entry.symbol_id
+  const source = activeSymbolPrefixCandidates
+  if (!source || source.response !== res) return
+  if (
+    !row.isConnected ||
+    !resultsEl.contains(row) ||
+    resultsEl.hidden ||
+    !isCurrentResultRow(row)
+  ) {
+    return
+  }
+  const epoch = viewEpoch
+  const detail = detailEpoch
+  const searchSeq = searchRequestSeq
+  if (
+    searchMode !== 'symbol-prefix' ||
+    searchQuery !== res.prefix ||
+    snapshotId !== pin ||
+    !viewPinnedSnapshotMatchesLoaded() ||
+    source.epoch !== epoch ||
+    source.detail !== detail ||
+    source.searchSeq !== searchSeq ||
+    source.snapshotId !== pin
+  ) {
+    return
+  }
+  if (!Number.isSafeInteger(symbolId) || symbolId <= 0) {
+    renderSymbolLocationError(
+      new ApiError('candidate symbol id is missing or invalid', 400, 'invalid_symbol_id'),
+      entry,
+      res,
+      symbolId,
+    )
+    return
+  }
+  // Repeated activation of the same still-in-flight selection does not issue
+  // a duplicate #105 request. A different candidate or a later retry does.
+  const pending = activeSymbolLocationRequest
+  if (
+    pending &&
+    pending.seq === symbolLocationRequestSeq &&
+    pending.snapshotId === pin &&
+    pending.symbolId === symbolId &&
+    pending.row === row
+  ) {
+    return
+  }
+  const seq = ++symbolLocationRequestSeq
+  activeSymbolLocationRequest = { seq, snapshotId: pin, symbolId, row }
+  clearSymbolLocationMessage()
+  row.setAttribute('aria-busy', 'true')
+  const loading = el(
+    'div',
+    'symbol-location-message symbol-location-loading loading',
+    `Locating ${entry.name} in snapshot ${pin}…`,
+  )
+  loading.setAttribute('role', 'status')
+  loading.dataset.snapshotId = pin
+  loading.dataset.symbolId = String(symbolId)
+  resultsEl.appendChild(loading)
+  const isCurrent = () =>
+    seq === symbolLocationRequestSeq &&
+    activeSymbolLocationRequest?.seq === seq &&
+    epoch === viewEpoch &&
+    detail === detailEpoch &&
+    searchSeq === searchRequestSeq &&
+    searchMode === 'symbol-prefix' &&
+    searchQuery === res.prefix &&
+    snapshotId === pin &&
+    viewPinnedSnapshotMatchesLoaded() &&
+    activeSymbolPrefixCandidates === source &&
+    row.isConnected &&
+    resultsEl.contains(row) &&
+    !resultsEl.hidden &&
+    row.dataset.resultBatch === String(resultBatch)
+  try {
+    // Exactly the candidate's original snapshot_id + decimal symbol_id.
+    const locationRes = await api<SymbolLocationResponse>(
+      `/api/v1/symbols/location?snapshot_id=${qs(pin)}&symbol_id=${String(symbolId)}`,
+      { expectedSnapshot: pin },
+    )
+    if (!isCurrent()) return
+    if (
+      locationRes.symbol_id !== symbolId ||
+      locationRes.snapshot_id !== pin ||
+      locationRes.name !== entry.name ||
+      locationRes.scheme !== entry.scheme ||
+      locationRes.kind !== entry.kind ||
+      locationRes.lang !== entry.lang ||
+      locationRes.container !== entry.container
+    ) {
+      throw new ApiError(
+        'symbol location response did not match the selected candidate',
+        502,
+        'symbol_location_mismatch',
+      )
+    }
+    if (locationRes.status === 'no_readable_location') {
+      activeSymbolLocationRequest = null
+      renderSymbolLocationNoReadable(entry, res, symbolId)
+      return
+    }
+    if (locationRes.status !== 'located' || !locationRes.location) {
+      throw new ApiError(
+        'symbol location response has an unsupported status or missing location',
+        502,
+        'symbol_location_invalid',
+      )
+    }
+    const loc = locationRes.location
+    if (
+      typeof loc.path !== 'string' ||
+      loc.path.length === 0 ||
+      typeof loc.role !== 'string' ||
+      loc.role.length === 0 ||
+      !Number.isSafeInteger(loc.line) ||
+      loc.line < 1
+    ) {
+      throw new ApiError(
+        'symbol location response has invalid path/role/line fields',
+        502,
+        'symbol_location_invalid',
+      )
+    }
+    loading.remove()
+    activeSymbolLocationRequest = null
+    const context: SymbolLocationContext = {
+      snapshotId: pin,
+      symbolId,
+      name: entry.name,
+      scheme: entry.scheme,
+      kind: entry.kind,
+      lang: entry.lang,
+      container: entry.container,
+      role: loc.role,
+      line: loc.line,
+      path: loc.path,
+    }
+    // Reuse the existing fixed-snapshot file view, opening the returned
+    // 1-based line as the existing 0-based editor target. No char/UTF-16
+    // conversion and no byte-column highlight are performed.
+    await openFile(loc.path, loc.line - 1, undefined, {
+      snapshot: pin,
+      focusOnCommitted: intent,
+      symbolLocation: context,
+    })
+  } catch (e) {
+    if (!isCurrent()) return
+    activeSymbolLocationRequest = null
+    renderSymbolLocationError(e, entry, res, symbolId)
+    if (isSnapshotError(e)) showSnapshotError(e)
+  } finally {
+    if (activeSymbolLocationRequest?.seq === seq) {
+      activeSymbolLocationRequest = null
+    }
+    if (row.isConnected) row.removeAttribute('aria-busy')
   }
 }
 
@@ -3411,6 +3942,37 @@ async function loadOutline(path: string, epoch: number, pin: string = snapshotId
   }
 }
 
+function renderSymbolLocationContext(ctx: SymbolLocationContext | null) {
+  activeSymbolLocationContext = ctx
+  symbolLocationContextEl.replaceChildren()
+  if (!ctx) {
+    delete symbolLocationContextEl.dataset.snapshotId
+    delete symbolLocationContextEl.dataset.symbolId
+    delete symbolLocationContextEl.dataset.symbolRole
+    delete symbolLocationContextEl.dataset.line
+    delete symbolLocationContextEl.dataset.path
+    symbolLocationContextEl.hidden = true
+    return
+  }
+  symbolLocationContextEl.dataset.snapshotId = ctx.snapshotId
+  symbolLocationContextEl.dataset.symbolId = String(ctx.symbolId)
+  symbolLocationContextEl.dataset.symbolRole = ctx.role
+  symbolLocationContextEl.dataset.line = String(ctx.line)
+  symbolLocationContextEl.dataset.path = ctx.path
+  symbolLocationContextEl.append(
+    el('span', 'symbol-location-label', 'Selected symbol: '),
+    el('span', 'symbol-location-name', ctx.name),
+    el('span', 'symbol-location-role-label', ' · role '),
+    el('span', 'symbol-location-role', ctx.role),
+    el(
+      'span',
+      'symbol-location-meta',
+      ` · ${ctx.kind} · lang ${ctx.lang || '—'} · ${ctx.scheme} · container ${ctx.container ?? '—'} · line ${ctx.line} · symbol ${ctx.symbolId} · snapshot ${ctx.snapshotId}`,
+    ),
+  )
+  symbolLocationContextEl.hidden = editorEl.hidden
+}
+
 function renderFilebar(path: string, start: number, end: number, total: number) {
   filebarEl.replaceChildren()
   const parts = path.split('/').filter(Boolean)
@@ -3706,6 +4268,9 @@ interface OpenFileOptions {
   /** Pin captured from the result response (exact filename or filename
    * prefix mode). When omitted, the existing loaded-snapshot pin is used. */
   snapshot?: string
+  /** Fixed-snapshot selected-symbol context (#106) to display in the file
+   * view; omitted/undefined for every pre-existing file open path. */
+  symbolLocation?: SymbolLocationContext
 }
 
 /**
@@ -3797,6 +4362,7 @@ async function openFile(
     gutterOffset = res.start_line
     show('editor')
     renderFilebar(path, res.start_line, res.end_line, res.total_lines)
+    renderSymbolLocationContext(opts.symbolLocation ?? null)
     void loadOutline(path, epoch, requestedPin)
     view.dispatch({
       changes: {
@@ -3880,6 +4446,7 @@ function scrollToAbsolute(line0: number, smooth = false) {
 function clearXref() {
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
+  invalidateSymbolPrefixLocation()
   fileHistoryToken += 1
   fileHistoryPanel = null
   fileHistoryPageToken += 1
@@ -7090,6 +7657,7 @@ async function applyUrlState(
   ++viewEpoch
   ++detailEpoch
   invalidatePathPrefixSearch()
+  invalidateSymbolPrefixLocation()
   const mode = normalizeSearchMode(state.mode)
   const q = searchQueryForMode(state.q ?? '', mode)
   searchInput.value = q
@@ -7320,6 +7888,7 @@ searchModeEl.addEventListener('change', () => {
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
   invalidatePathPrefixSearch()
+  invalidateSymbolPrefixLocation()
   const mode = normalizeSearchMode(searchModeEl.value)
   const q = searchQueryForMode(searchInput.value, mode)
   if (!q) return

@@ -225,6 +225,19 @@ interface MockOptions {
     | ((url: URL) => { status?: number; json: Record<string, unknown> })
   filePathPrefixDelayMs?: number | ((url: URL) => number)
   filePathPrefixGate?: Promise<void> | ((url: URL) => Promise<void>)
+  /** Symbol-name prefix mode (#106) is gated on both #103 and #105 features. */
+  symbolNamePrefixCapability?: boolean
+  symbolLocationCapability?: boolean
+  symbolNamePrefix?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  symbolNamePrefixDelayMs?: number | ((url: URL) => number)
+  symbolNamePrefixGate?: Promise<void> | ((url: URL) => Promise<void>)
+  symbolLocation?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  symbolLocationDelayMs?: number | ((url: URL) => number)
+  symbolLocationGate?: Promise<void> | ((url: URL) => Promise<void>)
 }
 
 type RefsFixture = {
@@ -412,6 +425,74 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           ],
           next_offset: null,
           complete: true,
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/symbols/name-prefix') {
+      const delayMs =
+        typeof options.symbolNamePrefixDelayMs === 'function'
+          ? options.symbolNamePrefixDelayMs(url)
+          : options.symbolNamePrefixDelayMs ?? 0
+      await delay(delayMs)
+      if (options.symbolNamePrefixGate) {
+        const gate =
+          typeof options.symbolNamePrefixGate === 'function'
+            ? options.symbolNamePrefixGate(url)
+            : options.symbolNamePrefixGate
+        await gate
+      }
+      const custom =
+        typeof options.symbolNamePrefix === 'function'
+          ? options.symbolNamePrefix(url)
+          : options.symbolNamePrefix
+      if (custom) {
+        await route.fulfill({
+          status: custom.status ?? 200,
+          json: custom.json,
+        })
+        return
+      }
+      await route.fulfill({
+        json: {
+          snapshot_id: snapshotNow,
+          prefix: url.searchParams.get('prefix') ?? '',
+          limit: 20,
+          entries: [],
+          truncated: false,
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/symbols/location') {
+      const delayMs =
+        typeof options.symbolLocationDelayMs === 'function'
+          ? options.symbolLocationDelayMs(url)
+          : options.symbolLocationDelayMs ?? 0
+      await delay(delayMs)
+      if (options.symbolLocationGate) {
+        const gate =
+          typeof options.symbolLocationGate === 'function'
+            ? options.symbolLocationGate(url)
+            : options.symbolLocationGate
+        await gate
+      }
+      const custom =
+        typeof options.symbolLocation === 'function'
+          ? options.symbolLocation(url)
+          : options.symbolLocation
+      if (custom) {
+        await route.fulfill({
+          status: custom.status ?? 200,
+          json: custom.json,
+        })
+        return
+      }
+      await route.fulfill({
+        status: 500,
+        json: {
+          error: 'symbol location fixture not configured',
+          code: 'internal',
         },
       })
       return
@@ -713,6 +794,12 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             ...(options.filePathPrefixCapability === true
               ? ['/api/v1/files/prefix']
               : []),
+            ...(options.symbolNamePrefixCapability === true
+              ? ['/api/v1/symbols/name-prefix']
+              : []),
+            ...(options.symbolLocationCapability === true
+              ? ['/api/v1/symbols/location']
+              : []),
           ],
           limits: { tree_page_size_max: 500 },
           features: {
@@ -732,6 +819,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             file_basename_top_k: options.fileBasenameCapability === true,
             file_basename_prefix_top_k:
               options.fileBasenamePrefixCapability === true,
+            symbol_name_prefix_top_k:
+              options.symbolNamePrefixCapability === true,
+            symbol_location_by_id: options.symbolLocationCapability === true,
           },
           ...(diffPair ? { file_diff_pair: diffPair } : {}),
         },
@@ -8285,6 +8375,75 @@ function recordBasenamePrefixRequests(page: Page) {
     else explicit.push(url)
   })
   return { all, suggestions, explicit }
+}
+
+function symbolEntry(
+  symbol_id: number,
+  name: string,
+  overrides: Partial<{
+    scheme: string
+    kind: string
+    lang: string
+    container: string | null
+  }> = {},
+) {
+  return {
+    symbol_id,
+    name,
+    scheme: overrides.scheme ?? 'l1',
+    kind: overrides.kind ?? 'function',
+    lang: overrides.lang ?? 'c',
+    container: overrides.container === undefined ? null : overrides.container,
+  }
+}
+
+function symbolNamePrefixResponse(
+  snapshot_id: string,
+  prefix: string,
+  entries: ReturnType<typeof symbolEntry>[],
+  truncated = false,
+  limit = 20,
+) {
+  return { snapshot_id, prefix, limit, entries, truncated }
+}
+
+function symbolLocationLocated(
+  snapshot_id: string,
+  symbol_id: number,
+  entry: ReturnType<typeof symbolEntry>,
+  location: {
+    location_id?: number
+    path: string
+    role: string
+    line: number
+    col?: number
+    end_line?: number
+    end_col?: number
+    start_byte?: number
+    end_byte?: number
+  },
+) {
+  return {
+    snapshot_id,
+    symbol_id,
+    name: entry.name,
+    scheme: entry.scheme,
+    kind: entry.kind,
+    lang: entry.lang,
+    container: entry.container,
+    status: 'located',
+    location: {
+      location_id: location.location_id ?? 1,
+      path: location.path,
+      role: location.role,
+      start_byte: location.start_byte ?? 0,
+      end_byte: location.end_byte ?? 1,
+      line: location.line,
+      col: location.col ?? 1,
+      end_line: location.end_line ?? location.line,
+      end_col: location.end_col ?? 2,
+    },
+  }
 }
 
 function pathPrefixResponse(
@@ -15984,3 +16143,1252 @@ for (const pinnedMode of [
     expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
   })
 }
+
+test('symbol prefix mode sends only snapshot_id and prefix, preserves candidate identity order and requests location only on selection', async ({
+  page,
+}) => {
+  const entries = [
+    symbolEntry(101, 'dup', { kind: 'function', lang: 'c', container: null }),
+    symbolEntry(102, 'dup', { kind: 'variable', lang: 'c', container: 'Outer' }),
+    symbolEntry(103, 'dup', {
+      scheme: 'scip',
+      kind: 'external',
+      lang: '',
+      container: null,
+    }),
+  ]
+  const symbolRequests: URL[] = []
+  const symbolRawRequests: string[] = []
+  const locationRequests: URL[] = []
+  const fileRequests: URL[] = []
+  const fallbackRequests: string[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      symbolRequests.push(url)
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (prefix === 'dup') {
+        return { json: symbolNamePrefixResponse(snapshot, prefix, entries) }
+      }
+      if (prefix === 'many') {
+        return {
+          json: symbolNamePrefixResponse(
+            snapshot,
+            prefix,
+            entries.slice(0, 2),
+            true,
+            20,
+          ),
+        }
+      }
+      if (prefix === 'bad/path') {
+        return {
+          status: 400,
+          json: {
+            error: 'invalid symbol prefix: contains path separator',
+            code: 'bad_request',
+          },
+        }
+      }
+      return { json: symbolNamePrefixResponse(snapshot, prefix, []) }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const symbolId = Number(url.searchParams.get('symbol_id'))
+      if (symbolId === 101) {
+        return {
+          json: symbolLocationLocated(snapshot, 101, entries[0], {
+            path: 'src/defs.c',
+            role: 'declaration',
+            line: 1,
+            col: 5,
+          }),
+        }
+      }
+      if (symbolId === 102) {
+        return {
+          json: symbolLocationLocated(snapshot, 102, entries[1], {
+            path: 'src/include.c',
+            role: 'definition',
+            line: 2,
+            col: 4,
+          }),
+        }
+      }
+      return {
+        status: 500,
+        json: { error: 'unexpected symbol location selection', code: 'internal' },
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const raw = request.url()
+    const url = new URL(raw)
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/symbols/name-prefix') symbolRawRequests.push(raw)
+    if (pathname === '/api/v1/file') fileRequests.push(url)
+    if (
+      pathname === '/api/v1/symbols' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  const option = page.locator('#search-mode-symbol-prefix')
+  expect(
+    await option.evaluate((el: HTMLOptionElement) => ({
+      disabled: el.disabled,
+      hidden: el.hidden,
+      text: el.textContent,
+    })),
+  ).toEqual({
+    disabled: false,
+    hidden: false,
+    text: 'Symbol name prefix',
+  })
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.locator('#search').fill('dup')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(3)
+  await expect(page.locator('.symbol-prefix-hit .ln')).toHaveText([
+    'function',
+    'variable',
+    'external',
+  ])
+  await expect(page.locator('.symbol-prefix-hit .tx')).toHaveText([
+    'dup · lang c · l1 · container —',
+    'dup · lang c · l1 · container Outer',
+    'dup · lang — · scip · container —',
+  ])
+  expect(
+    await page
+      .locator('.symbol-prefix-hit')
+      .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-symbol-id'))),
+  ).toEqual(['101', '102', '103'])
+  await expect(page.locator('.meta')).toContainText('Symbol name prefix · 3 symbols')
+  await expect(page.locator('.meta')).toContainText(SNAPSHOT)
+  await expect(page.locator('.symbol-prefix-truncated')).toHaveCount(0)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  expect(locationRequests).toHaveLength(0)
+  let sent = symbolRequests.at(-1)!
+  expect([...sent.searchParams.keys()].sort()).toEqual(['prefix', 'snapshot_id'])
+  expect(sent.searchParams.get('prefix')).toBe('dup')
+  expect(sent.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(sent.searchParams.has('limit')).toBe(false)
+  expect(sent.searchParams.get('offset')).toBeNull()
+  expect(sent.searchParams.get('cursor')).toBeNull()
+  expect(symbolRawRequests.at(-1)).toContain('prefix=dup')
+  expect(symbolRawRequests.at(-1)).not.toContain('limit=')
+  let url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('dup')
+  expect(url.searchParams.get('mode')).toBe('symbol-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Literal prefix: no trim/case/Unicode normalization or wildcard handling;
+  // one encodeURIComponent encoding.
+  const padded = '  A b%_*  '
+  await page.locator('#search').fill(padded)
+  await page.locator('#search').press('Enter')
+  expect(symbolRequests.at(-1)!.searchParams.get('prefix')).toBe(padded)
+  expect(symbolRawRequests.at(-1)).toContain(
+    `prefix=${encodeURIComponent(padded)}`,
+  )
+  await expect(page.locator('#search')).toHaveValue(padded)
+  expect(new URL(page.url()).searchParams.get('q')).toBe(padded)
+  await expect(page.locator('.symbol-prefix-empty')).toContainText(
+    'No symbols with this name prefix.',
+  )
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(0)
+
+  // Default K truncation notice without Load more/pagination; no location
+  // request is issued for unselected candidates.
+  await page.locator('#search').fill('many')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(2)
+  await expect(page.locator('.symbol-prefix-truncated')).toBeVisible()
+  await expect(page.locator('.symbol-prefix-truncated')).toContainText(
+    'Truncated: showing the first 20 symbol name matches',
+  )
+  await expect(page.locator('.symbol-prefix-truncated')).toContainText(
+    'no Load more',
+  )
+  await expect(page.locator('.meta')).toContainText('truncated at 20')
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  expect(locationRequests).toHaveLength(0)
+
+  await page.locator('#search').fill('bad/path')
+  await page.locator('#search').press('Enter')
+  const error = page.locator('.symbol-prefix-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '400')
+  await expect(error).toHaveAttribute('data-error-code', 'bad_request')
+  await expect(error).toContainText('Invalid symbol name prefix (400 bad_request)')
+  await expect(error).toContainText('invalid symbol prefix: contains path separator')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(0)
+  expect(locationRequests).toHaveLength(0)
+  expect(fallbackRequests).toEqual([])
+
+  // Selection uses the candidate's own snapshot_id + symbol_id exactly once.
+  await page.locator('#search').fill('dup')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(3)
+  expect(locationRequests).toHaveLength(0)
+  await page.locator('.symbol-prefix-hit[data-symbol-id="101"]').click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(page.locator('#symbol-location-context')).toBeVisible()
+  await expect(page.locator('#symbol-location-context .symbol-location-role')).toHaveText(
+    'declaration',
+  )
+  await expect(page.locator('#symbol-location-context')).toContainText(
+    'Selected symbol: dup',
+  )
+  await expect(page.locator('#symbol-location-context')).toContainText(
+    'container —',
+  )
+  await expect(page.locator('#symbol-location-context')).not.toContainText(
+    'definition',
+  )
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-role',
+    'declaration',
+  )
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-id',
+    '101',
+  )
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-snapshot-id',
+    SNAPSHOT,
+  )
+  expect(locationRequests).toHaveLength(1)
+  expect([...locationRequests[0].searchParams.keys()].sort()).toEqual([
+    'snapshot_id',
+    'symbol_id',
+  ])
+  expect(locationRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationRequests[0].searchParams.get('symbol_id')).toBe('101')
+  expect(locationRequests[0].searchParams.has('limit')).toBe(false)
+  expect(fileRequests).toHaveLength(1)
+  expect(fileRequests[0].searchParams.get('path')).toBe('src/defs.c')
+  expect(fileRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  url = new URL(page.url())
+  expect(url.searchParams.get('path')).toBe('src/defs.c')
+  expect(url.searchParams.get('line')).toBe('1')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(url.searchParams.get('char')).toBeNull()
+
+  // Back restores candidates on the pinned search entry; the second candidate
+  // requests only its own id and opens its own path/line/raw role.
+  await page.goBack()
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(3)
+  await expect(page.locator('#search')).toHaveValue('dup')
+  expect(locationRequests).toHaveLength(1)
+  await page.locator('.symbol-prefix-hit[data-symbol-id="102"]').click()
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(page.locator('#symbol-location-context .symbol-location-role')).toHaveText(
+    'definition',
+  )
+  await expect(page.locator('#symbol-location-context')).toContainText(
+    'container Outer',
+  )
+  expect(locationRequests).toHaveLength(2)
+  expect(locationRequests[1].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationRequests[1].searchParams.get('symbol_id')).toBe('102')
+  expect(fileRequests).toHaveLength(2)
+  expect(fileRequests[1].searchParams.get('path')).toBe('src/include.c')
+  url = new URL(page.url())
+  expect(url.searchParams.get('path')).toBe('src/include.c')
+  expect(url.searchParams.get('line')).toBe('2')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(fallbackRequests).toEqual([])
+})
+
+test('symbol prefix search reports 409, wrong response pin and 500 explicitly without fallback or location calls', async ({
+  page,
+}) => {
+  const prefixRequests: URL[] = []
+  const fallbackRequests: string[] = []
+  let locationCalls = 0
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      prefixRequests.push(url)
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (prefix === 'conflict') {
+        return {
+          status: 409,
+          json: { error: 'snapshot mismatch', code: 'snapshot_mismatch' },
+        }
+      }
+      if (prefix === 'fail') {
+        return {
+          status: 500,
+          json: { error: 'internal symbol prefix failure', code: 'internal' },
+        }
+      }
+      if (prefix === 'late-pin') {
+        return {
+          json: symbolNamePrefixResponse('other-snapshot', prefix, [
+            symbolEntry(901, 'late_candidate'),
+          ]),
+        }
+      }
+      return { json: symbolNamePrefixResponse(snapshot, prefix, []) }
+    },
+    symbolLocation: () => {
+      locationCalls += 1
+      return {
+        status: 500,
+        json: { error: 'unexpected location call', code: 'internal' },
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/symbols' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  const error = page.locator('.symbol-prefix-error')
+
+  await input.fill('conflict')
+  await input.press('Enter')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText('Snapshot mismatch (409 snapshot_mismatch)')
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(0)
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+  await expect(page.locator('#stats button')).toHaveText('Reload')
+  let url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('conflict')
+  expect(url.searchParams.get('mode')).toBe('symbol-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await input.fill('fail')
+  await input.press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(error).toHaveAttribute('data-error-code', 'internal')
+  await expect(error).toContainText('Symbol name prefix search failed (500 internal)')
+  await expect(error).toContainText('internal symbol prefix failure')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(0)
+  expect(new URL(page.url()).searchParams.get('q')).toBe('fail')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await input.fill('late-pin')
+  await input.press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(0)
+  expect(locationCalls).toBe(0)
+  expect(fallbackRequests).toEqual([])
+  expect(
+    prefixRequests.every((request) => request.searchParams.get('snapshot_id') === SNAPSHOT),
+  ).toBe(true)
+  for (const request of prefixRequests) {
+    expect([...request.searchParams.keys()].sort()).toEqual([
+      'prefix',
+      'snapshot_id',
+    ])
+  }
+})
+
+test('symbol prefix selection shows the stored raw role, supports keyboard Tab/Enter and opens with the candidate pin', async ({
+  page,
+}) => {
+  const entries = [
+    symbolEntry(201, 'api_fn', { kind: 'function', lang: 'c' }),
+    symbolEntry(202, 'api_fn', { kind: 'function', lang: 'c' }),
+  ]
+  const locationRequests: URL[] = []
+  const fileRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => ({
+      json: symbolNamePrefixResponse(
+        url.searchParams.get('snapshot_id') ?? '',
+        url.searchParams.get('prefix') ?? '',
+        entries,
+      ),
+    }),
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 201) {
+        return {
+          json: symbolLocationLocated(snapshot, 201, entries[0], {
+            path: 'include/api.h',
+            role: 'declaration',
+            line: 2,
+          }),
+        }
+      }
+      return {
+        json: symbolLocationLocated(snapshot, 202, entries[1], {
+          path: 'src/api_impl.c',
+          role: 'definition',
+          line: 3,
+        }),
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.locator('#search').fill('api')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(2)
+  await page.locator('#search').focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.symbol-prefix-hit').nth(0)).toBeFocused()
+  // Tab is not intercepted: native focus moves to the second candidate.
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.symbol-prefix-hit').nth(1)).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('.cm-content')).toBeFocused()
+  await expect(page.locator('#filebar')).toContainText('src/api_impl.c')
+  await expect(page.locator('#symbol-location-context .symbol-location-role')).toHaveText(
+    'definition',
+  )
+  expect(locationRequests).toHaveLength(1)
+  expect(locationRequests[0].searchParams.get('symbol_id')).toBe('202')
+  expect(fileRequests.every((url) => url.searchParams.get('snapshot_id') === SNAPSHOT)).toBe(
+    true,
+  )
+  expect(new URL(page.url()).searchParams.get('line')).toBe('3')
+
+  // Back restores candidates; selecting the declaration identity displays the
+  // raw declaration role and never labels it definition.
+  await page.goBack()
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(2)
+  await page.locator('#search').focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(page.locator('.symbol-prefix-hit').nth(0)).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#filebar')).toContainText('include/api.h')
+  await expect(page.locator('#symbol-location-context .symbol-location-role')).toHaveText(
+    'declaration',
+  )
+  await expect(page.locator('#symbol-location-context')).not.toContainText(
+    'definition',
+  )
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-role',
+    'declaration',
+  )
+  expect(locationRequests).toHaveLength(2)
+  expect(locationRequests[1].searchParams.get('symbol_id')).toBe('201')
+  expect(locationRequests[1].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('line')).toBe('2')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('symbol prefix location errors and no_readable_location keep candidates and file context without fallback', async ({
+  page,
+}) => {
+  const entries = [301, 302, 303, 304, 305, 306, 307].map((id) =>
+    symbolEntry(id, `case_${id}`, { kind: 'function', lang: 'c' }),
+  )
+  const locationRequests: URL[] = []
+  const fileRequests: URL[] = []
+  const fallbackRequests: string[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => ({
+      json: symbolNamePrefixResponse(
+        url.searchParams.get('snapshot_id') ?? '',
+        url.searchParams.get('prefix') ?? '',
+        entries,
+      ),
+    }),
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      const entry = entries.find((e) => e.symbol_id === id)!
+      if (id === 301) {
+        return {
+          json: {
+            snapshot_id: snapshot,
+            symbol_id: id,
+            name: entry.name,
+            scheme: entry.scheme,
+            kind: entry.kind,
+            lang: entry.lang,
+            container: entry.container,
+            status: 'no_readable_location',
+          },
+        }
+      }
+      if (id === 302) {
+        return {
+          status: 404,
+          json: { error: 'symbol 302 not found in snapshot', code: 'not_found' },
+        }
+      }
+      if (id === 303) {
+        return {
+          status: 500,
+          json: { error: 'symbol location query failed', code: 'internal' },
+        }
+      }
+      if (id === 304) {
+        return {
+          status: 500,
+          json: {
+            error:
+              'symbol location query exceeded the bounded location inspection limit',
+            code: 'symbol_location_limit_exceeded',
+          },
+        }
+      }
+      if (id === 305) {
+        return {
+          status: 409,
+          json: { error: 'snapshot mismatch', code: 'snapshot_mismatch' },
+        }
+      }
+      if (id === 306) {
+        return {
+          json: symbolLocationLocated(snapshot, 999, entry, {
+            path: 'src/wrong.c',
+            role: 'definition',
+            line: 1,
+          }),
+        }
+      }
+      return {
+        json: symbolLocationLocated('other-snapshot', id, entry, {
+          path: 'src/late-pin.c',
+          role: 'definition',
+          line: 1,
+        }),
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/file') fileRequests.push(url)
+    if (
+      pathname === '/api/v1/symbols' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.locator('#search').fill('case')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(7)
+  const initialUrl = page.url()
+  const initialHistoryLength = await page.evaluate(() => history.length)
+
+  // Known identity with no readable location: 200 status, no location, stays
+  // on the candidate view, keeps keyboard focus on the selected row.
+  const row301 = page.locator('.symbol-prefix-hit[data-symbol-id="301"]')
+  await row301.focus()
+  await page.keyboard.press('Enter')
+  const noReadable = page.locator('.symbol-location-no-readable')
+  await expect(noReadable).toBeVisible()
+  await expect(noReadable).toHaveAttribute('role', 'status')
+  await expect(noReadable).toHaveAttribute('data-location-status', 'no_readable_location')
+  await expect(noReadable).toHaveAttribute('data-symbol-id', '301')
+  await expect(noReadable).toHaveAttribute('data-snapshot-id', SNAPSHOT)
+  await expect(noReadable).toContainText('No readable location for case_301')
+  await expect(noReadable).toContainText('candidate list is preserved')
+  await expect(row301).toBeFocused()
+  await expect(page.locator('.symbol-location-error')).toHaveCount(0)
+  await expect(page.locator('.symbol-location-loading')).toHaveCount(0)
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(7)
+  expect(fileRequests).toHaveLength(0)
+  expect(page.url()).toBe(initialUrl)
+  expect(await page.evaluate(() => history.length)).toBe(initialHistoryLength)
+
+  // 404 not_found: distinct recoverable error, no fallback stats takeover.
+  await page.locator('.symbol-prefix-hit[data-symbol-id="302"]').click()
+  const notFound = page.locator('.symbol-location-error.symbol-location-not-found')
+  await expect(notFound).toBeVisible()
+  await expect(notFound).toHaveAttribute('data-http-status', '404')
+  await expect(notFound).toHaveAttribute('data-error-code', 'not_found')
+  await expect(notFound).toContainText('Symbol location not found (404 not_found)')
+  await expect(notFound).toContainText('candidate list is preserved')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(7)
+  expect(fileRequests).toHaveLength(0)
+  expect(page.url()).toBe(initialUrl)
+  await expect(page.locator('#stats button')).toHaveCount(0)
+
+  // 500 internal and the separate hard-limit error never become no-readable.
+  await page.locator('.symbol-prefix-hit[data-symbol-id="303"]').click()
+  const internal = page.locator('.symbol-location-error.symbol-location-failed')
+  await expect(internal).toBeVisible()
+  await expect(internal).toHaveAttribute('data-http-status', '500')
+  await expect(internal).toHaveAttribute('data-error-code', 'internal')
+  await expect(internal).toContainText('Symbol location failed (500 internal)')
+  await expect(page.locator('.symbol-location-no-readable')).toHaveCount(0)
+  await page.locator('.symbol-prefix-hit[data-symbol-id="304"]').click()
+  const limit = page.locator('.symbol-location-error.symbol-location-failed')
+  await expect(limit).toBeVisible()
+  await expect(limit).toHaveAttribute('data-http-status', '500')
+  await expect(limit).toHaveAttribute('data-error-code', 'symbol_location_limit_exceeded')
+  await expect(limit).toContainText('symbol_location_limit_exceeded')
+  await expect(page.locator('.symbol-location-no-readable')).toHaveCount(0)
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(7)
+
+  // Identity/snapshot response mismatches never open the wrong target.
+  await page.locator('.symbol-prefix-hit[data-symbol-id="306"]').click()
+  const mismatch = page.locator('.symbol-location-error.symbol-location-failed')
+  await expect(mismatch).toBeVisible()
+  await expect(mismatch).toHaveAttribute('data-http-status', '502')
+  await expect(mismatch).toHaveAttribute('data-error-code', 'symbol_location_mismatch')
+  expect(fileRequests).toHaveLength(0)
+  await page.locator('.symbol-prefix-hit[data-symbol-id="305"]').click()
+  const snapshotError = page.locator(
+    '.symbol-location-error.symbol-location-snapshot-mismatch',
+  )
+  await expect(snapshotError).toBeVisible()
+  await expect(snapshotError).toHaveAttribute('data-http-status', '409')
+  await expect(snapshotError).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(snapshotError).toContainText('Snapshot mismatch (409 snapshot_mismatch)')
+  await expect(snapshotError).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(7)
+  expect(fileRequests).toHaveLength(0)
+  expect(page.url()).toBe(initialUrl)
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+  await expect(page.locator('#stats button')).toHaveText('Reload')
+
+  // A wrong response snapshot pin is dropped as 409 too.
+  await page.locator('.symbol-prefix-hit[data-symbol-id="307"]').click()
+  await expect(page.locator('.symbol-location-error.symbol-location-snapshot-mismatch')).toBeVisible()
+  await expect(page.locator('.symbol-location-error.symbol-location-snapshot-mismatch')).toHaveAttribute(
+    'data-http-status',
+    '409',
+  )
+  expect(fileRequests).toHaveLength(0)
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(7)
+  expect(page.url()).toBe(initialUrl)
+  expect(fallbackRequests).toEqual([])
+  expect(locationRequests.every((req) => req.searchParams.get('snapshot_id') === SNAPSHOT)).toBe(
+    true,
+  )
+  for (const req of locationRequests) {
+    expect([...req.searchParams.keys()].sort()).toEqual([
+      'snapshot_id',
+      'symbol_id',
+    ])
+  }
+})
+
+test('symbol prefix selection recovers to a valid located candidate after errors', async ({
+  page,
+}) => {
+  const entries = [401, 402].map((id) =>
+    symbolEntry(id, `rec_${id}`, { kind: 'function', lang: 'c' }),
+  )
+  const locationRequests: URL[] = []
+  const fileRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => ({
+      json: symbolNamePrefixResponse(
+        url.searchParams.get('snapshot_id') ?? '',
+        url.searchParams.get('prefix') ?? '',
+        entries,
+      ),
+    }),
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 401) {
+        return {
+          status: 404,
+          json: { error: 'symbol not found', code: 'not_found' },
+        }
+      }
+      return {
+        json: symbolLocationLocated(snapshot, 402, entries[1], {
+          path: 'src/defs.c',
+          role: 'definition',
+          line: 1,
+        }),
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.locator('#search').fill('rec')
+  await page.locator('#search').press('Enter')
+  await page.locator('.symbol-prefix-hit[data-symbol-id="401"]').click()
+  await expect(page.locator('.symbol-location-error.symbol-location-not-found')).toBeVisible()
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(2)
+  // Retrying the same failed candidate issues a fresh request and still
+  // preserves candidates when it fails again.
+  await page.locator('.symbol-prefix-hit[data-symbol-id="401"]').click()
+  await expect(page.locator('.symbol-location-error.symbol-location-not-found')).toBeVisible()
+  expect(locationRequests).toHaveLength(2)
+  await page.locator('.symbol-prefix-hit[data-symbol-id="402"]').click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(page.locator('#symbol-location-context .symbol-location-role')).toHaveText(
+    'definition',
+  )
+  await expect(page.locator('.symbol-location-message')).toHaveCount(0)
+  expect(fileRequests).toHaveLength(1)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+for (const missingFeature of [
+  'symbol_name_prefix_top_k',
+  'symbol_location_by_id',
+] as const) {
+  test(`symbol prefix mode is gated on both capabilities and deep links send zero requests when ${missingFeature} is missing`, async ({
+    page,
+  }) => {
+    await installMocks(page, {
+      symbolNamePrefixCapability: missingFeature !== 'symbol_name_prefix_top_k',
+      symbolLocationCapability: missingFeature !== 'symbol_location_by_id',
+      symbolNamePrefix: (url) => ({
+        json: symbolNamePrefixResponse(
+          url.searchParams.get('snapshot_id') ?? '',
+          url.searchParams.get('prefix') ?? '',
+          [symbolEntry(1, 'dup')],
+        ),
+      }),
+      symbolLocation: (url) => ({
+        json: symbolLocationLocated(
+          url.searchParams.get('snapshot_id') ?? '',
+          1,
+          symbolEntry(1, 'dup'),
+          { path: 'src/defs.c', role: 'definition', line: 1 },
+        ),
+      }),
+    })
+    const forbidden: string[] = []
+    page.on('request', (request) => {
+      const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+      if (
+        pathname === '/api/v1/symbols/name-prefix' ||
+        pathname === '/api/v1/symbols/location' ||
+        pathname === '/api/v1/symbols' ||
+        pathname === '/api/v1/search' ||
+        pathname === '/api/v1/files' ||
+        pathname === '/api/v1/files/basename' ||
+        pathname === '/api/v1/files/basename-prefix' ||
+        pathname === '/api/v1/files/prefix'
+      ) {
+        forbidden.push(pathname)
+      }
+    })
+    await page.goto('./?q=dup&mode=symbol-prefix')
+    const unavailable = page.locator('.symbol-prefix-unavailable')
+    await expect(unavailable).toBeVisible()
+    await expect(unavailable).toContainText(
+      'Symbol name prefix search is unavailable on this server.',
+    )
+    await expect(unavailable).toContainText('features.symbol_name_prefix_top_k')
+    await expect(unavailable).toContainText('features.symbol_location_by_id')
+    await expect(unavailable).toContainText('no fallback')
+    await expect(page.locator('.symbol-prefix-hit')).toHaveCount(0)
+    await expect(page.locator('#search')).toHaveValue('dup')
+    await expect(page.locator('#search-mode')).toHaveValue('symbol-prefix')
+    expect(
+      await page.locator('#search-mode-symbol-prefix').evaluate((el: HTMLOptionElement) => ({
+        disabled: el.disabled,
+        hidden: el.hidden,
+      })),
+    ).toEqual({ disabled: true, hidden: true })
+    await page.waitForTimeout(150)
+    expect(forbidden).toEqual([])
+    expect(new URL(page.url()).searchParams.get('mode')).toBe('symbol-prefix')
+    expect(new URL(page.url()).searchParams.get('q')).toBe('dup')
+
+    // Existing modes are not downgraded or replaced; Full still works.
+    await page.selectOption('#search-mode', 'full')
+    await page.locator('#search').fill('panic')
+    await page.locator('#search').press('Enter')
+    await expect(page.locator('.hit').first()).toBeVisible()
+    expect(new URL(page.url()).searchParams.get('mode')).toBeNull()
+    expect(
+      forbidden.every(
+        (pathname) =>
+          pathname === '/api/v1/search' || pathname === '/api/v1/files',
+      ),
+    ).toBe(true)
+  })
+}
+
+test('symbol prefix delayed candidate and location responses are dropped across query, mode, file and focus changes', async ({
+  page,
+}) => {
+  interface Gate {
+    promise: Promise<void>
+    release: () => void
+    started: Promise<void>
+    markStarted: () => void
+  }
+  const makeGate = (): Gate => {
+    let release!: () => void
+    let markStarted!: () => void
+    const promise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    return { promise, release, started, markStarted }
+  }
+  const prefixGates = new Map<string, Gate>()
+  const locationGates = new Map<string, Gate>()
+  const entries = [
+    symbolEntry(601, 'dup'),
+    symbolEntry(611, 'race_a'),
+    symbolEntry(612, 'race_b'),
+  ]
+  const symbolRequests: URL[] = []
+  const locationRequests: URL[] = []
+  const locationHttpRequests: URL[] = []
+  const fileRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefixGate: async (url) => {
+      const gate = prefixGates.get(url.searchParams.get('prefix') ?? '')
+      if (gate) {
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    symbolNamePrefix: (url) => {
+      symbolRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      if (prefix === 'dup') {
+        return {
+          json: symbolNamePrefixResponse(snapshot, prefix, [entries[0]]),
+        }
+      }
+      if (prefix === 'race') {
+        return {
+          json: symbolNamePrefixResponse(snapshot, prefix, entries.slice(1)),
+        }
+      }
+      if (prefix === 'slow-q') {
+        return {
+          json: symbolNamePrefixResponse(snapshot, prefix, [
+            symbolEntry(699, 'stale_slow'),
+          ]),
+        }
+      }
+      return { json: symbolNamePrefixResponse(snapshot, prefix, []) }
+    },
+    symbolLocationGate: async (url) => {
+      const gate = locationGates.get(url.searchParams.get('symbol_id') ?? '')
+      if (gate) {
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 611) {
+        return {
+          json: symbolLocationLocated(snapshot, 611, entries[1], {
+            path: 'src/defs.c',
+            role: 'definition',
+            line: 1,
+          }),
+        }
+      }
+      if (id === 612) {
+        return {
+          json: symbolLocationLocated(snapshot, 612, entries[2], {
+            path: 'src/include.c',
+            role: 'declaration',
+            line: 2,
+          }),
+        }
+      }
+      return {
+        json: symbolLocationLocated(snapshot, 601, entries[0], {
+          path: 'src/defs.c',
+          role: 'definition',
+          line: 2,
+        }),
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+    if (pathname === '/api/v1/symbols/location') {
+      locationHttpRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.locator('#search').fill('dup')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(1)
+
+  // 1) Old candidate response cannot overwrite a newer query.
+  let gate = makeGate()
+  prefixGates.set('slow-q', gate)
+  await page.locator('#search').fill('slow-q')
+  await page.locator('#search').press('Enter')
+  await gate.started
+  prefixGates.delete('slow-q')
+  await page.locator('#search').fill('dup')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit .tx')).toHaveText(
+    'dup · lang c · l1 · container —',
+  )
+  gate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(1)
+  await expect(page.locator('.symbol-prefix-hit .tx')).toHaveText(
+    'dup · lang c · l1 · container —',
+  )
+  expect(new URL(page.url()).searchParams.get('q')).toBe('dup')
+
+  // 2) Old candidate response cannot overwrite switching to File path.
+  gate = makeGate()
+  prefixGates.set('slow-q', gate)
+  await page.locator('#search').fill('slow-q')
+  await page.locator('#search').press('Enter')
+  await gate.started
+  prefixGates.delete('slow-q')
+  await page.selectOption('#search-mode', 'file')
+  await page.locator('#search').fill('needle')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.file-hit')).toContainText('src/systemcalls.c')
+  gate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.file-hit')).toContainText('src/systemcalls.c')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(0)
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('file')
+
+  // 3) A slower location response for A cannot overwrite the opened B; the
+  // search URL/history is unchanged while the location request is in flight.
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.locator('#search').fill('race')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(2)
+  const raceUrl = page.url()
+  const raceHistoryLength = await page.evaluate(() => history.length)
+  const gateA = makeGate()
+  locationGates.set('611', gateA)
+  const row611Pending = page.locator('.symbol-prefix-hit[data-symbol-id="611"]')
+  await row611Pending.click()
+  await gateA.started
+  locationGates.delete('611')
+  // Repeated activation of the same in-flight selection does not send a
+  // duplicate #105 request.
+  await row611Pending.click()
+  await expect(page.locator('.symbol-location-loading')).toBeVisible()
+  await expect(page.locator('.symbol-location-loading')).toContainText(
+    'Locating race_a in snapshot',
+  )
+  expect(
+    locationHttpRequests.filter(
+      (request) => request.searchParams.get('symbol_id') === '611',
+    ),
+  ).toHaveLength(1)
+  expect(page.url()).toBe(raceUrl)
+  expect(await page.evaluate(() => history.length)).toBe(raceHistoryLength)
+  await page.locator('.symbol-prefix-hit[data-symbol-id="612"]').click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(page.locator('#symbol-location-context .symbol-location-role')).toHaveText(
+    'declaration',
+  )
+  const fileRequestsAfterB = fileRequests.length
+  gateA.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#symbol-location-context .symbol-location-role')).toHaveText(
+    'declaration',
+  )
+  expect(fileRequests).toHaveLength(fileRequestsAfterB)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/include.c')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('2')
+
+  // 4) A location response whose keyboard row lost focus before completion
+  // opens the fixed file but never steals focus back from the moved target.
+  await page.goBack()
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(2)
+  const gateFocus = makeGate()
+  locationGates.set('611', gateFocus)
+  const row611 = page.locator('.symbol-prefix-hit[data-symbol-id="611"]')
+  await row611.focus()
+  await page.keyboard.press('Enter')
+  await gateFocus.started
+  locationGates.delete('611')
+  await page.locator('#search').focus()
+  gateFocus.release()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(page.locator('#search')).toBeFocused()
+
+  // 5) A location response arriving after switching mode cannot replace the
+  // newer mode's results or open a file.
+  await page.goBack()
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(2)
+  const fileCountBeforeSwitch = fileRequests.length
+  const gateStale = makeGate()
+  locationGates.set('611', gateStale)
+  await page.locator('.symbol-prefix-hit[data-symbol-id="611"]').click()
+  await gateStale.started
+  locationGates.delete('611')
+  await page.selectOption('#search-mode', 'full')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  const fullUrl = page.url()
+  gateStale.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('.symbol-location-message')).toHaveCount(0)
+  expect(fileRequests).toHaveLength(fileCountBeforeSwitch)
+  expect(page.url()).toBe(fullUrl)
+  expect(new URL(page.url()).searchParams.get('mode')).toBeNull()
+  expect(locationRequests.every((req) => req.searchParams.get('snapshot_id') === SNAPSHOT)).toBe(
+    true,
+  )
+})
+
+test('symbol prefix pinned search records requestPin, restores Back/Forward and rejects unavailable old pins without requests', async ({
+  page,
+}) => {
+  const prefixRequests: URL[] = []
+  const locationRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      prefixRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      return {
+        json: symbolNamePrefixResponse(snapshot, prefix, [
+          symbolEntry(701, 'p/candidate'),
+        ]),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      return {
+        json: symbolLocationLocated(
+          snapshot,
+          701,
+          symbolEntry(701, 'p/candidate'),
+          { path: 'src/defs.c', role: 'definition', line: 2 },
+        ),
+      }
+    },
+  })
+  await page.goto(
+    `./?q=old&mode=symbol-prefix&snapshot_id=${OLD_SNAPSHOT}`,
+  )
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    `Pinned snapshot ${OLD_SNAPSHOT} is unavailable`,
+  )
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    'No fallback to the current snapshot',
+  )
+  await page.waitForTimeout(150)
+  expect(prefixRequests).toHaveLength(0)
+  expect(locationRequests).toHaveLength(0)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(OLD_SNAPSHOT)
+
+  await page.goto('./')
+  await expect(page.locator('#stats')).toContainText('2 files')
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.locator('#search').fill('dup')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(1)
+  let url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('dup')
+  expect(url.searchParams.get('mode')).toBe('symbol-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(prefixRequests).toHaveLength(1)
+  expect(prefixRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.locator('.symbol-prefix-hit').click()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-snapshot-id',
+    SNAPSHOT,
+  )
+  expect(locationRequests).toHaveLength(1)
+  expect(locationRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.goBack()
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(1)
+  await expect(page.locator('#search')).toHaveValue('dup')
+  await expect(page.locator('#search-mode')).toHaveValue('symbol-prefix')
+  url = new URL(page.url())
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // History-restored old pinned snapshot: unavailable, Enter rejected with
+  // zero requests, then Forward recovers and submits on the loaded pin.
+  await page.evaluate((oldPinnedUrl) => {
+    const currentPath = location.pathname + location.search
+    history.pushState({}, '', oldPinnedUrl)
+    history.pushState({}, '', currentPath)
+  }, `./?q=old&mode=symbol-prefix&snapshot_id=${OLD_SNAPSHOT}`)
+  await page.goBack()
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('#search')).toHaveValue('old')
+  await expect(page.locator('#search-mode')).toHaveValue('symbol-prefix')
+  const requestsBeforeEnter = prefixRequests.length
+  const locationBeforeEnter = locationRequests.length
+  const urlBeforeEnter = page.url()
+  const historyBeforeEnter = await page.evaluate(() => history.length)
+  await page.locator('#search').focus()
+  await page.locator('#search').press('Enter')
+  await page.waitForTimeout(150)
+  expect(prefixRequests).toHaveLength(requestsBeforeEnter)
+  expect(locationRequests).toHaveLength(locationBeforeEnter)
+  expect(page.url()).toBe(urlBeforeEnter)
+  expect(await page.evaluate(() => history.length)).toBe(historyBeforeEnter)
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+
+  await page.goForward()
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(1)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.locator('#search').fill('fresh')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit .tx')).toContainText('p/candidate')
+  expect(prefixRequests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('fresh')
+  expect(url.searchParams.get('mode')).toBe('symbol-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationRequests).toHaveLength(locationBeforeEnter)
+})
+
+test('symbol prefix capability leaves full, file path and existing filename-prefix search paths unchanged', async ({
+  page,
+}) => {
+  const symbolRequests: URL[] = []
+  const locationRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    fileBasenameCapability: true,
+    fileBasenamePrefixCapability: true,
+    filePathPrefixCapability: true,
+    fileBasenamePrefix: (url) => ({
+      json: basenamePrefixResponse(
+        url.searchParams.get('snapshot_id') ?? '',
+        url.searchParams.get('prefix') ?? '',
+        ['a/dup.c'],
+      ),
+    }),
+    symbolNamePrefix: (url) => {
+      symbolRequests.push(url)
+      return {
+        json: symbolNamePrefixResponse(
+          url.searchParams.get('snapshot_id') ?? '',
+          url.searchParams.get('prefix') ?? '',
+          [symbolEntry(801, 'dup_symbol')],
+        ),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      return {
+        json: symbolLocationLocated(
+          url.searchParams.get('snapshot_id') ?? '',
+          801,
+          symbolEntry(801, 'dup_symbol'),
+          { path: 'src/defs.c', role: 'definition', line: 1 },
+        ),
+      }
+    },
+  })
+  await openApp(page)
+  for (const id of [
+    '#search-mode-symbol-prefix',
+    '#search-mode-basename',
+    '#search-mode-basename-prefix',
+    '#search-mode-path-prefix',
+  ]) {
+    await expect(page.locator(id)).toBeEnabled()
+  }
+  await page.locator('#search').fill('panic')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('mode')).toBeNull()
+
+  await page.selectOption('#search-mode', 'file')
+  await page.locator('#search').fill('needle')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.file-hit')).toContainText('src/systemcalls.c')
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('file')
+
+  await page.selectOption('#search-mode', 'basename-prefix')
+  await page.locator('#search').fill('dup')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.basename-prefix-hit .tx')).toHaveText('a/dup.c')
+  expect(symbolRequests).toHaveLength(0)
+  expect(locationRequests).toHaveLength(0)
+
+  await page.locator('#search').fill('')
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.locator('#search').fill('dup')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(1)
+  expect(symbolRequests).toHaveLength(1)
+  expect(locationRequests).toHaveLength(0)
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('symbol-prefix')
+})

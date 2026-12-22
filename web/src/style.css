@@ -1016,6 +1016,56 @@ header {
   font-size: 11.5px;
 }
 
+.symbol-location-message {
+  margin: 10px 0 12px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.symbol-location-loading {
+  color: var(--muted);
+  background: var(--panel);
+}
+
+.symbol-location-no-readable {
+  border-color: #d4a72c;
+  background: #fff8c5;
+  color: var(--text);
+}
+
+.symbol-location-error {
+  border-color: var(--error);
+  background: #ffebe9;
+  color: var(--error);
+}
+
+#symbol-location-context {
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border);
+  background: #eef6ff;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+}
+
+#symbol-location-context[hidden] {
+  display: none;
+}
+
+.symbol-location-role {
+  font-weight: 700;
+  color: var(--accent);
+}
+
 .path-prefix-end,
 .path-prefix-inactive {
   border-color: var(--border);

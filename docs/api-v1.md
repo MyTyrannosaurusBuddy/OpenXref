@@ -2841,6 +2841,103 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
     `cargo test -p xref-server --lib symbol_location_error_mapping -- --nocapture`、
     `cargo test -p xref-cli --test symbol_location_serve -- --nocapture`。
 
+## 8.6 Web 显式「Symbol name prefix」模式与选中定位（#106）
+
+纯 Web 路径（`web/src/main.ts` / `index.html` / `style.css`），复用 #103
+候选与 #105 单身份定位 HTTP；不改后端、旧全文/文件名/路径搜索入口或新的
+URL 协议，不做按键自动补全、模糊/qualified 查询、分页、全候选/多定义展开
+或跨仓。模式沿用既有 `?q=...&mode=...&snapshot_id=...` URL 规则：
+`mode=symbol-prefix`，`#search-mode-symbol-prefix` 标签 `Symbol name prefix`。
+
+- **双 capability 门禁**：仅当 `features.symbol_name_prefix_top_k === true`
+  **且** `features.symbol_location_by_id === true` 才展示可用 option；任一
+  缺失/能力请求失败时 option `disabled hidden`，直接访问
+  `?q=...&mode=symbol-prefix` 显示可见 `.symbol-prefix-unavailable`
+  （同时提及两个 feature 名与 no-fallback），对 #103/#105/旧
+  symbols/search/files 等零请求，不降级或替换为其它模式；Full/File path/
+  Exact filename/Filename prefix/Path prefix 等旧入口保持不变。
+- **显式提交只调 #103 一次**：`runSearch` 对 `symbol-prefix` 只发
+  `GET /api/v1/symbols/name-prefix?snapshot_id=<requestPin>&prefix=<prefix>`
+  （严格两参数，无 `limit`/offset/cursor/budget，使用服务端默认 K=20）；
+  `prefix` 只经一次 `encodeURIComponent`，保持原始字面（不 trim、不改大小写、
+  不做 Unicode 归一化；空格、中文/`é`、`%`/`_`/`*` 均普通字符；输入原样进
+  URL 的 `q`）。固定模式提交与 #88/#91/#98 一样把捕获的 `requestPin` 写入
+  历史 `?q=...&mode=symbol-prefix&snapshot_id=...`；历史恢复/刷新到旧 pin
+  时沿用 `.snapshot-unavailable` 且零候选请求，Enter 不会隐式迁移到当前代。
+- **候选展示**：`.symbol-prefix-hit` 原生 button 按 #103 返回顺序逐项渲染
+  `entries`（不合并同名、不本地重排、不查未选候选位置）；`.ln` 显示 `kind`，
+  `.tx` 显示 `name · lang <lang|—> · <scheme> · container <container|—>`，
+  行上带 `data-symbol-id`/`data-name`/`data-kind`/`data-lang`/`data-scheme`/
+  `data-container`/`data-snapshot-id`。`truncated=true` 时显示
+  `.symbol-prefix-truncated`（说明默认 K 截断、无 Load more/分页），无
+  `.search-more`；空结果显示 `.symbol-prefix-empty`；候选失败显示
+  `.symbol-prefix-error`（`data-http-status`/`data-error-code`；400 为
+  `Invalid symbol name prefix`、409 说明无 CURRENT 兜底、500 通用失败），
+  不切到旧 `/api/v1/symbols`、全文或同名匹配。
+- **选中后只调 #105 一次**：点击或键盘 Enter 明确选择某候选后，仅发送
+  `GET /api/v1/symbols/location?snapshot_id=<候选响应的 snapshot_id>&symbol_id=<候选十进制 symbol_id>`
+  （严格两参数；同一在途选择重复激活不重复发请求；不同候选或失败后重试可
+  再发）。响应必须与候选的 `snapshot_id`、`symbol_id`、`name`、`scheme`、
+  `kind`、`lang`、`container` 全匹配，否则按通用失败 `502
+  symbol_location_mismatch` 丢弃且不打开文件。选中的请求不递增
+  `searchRequestSeq`/`viewEpoch`/`detailEpoch`、不写 URL/history/stats；仅
+  在 `located` 成功后调用既有固定快照 `openFile`（它才推进视图意图与历史）。
+- **located 复用固定快照文件视图**：按响应 `location.path` 与 1-based
+  `location.line` 打开（内部转为 `openFile` 的 0-based line，URL 记录
+  `line=<1-based>` 与文件 pin 为候选原 `snapshot_id`）；不传 `char`、不做
+  字节列高亮、不做 UTF-16 转换、不使用 `start_byte/end_byte` 计算列。文件
+  视图在 `#filebar` 下方新增 `#symbol-location-context` 横幅，显示
+  `Selected symbol: <name> · role <raw role> · <kind> · lang ... · container
+  ... · line <line> · symbol <id> · snapshot <pin>`，`.symbol-location-role`
+  原样显示存储 role（`declaration` 绝不写成 `definition`），并带
+  `data-symbol-role`/`data-symbol-id`/`data-snapshot-id`/`data-line`/
+  `data-path`；该 role 横幅是选择上下文，不新增 URL 参数，刷新/直接打开文件
+  URL 不重建、旧入口打开文件不带此上下文且横幅隐藏。键盘 Enter 仅在明确
+  键盘意图且行仍保持焦点时把焦点交给编辑器；鼠标点击、焦点已移走或迟响应
+  均不抢焦点；Tab 不拦截，原生行按钮与既有 Arrow/Home/End/Esc 列表键盘导航
+  兼容。
+- **no_readable_location 与错误分流（均保留候选/原文件上下文、不跳代）**：
+  - 200 `status:"no_readable_location"`（无 location 字段）→ 追加
+    `.symbol-location-message.symbol-location-no-readable`（`role=status`，
+    `data-location-status=no_readable_location`、`data-symbol-id`/
+    `data-snapshot-id`），说明身份存在但无可读位置、候选保留、不查 CURRENT/
+    旧 symbols/同名；不打开文件、不改 URL/history/候选。
+  - 404 `not_found` → `.symbol-location-error.symbol-location-not-found`
+    （`role=alert`、`data-http-status=404`、`data-error-code=not_found`），
+    保留候选、URL/history、stats 不切代，不回落旧接口。
+  - 409 `snapshot_mismatch`（含响应 pin 不匹配）→
+    `.symbol-location-error.symbol-location-snapshot-mismatch`（`data-http-status=409`、
+    `data-error-code=snapshot_mismatch`），明确请求 pin 与 no fallback，并沿用
+    既有 `showSnapshotError` 的 stats Reload 提示；候选仍保留、不打开文件、
+    URL pin 不变。
+  - 其它失败/500（含独立 `symbol_location_limit_exceeded`）→
+    `.symbol-location-error.symbol-location-failed`（`data-http-status`/`data-error-code`），
+    绝不显示为 no-readable；候选保留、无 fallback 请求。加载中显示
+    `.symbol-location-loading`（`role=status`），结束后移除；每次新选择替换上一条
+    位置消息。
+- **竞态与失效**：独立 `symbolLocationRequestSeq` + `activeSymbolLocationRequest`
+  + 捕获的 `searchRequestSeq`/`viewEpoch`/`detailEpoch`/query/mode/pin/候选视图
+  对象/行 batch 校验；换查询、换模式（含空草稿 change）、换快照/历史
+  Back/Forward、打开文件/目录、409 或清空 xref 时递增/失效并清除正在加载的
+  位置消息；迟到的候选或定位响应被丢弃，不覆盖当前视图、不打开文件、不改
+  URL/history、不抢已移走焦点。候选请求沿用既有 `searchRequestSeq` +
+  captured query/mode/pin/epoch stale 守卫。
+- **测试**：`web/tests/xref-nav.spec.ts` 新增 10 项 hermetic 测试（严格两参数/
+  默认 K/字面前缀/空态/400/未选候选零定位、候选搜索 409/wrong response pin/500
+  显式错误无兜底、declaration/definition raw role 与键盘 Tab/Enter、
+  no_readable/404/500/limit/409/wrong pin/wrong identity 错误保留候选与恢复、
+  双 capability 任一缺失零请求深链接、迟候选与迟定位跨查询/模式/焦点/切换丢弃
+  且同选择在途去重、固定 pin 历史/Back/Forward/旧 pin 零请求、旧 Full/File
+  path/Filename prefix 回归；全套 `npm run test:ui` **216 passed**）。
+  `web/tests/symbol-prefix-real.e2e.ts` 4 项真实 Git A/B 双代 + 实际 TCP
+  `xref serve --snapshot` + Chromium 测试：真实 #103/#105 HTTP 逐项对拍
+  （同名两 ID 两点位/两行、默认 K=20 截断与字面空格/Unicode/`%_*`、声明/
+  定义 raw role、CRLF+`é` 行 2 字节列 14、no_readable 拦截保留候选并恢复、
+  双代 rename/remove/add/dirty/CURRENT 隔离、跨 pin 409、旧 pin 链接零请求、
+  能力缺失零请求、键盘 Tab/Enter、迟候选/迟定位丢弃）。复现：
+  `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts symbol-prefix-real.e2e.ts`
+  与 `cd web && npm run test:ui`。
+
 ## 9. `GET /api/v1/refs`
 
 请求：`symbol_id`、`limit`（默认 **100**，服务端上限 1000）、`offset?`、
