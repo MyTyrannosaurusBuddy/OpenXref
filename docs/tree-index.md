@@ -153,9 +153,12 @@ bucket）。
 
 ## 精确 basename Top-K（#86）
 
-- 范围仅限 `xref-index` 库内：新增
+- 范围仅限 `xref-index` 库内：外部公开入口为
+  `Searcher::file_basename_top_k(basename, Option<usize>) -> Result<BasenameTopKPage>`
+  （#89 review hardening 后，同代元数据低层 helper
   `PathDirectoryIndex::query_basename_top_k(basename, limit, files) -> Result<(Vec<BasenameEntry>, bool, BasenameTopKWork)>`
-  与 `Searcher::file_basename_top_k(basename, Option<usize>) -> Result<BasenameTopKPage>`；
+  收窄为 `pub(crate)`，仅 crate 内 Searcher 与模块单测使用；仓外无法混传
+  快照元数据，公开行为仍由 Searcher 入口提供）；
   返回 `BasenameTopKPage { basename, limit, entries, truncated, work }`、
   `BasenameEntry { file_id, path, lang, size, mtime }`、`BasenameTopKWork`；默认
   `DEFAULT_BASENAME_LIMIT=20`、硬上限 `MAX_BASENAME_LIMIT=100`，非法 limit
@@ -200,8 +203,8 @@ bucket）。
   `path_comparisons` 查询期恒为 0（排序在 snapshot 构建期完成）；
   `entries_returned = entries.len()`；`truncated` 当且仅当同名总数 > K
   （由第 K+1 条 lookahead 决定，不返回总数）。
-- **测试**（`crates/xref-index/tests/tree_index.rs` 新增 3 项，#86 交付时总 13 项；#89 后总 16 项）：
-  - `basename_top_k_100k_matches_oracle_with_special_names_and_bounded_work`：
+- **测试**（#86 原新增 3 项；#89 review hardening 后低层 10k/100k 合成计数测试位于 `crates/xref-index/src/tree_index.rs` 的 `tree_index::tests` 模块单测，Searcher/隔离测试保留在 `crates/xref-index/tests/tree_index.rs`）：
+  - `tree_index::tests::basename_top_k_100k_matches_oracle_with_special_names_and_bounded_work`（模块单测）：
     确定性构造 10,000 / 100,000 路径语料（无 RNG，等价固定种子；HashMap
     遍历顺序不影响排序结果；故意按完整路径反序分配 file id，
     使旧 id 序与路径序不同；含 2048 同名 `heavy.c`、13 同名 `rare.c`、7/8
@@ -216,7 +219,8 @@ bucket）。
     `heavy.c` 前两条路径升序但 id 降序（证明不是旧 id 序），`Case`/Unicode
     组合分解/空格/`%`/`_`/`*` 精确结果与 oracle 一致；同时验证低层
     `PathDirectoryIndex::query_basename_top_k` 对 limit 0/101、空串/`/`/`\`/NUL/
-    超长查询同样返回错误；统计
+    超长查询同样返回错误；`docs` 另含 compile_fail doctest 锁定低层 helper 在
+    仓外不可调用（`cargo test -p xref-index --doc` 2 passed）；统计
     `basename_file_links=F`、`basename_keys`/heap 随 10k→100k 增长；本地
     debug 诊断（`build_ms` 随运行波动，仅单次观测）：10k `keys=7728 links=10000
     basename_heap=1037782 total_heap=2247843`，100k `keys=97728 links=100000
@@ -237,7 +241,12 @@ bucket）。
     增量重建 gen B；新代返回新路径/新 basename，旧已加载 Searcher 仍返回旧
     路径（`a/dup.c`/`旧名.c`/`rename.c`）且看不到新 basename，回滚 CURRENT
     到 A 并重开后恢复旧结果；每处均与各自 snapshot metadata oracle 对拍。
-  复现：`cargo test -p xref-index --test tree_index basename -- --nocapture`。
+  复现：`cargo test -p xref-index --lib tree_index::tests::basename_top_k_100k -- --nocapture`（低层模块单测）与
+  `cargo test -p xref-index --test tree_index basename -- --nocapture`（Searcher/隔离集成测试）。
+- #86 review hardening：低层 `query_basename_top_k` 收窄为 `pub(crate)`；访问循环设
+  独立 `max_candidates = limit + 1` 上限（不依赖 `entries.push` 成功才停止），
+  元数据缺失立即返回错误，不跳过继续扫 bucket；低层元数据缺失/部分元数据单测
+  验证候选访问不越界（`tree_index::tests::basename_low_level_helpers_reject_missing_metadata_and_cap_access`）。
 - 明确未覆盖：不提供 total/续页/HTTP/CLI/Web/MCP、粗模糊/大小写不敏感/
   Unicode 归一化匹配、符号/目录递归/自动补全、新磁盘索引或 1M/AOSP release
   性能或 SLO 声明。
@@ -252,8 +261,13 @@ bucket）。
   #60/#74 完整路径前缀或 substring 语义；不做 HTTP/Web/CLI/MCP、自动补全、
   模糊/substring、符号、跨项目或 AOSP 性能承诺，不新增持久化格式/SQLite
   schema/INDEX_FORMAT/磁盘文件。
-- **API**：新增 `PathDirectoryIndex::query_basename_prefix_top_k(prefix, limit, files) -> Result<(Vec<BasenameEntry>, bool, BasenamePrefixTopKWork), BasenamePrefixQueryError>`
-  与 `Searcher::file_basename_prefix_top_k(snapshot_id, prefix, Option<usize>) -> Result<BasenamePrefixTopKPage, BasenamePrefixQueryError>`；
+- **API**：外部公开入口为
+  `Searcher::file_basename_prefix_top_k(snapshot_id, prefix, Option<usize>) -> Result<BasenamePrefixTopKPage, BasenamePrefixQueryError>`；
+  同代元数据低层 helper
+  `PathDirectoryIndex::query_basename_prefix_top_k(prefix, limit, files) -> Result<(Vec<BasenameEntry>, bool, BasenamePrefixTopKWork), BasenamePrefixQueryError>`
+  为 `pub(crate)`（仅 crate 内 Searcher 与模块单测可用；`PathDirectoryIndex`
+  公共文档含两条 `compile_fail` doctest，仓外无法调用低层 helper 混传快照
+  元数据）。
   返回 `BasenamePrefixTopKPage { snapshot_id, prefix, limit, entries, truncated, work }`，
   `entries` 复用现有 `BasenameEntry { file_id, path, lang, size, mtime }`；默认
   `DEFAULT_BASENAME_LIMIT=20`、硬上限 `MAX_BASENAME_LIMIT=100`、查询上限
@@ -261,8 +275,9 @@ bucket）。
   searcher 的快照不一致返回类型化
   `BasenamePrefixQueryError::SnapshotMismatch { requested, loaded }`，不打开或
   回落 CURRENT/其他代；`limit` 非法返回 `InvalidLimit { limit, max }`，前缀非法
-  返回 `InvalidPrefix { message }`，均不 clamp。page 返回实际 loaded snapshot
-  `snapshot_id`；**不提供 total/cursor/续页**。
+  返回 `InvalidPrefix { message }`，均不 clamp；crate 内低层防御性元数据缺失
+  返回 `MissingMetadata { file_id }`（Searcher 正常路径不产生）。page 返回实际
+  loaded snapshot `snapshot_id`；**不提供 total/cursor/续页**。
 - **有序键索引**：在 `PathDirectoryIndex::from_files`（每个不可变 snapshot
   构建一次并共享给精确/前缀查询）中，除 #86 的 `basename_order: HashMap<String, Vec<i64>>`
   预排序 bucket 外，额外构建 `basename_sorted_keys: Vec<String>`（distinct
@@ -287,11 +302,13 @@ bucket）。
   时对有序键序列的二分探测次数（至多 `ceil(log2(keys + 1))`，无命中也有定位
   探测）；`matching_keys_visited` 是定位后顺序迭代的真正匹配键数（每个匹配键
   至少一行，因此 `<= candidate_entries_accessed <= limit+1`）；
-  `candidate_entries_accessed` 是顺序读取的候选行数（恰为
+  `candidate_entries_accessed` 是顺序读取的候选行数（正常同代快照恰为
   `min(匹配行总数, limit+1)`，包含唯一一次 K+1 lookahead）；`path_comparisons`
   查询期恒为 0（路径排序在 snapshot 构建期完成）；`entries_returned =
-  entries.len()`。因此查询只做 O(log keys + K) 定位/候选工作，不扫描全仓、
-  不随无关文件或剩余命中线性增长。
+  entries.len()`。查询有独立防线：`candidate_entries_accessed` 到 `K+1` 时
+  **无条件停止**（不依赖 `entries.push` 成功），元数据缺失立即报错而不跳过
+  继续扫描（因此异常/缺失输入也不会线性遍历 bucket）。查询只做 O(log keys + K)
+  定位/候选工作，不扫描全仓、不随无关文件或剩余命中线性增长。
 - **构建/驻留开销**：每个 snapshot 构建一次；新增有序键序列保存 distinct
   basename 的克隆 `String`（仅键，不复制任何完整路径），构造和排序成本
   `O(K log K)`（K 为 distinct basename 数）；`DirectoryIndexStats` 新增
@@ -304,8 +321,8 @@ bucket）。
   或 CURRENT；已加载 A/B searcher 各自保留旧/新路径表，回滚 CURRENT 重开恢复
   旧结果；错 pin 返回类型化 `SnapshotMismatch`（含 requested/loaded），不回退
   到 CURRENT 或另一代。
-- **测试**（`crates/xref-index/tests/tree_index.rs` 新增 3 项，总 16 项）：
-  - `basename_prefix_top_k_100k_matches_oracle_with_common_prefix_and_bounded_work`：
+- **测试**（`crates/xref-index/src/tree_index.rs` 模块单测 3 项 + compile_fail doctest 2 项；`crates/xref-index/tests/tree_index.rs` 集成测试 14 项；低层 10k/100k 合成测试已移至模块单测，集成测试仅走公开 Searcher）：
+  - `tree_index::tests::basename_prefix_top_k_100k_matches_oracle_with_common_prefix_and_bounded_work`（模块单测）：
     确定性构造 10,000 / 100,000 路径语料（无 RNG；filler 为唯一无关 basename
     `fNNNNNN.c`；目标含单一大同名桶 `sched_heavy.c` 512 行、极常见前缀
     `sched_common_` 下 512 个 key × 2 路径 = 1024 行、边界 `b7.c` 7 行 /
@@ -323,10 +340,14 @@ bucket）。
     `b7` 恰 K 不截断、`b8` K+1 截断；NFC/NFD、字面 `*`、父目录负例精确；
     低层无效 limit/前缀返回 typed 错误；统计 heap 随 10k→100k 增长且包含在
     total 中。本机 debug 单次观测（仅记录，非 RSS/延迟 SLO）：`10k
-    build_ms=94.812 keys=8964 sorted_keys_heap=300923 total_heap=2605518 |
-    100k build_ms=1234.792 keys=98964 sorted_keys_heap=3270923
+    build_ms=95.066 keys=8964 sorted_keys_heap=300923 total_heap=2605518 |
+    100k build_ms=1214.129 keys=98964 sorted_keys_heap=3270923
     total_heap=21344644 | max_candidate_accessed=101 max_matching_keys=51
     max_key_probes_10k=14 max_key_probes_100k=17`（build_ms 随机器/运行波动）。
+  - `tree_index::tests::basename_low_level_helpers_reject_missing_metadata_and_cap_access`（模块单测）：
+    用 64 行同名 bucket 验证空/部分元数据下低层 exact/prefix helper 缺失即错误、
+    不跳过扫描；部分有效元数据 K=1 时 prefix/exact 均只访问 2 个候选（`K+1`），
+    证明访问上界不依赖 push 成功。
   - `basename_prefix_top_k_searcher_validates_query_and_typed_snapshot_pin`：
     真实临时索引（同名异目录 `a/dup.c`/`b/dup.c`/`a/dup_extra.c`、大小写
     `Dup_extra.c`/`File.c`/`file.c`、NFC/NFD、空格、字面 `%`/`_`、父目录
@@ -341,14 +362,23 @@ bucket）。
     各自对拍 snapshot oracle，A 只见旧路径、B 只见新路径；工作树脏文件/重建
     旧路径不可见；A/B/CURRENT 交叉错 pin 返回 typed `SnapshotMismatch`；
     回滚 CURRENT 到 A 重开恢复旧结果并拒绝 pin B。
-  复现：`cargo test -p xref-index --test tree_index basename_prefix -- --nocapture`。
+  复现：
+  - `cargo test -p xref-index --test tree_index`（集成测试 **14 passed**）
+  - `cargo test -p xref-index --lib tree_index::tests -- --nocapture`（模块单测 **3 passed**，含 #86/#89 低层 10k/100k 计数与元数据防线）
+  - `cargo test -p xref-index --doc`（**2 compile_fail passed**：仓外无法调用低层 exact/prefix helper）
+  - `cargo test -p xref-index --test tree_index basename_prefix -- --nocapture`（Searcher/真实 Git 集成 2 项）
+- #89 review hardening：低层 exact/prefix helper 均收窄 `pub(crate)`，仓外公开面
+  只保留带显式 pin 的 `Searcher` 方法；两条低层循环均加无条件 `K+1` 候选上限并
+  对缺失元数据报错（不跳过/不线性补扫）；`compile_fail` doctest 与模块单测覆盖
+  仓外不可混用与部分/缺失元数据边界；正常排序/存储/检索语义与 #86/#60/#74 行为
+  不变。
 - 明确未覆盖：不提供 total/续页/HTTP/Web/CLI/MCP、自动补全/交互、fuzzy/
   substring/符号/跨项目查询、AOSP 性能或 release 延迟/SLO 承诺；新增只读
   内存有序键序列不写任何持久化格式。
 
 ## 对拍与隔离测试
 
-`crates/xref-index/tests/tree_index.rs`（16 项，含 #38 基础/分页 7 项、#60 2 项、#74 1 项、#86 3 项、#89 3 项）：
+`crates/xref-index/tests/tree_index.rs`（14 项集成测试，含 #38 基础/分页 7 项、#60 2 项、#74 1 项、#86 2 项、#89 2 项；低层 #86/#89 合成 10k/100k 计数测试在 `src/tree_index.rs` 模块单测）：
 
 - `tree_matches_naive_scan_for_unicode_case_prefix_and_duplicates`：真实小样本
   index（Unicode 目录、大小写 `Case`、相似前缀 `a`/`ab`、重复 basename
