@@ -23,7 +23,7 @@
           <input
             id="search"
             aria-label="Search code"
-            aria-controls="results basename-prefix-suggestions path-prefix-suggestions"
+            aria-controls="results basename-prefix-suggestions path-prefix-suggestions symbol-prefix-suggestions"
             aria-autocomplete="list"
             aria-expanded="false"
             placeholder="Search  foo bar · &quot;exact phrase&quot; · /regex/ · file:*.h · lang:c++ · -path:test/"
@@ -42,6 +42,13 @@
             class="path-prefix-suggestions"
             role="listbox"
             aria-label="Path prefix suggestions"
+            hidden
+          ></div>
+          <div
+            id="symbol-prefix-suggestions"
+            class="symbol-prefix-suggestions"
+            role="listbox"
+            aria-label="Symbol name prefix suggestions"
             hidden
           ></div>
         </div>

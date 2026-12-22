@@ -8491,6 +8491,20 @@ function recordPathPrefixRequests(page: Page) {
   return { all, suggestions, explicit, continuations }
 }
 
+function recordSymbolPrefixSuggestions(page: Page) {
+  const all: URL[] = []
+  const suggestions: URL[] = []
+  const explicit: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (!url.pathname.endsWith('/api/v1/symbols/name-prefix')) return
+    all.push(url)
+    if (url.searchParams.get('limit') === '8') suggestions.push(url)
+    else explicit.push(url)
+  })
+  return { all, suggestions, explicit }
+}
+
 test('filename prefix mode sends only snapshot_id and prefix and renders literal rows', async ({
   page,
 }) => {
@@ -17802,4 +17816,2041 @@ test('symbol location file open failure preserves candidates and retries while o
   await expect(page.locator('#editor')).toBeHidden()
   await expect(page.locator('.hit')).toHaveCount(0)
   await expect(page.locator('.symbol-location-file-error')).toHaveCount(0)
+})
+
+test('symbol prefix suggestions debounce, send limit=8, preserve literal/order/identity and have no side effects', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const sameName = [
+    symbolEntry(3001, 'shared_name', {
+      scheme: 'l1',
+      kind: 'function',
+      lang: 'c',
+      container: null,
+    }),
+    symbolEntry(3002, 'shared_name', {
+      scheme: 'l1',
+      kind: 'function',
+      lang: 'c',
+      container: 'Outer',
+    }),
+    symbolEntry(3003, 'shared_name', {
+      scheme: 'scip',
+      kind: 'variable',
+      lang: '',
+      container: null,
+    }),
+  ]
+  const padded = '  A b%_* 中文  '
+  const paddedEntries = [
+    symbolEntry(3011, 'padded A'),
+    symbolEntry(3012, 'padded B', {
+      kind: 'variable',
+      lang: 'c++',
+      container: 'Outer',
+    }),
+  ]
+  const many = Array.from({ length: 9 }, (_, index) =>
+    symbolEntry(3020 + index, `bulk_${index}`, {
+      kind: 'function',
+      lang: 'c',
+    }),
+  )
+  const locationRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        if (prefix === 'shared') {
+          return {
+            json: symbolNamePrefixResponse(snapshot, prefix, sameName, false, 8),
+          }
+        }
+        if (prefix === padded) {
+          return {
+            json: symbolNamePrefixResponse(
+              snapshot,
+              prefix,
+              paddedEntries,
+              false,
+              8,
+            ),
+          }
+        }
+        if (prefix === 'many') {
+          return {
+            json: symbolNamePrefixResponse(snapshot, prefix, many, true, 8),
+          }
+        }
+        return {
+          json: symbolNamePrefixResponse(snapshot, prefix, [], false, 8),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(
+          snapshot,
+          prefix,
+          [symbolEntry(3100, 'explicit_only')],
+          false,
+          20,
+        ),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      return {
+        status: 500,
+        json: { error: 'unexpected location request', code: 'internal' },
+      }
+    },
+  })
+  const fallbackRequests: string[] = []
+  const req = recordSymbolPrefixSuggestions(page)
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/symbols' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix' ||
+      pathname === '/api/v1/files/prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  const list = page.locator('#symbol-prefix-suggestions')
+  const beforeUrl = page.url()
+  const beforeHistory = await page.evaluate(() => history.length)
+  const beforeStats = await page.locator('#stats').innerText()
+
+  // Continuous typing within one debounce pause sends at most one request.
+  await input.fill('s')
+  await input.fill('sh')
+  await input.fill('sha')
+  await input.fill('shared')
+  await page.clock.runFor(249)
+  expect(req.all).toHaveLength(0)
+  await page.clock.runFor(1)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  await page.clock.runFor(900)
+  expect(req.suggestions).toHaveLength(1)
+  const first = req.suggestions[0]
+  expect([...first.searchParams.keys()].sort()).toEqual([
+    'limit',
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(first.searchParams.get('limit')).toBe('8')
+  expect(first.searchParams.get('prefix')).toBe('shared')
+  expect(first.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(first.searchParams.has('offset')).toBe(false)
+  expect(first.searchParams.has('cursor')).toBe(false)
+  expect(first.searchParams.has('name')).toBe(false)
+  expect(first.toString()).toContain('prefix=shared')
+  expect((first.toString().match(/prefix=/g) ?? []).length).toBe(1)
+  await expect(list).toBeVisible()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(3)
+  await expect(page.locator('.symbol-prefix-suggestion .ln')).toHaveText([
+    'function',
+    'function',
+    'variable',
+  ])
+  await expect(page.locator('.symbol-prefix-suggestion .tx')).toHaveText([
+    'shared_name · lang c · l1 · container —',
+    'shared_name · lang c · l1 · container Outer',
+    'shared_name · lang — · scip · container —',
+  ])
+  expect(
+    await page
+      .locator('.symbol-prefix-suggestion')
+      .evaluateAll((rows) =>
+        rows.map((row) => ({
+          id: row.getAttribute('data-symbol-id'),
+          snapshot: row.getAttribute('data-snapshot-id'),
+          name: row.getAttribute('data-name'),
+          kind: row.getAttribute('data-kind'),
+          lang: row.getAttribute('data-lang'),
+          scheme: row.getAttribute('data-scheme'),
+          container: row.getAttribute('data-container'),
+        })),
+      ),
+  ).toEqual([
+    {
+      id: '3001',
+      snapshot: SNAPSHOT,
+      name: 'shared_name',
+      kind: 'function',
+      lang: 'c',
+      scheme: 'l1',
+      container: '',
+    },
+    {
+      id: '3002',
+      snapshot: SNAPSHOT,
+      name: 'shared_name',
+      kind: 'function',
+      lang: 'c',
+      scheme: 'l1',
+      container: 'Outer',
+    },
+    {
+      id: '3003',
+      snapshot: SNAPSHOT,
+      name: 'shared_name',
+      kind: 'variable',
+      lang: '',
+      scheme: 'scip',
+      container: '',
+    },
+  ])
+  await expect(input).toHaveAttribute('aria-expanded', 'true')
+  expect(locationRequests).toHaveLength(0)
+  expect(req.explicit).toHaveLength(0)
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(0)
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(beforeHistory)
+  expect(await page.locator('#stats').innerText()).toBe(beforeStats)
+  await expect(page.locator('#welcome')).toBeVisible()
+  await expect(page.locator('#results')).toBeHidden()
+  await expect(page.locator('#filebar')).toBeHidden()
+
+  // Literal prefix bytes (leading/trailing spaces, case, %_*, CJK) are sent
+  // once via encodeURIComponent with no trim/normalization/wildcard changes.
+  await input.fill(padded)
+  await page.clock.runFor(249)
+  expect(req.suggestions).toHaveLength(1)
+  await page.clock.runFor(1)
+  await expect.poll(() => req.suggestions.length).toBe(2)
+  const second = req.suggestions[1]
+  expect([...second.searchParams.keys()].sort()).toEqual([
+    'limit',
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(second.searchParams.get('limit')).toBe('8')
+  expect(second.searchParams.get('prefix')).toBe(padded)
+  expect(second.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(second.toString()).toContain(`prefix=${encodeURIComponent(padded)}`)
+  expect((second.toString().match(/prefix=/g) ?? []).length).toBe(1)
+  await expect(page.locator('.symbol-prefix-suggestion .ln')).toHaveText([
+    'function',
+    'variable',
+  ])
+  await expect(page.locator('.symbol-prefix-suggestion .tx')).toHaveText([
+    'padded A · lang c · l1 · container —',
+    'padded B · lang c++ · l1 · container Outer',
+  ])
+
+  // Bounded to 8 suggestions; truncation is only a notice, never Load more.
+  await input.fill('many')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(3)
+  expect(req.suggestions[2].searchParams.get('limit')).toBe('8')
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(8)
+  await expect(page.locator('.symbol-prefix-suggestion').last()).toHaveAttribute(
+    'data-symbol-id',
+    '3027',
+  )
+  const truncated = page.locator('.symbol-prefix-suggestion-truncated')
+  await expect(truncated).toBeVisible()
+  await expect(truncated).toContainText('showing the first 8')
+  await expect(truncated).toContainText('Refine the input')
+  await expect(truncated).toContainText('no Load more')
+  await expect(page.locator('.symbol-prefix-suggestions .search-more')).toHaveCount(0)
+  await expect(page.locator('.symbol-prefix-suggestion-more')).toHaveCount(0)
+  expect(locationRequests).toHaveLength(0)
+
+  // Empty result hides suggestions and clears aria-expanded.
+  await input.fill('none')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(4)
+  await expect(list).toBeHidden()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+  await expect(input).toHaveAttribute('aria-expanded', 'false')
+
+  // Esc closes suggestions without submitting/clearing input or writing URL.
+  await input.fill('shared')
+  await page.clock.runFor(250)
+  await expect(list).toBeVisible()
+  await input.press('Escape')
+  await expect(list).toBeHidden()
+  await expect(input).toHaveValue('shared')
+  await expect(input).toBeFocused()
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(beforeHistory)
+  expect(req.explicit).toHaveLength(0)
+  expect(locationRequests).toHaveLength(0)
+  expect(fallbackRequests).toEqual([])
+})
+
+test('symbol prefix suggestions keyboard/click selection open same-name IDs at their own fixed-snapshot locations', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const entries = [
+    symbolEntry(2001, 'shared_name', {
+      kind: 'function',
+      lang: 'c',
+      container: null,
+    }),
+    symbolEntry(2002, 'shared_name', {
+      kind: 'function',
+      lang: 'c',
+      container: 'Outer',
+    }),
+  ]
+  const locationRequests: URL[] = []
+  const fileRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: symbolNamePrefixResponse(snapshot, prefix, entries, false, 8),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(
+          snapshot,
+          prefix,
+          [symbolEntry(2099, 'explicit_row')],
+          false,
+          20,
+        ),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 2001) {
+        return {
+          json: symbolLocationLocated(snapshot, 2001, entries[0], {
+            path: 'src/defs.c',
+            role: 'declaration',
+            line: 1,
+          }),
+        }
+      }
+      return {
+        json: symbolLocationLocated(snapshot, 2002, entries[1], {
+          path: 'src/include.c',
+          role: 'definition',
+          line: 2,
+        }),
+      }
+    },
+  })
+  const req = recordSymbolPrefixSuggestions(page)
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('shared')
+  await page.clock.runFor(250)
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(2)
+  const beforeUrl = page.url()
+  const beforeHistory = await page.evaluate(() => history.length)
+  const rows = page.locator('.symbol-prefix-suggestion')
+
+  // Arrow keys move active selection without submitting/location/URL change.
+  await expect(rows.nth(0)).toHaveAttribute('aria-selected', 'false')
+  await input.press('ArrowDown')
+  await expect(rows.nth(0)).toHaveClass(/active/)
+  await expect(rows.nth(0)).toHaveAttribute('aria-selected', 'true')
+  await expect(input).toHaveAttribute(
+    'aria-activedescendant',
+    'symbol-prefix-suggestion-0',
+  )
+  await input.press('ArrowDown')
+  await expect(rows.nth(1)).toHaveClass(/active/)
+  await input.press('ArrowUp')
+  await expect(rows.nth(0)).toHaveClass(/active/)
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(beforeHistory)
+  expect(locationRequests).toHaveLength(0)
+  expect(fileRequests).toHaveLength(0)
+  expect(req.explicit).toHaveLength(0)
+
+  // Enter on actively selected suggestion uses its original pin/id for #105,
+  // opens the fixed-snapshot file with raw role and does not pre-write history
+  // before the actual navigation.
+  await input.press('Enter')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('declaration')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-id',
+    '2001',
+  )
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-snapshot-id',
+    SNAPSHOT,
+  )
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+  expect(locationRequests).toHaveLength(1)
+  expect([...locationRequests[0].searchParams.keys()].sort()).toEqual([
+    'snapshot_id',
+    'symbol_id',
+  ])
+  expect(locationRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationRequests[0].searchParams.get('symbol_id')).toBe('2001')
+  expect(fileRequests).toHaveLength(1)
+  expect(fileRequests[0].searchParams.get('path')).toBe('src/defs.c')
+  expect(fileRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/defs.c')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('1')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(req.explicit).toHaveLength(0)
+  await expect(input).toBeFocused()
+
+  // Back restores welcome; retype and click the second same-name suggestion:
+  // it opens its own distinct path/line/raw role.
+  await page.goBack()
+  await expect(page.locator('#welcome')).toBeVisible()
+  await input.focus()
+  await input.fill('') // ensure input event/reopen
+  await input.fill('shared')
+  await page.clock.runFor(250)
+  await expect(rows).toHaveCount(2)
+  await rows.nth(1).click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('definition')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-id',
+    '2002',
+  )
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  expect(locationRequests).toHaveLength(2)
+  expect(locationRequests[1].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationRequests[1].searchParams.get('symbol_id')).toBe('2002')
+  expect(fileRequests).toHaveLength(2)
+  expect(fileRequests[1].searchParams.get('path')).toBe('src/include.c')
+  expect(fileRequests[1].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/include.c')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('2')
+  expect(req.explicit).toHaveLength(0)
+
+  // Plain Enter with no active highlight still performs #106 explicit submit
+  // (no limit), not suggestion selection.
+  await page.goBack()
+  await expect(page.locator('#welcome')).toBeVisible()
+  await input.focus()
+  await input.fill('')
+  await input.fill('shared')
+  await page.clock.runFor(250)
+  await expect(rows).toHaveCount(2)
+  await expect(rows.nth(0)).toHaveAttribute('aria-selected', 'false')
+  const locationBeforeExplicit = locationRequests.length
+  const fileBeforeExplicit = fileRequests.length
+  await input.press('Enter')
+  await expect(page.locator('.symbol-prefix-hit .tx')).toContainText(
+    'explicit_row',
+  )
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  expect(req.explicit).toHaveLength(1)
+  expect([...req.explicit[0].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  expect(new URL(page.url()).searchParams.get('q')).toBe('shared')
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('symbol-prefix')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationRequests).toHaveLength(locationBeforeExplicit)
+  expect(fileRequests).toHaveLength(fileBeforeExplicit)
+
+  // Tab is not intercepted: suggestions close, focus moves via browser default,
+  // no selection/submit/location occurs.
+  await input.focus()
+  await input.fill('')
+  await input.fill('shared')
+  await page.clock.runFor(250)
+  await expect(rows).toHaveCount(2)
+  const urlBeforeTab = page.url()
+  await input.press('Tab')
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  expect(await page.evaluate(() => document.activeElement?.id)).not.toBe('search')
+  expect(page.url()).toBe(urlBeforeTab)
+  expect(locationRequests).toHaveLength(locationBeforeExplicit)
+  expect(fileRequests).toHaveLength(fileBeforeExplicit)
+  expect(req.explicit).toHaveLength(1)
+})
+
+test('symbol prefix suggestion selection Enter ignores repeated keydown until release and fresh Enter still submits', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const entry = symbolEntry(2501, 'dup_symbol')
+  const locationRequests: URL[] = []
+  const fileRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: symbolNamePrefixResponse(snapshot, prefix, [entry], false, 8),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(
+          snapshot,
+          prefix,
+          [symbolEntry(2502, 'explicit_dup')],
+          false,
+          20,
+        ),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      return {
+        json: symbolLocationLocated(
+          url.searchParams.get('snapshot_id') ?? '',
+          2501,
+          entry,
+          { path: 'src/defs.c', role: 'definition', line: 1 },
+        ),
+      }
+    },
+  })
+  const req = recordSymbolPrefixSuggestions(page)
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(1)
+  await input.press('ArrowDown')
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveClass(/active/)
+  const keydownEnter = async (repeat: boolean) => {
+    await input.evaluate(
+      (el, isRepeat) => {
+        const event = new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          bubbles: true,
+          cancelable: true,
+          repeat: isRepeat,
+        })
+        Object.defineProperty(event, 'keyCode', { value: 13 })
+        Object.defineProperty(event, 'which', { value: 13 })
+        el.dispatchEvent(event)
+      },
+      repeat,
+    )
+  }
+  await keydownEnter(false)
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  expect(locationRequests).toHaveLength(1)
+  expect(fileRequests).toHaveLength(1)
+  expect(req.explicit).toHaveLength(0)
+  const fileUrl = page.url()
+
+  // The held Enter's repeat keydown is consumed and cannot fall through to an
+  // explicit search while the suggestion open has just completed.
+  await keydownEnter(true)
+  await page.clock.runFor(200)
+  await expect(page.locator('#editor')).toBeVisible()
+  expect(page.url()).toBe(fileUrl)
+  expect(req.explicit).toHaveLength(0)
+  expect(locationRequests).toHaveLength(1)
+  expect(fileRequests).toHaveLength(1)
+  expect(fileRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Without a keyup, the next non-repeat keydown clears the guard and a fresh
+  // Enter performs the normal explicit search (no limit).
+  await input.focus()
+  await keydownEnter(false)
+  await expect(page.locator('.symbol-prefix-hit .tx')).toContainText(
+    'explicit_dup',
+  )
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  expect(req.explicit).toHaveLength(1)
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  const submittedUrl = new URL(page.url())
+  expect(submittedUrl.searchParams.get('q')).toBe('dup')
+  expect(submittedUrl.searchParams.get('mode')).toBe('symbol-prefix')
+  expect(submittedUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+for (const missingFeature of [
+  'symbol_name_prefix_top_k',
+  'symbol_location_by_id',
+] as const) {
+  test(`symbol prefix suggestions are gated on both capabilities and send zero requests when ${missingFeature} is missing`, async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+    const locationRequests: URL[] = []
+    await installMocks(page, {
+      symbolNamePrefixCapability:
+        missingFeature !== 'symbol_name_prefix_top_k',
+      symbolLocationCapability: missingFeature !== 'symbol_location_by_id',
+      symbolNamePrefix: (url) => ({
+        json: symbolNamePrefixResponse(
+          url.searchParams.get('snapshot_id') ?? '',
+          url.searchParams.get('prefix') ?? '',
+          [symbolEntry(1, 'should_not_render')],
+          false,
+          8,
+        ),
+      }),
+      symbolLocation: (url) => {
+        locationRequests.push(url)
+        return {
+          status: 500,
+          json: { error: 'unexpected location request', code: 'internal' },
+        }
+      },
+    })
+    const req = recordSymbolPrefixSuggestions(page)
+    await page.goto(
+      `./?q=dup&mode=symbol-prefix&snapshot_id=${SNAPSHOT}`,
+    )
+    await expect(page.locator('.symbol-prefix-unavailable')).toBeVisible()
+    expect(
+      await page.locator('#search-mode-symbol-prefix').evaluate(
+        (el: HTMLOptionElement) => ({
+          disabled: el.disabled,
+          hidden: el.hidden,
+        }),
+      ),
+    ).toEqual({ disabled: true, hidden: true })
+    const input = page.locator('#search')
+    await input.focus()
+    await input.fill('shared')
+    await page.clock.runFor(1000)
+    expect(req.all).toHaveLength(0)
+    expect(locationRequests).toHaveLength(0)
+    await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+    await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+    expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(new URL(page.url()).searchParams.get('mode')).toBe('symbol-prefix')
+  })
+}
+
+test('symbol prefix suggestions require symbol-prefix mode, focused input and clear pending/suggestions on mode, focus and empty input changes', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const locationRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: symbolNamePrefixResponse(
+            snapshot,
+            prefix,
+            [symbolEntry(6001, `sym_${prefix}`)],
+            false,
+            8,
+          ),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(snapshot, prefix, [], false, 20),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      return {
+        status: 500,
+        json: { error: 'unexpected location request', code: 'internal' },
+      }
+    },
+  })
+  const req = recordSymbolPrefixSuggestions(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  const input = page.locator('#search')
+  const list = page.locator('#symbol-prefix-suggestions')
+
+  // Unfocused input never schedules a request.
+  await page.evaluate(() => {
+    const active = document.activeElement
+    if (active instanceof HTMLElement) active.blur()
+  })
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = 'unfocused'
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertText',
+        data: 'unfocused',
+      }),
+    )
+  })
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(0)
+  await expect(list).toBeHidden()
+
+  // Other modes never schedule symbol-prefix suggestions.
+  await input.focus()
+  await input.fill('shared')
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(0)
+  await expect(list).toBeHidden()
+
+  // Empty input in symbol-prefix mode makes no request.
+  await input.fill('')
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(0)
+  await expect(list).toBeHidden()
+
+  // Losing focus cancels a pending debounce before it fires.
+  await input.fill('shared')
+  await page.clock.runFor(100)
+  await input.evaluate((el) => (el as HTMLInputElement).blur())
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(0)
+  await expect(list).toBeHidden()
+
+  // Losing focus also closes and invalidates a visible list.
+  await input.focus()
+  await input.fill('shared')
+  await page.clock.runFor(250)
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(1)
+  await expect(list).toBeVisible()
+  await input.evaluate((el) => (el as HTMLInputElement).blur())
+  await expect(list).toBeHidden()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+
+  // Mode change closes an open list and stops further scheduling until back.
+  await input.focus()
+  await input.fill('')
+  await input.fill('shared')
+  await page.clock.runFor(250)
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(1)
+  await page.selectOption('#search-mode', 'full')
+  await expect(list).toBeHidden()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+  const afterMode = req.all.length
+  await input.fill('shared')
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(afterMode)
+  await expect(list).toBeHidden()
+  expect(locationRequests).toHaveLength(0)
+})
+
+test('symbol prefix suggestions stay disabled on unavailable deep-link and history-restored pins and never auto-open on deep links', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const locationRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: symbolNamePrefixResponse(
+            snapshot,
+            prefix,
+            [symbolEntry(6101, `sym_${prefix}`)],
+            false,
+            8,
+          ),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(
+          snapshot,
+          prefix,
+          [symbolEntry(6102, `explicit_${prefix}`)],
+          false,
+          20,
+        ),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      return {
+        status: 500,
+        json: { error: 'unexpected location request', code: 'internal' },
+      }
+    },
+  })
+  const req = recordSymbolPrefixSuggestions(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  const input = page.locator('#search')
+  const list = page.locator('#symbol-prefix-suggestions')
+
+  // Bootstrap pinned mismatch: no pin exists and no request/fallback occurs.
+  await page.goto(
+    `./?q=old&mode=symbol-prefix&snapshot_id=${OLD_SNAPSHOT}`,
+  )
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    `Pinned snapshot ${OLD_SNAPSHOT} is unavailable`,
+  )
+  expect(req.all).toHaveLength(0)
+  await input.focus()
+  await input.fill('shared')
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(0)
+  await expect(list).toBeHidden()
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(OLD_SNAPSHOT)
+
+  // History-restored unavailable old pin also sends zero requests and never
+  // substitutes the loaded pin; Forward recovers suggestions.
+  await page.goto('./')
+  await expect(page.locator('#stats')).toContainText('2 files')
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await page.evaluate((pinnedUrl) => {
+    const currentPath = location.pathname
+    history.pushState({}, '', pinnedUrl)
+    history.pushState({}, '', currentPath)
+  }, `./?q=old&mode=symbol-prefix&snapshot_id=${OLD_SNAPSHOT}`)
+  await page.goBack()
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(input).toHaveValue('old')
+  await expect(page.locator('#search-mode')).toHaveValue('symbol-prefix')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(OLD_SNAPSHOT)
+  const beforeBack = req.all.length
+  await input.focus()
+  await input.fill('only')
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(beforeBack)
+  await expect(list).toBeHidden()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+
+  await page.goForward()
+  await expect(page.locator('#stats')).toContainText('2 files')
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await input.focus()
+  await input.fill('only')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  expect(req.suggestions[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(req.suggestions[0].searchParams.get('limit')).toBe('8')
+  await expect(page.locator('.symbol-prefix-suggestion .tx')).toHaveText(
+    'sym_only · lang c · l1 · container —',
+  )
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBeNull()
+
+  // Deep link with a valid pin performs explicit #106 search only (no limit)
+  // and never auto-opens/auto-fetches suggestions.
+  const beforeDeep = req.all.length
+  await page.goto(
+    `./?q=${encodeURIComponent('only')}&mode=symbol-prefix&snapshot_id=${SNAPSHOT}`,
+  )
+  await expect(page.locator('.symbol-prefix-hit .tx')).toContainText(
+    'explicit_only',
+  )
+  await expect(list).toBeHidden()
+  expect(req.all).toHaveLength(beforeDeep + 1)
+  expect(req.explicit).toHaveLength(1)
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  await page.clock.runFor(500)
+  expect(req.all).toHaveLength(beforeDeep + 1)
+  expect(locationRequests).toHaveLength(0)
+})
+
+test('symbol prefix suggestions IME composition cancels pending/in-flight requests and ignores composition keys while searchImeComposing stays active', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  let releaseSlow!: () => void
+  let markSlowStarted!: () => void
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve
+  })
+  const slowStarted = new Promise<void>((resolve) => {
+    markSlowStarted = resolve
+  })
+  const locationRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefixGate: (url) => {
+      if (
+        url.searchParams.get('limit') === '8' &&
+        url.searchParams.get('prefix') === 'slow'
+      ) {
+        markSlowStarted()
+        return slowGate
+      }
+      return Promise.resolve()
+    },
+    symbolNamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: symbolNamePrefixResponse(
+            snapshot,
+            prefix,
+            [symbolEntry(6200, `sym_${prefix}`)],
+            false,
+            8,
+          ),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(
+          snapshot,
+          prefix,
+          [symbolEntry(6201, 'explicit_zhong')],
+          false,
+          20,
+        ),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      return {
+        status: 500,
+        json: { error: 'unexpected location request', code: 'internal' },
+      }
+    },
+  })
+  const req = recordSymbolPrefixSuggestions(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  const list = page.locator('#symbol-prefix-suggestions')
+  await input.focus()
+  const rootUrl = page.url()
+
+  // A pending debounce is canceled by compositionstart and never fires.
+  await input.fill('pend')
+  await page.clock.runFor(100)
+  await input.dispatchEvent('compositionstart')
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(0)
+  await expect(list).toBeHidden()
+
+  // Input events during composition never schedule requests.
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = '中'
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: true,
+        inputType: 'insertCompositionText',
+        data: '中',
+      }),
+    )
+  })
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(0)
+
+  // IME candidate Enter/Arrow keys never submit/select/locate.
+  for (const init of [
+    { key: 'Enter', code: 'Enter', keyCode: 229, isComposing: true },
+    { key: 'ArrowDown', code: 'ArrowDown', keyCode: 229, isComposing: true },
+    { key: 'Enter', code: 'Enter', keyCode: 229, isComposing: false },
+  ]) {
+    await input.evaluate((el, eventInit) => {
+      const event = new KeyboardEvent('keydown', {
+        key: eventInit.key,
+        code: eventInit.code,
+        bubbles: true,
+        cancelable: true,
+        isComposing: eventInit.isComposing,
+      })
+      Object.defineProperty(event, 'keyCode', { value: eventInit.keyCode })
+      Object.defineProperty(event, 'which', { value: eventInit.keyCode })
+      el.dispatchEvent(event)
+    }, init)
+  }
+  await page.clock.runFor(500)
+  expect(page.url()).toBe(rootUrl)
+  expect(req.all).toHaveLength(0)
+  expect(locationRequests).toHaveLength(0)
+  await expect(list).toBeHidden()
+
+  // compositionend + input coalesce into exactly one request with literal
+  // confirmed text and the current fixed pin.
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = '中'
+    field.dispatchEvent(
+      new CompositionEvent('compositionend', { bubbles: true, data: '中' }),
+    )
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertCompositionText',
+        data: '中',
+      }),
+    )
+  })
+  await page.clock.runFor(249)
+  expect(req.suggestions).toHaveLength(0)
+  await page.clock.runFor(1)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  expect(req.suggestions[0].searchParams.get('prefix')).toBe('中')
+  expect(req.suggestions[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(req.suggestions[0].searchParams.get('limit')).toBe('8')
+  await expect(page.locator('.symbol-prefix-suggestion .tx')).toHaveText(
+    'sym_中 · lang c · l1 · container —',
+  )
+  await page.clock.runFor(500)
+  expect(req.suggestions).toHaveLength(1)
+
+  // Starting composition invalidates an in-flight suggestion response.
+  await input.fill('slow')
+  await page.clock.runFor(250)
+  await slowStarted
+  await input.dispatchEvent('compositionstart')
+  releaseSlow()
+  await page.waitForTimeout(100)
+  await expect(list).toBeHidden()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+  expect(req.suggestions).toHaveLength(2)
+
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = 'done'
+    field.dispatchEvent(
+      new CompositionEvent('compositionend', { bubbles: true, data: 'done' }),
+    )
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertCompositionText',
+        data: 'done',
+      }),
+    )
+  })
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(3)
+  expect(req.suggestions[2].searchParams.get('prefix')).toBe('done')
+  await expect(page.locator('.symbol-prefix-suggestion .tx')).toHaveText(
+    'sym_done · lang c · l1 · container —',
+  )
+
+  // With maintained searchImeComposing=true (no compositionend yet), Enter
+  // (isComposing=false/keyCode13) and ArrowDown (keyCode40) neither submit,
+  // select suggestions nor move focus into results.
+  const press = async (key: string, code: string, keyCode: number) => {
+    await input.evaluate(
+      (el, init) => {
+        const event = new KeyboardEvent('keydown', {
+          key: init.key,
+          code: init.code,
+          bubbles: true,
+          cancelable: true,
+          isComposing: false,
+        })
+        Object.defineProperty(event, 'keyCode', { value: init.keyCode })
+        Object.defineProperty(event, 'which', { value: init.keyCode })
+        el.dispatchEvent(event)
+      },
+      { key, code, keyCode },
+    )
+  }
+  await input.dispatchEvent('compositionstart')
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = 'zhong'
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: true,
+        inputType: 'insertCompositionText',
+        data: 'zhong',
+      }),
+    )
+  })
+  await press('Enter', 'Enter', 13)
+  await press('ArrowDown', 'ArrowDown', 40)
+  await page.clock.runFor(1000)
+  expect(page.url()).toBe(rootUrl)
+  expect(req.suggestions).toHaveLength(3)
+  expect(req.explicit).toHaveLength(0)
+  expect(locationRequests).toHaveLength(0)
+  await expect(input).toBeFocused()
+  await expect(page.locator('#welcome')).toBeVisible()
+  await expect(list).toBeHidden()
+
+  // compositionend restores suggestions (one request); normal Enter with no
+  // active highlight still performs #106 explicit search without limit.
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.dispatchEvent(
+      new CompositionEvent('compositionend', {
+        bubbles: true,
+        data: 'zhong',
+      }),
+    )
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertCompositionText',
+        data: 'zhong',
+      }),
+    )
+  })
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(4)
+  expect(req.suggestions[3].searchParams.get('prefix')).toBe('zhong')
+  await expect(page.locator('.symbol-prefix-suggestion .tx')).toHaveText(
+    'sym_zhong · lang c · l1 · container —',
+  )
+  await input.press('Enter')
+  await expect(page.locator('.symbol-prefix-hit .tx')).toContainText(
+    'explicit_zhong',
+  )
+  await expect(list).toBeHidden()
+  expect(req.explicit).toHaveLength(1)
+  expect([...req.explicit[0].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  const submittedUrl = new URL(page.url())
+  expect(submittedUrl.searchParams.get('q')).toBe('zhong')
+  expect(submittedUrl.searchParams.get('mode')).toBe('symbol-prefix')
+  expect(submittedUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('symbol prefix suggestions errors stay passive without fallback, retry or side effects', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const locationRequests: URL[] = []
+  const fallbackRequests: string[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        if (prefix === 'conflict') {
+          return {
+            status: 409,
+            json: { error: 'snapshot mismatch', code: 'snapshot_mismatch' },
+          }
+        }
+        if (prefix === 'fail') {
+          return {
+            status: 500,
+            json: { error: 'suggestion failure', code: 'internal' },
+          }
+        }
+        if (prefix === 'late-pin') {
+          return {
+            json: symbolNamePrefixResponse(
+              'other-snapshot',
+              prefix,
+              [symbolEntry(6301, 'late_sym')],
+              false,
+              8,
+            ),
+          }
+        }
+        return {
+          json: symbolNamePrefixResponse(snapshot, prefix, [], false, 8),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(snapshot, prefix, [], false, 20),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      return {
+        status: 500,
+        json: { error: 'unexpected location request', code: 'internal' },
+      }
+    },
+  })
+  const req = recordSymbolPrefixSuggestions(page)
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/symbols' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix' ||
+      pathname === '/api/v1/files/prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  const list = page.locator('#symbol-prefix-suggestions')
+  const error = page.locator('.symbol-prefix-suggestion-error')
+  await input.focus()
+  const beforeUrl = page.url()
+  const beforeHistory = await page.evaluate(() => history.length)
+  const beforeStats = await page.locator('#stats').innerText()
+
+  await input.fill('conflict')
+  await page.clock.runFor(250)
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText(
+    'Symbol name prefix suggestions failed (409 snapshot_mismatch); no snapshot fallback was attempted.',
+  )
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+  await expect(list).toBeVisible()
+  await expect(input).toHaveAttribute('aria-expanded', 'true')
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(beforeHistory)
+  expect(await page.locator('#stats').innerText()).toBe(beforeStats)
+  await expect(page.locator('#stats button')).toHaveCount(0)
+  await expect(page.locator('#welcome')).toBeVisible()
+  expect(req.explicit).toHaveLength(0)
+  expect(locationRequests).toHaveLength(0)
+
+  await input.fill('fail')
+  await page.clock.runFor(250)
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(error).toHaveAttribute('data-error-code', 'internal')
+  await expect(error).toContainText(
+    'Symbol name prefix suggestions failed (500 internal).',
+  )
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+  await expect(list).toBeVisible()
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(beforeHistory)
+  expect(await page.locator('#stats').innerText()).toBe(beforeStats)
+
+  await input.fill('late-pin')
+  await page.clock.runFor(250)
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText('no snapshot fallback was attempted')
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+  await expect(list).toBeVisible()
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(beforeHistory)
+  expect(await page.locator('#stats').innerText()).toBe(beforeStats)
+
+  await input.fill('missing')
+  await page.clock.runFor(250)
+  await expect(list).toBeHidden()
+  await expect(error).toHaveCount(0)
+  await page.clock.runFor(900)
+  expect(req.suggestions).toHaveLength(4)
+  for (const request of req.suggestions) {
+    expect([...request.searchParams.keys()].sort()).toEqual([
+      'limit',
+      'prefix',
+      'snapshot_id',
+    ])
+    expect(request.searchParams.get('limit')).toBe('8')
+    expect(request.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  }
+  expect(req.explicit).toHaveLength(0)
+  expect(locationRequests).toHaveLength(0)
+  expect(fallbackRequests).toEqual([])
+})
+
+test('symbol prefix suggestion selection failures preserve suggestions and allow retry after file 503', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const entries = [
+    symbolEntry(4101, 'noread_sym'),
+    symbolEntry(4102, 'missing_sym'),
+    symbolEntry(4103, 'filefail_sym'),
+  ]
+  const locationRequests: URL[] = []
+  const fileRequests: URL[] = []
+  let defsAttempts = 0
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => ({
+      json: symbolNamePrefixResponse(
+        url.searchParams.get('snapshot_id') ?? '',
+        url.searchParams.get('prefix') ?? '',
+        entries,
+        false,
+        8,
+      ),
+    }),
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      const entry = entries.find((item) => item.symbol_id === id)!
+      if (id === 4101) {
+        return {
+          json: {
+            snapshot_id: snapshot,
+            symbol_id: id,
+            name: entry.name,
+            scheme: entry.scheme,
+            kind: entry.kind,
+            lang: entry.lang,
+            container: entry.container,
+            status: 'no_readable_location',
+          },
+        }
+      }
+      if (id === 4102) {
+        return {
+          status: 404,
+          json: { error: 'symbol not found', code: 'not_found' },
+        }
+      }
+      return {
+        json: symbolLocationLocated(snapshot, 4103, entry, {
+          path: 'src/defs.c',
+          role: 'declaration',
+          line: 1,
+        }),
+      }
+    },
+  })
+  await page.route('**/api/v1/file**', async (route) => {
+    const url = new URL(route.request().url())
+    if (
+      url.pathname.replace(/^\/openxref/, '') === '/api/v1/file' &&
+      url.searchParams.get('path') === 'src/defs.c'
+    ) {
+      defsAttempts += 1
+      if (defsAttempts === 1) {
+        await route.fulfill({
+          status: 503,
+          json: {
+            error: 'temporary file read failure',
+            code: 'unavailable',
+          },
+        })
+        return
+      }
+    }
+    await route.fallback()
+  })
+  const req = recordSymbolPrefixSuggestions(page)
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  const list = page.locator('#symbol-prefix-suggestions')
+  await input.focus()
+  await input.fill('case')
+  await page.clock.runFor(250)
+  const rows = page.locator('.symbol-prefix-suggestion')
+  await expect(rows).toHaveCount(3)
+  const beforeUrl = page.url()
+  const beforeHistory = await page.evaluate(() => history.length)
+
+  // Known identity with no readable location keeps suggestions open/retryable.
+  await rows.nth(0).click()
+  const noReadable = list.locator('.symbol-location-no-readable')
+  await expect(noReadable).toBeVisible()
+  await expect(noReadable).toHaveAttribute(
+    'data-location-status',
+    'no_readable_location',
+  )
+  await expect(noReadable).toHaveAttribute('data-symbol-id', '4101')
+  await expect(noReadable).toContainText('No readable location for noread_sym')
+  await expect(noReadable).toContainText('candidate list is preserved')
+  await expect(list).toBeVisible()
+  await expect(rows).toHaveCount(3)
+  await expect(input).toBeFocused()
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(beforeHistory)
+  expect(fileRequests).toHaveLength(0)
+  expect(locationRequests).toHaveLength(1)
+
+  // 404 not_found keeps suggestions and replaces the prior status.
+  await rows.nth(1).click()
+  const notFound = list.locator(
+    '.symbol-location-error.symbol-location-not-found',
+  )
+  await expect(notFound).toBeVisible()
+  await expect(notFound).toHaveAttribute('data-http-status', '404')
+  await expect(notFound).toHaveAttribute('data-error-code', 'not_found')
+  await expect(notFound).toContainText('Symbol location not found (404 not_found)')
+  await expect(list.locator('.symbol-location-no-readable')).toHaveCount(0)
+  await expect(rows).toHaveCount(3)
+  await expect(list).toBeVisible()
+  await expect(input).toBeFocused()
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(beforeHistory)
+  expect(fileRequests).toHaveLength(0)
+
+  // File 503 keeps suggestions retryable with candidate pin/URL unchanged.
+  await rows.nth(2).click()
+  const fileError = list.locator(
+    '.symbol-location-error.symbol-location-failed.symbol-location-file-error',
+  )
+  await expect(fileError).toBeVisible()
+  await expect(fileError).toHaveAttribute('data-failure-stage', 'file')
+  await expect(fileError).toHaveAttribute('data-http-status', '503')
+  await expect(fileError).toHaveAttribute('data-error-code', 'unavailable')
+  await expect(fileError).toContainText('Symbol file open failed (503 unavailable)')
+  await expect(fileError).toContainText('candidate list is preserved')
+  await expect(rows).toHaveCount(3)
+  await expect(list).toBeVisible()
+  await expect(input).toBeFocused()
+  await expect(page.locator('#editor')).toBeHidden()
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(beforeHistory)
+  const fileUrlBeforeRetry = page.url()
+  expect(defsAttempts).toBe(1)
+
+  // Re-selecting the preserved suggestion retries #105/file and succeeds.
+  await rows.nth(2).click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('declaration')
+  await expect(list).toBeHidden()
+  expect(defsAttempts).toBe(2)
+  expect(locationRequests).toHaveLength(4)
+  expect(fileRequests).toHaveLength(2)
+  expect(fileRequests[1].searchParams.get('path')).toBe('src/defs.c')
+  expect(fileRequests[1].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  const url = new URL(page.url())
+  expect(url.searchParams.get('path')).toBe('src/defs.c')
+  expect(url.searchParams.get('line')).toBe('1')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(url.searchParams.get('q')).toBeNull()
+  expect(fileUrlBeforeRetry).not.toBe(page.url())
+  expect(req.explicit).toHaveLength(0)
+  for (const request of locationRequests) {
+    expect([...request.searchParams.keys()].sort()).toEqual([
+      'snapshot_id',
+      'symbol_id',
+    ])
+  }
+})
+
+test('symbol prefix suggestions stay passive over committed #106 candidate results', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const committed = [
+    symbolEntry(6501, 'committed_a'),
+    symbolEntry(6502, 'committed_b'),
+  ]
+  const locationRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: symbolNamePrefixResponse(
+            snapshot,
+            prefix,
+            [symbolEntry(6503, `draft_${prefix}`)],
+            false,
+            8,
+          ),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(snapshot, prefix, committed, false, 20),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      return {
+        json: symbolLocationLocated(
+          url.searchParams.get('snapshot_id') ?? '',
+          6501,
+          committed[0],
+          { path: 'src/defs.c', role: 'definition', line: 1 },
+        ),
+      }
+    },
+  })
+  const req = recordSymbolPrefixSuggestions(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  const list = page.locator('#symbol-prefix-suggestions')
+  await input.focus()
+  await input.fill('committed')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(2)
+  await expect(page.locator('.symbol-prefix-hit .tx')).toHaveText([
+    'committed_a · lang c · l1 · container —',
+    'committed_b · lang c · l1 · container —',
+  ])
+  const committedUrl = page.url()
+  const committedMeta = await page.locator('.meta').innerText()
+  const committedHistory = await page.evaluate(() => history.length)
+  expect(req.explicit).toHaveLength(1)
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+
+  // Typing a draft opens suggestions without touching committed results,
+  // metadata, URL, history or issuing #105.
+  await input.fill('draft')
+  await page.clock.runFor(250)
+  await expect(list).toBeVisible()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(1)
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(2)
+  await expect(page.locator('.symbol-prefix-hit .tx')).toHaveText([
+    'committed_a · lang c · l1 · container —',
+    'committed_b · lang c · l1 · container —',
+  ])
+  await expect(page.locator('.meta')).toHaveText(committedMeta)
+  expect(page.url()).toBe(committedUrl)
+  expect(await page.evaluate(() => history.length)).toBe(committedHistory)
+  expect(locationRequests).toHaveLength(0)
+
+  // Esc only closes suggestions; the committed rows remain usable.
+  await input.press('Escape')
+  await expect(list).toBeHidden()
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(2)
+  expect(page.url()).toBe(committedUrl)
+  await page.locator('.symbol-prefix-hit').first().click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  expect(locationRequests).toHaveLength(1)
+  expect(locationRequests[0].searchParams.get('symbol_id')).toBe('6501')
+})
+
+test('symbol prefix suggestion slow candidate responses are dropped across input, mode, focus and history changes', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  interface Gate {
+    promise: Promise<void>
+    release: () => void
+    started: Promise<void>
+    markStarted: () => void
+  }
+  const makeGate = (): Gate => {
+    let release!: () => void
+    let markStarted!: () => void
+    const promise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    return { promise, release, started, markStarted }
+  }
+  let armed: Gate | null = null
+  const arm = () => {
+    const gate = makeGate()
+    armed = gate
+    return gate
+  }
+  const locationRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefixGate: async (url) => {
+      if (
+        url.searchParams.get('limit') === '8' &&
+        armed !== null
+      ) {
+        const gate = armed
+        armed = null
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    symbolNamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: symbolNamePrefixResponse(
+            snapshot,
+            prefix,
+            [symbolEntry(5000, `sym_${prefix}`)],
+            false,
+            8,
+          ),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(
+          snapshot,
+          prefix,
+          [symbolEntry(5001, 'explicit_row')],
+          false,
+          20,
+        ),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      return {
+        status: 500,
+        json: { error: 'unexpected location request', code: 'internal' },
+      }
+    },
+  })
+  const req = recordSymbolPrefixSuggestions(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  const list = page.locator('#symbol-prefix-suggestions')
+  const rows = page.locator('.symbol-prefix-suggestion')
+  await input.focus()
+  const rootUrl = page.url()
+  const rootHistory = await page.evaluate(() => history.length)
+
+  // 1) Old delayed response cannot overwrite a newer prefix result.
+  let gate = arm()
+  await input.fill('slow-one')
+  await page.clock.runFor(250)
+  await gate.started
+  await input.fill('fresh-one')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(2)
+  await expect(rows).toHaveCount(1)
+  await expect(rows.locator('.tx')).toHaveText(
+    'sym_fresh-one · lang c · l1 · container —',
+  )
+  gate.release()
+  await page.waitForTimeout(120)
+  await expect(rows).toHaveCount(1)
+  await expect(rows.locator('.tx')).toHaveText(
+    'sym_fresh-one · lang c · l1 · container —',
+  )
+  expect(req.suggestions).toHaveLength(2)
+  expect(locationRequests).toHaveLength(0)
+  expect(page.url()).toBe(rootUrl)
+
+  // 2) Clearing the input drops a pending slow response and hides the list.
+  gate = arm()
+  await input.fill('')
+  await input.fill('slow-two')
+  await page.clock.runFor(250)
+  await gate.started
+  await input.fill('')
+  await page.clock.runFor(250)
+  await expect(list).toBeHidden()
+  gate.release()
+  await page.waitForTimeout(120)
+  await expect(list).toBeHidden()
+  await expect(rows).toHaveCount(0)
+  expect(req.suggestions).toHaveLength(3)
+  expect(page.url()).toBe(rootUrl)
+  expect(await page.evaluate(() => history.length)).toBe(rootHistory)
+
+  // 3) Switching mode drops a pending slow response without reviving rows.
+  gate = arm()
+  await input.fill('slow-three')
+  await page.clock.runFor(250)
+  await gate.started
+  await page.selectOption('#search-mode', 'full')
+  await expect(list).toBeHidden()
+  gate.release()
+  await page.waitForTimeout(120)
+  await expect(list).toBeHidden()
+  await expect(rows).toHaveCount(0)
+  await expect(page.locator('.hit').first()).toBeVisible()
+  expect(req.suggestions).toHaveLength(4)
+  let url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('slow-three')
+  expect(url.searchParams.get('mode')).toBeNull()
+
+  // 4) Losing focus drops a pending slow response.
+  await input.fill('')
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await input.focus()
+  gate = arm()
+  await input.fill('slow-four')
+  await page.clock.runFor(250)
+  await gate.started
+  await input.evaluate((el) => (el as HTMLInputElement).blur())
+  await expect(list).toBeHidden()
+  gate.release()
+  await page.waitForTimeout(120)
+  await expect(list).toBeHidden()
+  await expect(rows).toHaveCount(0)
+  expect(req.suggestions).toHaveLength(5)
+
+  // 5) Back/history restoration invalidates visible suggestions.
+  await input.focus()
+  await input.fill('visible')
+  await page.clock.runFor(250)
+  await expect(rows).toHaveCount(1)
+  const beforeBack = req.all.length
+  await page.goBack()
+  await expect(list).toBeHidden()
+  await expect(rows).toHaveCount(0)
+  expect(req.all).toHaveLength(beforeBack)
+  expect(locationRequests).toHaveLength(0)
+  expect(new URL(page.url()).searchParams.get('mode')).toBeNull()
+})
+
+test('symbol prefix suggestion slow location and file responses are dropped after another selection, input change or mode change', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  interface Gate {
+    promise: Promise<void>
+    release: () => void
+    started: Promise<void>
+    markStarted: () => void
+  }
+  const makeGate = (): Gate => {
+    let release!: () => void
+    let markStarted!: () => void
+    const promise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    return { promise, release, started, markStarted }
+  }
+  const locationGates = new Map<string, Gate>()
+  const fileGates = new Map<string, Gate>()
+  const entries = {
+    raceA: symbolEntry(5101, 'race_a'),
+    raceB: symbolEntry(5102, 'race_b'),
+    fileSlow: symbolEntry(5103, 'file_slow'),
+    fresh: symbolEntry(5104, 'fresh_sym'),
+  }
+  const locationRequests: URL[] = []
+  const locationHttpRequests: URL[] = []
+  const fileRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        if (prefix === 'race') {
+          return {
+            json: symbolNamePrefixResponse(
+              snapshot,
+              prefix,
+              [entries.raceA, entries.raceB],
+              false,
+              8,
+            ),
+          }
+        }
+        if (prefix === 'fileslow') {
+          return {
+            json: symbolNamePrefixResponse(
+              snapshot,
+              prefix,
+              [entries.fileSlow],
+              false,
+              8,
+            ),
+          }
+        }
+        if (prefix === 'fresh') {
+          return {
+            json: symbolNamePrefixResponse(
+              snapshot,
+              prefix,
+              [entries.fresh],
+              false,
+              8,
+            ),
+          }
+        }
+        return {
+          json: symbolNamePrefixResponse(snapshot, prefix, [], false, 8),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(snapshot, prefix, [], false, 20),
+      }
+    },
+    symbolLocationGate: async (url) => {
+      const gate = locationGates.get(
+        url.searchParams.get('symbol_id') ?? '',
+      )
+      if (gate) {
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 5101) {
+        return {
+          json: symbolLocationLocated(snapshot, 5101, entries.raceA, {
+            path: 'src/defs.c',
+            role: 'definition',
+            line: 1,
+          }),
+        }
+      }
+      if (id === 5102) {
+        return {
+          json: symbolLocationLocated(snapshot, 5102, entries.raceB, {
+            path: 'src/include.c',
+            role: 'declaration',
+            line: 2,
+          }),
+        }
+      }
+      if (id === 5103) {
+        return {
+          json: symbolLocationLocated(snapshot, 5103, entries.fileSlow, {
+            path: 'src/two.c',
+            role: 'definition',
+            line: 2,
+          }),
+        }
+      }
+      return {
+        json: symbolLocationLocated(snapshot, 5104, entries.fresh, {
+          path: 'src/include.c',
+          role: 'definition',
+          line: 1,
+        }),
+      }
+    },
+  })
+  await page.route('**/api/v1/file**', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      const gate = fileGates.get(url.searchParams.get('path') ?? '')
+      if (gate) {
+        gate.markStarted()
+        await gate.promise
+      }
+    }
+    await route.fallback()
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/symbols/location') {
+      locationHttpRequests.push(url)
+    }
+    if (pathname === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  const list = page.locator('#symbol-prefix-suggestions')
+  const rows = page.locator('.symbol-prefix-suggestion')
+  await input.focus()
+  const rootUrl = page.url()
+  const rootHistory = await page.evaluate(() => history.length)
+
+  // 1) A newer explicit suggestion selection wins; late location A is dropped.
+  await input.fill('race')
+  await page.clock.runFor(250)
+  await expect(rows).toHaveCount(2)
+  const gateA = makeGate()
+  locationGates.set('5101', gateA)
+  await rows.nth(0).click()
+  await gateA.started
+  locationGates.delete('5101')
+  await expect(list.locator('.symbol-prefix-suggestion-loading')).toBeVisible()
+  await expect(list.locator('.symbol-prefix-suggestion-loading')).toContainText(
+    'Locating race_a in snapshot',
+  )
+  await expect(rows).toHaveCount(2)
+  await expect(list).toBeVisible()
+  expect(page.url()).toBe(rootUrl)
+  expect(await page.evaluate(() => history.length)).toBe(rootHistory)
+  expect(locationHttpRequests).toHaveLength(1)
+  expect(fileRequests).toHaveLength(0)
+  await rows.nth(1).click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('declaration')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-id',
+    '5102',
+  )
+  await expect(list).toBeHidden()
+  expect(locationHttpRequests).toHaveLength(2)
+  expect(fileRequests).toHaveLength(1)
+  expect(fileRequests[0].searchParams.get('path')).toBe('src/include.c')
+  expect(fileRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  gateA.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('declaration')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-id',
+    '5102',
+  )
+  expect(fileRequests).toHaveLength(1)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/include.c')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('2')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // 2) Typing a new prefix while location A is pending drops A and keeps the
+  // new suggestions; no file/history/URL side effect occurs.
+  await page.goBack()
+  await expect(page.locator('#welcome')).toBeVisible()
+  await input.focus()
+  await input.fill('race')
+  await page.clock.runFor(250)
+  await expect(rows).toHaveCount(2)
+  const raceUrl = page.url()
+  const raceHistory = await page.evaluate(() => history.length)
+  const gateB = makeGate()
+  locationGates.set('5101', gateB)
+  await rows.nth(0).click()
+  await gateB.started
+  locationGates.delete('5101')
+  expect(locationHttpRequests).toHaveLength(3)
+  await input.fill('fresh')
+  await page.clock.runFor(250)
+  await expect(rows).toHaveCount(1)
+  await expect(rows.locator('.tx')).toHaveText(
+    'fresh_sym · lang c · l1 · container —',
+  )
+  gateB.release()
+  await page.waitForTimeout(150)
+  await expect(list).toBeVisible()
+  await expect(rows).toHaveCount(1)
+  await expect(rows.locator('.tx')).toHaveText(
+    'fresh_sym · lang c · l1 · container —',
+  )
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('#filebar')).toBeHidden()
+  await expect(page.locator('#symbol-location-context')).toBeHidden()
+  expect(page.url()).toBe(raceUrl)
+  expect(await page.evaluate(() => history.length)).toBe(raceHistory)
+  expect(fileRequests).toHaveLength(1)
+  expect(locationHttpRequests).toHaveLength(3)
+
+  // 3) A slow deferred /file response after suggestion selection is dropped
+  // when the input changes; suggestions for the new prefix stay usable.
+  await input.fill('fileslow')
+  await page.clock.runFor(250)
+  await expect(rows).toHaveCount(1)
+  const gateFile = makeGate()
+  fileGates.set('src/two.c', gateFile)
+  await rows.nth(0).click()
+  await gateFile.started
+  fileGates.delete('src/two.c')
+  await expect(list).toBeVisible()
+  await expect(list.locator('.symbol-prefix-suggestion-loading')).toBeVisible()
+  await expect(page.locator('#editor')).toBeHidden()
+  expect(locationHttpRequests).toHaveLength(4)
+  expect(fileRequests).toHaveLength(2)
+  await input.fill('fresh')
+  await page.clock.runFor(250)
+  await expect(rows).toHaveCount(1)
+  await expect(rows.locator('.tx')).toHaveText(
+    'fresh_sym · lang c · l1 · container —',
+  )
+  gateFile.release()
+  await page.waitForTimeout(150)
+  await expect(list).toBeVisible()
+  await expect(rows).toHaveCount(1)
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('#filebar')).toBeHidden()
+  await expect(page.locator('#symbol-location-context')).toBeHidden()
+  await expect(page.locator('.symbol-location-message')).toHaveCount(0)
+  expect(page.url()).toBe(raceUrl)
+  expect(await page.evaluate(() => history.length)).toBe(raceHistory)
+  expect(fileRequests).toHaveLength(2)
+  expect(locationHttpRequests).toHaveLength(4)
+
+  // 4) Switching mode while a deferred /file response is pending prevents the
+  // late response from opening the old fixed-snapshot file view.
+  await input.fill('fileslow')
+  await page.clock.runFor(250)
+  await expect(rows).toHaveCount(1)
+  const gateFile2 = makeGate()
+  fileGates.set('src/two.c', gateFile2)
+  await rows.nth(0).click()
+  await gateFile2.started
+  fileGates.delete('src/two.c')
+  expect(locationHttpRequests).toHaveLength(5)
+  expect(fileRequests).toHaveLength(3)
+  await page.selectOption('#search-mode', 'full')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  const fullUrl = page.url()
+  gateFile2.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('#filebar')).toBeHidden()
+  await expect(page.locator('#symbol-location-context')).toBeHidden()
+  await expect(list).toBeHidden()
+  await expect(page.locator('.symbol-location-message')).toHaveCount(0)
+  expect(page.url()).toBe(fullUrl)
+  expect(fileRequests).toHaveLength(3)
+  expect(new URL(page.url()).searchParams.get('mode')).toBeNull()
+  expect(new URL(page.url()).searchParams.get('q')).toBe('fileslow')
 })

@@ -592,6 +592,7 @@ let normalStatsText = ''
 function showPinnedSnapshotUnavailable(pinned: string, current: string) {
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
+  invalidateSymbolPrefixSuggestions()
   invalidatePathPrefixSearch()
   viewPinnedSnapshotId = pinned
   viewPinnedSnapshotUnavailable = true
@@ -626,9 +627,13 @@ function restoreNormalStats() {
   }
 }
 
-function showSnapshotError(error: unknown) {
+function showSnapshotError(
+  error: unknown,
+  preserveSymbolSuggestions = false,
+) {
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
+  if (!preserveSymbolSuggestions) invalidateSymbolPrefixSuggestions()
   if (snapshotErrorShown) return
   snapshotErrorShown = true
   statsEl.replaceChildren()
@@ -820,6 +825,9 @@ const basenamePrefixSuggestionsEl = document.getElementById(
 ) as HTMLDivElement
 const pathPrefixSuggestionsEl = document.getElementById(
   'path-prefix-suggestions',
+) as HTMLDivElement
+const symbolPrefixSuggestionsEl = document.getElementById(
+  'symbol-prefix-suggestions',
 ) as HTMLDivElement
 const searchModeEl = document.getElementById('search-mode') as HTMLSelectElement
 const searchModePathPrefixEl = document.getElementById(
@@ -1039,6 +1047,7 @@ function symbolNamePrefixModeAvailable(): boolean {
 let symbolLocationRequestSeq = 0
 let activeSymbolLocationRequest: {
   seq: number
+  kind: 'results' | 'suggestion'
   snapshotId: string
   symbolId: number
   row: HTMLButtonElement
@@ -2280,6 +2289,257 @@ async function fetchPathPrefixSuggestions(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Symbol name prefix input suggestions (#107)
+// ---------------------------------------------------------------------------
+
+const SYMBOL_PREFIX_SUGGESTION_DEBOUNCE_MS = 250
+const SYMBOL_PREFIX_SUGGESTION_LIMIT = 8
+const SYMBOL_PREFIX_SUGGESTION_MAX_BYTES = 4096
+
+let symbolPrefixSuggestionTimer: number | null = null
+let symbolPrefixSuggestionSeq = 0
+let symbolPrefixSuggestionResponse: SymbolNamePrefixResponse | null = null
+let symbolPrefixSuggestionItems: SymbolNamePrefixEntry[] = []
+let symbolPrefixSuggestionActive = -1
+let symbolPrefixSuggestionPin: string | null = null
+
+function isValidSymbolPrefixSuggestion(prefix: string): boolean {
+  if (prefix.length === 0 || prefix.includes('\0')) return false
+  if (
+    suggestionTextEncoder.encode(prefix).length >
+    SYMBOL_PREFIX_SUGGESTION_MAX_BYTES
+  ) {
+    return false
+  }
+  try {
+    encodeURIComponent(prefix)
+  } catch {
+    return false
+  }
+  return true
+}
+
+function clearSymbolPrefixSuggestionView() {
+  symbolPrefixSuggestionResponse = null
+  symbolPrefixSuggestionItems = []
+  symbolPrefixSuggestionActive = -1
+  symbolPrefixSuggestionPin = null
+  symbolPrefixSuggestionsEl.replaceChildren()
+  symbolPrefixSuggestionsEl.hidden = true
+  searchInput.setAttribute('aria-expanded', 'false')
+  searchInput.removeAttribute('aria-activedescendant')
+}
+
+/** Withdraw pending/in-flight symbol-name prefix suggestions without touching
+ * the committed search view, URL, history, epochs or candidate results. */
+function invalidateSymbolPrefixSuggestions() {
+  symbolPrefixSuggestionSeq += 1
+  if (symbolPrefixSuggestionTimer !== null) {
+    window.clearTimeout(symbolPrefixSuggestionTimer)
+    symbolPrefixSuggestionTimer = null
+  }
+  clearSymbolPrefixSuggestionView()
+}
+
+function symbolPrefixSuggestionEligible(
+  prefix: string,
+  pin: string,
+  epoch: number = viewEpoch,
+): boolean {
+  return (
+    symbolNamePrefixModeAvailable() &&
+    normalizeSearchMode(searchModeEl.value) === 'symbol-prefix' &&
+    document.activeElement === searchInput &&
+    !searchImeComposing &&
+    epoch === viewEpoch &&
+    pin.length > 0 &&
+    snapshotId === pin &&
+    viewPinnedSnapshotMatchesLoaded() &&
+    effectiveViewPinnedSnapshot() === pin &&
+    !snapshotErrorShown &&
+    isValidSymbolPrefixSuggestion(prefix)
+  )
+}
+
+function scheduleSymbolPrefixSuggestions() {
+  invalidateSymbolPrefixSuggestions()
+  const prefix = searchInput.value
+  const pin = snapshotId
+  const epoch = viewEpoch
+  if (!pin || !symbolPrefixSuggestionEligible(prefix, pin, epoch)) return
+  const seq = symbolPrefixSuggestionSeq
+  symbolPrefixSuggestionTimer = window.setTimeout(() => {
+    symbolPrefixSuggestionTimer = null
+    if (seq !== symbolPrefixSuggestionSeq) return
+    if (!symbolPrefixSuggestionEligible(prefix, pin, epoch)) return
+    void fetchSymbolPrefixSuggestions(prefix, pin, seq, epoch)
+  }, SYMBOL_PREFIX_SUGGESTION_DEBOUNCE_MS)
+}
+
+function setSymbolPrefixSuggestionActive(index: number) {
+  const count = symbolPrefixSuggestionItems.length
+  const next =
+    count === 0 ? -1 : Math.max(-1, Math.min(count - 1, index))
+  symbolPrefixSuggestionActive = next
+  const rows = Array.from(
+    symbolPrefixSuggestionsEl.querySelectorAll<HTMLButtonElement>(
+      '.symbol-prefix-suggestion',
+    ),
+  )
+  rows.forEach((row, rowIndex) => {
+    const active = rowIndex === next
+    row.classList.toggle('active', active)
+    row.setAttribute('aria-selected', active ? 'true' : 'false')
+  })
+  if (next >= 0 && rows[next]) {
+    searchInput.setAttribute('aria-activedescendant', rows[next].id)
+    rows[next].scrollIntoView({ block: 'nearest' })
+  } else {
+    searchInput.removeAttribute('aria-activedescendant')
+  }
+}
+
+function renderSymbolPrefixSuggestions(res: SymbolNamePrefixResponse) {
+  clearSymbolPrefixSuggestionView()
+  const entries = res.entries.slice(0, SYMBOL_PREFIX_SUGGESTION_LIMIT)
+  if (entries.length === 0) return
+  symbolPrefixSuggestionResponse = res
+  symbolPrefixSuggestionItems = entries
+  symbolPrefixSuggestionPin = res.snapshot_id
+  entries.forEach((entry, index) => {
+    const row = el('button', 'symbol-prefix-suggestion')
+    row.type = 'button'
+    row.tabIndex = -1
+    row.id = `symbol-prefix-suggestion-${index}`
+    row.setAttribute('role', 'option')
+    row.setAttribute('aria-selected', 'false')
+    row.dataset.symbolId = String(entry.symbol_id)
+    row.dataset.snapshotId = res.snapshot_id
+    row.dataset.name = entry.name
+    row.dataset.scheme = entry.scheme
+    row.dataset.kind = entry.kind
+    row.dataset.lang = entry.lang
+    row.dataset.container = entry.container ?? ''
+    row.setAttribute(
+      'aria-label',
+      `Locate ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${entry.symbol_id}) in snapshot ${res.snapshot_id}`,
+    )
+    row.append(
+      el('span', 'ln', entry.kind),
+      el(
+        'span',
+        'tx',
+        `${entry.name} · lang ${entry.lang || '—'} · ${entry.scheme} · container ${entry.container ?? '—'}`,
+      ),
+    )
+    row.addEventListener('mousedown', (event) => event.preventDefault())
+    row.onclick = () => selectSymbolPrefixSuggestion(index)
+    symbolPrefixSuggestionsEl.appendChild(row)
+  })
+  if (res.truncated || res.entries.length > SYMBOL_PREFIX_SUGGESTION_LIMIT) {
+    const notice = el(
+      'div',
+      'symbol-prefix-suggestion-truncated',
+      `More symbols match this prefix; showing the first ${SYMBOL_PREFIX_SUGGESTION_LIMIT} in API order. Refine the input to narrow the matches; no Load more or pagination.`,
+    )
+    notice.setAttribute('role', 'status')
+    symbolPrefixSuggestionsEl.appendChild(notice)
+  }
+  symbolPrefixSuggestionsEl.hidden = false
+  searchInput.setAttribute('aria-expanded', 'true')
+}
+
+function showSymbolPrefixSuggestionError(error: unknown) {
+  clearSymbolPrefixSuggestionView()
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const box = el('div', 'symbol-prefix-suggestion-error error')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  box.setAttribute('role', 'status')
+  box.textContent =
+    status === 409
+      ? `Symbol name prefix suggestions failed (409 ${code}); no snapshot fallback was attempted.`
+      : `Symbol name prefix suggestions failed (${status || 'network'} ${code}).`
+  symbolPrefixSuggestionsEl.replaceChildren(box)
+  symbolPrefixSuggestionsEl.hidden = false
+  searchInput.setAttribute('aria-expanded', 'true')
+}
+
+async function fetchSymbolPrefixSuggestions(
+  prefix: string,
+  pin: string,
+  seq: number,
+  epoch: number,
+) {
+  try {
+    // Exactly #103's three suggestion parameters: snapshot_id, literal
+    // prefix and limit=8 (explicit submit remains limit-less).
+    const res = await api<SymbolNamePrefixResponse>(
+      `/api/v1/symbols/name-prefix?snapshot_id=${qs(pin)}&prefix=${qs(prefix)}&limit=${SYMBOL_PREFIX_SUGGESTION_LIMIT}`,
+      { expectedSnapshot: pin },
+    )
+    if (seq !== symbolPrefixSuggestionSeq) return
+    if (!symbolPrefixSuggestionEligible(prefix, pin, epoch)) return
+    renderSymbolPrefixSuggestions(res)
+  } catch (e) {
+    if (seq !== symbolPrefixSuggestionSeq) return
+    if (!symbolPrefixSuggestionEligible(prefix, pin, epoch)) return
+    showSymbolPrefixSuggestionError(e)
+  }
+}
+
+function selectSymbolPrefixSuggestion(index: number) {
+  const res = symbolPrefixSuggestionResponse
+  const entry = symbolPrefixSuggestionItems[index]
+  const row = symbolPrefixSuggestionsEl.querySelector<HTMLButtonElement>(
+    `#symbol-prefix-suggestion-${index}`,
+  )
+  if (!res || !entry || !row) return
+  const pin = res.snapshot_id
+  const epoch = viewEpoch
+  const detail = detailEpoch
+  const searchSeq = searchRequestSeq
+  const seq = symbolPrefixSuggestionSeq
+  const baseCurrent = () =>
+    symbolNamePrefixModeAvailable() &&
+    symbolPrefixSuggestionResponse === res &&
+    symbolPrefixSuggestionSeq === seq &&
+    symbolPrefixSuggestionItems.includes(entry) &&
+    symbolPrefixSuggestionPin === pin &&
+    normalizeSearchMode(searchModeEl.value) === 'symbol-prefix' &&
+    searchInput.value === res.prefix &&
+    snapshotId === pin &&
+    viewPinnedSnapshotMatchesLoaded() &&
+    effectiveViewPinnedSnapshot() === pin &&
+    !snapshotErrorShown &&
+    epoch === viewEpoch &&
+    detail === detailEpoch &&
+    searchSeq === searchRequestSeq &&
+    !symbolPrefixSuggestionsEl.hidden
+  if (!baseCurrent()) return
+  void runSymbolLocationSelection(
+    entry,
+    res,
+    row,
+    null,
+    'suggestion',
+    baseCurrent,
+    symbolPrefixSuggestionsEl,
+  )
+}
+
 function restoreSearchFocus(epoch: number) {
   if (epoch !== viewEpoch || searchImeComposing) return
   const active = document.activeElement
@@ -2863,12 +3123,16 @@ function renderBasenamePrefixResults(res: FileBasenamePrefixResponse) {
   }
 }
 
-function clearSymbolLocationMessage() {
+function clearSymbolLocationMessagesIn(container: HTMLElement) {
   for (const node of Array.from(
-    resultsEl.querySelectorAll('.symbol-location-message'),
+    container.querySelectorAll('.symbol-location-message'),
   )) {
     node.remove()
   }
+}
+
+function clearSymbolLocationMessage() {
+  clearSymbolLocationMessagesIn(resultsEl)
 }
 
 /** Cancel a symbol-prefix first-page request still showing its Searching…
@@ -2969,11 +3233,16 @@ function renderSymbolLocationNoReadable(
   entry: SymbolNamePrefixEntry,
   res: SymbolNamePrefixResponse,
   symbolId: number,
+  target: HTMLElement = resultsEl,
 ) {
-  clearSymbolLocationMessage()
+  clearSymbolLocationMessagesIn(target)
+  const suggestionClass =
+    target !== resultsEl
+      ? ' symbol-prefix-suggestion-status symbol-prefix-suggestion-no-readable'
+      : ''
   const box = el(
     'div',
-    'symbol-location-message symbol-location-no-readable',
+    `symbol-location-message symbol-location-no-readable${suggestionClass}`,
   )
   box.setAttribute('role', 'status')
   box.dataset.locationStatus = 'no_readable_location'
@@ -2982,7 +3251,7 @@ function renderSymbolLocationNoReadable(
   box.textContent =
     `No readable location for ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${symbolId}) in snapshot ${res.snapshot_id}. ` +
     'The symbol identity exists but this snapshot has no readable source location for it. The candidate list is preserved; choose another candidate or submit a new search. No fallback to the current snapshot, old symbol search, or same-name matching was performed.'
-  resultsEl.appendChild(box)
+  target.appendChild(box)
 }
 
 function renderSymbolLocationError(
@@ -2991,8 +3260,9 @@ function renderSymbolLocationError(
   res: SymbolNamePrefixResponse,
   symbolId: number,
   stage: 'location' | 'file' = 'location',
+  target: HTMLElement = resultsEl,
 ) {
-  clearSymbolLocationMessage()
+  clearSymbolLocationMessagesIn(target)
   const status =
     error instanceof SnapshotError
       ? 409
@@ -3014,9 +3284,11 @@ function renderSymbolLocationError(
         : 'symbol-location-failed'
   const stageClass =
     stage === 'file' ? ' symbol-location-file-error' : ''
+  const suggestionClass =
+    target !== resultsEl ? ' symbol-prefix-suggestion-status' : ''
   const box = el(
     'div',
-    `symbol-location-message symbol-location-error ${kindClass}${stageClass}`,
+    `symbol-location-message symbol-location-error ${kindClass}${stageClass}${suggestionClass}`,
   )
   box.setAttribute('role', 'alert')
   box.dataset.locationStatus = 'error'
@@ -3043,7 +3315,7 @@ function renderSymbolLocationError(
       `Symbol location failed (${status || 'network'} ${code}): ${message}. ` +
       'The candidate list is preserved; no fallback to the current snapshot, old symbol search, or same-name matching was performed.'
   }
-  resultsEl.appendChild(box)
+  target.appendChild(box)
 }
 
 async function selectSymbolPrefixCandidate(
@@ -3053,7 +3325,6 @@ async function selectSymbolPrefixCandidate(
   intent: KeyboardOpenIntent | null,
 ) {
   const pin = res.snapshot_id
-  const symbolId = entry.symbol_id
   const source = activeSymbolPrefixCandidates
   if (!source || source.response !== res) return
   if (
@@ -3079,12 +3350,49 @@ async function selectSymbolPrefixCandidate(
   ) {
     return
   }
+  await runSymbolLocationSelection(
+    entry,
+    res,
+    row,
+    intent,
+    'results',
+    () =>
+      activeSymbolPrefixCandidates === source &&
+      source.response === res &&
+      epoch === viewEpoch &&
+      detail === detailEpoch &&
+      searchSeq === searchRequestSeq &&
+      searchMode === 'symbol-prefix' &&
+      searchQuery === res.prefix &&
+      snapshotId === pin &&
+      viewPinnedSnapshotMatchesLoaded() &&
+      !resultsEl.hidden &&
+      isCurrentResultRow(row) &&
+      row.dataset.resultBatch === String(resultBatch),
+    resultsEl,
+  )
+}
+
+async function runSymbolLocationSelection(
+  entry: SymbolNamePrefixEntry,
+  res: SymbolNamePrefixResponse,
+  row: HTMLButtonElement,
+  intent: KeyboardOpenIntent | null,
+  sourceKind: 'results' | 'suggestion',
+  baseCurrent: () => boolean,
+  messageTarget: HTMLElement,
+) {
+  const pin = res.snapshot_id
+  const symbolId = entry.symbol_id
+  if (!baseCurrent()) return
   if (!Number.isSafeInteger(symbolId) || symbolId <= 0) {
     renderSymbolLocationError(
       new ApiError('candidate symbol id is missing or invalid', 400, 'invalid_symbol_id'),
       entry,
       res,
       symbolId,
+      'location',
+      messageTarget,
     )
     return
   }
@@ -3094,6 +3402,7 @@ async function selectSymbolPrefixCandidate(
   if (
     pending &&
     pending.seq === symbolLocationRequestSeq &&
+    pending.kind === sourceKind &&
     pending.snapshotId === pin &&
     pending.symbolId === symbolId &&
     pending.row === row
@@ -3101,33 +3410,36 @@ async function selectSymbolPrefixCandidate(
     return
   }
   const seq = ++symbolLocationRequestSeq
-  activeSymbolLocationRequest = { seq, snapshotId: pin, symbolId, row }
-  clearSymbolLocationMessage()
+  activeSymbolLocationRequest = {
+    seq,
+    kind: sourceKind,
+    snapshotId: pin,
+    symbolId,
+    row,
+  }
+  clearSymbolLocationMessagesIn(messageTarget)
   row.setAttribute('aria-busy', 'true')
+  const isSuggestion = sourceKind === 'suggestion'
   const loading = el(
     'div',
-    'symbol-location-message symbol-location-loading loading',
+    isSuggestion
+      ? 'symbol-location-message symbol-location-loading loading symbol-prefix-suggestion-status symbol-prefix-suggestion-loading'
+      : 'symbol-location-message symbol-location-loading loading',
     `Locating ${entry.name} in snapshot ${pin}…`,
   )
   loading.setAttribute('role', 'status')
   loading.dataset.snapshotId = pin
   loading.dataset.symbolId = String(symbolId)
-  resultsEl.appendChild(loading)
+  if (isSuggestion) loading.dataset.suggestionStatus = 'loading'
+  messageTarget.appendChild(loading)
   const isCurrent = () =>
     seq === symbolLocationRequestSeq &&
     activeSymbolLocationRequest?.seq === seq &&
-    epoch === viewEpoch &&
-    detail === detailEpoch &&
-    searchSeq === searchRequestSeq &&
-    searchMode === 'symbol-prefix' &&
-    searchQuery === res.prefix &&
-    snapshotId === pin &&
-    viewPinnedSnapshotMatchesLoaded() &&
-    activeSymbolPrefixCandidates === source &&
+    activeSymbolLocationRequest.kind === sourceKind &&
+    baseCurrent() &&
+    !messageTarget.hidden &&
     row.isConnected &&
-    resultsEl.contains(row) &&
-    !resultsEl.hidden &&
-    row.dataset.resultBatch === String(resultBatch)
+    messageTarget.contains(row)
   try {
     // Exactly the candidate's original snapshot_id + decimal symbol_id.
     const locationRes = await api<SymbolLocationResponse>(
@@ -3152,7 +3464,7 @@ async function selectSymbolPrefixCandidate(
     }
     if (locationRes.status === 'no_readable_location') {
       activeSymbolLocationRequest = null
-      renderSymbolLocationNoReadable(entry, res, symbolId)
+      renderSymbolLocationNoReadable(entry, res, symbolId, messageTarget)
       return
     }
     if (locationRes.status !== 'located' || !locationRes.location) {
@@ -3205,14 +3517,23 @@ async function selectSymbolPrefixCandidate(
     if (opened.status === 'failed') {
       if (!isCurrent()) return
       activeSymbolLocationRequest = null
-      renderSymbolLocationError(opened.error, entry, res, symbolId, 'file')
-      if (isSnapshotError(opened.error)) showSnapshotError(opened.error)
+      renderSymbolLocationError(
+        opened.error,
+        entry,
+        res,
+        symbolId,
+        'file',
+        messageTarget,
+      )
+      if (isSnapshotError(opened.error)) {
+        showSnapshotError(opened.error, isSuggestion)
+      }
     }
   } catch (e) {
     if (!isCurrent()) return
     activeSymbolLocationRequest = null
-    renderSymbolLocationError(e, entry, res, symbolId)
-    if (isSnapshotError(e)) showSnapshotError(e)
+    renderSymbolLocationError(e, entry, res, symbolId, 'location', messageTarget)
+    if (isSnapshotError(e)) showSnapshotError(e, isSuggestion)
   } finally {
     if (activeSymbolLocationRequest?.seq === seq) {
       activeSymbolLocationRequest = null
@@ -4543,6 +4864,7 @@ function scrollToAbsolute(line0: number, smooth = false) {
 function clearXref() {
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
+  invalidateSymbolPrefixSuggestions()
   invalidateSymbolPrefixLocation()
   fileHistoryToken += 1
   fileHistoryPanel = null
@@ -7751,6 +8073,7 @@ async function applyUrlState(
   // user's new search/file while a slow restore is still pending.
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
+  invalidateSymbolPrefixSuggestions()
   ++viewEpoch
   ++detailEpoch
   invalidatePathPrefixSearch()
@@ -7795,33 +8118,39 @@ searchInput.addEventListener('compositionstart', () => {
   searchImeComposing = true
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
+  invalidateSymbolPrefixSuggestions()
 })
 searchInput.addEventListener('compositionend', () => {
   searchImeComposing = false
   scheduleBasenamePrefixSuggestions()
   schedulePathPrefixSuggestions()
+  scheduleSymbolPrefixSuggestions()
 })
 searchInput.addEventListener('input', (event) => {
   const composing = (event as InputEvent).isComposing === true
   if (composing || searchImeComposing) {
     invalidateBasenamePrefixSuggestions()
     invalidatePathPrefixSuggestions()
+    invalidateSymbolPrefixSuggestions()
     return
   }
   scheduleBasenamePrefixSuggestions()
   schedulePathPrefixSuggestions()
+  scheduleSymbolPrefixSuggestions()
 })
 searchFieldEl.addEventListener('focusout', (event) => {
   const next = event.relatedTarget
   if (
     next instanceof Node &&
     (basenamePrefixSuggestionsEl.contains(next) ||
-      pathPrefixSuggestionsEl.contains(next))
+      pathPrefixSuggestionsEl.contains(next) ||
+      symbolPrefixSuggestionsEl.contains(next))
   ) {
     return
   }
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
+  invalidateSymbolPrefixSuggestions()
 })
 
 searchInput.addEventListener('keydown', (e) => {
@@ -7897,6 +8226,37 @@ searchInput.addEventListener('keydown', (e) => {
       e.preventDefault()
       suggestionEnterConsumed = true
       selectPathPrefixSuggestion(pathPrefixSuggestionActive)
+      return
+    }
+  }
+  if (!symbolPrefixSuggestionsEl.hidden) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      invalidateSymbolPrefixSuggestions()
+      return
+    }
+    if (
+      noModifier &&
+      (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
+      symbolPrefixSuggestionItems.length > 0
+    ) {
+      e.preventDefault()
+      setSymbolPrefixSuggestionActive(
+        e.key === 'ArrowDown'
+          ? symbolPrefixSuggestionActive + 1
+          : symbolPrefixSuggestionActive - 1,
+      )
+      return
+    }
+    if (
+      noModifier &&
+      e.key === 'Enter' &&
+      symbolPrefixSuggestionActive >= 0 &&
+      symbolPrefixSuggestionItems.length > 0
+    ) {
+      e.preventDefault()
+      suggestionEnterConsumed = true
+      selectSymbolPrefixSuggestion(symbolPrefixSuggestionActive)
       return
     }
   }
@@ -7984,6 +8344,7 @@ resultsEl.addEventListener('keydown', (event) => {
 searchModeEl.addEventListener('change', () => {
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
+  invalidateSymbolPrefixSuggestions()
   invalidatePathPrefixSearch()
   invalidateSymbolPrefixLocation()
   const mode = normalizeSearchMode(searchModeEl.value)

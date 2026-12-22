@@ -2956,6 +2956,92 @@ URL 协议，不做按键自动补全、模糊/qualified 查询、分页、全�
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts symbol-prefix-real.e2e.ts`
   与 `cd web && npm run test:ui`。
 
+## 8.7 Web 符号名前缀输入建议（#107）
+
+纯 Web 输入建议（`web/src/main.ts` / `index.html` / `style.css`），仅服务现有
+#106 `Symbol name prefix` 显式模式；不改显式提交（仍无 `limit`）、后端/API、
+URL 协议、候选排序，不做模糊、qualified、分页、跨索引或自动补全之外的新入口。
+
+- **启用条件**：必须同时满足双 capability（`features.symbol_name_prefix_top_k
+  === true` 且 `features.symbol_location_by_id === true`）、当前视图固定 pin
+  可用（`viewPinnedSnapshotMatchesLoaded()` 且
+  `effectiveViewPinnedSnapshot() === snapshotId`）、模式为 `symbol-prefix`、
+  搜索框聚焦、`!searchImeComposing`、`!snapshotErrorShown`，以及前缀非空、
+  无 NUL、UTF-8 字节数 `<= 4096`（`SYMBOL_PREFIX_SUGGESTION_MAX_BYTES=4096`；
+  允许 `/`、空格、中文/Unicode、字面 `+%_*`，不 trim、不折叠大小写、不做
+  Unicode 归一化；`encodeURIComponent` 异常视为无效）。任一条件不满足时
+  零请求、不展示列表、不替换已加载 pin、不回落 CURRENT/同名/全文/旧
+  `/api/v1/symbols`。深链接/历史不可用 pin 不自动请求建议。
+- **防抖与请求**：`SYMBOL_PREFIX_SUGGESTION_DEBOUNCE_MS=250`、
+  `SYMBOL_PREFIX_SUGGESTION_LIMIT=8`；连续输入在每个 250ms 停顿后最多发一次
+  `GET /api/v1/symbols/name-prefix?snapshot_id=<pin>&prefix=<literal>&limit=8`
+  （严格三参数白名单，无 offset/cursor/name/role 等；`prefix` 只经一次
+  `encodeURIComponent` 原样编码；与 #106 显式提交的两参数无 `limit` 明确
+  区分）。独立 `symbolPrefixSuggestionSeq` + 捕获 `epoch`/pin 丢弃迟到响应；
+  输入/模式/快照/焦点/文件/目录/Back-Forward/clearXref 变化均递增失效并清除
+  定时器/列表。IME `compositionstart` 取消 pending 并失效在途，组合期间
+  `input`（含 `isComposing` 或已维护 `searchImeComposing`）不调度且零请求，
+  `compositionend`+随后 `input` 合并为一次；已维护 `searchImeComposing`
+  在 keydown 入口优先短路（含合成 `isComposing=false`/keyCode 13/40）。
+- **被动与无副作用**：建议请求/渲染不调用 `recordState`/`pushState`、不写
+  URL/history、不递增 `searchRequestSeq`/`viewEpoch`/`detailEpoch`、不改
+  stats/已提交结果 DOM/已提交 `.symbol-prefix-hit` 候选与 `.meta`、不查询
+  未选候选的 #105 位置；建议在既有搜索输入事件上处理，不新增全局键盘捕获。
+- **展示**：`#symbol-prefix-suggestions`（`role=listbox`）内按 #103 原顺序
+  渲染最多 8 个 `.symbol-prefix-suggestion` 原生按钮（同名候选不合并、不
+  本地重排）；每行 `.ln` 显示 `kind`，`.tx` 显示
+  `name · lang <lang|—> · <scheme> · container <container|—>`，带
+  `data-symbol-id`/`data-snapshot-id`/`data-name`/`data-kind`/`data-lang`/
+  `data-scheme`/`data-container` 与完整 `aria-label`；active 行有
+  `.active`/`aria-selected=true` 并同步 `aria-activedescendant`。服务端
+  `truncated` 或条目超过 8 时只显示 `.symbol-prefix-suggestion-truncated`
+  （说明只取前 8、需细化输入、无 Load more/分页），绝不提供续页/游标；
+  空结果隐藏列表并清除 `aria-expanded`；请求失败（400/409/500/wrong
+  response pin）显示被动 `.symbol-prefix-suggestion-error`（`role=status`、
+  `data-http-status`/`data-error-code`，409 说明无 snapshot fallback），
+  不自动重试/回落、不改 URL/history/stats。
+- **选中与 #105/#106 复用**：点击建议行或在 active 建议上按 Enter 时，使用
+  该建议响应原始 `snapshot_id + symbol_id` 只发一次
+  `GET /api/v1/symbols/location?snapshot_id=<pin>&symbol_id=<id>`（与 #106
+  共享在途去重；同选择 pending 时不重复发；失败后可重选重试）；响应身份全
+  匹配校验、固定 pin `openFile` 延迟提交（`deferViewCommit`/
+  `isStillCurrent`）及 `#symbol-location-context` raw role 展示均复用 #106。
+  选中时不清空建议列表，成功打开文件时由 `clearXref` 关闭建议；无位置
+  `no_readable_location`、404、409、500/limit、文件读取失败均在建议列表内
+  显示 `.symbol-location-message`（`status=no_readable_location` 或
+  `.symbol-location-error`/`.symbol-location-failed`/`.symbol-location-file-error`；
+  另带 `.symbol-prefix-suggestion-status`，加载中带
+  `.symbol-prefix-suggestion-loading`），同时保留全部建议行、原 pin、
+  URL/history 与重试管线；`409` 仍更新 stats Reload 但不关闭建议/错误。
+  建议选中不提前写历史；仅 `openFile` 成功提交时才写文件 URL/history；建议
+  选中不请求编辑器焦点（焦点留在输入框或用户已移走位置）。
+- **键盘与焦点**：建议可见时输入框 Esc 只关闭建议（不清空输入、不 blur、
+  不提交）；ArrowDown/ArrowUp 只移动 active（初始无高亮）；Enter 仅在
+  `active >= 0` 时选中建议并设置 `suggestionEnterConsumed`，无高亮时仍走
+  #106 原显式搜索（两参数无 `limit`）。按住 Enter 的 `repeat=true` keydown
+  被消费直到 keyup 或下一次非 repeat keydown 清除守卫，不误提交/误跳。
+  Tab 不被拦截，默认移动焦点并触发 `focusout` 撤回建议；焦点离开建议容器/
+  输入框同样关闭并失效 pending/在途请求，不抢焦点。慢候选/慢定位/慢文件响应
+  在查询、模式、快照、焦点、Back/Forward、其它文件/目录导航后均被丢弃，
+  零回落、零迟到视图提交。
+- **测试**：`web/tests/xref-nav.spec.ts` 新增 13 项 hermetic（防抖 250ms/
+  `limit=8`/字面一次编码/原顺序不合并/8 项上限/截断无 Load more/无副作用；
+  键盘/点击两个同名 ID 分别打开各自固定快照位置与 raw role；重复 Enter 守卫；
+  双 capability 任一缺失零请求；模式/焦点/空输入/pin 不可用与深链接零请求；
+  IME pending/在途/维护标志/合成键；建议请求 409/wrong pin/500 passive 错误；
+  no_readable/404/文件 503 保留建议并重试；建议不覆盖已提交 #106 候选结果；
+  慢候选跨输入/模式/焦点/历史丢弃；慢定位/慢文件跨另一选择/输入/模式丢弃；
+  全套 `npm run test:ui` **232 passed**）。
+  `web/tests/symbol-prefix-suggestions-real.e2e.ts` 新增 2 项真实 Git A/B
+  双代 + 实际 TCP `xref serve --snapshot` + Chromium 测试：逐字输入触发
+  `limit=8` 建议并与真实 #103/#105 HTTP 逐项对拍、同名两 ID 分别定位
+  `src/dual_a.c` 行2 / `src/dual_b.c` 行3、声明/定义 raw role、真实
+  `/api/v1/file` 首次 503 保留建议重试、Esc/Tab/不可用旧 pin 零请求、
+  显式 #106 无 `limit` 手动入口回归。旧 `symbol-prefix-real.e2e.ts` 4 项独
+  立复跑通过。复现：
+  `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts symbol-prefix-suggestions-real.e2e.ts symbol-prefix-real.e2e.ts`
+  与 `cd web && npm run test:ui`。
+
 ## 9. `GET /api/v1/refs`
 
 请求：`symbol_id`、`limit`（默认 **100**，服务端上限 1000）、`offset?`、

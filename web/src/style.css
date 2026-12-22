@@ -84,7 +84,8 @@ header {
 }
 
 .basename-prefix-suggestions,
-.path-prefix-suggestions {
+.path-prefix-suggestions,
+.symbol-prefix-suggestions {
   position: absolute;
   top: calc(100% + 4px);
   left: 0;
@@ -100,7 +101,8 @@ header {
 }
 
 .basename-prefix-suggestion,
-.path-prefix-suggestion {
+.path-prefix-suggestion,
+.symbol-prefix-suggestion {
   display: flex;
   gap: 10px;
   width: 100%;
@@ -120,18 +122,22 @@ header {
 .basename-prefix-suggestion:hover,
 .basename-prefix-suggestion.active,
 .path-prefix-suggestion:hover,
-.path-prefix-suggestion.active {
+.path-prefix-suggestion.active,
+.symbol-prefix-suggestion:hover,
+.symbol-prefix-suggestion.active {
   background: var(--hover);
 }
 
 .basename-prefix-suggestion.active,
-.path-prefix-suggestion.active {
+.path-prefix-suggestion.active,
+.symbol-prefix-suggestion.active {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 
 .basename-prefix-suggestion .ln,
-.path-prefix-suggestion .ln {
+.path-prefix-suggestion .ln,
+.symbol-prefix-suggestion .ln {
   color: var(--muted);
   min-width: 44px;
   text-align: right;
@@ -139,18 +145,34 @@ header {
 }
 
 .basename-prefix-suggestion .tx,
-.path-prefix-suggestion .tx {
+.path-prefix-suggestion .tx,
+.symbol-prefix-suggestion .tx {
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .basename-prefix-suggestion-error,
-.path-prefix-suggestion-error {
+.path-prefix-suggestion-error,
+.symbol-prefix-suggestion-error {
   padding: 6px 7px;
   color: var(--error);
   font-family: var(--mono);
   font-size: 11.5px;
   overflow-wrap: anywhere;
+}
+
+.symbol-prefix-suggestion-truncated {
+  margin-top: 4px;
+  padding: 5px 7px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.symbol-prefix-suggestions .symbol-location-message {
+  margin: 4px 0 0;
 }
 
 #search-mode {
