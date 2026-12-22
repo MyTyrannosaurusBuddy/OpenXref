@@ -11,6 +11,7 @@ pub mod search;
 pub mod segments;
 mod source;
 pub mod store;
+pub mod symbol_prefix;
 pub mod tree_index;
 
 pub use pipeline::{build_index, IndexOptions, IndexReport};
@@ -22,6 +23,10 @@ pub use search::{
 pub use store::{
     RelationshipDirection, RelationshipEdge, RelationshipPage, RelationshipQueryError, Store,
     DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
+};
+pub use symbol_prefix::{
+    SymbolPrefixEntry, SymbolPrefixQueryError, SymbolPrefixTopKPage, SymbolPrefixTopKWork,
+    DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_BYTES, MAX_SYMBOL_PREFIX_LIMIT,
 };
 pub use xref_parse::{language_capabilities, LanguageCapability};
 

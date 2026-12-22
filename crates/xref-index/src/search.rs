@@ -21,6 +21,10 @@ use crate::store::{
     FileMeta, RelationshipDirection, RelationshipPage, RelationshipQueryError, Store,
     DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
 };
+pub use crate::symbol_prefix::{
+    SymbolPrefixEntry, SymbolPrefixQueryError, SymbolPrefixTopKPage, SymbolPrefixTopKWork,
+    DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_BYTES, MAX_SYMBOL_PREFIX_LIMIT,
+};
 pub use crate::tree_index::{
     BasenameEntry, BasenamePrefixQueryError, BasenamePrefixTopKPage, BasenamePrefixTopKWork,
     BasenameTopKPage, BasenameTopKWork, DirectoryIndexStats, PathDirectoryIndex, PathPrefixEntry,
@@ -1470,6 +1474,48 @@ impl Searcher {
             &self.snapshot.files,
         )?;
         Ok(BasenamePrefixTopKPage {
+            snapshot_id: self.snapshot_id().to_string(),
+            prefix: prefix.to_string(),
+            limit,
+            entries,
+            truncated,
+            work,
+        })
+    }
+
+    /// Bounded fixed-snapshot symbol-name prefix Top-K candidate identity
+    /// query (#102). `snapshot_id` is a required explicit pin and must equal
+    /// this loaded searcher's snapshot; a mismatch returns typed
+    /// [`SymbolPrefixQueryError::SnapshotMismatch`] and never switches to
+    /// CURRENT or consults the worktree. The prefix is matched literally and
+    /// case-sensitively as UTF-8 bytes against `symbols.name` (no trim, no
+    /// Unicode normalization, `%`/`_`/`*` ordinary characters), using the
+    /// existing `idx_symbols_name` index range predicate and no query-time
+    /// sort/full scan. Results are ordered by `name` bytes ascending then
+    /// stable `symbols.id` ascending; equal names with different identities
+    /// are never merged. Only identity fields (`symbol_id`, `name`, `scheme`,
+    /// `kind`, `lang`, `container`) are returned; no location is fabricated
+    /// or used to filter candidates. `limit` defaults to
+    /// [`DEFAULT_SYMBOL_PREFIX_LIMIT`] and must be `1..=MAX_SYMBOL_PREFIX_LIMIT`;
+    /// invalid input is a typed error and is never clamped. A single K+1
+    /// lookahead row decides `truncated`; no total count or continuation
+    /// cursor is returned.
+    pub fn symbol_name_prefix_top_k(
+        &self,
+        snapshot_id: &str,
+        prefix: &str,
+        limit: Option<usize>,
+    ) -> std::result::Result<SymbolPrefixTopKPage, SymbolPrefixQueryError> {
+        if snapshot_id != self.snapshot_id() {
+            return Err(SymbolPrefixQueryError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id().to_string(),
+            });
+        }
+        let limit = limit.unwrap_or(DEFAULT_SYMBOL_PREFIX_LIMIT);
+        let (entries, truncated, work) =
+            crate::symbol_prefix::query_symbol_name_prefix_top_k(self.store.conn(), prefix, limit)?;
+        Ok(SymbolPrefixTopKPage {
             snapshot_id: self.snapshot_id().to_string(),
             prefix: prefix.to_string(),
             limit,

@@ -1,10 +1,11 @@
-# Tree 直接子项目录索引、路径前缀 Top-K、精确/前缀 basename Top-K 与大目录有界分页（#38/#60/#86/#89）
+# Tree 直接子项目录索引、路径前缀 Top-K、精确/前缀 basename Top-K、大目录有界分页与符号名前缀 Top-K（#38/#60/#86/#89/#102）
 
 本文件包含已验收的 `PathDirectoryIndex` 直接孩子索引、“大目录的有界直接孩子
 分页”切片、库内“规范化路径前缀 Quick Open 有界 Top-K”切片（#60）、库内
-“精确 basename Top-K”切片（#86，选型 A：快照构建时预排序的 basename bucket），
-以及库内“basename 前缀 Top-K”切片（#89，共享有序 basename 键序列 + 预排序
-bucket）。
+“精确 basename Top-K”切片（#86，选型 A：快照构建时预排序的 basename bucket）、
+库内“basename 前缀 Top-K”切片（#89，共享有序 basename 键序列 + 预排序
+bucket），以及库内“固定快照符号名前缀 Top-K 候选身份查询”切片（#102，
+复用 `symbols.name` SQLite 索引的有界字节范围查询）。
 旧 `/api/v1/tree` 请求（无 `limit`/`cursor`）响应与行为保持兼容；显式 opt-in
 分页只支持 `depth=1`，不做递归分页、autocomplete、substring 或 UI 改造。
 更深 `depth` 仍支持且与旧实现逐项一致。
@@ -375,6 +376,92 @@ bucket）。
 - 明确未覆盖：不提供 total/续页/HTTP/Web/CLI/MCP、自动补全/交互、fuzzy/
   substring/符号/跨项目查询、AOSP 性能或 release 延迟/SLO 承诺；新增只读
   内存有序键序列不写任何持久化格式。
+
+## 固定快照符号名前缀 Top-K（#102）
+
+- **范围**：仅 `xref-index` 库内候选身份查询；不改旧 Symbol 搜索、不做
+  HTTP/Web/CLI/MCP、qualified name、跳转位置选择/可导航过滤、跨项目、fuzzy/
+  substring、总数或分页；不新增持久索引结构、不改 SQLite schema/INDEX_FORMAT
+  或磁盘文件，不读取工作树/CURRENT。
+- **公开 API**：新增 `crates/xref-index/src/symbol_prefix.rs`，公共入口只有带
+  显式 snapshot pin 的
+  `Searcher::symbol_name_prefix_top_k(snapshot_id, prefix, Option<usize>) -> Result<SymbolPrefixTopKPage, SymbolPrefixQueryError>`。
+  返回
+  `SymbolPrefixTopKPage { snapshot_id, prefix, limit, entries, truncated, work }`；
+  每项 `SymbolPrefixEntry { symbol_id, name, scheme, kind, lang, container }`
+  只来自该快照 `symbols` 表的可核对身份字段（`container` 为 NULL 时 `None`），
+  不 join `symbol_locations`、不返回位置、不按是否有可跳转位置过滤；不同
+  `symbol_id`/同名的不同身份（scheme/kind/lang/container 可不同）不合并。
+  默认 K=`DEFAULT_SYMBOL_PREFIX_LIMIT=20`、硬上限
+  `MAX_SYMBOL_PREFIX_LIMIT=100`；前缀最大 `MAX_SYMBOL_PREFIX_BYTES=4096` UTF-8
+  字节。
+  `SymbolPrefixQueryError` 区分 `SnapshotMismatch { requested, loaded }`、
+  `InvalidLimit { limit, max }`、`InvalidPrefix { message }` 与 `Storage`；
+  Searcher 先检查显式 pin，错/空 pin 一律 typed `SnapshotMismatch`（即使
+  limit/prefix 也非法，且绝不切换 CURRENT 或读工作树），不隐藏 pin。低层
+  `query_symbol_name_prefix_top_k(conn, prefix, limit)` 与
+  `symbol_prefix_upper_bound` 为 `pub(crate)`；模块文档的 `compile_fail`
+  doctest 锁定仓外无法调用低层 helper 绕过 pin 或混传元数据。
+- **匹配、校验与总序**：对 `symbols.name` 做非空字面 UTF-8 字节前缀、
+  大小写敏感 `starts_with`：不 trim、不做 Unicode 归一化（NFC/NFD 保持不同
+  字节），`%`/`_`/`*`/`+` 等标点均为普通字符；空串、含 NUL、超过 4096 字节
+  返回 typed `InvalidPrefix`；K 必须 `1..=100`，`0`/`101` 返回 typed
+  `InvalidLimit`，绝不 clamp；4096 字节边界合法（无命中时正常空结果）。总序为
+  `name` UTF-8 字节升序（BINARY collation）再同名 `symbols.id` 升序；仅取 K 行
+  + 1 行 lookahead 判定 `truncated`（恰好 K 行不截断）。无 total/cursor。
+- **索引范围查询（不迁移 schema）**：复用已有 `idx_symbols_name`（schema 已有
+  `CREATE INDEX idx_symbols_name ON symbols(name)`），使用
+  `WHERE name >= ?1 AND name < ?2 ORDER BY name ASC, id ASC LIMIT ?3`（K+1），
+  不使用 `LIKE`（避免默认大小写不敏感与 `%`/`_` 通配语义）。上界由前缀最后一个
+  Unicode scalar 递增（跳过 UTF-8 合法标量之间的代理区空洞）并截断后缀得到；
+  末尾为 U+10FFFF 时向前进位/截断，纯 U+10FFFF 前缀无有限合法 UTF-8 上界时
+  使用 `WHERE name >= ?1 ORDER BY name ASC, id ASC LIMIT ?2`（此时所有
+  `>= prefix` 的合法字符串必以 `prefix` 开头）。行读取循环另有独立无条件
+  `candidate_rows_accessed == limit + 1` 停止检查，不依赖行解析/push 成功，
+  因此缺失/异常行也不会抬高扫描量；一次查询最多访问 K+1 个匹配身份。
+  `SymbolPrefixTopKWork { algorithm="sqlite_symbols_name_range_index",
+  candidate_rows_accessed, entries_returned, sqlite_vm_steps }` 报告低层访问计数
+  与 SQLite 语句 `StatementStatus::VmStep`。
+- **测试与实测观测**：
+  - 模块单测 `crates/xref-index/src/symbol_prefix.rs` 4 项：
+    `upper_bound_handles_ascii_unicode_surrogates_and_max_scalar_carry`、
+    `validation_rejects_empty_nul_overlong_and_out_of_range_limits`、
+    `query_plan_uses_symbols_name_index_without_scan_or_temp_sort`、
+    `ten_k_to_hundred_k_unrelated_and_same_name_bucket_stay_bounded_with_index_plan`。
+    查询计划实测：`EXPLAIN QUERY PLAN` 为
+    `SEARCH symbols USING INDEX idx_symbols_name (name>? AND name<?)`，无
+    `SCAN symbols`、无 `TEMP B-TREE`。10k→100k 两组合成语料（大量无关名字
+    `noise_*` + 25 个 `zz_target_*`；以及 10k/100k 个同名 `dup` 身份桶）
+    K=20 实测均 `candidate_rows_accessed=21`、`entries_returned=20`、
+    `truncated=true`；SQLite VM steps 均 **243**（10k 与 100k 相同；对应
+    unrelated 243/243、same-name 243/243），同名桶按 id 升序稳定，证明无
+    全表扫描/全量排序、访问量不随无关名字或同名桶规模增长。该步数/内存为
+    本机 debug 单测观测，不是 release 延迟 SLO。
+  - 集成测试 `crates/xref-index/tests/symbol_name_prefix.rs` 2 项：
+    `symbol_prefix_top_k_matches_full_literal_oracle_for_duplicates_unicode_punctuation_and_boundaries`
+    （真实临时索引生成快照后以任意符号身份/缺失 location 的 orphan 扩充
+    `symbols`：25 个同名异 scheme/kind/lang/container 身份、reload 同 scheme/key
+    幂等更新、大小写 `alpha/Alpha/ALPHA`、NFC/NFD `café/cafe\u{0301}`、中文/
+    首尾空格、字面 `%_*+`、重复/无命中/空结果、K/K+1/default20/limit24/25、
+    4096 边界/4097/空/NUL/limit0/101、错/空 pin 优先与字段 oracle 全量对拍，
+    orphan 无 location 仍作为身份候选返回且不伪造位置）；
+    `symbol_prefix_top_k_real_git_generations_isolate_new_renamed_removed_and_pins`
+    （真实 Git A/B：rename `alpha_old→alpha_new`、移除 `alpha_remove`、新增
+    `alpha_added`、保留/大小写；旧 A/new B searcher 各自对拍同代 `symbols`
+    oracle，旧结果不串、错 pin typed `SnapshotMismatch`、CURRENT B 拒绝 pinA、
+    回滚 CURRENT 到 A 重开恢复旧结果并拒绝 pinB、脏工作树 `alpha_dirty` 两边
+    均不出现，且旧 `search_symbols` 子串搜索行为不变）。
+  - 回归命令与结果：
+    - `cargo test -p xref-index --lib symbol_prefix::tests -- --nocapture` → **4 passed**（含上述 query plan 与 10k/100k VM steps 观测）
+    - `cargo test -p xref-index --test symbol_name_prefix -- --nocapture` → **2 passed**
+    - `cargo test -p xref-index --lib` → **166 passed**（全部现有 store/resolver/tree_index 单测）
+    - `cargo test -p xref-index --test tree_index` → **14 passed**（#38/#60/#74/#86/#89 集成回归）
+    - `cargo test -p xref-index --doc` → **3 passed**（含新增 1 条 `compile_fail`）
+    - `cargo test -p xref-index --test e2e symbol_batch_boundaries_keep_ids_aligned` 与 `prototype_scope_tag_does_not_merge_into_a_file_scope_definition` → 各 **1 passed**（旧 Symbol/identity 回归）
+    - `cargo test -p xref-server --test api_v1 symbols_and_refs_paginate` 与 `symbols_rejects_origin_instead_of_ignoring_it` → 各 **1 passed**（旧 `/api/v1/symbols` 回归）
+- 明确未覆盖：无 HTTP/Web/MCP/remote API、qualified name、跳转位置选择、
+  可导航过滤、跨项目、fuzzy/substring/大小写折叠、total/分页/游标、持久化索引
+  迁移或 release 性能/SLO 承诺。
 
 ## 对拍与隔离测试
 
