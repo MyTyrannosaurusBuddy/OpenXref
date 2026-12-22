@@ -208,6 +208,14 @@ interface MockOptions {
     | ((url: URL) => { status?: number; json: Record<string, unknown> })
   fileBasenamePrefixDelayMs?: number | ((url: URL) => number)
   fileBasenamePrefixGate?: Promise<void> | ((url: URL) => Promise<void>)
+  /** Raw full-path prefix capability (#98) gated by endpoints containing
+   * /api/v1/files/prefix. */
+  filePathPrefixCapability?: boolean
+  filePathPrefix?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  filePathPrefixDelayMs?: number | ((url: URL) => number)
+  filePathPrefixGate?: Promise<void> | ((url: URL) => Promise<void>)
 }
 
 type RefsFixture = {
@@ -396,6 +404,39 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           next_offset: null,
           complete: true,
         },
+      })
+      return
+    }
+    if (p === '/api/v1/files/prefix') {
+      const delayMs =
+        typeof options.filePathPrefixDelayMs === 'function'
+          ? options.filePathPrefixDelayMs(url)
+          : options.filePathPrefixDelayMs ?? 0
+      await delay(delayMs)
+      if (options.filePathPrefixGate) {
+        const gate =
+          typeof options.filePathPrefixGate === 'function'
+            ? options.filePathPrefixGate(url)
+            : options.filePathPrefixGate
+        await gate
+      }
+      const custom =
+        typeof options.filePathPrefix === 'function'
+          ? options.filePathPrefix(url)
+          : options.filePathPrefix
+      if (custom) {
+        await route.fulfill({
+          status: custom.status ?? 200,
+          json: custom.json,
+        })
+        return
+      }
+      await route.fulfill({
+        json: pathPrefixResponse(
+          snapshotNow,
+          url.searchParams.get('prefix') ?? '',
+          [],
+        ),
       })
       return
     }
@@ -656,6 +697,14 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       await route.fulfill({
         json: {
           snapshot_id: snapshotNow,
+          endpoints: [
+            '/api/v1/capabilities',
+            '/api/v1/stats',
+            '/api/v1/files',
+            ...(options.filePathPrefixCapability === true
+              ? ['/api/v1/files/prefix']
+              : []),
+          ],
           limits: { tree_page_size_max: 500 },
           features: {
             tree_direct_children_pagination: true,
@@ -8178,6 +8227,35 @@ function recordBasenamePrefixRequests(page: Page) {
   return { all, suggestions, explicit }
 }
 
+function pathPrefixResponse(
+  snapshot_id: string,
+  prefix: string,
+  paths: string[],
+  nextCursor: string | null = null,
+) {
+  return {
+    snapshot_id,
+    prefix,
+    files: paths.map((path, index) => ({
+      path,
+      lang: path.endsWith('.c') ? 'c' : null,
+      size: 100 + index,
+      mtime: 1,
+    })),
+    next_cursor: nextCursor,
+    truncated: nextCursor !== null,
+    complete: nextCursor === null,
+    work: {
+      algorithm: 'binary-search',
+      binary_search_probes: 2,
+      sequential_paths_checked: paths.length,
+      paths_accessed: paths.length + 2,
+      entries_returned: paths.length,
+      metadata_rows_read: 0,
+    },
+  }
+}
+
 test('filename prefix mode sends only snapshot_id and prefix and renders literal rows', async ({
   page,
 }) => {
@@ -10753,4 +10831,556 @@ test('filename prefix suggestions and #91 submit ignore Enter and arrows while s
   expect(page.url()).toBe(submittedUrl)
   await page.clock.runFor(500)
   expect(req.explicit).toHaveLength(1)
+})
+
+test('path prefix mode sends only snapshot_id and prefix, preserves literal order, and shows first-page-only without cursor or Load more', async ({
+  page,
+}) => {
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (prefix === 'src/al') {
+        return {
+          json: pathPrefixResponse(snapshot, prefix, [
+            'src/alpha.c',
+            'src/alphabet.c',
+          ]),
+        }
+      }
+      if (prefix === 'many') {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            Array.from(
+              { length: 20 },
+              (_, index) => `many/${String(index).padStart(2, '0')}.c`,
+            ),
+            'SECRET_CURSOR_VALUE',
+          ),
+        }
+      }
+      if (prefix === 'zh/中文 空格+%_') {
+        return {
+          json: pathPrefixResponse(snapshot, prefix, [
+            'zh/中文 空格+%_x.c',
+          ]),
+        }
+      }
+      return { json: pathPrefixResponse(snapshot, prefix, []) }
+    },
+  })
+  const prefixRequests: URL[] = []
+  const fallbackRequests: string[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/files/prefix') prefixRequests.push(url)
+    if (
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  const pathOption = page.locator('#search-mode-path-prefix')
+  expect(
+    await pathOption.evaluate((el: HTMLOptionElement) => ({
+      disabled: el.disabled,
+      hidden: el.hidden,
+      label: el.textContent,
+      value: el.value,
+    })),
+  ).toEqual({
+    disabled: false,
+    hidden: false,
+    label: 'Path prefix',
+    value: 'path-prefix',
+  })
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  const initialUrl = page.url()
+  await input.press('Enter')
+  await page.waitForTimeout(100)
+  expect(prefixRequests).toHaveLength(0)
+  expect(page.url()).toBe(initialUrl)
+
+  await input.fill('src/al')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'src/alpha.c',
+    'src/alphabet.c',
+  ])
+  expect(prefixRequests).toHaveLength(1)
+  const first = prefixRequests[0]
+  expect([...first.searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(first.searchParams.get('prefix')).toBe('src/al')
+  expect(first.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(first.searchParams.has('limit')).toBe(false)
+  expect(first.searchParams.has('cursor')).toBe(false)
+  expect(first.searchParams.has('after')).toBe(false)
+  expect(first.toString()).not.toContain('limit=')
+  expect(first.toString()).not.toContain('cursor=')
+  let url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('src/al')
+  expect(url.searchParams.get('mode')).toBe('path-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await expect(page.locator('.meta')).toContainText('Path prefix · 2 files')
+  await expect(page.locator('.meta')).toContainText(SNAPSHOT)
+  await expect(page.locator('.path-prefix-first-page')).toHaveCount(0)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  expect(await page.locator('#results').innerText()).not.toContain(
+    'vendor/src/alpha.c',
+  )
+
+  // Literal prefix bytes (Unicode, spaces, +%_) are encoded exactly once.
+  const literal = 'zh/中文 空格+%_'
+  await input.fill(literal)
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'zh/中文 空格+%_x.c',
+  ])
+  const literalReq = prefixRequests[1]
+  expect(literalReq.searchParams.get('prefix')).toBe(literal)
+  expect(literalReq.toString()).toContain(
+    `prefix=${encodeURIComponent(literal)}`,
+  )
+  expect((literalReq.toString().match(/prefix=/g) ?? []).length).toBe(1)
+
+  // Leading/trailing spaces are not trimmed and no directory '/' is added.
+  const padded = '  src/al  '
+  await input.fill(padded)
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-empty')).toBeVisible()
+  const paddedReq = prefixRequests[2]
+  expect(paddedReq.searchParams.get('prefix')).toBe(padded)
+  expect(paddedReq.searchParams.get('prefix')?.endsWith('/')).toBe(false)
+  expect(new URL(page.url()).searchParams.get('q')).toBe(padded)
+
+  // next_cursor means first page only: no complete claim, no Load more, no
+  // cursor value in DOM/URL and no second-page request.
+  await input.fill('many')
+  await input.press('Enter')
+  const manyPaths = Array.from(
+    { length: 20 },
+    (_, index) => `many/${String(index).padStart(2, '0')}.c`,
+  )
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(20)
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(manyPaths)
+  await expect(page.locator('.path-prefix-first-page')).toBeVisible()
+  await expect(page.locator('.path-prefix-first-page')).toContainText(
+    'First page only',
+  )
+  await expect(page.locator('.meta')).toContainText('Path prefix · 20 files')
+  await expect(page.locator('.meta')).toContainText('first page only')
+  await expect(page.locator('.meta')).not.toContainText('complete')
+  const manyText = await page.locator('#results').innerText()
+  expect(manyText).not.toContain('SECRET_CURSOR_VALUE')
+  expect(manyText).not.toContain('metadata_rows_read')
+  expect(manyText).not.toContain('binary_search_probes')
+  expect(manyText).not.toContain('paths_accessed')
+  expect(await page.locator('#results button').count()).toBe(20)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  await page.waitForTimeout(250)
+  expect(prefixRequests).toHaveLength(4)
+  url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('many')
+  expect(url.searchParams.has('cursor')).toBe(false)
+  expect(url.searchParams.has('limit')).toBe(false)
+
+  await input.fill('no/such/path')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-empty')).toBeVisible()
+  await expect(page.locator('.path-prefix-empty')).toContainText(
+    'No files with this path prefix.',
+  )
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  expect(prefixRequests).toHaveLength(5)
+  expect([...prefixRequests[4].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(fallbackRequests).toEqual([])
+})
+
+test('path prefix mode is gated by capabilities.endpoints and missing route deep links do not request or fall back', async ({
+  page,
+}) => {
+  await installMocks(page, {
+    filePathPrefixCapability: false,
+    fileBasenamePrefixCapability: true,
+  })
+  const requests: string[] = []
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/files/prefix' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/search'
+    ) {
+      requests.push(pathname)
+    }
+  })
+  await openApp(page)
+  expect(
+    await page.locator('#search-mode-path-prefix').evaluate(
+      (el: HTMLOptionElement) => ({
+        disabled: el.disabled,
+        hidden: el.hidden,
+      }),
+    ),
+  ).toEqual({ disabled: true, hidden: true })
+  await expect(page.locator('#search-mode-basename-prefix')).toBeEnabled()
+  await page.goto('./?q=src/al&mode=path-prefix&snapshot_id=' + SNAPSHOT)
+  const unavailable = page.locator('.path-prefix-unavailable')
+  await expect(unavailable).toBeVisible()
+  await expect(unavailable).toContainText(
+    'Path prefix search is unavailable on this server.',
+  )
+  await expect(unavailable).toContainText('/api/v1/files/prefix')
+  await expect(unavailable).toContainText('no fallback')
+  await expect(page.locator('#search')).toHaveValue('src/al')
+  await expect(page.locator('#search-mode')).toHaveValue('path-prefix')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  expect(requests).toEqual([])
+  const url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('src/al')
+  expect(url.searchParams.get('mode')).toBe('path-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('path prefix mode pinned submit records requestPin, opens with response pin, and unavailable old pins send zero requests', async ({
+  page,
+}) => {
+  let backendSnapshot = SNAPSHOT
+  await installMocks(page, {
+    snapshotId: () => backendSnapshot,
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (snapshot !== backendSnapshot) {
+        return {
+          status: 409,
+          json: { error: 'snapshot mismatch', code: 'snapshot_mismatch' },
+        }
+      }
+      return {
+        json: pathPrefixResponse(snapshot, prefix, [
+          `p/${prefix.replaceAll('/', '_')}.c`,
+        ]),
+      }
+    },
+  })
+  const prefixRequests: URL[] = []
+  const fileRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/files/prefix') prefixRequests.push(url)
+    if (pathname === '/api/v1/file') fileRequests.push(url)
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('src/al')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'p/src_al.c',
+  )
+  const pinnedSearchUrl = page.url()
+  let url = new URL(pinnedSearchUrl)
+  expect(url.searchParams.get('q')).toBe('src/al')
+  expect(url.searchParams.get('mode')).toBe('path-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(prefixRequests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.locator('.path-prefix-hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('p/src_al.c')
+  expect(fileRequests.at(-1)!.searchParams.get('path')).toBe('p/src_al.c')
+  expect(fileRequests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  url = new URL(page.url())
+  expect(url.searchParams.get('path')).toBe('p/src_al.c')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.goBack()
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'p/src_al.c',
+  )
+  await expect(input).toHaveValue('src/al')
+  url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('src/al')
+  expect(url.searchParams.get('mode')).toBe('path-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Reopening that pinned search URL after the server switches generation
+  // shows pinned unavailable and sends no path-prefix request for pin-B.
+  backendSnapshot = 'pin-B'
+  const beforeReopen = prefixRequests.length
+  const fileBeforeReopen = fileRequests.length
+  await page.goto(pinnedSearchUrl)
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    `Pinned snapshot ${SNAPSHOT} is unavailable`,
+  )
+  await expect(page.locator('.snapshot-unavailable')).toContainText('pin-B')
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    'No fallback to the current snapshot',
+  )
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  expect(prefixRequests).toHaveLength(beforeReopen)
+  expect(fileRequests).toHaveLength(fileBeforeReopen)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('path prefix mode empty, 400, 409, wrong response pin and 500 have explicit states without fallback', async ({
+  page,
+}) => {
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (prefix === 'bad') {
+        return {
+          status: 400,
+          json: {
+            error: 'path prefix contains invalid data',
+            code: 'bad_request',
+          },
+        }
+      }
+      if (prefix === 'wrong-pin') {
+        return {
+          status: 409,
+          json: { error: 'snapshot mismatch', code: 'snapshot_mismatch' },
+        }
+      }
+      if (prefix === 'late-pin') {
+        return {
+          json: pathPrefixResponse(
+            'other-snapshot',
+            prefix,
+            ['bad/late-pin.c'],
+          ),
+        }
+      }
+      if (prefix === 'fail') {
+        return {
+          status: 500,
+          json: { error: 'internal path prefix failure', code: 'internal' },
+        }
+      }
+      return { json: pathPrefixResponse(snapshot, prefix, []) }
+    },
+  })
+  const fallbackRequests: string[] = []
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  const error = page.locator('.path-prefix-error')
+
+  await input.fill('bad')
+  await input.press('Enter')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '400')
+  await expect(error).toHaveAttribute('data-error-code', 'bad_request')
+  await expect(error).toContainText('Invalid path prefix (400 bad_request)')
+  await expect(error).toContainText('path prefix contains invalid data')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+
+  await input.fill('fail')
+  await input.press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(error).toHaveAttribute('data-error-code', 'internal')
+  await expect(error).toContainText('Path prefix search failed (500 internal)')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+
+  await input.fill('late-pin')
+  await input.press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText(
+    'Snapshot mismatch (409 snapshot_mismatch)',
+  )
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+
+  await input.fill('wrong-pin')
+  await input.press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+
+  await input.fill('missing')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-empty')).toBeVisible()
+  await expect(page.locator('.path-prefix-empty')).toContainText(
+    'No files with this path prefix.',
+  )
+  await expect(error).toHaveCount(0)
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  expect(fallbackRequests).toEqual([])
+})
+
+test('path prefix mode drops delayed stale responses across query, mode and file', async ({
+  page,
+}) => {
+  let holdNext = false
+  let releaseHold: () => void = () => {}
+  let markHeld: () => void = () => {}
+  let held: Promise<void> = Promise.resolve()
+  const armHold = () => {
+    holdNext = true
+    held = new Promise<void>((resolve) => {
+      releaseHold = resolve
+    })
+    return new Promise<void>((resolve) => {
+      markHeld = resolve
+    })
+  }
+  await installMocks(page, { filePathPrefixCapability: true })
+  await page.route('**/api/v1/files/prefix**', async (route) => {
+    const url = new URL(route.request().url())
+    const prefix = url.searchParams.get('prefix') ?? ''
+    const snapshot = url.searchParams.get('snapshot_id') ?? SNAPSHOT
+    if (holdNext) {
+      holdNext = false
+      const gate = held
+      markHeld()
+      await gate
+      await route.fulfill({
+        json: pathPrefixResponse(snapshot, prefix, [`stale/${prefix}.c`]),
+      })
+      return
+    }
+    await route.fulfill({
+      json: pathPrefixResponse(snapshot, prefix, [`rendered/${prefix}.c`]),
+    })
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+
+  // 1) Delayed old path-prefix query cannot overwrite a newer query.
+  let started = armHold()
+  await input.fill('slow-query')
+  await input.press('Enter')
+  await started
+  await input.fill('fast-query')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'rendered/fast-query.c',
+  )
+  releaseHold()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'rendered/fast-query.c',
+  )
+  expect(new URL(page.url()).searchParams.get('q')).toBe('fast-query')
+
+  // 2) Delayed path-prefix response cannot overwrite switching to File path.
+  started = armHold()
+  await input.fill('slow-mode')
+  await input.press('Enter')
+  await started
+  await page.selectOption('#search-mode', 'file')
+  await input.fill('kern')
+  await input.press('Enter')
+  await expect(page.locator('.file-hit')).toContainText('systemcalls.c')
+  releaseHold()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.file-hit')).toContainText('systemcalls.c')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  const fileUrl = new URL(page.url())
+  expect(fileUrl.searchParams.get('mode')).toBe('file')
+  expect(fileUrl.searchParams.get('q')).toBe('kern')
+
+  // 3) Delayed path-prefix response cannot overwrite opening a file.
+  await input.fill('')
+  await page.selectOption('#search-mode', 'path-prefix')
+  await input.focus()
+  await input.fill('warm')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'rendered/warm.c',
+  )
+  started = armHold()
+  await input.fill('slow-file')
+  await input.press('Enter')
+  await started
+  await page.locator('.tree-file', { hasText: 'README.md' }).click()
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(page.locator('#editor')).toBeVisible()
+  releaseHold()
+  await page.waitForTimeout(100)
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#results')).toBeHidden()
+  expect(new URL(page.url()).searchParams.get('path')).toBe('README.md')
+})
+
+test('path prefix mode preserves nested deployment base and API base', async ({
+  page,
+}) => {
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      return {
+        json: pathPrefixResponse(snapshot, prefix, [`a/${prefix}.c`]),
+      }
+    },
+  })
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/files/prefix')) requests.push(url)
+  })
+  const nested = new URL('http://127.0.0.1:4173/openxref/nested/project/')
+  nested.searchParams.set('q', 'src/al')
+  nested.searchParams.set('mode', 'path-prefix')
+  nested.searchParams.set('snapshot_id', SNAPSHOT)
+  await page.goto(nested.toString())
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'a/src/al.c',
+  )
+  const current = new URL(page.url())
+  expect(current.pathname).toBe('/openxref/nested/project/')
+  expect(current.searchParams.get('q')).toBe('src/al')
+  expect(current.searchParams.get('mode')).toBe('path-prefix')
+  expect(current.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requests).toHaveLength(1)
+  expect(requests[0].pathname).toBe('/openxref/api/v1/files/prefix')
+  expect([...requests[0].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(requests[0].searchParams.get('prefix')).toBe('src/al')
 })

@@ -2052,6 +2052,55 @@ offset 硬上限。
   `cargo test -p xref-server --test file_prefix_cursor -- --nocapture` 与
   `cargo test -p xref-index --test tree_index path_prefix_cursor -- --nocapture`。
 
+**Web 显式「Path prefix」模式（#98，`web/src/main.ts` / `index.html` / `style.css`）**：
+纯前端复用 `GET /api/v1/files/prefix` 首屏；不改 File path 子串、Full、Exact
+filename（#88）、Filename prefix（#91）或 #97 输入建议；无后端、自动补全、分页、
+总数、模糊匹配或跨项目改动。
+- **门禁**：`#search-mode` 新增独立 option `id="search-mode-path-prefix"`
+  `value="path-prefix"` 标签 `Path prefix`，初始 `disabled hidden`；仅当
+  `capabilities.endpoints` 数组包含 `/api/v1/files/prefix` 才启用显示（按票面
+  明确检查 endpoints，不依赖 features 位）。能力缺失时选项隐藏且直接访问
+  `?q=...&mode=path-prefix` 显示 `.path-prefix-unavailable`（含缺少
+  `/api/v1/files/prefix` 与不 fallback 说明），**零请求**且不降级到 File path
+  子串。
+- **显式首屏提交**：只发 `snapshot_id` 与 `prefix` 两参数，使用服务端默认页长
+  （**不带 `limit`、`cursor`、`after`、`basename`、`path`、预算**）；`prefix`
+  一次 `encodeURIComponent`，原文不 trim、不自动补目录边界 `/`、不做 Unicode
+  归一化、`+%_` 等按字面普通字符。空输入不发请求/不自动扫全仓；无每键自动补全。
+- **pin 与历史**：显式提交把请求前捕获的 `requestPin` 写入 URL/history：
+  `?q=<原文>&mode=path-prefix&snapshot_id=<requestPin>`；打开结果使用该响应的
+  固定 `snapshot_id`（`openFile(snapshot: res.snapshot_id)`）。旧 pin 在别代
+  服务器重开/reload/Back 走既有 pinned unavailable 分支：可见不可用提示、零
+  path-prefix/当前代数据请求、不回落 CURRENT；同代直接链接/Back/Forward 恢复
+  字面输入与结果。
+- **首屏显示**：按 #74 响应原顺序显示完整路径 `.path-prefix-hit .tx`（raw
+  full-path `starts_with`，不本地重排/过滤/去重，`.ln` 仅 lang，不渲染 `work`
+  诊断）。`next_cursor` 存在时 meta 标 `first page only` 并显示
+  `.path-prefix-first-page` 状态说明仅展示首屏；**不加 Load more/翻页按钮、
+  不显示游标值、不请求第二页、不把首屏当完整结果**；无 `next_cursor` 时无该
+  通知。空结果显示 `.path-prefix-empty`；400 显示 `.path-prefix-error`
+  （`data-http-status=400`/`data-error-code=bad_request`，文本
+  `Invalid path prefix (400 bad_request): ...`）；409/响应错 pin 显示
+  `snapshot_mismatch` + 不 fallback 文案并沿用全局 snapshot error/Reload；
+  500 internal 明确失败；均不 fallback 到 `/api/v1/files` 或 `/api/v1/search`。
+- **竞态**：沿用独立 `searchRequestSeq` + 捕获 query/mode/pin/epoch，与 #97
+  视图 pin 状态一致；晚到响应在 query/mode/snapshot/file/导航变化后全部丢弃；
+  不改变其它搜索模式。
+- **测试**：`web/tests/xref-nav.spec.ts` 新增 6 项 hermetic（严格两参数/
+  default 页长/字面一次编码/顺序完整路径/首屏 next_cursor 无 cursor 值/无 Load
+  more/无 complete 声明/空结果；`endpoints` 缺失门禁与深链接零请求无降级；
+  pinned 提交/响应 pin 打开/Back/旧 pin 不可用零请求；空/400/409/错响应 pin/
+  500 状态无 fallback；延迟响应跨 query/mode/file；嵌套 base）；全套
+  `npm run test:ui` **171 passed**（含 #88/#91/#97/File path/Full 既有回归）。
+  `web/tests/file-path-prefix-real.e2e.ts` 新增 2 项真实 Git + 实际 TCP
+  `xref serve` + Chromium（A 代 `src/al` 命中 `src/alpha.c`/`src/alphabet.c`
+  且不命中 `vendor/src/alpha.c`，同前缀在 File path 子串模式仍能找到 vendor；
+  中文/空格字面 `+%_`；K=20 与 K+1=21 首屏边界；空结果；A/B 固定代 rename/
+  new 文件/同代 #74 首屏逐项对拍、请求 pin 隔离、旧 pin 不可用零请求、响应 pin
+  打开与 Back）。新 real 2 项 + #91 real 6 项 + #97 real 2 项通过；
+  `npm run test:build-base` 通过。复现：`cd web && npm run test:ui` 与
+  `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-path-prefix-real.e2e.ts`。
+
 ## 8.2 `GET /api/v1/files/basename`（#87 精确 basename Top-K）
 
 独立只读路由，复用已验收的 #86 `Searcher::file_basename_top_k`；不改变现有
