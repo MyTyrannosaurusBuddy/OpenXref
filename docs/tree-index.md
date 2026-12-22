@@ -486,6 +486,12 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
   比对**数据库文件身份**（Windows 路径比较忽略大小写；代名只在单个索引目录内
   唯一，不能单独作为绑定依据），再校验 store 自己的 `meta.generation` 与
   snapshot generation 一致（不使用目标文件元数据/内容哈希替代快照身份）。
+  **打开时锁定真实文件**：`Store::create`/`open`/`open_rw` 在打开同一时刻
+  canonicalize 入参路径并保存绝对数据库路径（`database_path()`），
+  `load_generation` 也在装载时 canonicalize 并保存 `snapshot.sqlite_path`；
+  因此相对路径打开的 store 在调用方切换 CWD 后仍指向打开时的真实文件，不会
+  在构造 `Searcher` 时被重新解析成另一索引目录的同名文件（`from_snapshot`
+  校验的是打开时锁定的绝对路径，而不是重新解析后的路径）。
   typed 错误：`StorePathMismatch { snapshot_path, store_path }`（不同 SQLite
   文件，即使代名相同/`anchor.c` 内容相同）、`SnapshotMismatch { snapshot_id,
   store_generation }`（同一文件但代元数据不一致）、`MissingStoreGeneration
@@ -609,12 +615,28 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
     store 在 `Searcher::from_snapshot` 返回 typed `StorePathMismatch`（canonical
     文件路径不同，绝不返回 B 身份/坐标），B snapshot+B store 同文件为正向对照。
     复现：`cargo test -p xref-index --test symbol_location -- --nocapture`。
+  - 新增 CWD 绑定集成测试 `crates/xref-index/tests/searcher_binding.rs` **1 passed**：
+    `store_open_locks_canonical_database_path_before_cwd_changes` — 两个独立真实
+    索引目录 `a/idx`、`b/idx` 使用同名 generation 与相同 `anchor.c`，B 注入
+    B-only `b_only_symbol`；在 `b` 目录用相对路径 `idx/generations/<gen>/index.sqlite`
+    打开 `Store::open`（并验证 `Store::open_rw` 与 `Store::create` 的相对路径
+    同样保存 canonical 绝对 `database_path()`），随后切换 CWD 到 `a` 目录
+    （同名相对路径此时指向 A DB）；用既有 B store 与 A snapshot 调用
+    `Searcher::from_snapshot` → typed `StorePathMismatch`（snapshot_path 为 A
+    canonical 文件、store_path 仍为 B 打开时 canonical 文件，绝不重新解析成 A、
+    不返回 B 身份）；在 A 目录用相对路径独立打开 A DB + A snapshot → 正向成功
+    且对 B-only id 返回 typed `UnknownSymbol`。复现：
+    `cargo test -p xref-index --test searcher_binding -- --nocapture`。
   - 回归实跑：`cargo test -p xref-index --lib` **173 passed**；
-    `cargo test -p xref-index --test tree_index` **14 passed**；
+    `cargo test -p xref-index --test retention` **5 passed**（修复 retention
+    fixture：orphan 复制代同步更新 SQLite `meta.generation` 为
+    `gen-orphan-fixture`，与 manifest 一致，保留 lease 不可登记时的原断言与
+    真实错配校验）；`cargo test -p xref-index --test tree_index` **14 passed**；
     `cargo test -p xref-index --test symbol_name_prefix` **2 passed**；
     `cargo test -p xref-index --doc` **4 passed**（含新增 compile_fail 与 #89/#102）；
     `cargo test -p xref-server --test api_v1` **85 passed**（旧 Symbol/refs/
-    relationships API 回归）；`cargo fmt --all -- --check` 通过。
+    relationships API 回归）；`cargo check --workspace`、`cargo fmt --all -- --check`
+    通过。
 - **明确未覆盖**：无 HTTP/Web/MCP/CLI 消费者、无自动补全、无完整候选列表/
   多定义展开、无批量位置查询、无位置来源 origin 合并/选择参数、无持久化 schema/
   INDEX_FORMAT 变更、无 release 延迟/SLO 承诺。

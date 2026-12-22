@@ -10,7 +10,8 @@
 //!   confidence (`heuristic` / `exact`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -961,9 +962,14 @@ pub struct Store {
     include_index: OnceLock<Arc<IncludePathIndex>>,
 }
 
+fn canonical_database_path(path: &Path) -> Result<PathBuf> {
+    fs::canonicalize(path).with_context(|| format!("canonicalize database {}", path.display()))
+}
+
 impl Store {
     pub fn create(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        let db_path = canonical_database_path(path)?;
         conn.execute_batch(
             "PRAGMA page_size=8192;
              PRAGMA journal_mode=WAL;
@@ -974,21 +980,24 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
             conn,
-            db_path: path.to_path_buf(),
+            db_path,
             read_only: false,
             include_index: OnceLock::new(),
         })
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        // Lock the real database file path at open time; later CWD changes
+        // must never re-resolve a relative path to a different file.
+        let db_path = canonical_database_path(path)?;
         let conn = Connection::open_with_flags(
-            path,
+            &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .with_context(|| format!("open {}", path.display()))?;
+        .with_context(|| format!("open {}", db_path.display()))?;
         Ok(Self {
             conn,
-            db_path: path.to_path_buf(),
+            db_path,
             read_only: true,
             include_index: OnceLock::new(),
         })
@@ -996,7 +1005,11 @@ impl Store {
 
     /// Open a copied/staged index database for writing.
     pub fn open_rw(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        // Lock the real database file path at open time; later CWD changes
+        // must never re-resolve a relative path to a different file.
+        let db_path = canonical_database_path(path)?;
+        let conn =
+            Connection::open(&db_path).with_context(|| format!("open {}", db_path.display()))?;
         conn.execute_batch(
             "PRAGMA page_size=8192;
              PRAGMA journal_mode=WAL;
@@ -1010,7 +1023,7 @@ impl Store {
         // explicitly instead of silently inheriting a table without UNIQUE.
         Ok(Self {
             conn,
-            db_path: path.to_path_buf(),
+            db_path,
             read_only: false,
             include_index: OnceLock::new(),
         })
@@ -1020,8 +1033,9 @@ impl Store {
         &self.conn
     }
 
-    /// Database path of this store. Used by tests and tools that need to
-    /// reopen the same generation through a different access mode.
+    /// Canonical absolute database path captured when this store opened its
+    /// SQLite file. It remains the actual opened file identity even if the
+    /// process later changes its current working directory.
     pub fn database_path(&self) -> &std::path::Path {
         &self.db_path
     }

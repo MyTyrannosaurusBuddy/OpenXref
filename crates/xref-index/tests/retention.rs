@@ -9,6 +9,7 @@ use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::retention::{diagnostic_plan, ReaderLease};
 use xref_index::search::SearcherPool;
 use xref_index::segments::segment_refs;
+use xref_index::store::Store;
 
 fn write(root: &Path, rel: &str, content: &str) {
     let path = root.join(rel);
@@ -118,6 +119,16 @@ fn fixture() -> (tempfile::TempDir, tempfile::TempDir, String, String, String) {
     let mut orphan_manifest = manifest_for(idx.path(), &gen_a);
     orphan_manifest["generation"] = Value::String(orphan.clone());
     write_manifest(idx.path(), &orphan, &orphan_manifest);
+    // Keep the copied generation's SQLite metadata consistent with its
+    // manifest generation so retained-reader binding validation is genuine.
+    {
+        let orphan_store = Store::open_rw(&orphan_dir.join("index.sqlite")).unwrap();
+        orphan_store.set_meta("generation", &orphan).unwrap();
+        orphan_store
+            .conn()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+    }
 
     (root, idx, gen_a, gen_b, orphan)
 }

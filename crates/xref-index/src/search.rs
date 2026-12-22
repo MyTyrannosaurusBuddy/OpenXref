@@ -636,10 +636,14 @@ pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<Snapsho
             content.insert(id.to_string(), mmap);
         }
     }
-    let sqlite_path = gen_dir.join("index.sqlite");
-    let sqlite_len = fs::metadata(&sqlite_path)
+    let sqlite_path_raw = gen_dir.join("index.sqlite");
+    let sqlite_len = fs::metadata(&sqlite_path_raw)
         .with_context(|| format!("stat generation '{generation}' index.sqlite"))?
         .len();
+    // Capture the absolute canonical database path while loading; a later CWD
+    // change must never make this snapshot point at another index directory.
+    let sqlite_path = fs::canonicalize(&sqlite_path_raw)
+        .with_context(|| format!("canonicalize generation '{generation}' index.sqlite"))?;
     let store = Store::open(&sqlite_path)?;
     let fmt: u32 = store
         .get_meta("format")?
