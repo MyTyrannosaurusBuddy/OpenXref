@@ -1,12 +1,15 @@
-# Tree 直接子项目录索引、路径前缀 Top-K、精确/前缀 basename Top-K、大目录有界分页、符号名前缀 Top-K 与单身份位置定位（#38/#60/#86/#89/#102/#104）
+# Tree 直接子项目录索引、路径前缀 Top-K、精确/前缀 basename Top-K、大目录有界分页、符号名前缀 Top-K、符号名子串 Top-K 与单身份位置定位（#38/#60/#86/#89/#102/#104/#108）
 
 本文件包含已验收的 `PathDirectoryIndex` 直接孩子索引、“大目录的有界直接孩子
 分页”切片、库内“规范化路径前缀 Quick Open 有界 Top-K”切片（#60）、库内
 “精确 basename Top-K”切片（#86，选型 A：快照构建时预排序的 basename bucket）、
 库内“basename 前缀 Top-K”切片（#89，共享有序 basename 键序列 + 预排序
 bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切片（#102，
-复用 `symbols.name` SQLite 索引的有界字节范围查询），以及库内“固定快照单
-身份位置定位”切片（#104，按显式 `symbol_id` 精确查询并验证其可读本地位置）。
+复用 `symbols.name` SQLite 索引的有界字节范围查询）、库内“固定快照符号名
+字面子串 Top-K 候选身份查询”切片（#108，沿 `idx_symbols_name` 稳定顺序的
+有界 keyset 游标 + 应用层字面子串匹配，含显式预算部分状态），以及库内
+“固定快照单身份位置定位”切片（#104，按显式 `symbol_id` 精确查询并验证其
+可读本地位置）。
 旧 `/api/v1/tree` 请求（无 `limit`/`cursor`）响应与行为保持兼容；显式 opt-in
 分页只支持 `depth=1`，不做递归分页、autocomplete、substring 或 UI 改造。
 更深 `depth` 仍支持且与旧实现逐项一致。
@@ -463,6 +466,118 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
 - 明确未覆盖：无 HTTP/Web/MCP/remote API、qualified name、跳转位置选择、
   可导航过滤、跨项目、fuzzy/substring/大小写折叠、total/分页/游标、持久化索引
   迁移或 release 性能/SLO 承诺。
+
+## 固定快照符号名字面子串 Top-K（#108）
+
+- **范围**：仅 `xref-index` 库内固定快照字面子串候选身份查询；不改旧
+  `/api/v1/symbols` 搜索、#102/#103 符号名前缀、排序或 #104 定位，不做
+  HTTP/Web/MCP/CLI、qualified name、模糊/大小写折叠、分页/续页或跨仓；
+  不改持久 schema / `INDEX_FORMAT`/磁盘文件，不读取工作树/CURRENT；**不宣称
+  大库无扫描**，也不把该查询接入逐键输入建议。
+- **公开 API**：新增 `crates/xref-index/src/symbol_substring.rs`，公共入口只有
+  带显式 pin 的
+  `Searcher::symbol_name_substring_top_k(snapshot_id, substring, Option<usize>) -> Result<SymbolSubstringTopKPage, SymbolSubstringQueryError>`。
+  返回 `SymbolSubstringTopKPage { snapshot_id, substring, limit, entries, outcome, work }`；
+  每项 `SymbolSubstringEntry { symbol_id, name, scheme, kind, lang, container }`
+  只来自该快照 `symbols` 表身份字段（`container` SQL NULL 时 `None`），不 join
+  `symbol_locations`、不返回/计算位置、不按可导航性过滤；同名不同身份不合并。
+  默认 K=`DEFAULT_SYMBOL_SUBSTRING_LIMIT=20`、硬上限
+  `MAX_SYMBOL_SUBSTRING_LIMIT=100`；子串最大
+  `MAX_SYMBOL_SUBSTRING_BYTES=4096` UTF-8 字节；独立硬扫描预算
+  `MAX_SYMBOL_SUBSTRING_SCAN_ROWS=4096` 行（与 K 和无关符号总数无关；内部
+  keyset 批大小 256 行）。`SymbolSubstringQueryError` 区分
+  `SnapshotMismatch { requested, loaded }`、`InvalidLimit { limit, max }`、
+  `InvalidSubstring { message }` 与 `Storage`；Searcher 先校验显式 pin，错/空
+  pin 立即 typed `SnapshotMismatch`（即使 limit/substring 同时非法，也绝不切
+  CURRENT 或读工作树），再做 limit（1..=100，0/101 typed 拒绝不 clamp）与子串
+  校验（空、含 NUL、>4096 字节 typed `InvalidSubstring`；4096 边界合法）。
+  低层 `query_symbol_name_substring_top_k(conn, substring, limit)` 与 SQL
+  常量保持 `pub(crate)`，模块 `compile_fail` doctest 锁定仓外不能绕过 pin。
+- **匹配与总序**：对 `symbols.name` 用 Rust `str::contains` 做区分大小写的
+  字面子串匹配；按 UTF-8 原字符串，不 trim、不折叠大小写、不做 Unicode 归一化
+  （NFC/NFD 不同字节保持不同），`%`/`_`/`+`/`*` 等均为普通字符，不使用
+  `LIKE`。总序为 `name` UTF-8 字节升序（BINARY）再 `symbols.id` 升序；只返回
+  前 K 项与身份字段，无 total/cursor/位置。
+- **三种终态明确分离（`SymbolSubstringOutcome`）**：
+  - `Complete`：有序游标已耗尽（短批证明后面无行）；`entries` 含全部匹配
+    （≤K），可证没有更多匹配；
+  - `Truncated`：实际看到第 K+1 个匹配（lookahead）后停止；`entries` 含前 K
+    个，可证还有更多匹配；
+  - `BudgetExhausted`：扫描达到固定预算 4096 行仍未看到 K+1 匹配或游标耗尽；
+    `entries` 为已扫描到的匹配（≤K），**是否有更多匹配未知**，是显式部分
+    状态，绝不当成“查无此符号”或完整结果。恰好扫描到 4096 行且该批为满批
+    而未探测到末尾时保守返回 `BudgetExhausted`；扫描到 4095 行内收到短批则
+    `Complete`；若第 K+1 匹配恰在预算内出现则 `Truncated` 优先。
+- **有界 keyset 游标（不迁移 schema）**：复用 `idx_symbols_name` 的
+  `(name, id)` 自然顺序做游标遍历，绝不用 `OFFSET`/`COUNT(*)`/无界 `LIKE` 或
+  无界排序绕过预算。首批 `SYMBOL_SUBSTRING_FIRST_BATCH_SQL`：
+  `SELECT ... FROM symbols ORDER BY name ASC, id ASC LIMIT ?1`，计划为
+  `SCAN symbols USING INDEX idx_symbols_name`（有界索引顺序扫描，每批最多
+  256 行；不宣称大库无扫描）；后续批
+  `SYMBOL_SUBSTRING_CURSOR_BATCH_SQL`：
+  `WHERE (name, id) > (?1, ?2) ORDER BY name ASC, id ASC LIMIT ?3`，计划为
+  `SEARCH symbols USING INDEX idx_symbols_name (name>?)`，无 `TEMP B-TREE`；
+  同名重复身份跨批由 `(name, id)` rowid 严格 `>` 连续遍历不重不漏。行读取
+  循环另有独立无条件 `scanned_rows < MAX_SYMBOL_SUBSTRING_SCAN_ROWS` 检查，
+  不依赖行解析/push 成功。`substring` 在应用层匹配；不 join 位置。
+- **work 计量**：`SymbolSubstringTopKWork { algorithm =
+  "sqlite_symbols_name_index_substring_cursor", scan_budget,
+  scanned_rows, matches_seen, entries_returned, cursor_probes,
+  sqlite_vm_steps }`。`scanned_rows` 是实际读取的符号行总数（含非匹配，
+  `<=4096`）；`matches_seen` 单独报告命中行数（`Truncated` 时含第 K+1
+  lookahead 匹配，`Complete`/`BudgetExhausted` 时等于返回数）；`entries_returned`
+  = `entries.len()`；`cursor_probes` 是执行的批 SQL 次数；`sqlite_vm_steps` 是
+  各批 `StatementStatus::VmStep` 之和。
+- **测试与实测观测**：
+  - 模块单测 `crates/xref-index/src/symbol_substring.rs` 5 项：
+    `validation_rejects_empty_nul_overlong_and_out_of_range_limits`（空/NUL/
+    4097 字节/limit0/101/校验顺序/4096 边界）、
+    `query_plans_use_symbols_name_index_and_bounded_cursor_without_temp_sort`
+    （首批 `SCAN symbols USING INDEX idx_symbols_name`，游标批
+    `SEARCH symbols USING INDEX idx_symbols_name (name>?)`，均无
+    `TEMP B-TREE`）、
+    `keyset_cursor_preserves_same_name_duplicates_across_batches_and_complete_scan`
+    （255 noise + 300 个同名 `b_dup` 跨 256 行批边界：limit20 得 id
+    1000..1019/`Truncated`/matches21/scanned276/probes2；limit100 得
+    1000..1099/`Truncated`/matches101/scanned356；无命中 `zzz` 扫描 555 行/
+    3 probes/`Complete`）、
+    `budget_boundary_is_explicit_partial_not_complete_or_empty`（恰好 4096 行
+    无命中→`BudgetExhausted` scanned4096/probes16/非 Complete/非空答案；
+    4095 行→`Complete` scanned4095；预算内 1 个稀疏匹配→保留该条目但仍
+    `BudgetExhausted` matches1/scanned4096）、
+    `ten_k_to_hundred_k_sparse_and_no_hit_scans_stay_fixed_and_bounded`。
+    本机 debug 实测 10k/100k 合成语料：无命中 `"target"`（目标 25 行都在
+    字典序末尾预算外）→两者均 `BudgetExhausted` scanned=4096 probes=16
+    matches_seen=0 entries=0 sqlite_vm_steps=**56671**（完全相同）；稀疏
+    `"sparse"`（字典序首个匹配）→两者均 `BudgetExhausted` scanned=4096
+    steps=**56671** matches=1；稠密 `"noise_000"` →两者均 `Truncated`
+    scanned=22 matches_seen=21 entries=20 probes=1 steps=**226**。步骤为
+    本机 debug 单测观测，不是 release 延迟 SLO。
+  - 集成测试 `crates/xref-index/tests/symbol_name_substring.rs` 3 项：
+    `symbol_substring_top_k_matches_naive_oracle_for_literal_unicode_special_and_boundaries`
+    （真实临时索引 + 注入 25 个同名异 scheme/kind/lang/container 的 `dup`、
+    reload 幂等、`alpha`/`Alpha`/`ALPHA` 大小写、`middle_needle_here`/
+    `tail_needle`/`needle_start`/`NoNeedle` 中间/尾部/大小写、`café`/
+    `cafe\u{0301}`/`cafeteria`/中文/emoji 多字节与组合字符、`%_`/`a+b*`/`*`/
+    `+`/`operator+`/首尾空格等字面特殊字符、orphan 无 location 身份仍返回、
+    44 个子串 × limits None/1/2/7/20/100 全量对拍独立朴素 SQLite+filter+sort
+    oracle，含 exact K/K+1/default/24/25、4096 边界、非法 limit/子串与错/空
+    pin 优先）；`public_searcher_10k_100k_sparse_and_no_hit_scans_stay_fixed_and_bounded`
+    （公开 `Searcher` 入口 10k/100k 同样 noisy corpus：no_hit/scanned4096/
+    probes16/matches0/steps56671 两边相同，sparse steps56671，dense
+    Truncated scanned22/steps226）；`symbol_substring_top_k_real_git_generations_isolate_new_renamed_removed_and_pins`
+    （真实 Git A/B：`alpha_old_middle`→`alpha_new_middle`、移除
+    `alpha_remove_tail`、新增 `alpha_added`、保留/大小写 `Alpha_case`；A/B
+    各自对拍同代 oracle，旧 A 不串新 B、错 pin 与 CURRENT B 拒绝 pinA、
+    B 发布后旧 A 仍读 A、脏工作树 `alpha_dirty_middle` 两边不出现、CURRENT
+    回滚 A 重开恢复 A 结果并拒绝 pinB，且旧 `search_symbols` 行为不变）。
+  - 回归命令与结果：
+    - `cargo test -p xref-index --lib symbol_substring::tests -- --nocapture` → **5 passed**
+    - `cargo test -p xref-index --test symbol_name_substring -- --nocapture` → **3 passed**
+    - `cargo test -p xref-index --doc` → **5 passed**（含新增 `compile_fail`）
+- 明确未覆盖/不宣称：不改持久 schema 或 `INDEX_FORMAT`、不使用预计算
+  n-gram/子串索引、不宣称大库无扫描或 release 性能/SLO；不做 HTTP/Web/MCP/
+  CLI、qualified/fuzzy/大小写折叠/分页/跨仓/位置选择，也不接入输入建议。
 
 ## 固定快照单身份位置定位（#104）
 

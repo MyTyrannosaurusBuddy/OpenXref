@@ -29,6 +29,11 @@ pub use crate::symbol_prefix::{
     SymbolPrefixEntry, SymbolPrefixQueryError, SymbolPrefixTopKPage, SymbolPrefixTopKWork,
     DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_BYTES, MAX_SYMBOL_PREFIX_LIMIT,
 };
+pub use crate::symbol_substring::{
+    SymbolSubstringEntry, SymbolSubstringOutcome, SymbolSubstringQueryError,
+    SymbolSubstringTopKPage, SymbolSubstringTopKWork, DEFAULT_SYMBOL_SUBSTRING_LIMIT,
+    MAX_SYMBOL_SUBSTRING_BYTES, MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
+};
 pub use crate::tree_index::{
     BasenameEntry, BasenamePrefixQueryError, BasenamePrefixTopKPage, BasenamePrefixTopKWork,
     BasenameTopKPage, BasenameTopKWork, DirectoryIndexStats, PathDirectoryIndex, PathPrefixEntry,
@@ -1642,6 +1647,62 @@ impl Searcher {
             limit,
             entries,
             truncated,
+            work,
+        })
+    }
+
+    /// Bounded fixed-snapshot literal symbol-name substring Top-K candidate
+    /// identity query (#108).
+    ///
+    /// `snapshot_id` is a required explicit pin and must equal this loaded
+    /// searcher's snapshot; a mismatch returns typed
+    /// [`SymbolSubstringQueryError::SnapshotMismatch`] before any limit or
+    /// substring validation and never switches to CURRENT or consults the
+    /// worktree. `substring` is matched literally and case-sensitively against
+    /// the original UTF-8 `symbols.name` string with no trim, case folding or
+    /// Unicode normalization; `%`, `_`, `+`, `*` are ordinary characters.
+    /// Same-name identities are never merged; results are in `(name UTF-8
+    /// bytes ascending, symbol_id ascending)` order and contain only identity
+    /// fields (no location lookup/join/filter).
+    ///
+    /// The query walks the existing `idx_symbols_name` order with a bounded
+    /// keyset cursor and an independent hard scan budget
+    /// [`MAX_SYMBOL_SUBSTRING_SCAN_ROWS`]; it never uses `LIKE`, `OFFSET`,
+    /// `COUNT(*)`, an unbounded scan or a temporary sort. The explicit
+    /// `outcome` separates [`SymbolSubstringOutcome::Complete`] (cursor
+    /// exhausted; no more matches), [`SymbolSubstringOutcome::Truncated`]
+    /// (K+1th match observed; more match provably exists) and
+    /// [`SymbolSubstringOutcome::BudgetExhausted`] (fixed scan budget reached
+    /// first; whether more matches exist is unknown and must not be treated as
+    /// "no such symbol"). `limit` defaults to
+    /// [`DEFAULT_SYMBOL_SUBSTRING_LIMIT`] and must be
+    /// `1..=MAX_SYMBOL_SUBSTRING_LIMIT`; invalid input returns typed errors and
+    /// is never clamped. `work` reports scanned rows, matched rows, returned
+    /// entries, cursor probes and SQLite VM steps separately.
+    pub fn symbol_name_substring_top_k(
+        &self,
+        snapshot_id: &str,
+        substring: &str,
+        limit: Option<usize>,
+    ) -> std::result::Result<SymbolSubstringTopKPage, SymbolSubstringQueryError> {
+        if snapshot_id != self.snapshot_id() {
+            return Err(SymbolSubstringQueryError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id().to_string(),
+            });
+        }
+        let limit = limit.unwrap_or(DEFAULT_SYMBOL_SUBSTRING_LIMIT);
+        let (entries, outcome, work) = crate::symbol_substring::query_symbol_name_substring_top_k(
+            self.store.conn(),
+            substring,
+            limit,
+        )?;
+        Ok(SymbolSubstringTopKPage {
+            snapshot_id: self.snapshot_id().to_string(),
+            substring: substring.to_string(),
+            limit,
+            entries,
+            outcome,
             work,
         })
     }

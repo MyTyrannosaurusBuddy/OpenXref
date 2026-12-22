@@ -13,6 +13,7 @@ mod source;
 pub mod store;
 pub mod symbol_location;
 pub mod symbol_prefix;
+pub mod symbol_substring;
 pub mod tree_index;
 
 pub use pipeline::{build_index, IndexOptions, IndexReport};
@@ -32,6 +33,11 @@ pub use symbol_location::{
 pub use symbol_prefix::{
     SymbolPrefixEntry, SymbolPrefixQueryError, SymbolPrefixTopKPage, SymbolPrefixTopKWork,
     DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_BYTES, MAX_SYMBOL_PREFIX_LIMIT,
+};
+pub use symbol_substring::{
+    SymbolSubstringEntry, SymbolSubstringOutcome, SymbolSubstringQueryError,
+    SymbolSubstringTopKPage, SymbolSubstringTopKWork, DEFAULT_SYMBOL_SUBSTRING_LIMIT,
+    MAX_SYMBOL_SUBSTRING_BYTES, MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
 };
 pub use xref_parse::{language_capabilities, LanguageCapability};
 
