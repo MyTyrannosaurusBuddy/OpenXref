@@ -7,7 +7,7 @@
 bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切片（#102，
 复用 `symbols.name` SQLite 索引的有界字节范围查询）、库内“固定快照符号名
 字面子串 Top-K 候选身份查询”切片（#108，沿 `idx_symbols_name` 稳定顺序的
-有界 keyset 游标 + 应用层字面子串匹配，含显式预算部分状态），以及库内
+单一有界流式 SQLite 游标 + 应用层字面子串匹配，含显式预算部分状态），以及库内
 “固定快照单身份位置定位”切片（#104，按显式 `symbol_id` 精确查询并验证其
 可读本地位置）。
 旧 `/api/v1/tree` 请求（无 `limit`/`cursor`）响应与行为保持兼容；显式 opt-in
@@ -484,8 +484,8 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
   默认 K=`DEFAULT_SYMBOL_SUBSTRING_LIMIT=20`、硬上限
   `MAX_SYMBOL_SUBSTRING_LIMIT=100`；子串最大
   `MAX_SYMBOL_SUBSTRING_BYTES=4096` UTF-8 字节；独立硬扫描预算
-  `MAX_SYMBOL_SUBSTRING_SCAN_ROWS=4096` 行（与 K 和无关符号总数无关；内部
-  keyset 批大小 256 行）。`SymbolSubstringQueryError` 区分
+  `MAX_SYMBOL_SUBSTRING_SCAN_ROWS=4096` 行（与 K 和无关符号总数无关；单一
+  流式 SQLite 游标 `LIMIT 4096`）。`SymbolSubstringQueryError` 区分
   `SnapshotMismatch { requested, loaded }`、`InvalidLimit { limit, max }`、
   `InvalidSubstring { message }` 与 `Storage`；Searcher 先校验显式 pin，错/空
   pin 立即 typed `SnapshotMismatch`（即使 limit/substring 同时非法，也绝不切
@@ -499,58 +499,64 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
   `LIKE`。总序为 `name` UTF-8 字节升序（BINARY）再 `symbols.id` 升序；只返回
   前 K 项与身份字段，无 total/cursor/位置。
 - **三种终态明确分离（`SymbolSubstringOutcome`）**：
-  - `Complete`：有序游标已耗尽（短批证明后面无行）；`entries` 含全部匹配
-    （≤K），可证没有更多匹配；
-  - `Truncated`：实际看到第 K+1 个匹配（lookahead）后停止；`entries` 含前 K
-    个，可证还有更多匹配；
-  - `BudgetExhausted`：扫描达到固定预算 4096 行仍未看到 K+1 匹配或游标耗尽；
+  - `Complete`：单一有序游标读尽（`rows.next()` 返回 None，且未读满预算）；
+    `entries` 含全部匹配（≤K），可证没有更多匹配；
+  - `Truncated`：流式读到第 K+1 个匹配立即停止（不继续读后续行）；`entries`
+    含前 K 个（≤K），可证还有更多匹配；
+  - `BudgetExhausted`：已从游标读出 4096 行仍未看到 K+1 匹配或游标耗尽；
     `entries` 为已扫描到的匹配（≤K），**是否有更多匹配未知**，是显式部分
-    状态，绝不当成“查无此符号”或完整结果。恰好扫描到 4096 行且该批为满批
-    而未探测到末尾时保守返回 `BudgetExhausted`；扫描到 4095 行内收到短批则
-    `Complete`；若第 K+1 匹配恰在预算内出现则 `Truncated` 优先。
-- **有界 keyset 游标（不迁移 schema）**：复用 `idx_symbols_name` 的
-  `(name, id)` 自然顺序做游标遍历，绝不用 `OFFSET`/`COUNT(*)`/无界 `LIKE` 或
-  无界排序绕过预算。首批 `SYMBOL_SUBSTRING_FIRST_BATCH_SQL`：
-  `SELECT ... FROM symbols ORDER BY name ASC, id ASC LIMIT ?1`，计划为
-  `SCAN symbols USING INDEX idx_symbols_name`（有界索引顺序扫描，每批最多
-  256 行；不宣称大库无扫描）；后续批
-  `SYMBOL_SUBSTRING_CURSOR_BATCH_SQL`：
-  `WHERE (name, id) > (?1, ?2) ORDER BY name ASC, id ASC LIMIT ?3`，计划为
-  `SEARCH symbols USING INDEX idx_symbols_name (name>?)`，无 `TEMP B-TREE`；
-  同名重复身份跨批由 `(name, id)` rowid 严格 `>` 连续遍历不重不漏。行读取
-  循环另有独立无条件 `scanned_rows < MAX_SYMBOL_SUBSTRING_SCAN_ROWS` 检查，
-  不依赖行解析/push 成功。`substring` 在应用层匹配；不 join 位置。
+    状态，绝不当成“查无此符号”或完整结果。读满恰好 4096 行（含总行数恰为
+    4096）并在下一次 `rows.next()` 前触发预算上限时保守返回
+    `BudgetExhausted`；≤4095 行时游标读尽则 `Complete`；若第 K+1 匹配恰是
+    第 4096 行但仍可读出，则 `Truncated` 优先。
+- **单一有界流式游标（不迁移 schema）**：现有索引只有
+  `idx_symbols_name(name)`（rowid 表同名按 rowid/id 排序），因此
+  `SYMBOL_SUBSTRING_SCAN_SQL`：
+  `SELECT ... FROM symbols ORDER BY name ASC, id ASC LIMIT ?1`（`?1=MAX_SYMBOL_SUBSTRING_SCAN_ROWS=4096`）
+  由索引自然序满足排序，计划为 `SCAN symbols USING INDEX idx_symbols_name`
+  （有界顺序扫描，不宣称大库无扫描），无 `TEMP B-TREE`、无 `LIKE`/`OFFSET`/
+  `COUNT(*)`/无界排序。Rust 侧 `rows.next()` **逐行流式读取**：看到第 K+1
+  个匹配立即停，不读满预算再判断；因此同名组已读行不会在后续批被重复遍历。
+  读取循环在调用 `rows.next()` 前另有独立无条件
+  `scanned_rows < MAX_SYMBOL_SUBSTRING_SCAN_ROWS` 检查，不依赖行解析/push
+  成功；`substring` 在应用层匹配，不 join 位置。
 - **work 计量**：`SymbolSubstringTopKWork { algorithm =
   "sqlite_symbols_name_index_substring_cursor", scan_budget,
   scanned_rows, matches_seen, entries_returned, cursor_probes,
-  sqlite_vm_steps }`。`scanned_rows` 是实际读取的符号行总数（含非匹配，
-  `<=4096`）；`matches_seen` 单独报告命中行数（`Truncated` 时含第 K+1
-  lookahead 匹配，`Complete`/`BudgetExhausted` 时等于返回数）；`entries_returned`
-  = `entries.len()`；`cursor_probes` 是执行的批 SQL 次数；`sqlite_vm_steps` 是
-  各批 `StatementStatus::VmStep` 之和。
+  sqlite_vm_steps }`。`scanned_rows` 是实际从唯一游标读出的行数（含非匹配，
+  `<=4096`，与 DB 实际遍历一致）；`matches_seen` 单独报告命中行数
+  （`Truncated` 时含第 K+1 lookahead 匹配，`Complete`/`BudgetExhausted` 时等于
+  返回数）；`entries_returned = entries.len()`；`cursor_probes` 是执行的 SQL
+  语句数（单游标固定为 1）；`sqlite_vm_steps` 是该单条语句的
+  `StatementStatus::VmStep`。
 - **测试与实测观测**：
-  - 模块单测 `crates/xref-index/src/symbol_substring.rs` 5 项：
+  - 模块单测 `crates/xref-index/src/symbol_substring.rs` 6 项：
     `validation_rejects_empty_nul_overlong_and_out_of_range_limits`（空/NUL/
     4097 字节/limit0/101/校验顺序/4096 边界）、
-    `query_plans_use_symbols_name_index_and_bounded_cursor_without_temp_sort`
-    （首批 `SCAN symbols USING INDEX idx_symbols_name`，游标批
-    `SEARCH symbols USING INDEX idx_symbols_name (name>?)`，均无
-    `TEMP B-TREE`）、
-    `keyset_cursor_preserves_same_name_duplicates_across_batches_and_complete_scan`
-    （255 noise + 300 个同名 `b_dup` 跨 256 行批边界：limit20 得 id
-    1000..1019/`Truncated`/matches21/scanned276/probes2；limit100 得
-    1000..1099/`Truncated`/matches101/scanned356；无命中 `zzz` 扫描 555 行/
-    3 probes/`Complete`）、
+    `query_plan_uses_single_symbols_name_index_cursor_without_temp_sort`
+    （单游标 `SCAN symbols USING INDEX idx_symbols_name`，无 `TEMP B-TREE`）、
+    `single_cursor_preserves_same_name_duplicates_across_budget_and_complete_scan`
+    （255 noise + 300 个同名 `b_dup`：limit20 得 id 1000..1019/`Truncated`/
+    matches21/scanned276/probes1；limit100 得 1000..1099/matches101/scanned356；
+    无命中 `zzz` 扫描 555 行/`Complete`）、
     `budget_boundary_is_explicit_partial_not_complete_or_empty`（恰好 4096 行
-    无命中→`BudgetExhausted` scanned4096/probes16/非 Complete/非空答案；
+    无命中→`BudgetExhausted` scanned4096/probes1/非 Complete/非空答案；
     4095 行→`Complete` scanned4095；预算内 1 个稀疏匹配→保留该条目但仍
     `BudgetExhausted` matches1/scanned4096）、
+    `large_same_name_group_and_distinct_distribution_share_single_cursor_budget_work`
+    （5,000 互异名 vs 5,000 全同名 `same_name` 无命中：两者均
+    `BudgetExhausted` scanned_rows=4096 probes=1 matches=0 entries=0，且
+    `sqlite_vm_steps` **完全相等 40966**（无同名隐藏重复遍历）；4091 个同名
+    `same_prefix` 后接 6 个 `z_needle_*`：limit4 第 5 个匹配在第 4096 行→
+    `Truncated` entries id5000..5003 matches5 scanned4096 steps40966；limit5
+    五个匹配刚好在预算内但第 6 个 lookahead 在 4097 行预算外→
+    `BudgetExhausted` 保留 id5000..5004/matches5/scanned4096/steps40966）、
     `ten_k_to_hundred_k_sparse_and_no_hit_scans_stay_fixed_and_bounded`。
     本机 debug 实测 10k/100k 合成语料：无命中 `"target"`（目标 25 行都在
-    字典序末尾预算外）→两者均 `BudgetExhausted` scanned=4096 probes=16
-    matches_seen=0 entries=0 sqlite_vm_steps=**56671**（完全相同）；稀疏
+    字典序末尾预算外）→两者均 `BudgetExhausted` scanned=4096 probes=1
+    matches_seen=0 entries=0 sqlite_vm_steps=**40966**（完全相同）；稀疏
     `"sparse"`（字典序首个匹配）→两者均 `BudgetExhausted` scanned=4096
-    steps=**56671** matches=1；稠密 `"noise_000"` →两者均 `Truncated`
+    steps=**40966** matches=1；稠密 `"noise_000"` →两者均 `Truncated`
     scanned=22 matches_seen=21 entries=20 probes=1 steps=**226**。步骤为
     本机 debug 单测观测，不是 release 延迟 SLO。
   - 集成测试 `crates/xref-index/tests/symbol_name_substring.rs` 3 项：
@@ -564,7 +570,7 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
     oracle，含 exact K/K+1/default/24/25、4096 边界、非法 limit/子串与错/空
     pin 优先）；`public_searcher_10k_100k_sparse_and_no_hit_scans_stay_fixed_and_bounded`
     （公开 `Searcher` 入口 10k/100k 同样 noisy corpus：no_hit/scanned4096/
-    probes16/matches0/steps56671 两边相同，sparse steps56671，dense
+    probes1/matches0/steps40966 两边相同，sparse steps40966，dense
     Truncated scanned22/steps226）；`symbol_substring_top_k_real_git_generations_isolate_new_renamed_removed_and_pins`
     （真实 Git A/B：`alpha_old_middle`→`alpha_new_middle`、移除
     `alpha_remove_tail`、新增 `alpha_added`、保留/大小写 `Alpha_case`；A/B
@@ -572,7 +578,7 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
     B 发布后旧 A 仍读 A、脏工作树 `alpha_dirty_middle` 两边不出现、CURRENT
     回滚 A 重开恢复 A 结果并拒绝 pinB，且旧 `search_symbols` 行为不变）。
   - 回归命令与结果：
-    - `cargo test -p xref-index --lib symbol_substring::tests -- --nocapture` → **5 passed**
+    - `cargo test -p xref-index --lib symbol_substring::tests -- --nocapture` → **6 passed**
     - `cargo test -p xref-index --test symbol_name_substring -- --nocapture` → **3 passed**
     - `cargo test -p xref-index --doc` → **5 passed**（含新增 `compile_fail`）
 - 明确未覆盖/不宣称：不改持久 schema 或 `INDEX_FORMAT`、不使用预计算

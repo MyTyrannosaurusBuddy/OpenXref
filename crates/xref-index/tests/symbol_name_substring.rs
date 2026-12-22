@@ -639,7 +639,7 @@ fn public_searcher_10k_100k_sparse_and_no_hit_scans_stay_fixed_and_bounded() {
         assert_eq!(no_hit.work.scanned_rows, MAX_SYMBOL_SUBSTRING_SCAN_ROWS);
         assert_eq!(no_hit.work.matches_seen, 0);
         assert_eq!(no_hit.work.entries_returned, 0);
-        assert_eq!(no_hit.work.cursor_probes, 16);
+        assert_eq!(no_hit.work.cursor_probes, 1);
         assert_eq!(no_hit.work.scan_budget, MAX_SYMBOL_SUBSTRING_SCAN_ROWS);
         assert!(no_hit.work.sqlite_vm_steps > 0);
 
