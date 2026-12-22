@@ -4395,6 +4395,37 @@ async function openDirectoryHistory(
   ) {
     return
   }
+  const activePaged = activeDirectoryHistoryPageSession
+  if (
+    directoryHistoryPanel &&
+    directoryHistoryPanel.path === directoryPath &&
+    directoryHistoryPanel.snapshot === snapshot &&
+    directoryHistoryPanel.epoch === epoch &&
+    directoryHistoryPanel.detail === detail &&
+    directoryHistoryPanel.token === directoryHistoryToken &&
+    activePaged &&
+    activePaged.panelToken === directoryHistoryPanel.token &&
+    activePaged.pagesLoaded > 0 &&
+    activePaged.bodyEl?.isConnected &&
+    isDirectoryHistoryPageSessionCurrent(activePaged) &&
+    !activePaged.inFlight &&
+    !activePaged.restarting
+  ) {
+    // A successfully loaded idle paged panel is reused in place: keep the
+    // panel, rows, progress and in-memory continuation token with zero new
+    // requests. Hand focus to the focusable panel only when activation came
+    // from the entry or neutral body state; never steal user-moved focus.
+    const active = document.activeElement
+    const neutral =
+      active === null ||
+      active === document.body ||
+      active === document.documentElement
+    if (active === entry || neutral) {
+      activePaged.panel.tabIndex = -1
+      activePaged.panel.focus({ preventScroll: true })
+    }
+    return
+  }
   const token = ++directoryHistoryToken
   directoryHistoryPanel = { token, path: directoryPath, snapshot, epoch, detail }
   const panel = el('div', 'directory-history-panel')
@@ -4446,6 +4477,7 @@ async function openDirectoryHistory(
       epoch,
       detail,
       token,
+      entry,
     )
     return
   }
@@ -5010,6 +5042,7 @@ async function openPagedDirectoryHistory(
   epoch: number,
   detail: number,
   panelToken: number,
+  entry: HTMLButtonElement,
 ) {
   const identity = ++directoryHistoryPageToken
   const session: DirectoryHistoryPageSession = {
@@ -5057,6 +5090,25 @@ async function openPagedDirectoryHistory(
     activeDirectoryHistoryPageSession = null
     directoryHistoryPageToken += 1
     renderDirectoryHistoryError(panel, e, snapshot)
+    // Only a first-page failure panel (no successfully loaded rows) gets an
+    // explicit retry entry; #94's one-shot behavior is unchanged.
+    const body = panel.querySelector<HTMLElement>('.directory-history-body')
+    if (body) {
+      const retry = el(
+        'button',
+        'file-link directory-history-retry',
+        'Retry directory history',
+      )
+      retry.type = 'button'
+      retry.setAttribute(
+        'aria-label',
+        'Retry loading directory history from the first page',
+      )
+      retry.onclick = () => {
+        if (panel.isConnected) void openDirectoryHistory(path, entry)
+      }
+      body.appendChild(retry)
+    }
   }
 }
 

@@ -9227,6 +9227,173 @@ test('directory history pages use strict #96 query shapes, append in order, and 
   expect(legacyRequests).toBe(0)
 })
 
+test('directory history pages reuse an idle loaded panel without new requests and first-page failure retry starts a fresh session', async ({
+  page,
+}) => {
+  let firstPageFails = true
+  const entries = [
+    directoryHistoryEntry('1'.repeat(40), 'REUSE PAGE ONE A'),
+    directoryHistoryEntry('2'.repeat(40), 'REUSE PAGE ONE B'),
+    directoryHistoryEntry('3'.repeat(40), 'REUSE PAGE TWO A'),
+    directoryHistoryEntry('4'.repeat(40), 'REUSE PAGE THREE A'),
+  ]
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    directoryHistoryPages: (url) => {
+      const token = url.searchParams.get('page_token')
+      const path = url.searchParams.get('path') ?? 'src'
+      if (token === 'reuse-tok-1') {
+        return {
+          json: directoryHistoryPageResponse(SNAPSHOT, path, [entries[2]], {
+            has_next: true,
+            range_exhausted: false,
+            complete: false,
+            next_page_token: 'reuse-tok-2',
+            commits_scanned: 3,
+            output_bytes: 300,
+            page_size: 2,
+          }),
+        }
+      }
+      if (token === 'reuse-tok-2') {
+        return {
+          json: directoryHistoryPageResponse(SNAPSHOT, path, [entries[3]], {
+            has_next: false,
+            range_exhausted: true,
+            complete: true,
+            next_page_token: null,
+            commits_scanned: 4,
+            output_bytes: 400,
+            page_size: 2,
+          }),
+        }
+      }
+      if (firstPageFails) {
+        return {
+          status: 500,
+          json: { error: 'first page failure', code: 'internal' },
+        }
+      }
+      return {
+        json: directoryHistoryPageResponse(SNAPSHOT, path, [entries[0], entries[1]], {
+          has_next: true,
+          range_exhausted: false,
+          complete: false,
+          next_page_token: 'reuse-tok-1',
+          commits_scanned: 2,
+          output_bytes: 200,
+          page_size: 2,
+          recorded_commit: 'reuse-anchor',
+        }),
+      }
+    },
+  })
+  const pages = directoryHistoryPageRequests(page)
+  const legacy = directoryHistoryRequests(page)
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+
+  // First-page failure offers an explicit retry only: no auto retry, no
+  // fallback to #94 one-shot, and no rows/controls pretending to be loaded.
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-error')).toBeVisible()
+  await expect(page.locator('.directory-history-retry')).toBeVisible()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('.directory-history-more')).toHaveCount(0)
+  expect(pages).toHaveLength(1)
+  expect(legacy).toHaveLength(0)
+  await page.waitForTimeout(100)
+  expect(pages).toHaveLength(1)
+
+  firstPageFails = false
+  await page.locator('.directory-history-retry').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  await expect(page.locator('.directory-history-entry-subject')).toHaveText([
+    'REUSE PAGE ONE A',
+    'REUSE PAGE ONE B',
+  ])
+  await expect(page.locator('.directory-history-retry')).toHaveCount(0)
+  expect(pages).toHaveLength(2)
+  expect([...pages[1].searchParams.keys()].sort()).toEqual([
+    'path',
+    'snapshot_id',
+  ])
+  expect(pages[1].searchParams.get('path')).toBe('src')
+  expect(legacy).toHaveLength(0)
+
+  // Load the second page and keep a continuation token available.
+  await page.locator('.directory-history-more').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(3)
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-pages-loaded',
+    '2',
+  )
+  await expect(page.locator('.directory-history-range')).toContainText(
+    'Entries 3 (2 pages)',
+  )
+  await expect(page.locator('.directory-history-more')).toHaveText('Load more')
+  const beforeReuse = pages.length
+  const rowsBefore = await page.locator('.directory-history-entry').allInnerTexts()
+  const entry = page.locator('.directory-history-open')
+
+  // Repeated mouse activation of the same entry reuses the loaded idle panel:
+  // same rows/progress/continuation, zero new requests, focus on the panel.
+  await entry.click()
+  await expect(page.locator('.directory-history-panel')).toBeFocused()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(3)
+  expect(await page.locator('.directory-history-entry').allInnerTexts()).toEqual(
+    rowsBefore,
+  )
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-pages-loaded',
+    '2',
+  )
+  await expect(page.locator('.directory-history-range')).toContainText(
+    'Entries 3 (2 pages)',
+  )
+  expect(pages).toHaveLength(beforeReuse)
+
+  // Repeated keyboard activation also reuses without a request.
+  await entry.focus()
+  await entry.press('Enter')
+  await expect(page.locator('.directory-history-panel')).toBeFocused()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(3)
+  expect(pages).toHaveLength(beforeReuse)
+
+  // If focus has moved elsewhere, reuse must not steal it back.
+  const close = page.locator('.directory-history-close')
+  await close.focus()
+  await entry.evaluate((element: HTMLButtonElement) => element.click())
+  await expect(close).toBeFocused()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(3)
+  expect(pages).toHaveLength(beforeReuse)
+
+  // The original continuation token still advances to the third page.
+  await page.locator('.directory-history-more').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(4)
+  await expect(page.locator('.directory-history-body')).toHaveAttribute(
+    'data-pages-loaded',
+    '3',
+  )
+  await expect(page.locator('.directory-history-complete')).toBeVisible()
+  expect(pages).toHaveLength(beforeReuse + 1)
+  expect(pages[beforeReuse].searchParams.get('page_token')).toBe('reuse-tok-2')
+
+  // Closing and reopening still starts a brand-new session from page one.
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  const beforeReopen = pages.length
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toHaveCount(2)
+  expect(pages).toHaveLength(beforeReopen + 1)
+  expect(pages[beforeReopen].searchParams.has('page_token')).toBe(false)
+  expect([...pages[beforeReopen].searchParams.keys()].sort()).toEqual([
+    'path',
+    'snapshot_id',
+  ])
+  expect(legacy).toHaveLength(0)
+})
+
 test('directory history pages capability-off keeps #94 one-shot behavior and root stays zero-request', async ({
   page,
 }) => {

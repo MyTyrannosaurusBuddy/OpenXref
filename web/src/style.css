@@ -533,7 +533,8 @@ header {
   min-width: 0;
 }
 
-.directory-history-status:focus {
+.directory-history-status:focus,
+.directory-history-panel:focus {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -552,7 +553,8 @@ header {
 }
 
 .directory-history-more,
-.directory-history-reload {
+.directory-history-reload,
+.directory-history-retry {
   padding: 5px 8px;
   border: 1px solid var(--border);
   border-radius: 4px;
