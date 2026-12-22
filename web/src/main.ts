@@ -1504,6 +1504,14 @@ async function runSearch(
   mode = normalizeSearchMode(mode)
   const query = searchQueryForMode(q, mode)
   if (!query) return
+  if (isPinnedSearchMode(mode) && !viewPinnedSnapshotMatchesLoaded()) {
+    // Pinned search modes (exact filename, filename prefix, raw path prefix)
+    // must respect the current view's pinned snapshot. When history restored
+    // an unavailable old pin (or the view pin differs from the loaded pin),
+    // keep the existing unavailable prompt, URL and history intact; an Enter
+    // on the same query never implicitly migrates to the loaded snapshot.
+    return
+  }
   if (!snapshotId) {
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return
@@ -1648,9 +1656,13 @@ function invalidateBasenamePrefixSuggestions() {
   clearBasenamePrefixSuggestionView()
 }
 
+function viewPinnedSnapshotMatchesLoaded(): boolean {
+  if (viewPinnedSnapshotUnavailable || !snapshotId) return false
+  return viewPinnedSnapshotId === null || viewPinnedSnapshotId === snapshotId
+}
+
 function effectiveViewPinnedSnapshot(): string | null {
-  if (viewPinnedSnapshotUnavailable) return null
-  return viewPinnedSnapshotId ?? snapshotId
+  return viewPinnedSnapshotMatchesLoaded() ? snapshotId : null
 }
 
 function suggestionEligible(prefix: string, pin: string): boolean {

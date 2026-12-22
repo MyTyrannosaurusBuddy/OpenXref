@@ -2086,18 +2086,28 @@ filename（#88）、Filename prefix（#91）或 #97 输入建议；无后端、�
 - **竞态**：沿用独立 `searchRequestSeq` + 捕获 query/mode/pin/epoch，与 #97
   视图 pin 状态一致；晚到响应在 query/mode/snapshot/file/导航变化后全部丢弃；
   不改变其它搜索模式。
-- **测试**：`web/tests/xref-nav.spec.ts` 新增 6 项 hermetic（严格两参数/
-  default 页长/字面一次编码/顺序完整路径/首屏 next_cursor 无 cursor 值/无 Load
-  more/无 complete 声明/空结果；`endpoints` 缺失门禁与深链接零请求无降级；
-  pinned 提交/响应 pin 打开/Back/旧 pin 不可用零请求；空/400/409/错响应 pin/
-  500 状态无 fallback；延迟响应跨 query/mode/file；嵌套 base）；全套
-  `npm run test:ui` **171 passed**（含 #88/#91/#97/File path/Full 既有回归）。
+- **共用固定模式提交门禁**：`runSearch` 的 `isPinnedSearchMode`（#88 Exact
+  filename / #91 Filename prefix / #98 Path prefix）在入口检查
+  `viewPinnedSnapshotMatchesLoaded()`；当 history 恢复的视图固定 pin 不可用或
+  与 loaded snapshot 不一致时，普通 Enter/提交直接拒绝（保留现有提示/URL/历史、
+  零请求、不隐式迁移到当前代）；同代有效固定 pin 与未固定 pin 正常浏览照常
+  提交；Full/File path 等不固定模式行为不变。
+- **测试**：`web/tests/xref-nav.spec.ts` 新增 6 项 Path prefix hermetic（严格
+  两参数/default 页长/字面一次编码/顺序完整路径/首屏 next_cursor 无 cursor 值/
+  无 Load more/无 complete 声明/空结果；`endpoints` 缺失门禁与深链接零请求无
+  降级；pinned 提交/响应 pin 打开/Back/旧 pin 不可用零请求；空/400/409/错
+  响应 pin/500 状态无 fallback；延迟响应跨 query/mode/file；嵌套 base）及 3 项
+  共用固定模式历史提交门禁测试（`pinned search mode basename` /
+  `basename-prefix` / `path-prefix rejects Enter on unavailable history snapshot
+  and resumes after forward`：同文档 history Back 到不可用旧 pin、保留查询按
+  Enter 零请求/URL/历史不变/提示保留，Forward 回有效 B 后提交成功）；全套
+  `npm run test:ui` **174 passed**（含 #88/#91/#97/File path/Full 既有回归）。
   `web/tests/file-path-prefix-real.e2e.ts` 新增 2 项真实 Git + 实际 TCP
   `xref serve` + Chromium（A 代 `src/al` 命中 `src/alpha.c`/`src/alphabet.c`
   且不命中 `vendor/src/alpha.c`，同前缀在 File path 子串模式仍能找到 vendor；
   中文/空格字面 `+%_`；K=20 与 K+1=21 首屏边界；空结果；A/B 固定代 rename/
   new 文件/同代 #74 首屏逐项对拍、请求 pin 隔离、旧 pin 不可用零请求、响应 pin
-  打开与 Back）。新 real 2 项 + #91 real 6 项 + #97 real 2 项通过；
+  打开与 Back）。real e2e 实跑 16 项通过（#98 2 + #88 6 + #91 6 + #97 2）；
   `npm run test:build-base` 通过。复现：`cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-path-prefix-real.e2e.ts`。
 
@@ -2391,9 +2401,10 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
   实际 TCP `xref serve` + Chromium（A/B 双固定代同代 #90 `limit=8` 完整路径与
   顺序对拍、重名、中文/空格/字面 `%`、键盘与点击使用响应 pin、普通 Enter 显式
   #91 无 limit、deep link；B 代 rename/new pin 隔离与 unavailable pin 零请求）。
-  既有 #91 的 8 项 hermetic + 6 项 real e2e 保持通过；`npm run test:ui`
-  **165 passed**，`npm run test:build-base` 通过，新 real e2e 2 项与 #91 real
-  e2e 6 项通过。复现：`cd web && npm run test:ui` 与
+  既有 #91 的 8 项 hermetic + 6 项 real e2e 保持通过；当前全套
+  `npm run test:ui` **174 passed**（含 #98 与共用固定模式历史提交门禁），
+  `npm run test:build-base` 通过，新 real e2e 2 项与 #91 real e2e 6 项通过。
+  复现：`cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-suggestions-real.e2e.ts`。
 
 ## 9. `GET /api/v1/refs`

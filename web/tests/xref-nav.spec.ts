@@ -10665,30 +10665,31 @@ test('filename prefix suggestions stay disabled on a history-restored unavailabl
   })
   const req = recordBasenamePrefixRequests(page)
 
-  // History entry 1 is a pinned old-generation URL that is unavailable on the
-  // loaded (current) server. Entry 2 is normal unpinned loaded-root browsing.
-  await page.goto(
-    `./?q=old&mode=basename-prefix&snapshot_id=${OLD_SNAPSHOT}`,
-  )
-  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
-  await page.goto('./')
-  await expect(page.locator('#stats')).toContainText('2 files')
+  // Same-document history entries: old unavailable A pinned URL followed by
+  // valid loaded B root; Back restores A via popstate/applyUrlState while the
+  // selected prefix mode persists for the suggestion-gate test.
+  await openApp(page)
   await page.selectOption('#search-mode', 'basename-prefix')
+  await page.evaluate((pinnedUrl) => {
+    const currentPath = location.pathname
+    history.pushState({}, '', pinnedUrl)
+    history.pushState({}, '', currentPath)
+  }, `./?q=old&mode=basename-prefix&snapshot_id=${OLD_SNAPSHOT}`)
   const input = page.locator('#search')
-  await input.focus()
-  const beforeBack = req.all.length
-
-  // Back restores the unavailable old pinned view while the loaded snapshot
-  // is still SNAPSHOT; typing a valid prefix must send zero suggestion
-  // requests and must never substitute snapshot_id=SNAPSHOT.
   await page.goBack()
   await expect(page.locator('.snapshot-unavailable')).toBeVisible()
   await expect(page.locator('.snapshot-unavailable')).toContainText(
     `Pinned snapshot ${OLD_SNAPSHOT} is unavailable`,
   )
+  await expect(input).toHaveValue('old')
+  await expect(page.locator('#search-mode')).toHaveValue('basename-prefix')
   expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(
     OLD_SNAPSHOT,
   )
+  const beforeBack = req.all.length
+  // Back restored the unavailable old pinned view while the loaded snapshot
+  // is still SNAPSHOT; typing a valid prefix must send zero suggestion
+  // requests and must never substitute snapshot_id=SNAPSHOT.
   await input.focus()
   await input.fill('only')
   await page.waitForTimeout(500)
@@ -11384,3 +11385,112 @@ test('path prefix mode preserves nested deployment base and API base', async ({
   ])
   expect(requests[0].searchParams.get('prefix')).toBe('src/al')
 })
+for (const pinnedMode of [
+  {
+    mode: 'basename',
+    endpoint: '/api/v1/files/basename',
+    rowClass: '.basename-hit',
+    options: {
+      fileBasenameCapability: true,
+      fileBasename: (url) => ({
+        json: basenameResponse(
+          url.searchParams.get('snapshot_id') ?? '',
+          url.searchParams.get('basename') ?? '',
+          [`p/${url.searchParams.get('basename') ?? ''}.c`],
+        ),
+      }),
+    } as MockOptions,
+  },
+  {
+    mode: 'basename-prefix',
+    endpoint: '/api/v1/files/basename-prefix',
+    rowClass: '.basename-prefix-hit',
+    options: {
+      fileBasenamePrefixCapability: true,
+      fileBasenamePrefix: (url) => ({
+        json: basenamePrefixResponse(
+          url.searchParams.get('snapshot_id') ?? '',
+          url.searchParams.get('prefix') ?? '',
+          [`p/${url.searchParams.get('prefix') ?? ''}.c`],
+        ),
+      }),
+    } as MockOptions,
+  },
+  {
+    mode: 'path-prefix',
+    endpoint: '/api/v1/files/prefix',
+    rowClass: '.path-prefix-hit',
+    options: {
+      filePathPrefixCapability: true,
+      filePathPrefix: (url) => ({
+        json: pathPrefixResponse(
+          url.searchParams.get('snapshot_id') ?? '',
+          url.searchParams.get('prefix') ?? '',
+          [`p/${url.searchParams.get('prefix') ?? ''}.c`],
+        ),
+      }),
+    } as MockOptions,
+  },
+] as const) {
+  test(`pinned search mode ${pinnedMode.mode} rejects Enter on unavailable history snapshot and resumes after forward`, async ({
+    page,
+  }) => {
+    const query = 'old'
+    const oldPinnedUrl = `./?q=${encodeURIComponent(query)}&mode=${pinnedMode.mode}&snapshot_id=${OLD_SNAPSHOT}`
+    await installMocks(page, pinnedMode.options)
+    const requests: URL[] = []
+    page.on('request', (request) => {
+      const url = new URL(request.url())
+      if (url.pathname.replace(/^\/openxref/, '') === pinnedMode.endpoint) {
+        requests.push(url)
+      }
+    })
+    await openApp(page)
+    await page.selectOption('#search-mode', pinnedMode.mode)
+    // Same-document history entries: old unavailable A pin followed by valid
+    // loaded B root. Back restores A via popstate/applyUrlState while keeping
+    // the selected pinned search mode for the Enter rejection test.
+    await page.evaluate((pinnedUrl) => {
+      const currentPath = location.pathname
+      history.pushState({}, '', pinnedUrl)
+      history.pushState({}, '', currentPath)
+    }, oldPinnedUrl)
+    const input = page.locator('#search')
+    await page.goBack()
+    await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+    await expect(page.locator('.snapshot-unavailable')).toContainText(
+      `Pinned snapshot ${OLD_SNAPSHOT} is unavailable`,
+    )
+    await expect(input).toHaveValue(query)
+    await expect(page.locator('#search-mode')).toHaveValue(pinnedMode.mode)
+    const urlBeforeEnter = page.url()
+    const historyBeforeEnter = await page.evaluate(() => history.length)
+    await input.focus()
+    await input.press('Enter')
+    await page.waitForTimeout(150)
+    expect(requests).toHaveLength(0)
+    expect(page.url()).toBe(urlBeforeEnter)
+    expect(await page.evaluate(() => history.length)).toBe(historyBeforeEnter)
+    expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(
+      OLD_SNAPSHOT,
+    )
+    await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+    await expect(input).toHaveValue(query)
+
+    await page.goForward()
+    await expect(page.locator('#stats')).toContainText('2 files')
+    await page.selectOption('#search-mode', pinnedMode.mode)
+    await input.focus()
+    await input.fill('fresh')
+    await input.press('Enter')
+    await expect(
+      page.locator(`${pinnedMode.rowClass} .tx`),
+    ).toHaveText('p/fresh.c')
+    expect(requests).toHaveLength(1)
+    expect(requests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    const url = new URL(page.url())
+    expect(url.searchParams.get('q')).toBe('fresh')
+    expect(url.searchParams.get('mode')).toBe(pinnedMode.mode)
+    expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  })
+}
