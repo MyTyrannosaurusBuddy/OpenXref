@@ -10834,7 +10834,7 @@ test('filename prefix suggestions and #91 submit ignore Enter and arrows while s
   expect(req.explicit).toHaveLength(1)
 })
 
-test('path prefix mode sends only snapshot_id and prefix, preserves literal order, and shows first-page-only without cursor or Load more', async ({
+test('path prefix mode sends only snapshot_id and prefix, preserves literal order, and exposes manual Load more without auto-fetch or cursor leakage', async ({
   page,
 }) => {
   await installMocks(page, {
@@ -10937,7 +10937,8 @@ test('path prefix mode sends only snapshot_id and prefix, preserves literal orde
   expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
   await expect(page.locator('.meta')).toContainText('Path prefix · 2 files')
   await expect(page.locator('.meta')).toContainText(SNAPSHOT)
-  await expect(page.locator('.path-prefix-first-page')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-end')).toBeVisible()
   await expect(page.locator('.search-more')).toHaveCount(0)
   expect(await page.locator('#results').innerText()).not.toContain(
     'vendor/src/alpha.c',
@@ -10967,8 +10968,8 @@ test('path prefix mode sends only snapshot_id and prefix, preserves literal orde
   expect(paddedReq.searchParams.get('prefix')?.endsWith('/')).toBe(false)
   expect(new URL(page.url()).searchParams.get('q')).toBe(padded)
 
-  // next_cursor means first page only: no complete claim, no Load more, no
-  // cursor value in DOM/URL and no second-page request.
+  // next_cursor exposes only a manual Load more entry: no auto-fetch, no
+  // cursor value in DOM/URL and no offset-mode pagination control.
   await input.fill('many')
   await input.press('Enter')
   const manyPaths = Array.from(
@@ -10977,19 +10978,18 @@ test('path prefix mode sends only snapshot_id and prefix, preserves literal orde
   )
   await expect(page.locator('.path-prefix-hit')).toHaveCount(20)
   await expect(page.locator('.path-prefix-hit .tx')).toHaveText(manyPaths)
-  await expect(page.locator('.path-prefix-first-page')).toBeVisible()
-  await expect(page.locator('.path-prefix-first-page')).toContainText(
-    'First page only',
-  )
+  await expect(page.locator('.path-prefix-more')).toBeVisible()
+  await expect(page.locator('.path-prefix-more')).toHaveText('Load more')
+  await expect(page.locator('.path-prefix-end')).toHaveCount(0)
   await expect(page.locator('.meta')).toContainText('Path prefix · 20 files')
-  await expect(page.locator('.meta')).toContainText('first page only')
+  await expect(page.locator('.meta')).toContainText('more available')
   await expect(page.locator('.meta')).not.toContainText('complete')
   const manyText = await page.locator('#results').innerText()
   expect(manyText).not.toContain('SECRET_CURSOR_VALUE')
   expect(manyText).not.toContain('metadata_rows_read')
   expect(manyText).not.toContain('binary_search_probes')
   expect(manyText).not.toContain('paths_accessed')
-  expect(await page.locator('#results button').count()).toBe(20)
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(20)
   await expect(page.locator('.search-more')).toHaveCount(0)
   await page.waitForTimeout(250)
   expect(prefixRequests).toHaveLength(4)
@@ -11004,6 +11004,8 @@ test('path prefix mode sends only snapshot_id and prefix, preserves literal orde
   await expect(page.locator('.path-prefix-empty')).toContainText(
     'No files with this path prefix.',
   )
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-end')).toBeVisible()
   await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
   expect(prefixRequests).toHaveLength(5)
   expect([...prefixRequests[4].searchParams.keys()].sort()).toEqual([
@@ -11354,8 +11356,30 @@ test('path prefix mode preserves nested deployment base and API base', async ({
     filePathPrefix: (url) => {
       const prefix = url.searchParams.get('prefix') ?? ''
       const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const cursor = url.searchParams.get('cursor')
+      if (cursor === null) {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            [`a/${prefix}.c`],
+            'NESTED_CURSOR',
+          ),
+        }
+      }
+      if (cursor === 'NESTED_CURSOR') {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            [`a/${prefix}.more.c`],
+            null,
+          ),
+        }
+      }
       return {
-        json: pathPrefixResponse(snapshot, prefix, [`a/${prefix}.c`]),
+        status: 400,
+        json: { error: 'unexpected cursor', code: 'invalid_cursor' },
       }
     },
   })
@@ -11384,7 +11408,795 @@ test('path prefix mode preserves nested deployment base and API base', async ({
     'snapshot_id',
   ])
   expect(requests[0].searchParams.get('prefix')).toBe('src/al')
+
+  await page.locator('.path-prefix-more').click()
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'a/src/al.c',
+    'a/src/al.more.c',
+  ])
+  expect(requests).toHaveLength(2)
+  expect(requests[1].pathname).toBe('/openxref/api/v1/files/prefix')
+  expect([...requests[1].searchParams.keys()].sort()).toEqual([
+    'cursor',
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(requests[1].searchParams.get('prefix')).toBe('src/al')
+  expect(requests[1].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requests[1].searchParams.get('cursor')).toBe('NESTED_CURSOR')
+  expect(requests[1].searchParams.has('limit')).toBe(false)
+  expect(new URL(page.url()).pathname).toBe('/openxref/nested/project/')
+  expect(new URL(page.url()).searchParams.has('cursor')).toBe(false)
 })
+test('path prefix manual Load more sends cursor with the captured prefix and pin, appends in order, and hands focus to terminal status', async ({
+  page,
+}) => {
+  const literalPrefix = 'paged/中文 空格+%_'
+  const page1 = [
+    'paged/01_same.c',
+    'paged/中文 空格+%_02.c',
+  ]
+  const page2 = [
+    'paged/03_same.c',
+    'paged/04.c',
+  ]
+  const page3 = ['paged/05.c']
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const cursor = url.searchParams.get('cursor')
+      if (prefix !== literalPrefix) {
+        return { json: pathPrefixResponse(snapshot, prefix, []) }
+      }
+      if (cursor === null) {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            page1,
+            'CURSOR_SECRET_1',
+          ),
+        }
+      }
+      if (cursor === 'CURSOR_SECRET_1') {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            page2,
+            'CURSOR_SECRET_2',
+          ),
+        }
+      }
+      if (cursor === 'CURSOR_SECRET_2') {
+        return { json: pathPrefixResponse(snapshot, prefix, page3, null) }
+      }
+      return {
+        status: 400,
+        json: { error: 'bad cursor', code: 'invalid_cursor' },
+      }
+    },
+  })
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (
+      url.pathname.replace(/^\/openxref/, '') === '/api/v1/files/prefix'
+    ) {
+      requests.push(url)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill(literalPrefix)
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(page1)
+  const more = page.locator('.path-prefix-more')
+  await expect(more).toBeVisible()
+  await expect(more).toHaveText('Load more')
+  await expect(page.locator('.path-prefix-end')).toHaveCount(0)
+  await expect(page.locator('.meta')).toContainText('Path prefix · 2 files')
+  await expect(page.locator('.meta')).toContainText('more available')
+  await expect(page.locator('.meta')).not.toContainText('complete')
+  await page.waitForTimeout(200)
+  expect(requests).toHaveLength(1)
+  expect([...requests[0].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(requests[0].searchParams.get('prefix')).toBe(literalPrefix)
+  expect(requests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  let url = new URL(page.url())
+  expect(url.searchParams.has('cursor')).toBe(false)
+  expect(url.searchParams.has('limit')).toBe(false)
+  expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain(
+    'CURSOR_SECRET_1',
+  )
+  expect(await page.locator('#results').innerText()).not.toContain(
+    'CURSOR_SECRET_1',
+  )
+
+  // Typing a new draft query without submitting must not replace the prefix
+  // captured when the first page was requested.
+  await input.fill('unrelated-draft')
+  await more.focus()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    ...page1,
+    ...page2,
+  ])
+  expect(requests).toHaveLength(2)
+  expect([...requests[1].searchParams.keys()].sort()).toEqual([
+    'cursor',
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(requests[1].searchParams.get('cursor')).toBe('CURSOR_SECRET_1')
+  expect(requests[1].searchParams.get('prefix')).toBe(literalPrefix)
+  expect(requests[1].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requests[1].searchParams.has('limit')).toBe(false)
+  expect(new URL(page.url()).searchParams.get('q')).toBe(literalPrefix)
+  expect(new URL(page.url()).searchParams.has('cursor')).toBe(false)
+  await expect(more).toHaveText('Load more')
+  await expect(more).toHaveAttribute('aria-disabled', 'false')
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'path-prefix-more',
+      ),
+    ),
+  ).toBe(true)
+  await expect(page.locator('.meta')).toContainText('Path prefix · 4 files')
+  const midText = await page.locator('#results').innerText()
+  expect(midText).not.toContain('CURSOR_SECRET_1')
+  expect(midText).not.toContain('CURSOR_SECRET_2')
+  expect(midText).not.toContain('complete')
+
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    ...page1,
+    ...page2,
+    ...page3,
+  ])
+  expect(requests).toHaveLength(3)
+  expect(requests.map((request) => request.searchParams.get('cursor'))).toEqual(
+    [null, 'CURSOR_SECRET_1', 'CURSOR_SECRET_2'],
+  )
+  expect(
+    requests.every(
+      (request) => request.searchParams.get('prefix') === literalPrefix,
+    ),
+  ).toBe(true)
+  expect(
+    requests.every(
+      (request) => request.searchParams.get('snapshot_id') === SNAPSHOT,
+    ),
+  ).toBe(true)
+  expect(requests.every((request) => !request.searchParams.has('limit'))).toBe(
+    true,
+  )
+  await expect(more).toHaveCount(0)
+  await expect(page.locator('.path-prefix-end')).toBeVisible()
+  await expect(page.locator('.path-prefix-end')).toHaveText(
+    'No more matches.',
+  )
+  await expect(page.locator('.meta')).toContainText('Path prefix · 5 files')
+  await expect(page.locator('.meta')).toContainText('no more matches')
+  await expect(page.locator('.meta')).not.toContainText('complete')
+  expect(
+    await page.evaluate(() => {
+      const active = document.activeElement as HTMLElement | null
+      return {
+        isBody: active === document.body,
+        className: active?.className ?? '',
+      }
+    }),
+  ).toEqual({ isBody: false, className: 'path-prefix-end' })
+  const finalText = await page.locator('#results').innerText()
+  expect(finalText).not.toContain('CURSOR_SECRET_1')
+  expect(finalText).not.toContain('CURSOR_SECRET_2')
+  url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe(literalPrefix)
+  expect(url.searchParams.has('cursor')).toBe(false)
+  expect(url.searchParams.has('limit')).toBe(false)
+  expect(
+    await page.evaluate(() => JSON.stringify(history.state)),
+  ).not.toContain('CURSOR_SECRET')
+  expect(await input.inputValue()).toBe('unrelated-draft')
+})
+
+test('path prefix Load more ignores repeated clicks while a cursor is in flight and advances only once', async ({
+  page,
+}) => {
+  let releaseGate!: () => void
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve
+  })
+  let markStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve
+  })
+  let gateArmed = true
+  const requests: URL[] = []
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefixGate: (url) => {
+      if (url.searchParams.get('cursor') === 'CURSOR_REPEAT' && gateArmed) {
+        gateArmed = false
+        markStarted()
+        return gate
+      }
+      return Promise.resolve()
+    },
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const cursor = url.searchParams.get('cursor')
+      if (cursor === null) {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            ['dup/a/same.c', 'dup/a/other.c'],
+            'CURSOR_REPEAT',
+          ),
+        }
+      }
+      if (cursor === 'CURSOR_REPEAT') {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            ['dup/b/same.c', 'dup/b/next.c'],
+            'CURSOR_FINAL',
+          ),
+        }
+      }
+      if (cursor === 'CURSOR_FINAL') {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            ['dup/c/final.c'],
+            null,
+          ),
+        }
+      }
+      return {
+        status: 400,
+        json: { error: 'bad cursor', code: 'invalid_cursor' },
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (
+      url.pathname.replace(/^\/openxref/, '') === '/api/v1/files/prefix'
+    ) {
+      requests.push(url)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('dup/')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'dup/a/same.c',
+    'dup/a/other.c',
+  ])
+  const more = page.locator('.path-prefix-more')
+  await more.focus()
+  await page.keyboard.press('Enter')
+  await started
+  await expect(more).toHaveAttribute('aria-disabled', 'true')
+  await expect(more).toHaveText('Loading…')
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'path-prefix-more',
+      ),
+    ),
+  ).toBe(true)
+
+  // Repeated keyboard activation and a direct click while the request is in
+  // flight must not send another request or consume the cursor twice.
+  await page.keyboard.press('Enter')
+  await page.evaluate(() =>
+    (
+      document.querySelector('.path-prefix-more') as HTMLButtonElement | null
+    )?.click(),
+  )
+  await page.waitForTimeout(80)
+  expect(
+    requests.filter((request) => request.searchParams.has('cursor')),
+  ).toHaveLength(1)
+  releaseGate()
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'dup/a/same.c',
+    'dup/a/other.c',
+    'dup/b/same.c',
+    'dup/b/next.c',
+  ])
+  expect(
+    requests.filter((request) => request.searchParams.has('cursor')),
+  ).toHaveLength(1)
+  await expect(more).toHaveText('Load more')
+  await expect(more).toHaveAttribute('aria-disabled', 'false')
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'path-prefix-more',
+      ),
+    ),
+  ).toBe(true)
+
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'dup/a/same.c',
+    'dup/a/other.c',
+    'dup/b/same.c',
+    'dup/b/next.c',
+    'dup/c/final.c',
+  ])
+  expect(requests.map((request) => request.searchParams.get('cursor'))).toEqual(
+    [null, 'CURSOR_REPEAT', 'CURSOR_FINAL'],
+  )
+  await expect(more).toHaveCount(0)
+  await expect(page.locator('.path-prefix-end')).toBeVisible()
+})
+
+test('path prefix Load more keeps rows and focus on 500 and invalid cursor without fallback, restart or terminal state', async ({
+  page,
+}) => {
+  let failure: '500' | '400' | 'success' = '500'
+  const requests: URL[] = []
+  const fallbackRequests: string[] = []
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const cursor = url.searchParams.get('cursor')
+      if (cursor === null) {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            ['keep/one.c', 'keep/two.c'],
+            'CURSOR_FAIL',
+          ),
+        }
+      }
+      if (cursor !== 'CURSOR_FAIL') {
+        return {
+          status: 400,
+          json: { error: 'unexpected cursor', code: 'invalid_cursor' },
+        }
+      }
+      if (failure === '500') {
+        return {
+          status: 500,
+          json: { error: 'temporary failure', code: 'internal' },
+        }
+      }
+      if (failure === '400') {
+        return {
+          status: 400,
+          json: { error: 'invalid cursor payload', code: 'invalid_cursor' },
+        }
+      }
+      return {
+        json: pathPrefixResponse(
+          snapshot,
+          prefix,
+          ['keep/three.c', 'keep/four.c'],
+          null,
+        ),
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/files/prefix') requests.push(url)
+    if (
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('keep/')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'keep/one.c',
+    'keep/two.c',
+  ])
+  const more = page.locator('.path-prefix-more')
+  const error = page.locator('.path-prefix-more-error')
+  await more.focus()
+
+  const attemptFailure = async (
+    status: string,
+    code: string,
+    expectedText: string,
+  ) => {
+    const before = requests.length
+    await page.keyboard.press('Enter')
+    await expect(error).toBeVisible()
+    await expect(error).toHaveAttribute('data-http-status', status)
+    await expect(error).toHaveAttribute('data-error-code', code)
+    await expect(error).toContainText(expectedText)
+    await expect(error).toContainText('Keeping the results already shown')
+    await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+      'keep/one.c',
+      'keep/two.c',
+    ])
+    await expect(page.locator('.path-prefix-end')).toHaveCount(0)
+    await expect(more).toHaveText('Retry load more')
+    await expect(more).toHaveAttribute('aria-disabled', 'false')
+    expect(
+      await page.evaluate(() =>
+        (document.activeElement as HTMLElement | null)?.classList.contains(
+          'path-prefix-more',
+        ),
+      ),
+    ).toBe(true)
+    await page.waitForTimeout(100)
+    expect(requests).toHaveLength(before + 1)
+    expect([...requests.at(-1)!.searchParams.keys()].sort()).toEqual([
+      'cursor',
+      'prefix',
+      'snapshot_id',
+    ])
+    expect(requests.at(-1)!.searchParams.get('cursor')).toBe('CURSOR_FAIL')
+    expect(requests.at(-1)!.searchParams.get('prefix')).toBe('keep/')
+    expect(requests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(new URL(page.url()).searchParams.has('cursor')).toBe(false)
+  }
+
+  failure = '500'
+  await attemptFailure(
+    '500',
+    'internal',
+    'Load more failed (500 internal)',
+  )
+  failure = '400'
+  await attemptFailure(
+    '400',
+    'invalid_cursor',
+    'Load more failed (400 invalid_cursor)',
+  )
+  failure = 'success'
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'keep/one.c',
+    'keep/two.c',
+    'keep/three.c',
+    'keep/four.c',
+  ])
+  await expect(more).toHaveCount(0)
+  await expect(page.locator('.path-prefix-end')).toBeVisible()
+  await expect(page.locator('.path-prefix-end')).toHaveText(
+    'No more matches.',
+  )
+  await expect(page.locator('.path-prefix-more-error')).toHaveCount(0)
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'path-prefix-end',
+      ),
+    ),
+  ).toBe(true)
+  expect(requests.map((request) => request.searchParams.get('cursor'))).toEqual(
+    [null, 'CURSOR_FAIL', 'CURSOR_FAIL', 'CURSOR_FAIL'],
+  )
+  expect(requests.every((request) => !request.searchParams.has('limit'))).toBe(
+    true,
+  )
+  expect(fallbackRequests).toEqual([])
+})
+
+test('path prefix delayed Load more responses are dropped after query, mode, file, and history changes', async ({
+  page,
+}) => {
+  let holdCursor: string | null = null
+  let releaseHold: () => void = () => {}
+  let heldPromise: Promise<void> = Promise.resolve()
+  let markHeld: (() => void) | null = null
+  const armHold = (cursor: string) => {
+    holdCursor = cursor
+    heldPromise = new Promise<void>((resolve) => {
+      releaseHold = resolve
+    })
+    const wait = new Promise<void>((resolve) => {
+      markHeld = resolve
+    })
+    return wait
+  }
+  await installMocks(page, { filePathPrefixCapability: true })
+  await page.route('**/api/v1/files/prefix**', async (route) => {
+    const url = new URL(route.request().url())
+    const prefix = url.searchParams.get('prefix') ?? ''
+    const snapshot = url.searchParams.get('snapshot_id') ?? SNAPSHOT
+    const cursor = url.searchParams.get('cursor')
+    if (cursor && cursor === holdCursor) {
+      holdCursor = null
+      const gate = heldPromise
+      const mark = markHeld
+      markHeld = null
+      mark?.()
+      await gate
+      await route.fulfill({
+        json: pathPrefixResponse(
+          snapshot,
+          prefix,
+          [`stale/${prefix}/late.c`],
+          null,
+        ),
+      })
+      return
+    }
+    await route.fulfill({
+      json: pathPrefixResponse(
+        snapshot,
+        prefix,
+        [`${prefix}/first.c`, `${prefix}/second.c`],
+        `CUR:${prefix}`,
+      ),
+    })
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+
+  // 1) New query invalidates the in-flight Load more response.
+  await input.fill('qA')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'qA/first.c',
+    'qA/second.c',
+  ])
+  let wait = armHold('CUR:qA')
+  await page.locator('.path-prefix-more').focus()
+  await page.keyboard.press('Enter')
+  await wait
+  await input.fill('qB')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'qB/first.c',
+    'qB/second.c',
+  ])
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'qB/first.c',
+    'qB/second.c',
+  ])
+  await expect(page.locator('.path-prefix-more')).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('q')).toBe('qB')
+
+  // 2) Mode change invalidates the in-flight Load more response.
+  wait = armHold('CUR:qB')
+  await page.locator('.path-prefix-more').focus()
+  await page.keyboard.press('Enter')
+  await wait
+  await page.selectOption('#search-mode', 'file')
+  await input.fill('kern')
+  await input.press('Enter')
+  await expect(page.locator('.file-hit')).toContainText('systemcalls.c')
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.file-hit')).toContainText('systemcalls.c')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  let url = new URL(page.url())
+  expect(url.searchParams.get('mode')).toBe('file')
+  expect(url.searchParams.get('q')).toBe('kern')
+
+  // 3) Opening a file invalidates the in-flight Load more response.
+  await input.fill('')
+  await page.selectOption('#search-mode', 'path-prefix')
+  await input.focus()
+  await input.fill('warm')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'warm/first.c',
+    'warm/second.c',
+  ])
+  wait = armHold('CUR:warm')
+  await page.locator('.path-prefix-more').focus()
+  await page.keyboard.press('Enter')
+  await wait
+  await page.locator('.tree-file', { hasText: 'README.md' }).click()
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(page.locator('#editor')).toBeVisible()
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#results')).toBeHidden()
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(2)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('README.md')
+
+  // 4) History navigation drops the old response and Back/Forward restore
+  // only the first page (the cursor is never persisted).
+  await page.goto(`./?q=histA&mode=path-prefix&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'histA/first.c',
+    'histA/second.c',
+  ])
+  await input.fill('histB')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'histB/first.c',
+    'histB/second.c',
+  ])
+  wait = armHold('CUR:histB')
+  await page.locator('.path-prefix-more').focus()
+  await page.keyboard.press('Enter')
+  await wait
+  await page.goBack()
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'histA/first.c',
+    'histA/second.c',
+  ])
+  expect(new URL(page.url()).searchParams.get('q')).toBe('histA')
+  releaseHold()
+  await page.waitForTimeout(120)
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'histA/first.c',
+    'histA/second.c',
+  ])
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(2)
+  await expect(page.locator('.path-prefix-more')).toBeVisible()
+  await page.goForward()
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'histB/first.c',
+    'histB/second.c',
+  ])
+  await expect(page.locator('.path-prefix-more')).toBeVisible()
+  url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('histB')
+  expect(url.searchParams.has('cursor')).toBe(false)
+})
+
+test('path prefix Load more keeps the first-page response pin and unavailable old pins do not fall back or auto-retry', async ({
+  page,
+}) => {
+  let backendSnapshot = SNAPSHOT
+  const prefixRequests: URL[] = []
+  const fallbackRequests: string[] = []
+  await installMocks(page, {
+    snapshotId: () => backendSnapshot,
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const cursor = url.searchParams.get('cursor')
+      if (snapshot !== backendSnapshot) {
+        return {
+          status: 409,
+          json: { error: 'snapshot mismatch', code: 'snapshot_mismatch' },
+        }
+      }
+      if (cursor === null) {
+        return {
+          json: pathPrefixResponse(
+            snapshot,
+            prefix,
+            ['pin/one.c'],
+            'CURSOR_PIN',
+          ),
+        }
+      }
+      if (cursor === 'CURSOR_PIN') {
+        return { json: pathPrefixResponse(snapshot, prefix, ['pin/two.c'], null) }
+      }
+      return {
+        status: 400,
+        json: { error: 'unexpected cursor', code: 'invalid_cursor' },
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/files/prefix') prefixRequests.push(url)
+    if (
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('pin/')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'pin/one.c',
+  ])
+  const more = page.locator('.path-prefix-more')
+  await expect(more).toBeVisible()
+
+  // The server moves to a new generation after the first page. The
+  // continuation must still carry the first-page response pin (not pin-B).
+  backendSnapshot = 'pin-B'
+  await more.focus()
+  await page.keyboard.press('Enter')
+  const error = page.locator('.path-prefix-more-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText(
+    `No fallback to the current snapshot was performed (requested pin ${SNAPSHOT})`,
+  )
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'pin/one.c',
+  ])
+  await expect(page.locator('.path-prefix-end')).toHaveCount(0)
+  await expect(more).toBeVisible()
+  await expect(more).toHaveText('Reload required')
+  await expect(more).toHaveAttribute('aria-disabled', 'true')
+  expect(
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.classList.contains(
+        'path-prefix-more',
+      ),
+    ),
+  ).toBe(true)
+  expect(prefixRequests).toHaveLength(2)
+  expect(prefixRequests[1].searchParams.get('cursor')).toBe('CURSOR_PIN')
+  expect(prefixRequests[1].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(prefixRequests[1].searchParams.get('prefix')).toBe('pin/')
+  expect(
+    prefixRequests.every(
+      (request) => request.searchParams.get('snapshot_id') !== 'pin-B',
+    ),
+  ).toBe(true)
+  expect(fallbackRequests).toEqual([])
+  await page.waitForTimeout(150)
+  // Once a 409 marks the pinned generation unavailable, further activation
+  // makes zero requests and never falls back to pin-B/CURRENT.
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(150)
+  expect(prefixRequests).toHaveLength(2)
+  expect(fallbackRequests).toEqual([])
+
+  // Opening an old pinned URL on the new generation shows unavailable,
+  // renders no Load more control, and makes zero prefix requests.
+  await page.goto(
+    `./?q=pin/&mode=path-prefix&snapshot_id=${SNAPSHOT}`,
+  )
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    `Pinned snapshot ${SNAPSHOT} is unavailable`,
+  )
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-end')).toHaveCount(0)
+  await page.waitForTimeout(100)
+  expect(prefixRequests).toHaveLength(2)
+  expect(fallbackRequests).toEqual([])
+})
+
 for (const pinnedMode of [
   {
     mode: 'basename',

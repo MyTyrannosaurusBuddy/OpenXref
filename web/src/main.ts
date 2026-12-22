@@ -80,7 +80,8 @@ interface FileBasenamePrefixResponse {
   files: FileHit[]
   truncated: boolean
 }
-/** One #74 raw full-path-prefix response; only the first page is shown. */
+/** One #74 raw full-path-prefix response; #99 keeps cursors in memory for
+ * explicit manual Load more without URL/history persistence. */
 interface FilePathPrefixResponse {
   snapshot_id: string
   prefix: string
@@ -521,6 +522,7 @@ async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
 let snapshotErrorShown = false
 let normalStatsText = ''
 function showPinnedSnapshotUnavailable(pinned: string, current: string) {
+  invalidatePathPrefixSearch()
   viewPinnedSnapshotId = pinned
   viewPinnedSnapshotUnavailable = true
   statsEl.textContent = `Pinned snapshot unavailable · server currently serves ${current}`
@@ -1518,6 +1520,7 @@ async function runSearch(
   }
   const requestPin = snapshotId
   const requestId = ++searchRequestSeq
+  invalidatePathPrefixSearch()
   restoreNormalStats()
   searchMode = mode
   searchModeEl.value = mode
@@ -2032,18 +2035,23 @@ function searchPageCursor(
 }
 
 function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
-  if (
-    page.kind === 'basename' ||
-    page.kind === 'basename-prefix' ||
-    page.kind === 'path-prefix'
-  ) {
+  if (page.kind === 'path-prefix') {
+    // Manual Path prefix continuation is handled by loadMorePathPrefix, which
+    // appends without clearing existing rows; renderSearchPage only renders
+    // the fresh first-page response.
+    if (append) return
+    resultFocusIndex = 0
+    resultsEl.replaceChildren()
+    renderPathPrefixResults(page.res)
+    return
+  }
+  if (page.kind === 'basename' || page.kind === 'basename-prefix') {
     if (!append) {
       resultFocusIndex = 0
       resultsEl.replaceChildren()
     }
     if (page.kind === 'basename') renderBasenameResults(page.res)
-    else if (page.kind === 'basename-prefix') renderBasenamePrefixResults(page.res)
-    else renderPathPrefixResults(page.res)
+    else renderBasenamePrefixResults(page.res)
     return
   }
   const cursor = searchPageCursor(page)
@@ -2351,17 +2359,62 @@ function renderBasenamePrefixResults(res: FileBasenamePrefixResponse) {
   }
 }
 
-function renderPathPrefixResults(res: FilePathPrefixResponse) {
-  searchShown = res.files.length
-  const firstPageOnly =
-    typeof res.next_cursor === 'string' && res.next_cursor.length > 0
-  searchMeta(
-    `Path prefix · ${res.files.length} files` +
-      `${firstPageOnly ? ' · first page only' : ''} · ${res.snapshot_id}`,
-    false,
+interface PathPrefixSearchState {
+  prefix: string
+  /** Pin captured from the first-page response; every continuation uses it. */
+  requestPin: string
+  epoch: number
+  searchSeq: number
+  session: number
+  nextCursor: string | null
+  consumedCursors: Set<string>
+  loading: boolean
+  /** A 409 snapshot mismatch means this pin can no longer continue; keep the
+   * rows/button focus but make zero further requests on the old pin. */
+  pinUnavailable: boolean
+  loadedFiles: number
+  tailEl: HTMLDivElement
+  moreButton: HTMLButtonElement | null
+  endEl: HTMLDivElement | null
+  errorEl: HTMLDivElement | null
+}
+
+let pathPrefixState: PathPrefixSearchState | null = null
+let pathPrefixSessionSeq = 0
+let pathPrefixRequestSeq = 0
+
+/** Invalidate the in-memory Path prefix continuation/request. Cursors never
+ * enter URL/history; a new view intent starts a fresh session and late
+ * Load more responses cannot append to the new view. */
+function invalidatePathPrefixSearch() {
+  pathPrefixSessionSeq += 1
+  pathPrefixRequestSeq += 1
+  if (pathPrefixState) pathPrefixState.loading = false
+  pathPrefixState = null
+}
+
+function pathPrefixMeta(state: PathPrefixSearchState): string {
+  return (
+    `Path prefix · ${state.loadedFiles} files` +
+    `${state.nextCursor !== null ? ' · more available' : ' · no more matches'}` +
+    ` · ${state.requestPin}`
   )
-  for (const file of res.files) {
+}
+
+function updatePathPrefixMeta(state: PathPrefixSearchState) {
+  searchShown = state.loadedFiles
+  // append=true reuses the existing meta element when present and creates it
+  // on the first page; append=false would insert a second .meta element.
+  searchMeta(pathPrefixMeta(state), true)
+}
+
+function appendPathPrefixRows(
+  state: PathPrefixSearchState,
+  files: FileHit[],
+) {
+  for (const file of files) {
     const row = el('button', 'hit file-hit path-prefix-hit')
+    row.type = 'button'
     row.append(
       el('span', 'ln', file.lang ?? 'file'),
       el('span', 'tx', file.path),
@@ -2371,28 +2424,273 @@ function renderPathPrefixResults(res: FilePathPrefixResponse) {
         focusOnCommitted: intent,
         // Open with the pin from this exact path-prefix response, never a
         // fallback to CURRENT or another loaded snapshot.
-        snapshot: res.snapshot_id,
+        snapshot: state.requestPin,
       }),
     )
-    resultsEl.appendChild(row)
+    resultsEl.insertBefore(row, state.tailEl)
+    state.loadedFiles += 1
   }
-  if (firstPageOnly) {
-    const notice = el(
-      'div',
-      'path-prefix-first-page',
-      'First page only: more matching paths exist. This mode shows only the server first page; there is no Load more, pagination request, or displayed cursor value.',
-    )
-    notice.setAttribute('role', 'status')
-    resultsEl.appendChild(notice)
+  searchShown = state.loadedFiles
+}
+
+function clearPathPrefixMoreError(state: PathPrefixSearchState) {
+  if (state.errorEl) {
+    state.errorEl.remove()
+    state.errorEl = null
   }
+}
+
+function showPathPrefixMoreError(
+  state: PathPrefixSearchState,
+  text: string,
+  details?: { status: number; code: string },
+) {
+  let box = state.errorEl
+  if (!box) {
+    box = el('div', 'path-prefix-more-error error')
+    box.setAttribute('role', 'alert')
+    state.errorEl = box
+    state.tailEl.appendChild(box)
+  }
+  box.textContent = text
+  if (details) {
+    box.dataset.httpStatus = String(details.status)
+    box.dataset.errorCode = details.code
+  } else {
+    delete box.dataset.httpStatus
+    delete box.dataset.errorCode
+  }
+}
+
+function pathPrefixCursorErrorMessage(
+  reason: CursorPageFailureReason,
+): string {
+  switch (reason) {
+    case 'loop':
+      return 'Load more failed: the returned cursor repeated or did not advance; keeping the results already shown. This is not treated as the last page.'
+    case 'missing_cursor':
+      return 'Load more failed: pagination is incomplete (more files were reported without a next cursor); keeping the results already shown. This is not treated as the last page.'
+    case 'complete_with_next':
+      return 'Load more failed: pagination is inconsistent (a complete page still returned a cursor); keeping the results already shown. This is not treated as the last page.'
+    case 'offset_regression':
+      return 'Load more failed: pagination did not advance; keeping the results already shown. This is not treated as the last page.'
+  }
+}
+
+function showPathPrefixMoreErrorFromError(
+  state: PathPrefixSearchState,
+  error: unknown,
+) {
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const message = error instanceof Error ? error.message : String(error)
+  let text: string
+  if (status === 409) {
+    text =
+      `Load more failed (409 ${code}): ${message}. ` +
+      `No fallback to the current snapshot was performed (requested pin ${state.requestPin}). ` +
+      'Keeping the results already shown.'
+  } else if (status === 400) {
+    text =
+      `Load more failed (400 ${code}): ${message}. ` +
+      'Keeping the results already shown; retry manually or submit a new search.'
+  } else {
+    text = `Load more failed (${status || 'network'} ${code}): ${message}. Keeping the results already shown.`
+  }
+  showPathPrefixMoreError(state, text, { status, code })
+}
+
+function setPathPrefixMoreIdle(state: PathPrefixSearchState) {
+  const button = state.moreButton
+  if (!button) return
+  button.setAttribute('aria-disabled', 'false')
+  button.setAttribute('aria-busy', 'false')
+  button.textContent = state.errorEl ? 'Retry load more' : 'Load more'
+}
+
+function showPathPrefixTerminal(
+  state: PathPrefixSearchState,
+  handOffFocus: boolean,
+) {
+  const button = state.moreButton
+  const buttonHadFocus = button !== null && document.activeElement === button
+  if (!state.endEl) {
+    const end = el('div', 'path-prefix-end', 'No more matches.')
+    end.setAttribute('role', 'status')
+    end.tabIndex = -1
+    state.endEl = end
+    state.tailEl.appendChild(end)
+  }
+  if (handOffFocus && buttonHadFocus) {
+    state.endEl.focus({ preventScroll: true })
+  }
+  if (button) {
+    button.remove()
+    state.moreButton = null
+  }
+}
+
+function renderPathPrefixTail(
+  state: PathPrefixSearchState,
+  handOffFocus: boolean,
+) {
+  if (state.nextCursor !== null) {
+    if (!state.moreButton) {
+      const button = el('button', 'file-link path-prefix-more', 'Load more')
+      button.type = 'button'
+      button.setAttribute('aria-label', 'Load more path prefix results')
+      button.setAttribute('aria-disabled', 'false')
+      button.setAttribute('aria-busy', 'false')
+      button.onclick = () => void loadMorePathPrefix()
+      state.moreButton = button
+      state.tailEl.appendChild(button)
+    }
+    if (state.endEl) {
+      state.endEl.remove()
+      state.endEl = null
+    }
+    return
+  }
+  showPathPrefixTerminal(state, handOffFocus)
+}
+
+function renderPathPrefixResults(res: FilePathPrefixResponse) {
+  const state: PathPrefixSearchState = {
+    prefix: searchQuery,
+    requestPin: res.snapshot_id,
+    epoch: viewEpoch,
+    searchSeq: searchRequestSeq,
+    session: ++pathPrefixSessionSeq,
+    nextCursor: parseNextCursor(res.next_cursor),
+    consumedCursors: new Set(),
+    loading: false,
+    pinUnavailable: false,
+    loadedFiles: 0,
+    tailEl: el('div', 'path-prefix-tail'),
+    moreButton: null,
+    endEl: null,
+    errorEl: null,
+  }
+  pathPrefixState = state
+  resultsEl.appendChild(state.tailEl)
+  appendPathPrefixRows(state, res.files)
+  updatePathPrefixMeta(state)
   if (res.files.length === 0) {
-    resultsEl.appendChild(
-      el(
-        'div',
-        'loading path-prefix-empty',
-        'No files with this path prefix.',
-      ),
+    const empty = el(
+      'div',
+      'loading path-prefix-empty',
+      'No files with this path prefix.',
     )
+    resultsEl.insertBefore(empty, state.tailEl)
+  }
+  renderPathPrefixTail(state, false)
+}
+
+function isCurrentPathPrefixState(
+  state: PathPrefixSearchState,
+  requestSeq: number,
+): boolean {
+  return (
+    pathPrefixState === state &&
+    state.session === pathPrefixSessionSeq &&
+    state.epoch === viewEpoch &&
+    state.searchSeq === searchRequestSeq &&
+    requestSeq === pathPrefixRequestSeq &&
+    searchMode === 'path-prefix' &&
+    searchQuery === state.prefix &&
+    snapshotId === state.requestPin &&
+    viewPinnedSnapshotMatchesLoaded()
+  )
+}
+
+async function loadMorePathPrefix() {
+  const state = pathPrefixState
+  if (!state || state.loading || state.pinUnavailable) return
+  if (!state.nextCursor || state.consumedCursors.has(state.nextCursor)) return
+  if (
+    state.epoch !== viewEpoch ||
+    state.searchSeq !== searchRequestSeq ||
+    state.session !== pathPrefixSessionSeq ||
+    searchMode !== 'path-prefix' ||
+    searchQuery !== state.prefix ||
+    snapshotId !== state.requestPin ||
+    !viewPinnedSnapshotMatchesLoaded()
+  ) {
+    return
+  }
+  const cursor = state.nextCursor
+  const prefix = state.prefix
+  const pin = state.requestPin
+  const requestSeq = ++pathPrefixRequestSeq
+  state.loading = true
+  clearPathPrefixMoreError(state)
+  const button = state.moreButton
+  if (button) {
+    // Keep the button focusable; loading + aria-disabled reject duplicates
+    // without dropping keyboard focus to <body>.
+    button.setAttribute('aria-disabled', 'true')
+    button.setAttribute('aria-busy', 'true')
+    button.textContent = 'Loading…'
+  }
+  try {
+    // Continuation keeps only #74's snapshot_id + original literal prefix +
+    // the fixed in-memory cursor, with the server default page size.
+    const res = await api<FilePathPrefixResponse>(
+      `/api/v1/files/prefix?snapshot_id=${qs(pin)}&prefix=${qs(prefix)}&cursor=${qs(cursor)}`,
+      { expectedSnapshot: pin },
+    )
+    if (!isCurrentPathPrefixState(state, requestSeq)) return
+    const validation = validateCursorPage(
+      { consumed: state.consumedCursors, cursorMode: true, offset: 0 },
+      {
+        complete: res.complete === true,
+        next_cursor: res.next_cursor,
+        next_offset: null,
+      },
+      { cursorOnly: true, requestedCursor: cursor },
+    )
+    if (!validation.ok) {
+      state.loading = false
+      showPathPrefixMoreError(
+        state,
+        pathPrefixCursorErrorMessage(validation.reason),
+      )
+      setPathPrefixMoreIdle(state)
+      return
+    }
+    state.loading = false
+    state.consumedCursors.add(cursor)
+    state.nextCursor = validation.nextCursor
+    appendPathPrefixRows(state, res.files)
+    updatePathPrefixMeta(state)
+    if (state.nextCursor !== null) {
+      setPathPrefixMoreIdle(state)
+    } else {
+      renderPathPrefixTail(state, true)
+    }
+  } catch (e) {
+    if (!isCurrentPathPrefixState(state, requestSeq)) return
+    state.loading = false
+    showPathPrefixMoreErrorFromError(state, e)
+    setPathPrefixMoreIdle(state)
+    if (isSnapshotError(e)) {
+      state.pinUnavailable = true
+      if (state.moreButton) {
+        state.moreButton.setAttribute('aria-disabled', 'true')
+        state.moreButton.textContent = 'Reload required'
+      }
+      showSnapshotError(e)
+    }
   }
 }
 
@@ -2434,6 +2732,7 @@ async function showDirectory(path: string, record = true) {
   restoreNormalStats()
   const epoch = ++viewEpoch
   ++detailEpoch
+  invalidatePathPrefixSearch()
   currentPath = null
   currentEndLine = 0
   clearXref()
@@ -3094,6 +3393,7 @@ async function openFile(
   restoreNormalStats()
   const epoch = ++viewEpoch
   const detail = ++detailEpoch
+  invalidatePathPrefixSearch()
   // Old content may still be on screen until the new file arrives; it must
   // not accept clicks that would use the new request's coordinates.
   currentPath = null
@@ -5800,6 +6100,7 @@ async function applyUrlState(
   invalidateBasenamePrefixSuggestions()
   ++viewEpoch
   ++detailEpoch
+  invalidatePathPrefixSearch()
   const mode = normalizeSearchMode(state.mode)
   const q = searchQueryForMode(state.q ?? '', mode)
   searchInput.value = q
@@ -5973,6 +6274,7 @@ resultsEl.addEventListener('keydown', (event) => {
 
 searchModeEl.addEventListener('change', () => {
   invalidateBasenamePrefixSuggestions()
+  invalidatePathPrefixSearch()
   const mode = normalizeSearchMode(searchModeEl.value)
   const q = searchQueryForMode(searchInput.value, mode)
   if (!q) return

@@ -177,10 +177,12 @@ async function prefixHttp(
   serverUrl: string,
   snapshot: string,
   prefix: string,
+  cursor?: string,
 ): Promise<{ status: number; body: PathPrefixResponse }> {
-  const response = await fetch(
-    `${serverUrl}/api/v1/files/prefix?snapshot_id=${encodeURIComponent(snapshot)}&prefix=${encodeURIComponent(prefix)}`,
-  )
+  const query =
+    `snapshot_id=${encodeURIComponent(snapshot)}&prefix=${encodeURIComponent(prefix)}` +
+    (cursor !== undefined ? `&cursor=${encodeURIComponent(cursor)}` : '')
+  const response = await fetch(`${serverUrl}/api/v1/files/prefix?${query}`)
   return {
     status: response.status,
     body: (await response.json()) as PathPrefixResponse,
@@ -217,15 +219,16 @@ async function expectPathPrefixRowsMatchBaseline(
     await expect(page.locator('.path-prefix-error')).toHaveCount(0)
   }
   if (baseline.next_cursor !== null) {
-    await expect(page.locator('.path-prefix-first-page')).toBeVisible()
-    await expect(page.locator('.path-prefix-first-page')).toContainText(
-      'First page only',
-    )
+    await expect(page.locator('.path-prefix-more')).toBeVisible()
+    await expect(page.locator('.path-prefix-more')).toContainText('Load more')
+    await expect(page.locator('.path-prefix-end')).toHaveCount(0)
     const text = await page.locator('#results').innerText()
     expect(text).not.toContain(baseline.next_cursor)
   } else {
-    await expect(page.locator('.path-prefix-first-page')).toHaveCount(0)
+    await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+    await expect(page.locator('.path-prefix-end')).toBeVisible()
   }
+  await expect(page.locator('.path-prefix-first-page')).toHaveCount(0)
   await expect(page.locator('.search-more')).toHaveCount(0)
 }
 
@@ -271,6 +274,31 @@ test.describe.serial('real-server full path prefix search', () => {
     }
     for (let i = 0; i < 21; i += 1) {
       write(repo, `many/k21/${String(i).padStart(2, '0')}.c`, `int k21_${i};\n`)
+    }
+    // 45 matching paths = 3 default-size pages (20 + 20 + 5), with duplicate
+    // basenames across directories plus literal Chinese/space/%_ segments.
+    for (const dir of ['a', 'b']) {
+      for (let i = 0; i < 15; i += 1) {
+        write(
+          repo,
+          `paged/${dir}/file${String(i).padStart(2, '0')}.c`,
+          `int paged_${dir}_${i};\n`,
+        )
+      }
+    }
+    for (let i = 0; i < 10; i += 1) {
+      write(
+        repo,
+        `paged/zh/中文 空格+%_${String(i).padStart(2, '0')}.c`,
+        `int paged_zh_${i};\n`,
+      )
+    }
+    for (let i = 0; i < 5; i += 1) {
+      write(
+        repo,
+        `paged/zh/100%_raw_${String(i).padStart(2, '0')}.c`,
+        `int paged_raw_${i};\n`,
+      )
     }
     commitAll(repo, 'generation A')
     runChecked(binary, ['index', repo, '-o', index])
@@ -365,13 +393,15 @@ test.describe.serial('real-server full path prefix search', () => {
     expect(k21.files).toHaveLength(20)
     expect(k21.next_cursor).not.toBeNull()
     await expect(page.locator('.path-prefix-hit')).toHaveCount(20)
-    await expect(page.locator('.path-prefix-first-page')).toBeVisible()
+    await expect(page.locator('.path-prefix-more')).toBeVisible()
+    await expect(page.locator('.path-prefix-end')).toHaveCount(0)
     const k21Text = await page.locator('#results').innerText()
     expect(k21Text).not.toContain(k21.next_cursor!)
     expect(k21Text).not.toContain('metadata_rows_read')
     await page.waitForTimeout(250)
     expect(req.prefix).toHaveLength(4)
-    expect(await page.locator('#results button').count()).toBe(20)
+    expect(await page.locator('.path-prefix-hit').count()).toBe(20)
+    await expect(page.locator('.path-prefix-more')).toBeVisible()
     await expect(page.locator('.search-more')).toHaveCount(0)
 
     const empty = await verifyPrefix('no/such/path')
@@ -460,6 +490,8 @@ test.describe.serial('real-server full path prefix search', () => {
       'No fallback to the current snapshot',
     )
     await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+    await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+    await expect(page.locator('.path-prefix-end')).toHaveCount(0)
     await page.waitForTimeout(300)
     expect(req.prefix).toHaveLength(beforeUnavailable.prefix)
     expect(req.legacyFiles).toHaveLength(beforeUnavailable.legacyFiles)
@@ -481,5 +513,435 @@ test.describe.serial('real-server full path prefix search', () => {
     expect(req.files.at(-1)!.searchParams.get('snapshot_id')).toBe(genB)
     expect(new URL(page.url()).searchParams.get('path')).toBe('src/alpha.c')
     expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(genB)
+  })
+
+  test('path prefix manual Load more matches #74 baseline across three pages with captured prefix, repeated clicks and terminal focus', async ({
+    page,
+  }) => {
+    expect(serverA).toBeDefined()
+    const req = recordPrefixRequests(page)
+    const baseline1 = await prefixHttp(serverA!.url, genA, 'paged/')
+    expect(baseline1.status).toBe(200)
+    expect(baseline1.body.files).toHaveLength(20)
+    expect(baseline1.body.next_cursor).not.toBeNull()
+    const baseline2 = await prefixHttp(
+      serverA!.url,
+      genA,
+      'paged/',
+      baseline1.body.next_cursor!,
+    )
+    expect(baseline2.status).toBe(200)
+    expect(baseline2.body.files).toHaveLength(20)
+    expect(baseline2.body.next_cursor).not.toBeNull()
+    const baseline3 = await prefixHttp(
+      serverA!.url,
+      genA,
+      'paged/',
+      baseline2.body.next_cursor!,
+    )
+    expect(baseline3.status).toBe(200)
+    expect(baseline3.body.files).toHaveLength(5)
+    expect(baseline3.body.next_cursor).toBeNull()
+    const allBaseline = [
+      ...baseline1.body.files,
+      ...baseline2.body.files,
+      ...baseline3.body.files,
+    ].map((file) => file.path)
+    expect(allBaseline).toHaveLength(45)
+    expect(new Set(allBaseline).size).toBe(45)
+    // Duplicate basenames across directories and literal Unicode/space/%_
+    // names are part of the real sorted #74 result stream.
+    expect(
+      allBaseline.filter((path) => path.endsWith('/file00.c')).sort(),
+    ).toEqual(['paged/a/file00.c', 'paged/b/file00.c'])
+    expect(allBaseline.some((path) => path.includes('中文 空格+%_'))).toBe(true)
+    expect(allBaseline.some((path) => path.includes('100%_raw_'))).toBe(true)
+
+    await page.goto(`${serverA!.url}/`)
+    await expect(page.locator('#stats')).toContainText('files')
+    await page.selectOption('#search-mode', 'path-prefix')
+    const input = page.locator('#search')
+    await input.focus()
+    await submitPathPrefix(page, 'paged/')
+    await expect.poll(() => req.prefix.length).toBe(1)
+    await expectPathPrefixRowsMatchBaseline(page, baseline1.body)
+    await expect(page.locator('.meta')).toContainText('Path prefix · 20 files')
+    await expect(page.locator('.meta')).toContainText('more available')
+    await page.waitForTimeout(250)
+    expect(req.prefix).toHaveLength(1)
+    expect([...req.prefix[0].searchParams.keys()].sort()).toEqual([
+      'prefix',
+      'snapshot_id',
+    ])
+    expect(req.prefix[0].searchParams.get('prefix')).toBe('paged/')
+    expect(req.prefix[0].searchParams.get('snapshot_id')).toBe(genA)
+    expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain(
+      baseline1.body.next_cursor!,
+    )
+
+    // Draft input changes do not replace the prefix captured by the first page.
+    await input.fill('src/')
+    const more = page.locator('.path-prefix-more')
+    await more.focus()
+    await page.keyboard.press('Enter')
+    await expect.poll(() => req.prefix.length).toBe(2)
+    await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+      allBaseline.slice(0, 40),
+    )
+    expect([...req.prefix[1].searchParams.keys()].sort()).toEqual([
+      'cursor',
+      'prefix',
+      'snapshot_id',
+    ])
+    expect(req.prefix[1].searchParams.get('cursor')).toBe(
+      baseline1.body.next_cursor,
+    )
+    expect(req.prefix[1].searchParams.get('prefix')).toBe('paged/')
+    expect(req.prefix[1].searchParams.get('snapshot_id')).toBe(genA)
+    expect(req.prefix[1].searchParams.has('limit')).toBe(false)
+    await expect(page.locator('.meta')).toContainText('Path prefix · 40 files')
+    await expect(page.locator('.meta')).toContainText('more available')
+    expect(
+      await page.evaluate(() =>
+        (document.activeElement as HTMLElement | null)?.classList.contains(
+          'path-prefix-more',
+        ),
+      ),
+    ).toBe(true)
+    expect(await input.inputValue()).toBe('src/')
+    let searchUrl = new URL(page.url())
+    expect(searchUrl.searchParams.get('q')).toBe('paged/')
+    expect(searchUrl.searchParams.has('cursor')).toBe(false)
+    expect(searchUrl.searchParams.has('limit')).toBe(false)
+
+    // Hold the third continuation request at the browser boundary, then send
+    // repeated activation for the same in-flight page.
+    let held = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let markHeld!: () => void
+    const heldStarted = new Promise<void>((resolve) => {
+      markHeld = resolve
+    })
+    await page.route('**/api/v1/files/prefix**', async (route) => {
+      const requestUrl = new URL(route.request().url())
+      if (!requestUrl.searchParams.has('cursor')) {
+        await route.continue()
+        return
+      }
+      if (!held) {
+        held = true
+        markHeld()
+        await gate
+      }
+      await route.continue()
+    })
+    await page.keyboard.press('Enter')
+    await heldStarted
+    await expect(more).toHaveAttribute('aria-disabled', 'true')
+    await expect(more).toHaveText('Loading…')
+    expect(
+      await page.evaluate(() =>
+        (document.activeElement as HTMLElement | null)?.classList.contains(
+          'path-prefix-more',
+        ),
+      ),
+    ).toBe(true)
+    await page.keyboard.press('Enter')
+    await page.evaluate(() =>
+      (
+        document.querySelector('.path-prefix-more') as HTMLButtonElement | null
+      )?.click(),
+    )
+    await page.waitForTimeout(150)
+    expect(req.prefix).toHaveLength(3)
+    release()
+    await expect.poll(() => req.prefix.length).toBe(3)
+    await expect(page.locator('.path-prefix-hit .tx')).toHaveText(allBaseline)
+    await page.unroute('**/api/v1/files/prefix**')
+    expect([...req.prefix[2].searchParams.keys()].sort()).toEqual([
+      'cursor',
+      'prefix',
+      'snapshot_id',
+    ])
+    expect(req.prefix[2].searchParams.get('cursor')).toBe(
+      baseline2.body.next_cursor,
+    )
+    expect(req.prefix[2].searchParams.get('prefix')).toBe('paged/')
+    expect(req.prefix[2].searchParams.get('snapshot_id')).toBe(genA)
+    expect(req.prefix[2].searchParams.has('limit')).toBe(false)
+    await expect(more).toHaveCount(0)
+    await expect(page.locator('.path-prefix-end')).toBeVisible()
+    await expect(page.locator('.path-prefix-end')).toHaveText(
+      'No more matches.',
+    )
+    await expect(page.locator('.meta')).toContainText('Path prefix · 45 files')
+    await expect(page.locator('.meta')).toContainText('no more matches')
+    expect(
+      await page.evaluate(() => {
+        const active = document.activeElement as HTMLElement | null
+        return {
+          isBody: active === document.body,
+          className: active?.className ?? '',
+        }
+      }),
+    ).toEqual({ isBody: false, className: 'path-prefix-end' })
+    const finalText = await page.locator('#results').innerText()
+    expect(finalText).not.toContain(baseline1.body.next_cursor!)
+    expect(finalText).not.toContain(baseline2.body.next_cursor!)
+    expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain(
+      baseline1.body.next_cursor!,
+    )
+    searchUrl = new URL(page.url())
+    expect(searchUrl.searchParams.get('q')).toBe('paged/')
+    expect(searchUrl.searchParams.has('cursor')).toBe(false)
+    for (const sent of req.prefix.slice(0, 3)) {
+      expect(sent.searchParams.has('limit')).toBe(false)
+      expect(sent.searchParams.has('after')).toBe(false)
+    }
+  })
+
+  test('delayed path-prefix Load more responses are dropped after query, mode, file and history changes on real HTTP', async ({
+    page,
+  }) => {
+    expect(serverA).toBeDefined()
+    const pagedPage1 = await prefixHttp(serverA!.url, genA, 'paged/')
+    const pagedPaths1 = pagedPage1.body.files.map((file) => file.path)
+    expect(pagedPaths1).toHaveLength(20)
+    const k21Page1 = await prefixHttp(serverA!.url, genA, 'many/k21/')
+    const k21Paths1 = k21Page1.body.files.map((file) => file.path)
+    expect(k21Paths1).toHaveLength(20)
+
+    let holdNext = false
+    let holdGate: Promise<void> = Promise.resolve()
+    let releaseHold: () => void = () => {}
+    let heldWait: Promise<void> = Promise.resolve()
+    let markHeld: (() => void) | null = null
+    const armHold = () => {
+      holdNext = true
+      holdGate = new Promise<void>((resolve) => {
+        releaseHold = resolve
+      })
+      heldWait = new Promise<void>((resolve) => {
+        markHeld = resolve
+      })
+      return heldWait
+    }
+    await page.route('**/api/v1/files/prefix**', async (route) => {
+      const requestUrl = new URL(route.request().url())
+      if (!requestUrl.searchParams.has('cursor') || !holdNext) {
+        await route.continue()
+        return
+      }
+      holdNext = false
+      const gate = holdGate
+      const mark = markHeld
+      markHeld = null
+      mark?.()
+      await gate
+      await route.continue()
+    })
+
+    const rows = page.locator('.path-prefix-hit .tx')
+    const more = page.locator('.path-prefix-more')
+    await page.goto(`${serverA!.url}/`)
+    await expect(page.locator('#stats')).toContainText('files')
+    await page.selectOption('#search-mode', 'path-prefix')
+    const input = page.locator('#search')
+    await input.focus()
+
+    // 1) New query drops the in-flight continuation.
+    await submitPathPrefix(page, 'paged/')
+    await expect(rows).toHaveText(pagedPaths1)
+    let wait = armHold()
+    await more.focus()
+    await page.keyboard.press('Enter')
+    await wait
+    await submitPathPrefix(page, 'many/k21/')
+    await expect(rows).toHaveText(k21Paths1)
+    releaseHold()
+    await page.waitForTimeout(300)
+    await expect(rows).toHaveText(k21Paths1)
+    await expect(more).toBeVisible()
+    expect(new URL(page.url()).searchParams.get('q')).toBe('many/k21/')
+
+    // 2) Mode change drops the in-flight continuation.
+    wait = armHold()
+    await more.focus()
+    await page.keyboard.press('Enter')
+    await wait
+    await page.selectOption('#search-mode', 'file')
+    await input.fill('src/al')
+    await input.press('Enter')
+    await expect
+      .poll(async () => page.locator('.file-hit .tx').allTextContents())
+      .toContain('vendor/src/alpha.c')
+    releaseHold()
+    await page.waitForTimeout(300)
+    await expect(page.locator('.file-hit .tx').filter({
+      hasText: 'vendor/src/alpha.c',
+    })).toBeVisible()
+    await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+    let url = new URL(page.url())
+    expect(url.searchParams.get('mode')).toBe('file')
+    expect(url.searchParams.get('q')).toBe('src/al')
+
+    // 3) Opening a file drops the in-flight continuation.
+    await input.fill('')
+    await page.selectOption('#search-mode', 'path-prefix')
+    await submitPathPrefix(page, 'paged/')
+    await expect(rows).toHaveText(pagedPaths1)
+    wait = armHold()
+    await more.focus()
+    await page.keyboard.press('Enter')
+    await wait
+    await page.locator('.path-prefix-hit').first().click()
+    await expect(page.locator('#filebar')).toContainText(pagedPaths1[0])
+    releaseHold()
+    await page.waitForTimeout(300)
+    await expect(page.locator('#filebar')).toContainText(pagedPaths1[0])
+    await expect(page.locator('#editor')).toBeVisible()
+    await expect(page.locator('#results')).toBeHidden()
+    await expect(page.locator('.path-prefix-hit')).toHaveCount(20)
+    expect(new URL(page.url()).searchParams.get('path')).toBe(pagedPaths1[0])
+
+    // 4) Back/Forward restore only the first page and drop the old response.
+    await page.goto(
+      `${serverA!.url}/?q=${encodeURIComponent('paged/')}&mode=path-prefix&snapshot_id=${genA}`,
+    )
+    await expect(rows).toHaveText(pagedPaths1)
+    await submitPathPrefix(page, 'many/k21/')
+    await expect(rows).toHaveText(k21Paths1)
+    wait = armHold()
+    await more.focus()
+    await page.keyboard.press('Enter')
+    await wait
+    await page.goBack()
+    await expect(rows).toHaveText(pagedPaths1)
+    expect(new URL(page.url()).searchParams.get('q')).toBe('paged/')
+    releaseHold()
+    await page.waitForTimeout(300)
+    await expect(rows).toHaveText(pagedPaths1)
+    await expect(page.locator('.path-prefix-hit')).toHaveCount(20)
+    await expect(more).toBeVisible()
+    await page.goForward()
+    await expect(rows).toHaveText(k21Paths1)
+    await expect(more).toBeVisible()
+    url = new URL(page.url())
+    expect(url.searchParams.get('q')).toBe('many/k21/')
+    expect(url.searchParams.has('cursor')).toBe(false)
+  })
+
+  test('old-generation Load more failure keeps loaded rows and focus without fallback or automatic restart', async ({
+    page,
+  }) => {
+    expect(serverA).toBeDefined()
+    expect(serverB).toBeDefined()
+    const req = recordPrefixRequests(page)
+    const baseline1 = await prefixHttp(serverA!.url, genA, 'paged/')
+    const baseline2 = await prefixHttp(
+      serverA!.url,
+      genA,
+      'paged/',
+      baseline1.body.next_cursor!,
+    )
+    const firstForty = [
+      ...baseline1.body.files,
+      ...baseline2.body.files,
+    ].map((file) => file.path)
+    expect(firstForty).toHaveLength(40)
+    expect(baseline2.body.next_cursor).not.toBeNull()
+
+    await page.goto(`${serverA!.url}/`)
+    await expect(page.locator('#stats')).toContainText('files')
+    await page.selectOption('#search-mode', 'path-prefix')
+    await submitPathPrefix(page, 'paged/')
+    await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+      baseline1.body.files.map((file) => file.path),
+    )
+    const more = page.locator('.path-prefix-more')
+    await more.focus()
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.path-prefix-hit .tx')).toHaveText(firstForty)
+    await expect(more).toHaveText('Load more')
+    expect(req.prefix).toHaveLength(2)
+
+    // Forward the next continuation to the real generation-B server so it
+    // answers 409 snapshot_mismatch for the genA response pin/cursor.
+    const forwarded: URL[] = []
+    await page.route('**/api/v1/files/prefix**', async (route) => {
+      const requestUrl = new URL(route.request().url())
+      if (!requestUrl.searchParams.has('cursor')) {
+        await route.continue()
+        return
+      }
+      const target = `${serverB!.url}${requestUrl.pathname}${requestUrl.search}`
+      forwarded.push(new URL(target))
+      const response = await fetch(target)
+      const body = await response.text()
+      await route.fulfill({
+        status: response.status,
+        headers: {
+          'content-type':
+            response.headers.get('content-type') ?? 'application/json',
+        },
+        body,
+      })
+    })
+    await page.keyboard.press('Enter')
+    const error = page.locator('.path-prefix-more-error')
+    await expect(error).toBeVisible()
+    await expect(error).toHaveAttribute('data-http-status', '409')
+    await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+    await expect(error).toContainText('Load more failed (409 snapshot_mismatch)')
+    await expect(error).toContainText(
+      `No fallback to the current snapshot was performed (requested pin ${genA})`,
+    )
+    await expect(error).toContainText('Keeping the results already shown')
+    await expect(page.locator('.path-prefix-hit .tx')).toHaveText(firstForty)
+    await expect(page.locator('.path-prefix-end')).toHaveCount(0)
+    await expect(more).toBeVisible()
+    await expect(more).toHaveText('Reload required')
+    await expect(more).toHaveAttribute('aria-disabled', 'true')
+    expect(
+      await page.evaluate(() =>
+        (document.activeElement as HTMLElement | null)?.classList.contains(
+          'path-prefix-more',
+        ),
+      ),
+    ).toBe(true)
+    await expect(page.locator('#stats')).toContainText('snapshot changed')
+    expect(req.prefix).toHaveLength(3)
+    expect(req.prefix[2].searchParams.get('cursor')).toBe(
+      baseline2.body.next_cursor,
+    )
+    expect(req.prefix[2].searchParams.get('prefix')).toBe('paged/')
+    expect(req.prefix[2].searchParams.get('snapshot_id')).toBe(genA)
+    expect(req.prefix[2].searchParams.has('limit')).toBe(false)
+    expect(forwarded).toHaveLength(1)
+    expect([...forwarded[0].searchParams.keys()].sort()).toEqual([
+      'cursor',
+      'prefix',
+      'snapshot_id',
+    ])
+    expect(forwarded[0].searchParams.get('snapshot_id')).toBe(genA)
+    expect(forwarded[0].searchParams.get('snapshot_id')).not.toBe(genB)
+    expect(forwarded[0].searchParams.get('prefix')).toBe('paged/')
+    expect(forwarded[0].searchParams.get('cursor')).toBe(
+      baseline2.body.next_cursor,
+    )
+    await page.waitForTimeout(300)
+    expect(req.prefix).toHaveLength(3)
+    expect(forwarded).toHaveLength(1)
+    // Subsequent keyboard activation after 409 makes zero old-pin requests.
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(150)
+    expect(req.prefix).toHaveLength(3)
+    expect(forwarded).toHaveLength(1)
+    await expect(page.locator('.path-prefix-hit .tx')).toHaveText(firstForty)
+    expect(req.legacyFiles).toEqual([])
+    expect(req.files).toEqual([])
   })
 })

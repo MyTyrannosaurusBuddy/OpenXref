@@ -2052,9 +2052,10 @@ offset 硬上限。
   `cargo test -p xref-server --test file_prefix_cursor -- --nocapture` 与
   `cargo test -p xref-index --test tree_index path_prefix_cursor -- --nocapture`。
 
-**Web 显式「Path prefix」模式（#98，`web/src/main.ts` / `index.html` / `style.css`）**：
-纯前端复用 `GET /api/v1/files/prefix` 首屏；不改 File path 子串、Full、Exact
-filename（#88）、Filename prefix（#91）或 #97 输入建议；无后端、自动补全、分页、
+**Web 显式「Path prefix」模式（#98 首屏 + #99 手动 Load more，`web/src/main.ts` / `index.html` / `style.css`）**：
+纯前端复用 `GET /api/v1/files/prefix` 首屏（#98）并增加该模式显式手动
+`Load more`（#99）；不改 File path 子串、Full、Exact filename（#88）、Filename
+prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动预取、自动滚动、
 总数、模糊匹配或跨项目改动。
 - **门禁**：`#search-mode` 新增独立 option `id="search-mode-path-prefix"`
   `value="path-prefix"` 标签 `Path prefix`，初始 `disabled hidden`；仅当
@@ -2075,40 +2076,81 @@ filename（#88）、Filename prefix（#91）或 #97 输入建议；无后端、�
   字面输入与结果。
 - **首屏显示**：按 #74 响应原顺序显示完整路径 `.path-prefix-hit .tx`（raw
   full-path `starts_with`，不本地重排/过滤/去重，`.ln` 仅 lang，不渲染 `work`
-  诊断）。`next_cursor` 存在时 meta 标 `first page only` 并显示
-  `.path-prefix-first-page` 状态说明仅展示首屏；**不加 Load more/翻页按钮、
-  不显示游标值、不请求第二页、不把首屏当完整结果**；无 `next_cursor` 时无该
-  通知。空结果显示 `.path-prefix-empty`；400 显示 `.path-prefix-error`
+  诊断）。空结果显示 `.path-prefix-empty`；400 显示 `.path-prefix-error`
   （`data-http-status=400`/`data-error-code=bad_request`，文本
   `Invalid path prefix (400 bad_request): ...`）；409/响应错 pin 显示
   `snapshot_mismatch` + 不 fallback 文案并沿用全局 snapshot error/Reload；
   500 internal 明确失败；均不 fallback 到 `/api/v1/files` 或 `/api/v1/search`。
-- **竞态**：沿用独立 `searchRequestSeq` + 捕获 query/mode/pin/epoch，与 #97
-  视图 pin 状态一致；晚到响应在 query/mode/snapshot/file/导航变化后全部丢弃；
-  不改变其它搜索模式。
+- **#99 手动续页（仅 Path prefix）**：`next_cursor` 存在时显示
+  `.path-prefix-more` 按钮（`Load more`，meta 标 `more available`）；**不自动
+  请求/预取/滚动，不显示游标值，不声称完整**。点击一次仅发
+  `snapshot_id`（**首屏响应 pin**）+ **首屏捕获的原始 `prefix`**（不取当前输入
+  框草稿值；一次 `encodeURIComponent`、不 trim/不补 `/`/不归一化）+ `cursor`
+  （上页内存 `next_cursor`）三个参数，保持默认页长（无 `limit`/其它参数）。
+  游标只留内存：不进 URL/history、不显示；刷新/Back/Forward 仍只恢复首屏。
+  原序追加、保留已有行、不本地重排/去重；按钮 in-flight 用
+  `aria-disabled`/`aria-busy` 保持可聚焦并忽略重复/并发点击（`consumedCursors`
+  拒绝重复游标），成功后把 `next_cursor` 换为新值，不重复追加同一页。
+  新查询、模式变化、文件打开、目录/历史导航均递增独立 session/请求序号并捕获
+  query/mode/pin/epoch/prefix，晚到响应不得追加到新列表。续页 409（错代）、
+  400 invalid cursor、本地游标校验失败（重复/缺失/complete 冲突）或暂时失败
+  保留既有行与焦点，显示 `.path-prefix-more-error` 并说明保持已有结果，不自动
+  从头重试、不切换快照、不回落 CURRENT、不把失败标为末页；409 后按钮保持
+  聚焦但标 `Reload required`/`aria-disabled`，后续激活零旧 pin 请求。只有
+  `next_cursor` 为空才隐藏按钮并显示 `.path-prefix-end` `No more matches.`
+  （meta `no more matches`；仅当按钮当时持有焦点才把焦点交给状态区，不抢用户
+  已移走的焦点）。门禁继承 #98：续页用首屏响应 pin，视图固定 pin 不可用或与
+  loaded snapshot 不一致时零请求、不回落 CURRENT。
+- **竞态**：首屏沿用 `searchRequestSeq` + 捕获 query/mode/pin/epoch；续页使用
+  独立 `pathPrefixSessionSeq`/`pathPrefixRequestSeq` + 捕获 prefix/pin/epoch，
+  与 #97 视图 pin 状态一致；晚到首屏/续页响应在 query/mode/snapshot/file/导航
+  变化后全部丢弃；不改变其它搜索模式。
 - **共用固定模式提交门禁**：`runSearch` 的 `isPinnedSearchMode`（#88 Exact
   filename / #91 Filename prefix / #98 Path prefix）在入口检查
   `viewPinnedSnapshotMatchesLoaded()`；当 history 恢复的视图固定 pin 不可用或
   与 loaded snapshot 不一致时，普通 Enter/提交直接拒绝（保留现有提示/URL/历史、
   零请求、不隐式迁移到当前代）；同代有效固定 pin 与未固定 pin 正常浏览照常
   提交；Full/File path 等不固定模式行为不变。
-- **测试**：`web/tests/xref-nav.spec.ts` 新增 6 项 Path prefix hermetic（严格
-  两参数/default 页长/字面一次编码/顺序完整路径/首屏 next_cursor 无 cursor 值/
-  无 Load more/无 complete 声明/空结果；`endpoints` 缺失门禁与深链接零请求无
-  降级；pinned 提交/响应 pin 打开/Back/旧 pin 不可用零请求；空/400/409/错
-  响应 pin/500 状态无 fallback；延迟响应跨 query/mode/file；嵌套 base）及 3 项
-  共用固定模式历史提交门禁测试（`pinned search mode basename` /
-  `basename-prefix` / `path-prefix rejects Enter on unavailable history snapshot
-  and resumes after forward`：同文档 history Back 到不可用旧 pin、保留查询按
-  Enter 零请求/URL/历史不变/提示保留，Forward 回有效 B 后提交成功）；全套
-  `npm run test:ui` **174 passed**（含 #88/#91/#97/File path/Full 既有回归）。
-  `web/tests/file-path-prefix-real.e2e.ts` 新增 2 项真实 Git + 实际 TCP
-  `xref serve` + Chromium（A 代 `src/al` 命中 `src/alpha.c`/`src/alphabet.c`
-  且不命中 `vendor/src/alpha.c`，同前缀在 File path 子串模式仍能找到 vendor；
-  中文/空格字面 `+%_`；K=20 与 K+1=21 首屏边界；空结果；A/B 固定代 rename/
-  new 文件/同代 #74 首屏逐项对拍、请求 pin 隔离、旧 pin 不可用零请求、响应 pin
-  打开与 Back）。real e2e 实跑 16 项通过（#98 2 + #88 6 + #91 6 + #97 2）；
-  `npm run test:build-base` 通过。复现：`cd web && npm run test:ui` 与
+- **测试**：`web/tests/xref-nav.spec.ts` 现有 6 项 Path prefix 首屏/门禁
+  hermetic（严格两参数/default 页长/字面一次编码/顺序完整路径/`next_cursor`
+  显示手动入口但不自动请求且不泄露 cursor/空结果；`endpoints` 缺失门禁与深
+  链接零请求无降级；pinned 提交/响应 pin 打开/Back/旧 pin 不可用零请求；
+  空/400/409/错响应 pin/500 状态无 fallback；延迟响应跨 query/mode/file；嵌套
+  base 含续页）及 3 项共用固定模式历史提交门禁测试（`pinned search mode
+  basename` / `basename-prefix` / `path-prefix rejects Enter on unavailable
+  history snapshot and resumes after forward`）。#99 新增 5 项 hermetic：
+  `path prefix manual Load more sends cursor with the captured prefix and pin,
+  appends in order, and hands focus to terminal status`（三页原序/捕获 prefix
+  不被输入框草稿替换/三参数/无 limit/键盘 Enter/焦点交末页状态/三页无 cursor
+  泄露/末页无按钮）、`path prefix Load more ignores repeated clicks while a
+  cursor is in flight and advances only once`（并发重复点击同页只请求一次，
+  下一点击消费新游标）、`path prefix Load more keeps rows and focus on 500 and
+  invalid cursor without fallback, restart or terminal state`（暂时失败/400
+  保留行+焦点+可重试、不自动从头、不标末页、无 fallback）、`path prefix
+  delayed Load more responses are dropped after query, mode, file, and history
+  changes`（四类切换丢弃晚响应；Back/Forward 只恢复首屏）、`path prefix Load
+  more keeps the first-page response pin and unavailable old pins do not fall
+  back or auto-retry`（续页固定首屏 pin；409 旧 pin 保留行+提示+焦点，标
+  Reload required 后零请求；旧 pinned URL 零请求/无续页控件）。全套
+  `npm run test:ui` **179 passed**（含 #88/#91/#97/File path/Full 既有回归）。
+  `web/tests/file-path-prefix-real.e2e.ts` 现有 5 项真实 Git + 实际 TCP
+  `xref serve` + Chromium：#98 原 2 项（`src/al` 首屏对拍 #74 且不命中
+  `vendor/src/alpha.c`、File path 子串仍找到 vendor；中文/空格字面 `+%_`；
+  K=20/21 边界；空；A/B 固定代 pin 隔离、旧 pin 不可用零请求、响应 pin 打开）
+  + #99 新增 3 项：`path prefix manual Load more matches #74 baseline across
+  three pages with captured prefix, repeated clicks and terminal focus`（genA
+  `paged/` 45 文件=20+20+5 三页逐项对拍 #74 基线，含重名文件 `paged/a|b/fileNN.c`
+  与中文/空格/字面 `%_`；草稿输入不改 prefix；续页三参数无 limit；拦截第三页
+  时重复键盘/点击只发一次；键盘 Enter 到末页隐藏按钮并交焦 `.path-prefix-end`；
+  cursor 不进 DOM/URL/history）、`delayed path-prefix Load more responses are
+  dropped after query, mode, file and history changes on real HTTP`（真实 HTTP
+  下新查询/模式切换/打开文件/Back-Forward 晚响应丢弃，Back/Forward 只恢复首屏）、
+  `old-generation Load more failure keeps loaded rows and focus without
+  fallback or automatic restart`（genA 已加载 40 后把续页发到真实 genB 得 409
+  `snapshot_mismatch`，保留 40 行+按钮焦点+错误提示，不回落 genB/CURRENT，不
+  自动重试，409 后再次激活零请求）。real e2e 实跑 19 项通过（path prefix 5 +
+  #88 6 + #91 6 + #97 2）；`npm run test:build-base` 通过。复现：
+  `cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-path-prefix-real.e2e.ts`。
 
 ## 8.2 `GET /api/v1/files/basename`（#87 精确 basename Top-K）
@@ -2402,7 +2444,7 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
   顺序对拍、重名、中文/空格/字面 `%`、键盘与点击使用响应 pin、普通 Enter 显式
   #91 无 limit、deep link；B 代 rename/new pin 隔离与 unavailable pin 零请求）。
   既有 #91 的 8 项 hermetic + 6 项 real e2e 保持通过；当前全套
-  `npm run test:ui` **174 passed**（含 #98 与共用固定模式历史提交门禁），
+  `npm run test:ui` **179 passed**（含 #98/#99 与共用固定模式历史提交门禁），
   `npm run test:build-base` 通过，新 real e2e 2 项与 #91 real e2e 6 项通过。
   复现：`cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-suggestions-real.e2e.ts`。
