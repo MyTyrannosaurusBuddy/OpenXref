@@ -2111,6 +2111,16 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
   （不掉到 `<body>`），未持焦则不抢焦点。模式切换、文件打开、目录/历史导航、
   bootstrap 等所有失效路径都经过该出口，旧响应仍由
   `isCurrentPathPrefixState` 丢弃；重新提交首屏后恢复正常续页。
+- **首屏在途取消（#99 P2-2）**：`runSearch` 为 Path prefix 首屏持有独立
+  `activePathPrefixFirstPage` token（requestId/epoch/query/pin/placeholder），
+  `invalidatePathPrefixSearch()` 同步取消该 token 并把仍在 DOM 的
+  `Searching…` 占位替换为 `.path-prefix-inactive`（“This Path prefix search is
+  no longer active. Submit a new Path prefix search to continue.”）。空草稿
+  切出/切回不调用 `runSearch` 也会失效；晚到首屏响应的 `isStale` 检查 token
+  不匹配而丢弃，不在 Full 等新模式下渲染旧结果或创建续页会话；只有显式重提
+  才创建新首屏请求。该取消只覆盖 Path prefix 首屏 token，不触碰 Full/Exact/
+  Filename prefix 等其它模式自己的在途请求；已渲染首屏由
+  `retirePathPrefixView` 处理，续页由 session/request 序号处理。
 - **竞态**：首屏沿用 `searchRequestSeq` + 捕获 query/mode/pin/epoch；续页使用
   独立 `pathPrefixSessionSeq`/`pathPrefixRequestSeq` + 捕获 prefix/pin/epoch，
   与 #97 视图 pin 状态一致；晚到首屏/续页响应在 query/mode/snapshot/file/导航
@@ -2128,7 +2138,7 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
   空/400/409/错响应 pin/500 状态无 fallback；延迟响应跨 query/mode/file；嵌套
   base 含续页）及 3 项共用固定模式历史提交门禁测试（`pinned search mode
   basename` / `basename-prefix` / `path-prefix rejects Enter on unavailable
-  history snapshot and resumes after forward`）。#99 新增 7 项 hermetic：
+  history snapshot and resumes after forward`）。#99 新增 9 项 hermetic：
   `path prefix manual Load more sends cursor with the captured prefix and pin,
   appends in order, and hands focus to terminal status`（三页原序/捕获 prefix
   不被输入框草稿替换/三参数/无 limit/键盘 Enter/焦点交末页状态/三页无 cursor
@@ -2150,8 +2160,15 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
   and drops late pages across mode, file, directory and history changes`
   （在途续页遇空草稿切模式清掉 `Loading…` 并把按钮焦点交给 inactive 状态、
   旧响应不追加、重新提交恢复续页；打开文件/目录历史 Back/历史 Back-Forward
-  都不留 Loading/失效按钮，恢复首屏正常 Load more）。全套
-  `npm run test:ui` **181 passed**（含 #88/#91/#97/File path/Full 既有回归）。
+  都不留 Loading/失效按钮，恢复首屏正常 Load more）、`path prefix
+  first-page response is dropped after switching away or back with an
+  empty draft and only explicit resubmit revives results`（首屏在途切出或空
+  草稿切出再切回后释放响应：`Searching…` 清除、`.path-prefix-inactive` 显示、
+  无旧结果/Load more/meta/新请求；只有显式重提才加载首屏并恢复续页）、`path
+  prefix first-page invalidation does not cancel an unrelated in-flight Full
+  search`（Path prefix 首屏失效不取消 Full 自身在途请求，Full 结果仍正常
+  提交）。全套 `npm run test:ui` **183 passed**（含 #88/#91/#97/File
+  path/Full 既有回归）。
   `web/tests/file-path-prefix-real.e2e.ts` 现有 5 项真实 Git + 实际 TCP
   `xref serve` + Chromium：#98 原 2 项（`src/al` 首屏对拍 #74 且不命中
   `vendor/src/alpha.c`、File path 子串仍找到 vendor；中文/空格字面 `+%_`；
@@ -2463,7 +2480,7 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
   顺序对拍、重名、中文/空格/字面 `%`、键盘与点击使用响应 pin、普通 Enter 显式
   #91 无 limit、deep link；B 代 rename/new pin 隔离与 unavailable pin 零请求）。
   既有 #91 的 8 项 hermetic + 6 项 real e2e 保持通过；当前全套
-  `npm run test:ui` **181 passed**（含 #98/#99 与共用固定模式历史提交门禁），
+  `npm run test:ui` **183 passed**（含 #98/#99 与共用固定模式历史提交门禁），
   `npm run test:build-base` 通过，新 real e2e 2 项与 #91 real e2e 6 项通过。
   复现：`cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-suggestions-real.e2e.ts`。

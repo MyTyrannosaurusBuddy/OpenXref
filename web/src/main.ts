@@ -1564,13 +1564,31 @@ async function runSearch(
     showPathPrefixModeUnavailable()
     return
   }
-  resultsEl.replaceChildren(el('div', 'loading', 'Searching…'))
+  const loadingPlaceholder = el('div', 'loading', 'Searching…')
+  resultsEl.replaceChildren(loadingPlaceholder)
+  // Path prefix first-page cancellation is independent of the rendered
+  // continuation state: mode switches with an empty draft do not call
+  // runSearch, so this token/stale guard plus invalidatePathPrefixSearch()
+  // must drop the late response and clear the Searching… placeholder.
+  const pathPrefixFirstPage =
+    mode === 'path-prefix'
+      ? {
+          requestId,
+          epoch,
+          query,
+          pin: requestPin,
+          placeholder: loadingPlaceholder,
+        }
+      : null
+  if (pathPrefixFirstPage) activePathPrefixFirstPage = pathPrefixFirstPage
   const isStale = () =>
     epoch !== viewEpoch ||
     requestId !== searchRequestSeq ||
     searchMode !== mode ||
     searchQuery !== query ||
-    snapshotId !== requestPin
+    snapshotId !== requestPin ||
+    (pathPrefixFirstPage !== null &&
+      activePathPrefixFirstPage !== pathPrefixFirstPage)
   try {
     const res = await fetchSearchPage(mode, query, 0, requestPin)
     if (isStale()) return
@@ -1593,6 +1611,13 @@ async function runSearch(
       return
     }
     resultsEl.replaceChildren(el('div', 'error', String(e)))
+  } finally {
+    if (
+      pathPrefixFirstPage !== null &&
+      activePathPrefixFirstPage === pathPrefixFirstPage
+    ) {
+      activePathPrefixFirstPage = null
+    }
   }
 }
 
@@ -2359,6 +2384,16 @@ function renderBasenamePrefixResults(res: FileBasenamePrefixResponse) {
   }
 }
 
+interface PathPrefixFirstPageRequest {
+  requestId: number
+  epoch: number
+  query: string
+  pin: string
+  placeholder: HTMLDivElement
+}
+
+let activePathPrefixFirstPage: PathPrefixFirstPageRequest | null = null
+
 interface PathPrefixSearchState {
   prefix: string
   /** Pin captured from the first-page response; every continuation uses it. */
@@ -2419,12 +2454,33 @@ function retirePathPrefixView(state: PathPrefixSearchState) {
   state.moreButton = null
 }
 
-/** Invalidate the in-memory Path prefix continuation/request. Cursors never
- * enter URL/history; a new view intent starts a fresh session and late
- * Load more responses cannot append to the new view. */
+/** Cancel a first-page Path prefix request still showing its Searching…
+ * placeholder, replacing it with an explicit inactive status. This is
+ * independent of PathPrefixSearchState, which does not exist until the first
+ * page is rendered. */
+function cancelPendingPathPrefixFirstPage() {
+  const pending = activePathPrefixFirstPage
+  if (!pending) return
+  activePathPrefixFirstPage = null
+  if (pending.placeholder.parentElement !== resultsEl) return
+  const inactive = el(
+    'div',
+    'path-prefix-inactive',
+    'This Path prefix search is no longer active. Submit a new Path prefix search to continue.',
+  )
+  inactive.setAttribute('role', 'status')
+  inactive.tabIndex = -1
+  pending.placeholder.replaceWith(inactive)
+}
+
+/** Invalidate the in-memory Path prefix first-page/continuation request.
+ * Cursors never enter URL/history; a new view intent starts a fresh session
+ * and late first-page or Load more responses cannot commit/append to the new
+ * view. Other search modes' in-flight requests are untouched. */
 function invalidatePathPrefixSearch() {
   pathPrefixSessionSeq += 1
   pathPrefixRequestSeq += 1
+  cancelPendingPathPrefixFirstPage()
   const state = pathPrefixState
   pathPrefixState = null
   if (state) retirePathPrefixView(state)

@@ -12528,6 +12528,218 @@ test('path prefix invalidation during in-flight Load more clears Loading, hands 
   expect(await page.locator('#results').innerText()).not.toContain('Loading…')
 })
 
+test('path prefix first-page response is dropped after switching away or back with an empty draft and only explicit resubmit revives results', async ({
+  page,
+}) => {
+  let holdArmed = false
+  let releaseGate: () => void = () => {}
+  let gate: Promise<void> = Promise.resolve()
+  let markHeld: (() => void) | null = null
+  const armHold = () => {
+    holdArmed = true
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    return new Promise<void>((resolve) => {
+      markHeld = resolve
+    })
+  }
+  const prefixRequests: URL[] = []
+  const fallbackRequests: string[] = []
+  await installMocks(page, { filePathPrefixCapability: true })
+  await page.route('**/api/v1/files/prefix**', async (route) => {
+    const url = new URL(route.request().url())
+    const prefix = url.searchParams.get('prefix') ?? ''
+    const snapshot = url.searchParams.get('snapshot_id') ?? SNAPSHOT
+    const cursor = url.searchParams.get('cursor')
+    if (cursor === null && holdArmed) {
+      holdArmed = false
+      const waitGate = gate
+      const mark = markHeld
+      markHeld = null
+      mark?.()
+      await waitGate
+      await route.fulfill({
+        json: pathPrefixResponse(
+          snapshot,
+          prefix,
+          [`${prefix}one.c`, `${prefix}two.c`],
+          'CURSOR_STALE_FIRST',
+        ),
+      })
+      return
+    }
+    if (cursor === null) {
+      await route.fulfill({
+        json: pathPrefixResponse(
+          snapshot,
+          prefix,
+          [`${prefix}one.c`, `${prefix}two.c`],
+          'CURSOR_FRESH',
+        ),
+      })
+      return
+    }
+    if (cursor === 'CURSOR_FRESH' || cursor === 'CURSOR_STALE_FIRST') {
+      await route.fulfill({
+        json: pathPrefixResponse(snapshot, prefix, [`${prefix}three.c`], null),
+      })
+      return
+    }
+    await route.fulfill({
+      status: 400,
+      json: { error: 'unexpected cursor', code: 'invalid_cursor' },
+    })
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/files/prefix') prefixRequests.push(url)
+    if (
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  const inactive = page.locator('.path-prefix-inactive')
+  const rows = page.locator('.path-prefix-hit .tx')
+  await input.focus()
+
+  // 1) Release the first-page response after switching away (empty draft).
+  let wait = armHold()
+  await input.fill('slow/')
+  await input.press('Enter')
+  await wait
+  await expect(page.locator('.loading')).toContainText('Searching…')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  expect(prefixRequests).toHaveLength(1)
+  await input.fill('')
+  await page.selectOption('#search-mode', 'full')
+  await expect(page.locator('.loading')).toHaveCount(0)
+  expect(await page.locator('#results').innerText()).not.toContain('Searching…')
+  await expect(inactive).toBeVisible()
+  await expect(inactive).toContainText(
+    'This Path prefix search is no longer active',
+  )
+  await expect(inactive).toContainText('Submit a new Path prefix search')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  releaseGate()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  await expect(page.locator('.meta')).toHaveCount(0)
+  await expect(inactive).toBeVisible()
+  expect(prefixRequests).toHaveLength(1)
+  expect(fallbackRequests).toEqual([])
+
+  // 2) Switch out and back to Path prefix with an empty draft before releasing:
+  // the old response must not revive the results or create a Load more session.
+  await page.selectOption('#search-mode', 'path-prefix')
+  await expect(inactive).toBeVisible()
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  wait = armHold()
+  await input.focus()
+  await input.fill('second/')
+  await input.press('Enter')
+  await wait
+  await expect(page.locator('.loading')).toContainText('Searching…')
+  expect(prefixRequests).toHaveLength(2)
+  await input.fill('')
+  await page.selectOption('#search-mode', 'full')
+  await page.selectOption('#search-mode', 'path-prefix')
+  await expect(page.locator('.loading')).toHaveCount(0)
+  await expect(inactive).toBeVisible()
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  releaseGate()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-more')).toHaveCount(0)
+  await expect(page.locator('.meta')).toHaveCount(0)
+  await expect(inactive).toBeVisible()
+  expect(prefixRequests).toHaveLength(2)
+  expect(fallbackRequests).toEqual([])
+
+  // 3) Only an explicit resubmit restores rows and a working Load more.
+  await input.focus()
+  await input.fill('fresh/')
+  await input.press('Enter')
+  await expect(rows).toHaveText(['fresh/one.c', 'fresh/two.c'])
+  await expect(inactive).toHaveCount(0)
+  await expect(page.locator('.path-prefix-more')).toBeVisible()
+  expect(prefixRequests).toHaveLength(3)
+  await page.locator('.path-prefix-more').click()
+  await expect(rows).toHaveText([
+    'fresh/one.c',
+    'fresh/two.c',
+    'fresh/three.c',
+  ])
+  await expect(page.locator('.path-prefix-end')).toBeVisible()
+  expect(prefixRequests).toHaveLength(4)
+  const url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('fresh/')
+  expect(url.searchParams.get('mode')).toBe('path-prefix')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('path prefix first-page invalidation does not cancel an unrelated in-flight Full search', async ({
+  page,
+}) => {
+  let releaseSearch!: () => void
+  const searchGate = new Promise<void>((resolve) => {
+    releaseSearch = resolve
+  })
+  let markStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve
+  })
+  const prefixRequests: string[] = []
+  await installMocks(page, { filePathPrefixCapability: true })
+  await page.route('**/api/v1/search**', async (route) => {
+    markStarted()
+    await searchGate
+    await route.fulfill({
+      json: {
+        snapshot_id: SNAPSHOT,
+        hits: [hit('src/slow.c', 0, 0, 'slow full hit')],
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: 1,
+        scanned_files: 1,
+        full_scan: false,
+      },
+    })
+  })
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/files/prefix') prefixRequests.push(pathname)
+  })
+  await openApp(page)
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('panic')
+  await input.press('Enter')
+  await started
+  await expect(page.locator('.loading')).toContainText('Searching…')
+  await input.fill('')
+  await page.selectOption('#search-mode', 'path-prefix')
+  await expect(page.locator('.loading')).toContainText('Searching…')
+  expect(prefixRequests).toEqual([])
+  releaseSearch()
+  await expect(page.locator('.hit .tx')).toContainText('slow full hit')
+  await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
+  await expect(page.locator('.path-prefix-inactive')).toHaveCount(0)
+  expect(prefixRequests).toEqual([])
+})
+
 for (const pinnedMode of [
   {
     mode: 'basename',
