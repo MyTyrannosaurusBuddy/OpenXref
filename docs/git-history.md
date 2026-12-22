@@ -1,4 +1,4 @@
-# 只读 Git 文件历史 adapter、分页会话、单目录历史与 HTTP 入口（#45/#70/#83/#92/#93）
+# 只读 Git 文件历史 adapter、分页会话、单目录历史与 HTTP 入口（#45/#70/#83/#92/#93/#95）
 
 本文件覆盖库内只读 Git history adapter（`crates/xref-index/src/history.rs`，
 #45）及其固定快照进程内分页会话（#83）、固定快照单目录 first-parent 库查询
@@ -356,6 +356,92 @@ loop {
   status 且 repo/worktree 字节不变。回归 #70/#83：`git_history` 9、
   `git_history_paged` 10、`git_history_paged_trace` 1 及 `history::tests`
   6 项全部保持通过（directory 8 + trace 1 + 单文件/分页 20）。
+
+## 固定快照单目录首父链历史库内分页（#95，进程内会话）
+
+`crates/xref-index/src/history.rs` 在 #92 单次查询之外新增进程内分页会话：
+`open_directory_history_session` / `open_directory_history_session_for_snapshot`
+返回 `DirectoryHistorySession`，`next_page(page_size) -> Result<DirectoryHistoryPage,
+DirectoryHistoryError>`；`DirectoryHistorySessionOptions`（与
+`DirectoryHistoryOptions` 同字段/默认/校验：`max_commits_scanned` 默认 256/上限
+4096、`max_output_bytes` 默认 256 KiB/上限 1 MiB）为会话累计预算。常量
+`DEFAULT_DIRECTORY_HISTORY_PAGE_SIZE=20`、`MAX_DIRECTORY_HISTORY_PAGE_SIZE=100`
+（非法 page_size 0/超上限返回包装的 `HistoryError::InvalidLimit`，不进 Git）。
+会话是**不 Serialize、不落盘、不进 URL/HTTP/CLI/Web/MCP** 的进程内对象；不改
+#92 单次查询与 #70/#83 单文件协议，不新增持久化格式或服务端入口。
+
+- **打开绑定**：复用 #92 的 options/commit/路径/Git>=2.45/单一 top-level/
+  partial-promisor 拒绝/Git 版本保护；**repo_root 在 open 时即 canonicalize
+  为已验证绝对根并保存**，打开及之后所有 Git 调用都用该绝对根 `git -C`，打开后
+  切换调用进程 CWD 不影响分页。打开时校验锚定目录存在且为 tree、tree OID 本地
+  存在（固定 shape `cat-file -t`）并一次性执行唯一一次
+  `rev-list --first-parent --max-count=max_commits_scanned+1 <commit>` 捕获有界
+  序列（最多保存 `max+1` 含 lookahead，供被 scan cap 截断窗口的最后一项做父树
+  比较；`range_exhausted` 仍以是否看到超出 scan cap 的祖先判定）。之后不再读
+  HEAD/CURRENT/worktree、不再跑 `rev-list`。
+- **分页与不重查**：每页 `next_page(page_size)` 只检查尚未检查的 first-parent
+  commit；页循环在 `entries.len() == page_size` 时无条件停止（不依赖后续 push
+  成功；输出上限失败立即终止），不会为填页额外扫描下一个候选 commit。每项用
+  缓存后的同路径 tree OID 比较 commit 与第一父（必要时提前读取并缓存父/lookahead
+  tree OID，下一页复用缓存不重复 `ls-tree`）；直接比较的 distinct tree OID 用
+  固定 shape `cat-file -t <full-tree-oid>` 只核验本地存在/类型一次（不递归
+  子树、不读 blob、不 fetch），缺失为 typed `MissingObject`。每个 commit 的
+  `ls-tree` 最多一次；仅命中项读取 raw `cat-file commit` 元数据（末项为判定真实
+  根/边界读一次 commit header，若命中复用不重复读取，若未命中不保留进度），
+  未命中 commit 不读取提交元数据；条目按 API 顺序（新→旧）返回完整路径与既有
+  `FileHistoryEntry` 字段（不含 diff）。`GIT_TRACE` 测试逐 commit 证明后续页不
+  重跑 `rev-list`、不重查已检查 commit、不重复读取同一元数据。
+- **三分结束语义与累计预算**（沿用 #83）：
+  `commits_scanned`/`output_bytes` 为**会话累计消耗**，小页大小不重置预算。
+  `has_next` 表示固定有界序列中仍有未检查 commit 且 output cap 未触发（下一页
+  可能为空页，例如稀疏路径只剩未命中 commit）；`range_exhausted` 表示有界窗口
+  全部检查且无被 `max_commits_scanned` 截掉的更早祖先；`complete =
+  range_exhausted && incomplete_reasons.is_empty()`（最后一页不等于完整历史）。
+  `truncated` 只反映 scan/output cap，不因页大小或 shallow 单独为 true；
+  `incomplete_reasons` 固定顺序 `commit_scan_limit_reached`、
+  `output_byte_limit_reached`、`shallow_repository`（可并存，shallow 原因在每页
+  都出现）。达到 scan cap 的终页 `has_next=false`、`range_exhausted=false`、
+  `complete=false`；output cap 命中即不包含该 entry、计入已检查该 commit 并
+  持久进入 output-cap 终态（1 字节 cap 返回空 partial，后续空页幂等）；terminal
+  后重复 `next_page` 返回空终页、计数/原因不变、不再调用 Git。
+- **浅历史与末项分类**：复用 #92 口径——shallow 仓库每页 `shallow=true`、
+  `complete=false`、含 `shallow_repository`；末项按自身 commit `parent` header
+  判定，`parents.is_empty()` 的真实根即使仓库全局 shallow（旁支 depth-1）也
+  记根创建，真实 shallow 边界（有 parent 但不可得）跳过判断不误记根，scan cap
+  截断不做根/边界判定。缺对象（open 时锚定树/祖先缺失、分页中 parent tree/
+  元数据对象缺失）均为 typed `MissingObject`，绝不伪造空历史或 `complete=true`。
+- **失败态（稳定毒化，二选一明示）**：`next_page` 中任一 Git/对象/类型化错误
+  会把该 typed `DirectoryHistoryError` 存入会话并立即返回；本页本地已收集
+  entries 不交付，之前迭代已消耗的 `commits_scanned`/`output_bytes` 不回滚（失败
+  commit 自身不计）；之后任何 `next_page`（无论对象是否恢复、无论 page_size 是否
+  非法）都只返回同一存储错误、不 spawn Git，绝不返回成功页或 `complete=true`；
+  调用方需丢弃会话重新 open。完整错误示例：非法 options/commit/路径/
+  `DirectoryUnavailable` 在 open 即 typed 拒绝，dirty/legacy/non-Git manifest →
+  `History(SnapshotRevisionUnavailable)`，partial marker →
+  `History(UnsupportedRepository)`，非法 page_size →
+  `History(InvalidLimit)`。
+- **页字段**：`recorded_commit`、`path`、`page_size`、`max_commits_scanned`、
+  `max_output_bytes`、`entries[]`（仅本页）、`commits_scanned`、`output_bytes`、
+  `has_next`、`range_exhausted`、`complete`、`truncated`、`shallow`、
+  `renames_followed=false`、`rename_boundary_note`、`incomplete_reasons[]`。
+  会话提供只读访问器 `recorded_commit()/path()/max_commits_scanned()/
+  max_output_bytes()/commits_scanned()/output_bytes()`。
+- **测试与回归**：`crates/xref-index/tests/git_directory_history_paged.rs` 6 项
+  真实临时 Git（分页大小 1/2/3/6/20/100 与同 options 的 #92 单次 oracle 逐字段
+  对拍、恰好填满末页/稀疏 prelude 空终页；真实首父 merge/删除重建/中文空格字面
+  `%_[]`/前缀干扰/rename 不跟随；累计 scan cap 4 与多页不重置、累计 output cap
+  两 entry 跨页/1 字节空 partial/终态幂等；shallow 边界每页 partial 且不伪造根、
+  混合浅仓旁支 depth-1 仍记录主线真实根；缺失目标 tree open 失败与分页中缺祖先
+  tree 的永久毒化/恢复对象仍同错/新会话恢复；open 参数与 manifest 校验、A/B 固定
+  manifest 会话在后续 C/dirty/untracked 下不泄入且 repo/worktree 字节不变；子进程
+  切 CWD 验证 open 时 canonicalize 根）与 `git_directory_history_paged_trace.rs`
+  1 项 `GIT_TRACE`（open 唯一一次 `rev-list --first-parent --max-count=...` +
+  锚点 ls-tree；page_size=1 每页仅新增所需父 tree 查找、不重查已检查 commit、
+  每 commit ls-tree ≤1、仅 4 个命中读 `cat-file commit`（非命中 c2 零读取）、
+  tree `cat-file -t` 有界、无 diff-tree/diff/blame/blob/fetch/checkout/status；
+  完整终态重复与非法 page_size、output-cap 终态重复均零 Git 调用；repo/worktree
+  字节不变）。回归：新增 6+1 全过；既有 #92 单次目录历史 8+trace1、#70 文件历史
+  9、#83 分页 10+trace1、history 模块单测 6 保持通过；#93 HTTP 与 #94 Web 不改。
 
 ## HTTP 分页适配（#84）
 

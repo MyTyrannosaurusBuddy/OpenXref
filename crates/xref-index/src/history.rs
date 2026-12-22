@@ -93,6 +93,8 @@ pub const RENAME_BOUNDARY_NOTE: &str = "file history is for this literal repo-re
 pub const DIRECTORY_RENAME_BOUNDARY_NOTE: &str = "directory history is for this literal repo-relative directory path only; directory renames are not followed and appear as a same-path deletion plus an addition at the new path";
 pub const DEFAULT_HISTORY_PAGE_SIZE: usize = DEFAULT_HISTORY_LIMIT;
 pub const MAX_HISTORY_PAGE_SIZE: usize = MAX_HISTORY_LIMIT;
+pub const DEFAULT_DIRECTORY_HISTORY_PAGE_SIZE: usize = DEFAULT_HISTORY_PAGE_SIZE;
+pub const MAX_DIRECTORY_HISTORY_PAGE_SIZE: usize = MAX_HISTORY_PAGE_SIZE;
 
 pub const DEFAULT_BLAME_MAX_LINES: usize = 200;
 pub const MAX_BLAME_MAX_LINES: usize = 5000;
@@ -402,6 +404,40 @@ pub enum DirectoryHistoryError {
         path: String,
         reason: &'static str,
     },
+}
+
+/// Session-cumulative budgets for a process-local paged directory-history
+/// session. The same validated bounds/defaults as [`DirectoryHistoryOptions`]
+/// apply, but counters never reset between pages.
+pub type DirectoryHistorySessionOptions = DirectoryHistoryOptions;
+
+/// One page from an in-process [`DirectoryHistorySession`]. Entries reuse
+/// [`FileHistoryEntry`] metadata in first-parent order and never include file
+/// diffs. `commits_scanned` and `output_bytes` are session-cumulative consumed
+/// values; `has_next` means this fixed bounded session still has uninspected
+/// commits (the next page may be non-empty or empty for a sparse window);
+/// `range_exhausted` means the bounded window was fully inspected and no older
+/// first-parent ancestry was cut by the scan cap; `complete` is true only when
+/// `range_exhausted` and no partial reason remains. `truncated` only reflects
+/// scan/output caps, never page size or shallow alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryHistoryPage {
+    pub recorded_commit: String,
+    pub path: String,
+    pub page_size: usize,
+    pub max_commits_scanned: usize,
+    pub max_output_bytes: usize,
+    pub entries: Vec<FileHistoryEntry>,
+    pub commits_scanned: usize,
+    pub output_bytes: usize,
+    pub has_next: bool,
+    pub range_exhausted: bool,
+    pub complete: bool,
+    pub truncated: bool,
+    pub shallow: bool,
+    pub renames_followed: bool,
+    pub rename_boundary_note: &'static str,
+    pub incomplete_reasons: Vec<HistoryIncompleteReason>,
 }
 
 /// One page from an in-process [`FileHistorySession`]. `commits_scanned` and
@@ -2840,6 +2876,291 @@ pub fn directory_first_parent_history_for_snapshot(
 ) -> Result<DirectoryHistory, DirectoryHistoryError> {
     let commit = recorded_commit_from_snapshot(manifest)?;
     directory_first_parent_history(repo_root, &commit, path, options)
+}
+
+/// Opaque, process-local paged directory-history session. Opening binds an
+/// already-canonicalized absolute authorized repository root, the fixed clean
+/// snapshot commit, the literal directory path, tree caches and cumulative
+/// budgets, and captures a bounded first-parent sequence with exactly one
+/// `rev-list --first-parent --max-count=max+1`. Subsequent pages inspect only
+/// commits not previously inspected, never re-run `rev-list`, never reread
+/// HEAD/CURRENT/worktree and continue to work when the caller's CWD changes.
+/// It is intentionally neither serializable nor persisted (no cursor/URL/disk
+/// format).
+///
+/// A Git/object/typed error poisons the session permanently: the failing page
+/// is not returned, work already consumed by prior iterations of that call
+/// stays consumed, and every later `next_page` returns the same stored typed
+/// error without spawning Git (even if objects are restored or page_size is
+/// invalid). Open a fresh session to retry.
+#[derive(Debug)]
+pub struct DirectoryHistorySession {
+    repo_root: PathBuf,
+    recorded_commit: String,
+    path: String,
+    max_commits_scanned: usize,
+    max_output_bytes: usize,
+    /// Bounded first-parent sequence including one lookahead parent commit
+    /// when the scan cap cut older ancestry.
+    commits: Vec<String>,
+    process_count: usize,
+    has_more_ancestry: bool,
+    next_index: usize,
+    commits_scanned: usize,
+    output_bytes: usize,
+    shallow: bool,
+    output_limit_reached: bool,
+    tree_cache: HashMap<String, Option<String>>,
+    verified_trees: HashSet<String>,
+    failed_error: Option<DirectoryHistoryError>,
+}
+
+impl DirectoryHistorySession {
+    pub fn recorded_commit(&self) -> &str {
+        &self.recorded_commit
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn max_commits_scanned(&self) -> usize {
+        self.max_commits_scanned
+    }
+
+    pub fn max_output_bytes(&self) -> usize {
+        self.max_output_bytes
+    }
+
+    /// Cumulative commits inspected across all pages of this session.
+    pub fn commits_scanned(&self) -> usize {
+        self.commits_scanned
+    }
+
+    /// Cumulative serialized entry JSON bytes accepted across all pages.
+    pub fn output_bytes(&self) -> usize {
+        self.output_bytes
+    }
+
+    /// Return the next page of at most `page_size` entries. Invalid page sizes
+    /// (`1..=MAX_DIRECTORY_HISTORY_PAGE_SIZE`) return typed
+    /// `HistoryError::InvalidLimit` before any Git call. Once terminal, calls
+    /// are idempotent empty terminal pages with unchanged counters/reasons and
+    /// no Git calls. After a Git/object error every call returns the same
+    /// stored typed error without Git calls.
+    pub fn next_page(
+        &mut self,
+        page_size: usize,
+    ) -> Result<DirectoryHistoryPage, DirectoryHistoryError> {
+        if let Some(error) = &self.failed_error {
+            return Err(error.clone());
+        }
+        if !(1..=MAX_DIRECTORY_HISTORY_PAGE_SIZE).contains(&page_size) {
+            return Err(HistoryError::InvalidLimit {
+                limit: page_size,
+                max: MAX_DIRECTORY_HISTORY_PAGE_SIZE,
+            }
+            .into());
+        }
+        let mut entries = Vec::new();
+        while entries.len() < page_size && !self.output_limit_reached {
+            if self.next_index >= self.process_count {
+                break;
+            }
+            let commit = self.commits[self.next_index].clone();
+            let inspected = inspect_directory_commit_for_session(
+                &self.repo_root,
+                &self.commits,
+                self.next_index,
+                &self.path,
+                self.has_more_ancestry,
+                &mut self.tree_cache,
+                &mut self.verified_trees,
+            );
+            let (changed, cached_entry) = match inspected {
+                Ok(value) => value,
+                Err(error) => {
+                    self.failed_error = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            if !changed {
+                self.next_index += 1;
+                self.commits_scanned += 1;
+                continue;
+            }
+            let entry = match cached_entry {
+                Some(entry) => entry,
+                None => match fetch_commit_entry(&self.repo_root, &commit) {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => {
+                        self.next_index += 1;
+                        self.commits_scanned += 1;
+                        self.output_limit_reached = true;
+                        break;
+                    }
+                    Err(error) => {
+                        let error: DirectoryHistoryError = error.into();
+                        self.failed_error = Some(error.clone());
+                        return Err(error);
+                    }
+                },
+            };
+            let entry_size = serde_json::to_vec(&entry)
+                .map(|bytes| bytes.len())
+                .unwrap_or(usize::MAX);
+            self.next_index += 1;
+            self.commits_scanned += 1;
+            if self.output_bytes.saturating_add(entry_size) > self.max_output_bytes {
+                self.output_limit_reached = true;
+                break;
+            }
+            self.output_bytes = self.output_bytes.saturating_add(entry_size);
+            entries.push(entry);
+        }
+        let bounded_sequence_end = self.next_index >= self.process_count;
+        let scan_limit_reached = self.has_more_ancestry && bounded_sequence_end;
+        let range_exhausted = bounded_sequence_end && !self.has_more_ancestry;
+        let has_next = !self.output_limit_reached && !bounded_sequence_end;
+        let mut incomplete_reasons = Vec::new();
+        if scan_limit_reached {
+            incomplete_reasons.push(HistoryIncompleteReason::CommitScanLimitReached);
+        }
+        if self.output_limit_reached {
+            incomplete_reasons.push(HistoryIncompleteReason::OutputByteLimitReached);
+        }
+        if self.shallow {
+            incomplete_reasons.push(HistoryIncompleteReason::ShallowRepository);
+        }
+        let truncated = scan_limit_reached || self.output_limit_reached;
+        Ok(DirectoryHistoryPage {
+            recorded_commit: self.recorded_commit.clone(),
+            path: self.path.clone(),
+            page_size,
+            max_commits_scanned: self.max_commits_scanned,
+            max_output_bytes: self.max_output_bytes,
+            entries,
+            commits_scanned: self.commits_scanned,
+            output_bytes: self.output_bytes,
+            has_next,
+            range_exhausted,
+            complete: range_exhausted && incomplete_reasons.is_empty(),
+            truncated,
+            shallow: self.shallow,
+            renames_followed: false,
+            rename_boundary_note: DIRECTORY_RENAME_BOUNDARY_NOTE,
+            incomplete_reasons,
+        })
+    }
+}
+
+fn inspect_directory_commit_for_session(
+    repo_root: &Path,
+    commits: &[String],
+    index: usize,
+    path: &str,
+    has_more_ancestry: bool,
+    tree_cache: &mut HashMap<String, Option<String>>,
+    verified_trees: &mut HashSet<String>,
+) -> Result<(bool, Option<FileHistoryEntry>), DirectoryHistoryError> {
+    let commit = &commits[index];
+    let has_parent_in_sequence = index + 1 < commits.len();
+    if has_parent_in_sequence {
+        let parent = &commits[index + 1];
+        let commit_tree =
+            cached_directory_tree(repo_root, commit, path, tree_cache, verified_trees)?;
+        let parent_tree =
+            cached_directory_tree(repo_root, parent, path, tree_cache, verified_trees)?;
+        Ok((commit_tree != parent_tree, None))
+    } else if has_more_ancestry {
+        // The bounded sequence was cut by the scan cap; do not classify the
+        // cutoff commit as a root or shallow boundary.
+        Ok((false, None))
+    } else {
+        // Sequence complete: classify the oldest available commit by its own
+        // parent header, never by the repository-wide shallow flag alone.
+        let Some(entry) = fetch_commit_entry(repo_root, commit)? else {
+            return Err(HistoryError::GitCommand {
+                operation: "cat-file commit",
+                message: "commit object exceeds read bound while checking first parent".to_string(),
+            }
+            .into());
+        };
+        if entry.parents.is_empty() {
+            let changed =
+                cached_directory_tree(repo_root, commit, path, tree_cache, verified_trees)?
+                    .is_some();
+            Ok((changed, Some(entry)))
+        } else {
+            // True shallow boundary: its first parent is unavailable; never
+            // record the boundary as root creation/deletion.
+            Ok((false, Some(entry)))
+        }
+    }
+}
+
+/// Open a bounded process-local paged directory-history session at a recorded
+/// full commit id and literal normalized directory path. Opening canonicalizes
+/// and stores the authorized repository root, validates Git >=2.45 / partial
+/// clone / clean anchor tree, and captures the bounded first-parent sequence
+/// (`max_commits_scanned + 1` lookahead) with one `rev-list --first-parent`.
+pub fn open_directory_history_session(
+    repo_root: &Path,
+    recorded_commit: &str,
+    path: &str,
+    options: DirectoryHistorySessionOptions,
+) -> Result<DirectoryHistorySession, DirectoryHistoryError> {
+    options.validate()?;
+    let recorded_commit =
+        normalize_commit_id(recorded_commit).ok_or_else(|| HistoryError::InvalidCommitId {
+            value: recorded_commit.to_string(),
+        })?;
+    validate_path(path)?;
+    ensure_supported_git_version()?;
+    let repo_root = verify_and_canonicalize_repo_root(repo_root)?;
+    ensure_not_partial_clone(&repo_root)?;
+    let shallow = repository_is_shallow(&repo_root)?;
+    verify_commit(&repo_root, &recorded_commit)?;
+    let mut verified_trees = HashSet::new();
+    let anchor_tree =
+        verify_directory_at_commit(&repo_root, &recorded_commit, path, &mut verified_trees)?;
+    let mut tree_cache = HashMap::new();
+    tree_cache.insert(recorded_commit.clone(), Some(anchor_tree));
+    let commits =
+        list_first_parent_ancestors(&repo_root, &recorded_commit, options.max_commits_scanned)?;
+    let has_more_ancestry = commits.len() > options.max_commits_scanned;
+    let process_count = commits.len().min(options.max_commits_scanned);
+    Ok(DirectoryHistorySession {
+        repo_root,
+        recorded_commit,
+        path: path.to_string(),
+        max_commits_scanned: options.max_commits_scanned,
+        max_output_bytes: options.max_output_bytes,
+        commits,
+        process_count,
+        has_more_ancestry,
+        next_index: 0,
+        commits_scanned: 0,
+        output_bytes: 0,
+        shallow,
+        output_limit_reached: false,
+        tree_cache,
+        verified_trees,
+        failed_error: None,
+    })
+}
+
+/// Open a paged directory-history session only from a clean single-repository
+/// snapshot manifest's `source_revision` block. Dirty/unknown/legacy/non-Git
+/// snapshots are rejected explicitly.
+pub fn open_directory_history_session_for_snapshot(
+    repo_root: &Path,
+    manifest: &Value,
+    path: &str,
+    options: DirectoryHistorySessionOptions,
+) -> Result<DirectoryHistorySession, DirectoryHistoryError> {
+    let commit = recorded_commit_from_snapshot(manifest)?;
+    open_directory_history_session(repo_root, &commit, path, options)
 }
 
 fn validate_blame_range(
