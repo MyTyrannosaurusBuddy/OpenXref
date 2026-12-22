@@ -255,6 +255,14 @@ basename 前缀查询 #90 的 `/api/v1/files/basename-prefix` 也列入 `endpoin
 `features.file_basename_prefix_top_k=true`，`limits` 增加
 `basename_prefix_limit_default=20`、`basename_prefix_limit_max=100`（既有
 `file_basename_top_k`/`basename_limit_*` 保持不变）。详见 §8.3。
+固定快照单目录历史 #93 的 `/api/v1/directory/history` 也列入 `endpoints`，
+独立 `features.directory_history=true`，`limits` 增加
+`directory_history_commit_scan_default=256`、
+`directory_history_commit_scan_max=4096`、
+`directory_history_output_bytes_default=262144`、
+`directory_history_output_bytes_max=1048576`（与单文件 `history_*` 限额分开，
+请求不能超过硬上限）；既有 `file_history`/`file_history_pages`、`history_*`
+及其它 capability 字段保持不变。详见 §4.6。
 
 `languages[]` 是权威的按语言能力矩阵：`id`、`name`、`extensions`、
 `filenames`（精确文件名优先于扩展名）、`l0_search`、`l1_parse`、
@@ -1210,6 +1218,117 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
   410 保留条目 + 首次 Restart 失败仍保留 20 条且期间连点 File history 零
   额外首屏请求 + 再次 Restart 新会话），加入 `playwright.real.config.ts`，
   `npm run test:ui:real` 运行。
+
+## 4.6 `GET /api/v1/directory/history`
+
+固定快照单目录 first-parent 历史的只读 HTTP 入口（#93），是 #92
+`xref-index::history::directory_first_parent_history_for_snapshot` 的薄 adapter：
+不重排/过滤条目、不扫 store 表、不重做 Git 树比较/预算语义；不做 Web、分页/
+cursor、跨项目、目录 rename 跟随；不改 §4.2 `/api/v1/file/history`、§4.5
+`/api/v1/file/history/pages` 或其它 API。
+
+**请求与严格 query 白名单**：仅 `GET`；必填 `snapshot_id` 与 `path`，可选
+`max_commits_scanned`（省略默认 256，范围 1..=4096）与 `max_output_bytes`
+（省略默认 262144，范围 1..=1048576）。只接受这四个参数；未知参数
+（`limit`/`cursor`/`next_page_token`/`repo`/`root`/`commit`/`revision` 等，含
+percent-encoded 名称如 `max%5Flimit`）、重复 key（含编码变体）一律
+`400 bad_request`。所有 key 与 value 都严格做一次 percent-decode + UTF-8
+校验（畸形 `%`、无效 UTF-8、空/缺必填参数为 `400 bad_request`）；校验只判定
+不写回字段、不二次解码，保留标准表单一次解码与 `+`→空格语义（如
+`path=src/liter%2525dir` 解码为字面 `src/liter%25dir`，不二次解成
+`src/liter%dir`）。校验在 admission/`run()` 与任何 Git 调用前执行。预算值必须
+是严格十进制整数（仅 ASCII 数字），`0`、超上限、非数字、`+1`/`%2B1`、小数、
+负数、空值或溢出均 `400 bad_request`；**不静默 clamp**。`snapshot_id` 空/缺失
+或 `path` 缺失/空/非法（`InvalidPath`）为 400。
+
+**固定快照、授权根与只读约束**：`snapshot_id` 必须等于当前已加载 snapshot
+（旧/错 pin 返回 `409 snapshot_mismatch`，绝不切换 reader、不回落 CURRENT 或
+另一代）。只从当前已加载 immutable manifest 的 `source_revision` 取 clean git
+固定 commit（dirty/unknown/legacy/非 Git 返回 `409 snapshot_revision_unavailable`），
+不读取 live HEAD/CURRENT/工作树；请求没有任何 repo/root/commit 参数，也不执行
+rename 跟随。授权 Git 根沿用 §4.2：显式 `--root` / `ServerOptions.root` 优先，
+未显式传时回退到已加载 immutable manifest 的非空 `root`，两者皆缺返回
+`409 history_repository_unavailable`；非单一 Git top-level 同样 409
+`history_repository_unavailable`，partial/promisor clone 为 `409
+history_repository_unsupported`。复用 #92 的 Git >=2.45、`GIT_NO_LAZY_FETCH=1`、
+literal pathspec、只读固定 shape `rev-list --first-parent`/`ls-tree`/`cat-file`
+白名单与 no fetch/checkout/写对象库保护；仅调用
+`directory_first_parent_history_for_snapshot(&repo_root, &manifest, path, options)`。
+直接比较的 distinct tree OID 缺失（含锚点目标目录 tree 对象被删）为 typed
+`MissingObject` → `409 history_object_missing`，不伪造 200 空历史；缺祖先
+commit/tree 对象同理。`path` 必须是非根规范 repo 相对目录且在锚定 commit 为
+tree：普通文件/symlink/gitlink 或缺目录返回 #92 `DirectoryUnavailable` →
+`404 not_found`（`error` 文本含 “not a tree”/“does not exist”），绝不转成
+200 空。路径中的中文/空格/字面 `%`/`_`/`*`/`[1]` 按一次解码后的字面处理。
+
+**HTTP 方法语义**：`HEAD /api/v1/directory/history`（无论 query/pin 是否合法）
+显式返回 `405 Method Not Allowed` + `Allow: GET`、空 body、零副作用；不落到
+axum HEAD→GET 自动回退，不进入 admission/`spawn_blocking`、不启动历史工作、
+不运行任何 Git 命令；随后 GET 结果不受影响。
+
+**响应（200）**：原样透出 #92 语义，不压平/改名/重排：
+`snapshot_id`（实际 loaded pin，成功时等于请求）、`recorded_commit`（固定
+锚定 commit）、`path`（规范相对目录路径，不返回本地仓库绝对路径/root）、
+`max_commits_scanned`、`max_output_bytes`、`entries[]`（与 §4.2
+`FileHistoryEntry` 相同的 commit/parents/author/email/times/subject 元数据，
+不含文件 diff）、`commits_scanned`、`output_bytes`、`has_next`、
+`range_exhausted`、`complete`、`truncated`、`shallow`、`renames_followed=false`、
+`rename_boundary_note`、`incomplete_reasons[]`（顺序固定为
+`commit_scan_limit_reached`、`output_byte_limit_reached`、`shallow_repository`，
+可并存）。不产生 `next_page_token`/`cursor`/`next_cursor`；没有续页语义。
+预算/浅仓触发时仍返回 `200` + `complete=false`（partial 不是错误）：scan cap
+给 `range_exhausted=false`/`truncated=true`/`commit_scan_limit_reached`；
+output cap 提前终止给 `has_next=true`/`range_exhausted=false` 且绝不 complete
+（1 byte 返回空 entries partial）；shallow-only 可 `truncated=false` 但
+`complete=false` 且始终 `shallow=true`；`complete = range_exhausted &&
+incomplete_reasons.is_empty()`，任何 budget limit 都不当作完整。
+
+**错误映射**（按类型/变体分流，均不返回 200 空或伪造结果）：
+
+- `400 bad_request`：缺/空 `snapshot_id`、缺/空/非法 `path`（`InvalidPath`）、
+  非严格/越界预算、未知/重复/畸形 query（含 key/value percent/UTF-8 错误）。
+- `404 not_found`：`DirectoryUnavailable`（目录在锚定 commit 缺失或不是 tree）。
+- `409 snapshot_mismatch`：`snapshot_id` 不是当前已加载 snapshot（旧/错 pin）。
+- `409 snapshot_revision_unavailable`：dirty/unknown/legacy/非 Git manifest，
+  或 recorded commit 非法（`SnapshotRevisionUnavailable`/`InvalidCommitId`）。
+- `409 history_repository_unavailable`：未配置授权 root 或授权 root 不是单一
+  Git worktree top-level（`NotGitRepository`）。
+- `409 history_repository_unsupported`：partial/promisor clone
+  （`UnsupportedRepository`）。
+- `409 history_object_missing`：recorded/祖先 commit 或 tree/对象缺失/不可读
+  （`CommitUnavailable`/`MissingObject`，包括缺失 direct tree OID）。
+- `500 history_git_unsupported`：Git <2.45 或版本无法解析。
+- `500 internal`：内层不变量/解析错误（如 tree 类型不匹配、`MalformedCommit`、
+  `GitCommand` 失败）；绝不转 200 空。
+
+**capabilities**：`endpoints` 包含 `/api/v1/directory/history`；
+`features.directory_history=true`（独立于 #70/#84）；`limits` 增加
+`directory_history_commit_scan_default=256`、
+`directory_history_commit_scan_max=4096`、
+`directory_history_output_bytes_default=262144`、
+`directory_history_output_bytes_max=1048576`；既有 `history_*`、
+`file_history`、`file_history_pages` 与其它字段保持不变。
+
+**测试**：`crates/xref-server/tests/directory_history.rs` 3 项真实临时 Git +
+HTTP router 用例：A/B/C 固定代（后续 C + dirty/untracked 不泄入）真实首父
+merge/目录删除重建/中文空格 `%`/字面 `%25` 路径，响应与同代 #92
+`directory_first_parent_history_for_snapshot` oracle 逐字段相等且与独立 Git
+`rev-list --first-parent` + 目标 tree OID oracle commit 列表一致；scan/output/
+组合预算逐项对拍 #92 partial；错 pin 409；错误/类型/根路径/缺失 tree/partial
+marker/dirty manifest 404/400/409 正负对照；严格 query/预算重复/畸形/未知/
+编码一次解码；HEAD 405+Allow GET 空 body 与零 Git 副作用（非 Git root HEAD
+405 后 GET 409）；capabilities 新旧字段；#70 `file/history` 200 与 #84 pages
+默认 409 回归。`crates/xref-server/src/lib.rs` 单测
+`directory_history_error_mapping_splits_400_404_409_and_5xx` 覆盖
+400/404/409/500 envelope。`crates/xref-cli/tests/directory_history_serve.rs`
+2 项真实 `xref serve` 进程 + TCP：显式 `--snapshot B` 与 CURRENT C 两个真实
+服务逐项对拍 #92 oracle、merge/删除重建、预算 partial、错 pin、参数拒绝、
+HEAD 405+Allow GET 零副作用、dirty 不泄入、#70/#84 回归；shallow 仓库真实
+TCP partial（含预算+shallow 原因并存）、缺目标 tree 409 `history_object_missing`
+与有效 sibling 200 正对照、HEAD 405 零历史工作。复现：
+`cargo test -p xref-server --test directory_history -- --nocapture`、
+`cargo test -p xref-server --lib directory_history_error_mapping -- --nocapture`、
+`cargo test -p xref-cli --test directory_history_serve -- --nocapture`。
 
 ## 5. `GET /api/v1/xref/spans`
 

@@ -1,4 +1,4 @@
-# 只读 Git 文件历史 adapter、分页会话、单目录历史与 HTTP 入口（#45/#70/#83/#92）
+# 只读 Git 文件历史 adapter、分页会话、单目录历史与 HTTP 入口（#45/#70/#83/#92/#93）
 
 本文件覆盖库内只读 Git history adapter（`crates/xref-index/src/history.rs`，
 #45）及其固定快照进程内分页会话（#83）、固定快照单目录 first-parent 库查询
@@ -327,6 +327,11 @@ loop {
     `incomplete_reasons[]` 固定顺序 `commit_scan_limit_reached`、
     `output_byte_limit_reached`、`shallow_repository`（可并存）；`has_next` 与
     `range_exhausted` 不会同为 true；未查完绝不标完整。
+- **HTTP 适配（#93）**：只读 `GET /api/v1/directory/history` 是上述
+  `directory_first_parent_history_for_snapshot` 的薄 adapter（不重排/过滤/扫表、
+  不改本库语义）；严格 query 白名单/编码、预算不 clamp、错 pin/目录/对象/内层
+  错误 typed 分流、HEAD 显式 405 + `Allow: GET` 零副作用、独立 capability 与
+  limits 详见 `docs/api-v1.md` §4.6 与 §2.4。
 - **测试与回归**：`crates/xref-index/tests/git_directory_history.rs` 8 项真实
   临时 Git：独立 oracle（`git rev-list --first-parent` + 每 commit 目标 tree
   OID/`rev-parse`+`cat-file -t`，`git show` metadata 逐字段）对拍递归子目录、

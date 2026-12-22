@@ -37,8 +37,9 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use xref_index::history::{
-    pinned_file_blame_for_snapshot, pinned_file_diff_for_snapshots,
-    recent_file_history_for_snapshot, BlameError, DiffError, FileBlameOptions, FileDiffHunk,
+    directory_first_parent_history_for_snapshot, pinned_file_blame_for_snapshot,
+    pinned_file_diff_for_snapshots, recent_file_history_for_snapshot, BlameError, DiffError,
+    DirectoryHistoryError, DirectoryHistoryOptions, FileBlameOptions, FileDiffHunk,
     FileDiffLineKind, FileDiffOptions, FileHistoryEntry, FileHistoryOptions, HistoryError,
     DEFAULT_BLAME_MAX_LINES, DEFAULT_BLAME_MAX_OUTPUT_BYTES, DEFAULT_BLAME_TIMEOUT_MS,
     DEFAULT_DIFF_MAX_LINES, DEFAULT_DIFF_MAX_OUTPUT_BYTES, DEFAULT_DIFF_TIMEOUT_MS,
@@ -1026,6 +1027,10 @@ fn router_with_workers_settings(
         .route("/api/v1/search/ast", get(v1_search_ast))
         .route("/api/v1/file", get(v1_file))
         .route("/api/v1/file/history", get(v1_file_history))
+        .route(
+            "/api/v1/directory/history",
+            get(v1_directory_history).head(v1_directory_history_head_not_allowed),
+        )
         .route(
             FILE_HISTORY_PAGES_ENDPOINT,
             get(file_history_pages::v1_file_history_pages)
@@ -2840,6 +2845,184 @@ fn v1_file_history_in(
             .map(|reason| reason.as_str())
             .collect::<Vec<_>>(),
     })))
+}
+
+#[derive(Deserialize)]
+struct V1DirectoryHistory {
+    snapshot_id: Option<String>,
+    path: Option<String>,
+    max_commits_scanned: Option<String>,
+    max_output_bytes: Option<String>,
+}
+
+async fn v1_directory_history_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+/// Strict query whitelist and encoding check for
+/// `GET /api/v1/directory/history`: only `snapshot_id`, `path`,
+/// `max_commits_scanned` and `max_output_bytes` are accepted. Keys and values
+/// are validated once as strict percent-encoded UTF-8 without writing decoded
+/// values back, so the generic extractor performs the single form decode and
+/// there is no second decode. Unknown, duplicate and malformed parameters are
+/// typed 400.
+fn validate_directory_history_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(
+            key.as_str(),
+            "snapshot_id" | "path" | "max_commits_scanned" | "max_output_bytes"
+        ) {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/directory/history; only snapshot_id, path, max_commits_scanned and max_output_bytes are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/directory/history"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict decimal directory-history budget: default when omitted, accepted
+/// range 1..=max, never clamped. Empty, signed, fractional, non-digit and
+/// out-of-range values are typed 400.
+fn parse_directory_history_budget(
+    raw: Option<&str>,
+    name: &str,
+    default: usize,
+    max: usize,
+) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid {name} {raw:?}: expected an integer between 1 and {max}"
+        )));
+    }
+    let value: usize = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid {name} {raw:?}: expected an integer between 1 and {max}"
+        ))
+    })?;
+    if !(1..=max).contains(&value) {
+        return Err(ApiError::bad_request(format!(
+            "{name} {value} must be between 1 and {max}; values are not clamped"
+        )));
+    }
+    Ok(value)
+}
+
+async fn v1_directory_history(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1DirectoryHistory>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_directory_history_query_parameters(raw.as_deref())?;
+    let configured_root = st.history_repo_root.clone();
+    run(&st, move |s| v1_directory_history_in(s, p, configured_root)).await
+}
+
+/// `GET /api/v1/directory/history` — bounded read-only first-parent history
+/// for one literal repo-relative directory at the clean commit recorded in the
+/// pinned immutable snapshot (#93). This is a thin adapter over #92
+/// `directory_first_parent_history_for_snapshot`; it never reorders/filters
+/// entries, scans the store, switches reader/current, or returns repository
+/// root paths/cursors.
+fn v1_directory_history_in(
+    searcher: &Searcher,
+    p: V1DirectoryHistory,
+    configured_root: Option<PathBuf>,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().map(str::trim).unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/directory/history and must be non-empty"
+                .to_string(),
+        ));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let path = p.path.as_deref().ok_or_else(|| {
+        ApiError::bad_request(
+            "path is required for /api/v1/directory/history and must be a repo-relative directory path"
+                .to_string(),
+        )
+    })?;
+    let max_commits_scanned = parse_directory_history_budget(
+        p.max_commits_scanned.as_deref(),
+        "max_commits_scanned",
+        DEFAULT_MAX_COMMITS_SCANNED,
+        MAX_COMMITS_SCANNED,
+    )?;
+    let max_output_bytes = parse_directory_history_budget(
+        p.max_output_bytes.as_deref(),
+        "max_output_bytes",
+        DEFAULT_MAX_OUTPUT_BYTES,
+        MAX_OUTPUT_BYTES,
+    )?;
+    let repo_root = authorized_history_root(searcher, configured_root, "directory history")?;
+    let manifest = source_revision_manifest(searcher);
+    let options = DirectoryHistoryOptions {
+        max_commits_scanned,
+        max_output_bytes,
+    };
+    let history = directory_first_parent_history_for_snapshot(&repo_root, &manifest, path, options)
+        .map_err(directory_history_api_error)?;
+    Ok(Json(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "recorded_commit": history.recorded_commit,
+        "path": history.path,
+        "max_commits_scanned": history.max_commits_scanned,
+        "max_output_bytes": history.max_output_bytes,
+        "entries": history.entries.iter().map(history_entry_json).collect::<Vec<_>>(),
+        "commits_scanned": history.commits_scanned,
+        "output_bytes": history.output_bytes,
+        "has_next": history.has_next,
+        "range_exhausted": history.range_exhausted,
+        "complete": history.complete,
+        "truncated": history.truncated,
+        "shallow": history.shallow,
+        "renames_followed": history.renames_followed,
+        "rename_boundary_note": history.rename_boundary_note,
+        "incomplete_reasons": history
+            .incomplete_reasons
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect::<Vec<_>>(),
+    })))
+}
+
+fn directory_history_api_error(error: DirectoryHistoryError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        DirectoryHistoryError::History(inner) => history_api_error(inner),
+        DirectoryHistoryError::DirectoryUnavailable { .. } => ApiError::not_found(message),
+    }
 }
 
 #[derive(Deserialize)]
@@ -5452,6 +5635,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/search/ast",
             "/api/v1/file",
             "/api/v1/file/history",
+            "/api/v1/directory/history",
             FILE_HISTORY_PAGES_ENDPOINT,
             "/api/v1/file/blame",
             "/api/v1/file/diff",
@@ -5486,6 +5670,10 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "history_commit_scan_max": MAX_COMMITS_SCANNED,
             "history_output_bytes_default": DEFAULT_MAX_OUTPUT_BYTES,
             "history_output_bytes_max": MAX_OUTPUT_BYTES,
+            "directory_history_commit_scan_default": DEFAULT_MAX_COMMITS_SCANNED,
+            "directory_history_commit_scan_max": MAX_COMMITS_SCANNED,
+            "directory_history_output_bytes_default": DEFAULT_MAX_OUTPUT_BYTES,
+            "directory_history_output_bytes_max": MAX_OUTPUT_BYTES,
             "history_pages_page_size_default": page_limits.page_size_default,
             "history_pages_page_size_max": page_limits.page_size_max,
             "history_pages_max_active_sessions": page_limits.max_active_sessions,
@@ -5531,6 +5719,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "snapshot_catalog": true,
             "file_outline": true,
             "file_history": true,
+            "directory_history": true,
             "file_history_pages": st.file_history_pages.is_some(),
             "file_blame": true,
             "file_diff": st.file_diff_pair.is_some(),
@@ -8341,5 +8530,58 @@ mod tests {
                 .contains("snapshot metadata is missing"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn directory_history_error_mapping_splits_400_404_409_and_5xx() {
+        let invalid = directory_history_api_error(DirectoryHistoryError::History(
+            HistoryError::InvalidPath {
+                path: ".".to_string(),
+                reason: "bad path",
+            },
+        ));
+        assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid.code, "bad_request");
+        let unavailable =
+            directory_history_api_error(DirectoryHistoryError::DirectoryUnavailable {
+                commit: "a".repeat(40),
+                path: "dir".to_string(),
+                reason: "path exists but is not a tree",
+            });
+        assert_eq!(unavailable.status, StatusCode::NOT_FOUND);
+        assert_eq!(unavailable.code, "not_found");
+        assert!(unavailable.message.contains("not a tree"));
+        let revision = directory_history_api_error(DirectoryHistoryError::History(
+            HistoryError::SnapshotRevisionUnavailable {
+                kind: "unknown".to_string(),
+                status: "dirty".to_string(),
+                reason: "worktree is dirty".to_string(),
+            },
+        ));
+        assert_eq!(revision.status, StatusCode::CONFLICT);
+        assert_eq!(revision.code, "snapshot_revision_unavailable");
+        let missing = directory_history_api_error(DirectoryHistoryError::History(
+            HistoryError::MissingObject {
+                object: "b".repeat(40),
+                reason: "missing".to_string(),
+            },
+        ));
+        assert_eq!(missing.status, StatusCode::CONFLICT);
+        assert_eq!(missing.code, "history_object_missing");
+        let internal =
+            directory_history_api_error(DirectoryHistoryError::History(HistoryError::GitCommand {
+                operation: "cat-file -t",
+                message: "inner invariant".to_string(),
+            }));
+        assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(internal.code, "internal");
+        let response = internal.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "internal");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("entries").is_none());
     }
 }
