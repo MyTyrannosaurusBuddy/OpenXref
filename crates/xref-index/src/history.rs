@@ -1,12 +1,15 @@
-//! Independent read-only Git file-history, pinned line-blame and pinned
-//! single-file text-diff adapter over recorded single-repo snapshot revisions.
+//! Independent read-only Git file-history, first-parent directory-history,
+//! pinned line-blame and pinned single-file text-diff adapter over recorded
+//! single-repo snapshot revisions.
 //!
 //! Scope is deliberately narrow:
 //! - file history (`recent_file_history*` and the in-process paged
-//!   `open_file_history_session*`), default-semantics pinned line blame
-//!   (`pinned_file_blame*`), and bounded same-repository pinned single-file
-//!   text diff (`pinned_file_diff*`); no diff viewer, cross-repo history,
-//!   HTTP/UI pagination cursor, HTTP diff route, or automatic history index;
+//!   `open_file_history_session*`), fixed-snapshot first-parent directory
+//!   history (`directory_first_parent_history*`), default-semantics pinned
+//!   line blame (`pinned_file_blame*`), and bounded same-repository pinned
+//!   single-file text diff (`pinned_file_diff*`); no diff viewer, cross-repo
+//!   history, HTTP/UI pagination cursor, HTTP diff route, or automatic history
+//!   index;
 //! - both start at the recorded clean snapshot commit, never at live HEAD,
 //!   the worktree, or a request-supplied arbitrary revision/root;
 //! - only read-only Git plumbing (`rev-parse`, `rev-list`, `diff-tree`,
@@ -32,6 +35,14 @@
 //!   tree via `GIT_ATTR_SOURCE` (system attributes disabled);
 //! - partial/promisor clones are rejected explicitly (`UnsupportedRepository`)
 //!   rather than allowed to lazily fetch missing objects and report complete;
+//! - directory history (`directory_first_parent_history*`) is a single
+//!   bounded read-only query over one literal non-root directory path at a
+//!   fixed clean snapshot commit: it follows first-parent commits only and
+//!   compares the same-path tree object id against the first parent's tree
+//!   object id (never per-file diffs/blobs), records a merge once only when
+//!   its first-parent tree changed, treats a real root commit as comparison
+//!   against "no directory" while shallow boundaries are explicit partial
+//!   (never fabricated root creation), and does not follow directory renames;
 //! - one-shot history has bounded commit scan count, returned entry count and
 //!   metadata bytes; its paged session variant binds repo/commit/path once,
 //!   captures only a bounded commit sequence with one `rev-list`, keeps
@@ -58,6 +69,7 @@
 //! range or range past EOF) are explicit typed errors or incomplete results,
 //! never empty "complete" data.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -78,6 +90,7 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const RENAME_BOUNDARY_NOTE: &str = "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path";
+pub const DIRECTORY_RENAME_BOUNDARY_NOTE: &str = "directory history is for this literal repo-relative directory path only; directory renames are not followed and appear as a same-path deletion plus an addition at the new path";
 pub const DEFAULT_HISTORY_PAGE_SIZE: usize = DEFAULT_HISTORY_LIMIT;
 pub const MAX_HISTORY_PAGE_SIZE: usize = MAX_HISTORY_LIMIT;
 
@@ -210,6 +223,45 @@ impl FileHistorySessionOptions {
     }
 }
 
+/// Bounded budgets for one fixed-snapshot first-parent directory-history
+/// query. There is no result limit and no pagination; these budgets are
+/// independent instances per call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryHistoryOptions {
+    /// Maximum first-parent commits inspected (non-changing commits consume
+    /// budget too).
+    pub max_commits_scanned: usize,
+    /// Maximum cumulative serialized JSON bytes of returned entries.
+    pub max_output_bytes: usize,
+}
+
+impl Default for DirectoryHistoryOptions {
+    fn default() -> Self {
+        Self {
+            max_commits_scanned: DEFAULT_MAX_COMMITS_SCANNED,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+impl DirectoryHistoryOptions {
+    fn validate(self) -> Result<(), HistoryError> {
+        if !(1..=MAX_COMMITS_SCANNED).contains(&self.max_commits_scanned) {
+            return Err(HistoryError::InvalidCommitScanCap {
+                capacity: self.max_commits_scanned,
+                max: MAX_COMMITS_SCANNED,
+            });
+        }
+        if !(1..=MAX_OUTPUT_BYTES).contains(&self.max_output_bytes) {
+            return Err(HistoryError::InvalidOutputByteCap {
+                bytes: self.max_output_bytes,
+                max: MAX_OUTPUT_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryIncompleteReason {
     LimitReached,
@@ -305,6 +357,51 @@ pub struct FileHistory {
     pub renames_followed: bool,
     pub rename_boundary_note: &'static str,
     pub incomplete_reasons: Vec<HistoryIncompleteReason>,
+}
+
+/// One fixed-snapshot first-parent directory-history result. Entries reuse
+/// [`FileHistoryEntry`] commit metadata (newest to oldest) and never include
+/// file diff content. `has_next` mirrors #83's tri-state split for this
+/// single bounded query: it is true when the fixed bounded commit window
+/// still has uninspected commits after an output-byte cap stopped the scan
+/// (there is no pagination call); `range_exhausted` is true only when every
+/// commit in the configured window was inspected and no older first-parent
+/// ancestry was cut by `max_commits_scanned`; `complete` is true only when
+/// `range_exhausted` and no partial reason remains. A shallow repository is
+/// always partial, and a real root commit is compared with "no directory"
+/// only when the repository is not shallow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryHistory {
+    pub recorded_commit: String,
+    pub path: String,
+    pub max_commits_scanned: usize,
+    pub max_output_bytes: usize,
+    pub entries: Vec<FileHistoryEntry>,
+    pub commits_scanned: usize,
+    pub output_bytes: usize,
+    pub has_next: bool,
+    pub range_exhausted: bool,
+    pub complete: bool,
+    pub truncated: bool,
+    pub shallow: bool,
+    pub renames_followed: bool,
+    pub rename_boundary_note: &'static str,
+    pub incomplete_reasons: Vec<HistoryIncompleteReason>,
+}
+
+/// Typed error for fixed-snapshot directory history: shared read-only Git
+/// adapter/protection/input failures keep their [`HistoryError`] variants, and
+/// anchored directory availability has its own explicit variant.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DirectoryHistoryError {
+    #[error(transparent)]
+    History(#[from] HistoryError),
+    #[error("directory {path:?} is not available as a tree at recorded commit {commit}: {reason}")]
+    DirectoryUnavailable {
+        commit: String,
+        path: String,
+        reason: &'static str,
+    },
 }
 
 /// One page from an in-process [`FileHistorySession`]. `commits_scanned` and
@@ -828,12 +925,79 @@ fn missing_object_failure(
     }
 }
 
+fn valid_rev_list_max_count(arg: &str) -> bool {
+    let Some(value) = arg.strip_prefix("--max-count=") else {
+        return false;
+    };
+    if value.is_empty()
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return false;
+    }
+    let Ok(count) = value.parse::<usize>() else {
+        return false;
+    };
+    (1..=MAX_COMMITS_SCANNED.saturating_add(1)).contains(&count)
+}
+
 fn validate_read_only_git_args(args: &[String]) -> Result<(), String> {
     let subcommand = args.first().map(String::as_str).unwrap_or("");
     if !ALLOWED_READ_ONLY_GIT_SUBCOMMANDS.contains(&subcommand) {
         return Err(format!(
             "git subcommand {subcommand:?} is not in the read-only plumbing allowlist"
         ));
+    }
+    if subcommand == "rev-parse" {
+        let allowed = matches!(
+            args,
+            [_, flag]
+                if flag == "--show-toplevel" || flag == "--is-shallow-repository"
+        ) || matches!(
+            args,
+            [_, flag, path] if flag == "--git-path" && path == "info/attributes"
+        );
+        if !allowed {
+            return Err(
+                "git rev-parse is allowed only as --show-toplevel, --is-shallow-repository, or --git-path info/attributes"
+                    .to_string(),
+            );
+        }
+    }
+    if subcommand == "rev-list" {
+        let allowed = match args {
+            [_, max_count, commit] => {
+                valid_rev_list_max_count(max_count) && normalize_commit_id(commit).is_some()
+            }
+            [_, first_parent, max_count, commit] => {
+                first_parent == "--first-parent"
+                    && valid_rev_list_max_count(max_count)
+                    && normalize_commit_id(commit).is_some()
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(
+                "git rev-list is allowed only as [--first-parent] --max-count=<1..=4097> <full-commit>"
+                    .to_string(),
+            );
+        }
+    }
+    if subcommand == "ls-tree" {
+        let allowed = match args {
+            [_, nul, commit, separator, path] => {
+                nul == "-z"
+                    && normalize_commit_id(commit).is_some()
+                    && separator == "--"
+                    && validate_path(path).is_ok()
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(
+                "git ls-tree is allowed only as -z <full-commit> -- <normalized-path>".to_string(),
+            );
+        }
     }
     if subcommand == "blame" {
         let allowed = match args {
@@ -1909,6 +2073,181 @@ fn list_ancestors(
     Ok(commits)
 }
 
+fn list_first_parent_ancestors(
+    repo_root: &Path,
+    commit: &str,
+    max_commits: usize,
+) -> Result<Vec<String>, HistoryError> {
+    let rev_limit = max_commits.checked_add(1).ok_or(HistoryError::GitCommand {
+        operation: "rev-list",
+        message: "commit scan limit overflow".to_string(),
+    })?;
+    let output = run_git(
+        repo_root,
+        "rev-list",
+        &[
+            "rev-list".to_string(),
+            "--first-parent".to_string(),
+            format!("--max-count={rev_limit}"),
+            commit.to_string(),
+        ],
+        MAX_REV_LIST_OUTPUT_BYTES,
+    )?;
+    if output.stdout_truncated {
+        return Err(HistoryError::GitCommand {
+            operation: "rev-list",
+            message: "git output exceeded bound".to_string(),
+        });
+    }
+    if !output.success {
+        return Err(missing_object_failure(commit, "rev-list", &output));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut commits = Vec::new();
+    for line in text.lines() {
+        let oid = line.trim();
+        if oid.is_empty() {
+            continue;
+        }
+        let Some(oid) = normalize_commit_id(oid) else {
+            return Err(HistoryError::GitCommand {
+                operation: "rev-list",
+                message: "malformed commit id in rev-list output".to_string(),
+            });
+        };
+        commits.push(oid);
+    }
+    if commits.is_empty() {
+        return Err(HistoryError::GitCommand {
+            operation: "rev-list",
+            message: "rev-list returned no commits for a verified commit".to_string(),
+        });
+    }
+    Ok(commits)
+}
+
+enum DirectoryLookup {
+    Tree(String),
+    NonTree,
+    Missing,
+}
+
+fn lookup_directory_at_commit(
+    repo_root: &Path,
+    commit: &str,
+    path: &str,
+) -> Result<DirectoryLookup, HistoryError> {
+    let output = run_git(
+        repo_root,
+        "ls-tree",
+        &[
+            "ls-tree".to_string(),
+            "-z".to_string(),
+            commit.to_string(),
+            "--".to_string(),
+            path.to_string(),
+        ],
+        MAX_TREE_LOOKUP_BYTES,
+    )?;
+    if output.stdout_truncated {
+        return Err(HistoryError::GitCommand {
+            operation: "ls-tree",
+            message: "git output exceeded bound".to_string(),
+        });
+    }
+    if !output.success {
+        return Err(missing_object_failure(commit, "ls-tree", &output));
+    }
+    let mut found = DirectoryLookup::Missing;
+    for record in output.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+            return Err(HistoryError::GitCommand {
+                operation: "ls-tree",
+                message: "malformed ls-tree record".to_string(),
+            });
+        };
+        // The requested path is UTF-8; with -z Git emits the literal raw path
+        // bytes without quoting, so compare exact bytes to avoid prefix hits.
+        if &record[tab + 1..] != path.as_bytes() {
+            continue;
+        }
+        let meta = String::from_utf8_lossy(&record[..tab]);
+        let mut fields = meta.split_whitespace();
+        let _mode = fields.next();
+        let kind = fields.next();
+        let oid = fields.next();
+        if fields.next().is_some() {
+            return Err(HistoryError::GitCommand {
+                operation: "ls-tree",
+                message: "malformed ls-tree record".to_string(),
+            });
+        }
+        match (kind, oid) {
+            (Some("tree"), Some(oid)) => {
+                let Some(oid) = normalize_commit_id(oid) else {
+                    return Err(HistoryError::GitCommand {
+                        operation: "ls-tree",
+                        message: "malformed tree object id in ls-tree output".to_string(),
+                    });
+                };
+                found = DirectoryLookup::Tree(oid);
+            }
+            (Some(_), Some(_)) => {
+                found = DirectoryLookup::NonTree;
+            }
+            _ => {
+                return Err(HistoryError::GitCommand {
+                    operation: "ls-tree",
+                    message: "malformed ls-tree record".to_string(),
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn verify_directory_at_commit(
+    repo_root: &Path,
+    commit: &str,
+    path: &str,
+) -> Result<String, DirectoryHistoryError> {
+    match lookup_directory_at_commit(repo_root, commit, path)? {
+        DirectoryLookup::Tree(oid) => Ok(oid),
+        DirectoryLookup::NonTree => Err(DirectoryHistoryError::DirectoryUnavailable {
+            commit: commit.to_string(),
+            path: path.to_string(),
+            reason: "path exists but is not a tree",
+        }),
+        DirectoryLookup::Missing => Err(DirectoryHistoryError::DirectoryUnavailable {
+            commit: commit.to_string(),
+            path: path.to_string(),
+            reason: "directory does not exist in the recorded commit tree",
+        }),
+    }
+}
+
+fn cached_directory_tree(
+    repo_root: &Path,
+    commit: &str,
+    path: &str,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Result<Option<String>, HistoryError> {
+    if let Some(value) = cache.get(commit) {
+        return Ok(value.clone());
+    }
+    let value = match lookup_directory_at_commit(repo_root, commit, path)? {
+        // A missing path or a non-tree entry (blob/symlink/gitlink) both mean
+        // there is no directory tree at this literal path in that commit.
+        DirectoryLookup::Tree(oid) => Some(oid),
+        DirectoryLookup::NonTree | DirectoryLookup::Missing => None,
+    };
+    cache.insert(commit.to_string(), value.clone());
+    Ok(value)
+}
+
 fn commit_touches_path(repo_root: &Path, commit: &str, path: &str) -> Result<bool, HistoryError> {
     let output = run_git(
         repo_root,
@@ -2247,6 +2586,143 @@ pub fn open_file_history_session_for_snapshot(
 ) -> Result<FileHistorySession, HistoryError> {
     let commit = recorded_commit_from_snapshot(manifest)?;
     open_file_history_session(repo_root, &commit, path, options)
+}
+
+fn directory_history_with_validated_root(
+    repo_root: &Path,
+    recorded_commit: &str,
+    path: &str,
+    options: DirectoryHistoryOptions,
+) -> Result<DirectoryHistory, DirectoryHistoryError> {
+    let shallow = repository_is_shallow(repo_root)?;
+    verify_commit(repo_root, recorded_commit)?;
+    let anchor_tree = verify_directory_at_commit(repo_root, recorded_commit, path)?;
+    let commits =
+        list_first_parent_ancestors(repo_root, recorded_commit, options.max_commits_scanned)?;
+    let has_more_ancestry = commits.len() > options.max_commits_scanned;
+    let process_count = commits.len().min(options.max_commits_scanned);
+    let mut tree_cache = HashMap::new();
+    tree_cache.insert(recorded_commit.to_string(), Some(anchor_tree));
+    let mut entries = Vec::new();
+    let mut commits_scanned = 0usize;
+    let mut output_bytes = 0usize;
+    let mut output_limit_reached = false;
+    let mut next_index = 0usize;
+    while next_index < process_count && !output_limit_reached {
+        let commit = commits[next_index].clone();
+        let has_parent_in_sequence = next_index + 1 < commits.len();
+        let changed = if has_parent_in_sequence {
+            // With `rev-list --first-parent` the next commit in the captured
+            // sequence is this commit's first parent. Compare the same literal
+            // path's tree OID; never read blobs or per-file diffs.
+            let parent = commits[next_index + 1].clone();
+            let commit_tree = cached_directory_tree(repo_root, &commit, path, &mut tree_cache)?;
+            let parent_tree = cached_directory_tree(repo_root, &parent, path, &mut tree_cache)?;
+            commit_tree != parent_tree
+        } else if shallow {
+            // A shallow boundary's real first parent is unavailable. It must
+            // never be mistaken for a true root and recorded as an addition;
+            // ShallowRepository below keeps the whole result partial.
+            false
+        } else {
+            // Real root commit: compare the directory tree with "no directory".
+            cached_directory_tree(repo_root, &commit, path, &mut tree_cache)?.is_some()
+        };
+        commits_scanned += 1;
+        next_index += 1;
+        if !changed {
+            continue;
+        }
+        let Some(entry) = fetch_commit_entry(repo_root, &commit)? else {
+            output_limit_reached = true;
+            break;
+        };
+        let entry_size = serde_json::to_vec(&entry)
+            .map(|bytes| bytes.len())
+            .unwrap_or(usize::MAX);
+        if output_bytes.saturating_add(entry_size) > options.max_output_bytes {
+            output_limit_reached = true;
+            break;
+        }
+        output_bytes = output_bytes.saturating_add(entry_size);
+        entries.push(entry);
+    }
+    let bounded_sequence_end = next_index >= process_count;
+    let scan_limit_reached = has_more_ancestry && bounded_sequence_end;
+    let range_exhausted = bounded_sequence_end && !has_more_ancestry;
+    let has_next = !bounded_sequence_end;
+    let mut incomplete_reasons = Vec::new();
+    if scan_limit_reached {
+        incomplete_reasons.push(HistoryIncompleteReason::CommitScanLimitReached);
+    }
+    if output_limit_reached {
+        incomplete_reasons.push(HistoryIncompleteReason::OutputByteLimitReached);
+    }
+    if shallow {
+        incomplete_reasons.push(HistoryIncompleteReason::ShallowRepository);
+    }
+    let truncated = scan_limit_reached || output_limit_reached;
+    Ok(DirectoryHistory {
+        recorded_commit: recorded_commit.to_string(),
+        path: path.to_string(),
+        max_commits_scanned: options.max_commits_scanned,
+        max_output_bytes: options.max_output_bytes,
+        entries,
+        commits_scanned,
+        output_bytes,
+        has_next,
+        range_exhausted,
+        complete: range_exhausted && incomplete_reasons.is_empty(),
+        truncated,
+        shallow,
+        renames_followed: false,
+        rename_boundary_note: DIRECTORY_RENAME_BOUNDARY_NOTE,
+        incomplete_reasons,
+    })
+}
+
+/// Bounded read-only first-parent history for one literal non-root directory
+/// path at a recorded full commit id. The directory must exist as a Git tree
+/// at the recorded commit; a missing directory, a non-tree path and an
+/// unavailable commit are explicit typed errors. Each first-parent commit is
+/// compared with its first parent's same-path tree OID (tree add/change/delete
+/// records the commit once); side-branch commits are not listed, a merge is
+/// recorded only when its first-parent tree changed, directory renames are
+/// not followed, blobs are never read, and no live HEAD/worktree/CURRENT
+/// state is consulted. A shallow repository never turns its boundary commit
+/// into a fabricated root creation and is always `complete=false` with
+/// `ShallowRepository`. Unknown/missing objects fail typed, never empty
+/// complete history.
+pub fn directory_first_parent_history(
+    repo_root: &Path,
+    recorded_commit: &str,
+    path: &str,
+    options: DirectoryHistoryOptions,
+) -> Result<DirectoryHistory, DirectoryHistoryError> {
+    options.validate()?;
+    let recorded_commit =
+        normalize_commit_id(recorded_commit).ok_or_else(|| HistoryError::InvalidCommitId {
+            value: recorded_commit.to_string(),
+        })?;
+    validate_path(path)?;
+    ensure_supported_git_version()?;
+    verify_repo_root(repo_root)?;
+    ensure_not_partial_clone(repo_root)?;
+    directory_history_with_validated_root(repo_root, &recorded_commit, path, options)
+}
+
+/// Query fixed-snapshot first-parent directory history only from a clean
+/// single-repository snapshot manifest's `source_revision` block.
+/// Dirty/unknown/legacy/non-Git snapshots are rejected explicitly instead of
+/// being treated as empty history.
+pub fn directory_first_parent_history_for_snapshot(
+    repo_root: &Path,
+    manifest: &Value,
+    path: &str,
+    options: DirectoryHistoryOptions,
+) -> Result<DirectoryHistory, DirectoryHistoryError> {
+    let commit = recorded_commit_from_snapshot(manifest)?;
+    directory_first_parent_history(repo_root, &commit, path, options)
 }
 
 fn validate_blame_range(
@@ -3756,6 +4232,46 @@ mod tests {
             .validate(),
             Err(HistoryError::InvalidOutputByteCap { .. })
         ));
+        assert!(DirectoryHistoryOptions::default().validate().is_ok());
+        assert_eq!(
+            DirectoryHistoryOptions::default(),
+            DirectoryHistoryOptions {
+                max_commits_scanned: DEFAULT_MAX_COMMITS_SCANNED,
+                max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            }
+        );
+        assert!(matches!(
+            DirectoryHistoryOptions {
+                max_commits_scanned: 0,
+                ..Default::default()
+            }
+            .validate(),
+            Err(HistoryError::InvalidCommitScanCap { .. })
+        ));
+        assert!(matches!(
+            DirectoryHistoryOptions {
+                max_commits_scanned: MAX_COMMITS_SCANNED + 1,
+                ..Default::default()
+            }
+            .validate(),
+            Err(HistoryError::InvalidCommitScanCap { .. })
+        ));
+        assert!(matches!(
+            DirectoryHistoryOptions {
+                max_output_bytes: 0,
+                ..Default::default()
+            }
+            .validate(),
+            Err(HistoryError::InvalidOutputByteCap { .. })
+        ));
+        assert!(matches!(
+            DirectoryHistoryOptions {
+                max_output_bytes: MAX_OUTPUT_BYTES + 1,
+                ..Default::default()
+            }
+            .validate(),
+            Err(HistoryError::InvalidOutputByteCap { .. })
+        ));
         assert!(validate_path("src/a.c").is_ok());
         assert!(validate_path("-leading.txt").is_ok());
         for bad in [
@@ -3817,7 +4333,23 @@ mod tests {
             vec!["config", "--type=bool", "--get", "core.autocrlf"],
             vec!["var", "GIT_ATTR_GLOBAL"],
             vec!["rev-parse", "--show-toplevel"],
-            vec!["ls-tree", "-z", "HEAD", "--", "a.c"],
+            vec!["rev-parse", "--is-shallow-repository"],
+            vec!["rev-parse", "--git-path", "info/attributes"],
+            vec!["rev-list", "--max-count=4097", diff_old.as_str()],
+            vec![
+                "rev-list",
+                "--first-parent",
+                "--max-count=4097",
+                diff_old.as_str(),
+            ],
+            vec!["ls-tree", "-z", diff_old.as_str(), "--", "a.c"],
+            vec![
+                "ls-tree",
+                "-z",
+                diff_old.as_str(),
+                "--",
+                "src/中文 空格%字面",
+            ],
             allowed_diff.clone(),
         ] {
             assert!(
@@ -3862,6 +4394,29 @@ mod tests {
             vec!["fetch"],
             vec!["status"],
             vec!["checkout"],
+            vec!["rev-parse", "HEAD"],
+            vec!["rev-parse", "--verify", diff_old.as_str()],
+            vec!["rev-parse"],
+            vec!["rev-list", diff_old.as_str()],
+            vec!["rev-list", "--max-count=0", diff_old.as_str()],
+            vec!["rev-list", "--max-count=4098", diff_old.as_str()],
+            vec!["rev-list", "--max-count=05", diff_old.as_str()],
+            vec!["rev-list", "--max-count=1", "HEAD"],
+            vec!["rev-list", "--all", "--max-count=1", diff_old.as_str()],
+            vec!["rev-list", "--first-parent", diff_old.as_str()],
+            vec![
+                "rev-list",
+                "--max-count=1",
+                "--first-parent",
+                diff_old.as_str(),
+            ],
+            vec!["rev-list", "--first-parent", "--max-count=1", "short"],
+            vec!["ls-tree", "-z", "HEAD", "--", "a.c"],
+            vec!["ls-tree", "-r", "-z", diff_old.as_str(), "--", "a.c"],
+            vec!["ls-tree", "-z", diff_old.as_str(), "a.c"],
+            vec!["ls-tree", "-z", diff_old.as_str(), "--", "../a.c"],
+            vec!["ls-tree", "-z", diff_old.as_str(), "--", "."],
+            vec!["ls-tree", "-z", diff_old.as_str(), "--", "a.c", "extra"],
         ] {
             assert!(
                 validate_read_only_git_args(&git_args(&rejected)).is_err(),

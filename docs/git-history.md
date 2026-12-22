@@ -1,7 +1,8 @@
-# 只读 Git 文件历史 adapter、分页会话与 HTTP 入口（#45/#70/#83）
+# 只读 Git 文件历史 adapter、分页会话、单目录历史与 HTTP 入口（#45/#70/#83/#92）
 
 本文件覆盖库内只读 Git history adapter（`crates/xref-index/src/history.rs`，
-#45）及其固定快照进程内分页会话（#83）、固定提交单文件历史的只读 HTTP 入口
+#45）及其固定快照进程内分页会话（#83）、固定快照单目录 first-parent 库查询
+（#92）、固定提交单文件历史的只读 HTTP 入口
 （`GET /api/v1/file/history`，#70，见 `docs/api-v1.md` 第 4.2 节；HTTP 入口无
 分页 cursor，保持 #70 契约）。固定快照的行范围只读 blame 库接口（#77）与同仓
 单文件只读文本 diff 库接口（#80）是同一模块内的独立契约，分别见
@@ -242,6 +243,99 @@ loop {
   规则 `UnsupportedRepository` 拒绝，Git 版本/只读 config 保护完全复用既有
   `run_git` 白名单与环境隔离。
 
+## 固定快照单目录 first-parent 历史（#92，库内单次查询）
+
+`crates/xref-index/src/history.rs` 提供 `directory_first_parent_history` /
+`directory_first_parent_history_for_snapshot`、`DirectoryHistoryOptions`、
+`DirectoryHistory`、`DirectoryHistoryError`（以及
+`DIRECTORY_RENAME_BOUNDARY_NOTE`）。这是**仅库内**的
+单次只读查询：不做 HTTP/Web/MCP/分页/跨项目/全祖先图/目录重命名追踪/历史全文
+索引，不改 #70/#83 单文件协议，不新增持久化格式或依赖 #67。
+
+- **入口与只读约束**：低层入口显式接收完整 40/64 hex `recorded_commit` 与非根
+  规范仓库相对目录路径（`validate_path`：非空、无绝对路径/`.`/`..`/空段/
+  反斜杠/控制字符、长度 <=4096；首尾空格、中文、字面 `%`/`_`/`*`/`[1]` 等均
+  按原字面）；oracle 入口 `directory_first_parent_history_for_snapshot` 仅从
+  clean single-repo manifest 的 `source_revision` 取固定 commit（dirty/
+  unknown/legacy/非 Git 返回 typed `SnapshotRevisionUnavailable`，绝不读
+  CURRENT/HEAD/脏工作树）。复用 #68/#70 的 Git >=2.45、单一 worktree
+  top-level、`GIT_NO_LAZY_FETCH=1`、partial/promisor 拒绝、`GIT_CONFIG`
+  移除、可选锁/literal pathspec 关闭与环境隔离，不 checkout、不 fetch、不
+  从 CURRENT/脏工作树补历史；错/缺 commit 返回 `InvalidCommitId`/
+  `CommitUnavailable`，部分克隆返回 `UnsupportedRepository`。这些共享保护
+  错误通过 `DirectoryHistoryError::History(HistoryError)` 透出；锚定 commit
+  上的目录必须存在且为 Git **tree**：普通文件（blob/symlink/gitlink）与缺
+  目录分别是 typed `DirectoryHistoryError::DirectoryUnavailable`，带明确
+  `reason`，绝不当空历史。
+- **first-parent 语义与 tree OID 比较**：入口严格校验 shape 后只调用一次
+  `git rev-list --first-parent --max-count=max_commits_scanned+1 <full-commit>`
+  取得有界 first-parent 序列（白名单只接受该固定形状或既有单文件
+  `--max-count` 形状与完整 commit，拒绝任意 flag/顺序/非法上限）。随后对每个
+  被检查 commit 以固定 shape `git ls-tree -z <full-commit> -- <literal-path>`
+  取得**同一字面目录路径**的 tree OID（不 `-r`、不读 blob、不逐文件 diff；
+  `rev-parse`/`ls-tree`/`rev-list` 参数只放行固定安全形状）；缺失路径或
+  non-tree 条目（例如目录被同路径 blob 替换，或 blob 被目录替换）都按“无目录
+  树”比较。与第一父提交的同路径 tree OID 不同（树新增、递归内容变化、删除，
+  含 tree→blob/blob→tree 边界一次）才记录该 commit 一次；真实根 commit 与
+  “无目录”比较（根处缺少该目录不记录）；merge 仅在它改变了第一父的同路径树
+  时记 merge 自身一次，旁支提交不单列；目录 rename 当同路径删除/新增处理、
+  不跟随，也不把 `src/a` 与 `src/ab` 之类前缀当命中。tree OID 查询有缓存：
+  锚定树 OID 验证后复用，每个被检查 commit 只读自身/父树所需 OID，
+  `ls-tree` 调用数 <= `commits_scanned + 1`（被 `max_commits_scanned` 截断时
+  父 lookahead 树 OID 读取计入上界，但不计入 `commits_scanned`）。仅命中
+  commit 才 raw `cat-file commit` 读取并复用 `FileHistoryEntry` 元数据
+  （`commit`/`parents`/author/email/times/subject；不附文件 diff）。
+- **浅历史与缺对象**：`rev-parse --is-shallow-repository=true` 时始终返回
+  `shallow=true`、`incomplete_reasons` 含 `shallow_repository`、
+  `complete=false`（即使无 cap）。first-parent 序列末端没有可用第一父的
+  shallow 边界 commit 跳过树变更判定，**绝不与“无目录”比较而误报根创建/删除**；
+  边界之前的新提交正常与第一父 tree OID 比较。缺对象（缺祖先 commit 的
+  `rev-list`、缺根/祖先 tree 的 `ls-tree`）返回 typed `MissingObject`，不伪造
+  空历史或完整结果。
+- **预算、结束语义与字段**：`DirectoryHistoryOptions { max_commits_scanned
+  （默认 256，硬上限 4096）, max_output_bytes（默认 256 KiB，硬上限 1 MiB） }`，
+  每次调用独立，无 result limit/无分页；非法值复用 typed
+  `InvalidCommitScanCap`/`InvalidOutputByteCap`。每检查一个 commit（命中或未
+  命中）`commits_scanned += 1`；`output_bytes` 为返回 entries 的序列化 JSON
+  字节累计。命中 commit 的 raw metadata 超过 1 MiB 或该 entry 加入后超过
+  `max_output_bytes` 时不包含该 entry，记录已检查该 commit 并停止扫描后续
+  commit；`max_output_bytes=1` 可返回空 entries 的 partial，绝不是空 complete。
+  `DirectoryHistory` 字段：`recorded_commit`、`path`、`max_commits_scanned`、
+  `max_output_bytes`、`entries[]`（`FileHistoryEntry` 复用）、`commits_scanned`、
+  `output_bytes`、`has_next`、`range_exhausted`、`complete`、`truncated`、
+  `shallow`、`renames_followed=false`、`rename_boundary_note`、
+  `incomplete_reasons[]`。结束语义沿用 #83 三分：
+  - `has_next`：本次单次查询因 output cap 提前停止时，固定有界窗口（前
+    `max_commits_scanned` 个 first-parent commit）仍有未检查 commit 则为 true
+    （没有继续分页的 API 调用）；完整结束、scan cap 用完窗口或 output cap
+    恰在窗口最后一个 commit 时为 false。
+  - `range_exhausted`：固定有界窗口全部检查且不存在被 `max_commits_scanned`
+    截掉的更早 first-parent 祖先（`rev-list` max+1 lookahead 判定）；scan cap
+    或 output cap 提前终止时为 false，shallow-only 可为 true。
+  - `complete = range_exhausted && incomplete_reasons.is_empty()`；
+    `truncated` 仅反映 cap 类原因（scan/output），不因 shallow 变 true；
+    `incomplete_reasons[]` 固定顺序 `commit_scan_limit_reached`、
+    `output_byte_limit_reached`、`shallow_repository`（可并存）；`has_next` 与
+    `range_exhausted` 不会同为 true；未查完绝不标完整。
+- **测试与回归**：`crates/xref-index/tests/git_directory_history.rs` 6 项真实
+  临时 Git：独立 oracle（`git rev-list --first-parent` + 每 commit 目标 tree
+  OID/`rev-parse`+`cat-file -t`，`git show` metadata 逐字段）对拍递归子目录、
+  同名前缀 `..._extra`、删除再创建、真实根、第一父 merge 树变化与不变化、
+  rename 不跟随、字面中文/空格/`%_[]` 路径、blob↔tree 类型变化；A/B 固定
+  manifest + 后续 C/dirty/untracked 不泄入且 `.git`/worktree 字节不变；shallow
+  边界（含 anchor 恰为边界、scan/output 与 shallow 原因并存）不误报根创建且
+  永不 complete；commit scan cap、output cap（两 entry/1 byte/恰在最后 commit/
+  与 scan cap 并存）、单 root output cap；缺父 commit / 缺 root tree 对象 typed
+  `MissingObject`；非法 options/commit/路径/文件/缺目录/dirty/legacy/错 pin/
+  non-Git/partial marker typed 拒绝。`crates/xref-index/tests/
+  git_directory_history_trace.rs` 1 项 `GIT_TRACE` 证明：每次查询仅一次
+  `rev-list --first-parent --max-count=...`、`ls-tree` 调用 <=
+  `commits_scanned+1`（有界时恰为 `commits_scanned+1`）、仅命中 commit 读
+  `cat-file commit`、无 `diff-tree`/`diff`/`blame`/blob read/fetch/checkout/
+  status 且 repo/worktree 字节不变。回归 #70/#83：`git_history` 9、
+  `git_history_paged` 10、`git_history_paged_trace` 1 及 `history::tests`
+  6 项全部保持通过。
+
 ## HTTP 分页适配（#84）
 
 `GET /api/v1/file/history/pages` 是 #83 `FileHistorySession` 的独立 HTTP
@@ -284,7 +378,10 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
   `InvalidOutputByteCap`、`InvalidCommitId`、`InvalidPath`、`NotGitRepository`、
   `CommitUnavailable`、`PathUnavailable`、`MissingObject`、
   `UnsupportedGitVersion`、`UnsupportedRepository`、`MalformedCommit`、
-  `GitCommand`、`SnapshotRevisionUnavailable`。
+  `GitCommand`、`SnapshotRevisionUnavailable`；目录查询专用
+  `DirectoryHistoryError` 包装 `HistoryError` 并新增
+  `DirectoryUnavailable { commit, path, reason }`（不改变 #70/#83/HTTP 的
+  `HistoryError` 协议）。
 - 缺对象测试：删除 recorded commit 对象 -> `CommitUnavailable`；删除祖先对象
   -> `MissingObject`；删除普通仓库 tree 对象 -> `MissingObject`（`ls-tree` fail
   closed，不会完整空历史）。真实 `file://` partial clone（`--filter=tree:0`，
