@@ -3015,6 +3015,15 @@ URL 协议、候选排序，不做模糊、qualified、分页、跨索引或自�
   URL/history 与重试管线；`409` 仍更新 stats Reload 但不关闭建议/错误。
   建议选中不提前写历史；仅 `openFile` 成功提交时才写文件 URL/history；建议
   选中不请求编辑器焦点（焦点留在输入框或用户已移走位置）。
+- **每请求 loading 归属与跨入口接管**：每个定位请求实例拥有自己的 loading 节点
+  引用与 `row` `aria-busy` 状态；新请求接管（无论来自手动候选结果入口的
+  `resultsEl` 还是建议入口的 `#symbol-prefix-suggestions`）或 `clearXref`/
+  失效时，按**请求实例**移除前一个请求的 loading 节点并清除其设置的行忙（两个
+  入口的 `messageTarget` 不同，不能只清新入口容器）；`finally` 只移除自己创建
+  的 loading 节点，且仅当 `activeSymbolLocationRequest === request`（仍是该行
+  当前请求）时才清 `aria-busy`/置空 active。因此迟到的手动 A 响应/finally 不会
+  残留 `Locating A…`、不会清掉同一行更新请求的 loading/busy、不会覆盖建议 B
+  的成功文件视图或失败提示、不会改变 URL/history/候选与建议列表。
 - **键盘与焦点**：建议可见时输入框 Esc 只关闭建议（不清空输入、不 blur、
   不提交）；ArrowDown/ArrowUp 只移动 active（初始无高亮）；Enter 仅在
   `active >= 0` 时选中建议并设置 `suggestionEnterConsumed`，无高亮时仍走
@@ -3031,7 +3040,10 @@ URL 协议、候选排序，不做模糊、qualified、分页、跨索引或自�
   IME pending/在途/维护标志/合成键；建议请求 409/wrong pin/500 passive 错误；
   no_readable/404/文件 503 保留建议并重试；建议不覆盖已提交 #106 候选结果；
   慢候选跨输入/模式/焦点/历史丢弃；慢定位/慢文件跨另一选择/输入/模式丢弃；
-  全套 `npm run test:ui` **232 passed**）。
+  以及 #107 复核 P2 三项：手动 A 在途→建议 B no_readable→A 晚到无过时提示且
+  候选/建议/URL/history 保留、手动 A 在途→建议 B located 成功→A 晚到不残留
+  提示或替换文件视图、同手动行旧请求迟到 finally 不清新请求的 loading/busy；
+  全套 `npm run test:ui` **235 passed**）。
   `web/tests/symbol-prefix-suggestions-real.e2e.ts` 新增 2 项真实 Git A/B
   双代 + 实际 TCP `xref serve --snapshot` + Chromium 测试：逐字输入触发
   `limit=8` 建议并与真实 #103/#105 HTTP 逐项对拍、同名两 ID 分别定位

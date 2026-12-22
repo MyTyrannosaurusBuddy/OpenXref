@@ -19854,3 +19854,535 @@ test('symbol prefix suggestion slow location and file responses are dropped afte
   expect(new URL(page.url()).searchParams.get('mode')).toBeNull()
   expect(new URL(page.url()).searchParams.get('q')).toBe('fileslow')
 })
+
+test('cross-entry symbol location loading state is released per request and late manual A leaves no stale prompt after suggestion B fails', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  interface Gate {
+    promise: Promise<void>
+    release: () => void
+    started: Promise<void>
+    markStarted: () => void
+  }
+  const makeGate = (): Gate => {
+    let release!: () => void
+    let markStarted!: () => void
+    const promise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    return { promise, release, started, markStarted }
+  }
+  const manualA = symbolEntry(7001, 'manual_a')
+  const suggestionB = symbolEntry(7002, 'sugg_b')
+  const gateA = makeGate()
+  const locationRequests: URL[] = []
+  const locationHttpRequests: URL[] = []
+  const fileRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        if (prefix === 'sugg') {
+          return {
+            json: symbolNamePrefixResponse(
+              snapshot,
+              prefix,
+              [suggestionB],
+              false,
+              8,
+            ),
+          }
+        }
+        return { json: symbolNamePrefixResponse(snapshot, prefix, [], false, 8) }
+      }
+      if (prefix === 'manual') {
+        return {
+          json: symbolNamePrefixResponse(
+            snapshot,
+            prefix,
+            [manualA],
+            false,
+            20,
+          ),
+        }
+      }
+      return { json: symbolNamePrefixResponse(snapshot, prefix, [], false, 20) }
+    },
+    symbolLocationGate: async (url) => {
+      if (url.searchParams.get('symbol_id') === '7001') {
+        gateA.markStarted()
+        await gateA.promise
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 7001) {
+        return {
+          json: symbolLocationLocated(snapshot, 7001, manualA, {
+            path: 'src/defs.c',
+            role: 'definition',
+            line: 1,
+          }),
+        }
+      }
+      return {
+        json: {
+          snapshot_id: snapshot,
+          symbol_id: id,
+          name: suggestionB.name,
+          scheme: suggestionB.scheme,
+          kind: suggestionB.kind,
+          lang: suggestionB.lang,
+          container: suggestionB.container,
+          status: 'no_readable_location',
+        },
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/symbols/location') {
+      locationHttpRequests.push(url)
+    }
+    if (pathname === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('manual')
+  await input.press('Enter')
+  const manualRow = page.locator('.symbol-prefix-hit[data-symbol-id="7001"]')
+  await expect(manualRow).toHaveCount(1)
+  await expect(manualRow.locator('.tx')).toContainText('manual_a')
+  const searchUrl = page.url()
+  const searchHistory = await page.evaluate(() => history.length)
+
+  // Manual A is in flight with its own loading node and row busy state.
+  await manualRow.click()
+  await gateA.started
+  const resultsLoading = page.locator('#results .symbol-location-loading')
+  await expect(resultsLoading).toBeVisible()
+  await expect(resultsLoading).toContainText('Locating manual_a in snapshot')
+  await expect(manualRow).toHaveAttribute('aria-busy', 'true')
+  expect(locationHttpRequests).toHaveLength(1)
+  expect(fileRequests).toHaveLength(0)
+
+  // Select suggestion B from the other entry point while A is still pending.
+  await input.focus()
+  await input.fill('sugg')
+  await page.clock.runFor(250)
+  const suggestionRows = page.locator('.symbol-prefix-suggestion')
+  await expect(suggestionRows).toHaveCount(1)
+  await expect(page.locator('#results .symbol-location-loading')).toHaveCount(1)
+  await suggestionRows.click()
+  const suggestionNoReadable = page.locator(
+    '#symbol-prefix-suggestions .symbol-location-no-readable',
+  )
+  await expect(suggestionNoReadable).toBeVisible()
+  await expect(suggestionNoReadable).toHaveAttribute('data-symbol-id', '7002')
+  await expect(suggestionNoReadable).toContainText('No readable location for sugg_b')
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(1)
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(1)
+  await expect(page.locator('.symbol-prefix-hit .tx')).toContainText('manual_a')
+  await expect(manualRow).not.toHaveAttribute('aria-busy', 'true')
+  await expect(page.locator('.symbol-location-loading')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('Locating manual_a')
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('#filebar')).toBeHidden()
+  expect(page.url()).toBe(searchUrl)
+  expect(await page.evaluate(() => history.length)).toBe(searchHistory)
+  expect(locationHttpRequests).toHaveLength(2)
+  expect(locationRequests).toHaveLength(1)
+  expect(fileRequests).toHaveLength(0)
+
+  // Release late manual A: it must not resurrect its loading prompt, open a
+  // file, clear B's error/row, or change URL/history.
+  gateA.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.symbol-location-loading')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('Locating manual_a')
+  await expect(suggestionNoReadable).toBeVisible()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(1)
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(1)
+  await expect(page.locator('.symbol-prefix-hit .tx')).toContainText('manual_a')
+  await expect(manualRow).not.toHaveAttribute('aria-busy', 'true')
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('#filebar')).toBeHidden()
+  expect(page.url()).toBe(searchUrl)
+  expect(await page.evaluate(() => history.length)).toBe(searchHistory)
+  expect(locationHttpRequests).toHaveLength(2)
+  expect(locationRequests).toHaveLength(2)
+  expect(fileRequests).toHaveLength(0)
+})
+
+test('cross-entry suggestion success releases manual loading and late manual A cannot leave stale prompt or replace the file view', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  interface Gate {
+    promise: Promise<void>
+    release: () => void
+    started: Promise<void>
+    markStarted: () => void
+  }
+  const makeGate = (): Gate => {
+    let release!: () => void
+    let markStarted!: () => void
+    const promise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    return { promise, release, started, markStarted }
+  }
+  const manualC = symbolEntry(7003, 'manual_c')
+  const suggestionD = symbolEntry(7004, 'sugg_d')
+  const gateC = makeGate()
+  const locationHttpRequests: URL[] = []
+  const fileRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        if (prefix === 'sugg2') {
+          return {
+            json: symbolNamePrefixResponse(
+              snapshot,
+              prefix,
+              [suggestionD],
+              false,
+              8,
+            ),
+          }
+        }
+        return { json: symbolNamePrefixResponse(snapshot, prefix, [], false, 8) }
+      }
+      if (prefix === 'manual2') {
+        return {
+          json: symbolNamePrefixResponse(
+            snapshot,
+            prefix,
+            [manualC],
+            false,
+            20,
+          ),
+        }
+      }
+      return { json: symbolNamePrefixResponse(snapshot, prefix, [], false, 20) }
+    },
+    symbolLocationGate: async (url) => {
+      if (url.searchParams.get('symbol_id') === '7003') {
+        gateC.markStarted()
+        await gateC.promise
+      }
+    },
+    symbolLocation: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 7003) {
+        return {
+          json: symbolLocationLocated(snapshot, 7003, manualC, {
+            path: 'src/defs.c',
+            role: 'definition',
+            line: 1,
+          }),
+        }
+      }
+      return {
+        json: symbolLocationLocated(snapshot, 7004, suggestionD, {
+          path: 'src/include.c',
+          role: 'declaration',
+          line: 2,
+        }),
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/symbols/location') {
+      locationHttpRequests.push(url)
+    }
+    if (pathname === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('manual2')
+  await input.press('Enter')
+  const manualRow = page.locator('.symbol-prefix-hit[data-symbol-id="7003"]')
+  await expect(manualRow).toHaveCount(1)
+
+  await manualRow.click()
+  await gateC.started
+  await expect(page.locator('#results .symbol-location-loading')).toContainText(
+    'Locating manual_c in snapshot',
+  )
+  await expect(manualRow).toHaveAttribute('aria-busy', 'true')
+  expect(locationHttpRequests).toHaveLength(1)
+
+  await input.focus()
+  await input.fill('sugg2')
+  await page.clock.runFor(250)
+  const suggestionRows = page.locator('.symbol-prefix-suggestion')
+  await expect(suggestionRows).toHaveCount(1)
+  await suggestionRows.click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('declaration')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-id',
+    '7004',
+  )
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.symbol-location-loading')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('Locating manual_c')
+  await expect(manualRow).not.toHaveAttribute('aria-busy', 'true')
+  expect(locationHttpRequests).toHaveLength(2)
+  expect(fileRequests).toHaveLength(1)
+  expect(fileRequests[0].searchParams.get('path')).toBe('src/include.c')
+  expect(fileRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  let url = new URL(page.url())
+  expect(url.searchParams.get('path')).toBe('src/include.c')
+  expect(url.searchParams.get('line')).toBe('2')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  const fileUrl = page.url()
+  const fileHistory = await page.evaluate(() => history.length)
+
+  gateC.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(page.locator('#filebar')).not.toContainText('src/defs.c')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('declaration')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-id',
+    '7004',
+  )
+  await expect(page.locator('.symbol-location-loading')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('Locating manual_c')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(1)
+  expect(locationHttpRequests).toHaveLength(2)
+  expect(fileRequests).toHaveLength(1)
+  expect(page.url()).toBe(fileUrl)
+  expect(await page.evaluate(() => history.length)).toBe(fileHistory)
+})
+
+test('late symbol location finally does not clear a newer request busy state on the same manual row', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  interface Gate {
+    promise: Promise<void>
+    release: () => void
+    started: Promise<void>
+    markStarted: () => void
+  }
+  const makeGate = (): Gate => {
+    let release!: () => void
+    let markStarted!: () => void
+    const promise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    return { promise, release, started, markStarted }
+  }
+  const manualRetry = symbolEntry(7005, 'manual_retry')
+  const suggestionB = symbolEntry(7006, 'sugg_close')
+  const gate1 = makeGate()
+  const gate2 = makeGate()
+  let gateCount = 0
+  const locationHttpRequests: URL[] = []
+  const fileRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        if (prefix === 'sugg') {
+          return {
+            json: symbolNamePrefixResponse(
+              snapshot,
+              prefix,
+              [suggestionB],
+              false,
+              8,
+            ),
+          }
+        }
+        return { json: symbolNamePrefixResponse(snapshot, prefix, [], false, 8) }
+      }
+      if (prefix === 'manual') {
+        return {
+          json: symbolNamePrefixResponse(
+            snapshot,
+            prefix,
+            [manualRetry],
+            false,
+            20,
+          ),
+        }
+      }
+      return { json: symbolNamePrefixResponse(snapshot, prefix, [], false, 20) }
+    },
+    symbolLocationGate: async (url) => {
+      if (url.searchParams.get('symbol_id') === '7005') {
+        gateCount += 1
+        if (gateCount === 1) {
+          gate1.markStarted()
+          await gate1.promise
+        } else if (gateCount === 2) {
+          gate2.markStarted()
+          await gate2.promise
+        }
+      }
+    },
+    symbolLocation: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 7005) {
+        return {
+          json: symbolLocationLocated(snapshot, 7005, manualRetry, {
+            path: 'src/defs.c',
+            role: 'definition',
+            line: 1,
+          }),
+        }
+      }
+      return {
+        json: {
+          snapshot_id: snapshot,
+          symbol_id: id,
+          name: suggestionB.name,
+          scheme: suggestionB.scheme,
+          kind: suggestionB.kind,
+          lang: suggestionB.lang,
+          container: suggestionB.container,
+          status: 'no_readable_location',
+        },
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/symbols/location') {
+      locationHttpRequests.push(url)
+    }
+    if (pathname === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('manual')
+  await input.press('Enter')
+  const manualRow = page.locator('.symbol-prefix-hit[data-symbol-id="7005"]')
+  await expect(manualRow).toHaveCount(1)
+  const searchUrl = page.url()
+  const searchHistory = await page.evaluate(() => history.length)
+
+  // First manual request A is held with its loading node.
+  await manualRow.click()
+  await gate1.started
+  await expect(page.locator('#results .symbol-location-loading')).toContainText(
+    'Locating manual_retry in snapshot',
+  )
+  await expect(manualRow).toHaveAttribute('aria-busy', 'true')
+  expect(locationHttpRequests).toHaveLength(1)
+
+  // Suggestion B no_readable takes over, releases A's loading/busy, then
+  // finishes (active request becomes null) while A is still pending.
+  await input.focus()
+  await input.fill('sugg')
+  await page.clock.runFor(250)
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(1)
+  await page.locator('.symbol-prefix-suggestion').click()
+  await expect(
+    page.locator('#symbol-prefix-suggestions .symbol-location-no-readable'),
+  ).toBeVisible()
+  await expect(page.locator('.symbol-location-loading')).toHaveCount(0)
+  await expect(manualRow).not.toHaveAttribute('aria-busy', 'true')
+  await input.press('Escape')
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  expect(locationHttpRequests).toHaveLength(2)
+
+  // Selecting the same manual row again starts a newer request for that row
+  // while the old A request is still unresolved.
+  await manualRow.click()
+  await gate2.started
+  await expect(page.locator('#results .symbol-location-loading')).toHaveCount(1)
+  await expect(page.locator('#results .symbol-location-loading')).toContainText(
+    'Locating manual_retry in snapshot',
+  )
+  await expect(manualRow).toHaveAttribute('aria-busy', 'true')
+  expect(locationHttpRequests).toHaveLength(3)
+
+  // Releasing the old A request must not remove the newer loading node or
+  // clear the newer request's busy state on the same row.
+  gate1.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('#results .symbol-location-loading')).toHaveCount(1)
+  await expect(page.locator('#results .symbol-location-loading')).toContainText(
+    'Locating manual_retry in snapshot',
+  )
+  await expect(manualRow).toHaveAttribute('aria-busy', 'true')
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('#filebar')).toBeHidden()
+  expect(page.url()).toBe(searchUrl)
+  expect(await page.evaluate(() => history.length)).toBe(searchHistory)
+  expect(fileRequests).toHaveLength(0)
+
+  // Releasing the newer request commits normally and clears its loading/busy.
+  gate2.release()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('definition')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-id',
+    '7005',
+  )
+  await expect(page.locator('.symbol-location-loading')).toHaveCount(0)
+  await expect(manualRow).not.toHaveAttribute('aria-busy', 'true')
+  expect(locationHttpRequests).toHaveLength(3)
+  expect(fileRequests).toHaveLength(1)
+  let url = new URL(page.url())
+  expect(url.searchParams.get('path')).toBe('src/defs.c')
+  expect(url.searchParams.get('line')).toBe('1')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})

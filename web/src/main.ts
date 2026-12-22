@@ -1051,6 +1051,7 @@ let activeSymbolLocationRequest: {
   snapshotId: string
   symbolId: number
   row: HTMLButtonElement
+  loading: HTMLElement | null
 } | null = null
 interface SymbolPrefixCandidateView {
   response: SymbolNamePrefixResponse
@@ -3155,13 +3156,23 @@ function cancelPendingSymbolPrefixFirstPage() {
 /** Invalidate any in-flight symbol-prefix first-page/location lookup and
  * clear the transient location message without touching other modes'
  * committed views/requests, URL/history, stats or view/search/detail epochs. */
+function cleanupSymbolLocationRequest(
+  request: NonNullable<typeof activeSymbolLocationRequest>,
+) {
+  request.loading?.remove()
+  if (request.row.isConnected) {
+    request.row.removeAttribute('aria-busy')
+  }
+}
+
 function invalidateSymbolPrefixLocation() {
-  if (activeSymbolLocationRequest?.row.isConnected) {
-    activeSymbolLocationRequest.row.removeAttribute('aria-busy')
+  const pending = activeSymbolLocationRequest
+  if (pending) {
+    cleanupSymbolLocationRequest(pending)
+    activeSymbolLocationRequest = null
   }
   cancelPendingSymbolPrefixFirstPage()
   symbolLocationRequestSeq += 1
-  activeSymbolLocationRequest = null
   activeSymbolPrefixCandidates = null
   clearSymbolLocationMessage()
 }
@@ -3410,13 +3421,21 @@ async function runSymbolLocationSelection(
     return
   }
   const seq = ++symbolLocationRequestSeq
-  activeSymbolLocationRequest = {
+  // Taking over a pending selection from either entry point (manual result
+  // row or suggestion row) must release the previous request instance's own
+  // loading node and row busy state, since each entry has a different
+  // messageTarget container.
+  const previous = activeSymbolLocationRequest
+  if (previous) cleanupSymbolLocationRequest(previous)
+  const request = {
     seq,
     kind: sourceKind,
     snapshotId: pin,
     symbolId,
     row,
+    loading: null as HTMLElement | null,
   }
+  activeSymbolLocationRequest = request
   clearSymbolLocationMessagesIn(messageTarget)
   row.setAttribute('aria-busy', 'true')
   const isSuggestion = sourceKind === 'suggestion'
@@ -3431,11 +3450,11 @@ async function runSymbolLocationSelection(
   loading.dataset.snapshotId = pin
   loading.dataset.symbolId = String(symbolId)
   if (isSuggestion) loading.dataset.suggestionStatus = 'loading'
+  request.loading = loading
   messageTarget.appendChild(loading)
   const isCurrent = () =>
     seq === symbolLocationRequestSeq &&
-    activeSymbolLocationRequest?.seq === seq &&
-    activeSymbolLocationRequest.kind === sourceKind &&
+    activeSymbolLocationRequest === request &&
     baseCurrent() &&
     !messageTarget.hidden &&
     row.isConnected &&
@@ -3463,7 +3482,6 @@ async function runSymbolLocationSelection(
       )
     }
     if (locationRes.status === 'no_readable_location') {
-      activeSymbolLocationRequest = null
       renderSymbolLocationNoReadable(entry, res, symbolId, messageTarget)
       return
     }
@@ -3516,7 +3534,6 @@ async function runSymbolLocationSelection(
     })
     if (opened.status === 'failed') {
       if (!isCurrent()) return
-      activeSymbolLocationRequest = null
       renderSymbolLocationError(
         opened.error,
         entry,
@@ -3531,14 +3548,18 @@ async function runSymbolLocationSelection(
     }
   } catch (e) {
     if (!isCurrent()) return
-    activeSymbolLocationRequest = null
     renderSymbolLocationError(e, entry, res, symbolId, 'location', messageTarget)
     if (isSnapshotError(e)) showSnapshotError(e, isSuggestion)
   } finally {
-    if (activeSymbolLocationRequest?.seq === seq) {
+    // Every request removes only the loading node it created. Its row busy is
+    // cleared only while this exact request instance is still the active one,
+    // so a late finally can never clear a newer request's busy state on the
+    // same row (or touch a newer request's loading node).
+    request.loading?.remove()
+    if (activeSymbolLocationRequest === request) {
       activeSymbolLocationRequest = null
+      if (row.isConnected) row.removeAttribute('aria-busy')
     }
-    if (row.isConnected) row.removeAttribute('aria-busy')
   }
 }
 
