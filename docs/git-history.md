@@ -273,25 +273,35 @@ loop {
   `--max-count` 形状与完整 commit，拒绝任意 flag/顺序/非法上限）。随后对每个
   被检查 commit 以固定 shape `git ls-tree -z <full-commit> -- <literal-path>`
   取得**同一字面目录路径**的 tree OID（不 `-r`、不读 blob、不逐文件 diff；
-  `rev-parse`/`ls-tree`/`rev-list` 参数只放行固定安全形状）；缺失路径或
-  non-tree 条目（例如目录被同路径 blob 替换，或 blob 被目录替换）都按“无目录
-  树”比较。与第一父提交的同路径 tree OID 不同（树新增、递归内容变化、删除，
+  `rev-parse`/`ls-tree`/`rev-list`/`cat-file` 参数只放行固定安全形状）；
+  沿途直接比较的每个 distinct tree OID（含锚点、父树与 scan lookahead 那一项）
+  都用受限 `cat-file -t <full-tree-oid>` 核验本地存在且类型为 tree（不递归子树、
+  不读 blob、不 fetch）；缺失返回 typed `MissingObject { object: tree_oid }`，
+  绝不伪造空历史或 `complete=true`。缺失路径或 non-tree 条目（例如目录被同
+  路径 blob 替换，或 blob 被目录替换）本来就是“无目录树”，正常按 None 比较，
+  不误报缺对象。与第一父提交的同路径 tree OID 不同（树新增、递归内容变化、删除，
   含 tree→blob/blob→tree 边界一次）才记录该 commit 一次；真实根 commit 与
   “无目录”比较（根处缺少该目录不记录）；merge 仅在它改变了第一父的同路径树
   时记 merge 自身一次，旁支提交不单列；目录 rename 当同路径删除/新增处理、
   不跟随，也不把 `src/a` 与 `src/ab` 之类前缀当命中。tree OID 查询有缓存：
   锚定树 OID 验证后复用，每个被检查 commit 只读自身/父树所需 OID，
   `ls-tree` 调用数 <= `commits_scanned + 1`（被 `max_commits_scanned` 截断时
-  父 lookahead 树 OID 读取计入上界，但不计入 `commits_scanned`）。仅命中
-  commit 才 raw `cat-file commit` 读取并复用 `FileHistoryEntry` 元数据
+  父 lookahead 树 OID 读取计入上界，但不计入 `commits_scanned`）。除末项为
+  判定真实根/边界读取该 commit 对象 `parent` header（并复用于命中 entry）外，
+  仅命中 commit 才 raw `cat-file commit` 读取并复用 `FileHistoryEntry` 元数据
   （`commit`/`parents`/author/email/times/subject；不附文件 diff）。
 - **浅历史与缺对象**：`rev-parse --is-shallow-repository=true` 时始终返回
   `shallow=true`、`incomplete_reasons` 含 `shallow_repository`、
-  `complete=false`（即使无 cap）。first-parent 序列末端没有可用第一父的
-  shallow 边界 commit 跳过树变更判定，**绝不与“无目录”比较而误报根创建/删除**；
-  边界之前的新提交正常与第一父 tree OID 比较。缺对象（缺祖先 commit 的
-  `rev-list`、缺根/祖先 tree 的 `ls-tree`）返回 typed `MissingObject`，不伪造
-  空历史或完整结果。
+  `complete=false`（即使无 cap，保守 partial 政策保留）。first-parent 序列
+  末项按该 commit 对象自身的 `parent` header 分三种情况，不再用仓库全局
+  shallow 一刀切：被 scan cap 截断（`has_more_ancestry`）不做根/边界判定；
+  序列完整且末项**自身无 parent header**（真实根）即使仓库因旁支 shallow
+  而全局 shallow，仍与“无目录”比较并记录根创建；序列完整但末项**有 parent
+  而 parent 不可得**（真实 shallow 边界）跳过判断，**绝不与“无目录”比较而
+  误报根创建/删除**。边界之前的新提交正常与第一父 tree OID 比较。缺对象
+  （缺祖先 commit 的 `rev-list`、缺根/祖先 tree 的 `ls-tree`、直接比较的
+  distinct tree OID 缺失的 `cat-file -t`）返回 typed `MissingObject`，不伪造
+  空历史或完整结果；历史路径本来没有目录树的正常情形不误报。
 - **预算、结束语义与字段**：`DirectoryHistoryOptions { max_commits_scanned
   （默认 256，硬上限 4096）, max_output_bytes（默认 256 KiB，硬上限 1 MiB） }`，
   每次调用独立，无 result limit/无分页；非法值复用 typed
@@ -317,24 +327,28 @@ loop {
     `incomplete_reasons[]` 固定顺序 `commit_scan_limit_reached`、
     `output_byte_limit_reached`、`shallow_repository`（可并存）；`has_next` 与
     `range_exhausted` 不会同为 true；未查完绝不标完整。
-- **测试与回归**：`crates/xref-index/tests/git_directory_history.rs` 6 项真实
+- **测试与回归**：`crates/xref-index/tests/git_directory_history.rs` 8 项真实
   临时 Git：独立 oracle（`git rev-list --first-parent` + 每 commit 目标 tree
   OID/`rev-parse`+`cat-file -t`，`git show` metadata 逐字段）对拍递归子目录、
   同名前缀 `..._extra`、删除再创建、真实根、第一父 merge 树变化与不变化、
   rename 不跟随、字面中文/空格/`%_[]` 路径、blob↔tree 类型变化；A/B 固定
   manifest + 后续 C/dirty/untracked 不泄入且 `.git`/worktree 字节不变；shallow
   边界（含 anchor 恰为边界、scan/output 与 shallow 原因并存）不误报根创建且
-  永不 complete；commit scan cap、output cap（两 entry/1 byte/恰在最后 commit/
-  与 scan cap 并存）、单 root output cap；缺父 commit / 缺 root tree 对象 typed
-  `MissingObject`；非法 options/commit/路径/文件/缺目录/dirty/legacy/错 pin/
-  non-Git/partial marker typed 拒绝。`crates/xref-index/tests/
+  永不 complete；**混合浅仓**（旁支 depth-1、主分支首父链完整含真实根）仍
+  返回 `[head, second, root]`，把主分支 `second` 标成真实 shallow 边界时仍不
+  记 second 为根；只删目标目录直接 tree 对象（保留 commit/root/上级 tree）→
+  typed `MissingObject { object: tree_oid }` 不 complete，历史路径本来无目录
+  的对照正常 complete；commit scan cap、output cap（两 entry/1 byte/恰在最后
+  commit/与 scan cap 并存）、单 root output cap；缺父 commit / 缺 root tree
+  对象 typed `MissingObject`；非法 options/commit/路径/文件/缺目录/dirty/
+  legacy/错 pin/non-Git/partial marker typed 拒绝。`crates/xref-index/tests/
   git_directory_history_trace.rs` 1 项 `GIT_TRACE` 证明：每次查询仅一次
   `rev-list --first-parent --max-count=...`、`ls-tree` 调用 <=
   `commits_scanned+1`（有界时恰为 `commits_scanned+1`）、仅命中 commit 读
   `cat-file commit`、无 `diff-tree`/`diff`/`blame`/blob read/fetch/checkout/
   status 且 repo/worktree 字节不变。回归 #70/#83：`git_history` 9、
   `git_history_paged` 10、`git_history_paged_trace` 1 及 `history::tests`
-  6 项全部保持通过。
+  6 项全部保持通过（directory 8 + trace 1 + 单文件/分页 20）。
 
 ## HTTP 分页适配（#84）
 

@@ -975,6 +975,167 @@ fn commit_and_output_budgets_are_bounded_partial_and_missing_objects_are_typed()
 }
 
 #[test]
+fn mixed_shallow_repository_records_real_first_parent_root_but_not_true_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    write(&repo, "area/a.txt", "v0\n");
+    write(&repo, "other.txt", "0\n");
+    let root = commit_all(&repo, "root adds area");
+    write(&repo, "area/b.txt", "v1\n");
+    let second = commit_all(&repo, "second edits area");
+    let main_branch = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    write(&repo, "area/side.txt", "side\n");
+    let side = commit_all(&repo, "side branch edits area");
+    git(&repo, &["checkout", "-q", &main_branch]);
+    write(&repo, "area/c.txt", "v2\n");
+    let head = commit_all(&repo, "head edits area");
+
+    // Only the side branch has a depth-1 shallow boundary; the main
+    // first-parent chain is complete through the real root commit.
+    fs::write(repo.join(".git").join("shallow"), format!("{side}\n")).unwrap();
+    assert_eq!(
+        git(&repo, &["rev-parse", "--is-shallow-repository"]),
+        "true"
+    );
+    let history =
+        directory_first_parent_history(&repo, &head, "area", DirectoryHistoryOptions::default())
+            .unwrap();
+    assert_eq!(
+        history
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![head.as_str(), second.as_str(), root.as_str()],
+        "a globally shallow repo must still record a real root on a complete first-parent chain"
+    );
+    assert_eq!(
+        history
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        oracle_first_parent_hits(&repo, &head, "area")
+    );
+    assert!(history.shallow);
+    assert!(!history.complete);
+    assert!(!history.truncated);
+    assert!(history.range_exhausted);
+    assert!(!history.has_next);
+    assert_eq!(history.commits_scanned, 3);
+    assert_eq!(
+        history.incomplete_reasons,
+        vec![HistoryIncompleteReason::ShallowRepository]
+    );
+
+    // A true shallow boundary on the main first-parent chain (second has a
+    // parent header, but its parent is hidden by the shallow marker) is still
+    // skipped and never reported as a root creation.
+    fs::write(repo.join(".git").join("shallow"), format!("{second}\n")).unwrap();
+    assert_eq!(
+        git(&repo, &["rev-parse", "--is-shallow-repository"]),
+        "true"
+    );
+    let true_boundary =
+        directory_first_parent_history(&repo, &head, "area", DirectoryHistoryOptions::default())
+            .unwrap();
+    assert_eq!(
+        true_boundary
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![head.as_str()]
+    );
+    assert!(true_boundary.shallow);
+    assert!(!true_boundary.complete);
+    assert!(!true_boundary.truncated);
+    assert!(true_boundary.range_exhausted);
+    assert!(!true_boundary.has_next);
+    assert_eq!(true_boundary.commits_scanned, 2);
+    assert_eq!(
+        true_boundary.incomplete_reasons,
+        vec![HistoryIncompleteReason::ShallowRepository]
+    );
+}
+
+#[test]
+fn missing_direct_target_tree_object_is_typed_but_absent_history_path_is_normal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("missing-target-tree");
+    init_repo(&repo);
+    write(&repo, "area/a.txt", "v0\n");
+    write(&repo, "other.txt", "0\n");
+    let _first = commit_all(&repo, "root area");
+    write(&repo, "area/b.txt", "v1\n");
+    let head = commit_all(&repo, "second area");
+    let target_tree = git(&repo, &["rev-parse", &format!("{head}:area")]);
+    let target_tree_object = repo
+        .join(".git")
+        .join("objects")
+        .join(&target_tree[..2])
+        .join(&target_tree[2..]);
+    assert!(
+        target_tree_object.is_file(),
+        "expected loose target tree object"
+    );
+    // Keep commit, root tree and upper-level tree objects; only the target
+    // directory's own tree object listed by ls-tree is removed.
+    fs::remove_file(&target_tree_object).unwrap();
+    let missing =
+        directory_first_parent_history(&repo, &head, "area", DirectoryHistoryOptions::default());
+    assert!(
+        matches!(
+            missing,
+            Err(DirectoryHistoryError::History(HistoryError::MissingObject { ref object, .. }))
+                if object == &target_tree
+        ),
+        "missing directly compared target tree must be typed MissingObject, got {missing:?}"
+    );
+
+    // Control: the path legitimately having no directory at the real root is
+    // normal and must not be misreported as a missing object.
+    let control = tmp.path().join("absent-at-root");
+    init_repo(&control);
+    write(&control, "other.txt", "root without later dir\n");
+    let older = commit_all(&control, "root without later");
+    write(&control, "later/file.txt", "new\n");
+    let newer = commit_all(&control, "add later directory");
+    let history = directory_first_parent_history(
+        &control,
+        &newer,
+        "later",
+        DirectoryHistoryOptions::default(),
+    )
+    .unwrap();
+    assert!(history.complete);
+    assert!(!history.truncated);
+    assert!(history.range_exhausted);
+    assert!(!history.has_next);
+    assert_eq!(history.commits_scanned, 2);
+    assert_eq!(
+        history
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![newer.as_str()]
+    );
+    assert!(!history.entries.iter().any(|entry| entry.commit == older));
+    assert_eq!(
+        history
+            .entries
+            .iter()
+            .map(|entry| entry.commit.as_str())
+            .collect::<Vec<_>>(),
+        oracle_first_parent_hits(&control, &newer, "later")
+    );
+    assert!(history.incomplete_reasons.is_empty());
+}
+
+#[test]
 fn invalid_inputs_wrong_pin_types_and_partial_markers_are_typed() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");

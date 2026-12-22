@@ -174,6 +174,14 @@ fn trace_proves_one_bounded_first_parent_rev_list_and_tree_oid_only_access() {
         .count();
     assert_eq!(commit_metadata_reads, full.entries.len());
     assert_eq!(commit_metadata_reads, 4);
+    let type_checks = cat_files
+        .iter()
+        .filter(|line| line.contains(" cat-file -t "))
+        .count();
+    assert!(
+        type_checks >= 2 && type_checks <= 1 + ls_trees.len(),
+        "one recorded-commit type check plus at most one bounded existence check per distinct compared tree OID"
+    );
     assert!(!lines
         .iter()
         .any(|line| line.contains("cat-file blob") || line.contains("cat-file -p")));
@@ -226,11 +234,20 @@ fn trace_proves_one_bounded_first_parent_rev_list_and_tree_oid_only_access() {
     assert!(rev_lists[0].contains("--max-count=4"));
     let ls_trees = command_lines(&lines, "ls-tree");
     assert_eq!(ls_trees.len(), bounded.commits_scanned + 1);
-    let commit_metadata_reads = command_lines(&lines, "cat-file")
+    let cat_files = command_lines(&lines, "cat-file");
+    let commit_metadata_reads = cat_files
         .iter()
         .filter(|line| line.contains(" cat-file commit "))
         .count();
     assert_eq!(commit_metadata_reads, bounded.entries.len());
+    let type_checks = cat_files
+        .iter()
+        .filter(|line| line.contains(" cat-file -t "))
+        .count();
+    assert!(
+        type_checks >= 2 && type_checks <= 1 + ls_trees.len(),
+        "bounded run keeps tree type/existence checks bounded by distinct compared tree OIDs"
+    );
     assert!(command_lines(&lines, "diff-tree").is_empty());
     assert!(lines
         .iter()

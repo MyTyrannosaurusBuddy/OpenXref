@@ -69,7 +69,7 @@
 //! range or range past EOF) are explicit typed errors or incomplete results,
 //! never empty "complete" data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -979,6 +979,21 @@ fn validate_read_only_git_args(args: &[String]) -> Result<(), String> {
         if !allowed {
             return Err(
                 "git rev-list is allowed only as [--first-parent] --max-count=<1..=4097> <full-commit>"
+                    .to_string(),
+            );
+        }
+    }
+    if subcommand == "cat-file" {
+        let allowed = match args {
+            [_, flag, oid] if flag == "-t" => normalize_commit_id(oid).is_some(),
+            [_, kind, oid] if kind == "commit" || kind == "blob" => {
+                normalize_commit_id(oid).is_some()
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(
+                "git cat-file is allowed only as -t <full-oid> or commit|blob <full-oid>"
                     .to_string(),
             );
         }
@@ -2209,13 +2224,63 @@ fn lookup_directory_at_commit(
     Ok(found)
 }
 
+/// Verify that one directly compared tree OID exists locally as a tree
+/// object. `ls-tree` can list an entry's OID without reading that object, so
+/// this bounded `cat-file -t` check distinguishes a path that legitimately
+/// has no directory tree from a tree entry whose object is missing locally.
+fn verify_tree_object_exists(repo_root: &Path, tree_oid: &str) -> Result<(), HistoryError> {
+    let output = run_git(
+        repo_root,
+        "cat-file -t",
+        &[
+            "cat-file".to_string(),
+            "-t".to_string(),
+            tree_oid.to_string(),
+        ],
+        MAX_REV_PARSE_OUTPUT_BYTES,
+    )?;
+    if !output.success || output.stdout_truncated {
+        return Err(HistoryError::MissingObject {
+            object: tree_oid.to_string(),
+            reason: if output.stderr.is_empty() {
+                "git cat-file could not read a required tree object".to_string()
+            } else {
+                output.stderr
+            },
+        });
+    }
+    let kind = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if kind != "tree" {
+        return Err(HistoryError::GitCommand {
+            operation: "cat-file -t",
+            message: format!("object {tree_oid} referenced as a tree has type {kind:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_tree_object_verified(
+    repo_root: &Path,
+    tree_oid: &str,
+    verified_trees: &mut HashSet<String>,
+) -> Result<(), HistoryError> {
+    if !verified_trees.insert(tree_oid.to_string()) {
+        return Ok(());
+    }
+    verify_tree_object_exists(repo_root, tree_oid)
+}
+
 fn verify_directory_at_commit(
     repo_root: &Path,
     commit: &str,
     path: &str,
+    verified_trees: &mut HashSet<String>,
 ) -> Result<String, DirectoryHistoryError> {
     match lookup_directory_at_commit(repo_root, commit, path)? {
-        DirectoryLookup::Tree(oid) => Ok(oid),
+        DirectoryLookup::Tree(oid) => {
+            ensure_tree_object_verified(repo_root, &oid, verified_trees)?;
+            Ok(oid)
+        }
         DirectoryLookup::NonTree => Err(DirectoryHistoryError::DirectoryUnavailable {
             commit: commit.to_string(),
             path: path.to_string(),
@@ -2234,6 +2299,7 @@ fn cached_directory_tree(
     commit: &str,
     path: &str,
     cache: &mut HashMap<String, Option<String>>,
+    verified_trees: &mut HashSet<String>,
 ) -> Result<Option<String>, HistoryError> {
     if let Some(value) = cache.get(commit) {
         return Ok(value.clone());
@@ -2241,7 +2307,10 @@ fn cached_directory_tree(
     let value = match lookup_directory_at_commit(repo_root, commit, path)? {
         // A missing path or a non-tree entry (blob/symlink/gitlink) both mean
         // there is no directory tree at this literal path in that commit.
-        DirectoryLookup::Tree(oid) => Some(oid),
+        DirectoryLookup::Tree(oid) => {
+            ensure_tree_object_verified(repo_root, &oid, verified_trees)?;
+            Some(oid)
+        }
         DirectoryLookup::NonTree | DirectoryLookup::Missing => None,
     };
     cache.insert(commit.to_string(), value.clone());
@@ -2596,7 +2665,9 @@ fn directory_history_with_validated_root(
 ) -> Result<DirectoryHistory, DirectoryHistoryError> {
     let shallow = repository_is_shallow(repo_root)?;
     verify_commit(repo_root, recorded_commit)?;
-    let anchor_tree = verify_directory_at_commit(repo_root, recorded_commit, path)?;
+    let mut verified_trees = HashSet::new();
+    let anchor_tree =
+        verify_directory_at_commit(repo_root, recorded_commit, path, &mut verified_trees)?;
     let commits =
         list_first_parent_ancestors(repo_root, recorded_commit, options.max_commits_scanned)?;
     let has_more_ancestry = commits.len() > options.max_commits_scanned;
@@ -2611,31 +2682,77 @@ fn directory_history_with_validated_root(
     while next_index < process_count && !output_limit_reached {
         let commit = commits[next_index].clone();
         let has_parent_in_sequence = next_index + 1 < commits.len();
-        let changed = if has_parent_in_sequence {
+        let (changed, cached_entry) = if has_parent_in_sequence {
             // With `rev-list --first-parent` the next commit in the captured
             // sequence is this commit's first parent. Compare the same literal
             // path's tree OID; never read blobs or per-file diffs.
             let parent = commits[next_index + 1].clone();
-            let commit_tree = cached_directory_tree(repo_root, &commit, path, &mut tree_cache)?;
-            let parent_tree = cached_directory_tree(repo_root, &parent, path, &mut tree_cache)?;
-            commit_tree != parent_tree
-        } else if shallow {
-            // A shallow boundary's real first parent is unavailable. It must
-            // never be mistaken for a true root and recorded as an addition;
-            // ShallowRepository below keeps the whole result partial.
-            false
+            let commit_tree = cached_directory_tree(
+                repo_root,
+                &commit,
+                path,
+                &mut tree_cache,
+                &mut verified_trees,
+            )?;
+            let parent_tree = cached_directory_tree(
+                repo_root,
+                &parent,
+                path,
+                &mut tree_cache,
+                &mut verified_trees,
+            )?;
+            (commit_tree != parent_tree, None)
+        } else if has_more_ancestry {
+            // The bounded sequence ended at the scan cap instead of a root or
+            // shallow boundary; do not classify the cutoff commit as either.
+            (false, None)
         } else {
-            // Real root commit: compare the directory tree with "no directory".
-            cached_directory_tree(repo_root, &commit, path, &mut tree_cache)?.is_some()
+            // The first-parent sequence reached its oldest available commit.
+            // Classify by this commit's own parent headers, never by the
+            // repository-wide shallow flag alone (a mixed shallow repository
+            // can have a complete first-parent chain ending in a real root).
+            let Some(entry) = fetch_commit_entry(repo_root, &commit)? else {
+                return Err(HistoryError::GitCommand {
+                    operation: "cat-file commit",
+                    message: "commit object exceeds read bound while checking first parent"
+                        .to_string(),
+                }
+                .into());
+            };
+            if entry.parents.is_empty() {
+                // Real root commit, even if another branch made the repo
+                // globally shallow: compare the directory tree with "no
+                // directory" and record creation when present.
+                let changed = cached_directory_tree(
+                    repo_root,
+                    &commit,
+                    path,
+                    &mut tree_cache,
+                    &mut verified_trees,
+                )?
+                .is_some();
+                (changed, Some(entry))
+            } else {
+                // True shallow boundary: its first parent is unavailable. It
+                // must never be mistaken for a true root and recorded as an
+                // addition; ShallowRepository keeps the whole result partial.
+                (false, Some(entry))
+            }
         };
         commits_scanned += 1;
         next_index += 1;
         if !changed {
             continue;
         }
-        let Some(entry) = fetch_commit_entry(repo_root, &commit)? else {
-            output_limit_reached = true;
-            break;
+        let entry = match cached_entry {
+            Some(entry) => entry,
+            None => match fetch_commit_entry(repo_root, &commit)? {
+                Some(entry) => entry,
+                None => {
+                    output_limit_reached = true;
+                    break;
+                }
+            },
         };
         let entry_size = serde_json::to_vec(&entry)
             .map(|bytes| bytes.len())
@@ -4335,6 +4452,9 @@ mod tests {
             vec!["rev-parse", "--show-toplevel"],
             vec!["rev-parse", "--is-shallow-repository"],
             vec!["rev-parse", "--git-path", "info/attributes"],
+            vec!["cat-file", "-t", diff_old.as_str()],
+            vec!["cat-file", "commit", diff_old.as_str()],
+            vec!["cat-file", "blob", diff_old.as_str()],
             vec!["rev-list", "--max-count=4097", diff_old.as_str()],
             vec![
                 "rev-list",
@@ -4397,6 +4517,12 @@ mod tests {
             vec!["rev-parse", "HEAD"],
             vec!["rev-parse", "--verify", diff_old.as_str()],
             vec!["rev-parse"],
+            vec!["cat-file", "-p", diff_old.as_str()],
+            vec!["cat-file", "-t", "HEAD"],
+            vec!["cat-file", "-t"],
+            vec!["cat-file", "-t", diff_old.as_str(), "extra"],
+            vec!["cat-file", "tree", diff_old.as_str()],
+            vec!["cat-file", "commit", "short"],
             vec!["rev-list", diff_old.as_str()],
             vec!["rev-list", "--max-count=0", diff_old.as_str()],
             vec!["rev-list", "--max-count=4098", diff_old.as_str()],
