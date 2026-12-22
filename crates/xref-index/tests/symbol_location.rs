@@ -1191,12 +1191,24 @@ fn symbol_location_two_real_git_generations_oracle_priority_bad_rows_and_pins() 
     let store_b_for_mix =
         Store::open(&index.join("generations").join(&gen_b).join("index.sqlite")).unwrap();
     match Searcher::from_snapshot(snapshot_a_for_b, store_b_for_mix) {
-        Err(SearcherBindingError::SnapshotMismatch {
-            snapshot_id,
-            store_generation,
+        Err(SearcherBindingError::StorePathMismatch {
+            snapshot_path,
+            store_path,
         }) => {
-            assert_eq!(snapshot_id, gen_a);
-            assert_eq!(store_generation, gen_b);
+            assert_eq!(
+                snapshot_path,
+                fs::canonicalize(index.join("generations").join(&gen_a).join("index.sqlite"))
+                    .unwrap()
+                    .display()
+                    .to_string()
+            );
+            assert_eq!(
+                store_path,
+                fs::canonicalize(index.join("generations").join(&gen_b).join("index.sqlite"))
+                    .unwrap()
+                    .display()
+                    .to_string()
+            );
         }
         Ok(_) => panic!("A snapshot + B store must be typed rejected"),
         Err(other) => panic!("unexpected A/B binding error: {other:?}"),
@@ -1205,26 +1217,9 @@ fn symbol_location_two_real_git_generations_oracle_priority_bad_rows_and_pins() 
     let store_a_for_mix =
         Store::open(&index.join("generations").join(&gen_a).join("index.sqlite")).unwrap();
     match Searcher::from_snapshot(snapshot_b_for_a, store_a_for_mix) {
-        Err(SearcherBindingError::SnapshotMismatch {
-            snapshot_id,
-            store_generation,
-        }) => {
-            assert_eq!(snapshot_id, gen_b);
-            assert_eq!(store_generation, gen_a);
-        }
+        Err(SearcherBindingError::StorePathMismatch { .. }) => {}
         Ok(_) => panic!("B snapshot + A store must be typed rejected"),
         Err(other) => panic!("unexpected B/A binding error: {other:?}"),
-    }
-    // A store without meta.generation is also rejected typed, not trusted.
-    let unbound_dir = tempfile::tempdir().unwrap();
-    let unbound_store = Store::create(&unbound_dir.path().join("unbound.sqlite")).unwrap();
-    let snapshot_a_for_unbound = xref_index::search::load_generation(&index, &gen_a).unwrap();
-    match Searcher::from_snapshot(snapshot_a_for_unbound, unbound_store) {
-        Err(SearcherBindingError::MissingStoreGeneration { snapshot_id }) => {
-            assert_eq!(snapshot_id, gen_a);
-        }
-        Ok(_) => panic!("unbound store must be typed rejected"),
-        Err(other) => panic!("unexpected unbound binding error: {other:?}"),
     }
 
     // Publish B moved CURRENT; dirty worktree must not affect either fixed
@@ -1281,4 +1276,146 @@ fn symbol_location_two_real_git_generations_oracle_priority_bad_rows_and_pins() 
     let (b_located_after, _) = assert_generation_matches_sqlite_oracle(&b, &index, &gen_b);
     assert_eq!(a_located_after, a_located);
     assert_eq!(b_located_after, b_located);
+}
+
+fn force_generation_name_for_test(index: &Path, old_gen: &str, new_gen: &str) {
+    if old_gen == new_gen {
+        return;
+    }
+    let generations = index.join("generations");
+    fs::rename(generations.join(old_gen), generations.join(new_gen)).unwrap();
+    let manifest_path = generations.join(new_gen).join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["generation"] = Value::String(new_gen.to_string());
+    if let Some(segments) = manifest["segments"].as_array_mut() {
+        for segment in segments {
+            if segment.get("generation").is_some() {
+                segment["generation"] = Value::String(new_gen.to_string());
+            }
+        }
+    }
+    if let Some(packs) = manifest["content"]["packs"].as_array_mut() {
+        for pack in packs {
+            if pack.get("generation").is_some() {
+                pack["generation"] = Value::String(new_gen.to_string());
+            }
+        }
+    }
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let db = generations.join(new_gen).join("index.sqlite");
+    {
+        let rw = Store::open_rw(&db).unwrap();
+        rw.set_meta("generation", new_gen).unwrap();
+    }
+    fs::write(index.join("CURRENT"), new_gen).unwrap();
+}
+
+#[test]
+fn same_generation_name_in_different_index_dirs_is_rejected_by_store_file_binding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_a = tmp.path().join("root_a");
+    let root_b = tmp.path().join("root_b");
+    let index_a = tmp.path().join("index_a");
+    let index_b = tmp.path().join("index_b");
+    let anchor = "int anchor_fn(void) { return 0; }\n";
+    write(&root_a, "anchor.c", anchor);
+    write(&root_b, "anchor.c", anchor);
+    build_index(&IndexOptions::new(&root_a, &index_a)).unwrap();
+    let gen_a = fs::read_to_string(index_a.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    build_index(&IndexOptions::new(&root_b, &index_b)).unwrap();
+    let gen_b = fs::read_to_string(index_b.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    // Generation names are only unique inside one index directory; reproduce
+    // two distinct index directories that use the same generation name.
+    force_generation_name_for_test(&index_b, &gen_b, &gen_a);
+    let b_db = index_b
+        .join("generations")
+        .join(&gen_a)
+        .join("index.sqlite");
+    let b_only_id = {
+        let mut store = Store::open_rw(&b_db).unwrap();
+        let file_id = file_id(&store, "anchor.c");
+        let id = add_symbol(&mut store, "b_only_key", "b_only_symbol");
+        store
+            .insert_symbol_location(id, file_id, 0, 3, 1, 1, 1, 4, "definition")
+            .unwrap();
+        id
+    };
+
+    // Direct A open still knows only A: the B-only identity id is unknown.
+    let a = Searcher::open_generation(Path::new(""), &index_a, &gen_a).unwrap();
+    match a.symbol_location_by_id(&gen_a, b_only_id) {
+        Err(SymbolLocationQueryError::UnknownSymbol {
+            snapshot_id,
+            symbol_id,
+        }) => {
+            assert_eq!(snapshot_id, gen_a);
+            assert_eq!(symbol_id, b_only_id);
+        }
+        other => panic!("A direct open must not know B-only symbol {b_only_id}: {other:?}"),
+    }
+    // B's own pin/gen name + B store is self-consistent and positive.
+    let b = Searcher::open_generation(Path::new(""), &index_b, &gen_a).unwrap();
+    match b.symbol_location_by_id(&gen_a, b_only_id).unwrap() {
+        SymbolLocationResolution::Located {
+            identity, location, ..
+        } => {
+            assert_eq!(identity.snapshot_id, gen_a);
+            assert_eq!(identity.symbol_id, b_only_id);
+            assert_eq!(identity.name, "b_only_symbol");
+            assert_eq!(location.path, "anchor.c");
+            assert_eq!(location.role, "definition");
+        }
+        other => panic!("B direct open must locate B-only symbol: {other:?}"),
+    }
+
+    // Same generation name (and same anchor.c bytes/content hash) in two
+    // different index directories must still be rejected by database file
+    // identity; it must never return B's identity/location under A's pin.
+    let snapshot_a = xref_index::search::load_generation(&index_a, &gen_a).unwrap();
+    let store_b = Store::open(&b_db).unwrap();
+    match Searcher::from_snapshot(snapshot_a, store_b) {
+        Err(SearcherBindingError::StorePathMismatch {
+            snapshot_path,
+            store_path,
+        }) => {
+            assert_eq!(
+                snapshot_path,
+                fs::canonicalize(
+                    index_a
+                        .join("generations")
+                        .join(&gen_a)
+                        .join("index.sqlite")
+                )
+                .unwrap()
+                .display()
+                .to_string()
+            );
+            assert_eq!(
+                store_path,
+                fs::canonicalize(&b_db).unwrap().display().to_string()
+            );
+            assert_ne!(snapshot_path, store_path);
+        }
+        Ok(_) => panic!("same generation name in another index dir must be typed rejected"),
+        Err(other) => panic!("unexpected cross-index binding error: {other:?}"),
+    }
+    // B snapshot + B store same database file remains a positive control.
+    let snapshot_b = xref_index::search::load_generation(&index_b, &gen_a).unwrap();
+    let store_b2 = Store::open(&b_db).unwrap();
+    let same_b = Searcher::from_snapshot(snapshot_b, store_b2).unwrap();
+    assert_eq!(same_b.snapshot_id(), gen_a);
+    assert!(matches!(
+        same_b.symbol_location_by_id(&gen_a, b_only_id).unwrap(),
+        SymbolLocationResolution::Located { location, .. } if location.path == "anchor.c"
+    ));
 }

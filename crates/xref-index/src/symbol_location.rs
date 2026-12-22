@@ -867,31 +867,56 @@ mod tests {
         )
         .unwrap();
         match Searcher::from_snapshot(snapshot_a, store_b) {
-            Err(SearcherBindingError::SnapshotMismatch {
-                snapshot_id,
-                store_generation,
+            Err(SearcherBindingError::StorePathMismatch {
+                snapshot_path,
+                store_path,
             }) => {
-                assert_eq!(snapshot_id, gen_a);
-                assert_eq!(store_generation, gen_b);
+                let expected_a = fs::canonicalize(
+                    idx.path()
+                        .join("generations")
+                        .join(&gen_a)
+                        .join("index.sqlite"),
+                )
+                .unwrap();
+                let expected_b = fs::canonicalize(
+                    idx.path()
+                        .join("generations")
+                        .join(&gen_b)
+                        .join("index.sqlite"),
+                )
+                .unwrap();
+                assert_eq!(snapshot_path, expected_a.display().to_string());
+                assert_eq!(store_path, expected_b.display().to_string());
             }
             Ok(_) => panic!("A snapshot + B store must be typed rejected"),
             Err(other) => panic!("unexpected binding error: {other:?}"),
         }
-        // Same generation with an independent read connection is accepted.
+        // Same database file opened through an independent read connection
+        // (including a non-normalized path spelling) is accepted.
         let snapshot_a2 = load_generation(idx.path(), &gen_a).unwrap();
-        let store_a2 = Store::open(
-            &idx.path()
-                .join("generations")
-                .join(&gen_a)
-                .join("index.sqlite"),
-        )
-        .unwrap();
+        let non_normalized = idx
+            .path()
+            .join("generations")
+            .join(&gen_a)
+            .join(".")
+            .join("index.sqlite");
+        let store_a2 = Store::open(&non_normalized).unwrap();
         let same_gen = Searcher::from_snapshot(snapshot_a2, store_a2).unwrap();
         assert_eq!(same_gen.snapshot_id(), gen_a);
-        // Store without meta.generation is rejected typed, not trusted.
-        let unbound_dir = tempfile::tempdir().unwrap();
-        let unbound = Store::create(&unbound_dir.path().join("unbound.sqlite")).unwrap();
+        // Same database file without meta.generation is rejected typed.
+        let db_a = idx
+            .path()
+            .join("generations")
+            .join(&gen_a)
+            .join("index.sqlite");
+        {
+            let rw = Store::open_rw(&db_a).unwrap();
+            rw.conn()
+                .execute("DELETE FROM meta WHERE key='generation'", [])
+                .unwrap();
+        }
         let snapshot_a3 = load_generation(idx.path(), &gen_a).unwrap();
+        let unbound = Store::open(&db_a).unwrap();
         match Searcher::from_snapshot(snapshot_a3, unbound) {
             Err(SearcherBindingError::MissingStoreGeneration { snapshot_id }) => {
                 assert_eq!(snapshot_id, gen_a);

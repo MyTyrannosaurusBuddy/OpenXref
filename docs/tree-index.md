@@ -479,19 +479,24 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
   `query_symbol_location_by_id` 为 `pub(crate)`，模块文档的 `compile_fail`
   doctest 锁定仓外无法绕过 pin 调用低层 helper。类型/常量经
   `xref_index::symbol_location`、`xref_index::search` 与 crate root 导出。
-- **Searcher 层 store/snapshot 代绑定（#104 P1 统一修复）**：`Searcher::from_snapshot(snapshot, store)` 改为返回
-  `Result<Searcher, SearcherBindingError>`，构造前读取 store 自己的
-  `meta.generation` 与 snapshot generation 做权威比对（不使用目标文件路径/哈希
-  替代快照身份）；不匹配返回 typed
-  `SearcherBindingError::SnapshotMismatch { snapshot_id, store_generation }`，
-  缺少绑定返回 `MissingStoreGeneration { snapshot_id }`，读取失败返回
-  `Storage { message }`。`Searcher::open`/`open_generation` 与
-  `SearcherPool` 的所有读连接（含同代多个读连接）都经过同一校验，因此仓外或
-  仓内再也无法构造"A snapshot + B store"的 `Searcher`；该保护覆盖 #102
-  symbol 前缀、#86/#89 basename Top-K、#87/#90 HTTP 适配、#103 HTTP 适配、
-  关系/refs 等所有复用 `Searcher` 的入口，而不只本票查询。同代不同只读连接
-  是正对照（允许）；A/B 交叉混配与无 `meta.generation` store 均 typed 拒绝。
-  `SearcherBindingError` 经 `xref_index::search` 与 crate root 导出。
+- **Searcher 层 store/snapshot 文件身份绑定（#104 P1 统一修复）**：
+  `Searcher::from_snapshot(snapshot, store)` 返回
+  `Result<Searcher, SearcherBindingError>`，构造前先对
+  `snapshot.sqlite_path` 与 `store.database_path()` 做 `fs::canonicalize` 并
+  比对**数据库文件身份**（Windows 路径比较忽略大小写；代名只在单个索引目录内
+  唯一，不能单独作为绑定依据），再校验 store 自己的 `meta.generation` 与
+  snapshot generation 一致（不使用目标文件元数据/内容哈希替代快照身份）。
+  typed 错误：`StorePathMismatch { snapshot_path, store_path }`（不同 SQLite
+  文件，即使代名相同/`anchor.c` 内容相同）、`SnapshotMismatch { snapshot_id,
+  store_generation }`（同一文件但代元数据不一致）、`MissingStoreGeneration
+  { snapshot_id }`（同一文件缺少 `meta.generation`）与 `Storage { message }`
+  （路径 canonicalize/meta 读取失败）。`Searcher::open`/`open_generation` 与
+  `SearcherPool` 的所有读连接都经过同一校验，错配实例无法构造；保护覆盖
+  #102 symbol 前缀、#86/#89 basename Top-K、#87/#90/#103 HTTP 适配、
+  关系/refs 等所有复用 `Searcher` 的入口。正对照：同一数据库文件从独立读连接
+  打开（含 `.../gen/./index.sqlite` 非规范化拼写）允许；不同索引目录同代名
+  的 A snapshot + B store 必须 typed 拒绝。`SearcherBindingError` 经
+  `xref_index::search` 与 crate root 导出。
 - **结果与错误区分**：`SymbolLocationResolution` 是带穷尽分支的 typed 结果：
   - `Located { identity: SymbolIdentity { snapshot_id, symbol_id, name, scheme,
     kind, lang, container }, location: SymbolLocation, work: SymbolLocationWork }`
@@ -560,16 +565,17 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
     `declaration_only_target_is_measured_and_selects_lowest_location_id`（30 行
     同文件复用 1 个 line index）、
     `location_scan_fails_closed_above_hard_cap`、
-    `searcher_from_snapshot_requires_store_generation_binding`（P1：A
-    snapshot+B store typed `SnapshotMismatch`、同代独立读连接正对照、无绑定
-    store typed `MissingStoreGeneration`）、
+    `searcher_from_snapshot_requires_store_generation_binding`（P1：A/B
+    snapshot+store typed `StorePathMismatch`、同数据库文件经带 `.` 的非规范化
+    路径独立读连接正对照、同一文件删除 `meta.generation` 后 typed
+    `MissingStoreGeneration`）、
     `crlf_multibyte_line_col_mismatch_is_skipped_and_line_index_reused`（P2：
     同文件错误 line100、多字节 UTF-16 误列、CRLF line3 正例；坏行跳过选正常
     declaration，`line_indexes_built=1` 且 `line_index_bytes_scanned` 仅为该
     文件长度一次）。10k/100k 实测 `accessed=1/1`、`vm_steps=44/44`，query plan
     见上。复现：
     `cargo test -p xref-index --lib symbol_location::tests -- --nocapture`。
-  - 集成测试 `crates/xref-index/tests/symbol_location.rs` **1 passed**：
+  - 集成测试 `crates/xref-index/tests/symbol_location.rs` **2 passed**：
     `symbol_location_two_real_git_generations_oracle_priority_bad_rows_and_pins`
     — 真实 Git 两代 A/B：A 有 `shared_name`（`src/dual_a.c` 与 `src/dual_b.c`
     两个同名异身份）、`api_fn` 头文件声明/实现、`old_name`（`src/rename.c`）、
@@ -589,14 +595,19 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
     1 个 line index 复用）、`ctrl_p2_utf16_bad`（把 é 后字节列 10 误写为
     UTF-16 列 9 的 definition 被跳过→CRLF line3 col1 declaration）；P1 在测试
     中验证同代独立读连接正对照，以及 A snapshot+B store、B snapshot+A store
-    均在 `Searcher::from_snapshot` typed `SnapshotMismatch` 拒绝，无
-    `meta.generation` store typed `MissingStoreGeneration` 拒绝。独立 SQLite
+    均在 `Searcher::from_snapshot` typed `StorePathMismatch` 拒绝。独立 SQLite
     oracle（直接读 manifest/content pack + `symbol_locations LEFT JOIN files`
     按 `CASE role WHEN definition 0 WHEN declaration 1 ELSE 2, id` 独立校验，
     并按 content bytes 独立验证 1-based line/byte-col 一致性）对 A/B 两代全部
     symbols 逐项对拍 identity/location 字段。另验证：旧 A searcher 在 B 发布/
     CURRENT 移动/工作树变脏后仍定位 A 旧路径；B 新代路径正确；B 上旧 A
     symbol id 不返回 A 旧身份/路径；A/B 交叉错 pin typed `SnapshotMismatch`。
+    另一项 `same_generation_name_in_different_index_dirs_is_rejected_by_store_file_binding`：
+    两个独立真实索引目录（各自 `anchor.c` 字节相同、B 强制为与 A 相同 generation
+    名并注入 B-only `b_only_symbol` definition）——A 直接打开对 B-only id 返回
+    typed `UnknownSymbol`，B 直接打开返回 `anchor.c` definition，A snapshot+B
+    store 在 `Searcher::from_snapshot` 返回 typed `StorePathMismatch`（canonical
+    文件路径不同，绝不返回 B 身份/坐标），B snapshot+B store 同文件为正向对照。
     复现：`cargo test -p xref-index --test symbol_location -- --nocapture`。
   - 回归实跑：`cargo test -p xref-index --lib` **173 passed**；
     `cargo test -p xref-index --test tree_index` **14 passed**；

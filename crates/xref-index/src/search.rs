@@ -111,13 +111,22 @@ pub struct Searcher {
 
 /// Typed rejection for an invalid `Searcher::from_snapshot` binding.
 ///
-/// The loaded `SnapshotData` and SQLite `Store` must belong to the same
-/// generation. Every public `Searcher` constructor and the pool constructor
-/// validate the store's `meta.generation` binding against the snapshot before
-/// serving any query, so a snapshot/store mispair can never return an
-/// identity or coordinate under the wrong pin.
+/// The loaded `SnapshotData` and SQLite `Store` must point at the same
+/// canonical SQLite database file (a generation name is only unique inside
+/// one index directory), and the store's `meta.generation` must also agree
+/// with the snapshot generation. Every public `Searcher` constructor and the
+/// pool constructor validate this binding before serving any query, so a
+/// snapshot/store mispair can never return an identity or coordinate under the
+/// wrong pin.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SearcherBindingError {
+    #[error(
+        "store database file {store_path:?} does not match snapshot database file {snapshot_path:?}"
+    )]
+    StorePathMismatch {
+        snapshot_path: String,
+        store_path: String,
+    },
     #[error("store generation {store_generation:?} does not match snapshot {snapshot_id:?}")]
     SnapshotMismatch {
         snapshot_id: String,
@@ -129,12 +138,48 @@ pub enum SearcherBindingError {
     Storage { message: String },
 }
 
-/// Validate that `store` belongs to `snapshot`'s generation using the store's
-/// own `meta.generation` binding (not target file metadata/hashes).
+fn same_canonical_file_path(snapshot_path: &Path, store_path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        snapshot_path.to_string_lossy().to_lowercase()
+            == store_path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        snapshot_path == store_path
+    }
+}
+
+/// Validate that `store` is actually bound to the snapshot's loaded SQLite
+/// database file (canonical file identity, not just a generation name that is
+/// only unique inside one index directory), and additionally that the store's
+/// `meta.generation` agrees with the snapshot generation. Target file
+/// metadata/content hashes are never used as a substitute for snapshot
+/// identity.
 fn validate_store_snapshot_binding(
     snapshot: &SnapshotData,
     store: &Store,
 ) -> Result<(), SearcherBindingError> {
+    let snapshot_path =
+        fs::canonicalize(&snapshot.sqlite_path).map_err(|error| SearcherBindingError::Storage {
+            message: format!(
+                "canonicalize snapshot database path {}: {error}",
+                snapshot.sqlite_path.display()
+            ),
+        })?;
+    let store_path =
+        fs::canonicalize(store.database_path()).map_err(|error| SearcherBindingError::Storage {
+            message: format!(
+                "canonicalize store database path {}: {error}",
+                store.database_path().display()
+            ),
+        })?;
+    if !same_canonical_file_path(&snapshot_path, &store_path) {
+        return Err(SearcherBindingError::StorePathMismatch {
+            snapshot_path: snapshot_path.display().to_string(),
+            store_path: store_path.display().to_string(),
+        });
+    }
     match store.get_meta("generation") {
         Ok(Some(store_generation)) if store_generation == snapshot.generation => Ok(()),
         Ok(Some(store_generation)) => Err(SearcherBindingError::SnapshotMismatch {
@@ -466,11 +511,13 @@ impl Searcher {
     }
 
     /// Construct a single-connection searcher from already-loaded snapshot
-    /// metadata and a SQLite store, validating that both belong to the same
-    /// generation via the store's `meta.generation` binding. Mismatched,
-    /// unbound or unreadable bindings fail closed with a typed
-    /// [`SearcherBindingError`], never returning a Searcher that could serve
-    /// identity/location data under the wrong snapshot pin.
+    /// metadata and a SQLite store, validating that the store points at the
+    /// snapshot's canonical SQLite database file and that both belong to the
+    /// same generation via the store's `meta.generation` binding. Mismatched
+    /// file identity, mismatched/unbound generation or unreadable bindings
+    /// fail closed with a typed [`SearcherBindingError`], never returning a
+    /// Searcher that could serve identity/location data under the wrong
+    /// snapshot pin.
     pub fn from_snapshot(
         snapshot: Arc<SnapshotData>,
         store: Store,
