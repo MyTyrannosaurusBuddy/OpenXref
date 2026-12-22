@@ -3073,20 +3073,28 @@ function renderFileHistoryEntryRow(entry: FileHistoryEntry): HTMLElement {
   return row
 }
 
+/** Match the backend directory-tree identity: trim only leading/trailing
+ * slashes (all of them), never whitespace, percent escapes or other path
+ * bytes; the user-visible URL keeps its original `dir` spelling. */
+function directoryHistoryPath(path: string): string {
+  return path.replace(/^\/+|\/+$/g, '')
+}
+
 function appendDirectoryHistoryEntry(
   path: string,
   epoch: number,
   container: HTMLElement,
 ) {
-  if (!path || directoryHistoryCapability !== true) return
+  const directoryPath = directoryHistoryPath(path)
+  if (!directoryPath || directoryHistoryCapability !== true) return
   const actions = el('div', 'dir-actions')
   const open = el('button', 'file-link directory-history-open', 'Directory history')
   open.type = 'button'
   open.title = 'Show first-parent history for this directory at the pinned snapshot'
-  open.setAttribute('aria-label', `Show directory history for ${path}`)
+  open.setAttribute('aria-label', `Show directory history for ${directoryPath}`)
   open.onclick = () => {
     if (epoch !== viewEpoch || currentPath !== null || !snapshotId) return
-    void openDirectoryHistory(path, open)
+    void openDirectoryHistory(directoryPath, open)
   }
   actions.appendChild(open)
   container.appendChild(actions)
@@ -3350,14 +3358,15 @@ async function openDirectoryHistory(
   path: string,
   entry: HTMLButtonElement,
 ) {
+  const directoryPath = directoryHistoryPath(path)
   const snapshot = snapshotId
-  if (!path || !snapshot || directoryHistoryCapability !== true) return
+  if (!directoryPath || !snapshot || directoryHistoryCapability !== true) return
   if (currentPath !== null) return
   const epoch = viewEpoch
   const detail = detailEpoch
   if (
     directoryHistoryPanel &&
-    directoryHistoryPanel.path === path &&
+    directoryHistoryPanel.path === directoryPath &&
     directoryHistoryPanel.snapshot === snapshot &&
     directoryHistoryPanel.epoch === epoch &&
     directoryHistoryPanel.detail === detail &&
@@ -3369,9 +3378,9 @@ async function openDirectoryHistory(
     return
   }
   const token = ++directoryHistoryToken
-  directoryHistoryPanel = { token, path, snapshot, epoch, detail }
+  directoryHistoryPanel = { token, path: directoryPath, snapshot, epoch, detail }
   const panel = el('div', 'directory-history-panel')
-  panel.dataset.path = path
+  panel.dataset.path = directoryPath
   panel.dataset.snapshotId = snapshot
   panel.setAttribute('role', 'region')
   panel.setAttribute('aria-label', 'Directory history')
@@ -3397,7 +3406,7 @@ async function openDirectoryHistory(
     el(
       'div',
       'directory-history-meta',
-      `Pinned snapshot ${snapshot} · directory ${path}`,
+      `Pinned snapshot ${snapshot} · directory ${directoryPath}`,
     ),
   )
   const loading = el(
@@ -3421,11 +3430,11 @@ async function openDirectoryHistory(
     // omitted so the server uses the library defaults, and no other query
     // parameters are ever sent.
     const res = await api<DirectoryHistoryResponse>(
-      `/api/v1/directory/history?snapshot_id=${qs(snapshot)}&path=${qs(path)}`,
-      { requireSnapshot: false, path },
+      `/api/v1/directory/history?snapshot_id=${qs(snapshot)}&path=${qs(directoryPath)}`,
+      { requireSnapshot: false, path: directoryPath },
     )
     if (!isCurrent()) return
-    validateDirectoryHistoryResponse(res, path, snapshot)
+    validateDirectoryHistoryResponse(res, directoryPath, snapshot)
     loading.remove()
     renderDirectoryHistory(panel, res)
   } catch (e) {

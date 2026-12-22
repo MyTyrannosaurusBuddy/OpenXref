@@ -1313,7 +1313,11 @@ incomplete_reasons.is_empty()`，任何 budget limit 都不当作完整。
 仅非根目录浏览视图在 `capabilities.features.directory_history === true` 时显示
 显式 `Directory history` 入口（根目录/能力缺失不渲染入口）；打开
 目录、刷新、聚焦、只浏览或分页滚动均不自动读取，只有显式点击才发一次请求。
-点击时捕获当前已呈现目录的原始 `path` 与固定 `snapshot`，请求恰为
+点击时捕获当前已呈现目录的路径身份与固定 `snapshot`：目录身份与后端目录树
+口径一致，仅 `trim_matches('/')` 去掉首尾所有 `/`（`/` 与 `//src//` 分别归一为
+根目录与 `src`；首尾空格是路径字节不 trim，不做额外 URL 解码或改写），派生值
+同时用于入口是否渲染（派生为空 = 根目录 = 无入口零请求）、请求 `path` 参数与
+响应 `res.path` 校验，地址栏原始 `dir` 拼写保持不变。请求恰为
 `GET /api/v1/directory/history?snapshot_id=<pin>&path=<literal>`（`encodeURIComponent`
 一次编码，中文/空格/字面 `%` 保持字面），不发送预算/`limit`/cursor/
 `next_page_token`/`repo`/`root`/`commit`，使用服务端 #92 默认预算；响应校验
@@ -1328,15 +1332,17 @@ scan、output 原因分别展示且可同时存在，空 partial 不显示完整
 `directoryHistoryToken` + 捕获 `viewEpoch`/`detailEpoch`/path/snapshot 在关闭、
 切目录、打开文件、Back/Forward 后丢弃旧响应，不改 URL、不抢焦点；关闭后焦点
 回入口且目录仍可浏览；不改变 URL/历史栈/目录分页与既有 #75/#85 文件历史。
-测试：`web/tests/xref-nav.spec.ts` 6 项 hermetic（仅两参数/一次编码/普通文本/
-顺序/关闭焦点；capability 缺失零请求；根目录与只浏览零请求；shallow/scan/output/
+测试：`web/tests/xref-nav.spec.ts` 7 项 hermetic（仅两参数/一次编码/普通文本/
+顺序/关闭焦点；capability 缺失零请求；根目录 `/` 与 `dir=` 及只浏览零请求；
+`/`、`/src`、`src/`、`//src//`、`//src/中文 空格%目录//` 等斜杠别名派生同一
+规范 path/校验/请求且保持原 URL，`" src"`/`" src "` 不 trim 空格；shallow/scan/output/
 组合/空 partial 分开且无 Load more；404/缺对象/响应错 pin/服务错 pin 错误且
 保留目录行；延迟响应关闭/切目录/打开文件/Back-Forward 不覆盖/不改 URL/不抢
 焦点）与 `web/tests/directory-history-real.e2e.ts` 4 项真实 Git + TCP
 `xref serve` + Chromium（保留代 A/B 逐条对拍同 pin #93 JSON、中文/空格/字面
 `%` 路径、后续 C/dirty 不混入；模拟 shallow/scan/output/组合/空 partial/错误 +
 capability/root/只浏览零请求；延迟响应四类竞态；文件历史与目录列表分页冒烟）。
-复现：`cd web && npm run test:ui`（153 项全过）与
+复现：`cd web && npm run test:ui`（154 项全过）与
 `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts directory-history-real.e2e.ts`。
 
 **测试**：`crates/xref-server/tests/directory_history.rs` 3 项真实临时 Git +

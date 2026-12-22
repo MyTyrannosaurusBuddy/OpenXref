@@ -8959,6 +8959,103 @@ test('directory history root directory and browse-only interactions send zero re
   expect(responses).toHaveLength(0)
 })
 
+test('directory history slash aliases match directory-tree identity without trimming spaces or rewriting the URL', async ({
+  page,
+}) => {
+  const responses: URL[] = []
+  await installMocks(page, {
+    directoryHistory: (url) => {
+      responses.push(url)
+      const requestedPath = url.searchParams.get('path') ?? ''
+      return {
+        json: directoryHistoryResponse(SNAPSHOT, requestedPath, [
+          directoryHistoryEntry(`commit-${requestedPath}`, `History for ${requestedPath}`),
+        ]),
+      }
+    },
+  })
+  const normalizeTreePath = (raw: string) => raw.replace(/^\/+|\/+$/g, '')
+  await page.route('**/api/v1/tree**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = normalizeTreePath(url.searchParams.get('path') ?? '')
+    const entries =
+      path === ''
+        ? [
+            { path: 'src', dir: true, lang: null },
+            { path: 'README.md', dir: false, lang: 'markdown' },
+          ]
+        : path === 'src'
+          ? [
+              { path: 'src/中文 空格%目录', dir: true, lang: null },
+              { path: 'src/file.c', dir: false, lang: 'c' },
+            ]
+          : path === 'src/中文 空格%目录'
+            ? [
+                {
+                  path: 'src/中文 空格%目录/a.txt',
+                  dir: false,
+                  lang: 'c',
+                },
+              ]
+            : path === ' src' || path === ' src '
+              ? [{ path: `${path}/file.c`, dir: false, lang: 'c' }]
+              : []
+    await route.fulfill({
+      json: { snapshot_id: SNAPSHOT, entries, complete: true, next_cursor: null },
+    })
+  })
+  const requests = directoryHistoryRequests(page)
+
+  const expectAlias = async (rawDir: string, expectedPath: string) => {
+    const encoded = encodeURIComponent(rawDir)
+    await page.goto(`./?dir=${encoded}`)
+    await expect(page.locator('.dir-row').first()).toBeVisible()
+    await expect(page.locator('.directory-history-open')).toBeVisible()
+    const before = page.url()
+    expect(new URL(before).searchParams.get('dir')).toBe(rawDir)
+    const countBefore = requests.length
+    await page.locator('.directory-history-open').click()
+    await expect(page.locator('.directory-history-entry-subject')).toHaveText(
+      `History for ${expectedPath}`,
+    )
+    expect(requests).toHaveLength(countBefore + 1)
+    const sent = requests.at(-1)!
+    expect([...sent.searchParams.keys()].sort()).toEqual([
+      'path',
+      'snapshot_id',
+    ])
+    expect(sent.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(sent.searchParams.get('path')).toBe(expectedPath)
+    await expect(page.locator('.directory-history-path')).toHaveText(expectedPath)
+    expect(page.url()).toBe(before)
+    await page.locator('.directory-history-close').click()
+    expect(page.url()).toBe(before)
+  }
+
+  // "/" is a root alias: no entry, no history request, and root listing works.
+  await page.goto('./?dir=%2F')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.directory-history-open')).toHaveCount(0)
+  await page.waitForTimeout(100)
+  expect(requests).toHaveLength(0)
+  expect(responses).toHaveLength(0)
+
+  // Canonical path and slash-prefix/slash-suffix/multiple-slash aliases all
+  // derive the same canonical directory identity while leaving the raw URL
+  // (`dir` spelling) untouched.
+  await expectAlias('src', 'src')
+  await expectAlias('/src', 'src')
+  await expectAlias('src/', 'src')
+  await expectAlias('//src//', 'src')
+  await expectAlias('//src/中文 空格%目录//', 'src/中文 空格%目录')
+  await expectAlias('/src/中文 空格%目录', 'src/中文 空格%目录')
+
+  // Spaces are path bytes, not slash aliases: never trim them into another
+  // directory.
+  await expectAlias(' src', ' src')
+  await expectAlias('/ src /', ' src ')
+})
+
 test('directory history displays shallow, scan and output partial reasons separately and never calls an empty partial empty history', async ({
   page,
 }) => {

@@ -457,6 +457,38 @@ test.describe.serial('real-server directory history panel', () => {
     await expect(page.locator('.directory-history-panel')).not.toContainText(
       'dirty.txt',
     )
+    await page.locator('.directory-history-close').click()
+
+    // Directory-tree slash aliases derive the same canonical directory
+    // identity while preserving the raw user URL; "/" remains root with no
+    // entry and zero requests.
+    const requestsBeforeAliases = requestsB.length
+    for (const rawDir of [`/${TARGET}`, `${TARGET}/`, `//${TARGET}//`]) {
+      await page.goto(`${serverB!.url}/?dir=${encodeURIComponent(rawDir)}`)
+      await expect(page.locator('.dir-row').first()).toBeVisible()
+      await expect(page.locator('.directory-history-open')).toBeVisible()
+      const beforeAlias = page.url()
+      expect(new URL(beforeAlias).searchParams.get('dir')).toBe(rawDir)
+      const countBefore = requestsB.length
+      await page.locator('.directory-history-open').click()
+      await expectPanelMatchesJson(page, jsonB)
+      expect(requestsB).toHaveLength(countBefore + 1)
+      const sentAlias = requestsB.at(-1)!
+      expect(sentAlias.searchParams.get('snapshot_id')).toBe(genB)
+      expect(sentAlias.searchParams.get('path')).toBe(TARGET)
+      expect(sentAlias.searchParams.get('path')).not.toContain('//')
+      expect(sentAlias.searchParams.get('path')).not.toMatch(/^\//)
+      expect(page.url()).toBe(beforeAlias)
+      await page.locator('.directory-history-close').click()
+      expect(page.url()).toBe(beforeAlias)
+    }
+    const requestsBeforeSlashRoot = requestsB.length
+    await page.goto(`${serverB!.url}/?dir=%2F`)
+    await expect(page.locator('.dir-row').first()).toBeVisible()
+    await expect(page.locator('.directory-history-open')).toHaveCount(0)
+    await page.waitForTimeout(120)
+    expect(requestsB).toHaveLength(requestsBeforeSlashRoot)
+    expect(requestsBeforeAliases).toBeLessThan(requestsB.length)
   })
 
   test('simulated shallow, scan/output partials, empty partial, errors and zero-request capability/root controls', async ({
