@@ -36,6 +36,7 @@ pub use crate::tree_index::{
     DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT, MAX_BASENAME_BYTES, MAX_BASENAME_LIMIT,
     MAX_PATH_PREFIX_LIMIT,
 };
+use thiserror::Error;
 
 /// Hard cap on matches considered per file (protects against pathological regexes).
 const PER_FILE_MATCH_CAP: usize = 500;
@@ -106,6 +107,47 @@ pub struct SnapshotData {
 pub struct Searcher {
     snapshot: Arc<SnapshotData>,
     store: Store,
+}
+
+/// Typed rejection for an invalid `Searcher::from_snapshot` binding.
+///
+/// The loaded `SnapshotData` and SQLite `Store` must belong to the same
+/// generation. Every public `Searcher` constructor and the pool constructor
+/// validate the store's `meta.generation` binding against the snapshot before
+/// serving any query, so a snapshot/store mispair can never return an
+/// identity or coordinate under the wrong pin.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SearcherBindingError {
+    #[error("store generation {store_generation:?} does not match snapshot {snapshot_id:?}")]
+    SnapshotMismatch {
+        snapshot_id: String,
+        store_generation: String,
+    },
+    #[error("store has no generation binding (expected snapshot {snapshot_id:?})")]
+    MissingStoreGeneration { snapshot_id: String },
+    #[error("failed to read store generation binding: {message}")]
+    Storage { message: String },
+}
+
+/// Validate that `store` belongs to `snapshot`'s generation using the store's
+/// own `meta.generation` binding (not target file metadata/hashes).
+fn validate_store_snapshot_binding(
+    snapshot: &SnapshotData,
+    store: &Store,
+) -> Result<(), SearcherBindingError> {
+    match store.get_meta("generation") {
+        Ok(Some(store_generation)) if store_generation == snapshot.generation => Ok(()),
+        Ok(Some(store_generation)) => Err(SearcherBindingError::SnapshotMismatch {
+            snapshot_id: snapshot.generation.clone(),
+            store_generation,
+        }),
+        Ok(None) => Err(SearcherBindingError::MissingStoreGeneration {
+            snapshot_id: snapshot.generation.clone(),
+        }),
+        Err(error) => Err(SearcherBindingError::Storage {
+            message: error.to_string(),
+        }),
+    }
 }
 
 /// Pool of read-only SQLite connections over one immutable snapshot.
@@ -179,7 +221,9 @@ impl SearcherPool {
     ) -> Result<Arc<Self>> {
         let mut idle = Vec::with_capacity(workers.max(1));
         for _ in 0..workers.max(1) {
-            idle.push(Store::open(&snapshot.sqlite_path)?);
+            let store = Store::open(&snapshot.sqlite_path)?;
+            validate_store_snapshot_binding(&snapshot, &store)?;
+            idle.push(store);
         }
         Ok(Arc::new(Self {
             snapshot,
@@ -410,7 +454,7 @@ impl Searcher {
     pub fn open(_root: &Path, index_dir: &Path) -> Result<Self> {
         let snapshot = load_snapshot(index_dir)?;
         let store = Store::open(&snapshot.sqlite_path)?;
-        Ok(Self { snapshot, store })
+        Self::from_snapshot(snapshot, store).map_err(Into::into)
     }
 
     /// Single-connection searcher over an explicitly selected retained
@@ -418,11 +462,21 @@ impl Searcher {
     pub fn open_generation(_root: &Path, index_dir: &Path, generation: &str) -> Result<Self> {
         let snapshot = load_generation(index_dir, generation)?;
         let store = Store::open(&snapshot.sqlite_path)?;
-        Ok(Self { snapshot, store })
+        Self::from_snapshot(snapshot, store).map_err(Into::into)
     }
 
-    pub fn from_snapshot(snapshot: Arc<SnapshotData>, store: Store) -> Self {
-        Self { snapshot, store }
+    /// Construct a single-connection searcher from already-loaded snapshot
+    /// metadata and a SQLite store, validating that both belong to the same
+    /// generation via the store's `meta.generation` binding. Mismatched,
+    /// unbound or unreadable bindings fail closed with a typed
+    /// [`SearcherBindingError`], never returning a Searcher that could serve
+    /// identity/location data under the wrong snapshot pin.
+    pub fn from_snapshot(
+        snapshot: Arc<SnapshotData>,
+        store: Store,
+    ) -> std::result::Result<Self, SearcherBindingError> {
+        validate_store_snapshot_binding(&snapshot, &store)?;
+        Ok(Self { snapshot, store })
     }
 
     pub fn into_store(self) -> Store {

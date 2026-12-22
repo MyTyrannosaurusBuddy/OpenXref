@@ -19,6 +19,8 @@
 //! use xref_index::symbol_location::query_symbol_location_by_id;
 //! ```
 
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
@@ -60,6 +62,10 @@ pub struct SymbolIdentity {
 /// from `symbol_locations`: **1-based line and 1-based byte column** (the same
 /// convention as the indexer's `Pos`). They are returned verbatim, never
 /// converted to 0-based values and never masqueraded as UTF-16 positions.
+/// Before a row is accepted, these values are verified against the pinned
+/// content bytes using a per-file line-start index (counting `\n`, byte
+/// columns including CRLF and multi-byte UTF-8 bytes); contradictory cached
+/// coordinates reject the row as invalid instead of being returned.
 /// `role` is the raw stored role (`definition`, `declaration` or another
 /// stored non-empty role); a non-definition location is never relabeled as a
 /// definition.
@@ -82,14 +88,20 @@ pub struct SymbolLocation {
 /// known symbol it is 1; `location_rows_accessed` counts only candidate rows
 /// whose `symbol_id` equals the requested identity (never other symbols),
 /// and `invalid_location_rows_skipped` counts candidate rows rejected by
-/// ownership/coordinate validation. `sqlite_vm_steps` is the measured SQLite
-/// VM-step total for the identity and location statements.
+/// ownership/coordinate validation. `line_indexes_built` counts distinct file
+/// line-start indexes built for coordinate verification during this lookup
+/// (each file's index is reused across its candidate rows; no per-row full
+/// file rescans), and `line_index_bytes_scanned` reports the total pinned
+/// content bytes scanned to build those indexes. `sqlite_vm_steps` is the
+/// measured SQLite VM-step total for the identity and location statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SymbolLocationWork {
     pub algorithm: &'static str,
     pub symbol_rows_accessed: usize,
     pub location_rows_accessed: usize,
     pub invalid_location_rows_skipped: usize,
+    pub line_indexes_built: usize,
+    pub line_index_bytes_scanned: usize,
     pub sqlite_vm_steps: usize,
 }
 
@@ -188,6 +200,34 @@ pub(crate) fn is_utf8_boundary(bytes: &[u8], position: usize) -> bool {
     position <= bytes.len() && (position == bytes.len() || (bytes[position] & 0xC0) != 0x80)
 }
 
+/// Build the per-file line-start byte index once (only `\n` starts a new
+/// line; CRLF leaves the `\r` as the final byte of the preceding line).
+fn build_line_starts(bytes: &[u8]) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            starts.push(index + 1);
+        }
+    }
+    starts
+}
+
+/// Convert a stored byte offset to the indexer's raw display cache:
+/// 1-based line number and 1-based byte column (bytes, not UTF-16 units).
+fn line_col_at(line_starts: &[usize], offset: usize) -> (u32, u32) {
+    let line_index = match line_starts.binary_search(&offset) {
+        Ok(index) => index,
+        Err(index) => index.saturating_sub(1),
+    };
+    let line = u32::try_from(line_index + 1).unwrap_or(u32::MAX);
+    let col = offset
+        .checked_sub(line_starts[line_index])
+        .and_then(|delta| delta.checked_add(1))
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(u32::MAX);
+    (line, col)
+}
+
 struct LocationCandidateRow {
     location_id: i64,
     file_id: i64,
@@ -222,7 +262,13 @@ fn read_candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocationCandi
     })
 }
 
-fn validate_candidate(searcher: &Searcher, row: LocationCandidateRow) -> Option<SymbolLocation> {
+fn validate_candidate(
+    searcher: &Searcher,
+    row: LocationCandidateRow,
+    line_indexes: &mut HashMap<i64, Vec<usize>>,
+    line_indexes_built: &mut usize,
+    line_index_bytes_scanned: &mut usize,
+) -> Option<SymbolLocation> {
     // Raw stored role: non-empty, no NUL/control bytes; never rewritten.
     if row.role.is_empty() || row.role.contains('\0') || row.role.chars().any(char::is_control) {
         return None;
@@ -236,8 +282,8 @@ fn validate_candidate(searcher: &Searcher, row: LocationCandidateRow) -> Option<
     if start_byte >= end_byte {
         return None;
     }
-    // Stored display cache is 1-based line / 1-based byte column; reject
-    // impossible values without recomputing or converting them.
+    // Cheap rejection before building a line index; the byte-derived
+    // coordinates below are authoritative and must match exactly.
     if line == 0 || col == 0 || end_line == 0 || end_col == 0 || end_line < line {
         return None;
     }
@@ -283,6 +329,24 @@ fn validate_candidate(searcher: &Searcher, row: LocationCandidateRow) -> Option<
     let start = start_byte as usize;
     let end = end_byte as usize;
     if end > bytes.len() || !is_utf8_boundary(bytes, start) || !is_utf8_boundary(bytes, end) {
+        return None;
+    }
+
+    // Byte offsets are the stored truth. Verify the raw 1-based line/byte-col
+    // display cache against a per-file line-start index (built once per file
+    // and reused across candidate rows); contradictory coordinates make this
+    // row invalid instead of returning a misleading jump target.
+    if !line_indexes.contains_key(&row.file_id) {
+        line_indexes.insert(row.file_id, build_line_starts(bytes));
+        *line_indexes_built += 1;
+        *line_index_bytes_scanned = line_index_bytes_scanned.saturating_add(bytes.len());
+    }
+    let line_starts = line_indexes
+        .get(&row.file_id)
+        .expect("line index just inserted");
+    if line_col_at(line_starts, start) != (line, col)
+        || line_col_at(line_starts, end) != (end_line, end_col)
+    {
         return None;
     }
 
@@ -355,6 +419,9 @@ pub(crate) fn query_symbol_location_by_id(
         .map_err(storage_error)?;
     let mut location_rows_accessed = 0usize;
     let mut invalid_location_rows_skipped = 0usize;
+    let mut line_indexes_built = 0usize;
+    let mut line_index_bytes_scanned = 0usize;
+    let mut line_indexes: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut chosen: Option<SymbolLocation> = None;
     let mut location_limit_exceeded = false;
     {
@@ -371,7 +438,13 @@ pub(crate) fn query_symbol_location_by_id(
             }
             location_rows_accessed += 1;
             let candidate = read_candidate_row(row).map_err(storage_error)?;
-            let Some(location) = validate_candidate(searcher, candidate) else {
+            let Some(location) = validate_candidate(
+                searcher,
+                candidate,
+                &mut line_indexes,
+                &mut line_indexes_built,
+                &mut line_index_bytes_scanned,
+            ) else {
                 invalid_location_rows_skipped += 1;
                 continue;
             };
@@ -419,6 +492,8 @@ pub(crate) fn query_symbol_location_by_id(
         symbol_rows_accessed: 1,
         location_rows_accessed,
         invalid_location_rows_skipped,
+        line_indexes_built,
+        line_index_bytes_scanned,
         sqlite_vm_steps: symbol_steps.saturating_add(location_steps),
     };
     Ok(match chosen {
@@ -474,6 +549,18 @@ mod tests {
         assert!(!is_utf8_boundary(bytes, 1));
         assert!(is_utf8_boundary(bytes, 2));
         assert!(!is_utf8_boundary(bytes, 3));
+
+        // CRLF starts a new line only after '\n'; columns are 1-based byte
+        // columns (é is two bytes, never split or converted to UTF-16).
+        let text =
+            "// é\r\n/* é */ int alpha(void) { return 1; }\r\nint beta(void) { return 2; }\r\n";
+        let starts = build_line_starts(text.as_bytes());
+        let alpha = text.find("int alpha").unwrap();
+        assert_eq!(line_col_at(&starts, alpha), (2, 10));
+        assert_eq!(line_col_at(&starts, alpha + "int alpha".len()), (2, 19));
+        let beta = text.find("int beta").unwrap();
+        assert_eq!(line_col_at(&starts, beta), (3, 1));
+        assert_eq!(line_col_at(&starts, text.len()), (4, 1));
     }
 
     #[test]
@@ -633,6 +720,11 @@ mod tests {
             assert_eq!(work.symbol_rows_accessed, 1);
             assert_eq!(work.location_rows_accessed, 1);
             assert_eq!(work.invalid_location_rows_skipped, 0);
+            assert_eq!(work.line_indexes_built, 1);
+            assert_eq!(
+                work.line_index_bytes_scanned,
+                "int seed_symbol(void) { return 0; }\n".len()
+            );
             assert!(work.sqlite_vm_steps > 0);
             let plan = plan_details(
                 searcher.store().conn(),
@@ -658,6 +750,9 @@ mod tests {
         assert!(large_steps < 2_000, "bounded VM steps: {large_steps}");
     }
 
+    const TEST_CRLF_UTF8: &str =
+        "// é\r\n/* é */ int alpha(void) { return 1; }\r\nint beta(void) { return 2; }\r\n";
+
     fn build_minimal_index() -> (tempfile::TempDir, tempfile::TempDir, String, i64) {
         let root = tempfile::tempdir().unwrap();
         let idx = tempfile::tempdir().unwrap();
@@ -666,6 +761,7 @@ mod tests {
             "int seed_symbol(void) { return 0; }\n",
         )
         .unwrap();
+        fs::write(root.path().join("crlf.c"), TEST_CRLF_UTF8).unwrap();
         build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
         let gen = fs::read_to_string(idx.path().join("CURRENT"))
             .unwrap()
@@ -734,7 +830,200 @@ mod tests {
         assert_eq!(work.symbol_rows_accessed, 1);
         assert_eq!(work.location_rows_accessed, 30);
         assert_eq!(work.invalid_location_rows_skipped, 0);
+        assert_eq!(
+            work.line_indexes_built, 1,
+            "30 same-file locations must reuse one line-start index"
+        );
+        assert_eq!(
+            work.line_index_bytes_scanned,
+            "int seed_symbol(void) { return 0; }\n".len()
+        );
         assert!(work.sqlite_vm_steps > 0);
+    }
+
+    #[test]
+    fn searcher_from_snapshot_requires_store_generation_binding() {
+        use crate::search::{load_generation, SearcherBindingError};
+        let (root, idx, gen_a, _original_file_id) = build_minimal_index();
+        // Publish a second real generation B.
+        fs::write(
+            root.path().join("seed.c"),
+            "int seed_symbol(void) { return 1; }\n",
+        )
+        .unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let gen_b = fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(gen_a, gen_b);
+        // A snapshot + B store is typed rejected at construction.
+        let snapshot_a = load_generation(idx.path(), &gen_a).unwrap();
+        let store_b = Store::open(
+            &idx.path()
+                .join("generations")
+                .join(&gen_b)
+                .join("index.sqlite"),
+        )
+        .unwrap();
+        match Searcher::from_snapshot(snapshot_a, store_b) {
+            Err(SearcherBindingError::SnapshotMismatch {
+                snapshot_id,
+                store_generation,
+            }) => {
+                assert_eq!(snapshot_id, gen_a);
+                assert_eq!(store_generation, gen_b);
+            }
+            Ok(_) => panic!("A snapshot + B store must be typed rejected"),
+            Err(other) => panic!("unexpected binding error: {other:?}"),
+        }
+        // Same generation with an independent read connection is accepted.
+        let snapshot_a2 = load_generation(idx.path(), &gen_a).unwrap();
+        let store_a2 = Store::open(
+            &idx.path()
+                .join("generations")
+                .join(&gen_a)
+                .join("index.sqlite"),
+        )
+        .unwrap();
+        let same_gen = Searcher::from_snapshot(snapshot_a2, store_a2).unwrap();
+        assert_eq!(same_gen.snapshot_id(), gen_a);
+        // Store without meta.generation is rejected typed, not trusted.
+        let unbound_dir = tempfile::tempdir().unwrap();
+        let unbound = Store::create(&unbound_dir.path().join("unbound.sqlite")).unwrap();
+        let snapshot_a3 = load_generation(idx.path(), &gen_a).unwrap();
+        match Searcher::from_snapshot(snapshot_a3, unbound) {
+            Err(SearcherBindingError::MissingStoreGeneration { snapshot_id }) => {
+                assert_eq!(snapshot_id, gen_a);
+            }
+            Ok(_) => panic!("unbound store must be typed rejected"),
+            Err(other) => panic!("unexpected unbound binding error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn crlf_multibyte_line_col_mismatch_is_skipped_and_line_index_reused() {
+        let (_root, idx, gen, _seed_file_id) = build_minimal_index();
+        let db = idx
+            .path()
+            .join("generations")
+            .join(&gen)
+            .join("index.sqlite");
+        let file_id = {
+            let store = Store::open(&db).unwrap();
+            store
+                .conn()
+                .query_row("SELECT id FROM files WHERE path='crlf.c'", [], |r| r.get(0))
+                .unwrap()
+        };
+        let alpha = TEST_CRLF_UTF8.find("int alpha").unwrap() as u32;
+        let beta = TEST_CRLF_UTF8.find("int beta").unwrap() as u32;
+        let (valid_def, fallback_decl, utf16_bad) = {
+            let mut store = Store::open_rw(&db).unwrap();
+            let add = |store: &mut Store, key: &str| {
+                store
+                    .upsert_symbol(
+                        "l1", key, None, "c", key, "function", None, None, None, None, false, "l1",
+                    )
+                    .unwrap()
+            };
+            let valid_def = add(&mut store, "p2_valid_def");
+            store
+                .insert_symbol_location(
+                    valid_def,
+                    file_id,
+                    alpha,
+                    alpha + 3,
+                    2,
+                    10,
+                    2,
+                    13,
+                    "definition",
+                )
+                .unwrap();
+            let fallback_decl = add(&mut store, "p2_fallback_decl");
+            store
+                .insert_symbol_location(
+                    fallback_decl,
+                    file_id,
+                    beta,
+                    beta + 3,
+                    100,
+                    1,
+                    100,
+                    4,
+                    "definition",
+                )
+                .unwrap();
+            store
+                .insert_symbol_location(
+                    fallback_decl,
+                    file_id,
+                    alpha,
+                    alpha + 3,
+                    2,
+                    10,
+                    2,
+                    13,
+                    "declaration",
+                )
+                .unwrap();
+            let utf16_bad = add(&mut store, "p2_utf16_bad");
+            store
+                .insert_symbol_location(
+                    utf16_bad,
+                    file_id,
+                    alpha,
+                    alpha + 3,
+                    2,
+                    9,
+                    2,
+                    12,
+                    "definition",
+                )
+                .unwrap();
+            store
+                .insert_symbol_location(
+                    utf16_bad,
+                    file_id,
+                    beta,
+                    beta + 3,
+                    3,
+                    1,
+                    3,
+                    4,
+                    "declaration",
+                )
+                .unwrap();
+            (valid_def, fallback_decl, utf16_bad)
+        };
+        let searcher = Searcher::open_generation(Path::new(""), idx.path(), &gen).unwrap();
+        let pin = searcher.snapshot_id();
+        match searcher.symbol_location_by_id(pin, valid_def).unwrap() {
+            SymbolLocationResolution::Located { location, work, .. } => {
+                assert_eq!(location.role, "definition");
+                assert_eq!((location.line, location.col), (2, 10));
+                assert_eq!((location.start_byte, location.end_byte), (alpha, alpha + 3));
+                assert_eq!(work.line_indexes_built, 1);
+                assert_eq!(work.line_index_bytes_scanned, TEST_CRLF_UTF8.len());
+            }
+            other => panic!("expected valid CRLF definition: {other:?}"),
+        }
+        for (symbol_id, expected_line, expected_col) in
+            [(fallback_decl, 2u32, 10u32), (utf16_bad, 3u32, 1u32)]
+        {
+            match searcher.symbol_location_by_id(pin, symbol_id).unwrap() {
+                SymbolLocationResolution::Located { location, work, .. } => {
+                    assert_eq!(location.role, "declaration");
+                    assert_eq!((location.line, location.col), (expected_line, expected_col));
+                    assert_eq!(work.location_rows_accessed, 2);
+                    assert_eq!(work.invalid_location_rows_skipped, 1);
+                    assert_eq!(work.line_indexes_built, 1);
+                    assert_eq!(work.line_index_bytes_scanned, TEST_CRLF_UTF8.len());
+                }
+                other => panic!("expected declaration fallback for {symbol_id}: {other:?}"),
+            }
+        }
     }
 
     #[test]

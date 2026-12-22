@@ -10,12 +10,14 @@ use serde_json::Value;
 
 use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::{
-    Searcher, SymbolLocationQueryError, SymbolLocationResolution, SymbolLocationWork,
-    MAX_SYMBOL_LOCATION_ROWS,
+    Searcher, SearcherBindingError, SymbolLocationQueryError, SymbolLocationResolution,
+    SymbolLocationWork, MAX_SYMBOL_LOCATION_ROWS,
 };
 use xref_index::store::Store;
 
 const UTF8_CONTENT: &str = "/* é */\nint utf8_fn(void) { return 0; }\n";
+const CRLF_UTF8_CONTENT: &str =
+    "// é\r\n/* é */ int alpha(void) { return 1; }\r\nint beta(void) { return 2; }\r\n";
 
 fn run_git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -78,6 +80,9 @@ struct ControlledIds {
     all_bad: i64,
     orphan: i64,
     empty: i64,
+    p2_coords: i64,
+    p2_utf16_bad: i64,
+    p2_definition: i64,
 }
 
 fn inject_controlled_rows(index: &Path, gen: &str) -> ControlledIds {
@@ -86,6 +91,7 @@ fn inject_controlled_rows(index: &Path, gen: &str) -> ControlledIds {
     let fa = file_id(&store, "src/dual_a.c");
     let fb = file_id(&store, "src/dual_b.c");
     let f_utf8 = file_id(&store, "src/utf8.c");
+    let f_crlf = file_id(&store, "src/crlf_utf8.c");
     let size_a: i64 = store
         .conn()
         .query_row("SELECT size FROM files WHERE id=?1", params![fa], |row| {
@@ -212,6 +218,87 @@ fn inject_controlled_rows(index: &Path, gen: &str) -> ControlledIds {
         .upsert_external_symbol("scip", "ext_ctrl_orphan")
         .unwrap();
     let empty = add_symbol(&mut store, "ctrl_empty", "ctrl_empty");
+
+    // P2: line/col cache must agree with the authoritative byte interval on a
+    // CRLF + multi-byte file. Line 2 starts after "// é\r\n" and contains
+    // "/* é */ int alpha...": "int alpha" starts at byte column 10 (bytes,
+    // not UTF-16 units). Line 3 "int beta" starts at line 3/byte column 1.
+    let alpha = CRLF_UTF8_CONTENT.find("int alpha").unwrap() as u32;
+    let beta = CRLF_UTF8_CONTENT.find("int beta").unwrap() as u32;
+    let p2_definition = add_symbol(&mut store, "ctrl_p2_definition", "ctrl_p2_definition");
+    store
+        .insert_symbol_location(
+            p2_definition,
+            f_crlf,
+            alpha,
+            alpha + 3,
+            2,
+            10,
+            2,
+            13,
+            "definition",
+        )
+        .unwrap();
+    // Bad definition (wrong cached line 100 on the same file) is skipped and
+    // the correct declaration on line 2/col 10 is selected; both rows share
+    // one built line-start index.
+    let p2_coords = add_symbol(&mut store, "ctrl_p2_coords", "ctrl_p2_coords");
+    store
+        .insert_symbol_location(
+            p2_coords,
+            f_crlf,
+            beta,
+            beta + 3,
+            100,
+            1,
+            100,
+            4,
+            "definition",
+        )
+        .unwrap();
+    store
+        .insert_symbol_location(
+            p2_coords,
+            f_crlf,
+            alpha,
+            alpha + 3,
+            2,
+            10,
+            2,
+            13,
+            "declaration",
+        )
+        .unwrap();
+    // UTF-16-style column 9 (instead of the byte column 10 after é) is
+    // contradictory; skip it and select the CRLF line-3 declaration.
+    let p2_utf16_bad = add_symbol(&mut store, "ctrl_p2_utf16_bad", "ctrl_p2_utf16_bad");
+    store
+        .insert_symbol_location(
+            p2_utf16_bad,
+            f_crlf,
+            alpha,
+            alpha + 3,
+            2,
+            9,
+            2,
+            12,
+            "definition",
+        )
+        .unwrap();
+    store
+        .insert_symbol_location(
+            p2_utf16_bad,
+            f_crlf,
+            beta,
+            beta + 3,
+            3,
+            1,
+            3,
+            4,
+            "declaration",
+        )
+        .unwrap();
+
     ControlledIds {
         prio,
         tie,
@@ -221,6 +308,9 @@ fn inject_controlled_rows(index: &Path, gen: &str) -> ControlledIds {
         all_bad,
         orphan,
         empty,
+        p2_coords,
+        p2_utf16_bad,
+        p2_definition,
     }
 }
 
@@ -283,6 +373,18 @@ fn oracle_boundary(bytes: &[u8], position: usize) -> bool {
     position <= bytes.len() && (position == bytes.len() || (bytes[position] & 0xC0) != 0x80)
 }
 
+fn oracle_line_col(bytes: &[u8], offset: usize) -> (u32, u32) {
+    let mut line = 1u32;
+    let mut line_start = 0usize;
+    for (index, byte) in bytes.iter().enumerate().take(offset) {
+        if *byte == b'\n' {
+            line += 1;
+            line_start = index + 1;
+        }
+    }
+    (line, (offset - line_start + 1) as u32)
+}
+
 fn load_oracle_files(index: &Path, gen: &str) -> HashMap<i64, OracleFile> {
     let gen_dir = index.join("generations").join(gen);
     let manifest: Value =
@@ -306,6 +408,8 @@ fn load_oracle_files(index: &Path, gen: &str) -> HashMap<i64, OracleFile> {
              FROM files ORDER BY id",
         )
         .unwrap();
+    // The oracle validates line/col independently from bytes below; no
+    // library helper is called for the expected coordinates.
     let rows = stmt
         .query_map([], |row| {
             Ok((
@@ -470,6 +574,11 @@ fn oracle_lookup(
         {
             continue;
         }
+        if oracle_line_col(&oracle_file.bytes, start) != (line, col)
+            || oracle_line_col(&oracle_file.bytes, end) != (end_line, end_col)
+        {
+            continue;
+        }
         return OracleResolution::Located(
             identity,
             OracleLocation {
@@ -504,8 +613,11 @@ fn assert_work_sane(work: SymbolLocationWork, located: bool) {
     assert_eq!(work.symbol_rows_accessed, 1);
     assert!(work.location_rows_accessed <= MAX_SYMBOL_LOCATION_ROWS);
     assert!(work.invalid_location_rows_skipped <= work.location_rows_accessed);
+    assert!(work.line_indexes_built <= work.location_rows_accessed);
     if located {
         assert!(work.location_rows_accessed >= 1);
+        assert!(work.line_indexes_built >= 1);
+        assert!(work.line_index_bytes_scanned > 0);
     }
     assert!(work.sqlite_vm_steps > 0);
 }
@@ -663,6 +775,7 @@ fn symbol_location_two_real_git_generations_oracle_priority_bad_rows_and_pins() 
     write(&repo, "include/api.h", "int api_fn(int x);\n");
     write(&repo, "src/api_impl.c", "int api_fn(int x) { return x; }\n");
     write(&repo, "src/utf8.c", UTF8_CONTENT);
+    write(&repo, "src/crlf_utf8.c", CRLF_UTF8_CONTENT);
     write(&repo, "src/rename.c", "int old_name(void) { return 4; }\n");
     write(
         &repo,
@@ -861,6 +974,102 @@ fn symbol_location_two_real_git_generations_oracle_priority_bad_rows_and_pins() 
     };
     assert_eq!(empty_work.location_rows_accessed, 0);
 
+    // P2: CRLF + multi-byte file coordinates are checked against bytes.
+    let alpha = CRLF_UTF8_CONTENT.find("int alpha").unwrap() as u32;
+    let beta = CRLF_UTF8_CONTENT.find("int beta").unwrap() as u32;
+    let SymbolLocationResolution::Located {
+        location: p2_definition_loc,
+        work: p2_definition_work,
+        ..
+    } = a
+        .symbol_location_by_id(&gen_a, ctrl_a.p2_definition)
+        .unwrap()
+    else {
+        panic!("ctrl_p2_definition must be located");
+    };
+    assert_eq!(p2_definition_loc.path, "src/crlf_utf8.c");
+    assert_eq!(p2_definition_loc.role, "definition");
+    assert_eq!(
+        (p2_definition_loc.start_byte, p2_definition_loc.end_byte),
+        (alpha, alpha + 3)
+    );
+    assert_eq!(
+        (
+            p2_definition_loc.line,
+            p2_definition_loc.col,
+            p2_definition_loc.end_line,
+            p2_definition_loc.end_col
+        ),
+        (2, 10, 2, 13),
+        "byte column 10 after multi-byte é on CRLF line 2"
+    );
+    assert_eq!(p2_definition_work.invalid_location_rows_skipped, 0);
+    assert_eq!(p2_definition_work.line_indexes_built, 1);
+    assert_eq!(
+        p2_definition_work.line_index_bytes_scanned,
+        CRLF_UTF8_CONTENT.len()
+    );
+
+    let SymbolLocationResolution::Located {
+        location: p2_coords_loc,
+        work: p2_coords_work,
+        ..
+    } = a.symbol_location_by_id(&gen_a, ctrl_a.p2_coords).unwrap()
+    else {
+        panic!("ctrl_p2_coords must fall back to declaration");
+    };
+    assert_eq!(p2_coords_loc.role, "declaration");
+    assert_eq!(p2_coords_loc.location_id > 0, true);
+    assert_eq!(
+        (p2_coords_loc.line, p2_coords_loc.col),
+        (2, 10),
+        "contradictory line-100 definition must be skipped"
+    );
+    assert_eq!(p2_coords_work.location_rows_accessed, 2);
+    assert_eq!(p2_coords_work.invalid_location_rows_skipped, 1);
+    assert_eq!(
+        p2_coords_work.line_indexes_built, 1,
+        "both same-file candidates reuse one line-start index"
+    );
+    assert_eq!(
+        p2_coords_work.line_index_bytes_scanned,
+        CRLF_UTF8_CONTENT.len(),
+        "reuse must scan the file bytes only once"
+    );
+
+    let SymbolLocationResolution::Located {
+        location: p2_utf16_loc,
+        work: p2_utf16_work,
+        ..
+    } = a
+        .symbol_location_by_id(&gen_a, ctrl_a.p2_utf16_bad)
+        .unwrap()
+    else {
+        panic!("ctrl_p2_utf16_bad must fall back to declaration");
+    };
+    assert_eq!(p2_utf16_loc.role, "declaration");
+    assert_eq!(
+        (p2_utf16_loc.start_byte, p2_utf16_loc.end_byte),
+        (beta, beta + 3)
+    );
+    assert_eq!(
+        (
+            p2_utf16_loc.line,
+            p2_utf16_loc.col,
+            p2_utf16_loc.end_line,
+            p2_utf16_loc.end_col
+        ),
+        (3, 1, 3, 4),
+        "CRLF line 3 starts at byte column 1"
+    );
+    assert_eq!(p2_utf16_work.location_rows_accessed, 2);
+    assert_eq!(p2_utf16_work.invalid_location_rows_skipped, 1);
+    assert_eq!(p2_utf16_work.line_indexes_built, 1);
+    assert_eq!(
+        p2_utf16_work.line_index_bytes_scanned,
+        CRLF_UTF8_CONTENT.len()
+    );
+
     // Wrong/empty pin is checked before identity/rows, never falls back to
     // CURRENT or the other loaded generation; unknown ids are distinct.
     for wrong in ["", "not-the-loaded-pin", gen_b.as_str()] {
@@ -963,28 +1172,59 @@ fn symbol_location_two_real_git_generations_oracle_priority_bad_rows_and_pins() 
         Err(other) => panic!("unexpected B old_id outcome: {other:?}"),
     }
 
-    // Ownership validation against the already-loaded snapshot: pairing old
-    // snapshot A metadata with generation B's SQLite store must not turn a
-    // B-only file/location into a jumpable A-pinned location.
-    let snapshot_a = xref_index::search::load_generation(&index, &gen_a).unwrap();
-    let store_b =
+    // P1: Searcher construction binds Store and SnapshotData by the store's
+    // generation identity. Normal A/B open_generation is the positive
+    // control; a same-generation different read connection is also accepted.
+    let snapshot_a2 = xref_index::search::load_generation(&index, &gen_a).unwrap();
+    let store_a2 =
+        Store::open(&index.join("generations").join(&gen_a).join("index.sqlite")).unwrap();
+    let a2 = Searcher::from_snapshot(snapshot_a2, store_a2).unwrap();
+    assert_eq!(a2.snapshot_id(), gen_a);
+    assert_eq!(
+        a2.symbol_location_by_id(&gen_a, ctrl_a.prio).unwrap(),
+        a.symbol_location_by_id(&gen_a, ctrl_a.prio).unwrap(),
+        "same-generation independent read connection is a positive control"
+    );
+    // A snapshot + B store (and B snapshot + A store) must be typed rejected
+    // at construction, never returning identity/coordinates under a pin.
+    let snapshot_a_for_b = xref_index::search::load_generation(&index, &gen_a).unwrap();
+    let store_b_for_mix =
         Store::open(&index.join("generations").join(&gen_b).join("index.sqlite")).unwrap();
-    let mixed = Searcher::from_snapshot(snapshot_a, store_b);
-    let added_id: i64 = b
-        .store()
-        .conn()
-        .query_row(
-            "SELECT id FROM symbols WHERE name='added_name'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    match mixed.symbol_location_by_id(&gen_a, added_id).unwrap() {
-        SymbolLocationResolution::NoReadableLocation { identity, work } => {
-            assert_eq!(identity.name, "added_name");
-            assert!(work.invalid_location_rows_skipped >= 1);
+    match Searcher::from_snapshot(snapshot_a_for_b, store_b_for_mix) {
+        Err(SearcherBindingError::SnapshotMismatch {
+            snapshot_id,
+            store_generation,
+        }) => {
+            assert_eq!(snapshot_id, gen_a);
+            assert_eq!(store_generation, gen_b);
         }
-        other => panic!("old snapshot metadata accepted foreign B location: {other:?}"),
+        Ok(_) => panic!("A snapshot + B store must be typed rejected"),
+        Err(other) => panic!("unexpected A/B binding error: {other:?}"),
+    }
+    let snapshot_b_for_a = xref_index::search::load_generation(&index, &gen_b).unwrap();
+    let store_a_for_mix =
+        Store::open(&index.join("generations").join(&gen_a).join("index.sqlite")).unwrap();
+    match Searcher::from_snapshot(snapshot_b_for_a, store_a_for_mix) {
+        Err(SearcherBindingError::SnapshotMismatch {
+            snapshot_id,
+            store_generation,
+        }) => {
+            assert_eq!(snapshot_id, gen_b);
+            assert_eq!(store_generation, gen_a);
+        }
+        Ok(_) => panic!("B snapshot + A store must be typed rejected"),
+        Err(other) => panic!("unexpected B/A binding error: {other:?}"),
+    }
+    // A store without meta.generation is also rejected typed, not trusted.
+    let unbound_dir = tempfile::tempdir().unwrap();
+    let unbound_store = Store::create(&unbound_dir.path().join("unbound.sqlite")).unwrap();
+    let snapshot_a_for_unbound = xref_index::search::load_generation(&index, &gen_a).unwrap();
+    match Searcher::from_snapshot(snapshot_a_for_unbound, unbound_store) {
+        Err(SearcherBindingError::MissingStoreGeneration { snapshot_id }) => {
+            assert_eq!(snapshot_id, gen_a);
+        }
+        Ok(_) => panic!("unbound store must be typed rejected"),
+        Err(other) => panic!("unexpected unbound binding error: {other:?}"),
     }
 
     // Publish B moved CURRENT; dirty worktree must not affect either fixed

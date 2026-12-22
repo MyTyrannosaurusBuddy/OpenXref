@@ -479,6 +479,19 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
   `query_symbol_location_by_id` 为 `pub(crate)`，模块文档的 `compile_fail`
   doctest 锁定仓外无法绕过 pin 调用低层 helper。类型/常量经
   `xref_index::symbol_location`、`xref_index::search` 与 crate root 导出。
+- **Searcher 层 store/snapshot 代绑定（#104 P1 统一修复）**：`Searcher::from_snapshot(snapshot, store)` 改为返回
+  `Result<Searcher, SearcherBindingError>`，构造前读取 store 自己的
+  `meta.generation` 与 snapshot generation 做权威比对（不使用目标文件路径/哈希
+  替代快照身份）；不匹配返回 typed
+  `SearcherBindingError::SnapshotMismatch { snapshot_id, store_generation }`，
+  缺少绑定返回 `MissingStoreGeneration { snapshot_id }`，读取失败返回
+  `Storage { message }`。`Searcher::open`/`open_generation` 与
+  `SearcherPool` 的所有读连接（含同代多个读连接）都经过同一校验，因此仓外或
+  仓内再也无法构造"A snapshot + B store"的 `Searcher`；该保护覆盖 #102
+  symbol 前缀、#86/#89 basename Top-K、#87/#90 HTTP 适配、#103 HTTP 适配、
+  关系/refs 等所有复用 `Searcher` 的入口，而不只本票查询。同代不同只读连接
+  是正对照（允许）；A/B 交叉混配与无 `meta.generation` store 均 typed 拒绝。
+  `SearcherBindingError` 经 `xref_index::search` 与 crate root 导出。
 - **结果与错误区分**：`SymbolLocationResolution` 是带穷尽分支的 typed 结果：
   - `Located { identity: SymbolIdentity { snapshot_id, symbol_id, name, scheme,
     kind, lang, container }, location: SymbolLocation, work: SymbolLocationWork }`
@@ -495,23 +508,33 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
   `declaration`；否则最低 location id 的其它非空可读 `role`。返回的 `role`
   是存储原值，绝不把声明/其它 role 改写成 `definition`；`location_id` 为稳定
   存储 id。不返回完整候选列表/多定义展开。
-- **坐标口径**：`SymbolLocation` 的 `start_byte`/`end_byte` 是存储真值：
-  **0-based UTF-8 字节偏移半开区间 `[start_byte, end_byte)`**。`line`/`col`/
-  `end_line`/`end_col` 原样返回 `symbol_locations` 的存储展示缓存（与
-  tree-sitter/SCIP `Pos` 一致：**1-based 行号、1-based 字节列**），不伪装成
-  0-based，也不换算成 UTF-16；调用方需按明确单位使用。Rustdoc 对每个字段重复
-  标注单位。
+- **坐标口径与字节权威校验（#104 P2）**：`SymbolLocation` 的 `start_byte`/
+  `end_byte` 是存储真值：**0-based UTF-8 字节偏移半开区间
+  `[start_byte, end_byte)`**。`line`/`col`/`end_line`/`end_col` 原样返回
+  `symbol_locations` 的存储展示缓存（与 tree-sitter/SCIP `Pos` 一致：
+  **1-based 行号、1-based 字节列**），不伪装成 0-based，也不换算成 UTF-16。
+  以固定代 content pack 字节为权威，用只按 `\n` 换行的行首索引从
+  `start_byte`/`end_byte` 推导期望的 1-based line/byte-col（CRLF 的 `\r` 留在
+  上一行末，多字节字符列按 byte 计数而非 UTF-16），必须与存储行列完全一致；
+  矛盾记录（例如字节在第 2 行却缓存 line=100 或把多字节后的 byte col 写成
+  UTF-16 列）计入 `invalid_location_rows_skipped` 并按原优先级选下一条正常
+  行，绝不能作为成功结果返回。每个文件的 line-start 索引在一次查询内只构建
+  一次并复用到该文件所有候选行，不逐行重扫整文件；`work` 以
+  `line_indexes_built` 与 `line_index_bytes_scanned` 报告该开销（上界为本次
+  已读取候选所涉不同文件各一次全文件字节扫描，不宣称 O(1)）。Rustdoc 与文档
+  逐字段标注单位。
 - **已装载索引归属校验（坏行跳过、不跳假位置）**：候选行只在
   `symbol_locations` 中按 `idx_symloc_symbol` 访问目标 id，`LEFT JOIN files`
-  按主键查文件。对每行验证：role 非空/无控制字符；字节偏移、line/col 为有效
-  非负 u32 且 `start_byte < end_byte`、1-based 坐标正值与起止顺序合理；文件行
-  存在且与**已装载快照** `FileMeta` 的 `path/hash/size/content_pack` 完全
-  一致；`path` 是严格的规范化 repo-relative 路径（拒绝绝对路径、盘符/冒号、
+  按主键查文件。对每行验证：role 非空/无控制字符；字节偏移/line/col 为有效
+  非负 u32 且 `start_byte < end_byte`、起止位于已装载字节边界；文件行存在且
+  与**已装载快照** `FileMeta` 的 `path/hash/size/content_pack` 完全一致；
+  `path` 是严格的规范化 repo-relative 路径（拒绝绝对路径、盘符/冒号、
   反斜杠、空段、`.`/`..`、NUL/控制字符）；manifest 有 root 时另行词法验证
   `root.join(path)` 归一到同一相对路径（不访问工作树/文件系统）；从已装载
-  content pack 取字节验证 `end_byte` 不越界且起止都是 UTF-8 字符边界（O(1)
-  边界检查）。未通过的行计入 `invalid_location_rows_skipped` 并继续找下一
-  候选；因此根外、旧代/混用元数据或坏字节记录都不会被返回为可跳位置。
+  content pack 取字节验证 `end_byte` 不越界、char boundary、line/col 与字节
+  一致。未通过的行计入 `invalid_location_rows_skipped` 并继续找下一候选；因此
+  根外、坏字节/矛盾坐标记录不会被返回；跨代 snapshot/store 混配则在
+  `Searcher::from_snapshot` 构造阶段已被 typed `SearcherBindingError` 拒绝。
 - **SQL 查询计划与工作量**：身份探针
   `SELECT ... FROM symbols WHERE id=?1` 计划为
   `SEARCH symbols USING INTEGER PRIMARY KEY (rowid=?)`；位置候选
@@ -523,17 +546,28 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
   `LocationLimitExceeded`）；定义在首行即提前返回不多读。`work` 报告
   `algorithm="sqlite_symbol_locations_identity_index"`、
   `symbol_rows_accessed`（1）、`location_rows_accessed`（实际读取候选行数，
-  含坏行）、`invalid_location_rows_skipped` 与两条语句 `StatementStatus::VmStep`
-  之和。10k→100k 大量无关 symbols+locations 实测均只访问目标 1 行身份 +
-  1 行位置，SQLite VM steps 均 **44**（本机 debug 观测，不是 release SLO）。
+  含坏行）、`invalid_location_rows_skipped`、`line_indexes_built`、
+  `line_index_bytes_scanned` 与两条语句 `StatementStatus::VmStep` 之和。
+  10k→100k 大量无关 symbols+locations 实测均只访问目标 1 行身份 + 1 行位置、
+  仅建 1 个文件行首索引，SQLite VM steps 均 **44**（本机 debug 观测，不是
+  release SLO）。
 - **测试与回归**：
-  - 模块单测 `crates/xref-index/src/symbol_location.rs` **5 passed**：
-    `validation_helpers_reject_absolute_traversal_control_and_mid_utf8_offsets`、
+  - 模块单测 `crates/xref-index/src/symbol_location.rs` **7 passed**：
+    `validation_helpers_reject_absolute_traversal_control_and_mid_utf8_offsets`
+    （含 CRLF+é 的 1-based 行/byte-col 推导断言）、
     `query_plan_uses_identity_primary_key_and_symbol_location_index_without_scans`、
     `ten_k_to_hundred_k_unrelated_symbols_and_locations_stay_bounded_with_index_plan`、
-    `declaration_only_target_is_measured_and_selects_lowest_location_id`、
-    `location_scan_fails_closed_above_hard_cap`。10k/100k 实测 `accessed=1/1`、
-    `vm_steps=44/44`，query plan 见上。复现：
+    `declaration_only_target_is_measured_and_selects_lowest_location_id`（30 行
+    同文件复用 1 个 line index）、
+    `location_scan_fails_closed_above_hard_cap`、
+    `searcher_from_snapshot_requires_store_generation_binding`（P1：A
+    snapshot+B store typed `SnapshotMismatch`、同代独立读连接正对照、无绑定
+    store typed `MissingStoreGeneration`）、
+    `crlf_multibyte_line_col_mismatch_is_skipped_and_line_index_reused`（P2：
+    同文件错误 line100、多字节 UTF-16 误列、CRLF line3 正例；坏行跳过选正常
+    declaration，`line_indexes_built=1` 且 `line_index_bytes_scanned` 仅为该
+    文件长度一次）。10k/100k 实测 `accessed=1/1`、`vm_steps=44/44`，query plan
+    见上。复现：
     `cargo test -p xref-index --lib symbol_location::tests -- --nocapture`。
   - 集成测试 `crates/xref-index/tests/symbol_location.rs` **1 passed**：
     `symbol_location_two_real_git_generations_oracle_priority_bad_rows_and_pins`
@@ -549,16 +583,22 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
     （坏 definition 越界→跳过后回落 declaration）、`ctrl_all_bad`（根外
     `../outside.c` copied file、越界、缺失 file_id、line=0、é 中间字节、
     空 role 共 6 行→NoReadableLocation 且 skipped=6）、`ctrl_orphan`/
-    `ctrl_empty`（NoReadableLocation）、未知 id（UnknownSymbol）；独立 SQLite
+    `ctrl_empty`（NoReadableLocation）、未知 id（UnknownSymbol）；P2 增加
+    `ctrl_p2_definition`（CRLF+é 文件 line2 byte-col10 正例）、
+    `ctrl_p2_coords`（同文件 line100 错定义被跳过→line2 col10 declaration，
+    1 个 line index 复用）、`ctrl_p2_utf16_bad`（把 é 后字节列 10 误写为
+    UTF-16 列 9 的 definition 被跳过→CRLF line3 col1 declaration）；P1 在测试
+    中验证同代独立读连接正对照，以及 A snapshot+B store、B snapshot+A store
+    均在 `Searcher::from_snapshot` typed `SnapshotMismatch` 拒绝，无
+    `meta.generation` store typed `MissingStoreGeneration` 拒绝。独立 SQLite
     oracle（直接读 manifest/content pack + `symbol_locations LEFT JOIN files`
-    按 `CASE role WHEN definition 0 WHEN declaration 1 ELSE 2, id` 独立校验）
-    对 A/B 两代全部 symbols 逐项对拍 identity/location 字段。另验证：旧 A
-    searcher 在 B 发布/CURRENT 移动/工作树变脏后仍定位 A 旧路径；B 新代路径
-    正确；B 上旧 A symbol id 不返回 A 旧身份/路径；A/B 交叉错 pin typed
-    `SnapshotMismatch`；旧 snapshot A 元数据 + B Store 混用（`from_snapshot`）
-    时 B-only `added_name` 不变成可跳位置（归属校验拒绝）。复现：
-    `cargo test -p xref-index --test symbol_location -- --nocapture`。
-  - 回归实跑：`cargo test -p xref-index --lib` **171 passed**；
+    按 `CASE role WHEN definition 0 WHEN declaration 1 ELSE 2, id` 独立校验，
+    并按 content bytes 独立验证 1-based line/byte-col 一致性）对 A/B 两代全部
+    symbols 逐项对拍 identity/location 字段。另验证：旧 A searcher 在 B 发布/
+    CURRENT 移动/工作树变脏后仍定位 A 旧路径；B 新代路径正确；B 上旧 A
+    symbol id 不返回 A 旧身份/路径；A/B 交叉错 pin typed `SnapshotMismatch`。
+    复现：`cargo test -p xref-index --test symbol_location -- --nocapture`。
+  - 回归实跑：`cargo test -p xref-index --lib` **173 passed**；
     `cargo test -p xref-index --test tree_index` **14 passed**；
     `cargo test -p xref-index --test symbol_name_prefix` **2 passed**；
     `cargo test -p xref-index --doc` **4 passed**（含新增 compile_fail 与 #89/#102）；
