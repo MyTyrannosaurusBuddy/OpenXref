@@ -8256,6 +8256,22 @@ function pathPrefixResponse(
   }
 }
 
+function recordPathPrefixRequests(page: Page) {
+  const all: URL[] = []
+  const suggestions: URL[] = []
+  const explicit: URL[] = []
+  const continuations: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (!url.pathname.endsWith('/api/v1/files/prefix')) return
+    all.push(url)
+    if (url.searchParams.has('cursor')) continuations.push(url)
+    else if (url.searchParams.get('limit') === '8') suggestions.push(url)
+    else explicit.push(url)
+  })
+  return { all, suggestions, explicit, continuations }
+}
+
 test('filename prefix mode sends only snapshot_id and prefix and renders literal rows', async ({
   page,
 }) => {
@@ -12738,6 +12754,1266 @@ test('path prefix first-page invalidation does not cancel an unrelated in-flight
   await expect(page.locator('.path-prefix-hit')).toHaveCount(0)
   await expect(page.locator('.path-prefix-inactive')).toHaveCount(0)
   expect(prefixRequests).toEqual([])
+})
+
+test('path prefix suggestions debounce, encode literal prefix with limit=8, preserve #74 order and have no side effects', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const mixPaths = [
+    'mix/!+%_.c',
+    'mix/a b%_+c.c',
+    'mix/dup.c',
+    'mix/sub/dup.c',
+    'mix/z%_.c',
+    'mix/~plus+%_.c',
+    'mix/中文 空格+%_1.c',
+    'mix/中文 空格+%_2.c',
+  ]
+  const padded = '  A b%_+中文  '
+  const paddedPaths = ['zh/中文 空格+%_字面.c', 'lit/100%_+literal.c']
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        if (prefix === 'mix/') {
+          return {
+            json: {
+              ...pathPrefixResponse(
+                snapshot,
+                prefix,
+                mixPaths,
+                'SUGGESTION_SECRET_CURSOR',
+              ),
+              files: pathPrefixResponse(snapshot, prefix, mixPaths).files.map(
+                (file, index) => ({
+                  ...file,
+                  file_id: 777 + index,
+                }),
+              ),
+            },
+          }
+        }
+        if (prefix === padded) {
+          return {
+            json: {
+              ...pathPrefixResponse(snapshot, prefix, paddedPaths),
+              work: { token: 'HIDDEN_SUGGESTION_WORK' },
+            },
+          }
+        }
+        return { json: pathPrefixResponse(snapshot, prefix, []) }
+      }
+      return { json: pathPrefixResponse(snapshot, prefix, []) }
+    },
+  })
+  const req = recordPathPrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  const beforeUrl = page.url()
+  const beforeHistory = await page.evaluate(() => history.length)
+  const beforeStats = await page.locator('#stats').innerText()
+
+  // Continuous typing within one debounce pause sends at most one request.
+  await input.fill('m')
+  await input.fill('mi')
+  await input.fill('mix/')
+  await page.clock.runFor(249)
+  expect(req.suggestions).toHaveLength(0)
+  await page.clock.runFor(1)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  await page.clock.runFor(900)
+  expect(req.suggestions).toHaveLength(1)
+  const first = req.suggestions[0]
+  expect([...first.searchParams.keys()].sort()).toEqual([
+    'limit',
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(first.searchParams.get('limit')).toBe('8')
+  expect(first.searchParams.get('prefix')).toBe('mix/')
+  expect(first.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(first.searchParams.has('cursor')).toBe(false)
+  expect(first.searchParams.has('after')).toBe(false)
+  expect(first.searchParams.has('path')).toBe(false)
+  expect(first.searchParams.has('offset')).toBe(false)
+  expect(first.toString()).toContain(`prefix=${encodeURIComponent('mix/')}`)
+  expect((first.toString().match(/prefix=/g) ?? []).length).toBe(1)
+  const list = page.locator('#path-prefix-suggestions')
+  await expect(list).toBeVisible()
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    mixPaths,
+  )
+  await expect(page.locator('#search')).toHaveAttribute(
+    'aria-expanded',
+    'true',
+  )
+  const suggestionText = await list.innerText()
+  expect(suggestionText).not.toContain('SUGGESTION_SECRET_CURSOR')
+  expect(suggestionText).not.toContain('777')
+  expect(suggestionText).not.toContain('HIDDEN_SUGGESTION_WORK')
+  expect(suggestionText).not.toContain('metadata_rows_read')
+  expect(suggestionText).not.toContain('binary_search_probes')
+  // next_cursor on a limit=8 suggestion response is ignored: no auto Load more
+  // or continuation request, and the cursor value is never displayed.
+  expect(req.all).toHaveLength(1)
+
+  // Literal prefix bytes (spaces, case, +%_, CJK) are sent once via
+  // encodeURIComponent without trim, slash completion or Unicode normalization.
+  await input.fill(padded)
+  await page.clock.runFor(249)
+  expect(req.suggestions).toHaveLength(1)
+  await page.clock.runFor(1)
+  await expect.poll(() => req.suggestions.length).toBe(2)
+  const second = req.suggestions[1]
+  expect([...second.searchParams.keys()].sort()).toEqual([
+    'limit',
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(second.searchParams.get('limit')).toBe('8')
+  expect(second.searchParams.get('prefix')).toBe(padded)
+  expect(second.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(second.searchParams.has('cursor')).toBe(false)
+  expect(second.toString()).toContain(`prefix=${encodeURIComponent(padded)}`)
+  expect((second.toString().match(/prefix=/g) ?? []).length).toBe(1)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    paddedPaths,
+  )
+
+  // Suggestions are passive: no URL/history/results/stats side effects.
+  expect(page.url()).toBe(beforeUrl)
+  expect(await page.evaluate(() => history.length)).toBe(beforeHistory)
+  expect(await page.locator('#stats').innerText()).toBe(beforeStats)
+  await expect(page.locator('#welcome')).toBeVisible()
+  await expect(page.locator('#results')).toBeHidden()
+  await expect(page.locator('#filebar')).toBeHidden()
+  expect(req.explicit).toHaveLength(0)
+  expect(req.continuations).toHaveLength(0)
+
+  await input.press('Escape')
+  await expect(list).toBeHidden()
+  await expect(input).toHaveValue(padded)
+  await expect(input).toBeFocused()
+  expect(page.url()).toBe(beforeUrl)
+  expect(req.explicit).toHaveLength(0)
+})
+
+test('path prefix suggestions reject invalid and overlong prefixes and unavailable pins without requests', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      return {
+        json: pathPrefixResponse(snapshot, prefix, [`p/${prefix}file.c`]),
+      }
+    },
+  })
+  const req = recordPathPrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  const dispatchInput = async (value: string) => {
+    await input.evaluate(
+      (el, raw) => {
+        const field = el as HTMLInputElement
+        field.focus()
+        field.value = raw
+        field.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            inputType: 'insertText',
+            data: raw,
+            isComposing: false,
+          }),
+        )
+      },
+      value,
+    )
+  }
+  for (const value of ['', 'x'.repeat(4097), '中'.repeat(1366)]) {
+    await dispatchInput(value)
+    await page.clock.runFor(1000)
+    expect(req.suggestions, JSON.stringify(value.slice(0, 12))).toHaveLength(0)
+    await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  }
+
+  // The exact 4096 UTF-8 byte boundary and slash/CJK/space/literal prefixes
+  // are valid #74 prefixes and send limit=8 once encoded.
+  const boundary = 'x'.repeat(4096)
+  await dispatchInput(boundary)
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  expect(req.suggestions[0].searchParams.get('prefix')).toBe(boundary)
+  expect(req.suggestions[0].searchParams.get('limit')).toBe('8')
+  const literal = '路径/中文 空格+%_'
+  await dispatchInput(literal)
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(2)
+  expect(req.suggestions[1].searchParams.get('prefix')).toBe(literal)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    `p/${literal}file.c`,
+  )
+  expect(req.suggestions[1].searchParams.has('cursor')).toBe(false)
+
+  // With a pinned snapshot unavailable at bootstrap there is no valid pin;
+  // typing a valid prefix must not fall back to CURRENT or request anything.
+  const beforeUnavailable = req.all.length
+  await page.goto(
+    `./?q=dup&mode=path-prefix&snapshot_id=${OLD_SNAPSHOT}`,
+  )
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(input).toHaveValue('')
+  await input.focus()
+  await input.fill('fresh/')
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(beforeUnavailable)
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(
+    OLD_SNAPSHOT,
+  )
+})
+
+test('path prefix suggestions are gated by endpoints capability and deep links stay passive', async ({
+  page,
+}) => {
+  await installMocks(page, {
+    filePathPrefixCapability: false,
+    fileBasenamePrefixCapability: true,
+  })
+  const requests: string[] = []
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/files/prefix') requests.push(pathname)
+  })
+  await openApp(page)
+  expect(
+    await page.locator('#search-mode-path-prefix').evaluate(
+      (el: HTMLOptionElement) => ({
+        disabled: el.disabled,
+        hidden: el.hidden,
+      }),
+    ),
+  ).toEqual({ disabled: true, hidden: true })
+  await page.goto(`./?q=mix/&mode=path-prefix&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('.path-prefix-unavailable')).toBeVisible()
+  await expect(page.locator('#search')).toHaveValue('mix/')
+  await page.locator('#search').focus()
+  await page.locator('#search').fill('more/')
+  await page.waitForTimeout(500)
+  expect(requests).toEqual([])
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(0)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('path prefix suggestions stay disabled on a history-restored unavailable pinned snapshot and resume after forward, without deep-link auto suggestions', async ({
+  page,
+}) => {
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      return {
+        json: pathPrefixResponse(snapshot, prefix, [`p/${prefix}file.c`]),
+      }
+    },
+  })
+  const req = recordPathPrefixRequests(page)
+  await openApp(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  await page.evaluate((pinnedUrl) => {
+    const currentPath = location.pathname
+    history.pushState({}, '', pinnedUrl)
+    history.pushState({}, '', currentPath)
+  }, `./?q=old&mode=path-prefix&snapshot_id=${OLD_SNAPSHOT}`)
+  const input = page.locator('#search')
+  await page.goBack()
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    `Pinned snapshot ${OLD_SNAPSHOT} is unavailable`,
+  )
+  await expect(input).toHaveValue('old')
+  await expect(page.locator('#search-mode')).toHaveValue('path-prefix')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(
+    OLD_SNAPSHOT,
+  )
+  const beforeBack = req.all.length
+  await input.focus()
+  await input.fill('only/')
+  await page.waitForTimeout(500)
+  expect(req.all).toHaveLength(beforeBack)
+  expect(
+    req.suggestions.filter(
+      (url) => url.searchParams.get('snapshot_id') === SNAPSHOT,
+    ),
+  ).toHaveLength(0)
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+
+  await page.goForward()
+  await expect(page.locator('#stats')).toContainText('2 files')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBeNull()
+  await page.selectOption('#search-mode', 'path-prefix')
+  await input.focus()
+  await input.fill('only/')
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'p/only/file.c',
+  )
+  expect(req.suggestions).toHaveLength(1)
+  expect(req.suggestions[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBeNull()
+
+  // A deep link submits the explicit #98 search without opening suggestions;
+  // Back/programmatic deep link restore never auto-requests suggestions.
+  const beforeDeep = req.all.length
+  await page.goto(
+    `./?q=${encodeURIComponent('only/')}&mode=path-prefix&snapshot_id=${SNAPSHOT}`,
+  )
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'p/only/file.c',
+  )
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  expect(req.all).toHaveLength(beforeDeep + 1)
+  expect(req.explicit).toHaveLength(1)
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  await page.waitForTimeout(400)
+  expect(req.all).toHaveLength(beforeDeep + 1)
+})
+
+test('path prefix suggestions IME composition cancels pending and in-flight requests and ignores composition keys while searchImeComposing stays active', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  let releaseSlow!: () => void
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve
+  })
+  let markSlowStarted!: () => void
+  const slowStarted = new Promise<void>((resolve) => {
+    markSlowStarted = resolve
+  })
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefixGate: (url) => {
+      if (
+        url.searchParams.get('limit') === '8' &&
+        url.searchParams.get('prefix') === 'slow'
+      ) {
+        markSlowStarted()
+        return slowGate
+      }
+      return Promise.resolve()
+    },
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: pathPrefixResponse(snapshot, prefix, [`p/${prefix}.c`]),
+        }
+      }
+      return {
+        json: pathPrefixResponse(snapshot, prefix, [
+          `committed/${prefix}.c`,
+        ]),
+      }
+    },
+  })
+  const req = recordPathPrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  const rootUrl = page.url()
+
+  // A pending debounce is canceled by compositionstart and never fires.
+  await input.fill('pend')
+  await page.clock.runFor(100)
+  await input.dispatchEvent('compositionstart')
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(0)
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+
+  // Input events during composition never schedule requests.
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = '中'
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: true,
+        inputType: 'insertCompositionText',
+        data: '中',
+      }),
+    )
+  })
+  await page.clock.runFor(1000)
+  expect(req.all).toHaveLength(0)
+
+  // IME candidate Enter/Arrow keys (isComposing or keyCode 229) never submit
+  // or select anything.
+  for (const init of [
+    { key: 'Enter', code: 'Enter', keyCode: 229, isComposing: true },
+    { key: 'ArrowDown', code: 'ArrowDown', keyCode: 229, isComposing: true },
+    { key: 'Enter', code: 'Enter', keyCode: 229, isComposing: false },
+  ]) {
+    await input.evaluate((el, eventInit) => {
+      const event = new KeyboardEvent('keydown', {
+        key: eventInit.key,
+        code: eventInit.code,
+        bubbles: true,
+        cancelable: true,
+        isComposing: eventInit.isComposing,
+      })
+      Object.defineProperty(event, 'keyCode', { value: eventInit.keyCode })
+      Object.defineProperty(event, 'which', { value: eventInit.keyCode })
+      el.dispatchEvent(event)
+    }, init)
+  }
+  await page.clock.runFor(500)
+  expect(page.url()).toBe(rootUrl)
+  expect(req.all).toHaveLength(0)
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+
+  // compositionend + the browser input event coalesce into exactly one
+  // request with the literal confirmed text and current fixed pin.
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = '中'
+    field.dispatchEvent(
+      new CompositionEvent('compositionend', { bubbles: true, data: '中' }),
+    )
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertCompositionText',
+        data: '中',
+      }),
+    )
+  })
+  await page.clock.runFor(249)
+  expect(req.suggestions).toHaveLength(0)
+  await page.clock.runFor(1)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  expect(req.suggestions[0].searchParams.get('prefix')).toBe('中')
+  expect(req.suggestions[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(req.suggestions[0].searchParams.get('limit')).toBe('8')
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'p/中.c',
+  )
+  await page.clock.runFor(500)
+  expect(req.suggestions).toHaveLength(1)
+
+  // Starting composition also invalidates an in-flight suggestion response.
+  await input.fill('slow')
+  await page.clock.runFor(250)
+  await slowStarted
+  await input.dispatchEvent('compositionstart')
+  releaseSlow()
+  await page.waitForTimeout(100)
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(0)
+  expect(req.suggestions).toHaveLength(2)
+
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = 'done'
+    field.dispatchEvent(
+      new CompositionEvent('compositionend', { bubbles: true, data: 'done' }),
+    )
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertCompositionText',
+        data: 'done',
+      }),
+    )
+  })
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(3)
+  expect(req.suggestions[2].searchParams.get('prefix')).toBe('done')
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'p/done.c',
+  )
+
+  // With maintained searchImeComposing=true (no compositionend yet), Enter
+  // (isComposing=false/keyCode13) and ArrowDown (keyCode40) neither submit,
+  // select suggestions, nor move focus into results.
+  const press = async (key: string, code: string, keyCode: number) => {
+    await input.evaluate(
+      (el, init) => {
+        const event = new KeyboardEvent('keydown', {
+          key: init.key,
+          code: init.code,
+          bubbles: true,
+          cancelable: true,
+          isComposing: false,
+        })
+        Object.defineProperty(event, 'keyCode', { value: init.keyCode })
+        Object.defineProperty(event, 'which', { value: init.keyCode })
+        el.dispatchEvent(event)
+      },
+      { key, code, keyCode },
+    )
+  }
+  await input.dispatchEvent('compositionstart')
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.value = 'zhong'
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: true,
+        inputType: 'insertCompositionText',
+        data: 'zhong',
+      }),
+    )
+  })
+  await press('Enter', 'Enter', 13)
+  await press('ArrowDown', 'ArrowDown', 40)
+  await page.clock.runFor(1000)
+  expect(page.url()).toBe(rootUrl)
+  expect(req.suggestions).toHaveLength(3)
+  expect(req.explicit).toHaveLength(0)
+  await expect(input).toBeFocused()
+  await expect(page.locator('#welcome')).toBeVisible()
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+
+  // compositionend restores suggestions (one request) and normal Enter still
+  // performs the #98 two-parameter explicit submit.
+  await input.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.dispatchEvent(
+      new CompositionEvent('compositionend', {
+        bubbles: true,
+        data: 'zhong',
+      }),
+    )
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertCompositionText',
+        data: 'zhong',
+      }),
+    )
+  })
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(4)
+  expect(req.suggestions[3].searchParams.get('prefix')).toBe('zhong')
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'p/zhong.c',
+  )
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'committed/zhong.c',
+  )
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  expect(req.explicit).toHaveLength(1)
+  expect([...req.explicit[0].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  const submittedUrl = new URL(page.url())
+  expect(submittedUrl.searchParams.get('q')).toBe('zhong')
+  expect(submittedUrl.searchParams.get('mode')).toBe('path-prefix')
+  expect(submittedUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('path prefix suggestions keyboard selection, click, plain Enter, Tab and Esc semantics', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: pathPrefixResponse(snapshot, prefix, [
+            'z/dup.c',
+            'a/dup.c',
+            'b/dup.c',
+          ]),
+        }
+      }
+      return {
+        json: pathPrefixResponse(snapshot, prefix, [`explicit/${prefix}.c`]),
+      }
+    },
+  })
+  const req = recordPathPrefixRequests(page)
+  const fileRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      fileRequests.push(url)
+    }
+  })
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(3)
+  const beforeUrl = page.url()
+
+  // Arrow keys move active selection without submitting or changing URL.
+  await input.press('ArrowDown')
+  await expect(page.locator('.path-prefix-suggestion').nth(0)).toHaveClass(
+    /active/,
+  )
+  await expect(
+    page.locator('.path-prefix-suggestion').nth(0),
+  ).toHaveAttribute('aria-selected', 'true')
+  await input.press('ArrowDown')
+  await expect(page.locator('.path-prefix-suggestion').nth(1)).toHaveClass(
+    /active/,
+  )
+  await input.press('ArrowUp')
+  await expect(page.locator('.path-prefix-suggestion').nth(0)).toHaveClass(
+    /active/,
+  )
+  expect(page.url()).toBe(beforeUrl)
+  expect(req.explicit).toHaveLength(0)
+  expect(fileRequests).toHaveLength(0)
+
+  // Enter on the actively selected suggestion opens that file with the
+  // suggestion response's fixed pin.
+  await input.press('Enter')
+  await expect(page.locator('#filebar')).toContainText('z/dup.c')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  expect(fileRequests).toHaveLength(1)
+  expect(fileRequests[0].searchParams.get('path')).toBe('z/dup.c')
+  expect(fileRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('z/dup.c')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(req.explicit).toHaveLength(0)
+
+  // Plain Enter with no active suggestion still performs #98 explicit submit
+  // (snapshot_id + prefix only, no limit/cursor).
+  await input.focus()
+  await input.fill('')
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(3)
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'explicit/dup.c',
+  )
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  expect(req.explicit).toHaveLength(1)
+  expect([...req.explicit[0].searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(req.explicit[0].searchParams.has('limit')).toBe(false)
+  expect(req.explicit[0].searchParams.has('cursor')).toBe(false)
+  const explicitUrl = new URL(page.url())
+  expect(explicitUrl.searchParams.get('q')).toBe('dup')
+  expect(explicitUrl.searchParams.get('mode')).toBe('path-prefix')
+  expect(explicitUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Tab is not intercepted: it does not select/submit and moves focus.
+  await input.focus()
+  await input.fill('')
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(3)
+  const explicitBeforeTab = req.explicit.length
+  const fileBeforeTab = fileRequests.length
+  const urlBeforeTab = page.url()
+  await input.press('Tab')
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  expect(await page.evaluate(() => document.activeElement?.id)).not.toBe(
+    'search',
+  )
+  expect(page.url()).toBe(urlBeforeTab)
+  expect(req.explicit).toHaveLength(explicitBeforeTab)
+  expect(fileRequests).toHaveLength(fileBeforeTab)
+
+  // Esc closes suggestions without submitting or clearing the draft.
+  await input.focus()
+  await input.fill('')
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(3)
+  const urlBeforeEsc = page.url()
+  await input.press('Escape')
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  await expect(input).toHaveValue('dup')
+  await expect(input).toBeFocused()
+  expect(page.url()).toBe(urlBeforeEsc)
+  expect(req.explicit).toHaveLength(explicitBeforeTab)
+  expect(fileRequests).toHaveLength(fileBeforeTab)
+
+  // Clicking a suggestion opens that row with the response pin and does not
+  // trigger an explicit search.
+  await input.focus()
+  await input.fill('')
+  await input.fill('dup')
+  await page.clock.runFor(250)
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(3)
+  const urlBeforeClick = page.url()
+  await page.locator('.path-prefix-suggestion').nth(2).click()
+  await expect(page.locator('#filebar')).toContainText('b/dup.c')
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  expect(fileRequests.at(-1)!.searchParams.get('path')).toBe('b/dup.c')
+  expect(fileRequests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('b/dup.c')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(req.explicit).toHaveLength(explicitBeforeTab)
+  expect(urlBeforeClick).not.toBe(page.url())
+})
+
+test('path prefix suggestions do not replace committed #99 prefix, cursor, appended rows or button state', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const cursor = url.searchParams.get('cursor')
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: pathPrefixResponse(snapshot, prefix, [`sugg/${prefix}.c`]),
+        }
+      }
+      if (prefix === 'paged/') {
+        if (cursor === null) {
+          return {
+            json: pathPrefixResponse(
+              snapshot,
+              prefix,
+              ['paged/one.c', 'paged/two.c'],
+              'CURSOR_ONE',
+            ),
+          }
+        }
+        if (cursor === 'CURSOR_ONE') {
+          return {
+            json: pathPrefixResponse(
+              snapshot,
+              prefix,
+              ['paged/three.c', 'paged/four.c'],
+              'CURSOR_TWO',
+            ),
+          }
+        }
+        if (cursor === 'CURSOR_TWO') {
+          return {
+            json: pathPrefixResponse(
+              snapshot,
+              prefix,
+              ['paged/five.c'],
+              null,
+            ),
+          }
+        }
+      }
+      return { json: pathPrefixResponse(snapshot, prefix, []) }
+    },
+  })
+  const req = recordPathPrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  const rows = page.locator('.path-prefix-hit .tx')
+  const more = page.locator('.path-prefix-more')
+  await input.focus()
+  await input.fill('paged/')
+  await input.press('Enter')
+  await expect(rows).toHaveText(['paged/one.c', 'paged/two.c'])
+  await expect(more).toBeVisible()
+  await expect(page.locator('.meta')).toContainText('Path prefix · 2 files')
+  const committedUrl = page.url()
+  const committedHistory = await page.evaluate(() => history.length)
+  expect(req.explicit).toHaveLength(1)
+  expect(req.suggestions).toHaveLength(0)
+
+  // Typing a draft while committed rows are visible shows suggestions but
+  // does not change the committed list, URL/history or continuation state.
+  await input.focus()
+  await input.fill('paged/d')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'sugg/paged/d.c',
+  )
+  await expect(rows).toHaveText(['paged/one.c', 'paged/two.c'])
+  await expect(page.locator('.meta')).toContainText('Path prefix · 2 files')
+  await expect(page.locator('.meta')).toContainText('more available')
+  await expect(more).toBeVisible()
+  expect(page.url()).toBe(committedUrl)
+  expect(await page.evaluate(() => history.length)).toBe(committedHistory)
+
+  // Esc closes suggestions and leaves committed state untouched.
+  await input.press('Escape')
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  await expect(rows).toHaveText(['paged/one.c', 'paged/two.c'])
+
+  // Load more still uses the first-page captured prefix and cursor, not the
+  // draft suggestion text.
+  await more.click()
+  await expect(rows).toHaveText([
+    'paged/one.c',
+    'paged/two.c',
+    'paged/three.c',
+    'paged/four.c',
+  ])
+  expect(req.continuations).toHaveLength(1)
+  expect([...req.continuations[0].searchParams.keys()].sort()).toEqual([
+    'cursor',
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(req.continuations[0].searchParams.get('prefix')).toBe('paged/')
+  expect(req.continuations[0].searchParams.get('cursor')).toBe('CURSOR_ONE')
+  expect(req.continuations[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await expect(page.locator('.meta')).toContainText('Path prefix · 4 files')
+  await expect(more).toBeVisible()
+
+  // Suggestions displayed while appended rows exist do not disturb rows, the
+  // meta, cursor or button; a further Load more still appends in order.
+  await input.focus()
+  await input.fill('other/draft')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(2)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'sugg/other/draft.c',
+  )
+  await expect(rows).toHaveText([
+    'paged/one.c',
+    'paged/two.c',
+    'paged/three.c',
+    'paged/four.c',
+  ])
+  await expect(page.locator('.meta')).toContainText('Path prefix · 4 files')
+  expect(page.url()).toBe(committedUrl)
+  await more.focus()
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  await more.click()
+  await expect(rows).toHaveText([
+    'paged/one.c',
+    'paged/two.c',
+    'paged/three.c',
+    'paged/four.c',
+    'paged/five.c',
+  ])
+  expect(req.continuations).toHaveLength(2)
+  expect(req.continuations[1].searchParams.get('prefix')).toBe('paged/')
+  expect(req.continuations[1].searchParams.get('cursor')).toBe('CURSOR_TWO')
+  expect(req.continuations[1].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await expect(more).toHaveCount(0)
+  await expect(page.locator('.path-prefix-end')).toBeVisible()
+  expect(await input.inputValue()).toBe('other/draft')
+  expect(page.url()).toBe(committedUrl)
+  expect(req.explicit).toHaveLength(1)
+  expect(req.suggestions).toHaveLength(2)
+})
+
+test('path prefix suggestions empty, 409, wrong response pin and 500 have no side effects, fallback or retry', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  const fallbackRequests: string[] = []
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const cursor = url.searchParams.get('cursor')
+      if (url.searchParams.get('limit') === '8') {
+        if (prefix === 'empty') {
+          return { json: pathPrefixResponse(snapshot, prefix, []) }
+        }
+        if (prefix === 'conflict') {
+          return {
+            status: 409,
+            json: { error: 'snapshot changed', code: 'snapshot_mismatch' },
+          }
+        }
+        if (prefix === 'wrongpin') {
+          return {
+            json: pathPrefixResponse('other-snapshot', prefix, [
+              'bad/wrongpin.c',
+            ]),
+          }
+        }
+        if (prefix === 'fail') {
+          return {
+            status: 500,
+            json: { error: 'temporary suggestion failure', code: 'internal' },
+          }
+        }
+        return {
+          json: pathPrefixResponse(snapshot, prefix, [`sugg/${prefix}.c`]),
+        }
+      }
+      if (cursor === null) {
+        return {
+          json: pathPrefixResponse(snapshot, prefix, ['result/seed.c'], 'CURSOR_KEEP'),
+        }
+      }
+      if (cursor === 'CURSOR_KEEP') {
+        return {
+          json: pathPrefixResponse(snapshot, prefix, ['result/seed2.c'], null),
+        }
+      }
+      return { json: pathPrefixResponse(snapshot, prefix, []) }
+    },
+  })
+  const req = recordPathPrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('seed/')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'result/seed.c',
+  )
+  const committedUrl = page.url()
+  const historyLength = await page.evaluate(() => history.length)
+  const statsText = await page.locator('#stats').innerText()
+  const more = page.locator('.path-prefix-more')
+  await expect(more).toBeVisible()
+  expect(req.explicit).toHaveLength(1)
+
+  const assertCommittedUnchanged = async () => {
+    await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+      'result/seed.c',
+    )
+    await expect(page.locator('.path-prefix-more')).toBeVisible()
+    expect(page.url()).toBe(committedUrl)
+    expect(await page.evaluate(() => history.length)).toBe(historyLength)
+    expect(await page.locator('#stats').innerText()).toBe(statsText)
+    expect(fallbackRequests).toEqual([])
+    await expect(input).toBeFocused()
+  }
+  const error = page.locator('.path-prefix-suggestion-error')
+
+  await input.fill('empty')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(0)
+  await expect(error).toHaveCount(0)
+  await assertCommittedUnchanged()
+
+  await input.fill('conflict')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(2)
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText('no snapshot fallback')
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(0)
+  await page.clock.runFor(1000)
+  expect(req.suggestions).toHaveLength(2)
+  await assertCommittedUnchanged()
+
+  await input.fill('wrongpin')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(3)
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await page.clock.runFor(1000)
+  expect(req.suggestions).toHaveLength(3)
+  await assertCommittedUnchanged()
+
+  await input.fill('fail')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(4)
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(error).toHaveAttribute('data-error-code', 'internal')
+  await page.clock.runFor(1000)
+  expect(req.suggestions).toHaveLength(4)
+  await assertCommittedUnchanged()
+
+  await input.fill('ok')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(5)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'sugg/ok.c',
+  )
+  await expect(error).toHaveCount(0)
+  await assertCommittedUnchanged()
+
+  // #99 continuation remains healthy after suggestion errors.
+  await more.click()
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText([
+    'result/seed.c',
+    'result/seed2.c',
+  ])
+  await expect(page.locator('.path-prefix-end')).toBeVisible()
+  expect(req.continuations).toHaveLength(1)
+  expect(req.continuations[0].searchParams.get('prefix')).toBe('seed/')
+  expect(req.continuations[0].searchParams.get('cursor')).toBe('CURSOR_KEEP')
+  expect(req.continuations[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  for (const sent of req.suggestions) {
+    expect([...sent.searchParams.keys()].sort()).toEqual([
+      'limit',
+      'prefix',
+      'snapshot_id',
+    ])
+    expect(sent.searchParams.has('cursor')).toBe(false)
+  }
+})
+
+test('path prefix suggestions drop delayed out-of-order responses and retract on input, blur, mode, file and history changes', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  let releaseSlow!: () => void
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve
+  })
+  let markSlowStarted!: () => void
+  const slowStarted = new Promise<void>((resolve) => {
+    markSlowStarted = resolve
+  })
+  let releaseBlur!: () => void
+  const blurGate = new Promise<void>((resolve) => {
+    releaseBlur = resolve
+  })
+  let markBlurStarted!: () => void
+  const blurStarted = new Promise<void>((resolve) => {
+    markBlurStarted = resolve
+  })
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefixGate: (url) => {
+      if (url.searchParams.get('limit') === '8') {
+        const prefix = url.searchParams.get('prefix')
+        if (prefix === 'slow') {
+          markSlowStarted()
+          return slowGate
+        }
+        if (prefix === 'blurslow') {
+          markBlurStarted()
+          return blurGate
+        }
+      }
+      return Promise.resolve()
+    },
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      return {
+        json: pathPrefixResponse(snapshot, prefix, [`p/${prefix}.c`]),
+      }
+    },
+  })
+  const req = recordPathPrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  const list = page.locator('#path-prefix-suggestions')
+  await input.focus()
+  await input.fill('slow')
+  await page.clock.runFor(250)
+  await slowStarted
+  await expect(list).toBeHidden()
+
+  // A newer input response wins; releasing the older slow response last must
+  // not overwrite the fast suggestions.
+  await input.fill('fast')
+  await expect(list).toBeHidden()
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(2)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'p/fast.c',
+  )
+  releaseSlow()
+  await page.waitForTimeout(100)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'p/fast.c',
+  )
+  expect(req.suggestions).toHaveLength(2)
+
+  // Changing input immediately hides visible suggestions before the next
+  // debounced request is sent.
+  await input.fill('next')
+  await expect(list).toBeHidden()
+  await page.clock.runFor(250)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'p/next.c',
+  )
+
+  // Blur invalidates both pending/in-flight suggestions and never shows the
+  // late response.
+  await input.fill('blurslow')
+  await page.clock.runFor(250)
+  await blurStarted
+  await input.evaluate((el) => (el as HTMLInputElement).blur())
+  await expect(list).toBeHidden()
+  releaseBlur()
+  await page.waitForTimeout(120)
+  await expect(list).toBeHidden()
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(0)
+  expect(req.suggestions).toHaveLength(4)
+
+  // Switching mode retracts suggestions.
+  await input.focus()
+  await input.fill('mode')
+  await page.clock.runFor(250)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'p/mode.c',
+  )
+  await page.selectOption('#search-mode', 'full')
+  await expect(list).toBeHidden()
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(0)
+
+  // Opening a file retracts suggestions.
+  await input.fill('')
+  await page.selectOption('#search-mode', 'path-prefix')
+  await input.focus()
+  await input.fill('tree')
+  await page.clock.runFor(250)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'p/tree.c',
+  )
+  await page.locator('.tree-file', { hasText: 'README.md' }).click()
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(list).toBeHidden()
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(0)
+
+  // History navigation retracts suggestions and restores the prior view.
+  await input.focus()
+  await input.fill('only/')
+  await input.press('Enter')
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText('p/only/.c')
+  await input.focus()
+  await input.fill('hist')
+  await page.clock.runFor(250)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'p/hist.c',
+  )
+  await page.goBack()
+  await expect(page.locator('#filebar')).toContainText('README.md')
+  await expect(list).toBeHidden()
+  await expect(page.locator('.path-prefix-suggestion')).toHaveCount(0)
+})
+
+test('path prefix suggestions do not invalidate an in-flight explicit search or change committed view', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2025-12-31T23:59:00Z') })
+  let releaseExplicit!: () => void
+  const explicitGate = new Promise<void>((resolve) => {
+    releaseExplicit = resolve
+  })
+  let markExplicitStarted!: () => void
+  const explicitStarted = new Promise<void>((resolve) => {
+    markExplicitStarted = resolve
+  })
+  await installMocks(page, {
+    filePathPrefixCapability: true,
+    filePathPrefixGate: (url) => {
+      if (
+        url.searchParams.get('limit') === null &&
+        !url.searchParams.has('cursor') &&
+        url.searchParams.get('prefix') === 'slowsearch'
+      ) {
+        markExplicitStarted()
+        return explicitGate
+      }
+      return Promise.resolve()
+    },
+    filePathPrefix: (url) => {
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: pathPrefixResponse(snapshot, prefix, [`sugg/${prefix}.c`]),
+        }
+      }
+      return {
+        json: pathPrefixResponse(snapshot, prefix, [
+          `explicit/${prefix}.c`,
+        ]),
+      }
+    },
+  })
+  const req = recordPathPrefixRequests(page)
+  await openApp(page)
+  await pauseSuggestionClock(page)
+  await page.selectOption('#search-mode', 'path-prefix')
+  const input = page.locator('#search')
+  await input.focus()
+  await input.fill('slowsearch')
+  await input.press('Enter')
+  await explicitStarted
+  const committedUrl = page.url()
+  const historyLength = await page.evaluate(() => history.length)
+  expect(req.explicit).toHaveLength(1)
+  await expect(page.locator('.loading')).toContainText('Searching…')
+
+  // Suggestions run while the explicit search is still in flight; they must
+  // not bump viewEpoch/detailEpoch or alter URL/history/committed state.
+  await input.fill('quick')
+  await page.clock.runFor(250)
+  await expect.poll(() => req.suggestions.length).toBe(1)
+  await expect(page.locator('.path-prefix-suggestion .tx')).toHaveText(
+    'sugg/quick.c',
+  )
+  await expect(page.locator('.loading')).toContainText('Searching…')
+  expect(page.url()).toBe(committedUrl)
+  expect(await page.evaluate(() => history.length)).toBe(historyLength)
+
+  releaseExplicit()
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'explicit/slowsearch.c',
+  )
+  expect(page.url()).toBe(committedUrl)
+  expect(new URL(page.url()).searchParams.get('q')).toBe('slowsearch')
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('path-prefix')
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  await input.press('Escape')
+  await expect(page.locator('#path-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.path-prefix-hit .tx')).toHaveText(
+    'explicit/slowsearch.c',
+  )
 })
 
 for (const pinnedMode of [

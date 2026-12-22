@@ -522,6 +522,8 @@ async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
 let snapshotErrorShown = false
 let normalStatsText = ''
 function showPinnedSnapshotUnavailable(pinned: string, current: string) {
+  invalidateBasenamePrefixSuggestions()
+  invalidatePathPrefixSuggestions()
   invalidatePathPrefixSearch()
   viewPinnedSnapshotId = pinned
   viewPinnedSnapshotUnavailable = true
@@ -558,6 +560,7 @@ function restoreNormalStats() {
 
 function showSnapshotError(error: unknown) {
   invalidateBasenamePrefixSuggestions()
+  invalidatePathPrefixSuggestions()
   if (snapshotErrorShown) return
   snapshotErrorShown = true
   statsEl.replaceChildren()
@@ -745,6 +748,9 @@ const searchFieldEl = document.getElementById('search-field') as HTMLDivElement
 const searchInput = document.getElementById('search') as HTMLInputElement
 const basenamePrefixSuggestionsEl = document.getElementById(
   'basename-prefix-suggestions',
+) as HTMLDivElement
+const pathPrefixSuggestionsEl = document.getElementById(
+  'path-prefix-suggestions',
 ) as HTMLDivElement
 const searchModeEl = document.getElementById('search-mode') as HTMLSelectElement
 const searchModePathPrefixEl = document.getElementById(
@@ -1821,6 +1827,198 @@ async function fetchBasenamePrefixSuggestions(
     if (seq !== basenamePrefixSuggestionSeq) return
     if (!suggestionEligible(prefix, pin)) return
     showBasenamePrefixSuggestionError(e)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Path prefix input suggestions (#100)
+// ---------------------------------------------------------------------------
+
+const PATH_PREFIX_SUGGESTION_DEBOUNCE_MS = 250
+const PATH_PREFIX_SUGGESTION_LIMIT = 8
+const PATH_PREFIX_SUGGESTION_MAX_BYTES = 4096
+
+let pathPrefixSuggestionTimer: number | null = null
+let pathPrefixSuggestionSeq = 0
+let pathPrefixSuggestionItems: FileHit[] = []
+let pathPrefixSuggestionActive = -1
+let pathPrefixSuggestionPin: string | null = null
+
+function isValidPathPrefixSuggestion(prefix: string): boolean {
+  if (prefix.length === 0) return false
+  if (
+    suggestionTextEncoder.encode(prefix).length >
+    PATH_PREFIX_SUGGESTION_MAX_BYTES
+  ) {
+    return false
+  }
+  try {
+    encodeURIComponent(prefix)
+  } catch {
+    return false
+  }
+  return true
+}
+
+function clearPathPrefixSuggestionView() {
+  pathPrefixSuggestionItems = []
+  pathPrefixSuggestionActive = -1
+  pathPrefixSuggestionPin = null
+  pathPrefixSuggestionsEl.replaceChildren()
+  pathPrefixSuggestionsEl.hidden = true
+  searchInput.setAttribute('aria-expanded', 'false')
+  searchInput.removeAttribute('aria-activedescendant')
+}
+
+/** Withdraw pending/in-flight Path prefix suggestions without touching the
+ * committed search view, URL, history, epochs or #99 continuation state. */
+function invalidatePathPrefixSuggestions() {
+  pathPrefixSuggestionSeq += 1
+  if (pathPrefixSuggestionTimer !== null) {
+    window.clearTimeout(pathPrefixSuggestionTimer)
+    pathPrefixSuggestionTimer = null
+  }
+  clearPathPrefixSuggestionView()
+}
+
+function pathPrefixSuggestionEligible(
+  prefix: string,
+  pin: string,
+  epoch: number = viewEpoch,
+): boolean {
+  return (
+    filePathPrefixCapability &&
+    normalizeSearchMode(searchModeEl.value) === 'path-prefix' &&
+    document.activeElement === searchInput &&
+    !searchImeComposing &&
+    epoch === viewEpoch &&
+    pin.length > 0 &&
+    snapshotId === pin &&
+    effectiveViewPinnedSnapshot() === pin &&
+    !snapshotErrorShown &&
+    isValidPathPrefixSuggestion(prefix)
+  )
+}
+
+function schedulePathPrefixSuggestions() {
+  invalidatePathPrefixSuggestions()
+  const prefix = searchInput.value
+  const pin = snapshotId
+  const epoch = viewEpoch
+  if (!pathPrefixSuggestionEligible(prefix, pin, epoch)) return
+  const seq = pathPrefixSuggestionSeq
+  pathPrefixSuggestionTimer = window.setTimeout(() => {
+    pathPrefixSuggestionTimer = null
+    if (seq !== pathPrefixSuggestionSeq) return
+    if (!pathPrefixSuggestionEligible(prefix, pin, epoch)) return
+    void fetchPathPrefixSuggestions(prefix, pin, seq, epoch)
+  }, PATH_PREFIX_SUGGESTION_DEBOUNCE_MS)
+}
+
+function setPathPrefixSuggestionActive(index: number) {
+  const count = pathPrefixSuggestionItems.length
+  const next =
+    count === 0 ? -1 : Math.max(-1, Math.min(count - 1, index))
+  pathPrefixSuggestionActive = next
+  const rows = Array.from(
+    pathPrefixSuggestionsEl.querySelectorAll<HTMLButtonElement>(
+      '.path-prefix-suggestion',
+    ),
+  )
+  rows.forEach((row, rowIndex) => {
+    const active = rowIndex === next
+    row.classList.toggle('active', active)
+    row.setAttribute('aria-selected', active ? 'true' : 'false')
+  })
+  if (next >= 0 && rows[next]) {
+    searchInput.setAttribute('aria-activedescendant', rows[next].id)
+    rows[next].scrollIntoView({ block: 'nearest' })
+  } else {
+    searchInput.removeAttribute('aria-activedescendant')
+  }
+}
+
+function selectPathPrefixSuggestion(index: number) {
+  const item = pathPrefixSuggestionItems[index]
+  const pin = pathPrefixSuggestionPin
+  if (!item || !pin) return
+  invalidatePathPrefixSuggestions()
+  void openFile(item.path, undefined, undefined, { snapshot: pin })
+}
+
+function renderPathPrefixSuggestions(res: FilePathPrefixResponse) {
+  clearPathPrefixSuggestionView()
+  const files = res.files.slice(0, PATH_PREFIX_SUGGESTION_LIMIT)
+  if (files.length === 0) return
+  pathPrefixSuggestionItems = files
+  pathPrefixSuggestionPin = res.snapshot_id
+  files.forEach((file, index) => {
+    const row = el('button', 'path-prefix-suggestion')
+    row.type = 'button'
+    row.tabIndex = -1
+    row.id = `path-prefix-suggestion-${index}`
+    row.setAttribute('role', 'option')
+    row.setAttribute('aria-selected', 'false')
+    row.dataset.path = file.path
+    row.append(
+      el('span', 'ln', file.lang ?? 'file'),
+      el('span', 'tx', file.path),
+    )
+    row.addEventListener('mousedown', (event) => event.preventDefault())
+    row.onclick = () => selectPathPrefixSuggestion(index)
+    pathPrefixSuggestionsEl.appendChild(row)
+  })
+  pathPrefixSuggestionsEl.hidden = false
+  searchInput.setAttribute('aria-expanded', 'true')
+}
+
+function showPathPrefixSuggestionError(error: unknown) {
+  clearPathPrefixSuggestionView()
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const box = el('div', 'path-prefix-suggestion-error error')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  box.setAttribute('role', 'status')
+  box.textContent =
+    status === 409
+      ? `Path prefix suggestions failed (409 ${code}); no snapshot fallback was attempted.`
+      : `Path prefix suggestions failed (${status || 'network'} ${code}).`
+  pathPrefixSuggestionsEl.replaceChildren(box)
+  pathPrefixSuggestionsEl.hidden = false
+  searchInput.setAttribute('aria-expanded', 'true')
+}
+
+async function fetchPathPrefixSuggestions(
+  prefix: string,
+  pin: string,
+  seq: number,
+  epoch: number,
+) {
+  try {
+    // Exactly #74's three suggestion parameters: snapshot_id, literal prefix
+    // and limit=8. No cursor continuation is ever requested for suggestions.
+    const res = await api<FilePathPrefixResponse>(
+      `/api/v1/files/prefix?snapshot_id=${qs(pin)}&prefix=${qs(prefix)}&limit=${PATH_PREFIX_SUGGESTION_LIMIT}`,
+      { expectedSnapshot: pin },
+    )
+    if (seq !== pathPrefixSuggestionSeq) return
+    if (!pathPrefixSuggestionEligible(prefix, pin, epoch)) return
+    renderPathPrefixSuggestions(res)
+  } catch (e) {
+    if (seq !== pathPrefixSuggestionSeq) return
+    if (!pathPrefixSuggestionEligible(prefix, pin, epoch)) return
+    showPathPrefixSuggestionError(e)
   }
 }
 
@@ -3639,6 +3837,7 @@ function scrollToAbsolute(line0: number, smooth = false) {
 
 function clearXref() {
   invalidateBasenamePrefixSuggestions()
+  invalidatePathPrefixSuggestions()
   fileHistoryToken += 1
   fileHistoryPanel = null
   fileHistoryPageToken += 1
@@ -6191,6 +6390,7 @@ async function applyUrlState(
   // `record: false`), not by a global suppression that would also drop a
   // user's new search/file while a slow restore is still pending.
   invalidateBasenamePrefixSuggestions()
+  invalidatePathPrefixSuggestions()
   ++viewEpoch
   ++detailEpoch
   invalidatePathPrefixSearch()
@@ -6233,23 +6433,34 @@ window.addEventListener('popstate', () => {
 searchInput.addEventListener('compositionstart', () => {
   searchImeComposing = true
   invalidateBasenamePrefixSuggestions()
+  invalidatePathPrefixSuggestions()
 })
 searchInput.addEventListener('compositionend', () => {
   searchImeComposing = false
   scheduleBasenamePrefixSuggestions()
+  schedulePathPrefixSuggestions()
 })
 searchInput.addEventListener('input', (event) => {
   const composing = (event as InputEvent).isComposing === true
   if (composing || searchImeComposing) {
     invalidateBasenamePrefixSuggestions()
+    invalidatePathPrefixSuggestions()
     return
   }
   scheduleBasenamePrefixSuggestions()
+  schedulePathPrefixSuggestions()
 })
 searchFieldEl.addEventListener('focusout', (event) => {
   const next = event.relatedTarget
-  if (next instanceof Node && basenamePrefixSuggestionsEl.contains(next)) return
+  if (
+    next instanceof Node &&
+    (basenamePrefixSuggestionsEl.contains(next) ||
+      pathPrefixSuggestionsEl.contains(next))
+  ) {
+    return
+  }
   invalidateBasenamePrefixSuggestions()
+  invalidatePathPrefixSuggestions()
 })
 
 searchInput.addEventListener('keydown', (e) => {
@@ -6285,6 +6496,36 @@ searchInput.addEventListener('keydown', (e) => {
     ) {
       e.preventDefault()
       selectBasenamePrefixSuggestion(basenamePrefixSuggestionActive)
+      return
+    }
+  }
+  if (!pathPrefixSuggestionsEl.hidden) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      invalidatePathPrefixSuggestions()
+      return
+    }
+    if (
+      noModifier &&
+      (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
+      pathPrefixSuggestionItems.length > 0
+    ) {
+      e.preventDefault()
+      setPathPrefixSuggestionActive(
+        e.key === 'ArrowDown'
+          ? pathPrefixSuggestionActive + 1
+          : pathPrefixSuggestionActive - 1,
+      )
+      return
+    }
+    if (
+      noModifier &&
+      e.key === 'Enter' &&
+      pathPrefixSuggestionActive >= 0 &&
+      pathPrefixSuggestionItems.length > 0
+    ) {
+      e.preventDefault()
+      selectPathPrefixSuggestion(pathPrefixSuggestionActive)
       return
     }
   }
@@ -6367,6 +6608,7 @@ resultsEl.addEventListener('keydown', (event) => {
 
 searchModeEl.addEventListener('change', () => {
   invalidateBasenamePrefixSuggestions()
+  invalidatePathPrefixSuggestions()
   invalidatePathPrefixSearch()
   const mode = normalizeSearchMode(searchModeEl.value)
   const q = searchQueryForMode(searchInput.value, mode)

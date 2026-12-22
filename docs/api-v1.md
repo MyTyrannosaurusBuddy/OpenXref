@@ -2121,6 +2121,37 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
   才创建新首屏请求。该取消只覆盖 Path prefix 首屏 token，不触碰 Full/Exact/
   Filename prefix 等其它模式自己的在途请求；已渲染首屏由
   `retirePathPrefixView` 处理，续页由 session/request 序号处理。
+- **输入建议（#100，仅 Path prefix）**：独立 `#path-prefix-suggestions` 列表
+  （`.path-prefix-suggestion`），不改 API/索引/排序，不做符号/模糊/子串建议。
+  - **门禁**：仅 `filePathPrefixCapability`（`capabilities.endpoints` 包含
+    `/api/v1/files/prefix`）、`searchModeEl` 为 `path-prefix`、输入框聚焦、
+    `!searchImeComposing`、`pin` 非空且等于 loaded snapshot、`effectiveViewPinnedSnapshot() === pin`
+    （`viewPinnedSnapshotUnavailable` 或视图 pin ≠ loaded pin 时零请求、不拿
+    loaded pin 顶替）、`!snapshotErrorShown`、合法前缀时启用。合法前缀 =
+    非空、UTF-8 字节 ≤4096、`encodeURIComponent` 可编码；允许 `/`、空格、
+    中文、字面 `+%_`，不 trim、不自动补 `/`、不做 Unicode 归一化。空输入与
+    超长/非法前缀（如 4097 字节、1366 个中文=4098 字节）不发请求。
+  - **请求与响应**：~250ms 防抖（`PATH_PREFIX_SUGGESTION_DEBOUNCE_MS=250`）、
+    最多 8 项；独立 `pathPrefixSuggestionSeq` + 捕获 prefix/pin/epoch/seq，一次连续输入
+    至多一次请求；只发 `GET /api/v1/files/prefix?snapshot_id=…&prefix=…&limit=8`
+    三参数（`prefix` 一次编码、无 cursor/其它参数），响应 `next_cursor` 被忽略、
+    不自动续页/不显示游标；按 #74 返回顺序显示完整路径（最多 8 项，空结果隐藏），
+    不本地重排/过滤；显示不改变 #74/空响应之外任何内容。
+  - **零副作用/共存**：独立 suggestion seq；不递增 `searchRequestSeq`/`viewEpoch`/
+    `detailEpoch`、不写 URL/history、不改 stats、已提交结果或 #99 续页状态
+    （prefix/游标/按钮焦点/已追加行不动）；草稿变化不替换已提交结果的原始
+    prefix。未选中建议时 Enter 保持 #98 两参数普通提交（无 limit/cursor）；
+    方向键移动 active；Enter 仅在显式选中建议时按响应 pin 打开文件，鼠标点击
+    同样用响应 pin；Esc 关闭不提交，Tab 不拦截；IME 合成中不发建议、不劫持
+    Enter/方向键（读取维护的 `searchImeComposing` 并兼容 `isComposing`/
+    `keyCode=229`），compositionend+input 合并为一轮防抖。
+  - **失效与错误**：切模式、输入变化、失焦、打开文件、目录/历史导航、pin 变更
+    （`clearXref`/`showPinnedSnapshotUnavailable`/`showSnapshotError`/
+    `applyUrlState`/模式 change/input/composition/focusout 等）撤回建议并丢弃
+    晚到响应；409/错响应 pin/500/网络错误只在 `.path-prefix-suggestion-error`
+    （`data-http-status`/`data-error-code`，`role=status`）显示，不自动重试、
+    不回落 CURRENT、不改历史，不污染已提交列表、焦点、stats 或 #99 续页状态；
+    建议请求不使在途显式搜索失效。
 - **竞态**：首屏沿用 `searchRequestSeq` + 捕获 query/mode/pin/epoch；续页使用
   独立 `pathPrefixSessionSeq`/`pathPrefixRequestSeq` + 捕获 prefix/pin/epoch，
   与 #97 视图 pin 状态一致；晚到首屏/续页响应在 query/mode/snapshot/file/导航
@@ -2167,8 +2198,30 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
   无旧结果/Load more/meta/新请求；只有显式重提才加载首屏并恢复续页）、`path
   prefix first-page invalidation does not cancel an unrelated in-flight Full
   search`（Path prefix 首屏失效不取消 Full 自身在途请求，Full 结果仍正常
-  提交）。全套 `npm run test:ui` **183 passed**（含 #88/#91/#97/File
-  path/Full 既有回归）。
+  提交）。#100 新增 10 项 hermetic：`path prefix suggestions debounce, encode
+  literal prefix with limit=8, preserve #74 order and have no side effects`
+  （250ms 连续输入至多一次/严格三参数 limit=8/字面一次编码/顺序完整路径/
+  next_cursor 忽略不续页不泄露/被动无 URL/history/results/stats 副作用/Esc）；
+  `path prefix suggestions reject invalid and overlong prefixes and unavailable
+  pins without requests`（空/4097 字节/1366 中文零请求，4096 字节边界与
+  `/`/中文/空格/字面 +%_ 合法；bootstrap 不可用旧 pin 零请求不回落）；
+  `path prefix suggestions are gated by endpoints capability and deep links
+  stay passive`；`path prefix suggestions stay disabled on a history-restored
+  unavailable pinned snapshot and resume after forward, without deep-link auto
+  suggestions`；`path prefix suggestions IME composition cancels pending and
+  in-flight requests and ignores composition keys while searchImeComposing
+  stays active`（pending/在途取消、组词键与维护态 keyCode13/40 劫持防护、
+  compositionend 恢复、普通 Enter 恢复 #98）；`path prefix suggestions
+  keyboard selection, click, plain Enter, Tab and Esc semantics`；`path prefix
+  suggestions do not replace committed #99 prefix, cursor, appended rows or
+  button state`（草稿建议不影响已提交 prefix/游标/已追加行/Load more，Esc 后
+  续页仍三参数用原始 prefix）；`path prefix suggestions empty, 409, wrong
+  response pin and 500 have no side effects, fallback or retry`（空/409/错响应
+  pin/500 仅建议区错误、不重试/不回落/不改历史/stats/已提交列表/#99 续页焦点）；
+  `path prefix suggestions drop delayed out-of-order responses and retract on
+  input, blur, mode, file and history changes`；`path prefix suggestions do not
+  invalidate an in-flight explicit search or change committed view`。全套
+  `npm run test:ui` **193 passed**（含 #88/#91/#97/File path/Full 既有回归）。
   `web/tests/file-path-prefix-real.e2e.ts` 现有 5 项真实 Git + 实际 TCP
   `xref serve` + Chromium：#98 原 2 项（`src/al` 首屏对拍 #74 且不命中
   `vendor/src/alpha.c`、File path 子串仍找到 vendor；中文/空格字面 `+%_`；
@@ -2184,10 +2237,22 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
   `old-generation Load more failure keeps loaded rows and focus without
   fallback or automatic restart`（genA 已加载 40 后把续页发到真实 genB 得 409
   `snapshot_mismatch`，保留 40 行+按钮焦点+错误提示，不回落 genB/CURRENT，不
-  自动重试，409 后再次激活零请求）。real e2e 实跑 19 项通过（path prefix 5 +
-  #88 6 + #91 6 + #97 2）；`npm run test:build-base` 通过。复现：
+  自动重试，409 后再次激活零请求）。#100 新增真实文件
+  `web/tests/file-path-prefix-suggestions-real.e2e.ts` 2 项（真实 Git 双代 +
+  实际 TCP `xref serve` + Chromium）：`path prefix suggestions match #74
+  limit=8 baseline for duplicate/literal paths and preserve keyboard/click/plain
+  Enter semantics`（同代 #74 `limit=8` 完整 8 项顺序对拍，含重名
+  `mix/dup.c`+`mix/sub/dup.c`、中文/空格/字面 `+%_`；`many/` 9 项命中仅显示 8
+  项且 `next_cursor` 不泄露/不自动续页；键盘/点击按响应 pin 打开；普通 Enter
+  #98 两参数无 limit 返回完整 9 行；deep link 无自动建议）与 `two fixed
+  generations keep suggestion pins isolated and unavailable pins or missing
+  capability send zero requests`（A/B `gen/` 建议顺序对拍、请求 pin 各代不串；
+  serverB 上旧 pin genA 深链接输入零建议请求；capabilities 移除
+  `/api/v1/files/prefix` 后 option disabled/hidden、深链接输入零请求）。
+  real e2e 实跑 21 项通过（path prefix suggestions 2 + path prefix 5 + #88 6 +
+  #91 6 + #97 2）；`npm run test:build-base` 通过。复现：
   `cd web && npm run test:ui` 与
-  `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-path-prefix-real.e2e.ts`。
+  `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-path-prefix-suggestions-real.e2e.ts file-path-prefix-real.e2e.ts file-basename-prefix-real.e2e.ts file-basename-prefix-suggestions-real.e2e.ts file-basename-real.e2e.ts`。
 
 ## 8.2 `GET /api/v1/files/basename`（#87 精确 basename Top-K）
 
@@ -2480,7 +2545,7 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
   顺序对拍、重名、中文/空格/字面 `%`、键盘与点击使用响应 pin、普通 Enter 显式
   #91 无 limit、deep link；B 代 rename/new pin 隔离与 unavailable pin 零请求）。
   既有 #91 的 8 项 hermetic + 6 项 real e2e 保持通过；当前全套
-  `npm run test:ui` **183 passed**（含 #98/#99 与共用固定模式历史提交门禁），
+  `npm run test:ui` **193 passed**（含 #98/#99/#100 与共用固定模式历史提交门禁），
   `npm run test:build-base` 通过，新 real e2e 2 项与 #91 real e2e 6 项通过。
   复现：`cd web && npm run test:ui` 与
   `cd web && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts file-basename-prefix-suggestions-real.e2e.ts`。
