@@ -36,6 +36,7 @@
         "directory_history_page_mismatch",
         "directory_history_page_conflict",
         "directory_history_pages_capacity_reached",
+        "symbol_location_limit_exceeded",
         "response_too_large",
         "request_too_large",
         "unsupported_media_type",

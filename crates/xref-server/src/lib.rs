@@ -48,8 +48,9 @@ use xref_index::history::{
 };
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, BasenamePrefixQueryError,
-    QueryError, SearchDeadlineExceeded, Searcher, SearcherPool, SymbolPrefixQueryError, TreeEntry,
-    TreePageCursor, DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
+    QueryError, SearchDeadlineExceeded, Searcher, SearcherPool, SymbolLocationQueryError,
+    SymbolLocationResolution, SymbolPrefixQueryError, TreeEntry, TreePageCursor,
+    DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
     DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
     MAX_SYMBOL_PREFIX_LIMIT,
 };
@@ -1138,6 +1139,10 @@ fn router_with_workers_settings(
         .route(
             "/api/v1/symbols/name-prefix",
             get(v1_symbols_name_prefix).head(v1_symbols_name_prefix_head_not_allowed),
+        )
+        .route(
+            "/api/v1/symbols/location",
+            get(v1_symbols_location).head(v1_symbols_location_head_not_allowed),
         )
         .route("/api/v1/files", get(v1_files))
         .route("/api/v1/files/prefix", get(v1_files_prefix))
@@ -5420,6 +5425,195 @@ fn v1_symbols_name_prefix_in(
     })))
 }
 
+/// `HEAD /api/v1/symbols/location` is explicitly rejected with `405` and
+/// `Allow: GET`, with zero query extraction, location lookup or side effects.
+async fn v1_symbols_location_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+#[derive(Deserialize)]
+struct V1SymbolsLocation {
+    snapshot_id: Option<String>,
+    symbol_id: Option<String>,
+}
+
+/// Strict query whitelist and encoding check for
+/// `GET /api/v1/symbols/location`: only `snapshot_id` and `symbol_id` are
+/// accepted; keys and values must each decode once as valid UTF-8 with valid
+/// percent escapes. Validation never writes the decoded value back, so the
+/// generic extractor's single form decoding remains untouched and there is no
+/// second decode. Unknown, duplicate and malformed parameters are typed 400.
+fn validate_symbols_location_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "snapshot_id" | "symbol_id") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/symbols/location; only snapshot_id and symbol_id are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/symbols/location"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict positive decimal `symbol_id` for the location endpoint: ASCII
+/// digits only, parsed without clamping; rejects missing/empty, zero, signs,
+/// leading whitespace, fractions, hex spellings and overflow as typed 400.
+fn parse_symbol_location_symbol_id(raw: Option<&str>) -> Result<i64, ApiError> {
+    let raw = raw.ok_or_else(|| {
+        ApiError::bad_request(
+            "symbol_id is required for /api/v1/symbols/location and must be a positive decimal integer"
+                .to_string(),
+        )
+    })?;
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid symbol_id {raw:?}: expected a positive decimal integer"
+        )));
+    }
+    let symbol_id: i64 = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid symbol_id {raw:?}: expected a positive decimal integer"
+        ))
+    })?;
+    if symbol_id <= 0 {
+        return Err(ApiError::bad_request(format!(
+            "invalid symbol_id {symbol_id}: expected a positive decimal integer"
+        )));
+    }
+    Ok(symbol_id)
+}
+
+/// Split #104 typed library errors for HTTP: unknown identity is typed 404,
+/// pin mismatch is typed 409, the bounded location inspection limit has its
+/// own non-200 code (never `no_readable_location`), and storage/internal
+/// failures are a generic 500 that never echoes SQL, local paths or other
+/// library error text.
+fn symbol_location_api_error(error: SymbolLocationQueryError) -> ApiError {
+    match error {
+        SymbolLocationQueryError::SnapshotMismatch { .. } => ApiError::conflict(error.to_string()),
+        SymbolLocationQueryError::UnknownSymbol {
+            snapshot_id,
+            symbol_id,
+        } => ApiError::not_found(format!(
+            "symbol {symbol_id} does not exist in snapshot {snapshot_id}"
+        )),
+        SymbolLocationQueryError::LocationLimitExceeded { .. } => {
+            ApiError::symbol_location_limit_exceeded()
+        }
+        SymbolLocationQueryError::Storage { .. } => {
+            ApiError::internal("symbol location query failed".to_string())
+        }
+    }
+}
+
+async fn v1_symbols_location(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1SymbolsLocation>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_symbols_location_query_parameters(raw.as_deref())?;
+    run(&st, move |s| v1_symbols_location_in(s, p)).await
+}
+
+fn symbol_identity_fields_json(identity: &xref_index::search::SymbolIdentity) -> Value {
+    json!({
+        "snapshot_id": &identity.snapshot_id,
+        "symbol_id": identity.symbol_id,
+        "name": &identity.name,
+        "scheme": &identity.scheme,
+        "kind": &identity.kind,
+        "lang": &identity.lang,
+        "container": &identity.container,
+    })
+}
+
+/// Read-only fixed-snapshot selected-symbol location endpoint (#105). Thin
+/// adapter over #104 `Searcher::symbol_location_by_id`: it does not reorder,
+/// scan other symbols, read the worktree, compute coordinates or expose
+/// internal work counters. Three results remain distinct: located (200 with
+/// `location`), known but no readable location (200 with explicit status and
+/// no `location` field), unknown identity (404 `not_found`), while the
+/// bounded location limit (500 `symbol_location_limit_exceeded`), wrong pin
+/// (409) and sanitized internal failures (500 `internal`) are separate errors.
+fn v1_symbols_location_in(
+    searcher: &Searcher,
+    p: V1SymbolsLocation,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/symbols/location and must be non-empty"
+                .to_string(),
+        ));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let symbol_id = parse_symbol_location_symbol_id(p.symbol_id.as_deref())?;
+    let resolution = searcher
+        .symbol_location_by_id(snapshot_id, symbol_id)
+        .map_err(symbol_location_api_error)?;
+    match resolution {
+        SymbolLocationResolution::Located {
+            identity,
+            location,
+            work: _,
+        } => {
+            let mut body = symbol_identity_fields_json(&identity);
+            let object = body.as_object_mut().expect("identity object");
+            object.insert("status".to_string(), json!("located"));
+            object.insert(
+                "location".to_string(),
+                json!({
+                    "location_id": location.location_id,
+                    "path": &location.path,
+                    "role": &location.role,
+                    "start_byte": location.start_byte,
+                    "end_byte": location.end_byte,
+                    "line": location.line,
+                    "col": location.col,
+                    "end_line": location.end_line,
+                    "end_col": location.end_col,
+                }),
+            );
+            Ok(Json(body))
+        }
+        SymbolLocationResolution::NoReadableLocation { identity, work: _ } => {
+            let mut body = symbol_identity_fields_json(&identity);
+            body.as_object_mut()
+                .expect("identity object")
+                .insert("status".to_string(), json!("no_readable_location"));
+            debug_assert!(body.get("location").is_none());
+            Ok(Json(body))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct V1Refs {
     symbol_id: i64,
@@ -5907,6 +6101,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/context",
             "/api/v1/symbols",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/location",
             "/api/v1/files",
             "/api/v1/files/prefix",
             "/api/v1/files/basename",
@@ -5979,6 +6174,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "definition_search": true,
             "symbol_search": true,
             "symbol_name_prefix_top_k": true,
+            "symbol_location_by_id": true,
             "file_path_search": true,
             "file_path_prefix_cursor": true,
             "file_basename_top_k": true,
@@ -6705,6 +6901,14 @@ impl ApiError {
             status: StatusCode::GATEWAY_TIMEOUT,
             code: "search_deadline_exceeded",
             message,
+        }
+    }
+    fn symbol_location_limit_exceeded() -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "symbol_location_limit_exceeded",
+            message: "symbol location query exceeded the bounded location inspection limit"
+                .to_string(),
         }
     }
 }
@@ -8882,6 +9086,64 @@ mod tests {
         assert!(!error.contains("SELECT"), "{body}");
         assert!(!error.contains("private"), "{body}");
         assert!(!error.contains("secret-token"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn symbol_location_error_mapping_splits_404_409_limit_and_sanitized_500() {
+        let unknown = symbol_location_api_error(SymbolLocationQueryError::UnknownSymbol {
+            snapshot_id: "pin-A".to_string(),
+            symbol_id: 42,
+        });
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+        assert_eq!(unknown.code, "not_found");
+        assert!(unknown.message.contains("42"));
+        let mismatch = symbol_location_api_error(SymbolLocationQueryError::SnapshotMismatch {
+            requested: "pin-A".to_string(),
+            loaded: "pin-B".to_string(),
+        });
+        assert_eq!(mismatch.status, StatusCode::CONFLICT);
+        assert_eq!(mismatch.code, "snapshot_mismatch");
+        let limit = symbol_location_api_error(SymbolLocationQueryError::LocationLimitExceeded {
+            snapshot_id: "pin-A".to_string(),
+            symbol_id: 42,
+            limit: 4096,
+        });
+        assert_eq!(limit.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(limit.code, "symbol_location_limit_exceeded");
+        assert_ne!(limit.code, "not_found");
+        assert!(!limit.message.contains("4096"));
+        let limit_response = limit.into_response();
+        let limit_bytes = axum::body::to_bytes(limit_response.into_body(), 4096)
+            .await
+            .unwrap();
+        let limit_body: Value = serde_json::from_slice(&limit_bytes).unwrap();
+        assert_eq!(limit_body["code"], "symbol_location_limit_exceeded");
+        assert_eq!(limit_body["retryable"], false);
+        assert!(limit_body.get("status").is_none());
+        assert!(limit_body.get("location").is_none());
+        assert!(limit_body.get("work").is_none());
+        let storage = symbol_location_api_error(SymbolLocationQueryError::Storage {
+            message: "SELECT path FROM /private/secret/index.sqlite token-xyz".to_string(),
+        });
+        assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(storage.code, "internal");
+        assert!(!storage.message.contains("SELECT"));
+        assert!(!storage.message.contains("private"));
+        assert!(!storage.message.contains("token-xyz"));
+        let response = storage.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "internal");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("status").is_none());
+        assert!(body.get("location").is_none());
+        assert!(body.get("work").is_none());
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("SELECT"), "{body}");
+        assert!(!error.contains("private"), "{body}");
+        assert!(!error.contains("token-xyz"), "{body}");
     }
 
     #[tokio::test]

@@ -52,8 +52,9 @@
   `error.schema.json`。
 - 未知的额外 query 参数为向前兼容而忽略（`GET /api/v1/file/blame`、
   `GET /api/v1/file/diff`、`GET /api/v1/files/basename`、
-  `GET /api/v1/files/basename-prefix` 与 `GET /api/v1/symbols/name-prefix`
-  例外：这些路由拒绝任何未知/预算参数，见 §4.3、§4.4、§8.2、§8.3、§8.4）；
+  `GET /api/v1/files/basename-prefix`、`GET /api/v1/symbols/name-prefix` 与
+  `GET /api/v1/symbols/location`
+  例外：这些路由拒绝任何未知/预算参数，见 §4.3、§4.4、§8.2、§8.3、§8.4、§8.5）；
   改变检索/身份语义的已知 filter 仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
   是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
   支持并用 `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
@@ -259,6 +260,9 @@ basename 前缀查询 #90 的 `/api/v1/files/basename-prefix` 也列入 `endpoin
 `endpoints`，`features.symbol_name_prefix_top_k=true`，`limits` 增加
 `symbol_name_prefix_limit_default=20`、`symbol_name_prefix_limit_max=100`
 （既有 `symbol_search`、`symbols_limit_max=500` 等字段保持不变）。详见 §8.4。
+固定快照单身份位置查询 #105 的 `/api/v1/symbols/location` 也列入
+`endpoints`，`features.symbol_location_by_id=true`；既有 `symbol_search`、
+`symbol_name_prefix_top_k`、`symbols_limit_max` 等字段保持不变。详见 §8.5。
 固定快照单目录历史 #93 的 `/api/v1/directory/history` 也列入 `endpoints`，
 独立 `features.directory_history=true`，`limits` 增加
 `directory_history_commit_scan_default=256`、
@@ -2746,6 +2750,96 @@ base（`/`、`/openxref/`、`/openxref/xnu/`）通过 `npm run test:build-base`
     不被请求改写）与 `cli_serve_symbols_name_prefix_head_405_and_capabilities`
     （HEAD 405+Allow GET 后 GET 不变；capabilities endpoint/feature/limits）。
     复现：`cargo test -p xref-cli --test symbol_name_prefix_serve -- --nocapture`。
+
+## 8.5 `GET /api/v1/symbols/location`（#105 固定快照单身份位置查询）
+
+独立只读路由，薄转发到 #104
+`Searcher::symbol_location_by_id(snapshot_id, symbol_id)`；不改 #103 候选
+响应、旧 `/api/v1/symbols`、`/api/v1/refs`、`/api/v1/relationships`、库选址
+顺序或持久索引，不做 Web/MCP/CLI、批量位置、全候选展开、跨索引、排序、
+重扫目标之外符号、读取工作树或 HTTP 层坐标计算/UTF-16 转换；不暴露内部
+`SymbolLocationWork`（VM steps/访问行数等诊断不进入响应）。
+
+**请求**：必填 `snapshot_id`（必须等于已加载快照）与**单个十进制正整数**
+`symbol_id`；无其他参数。
+
+- **严格两参数白名单与一次解码**：只接受 `snapshot_id`、`symbol_id`；key 与
+  value 都严格 percent-decode + 有效 UTF-8 校验一次，只判定不写回，不二次
+  解码。未知参数（`limit`/`prefix`/`role`/`origin`/`path`/`cursor`/`work` 及编码
+  key）、重复 decoded key（含编码变体）、畸形 `%`、非法/截断 UTF-8 均 typed
+  `400 bad_request`。编码 key/value 仅解码一次后使用（如 `%73ymbol_id`、
+  `%31` 数字）；验证器不修改 extractor 的解码结果。
+- **`symbol_id` 格式**：仅 ASCII 十进制数字；`0`、负数、`+1`/`%2B1`、小数、
+  十六进制、科学计数、前导/尾随空格（含 `%20`/raw `+` 解码空格）、NUL、
+  非数字、int64 溢出均 typed `400 bad_request`，不 clamp。
+- **pin 与校验顺序**：缺/空 `snapshot_id` 为 `400 bad_request`；与已加载
+  快照不一致（含旧 pin）为 `409 snapshot_mismatch`，由 `check_snapshot` 在
+  `symbol_id` 解析前判定（错 pin 同时带非法/缺失 `symbol_id` 仍 409），绝不
+  切换 CURRENT、读取工作树、按同名/别名或另一快照兜底。
+- **三态（互不混淆）**：
+  - **已定位 → `200` + `status:"located"`**：顶层字段精确为 `snapshot_id`、
+    `symbol_id`、`name`、`scheme`、`kind`、`lang`、`container`、`status` 与
+    `location`。`location` 精确为 `{location_id, path, role, start_byte,
+    end_byte, line, col, end_line, end_col}`：`path` 为已装载快照校验过的
+    repo-relative 路径；`role` 为 #104 原始存储 role（`definition`/
+    `declaration`/其它，绝不改写）；`start_byte`/`end_byte` 是 **0-based
+    UTF-8 字节半开区间**；`line`/`col`/`end_line`/`end_col` 是原样存储的
+    **1-based 行号 / 1-based 字节列**展示缓存（不伪装成 0-based、不换算
+    UTF-16）。
+  - **已知身份但无可读位置（orphan/external/无行/全坏行）→ `200` +
+    `status:"no_readable_location"`**：仍返回同一组身份字段，但**不带
+    `location` 字段**（也不返回 `null` location/work）。
+  - **未知 `symbol_id` → `404 not_found`**（共享错误 envelope，稳定错误码
+    `not_found`；错误正文含 symbol/snapshot 提示、无本机路径），与无位置
+    `200` 严格区分。
+- **其它错误分流**：
+  - 候选位置硬上限（#104 `LocationLimitExceeded`，>4096 行候选且未选出有效
+    定义）→ **`500 symbol_location_limit_exceeded`**（`retryable=false`，通用
+    安全文案，不含库错误原文/本机路径；**绝不伪装成 `no_readable_location`**
+    或 404/409），错误码已加入 `docs/api/schemas/error.schema.json`。
+  - 库内 `Storage`/内部失败 → 通用 `500 internal`（`retryable=false`，不透传
+    SQL、本地路径或库错误原文）。
+  - 库 `SnapshotMismatch` → `409 snapshot_mismatch`（并已在入口经
+    `check_snapshot` 先判定）。
+- **HEAD**：显式 `405 Method Not Allowed` + `Allow: GET`，空 body，无参数
+  handler，不解析 query、不执行定位、零副作用；随后 GET 结果不变。
+- **Capabilities**：`endpoints` 包含 `/api/v1/symbols/location`；
+  `features.symbol_location_by_id=true`；既有 `symbol_name_prefix_top_k`、
+  `symbol_search`、`limits.symbols_limit_max` 等保持不变。
+- **测试**：
+  - `crates/xref-server/tests/symbol_location.rs` **2 passed**：
+    `symbols_location_http_matches_library_oracle_and_strict_query_contract`
+    （同名异身份两路径、api_fn 真实声明/定义、declaration-only role、CRLF+é
+    line2 byte-col10、orphan/empty 的 200 no_readable_location 无 location、
+    未知 id 404 not_found、缺/空 snapshot 400、错 pin 409 优先、所有非法
+    symbol_id 与重复/未知/畸形编码 400、编码 key/value 一次解码正面、HEAD
+    405+Allow GET+GET 不变、旧 symbols/name-prefix/refs/relationships 回归、
+    #103 候选 ID 直接进入 #105 与 #104 库逐项对拍、capabilities、CURRENT/
+    generations 不变）与
+    `symbols_location_hard_limit_is_distinct_error_not_no_readable_location`
+    （4097 行候选 → HTTP 500 `symbol_location_limit_exceeded` 非 200
+    no-readable/非 404/409，retryable=false，无 status/location/work/路径/SQL）。
+  - `crates/xref-server/src/lib.rs` 单测
+    `symbol_location_error_mapping_splits_404_409_limit_and_sanitized_500`
+    **1 passed**（UnknownSymbol→404 not_found；SnapshotMismatch→409；
+    LocationLimitExceeded→500 `symbol_location_limit_exceeded` 独立码且无
+    status/location/work；Storage 注入 SQL/路径/密钥→500 `internal` 脱敏且
+    JSON/消息不泄露原文）。
+  - `crates/xref-cli/tests/symbol_location_serve.rs` **1 passed**：
+    `cli_serve_symbols_location_real_git_two_generations_oracle_and_errors`
+    — 真实 Git A/B/C + 实际 TCP `xref serve` + #104 库 oracle：#103
+    `/symbols/name-prefix` 候选 ID 直接请求 `/symbols/location` 并逐项对拍
+    （同名 `shared_name` 两路径/两 ID、`api_fn` definition/declaration、
+    `ctrl_decl` raw declaration、CRLF+é line2 col10、orphan/empty
+    no_readable_location 无 location、未知 id 404、硬上限 4097 行→500
+    `symbol_location_limit_exceeded`）；B rename/remove/add、A/B 各自结果、
+    dirty 工作树隔离、A/B 互用错 pin 与 pin C 409、实际 TCP 重复/非法/编码
+    参数 400、HEAD 405+Allow GET 后 GET 不变、capabilities、旧
+    symbols/name-prefix/refs/relationships 回归、CURRENT 与 generation 目录
+    集合不被请求改写。复现：
+    `cargo test -p xref-server --test symbol_location -- --nocapture`、
+    `cargo test -p xref-server --lib symbol_location_error_mapping -- --nocapture`、
+    `cargo test -p xref-cli --test symbol_location_serve -- --nocapture`。
 
 ## 9. `GET /api/v1/refs`
 
