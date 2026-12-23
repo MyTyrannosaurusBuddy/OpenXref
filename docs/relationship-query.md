@@ -116,9 +116,12 @@ HTTP 返回与 `RelationshipPage` 同构的字段和原始 edge 证据；缺 pin
 `404 not_found`，非法 direction/limit 为 `400 bad_request`；旧 format-22 缺
 显式 origin 索引时映射为 `409 relationship_origin_index_missing`（明确错误而非
 空成功或慢扫描）。不带 `origin` 的查询仍可用。该桥接不新增图遍历/上下文
-聚合/UI/MCP；`docs/api-v1.md` 第 9.1 节记录请求/响应/错误与证据边界。
+聚合/UI/MCP；`docs/api-v1.md` 第 9.1 节记录请求/响应/错误与证据边界。#125
+在此基础上于本地只读 MCP stdio 适配器新增 `openxref_relationships` 薄映射本
+接口（见 `docs/api-v1.md` 第 12 节），仍不改库/HTTP/证据语义。
 
-限制：单跳查询与 HTTP 桥接；不提供多跳/图遍历/UI/MCP/refs；不改变
+限制：单跳查询与 HTTP 桥接；不提供多跳/图遍历/UI/refs（#125 的 MCP adapter
+只读映射本接口）；不改变
 `symbol_relationships` 表/格式（format 22 不变，仅新增两个查询复合索引，
 旧快照显式 origin 需 fresh 新输出目录重建并重导原 origin）；未做真实大语料
 查询延迟基准。

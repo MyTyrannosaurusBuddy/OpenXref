@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use xref_index::pipeline::{build_index, IndexOptions};
+use xref_index::pipeline::{build_index, import_scip, IndexOptions, ScipImportOptions};
 
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -391,12 +391,16 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
         .as_str()
         .unwrap()
         .contains("snapshot_id"));
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("openxref_relationships"));
     client.notify("notifications/initialized", json!({}));
     assert_eq!(client.request("ping", json!({}))["result"], json!({}));
 
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3, "only the three read-only tools are exposed");
+    assert_eq!(tools.len(), 4, "only the four read-only tools are exposed");
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -404,6 +408,7 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
     assert!(names.contains(&"openxref_file"));
     assert!(names.contains(&"openxref_xref"));
     assert!(names.contains(&"openxref_refs"));
+    assert!(names.contains(&"openxref_relationships"));
     assert!(!names
         .iter()
         .any(|name| *name == "search" || *name == "graph"));
@@ -766,7 +771,7 @@ fn mcp_stdio_refs_pages_errors_cursor_ownership_and_generation_parity() {
     client.notify("notifications/initialized", json!({}));
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
     let refs_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_refs")
@@ -1191,4 +1196,601 @@ fn mcp_cli_rejects_non_loopback_or_path_backend_urls() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("git {args:?} failed to start: {error}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_relationship_git(root: &Path) {
+    fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q"]);
+    git(
+        root,
+        &["config", "user.email", "mcp-relationships@example.test"],
+    );
+    git(root, &["config", "user.name", "MCP Relationships Test"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+}
+
+fn import_relationship_scip(root: &Path, scip_dir: &Path, idx: &Path, origin: &str) {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{
+        Document, Index, Metadata, Occurrence, PositionEncoding, Relationship, SymbolInformation,
+    };
+
+    let doc = Document {
+        relative_path: "demo.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, 0, 0, 7],
+            symbol: "cxx . demo/ Source#".into(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        symbols: vec![SymbolInformation {
+            symbol: "cxx . demo/ Source#".into(),
+            relationships: vec![
+                Relationship {
+                    symbol: "cxx . demo/ Target#".into(),
+                    is_reference: true,
+                    ..Default::default()
+                },
+                Relationship {
+                    symbol: "cxx . demo/ Other#".into(),
+                    is_type_definition: true,
+                    ..Default::default()
+                },
+                Relationship {
+                    symbol: "local 0".into(),
+                    is_type_definition: true,
+                    ..Default::default()
+                },
+                Relationship {
+                    symbol: "cxx . external/ Missing#".into(),
+                    is_reference: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    fs::create_dir_all(scip_dir).unwrap();
+    let scip_path = scip_dir.join(format!("relationships-{origin}.scip"));
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    import_scip(&ScipImportOptions {
+        index_dir: idx.to_path_buf(),
+        scip_path,
+        origin: origin.into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+}
+
+fn relationship_ids(root: &Path, idx: &Path) -> (String, i64, i64, i64, i64) {
+    let searcher = xref_index::search::Searcher::open(root, idx).unwrap();
+    let snapshot = searcher.snapshot_id().to_string();
+    let rows_a = searcher.store().scip_relationships(Some("A")).unwrap();
+    let rows_b = searcher.store().scip_relationships(Some("B")).unwrap();
+    let row_a = rows_a
+        .iter()
+        .find(|row| row.target_symbol == "local 0")
+        .expect("origin A local edge");
+    let row_b = rows_b
+        .iter()
+        .find(|row| row.target_symbol == "local 0")
+        .expect("origin B local edge");
+    let target_id = rows_a
+        .iter()
+        .find(|row| row.target_symbol == "cxx . demo/ Target#")
+        .expect("target edge")
+        .target_symbol_id;
+    assert_eq!(row_a.source_symbol_id, row_b.source_symbol_id);
+    assert_ne!(row_a.target_symbol_id, row_b.target_symbol_id);
+    (
+        snapshot,
+        row_a.source_symbol_id,
+        target_id,
+        row_a.target_symbol_id,
+        row_b.target_symbol_id,
+    )
+}
+
+fn init_relationship_client(binary: &str, port: u16, client_name: &str) -> McpClient {
+    let mut client = McpClient::start(binary, &format!("http://127.0.0.1:{port}"));
+    let init = client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": client_name, "version": "1.0"}
+        }),
+    );
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("openxref_file"));
+    assert!(instructions.contains("openxref_xref"));
+    assert!(instructions.contains("openxref_refs"));
+    assert!(instructions.contains("openxref_relationships"));
+    client.notify("notifications/initialized", json!({}));
+    client
+}
+
+fn relationship_uri(
+    snapshot: &str,
+    symbol_id: i64,
+    direction: &str,
+    origin: Option<&str>,
+    limit: Option<usize>,
+) -> String {
+    let mut uri = format!(
+        "/api/v1/relationships?snapshot_id={snapshot}&symbol_id={symbol_id}&direction={direction}"
+    );
+    if let Some(origin) = origin {
+        uri.push_str(&format!("&origin={origin}"));
+    }
+    if let Some(limit) = limit {
+        uri.push_str(&format!("&limit={limit}"));
+    }
+    uri
+}
+
+fn check_relationship_parity(
+    client: &mut McpClient,
+    port: u16,
+    args: Value,
+    uri: &str,
+    expect_error: bool,
+    expect_status: u16,
+) -> Value {
+    let result = client.call_tool("openxref_relationships", args);
+    assert_eq!(result["result"]["isError"], expect_error, "{uri}: {result}");
+    let (status, direct) = http_get(port, uri).unwrap();
+    assert_eq!(status, expect_status, "{uri}: {direct}");
+    let structured = &result["result"]["structuredContent"];
+    if expect_error {
+        assert_eq!(structured, &direct, "MCP/HTTP parity: {uri}");
+        assert!(structured.get("response").is_none(), "{uri}: {structured}");
+        assert!(structured.get("edges").is_none(), "{uri}: {structured}");
+        assert_eq!(
+            result["result"]["_meta"]["http_status"], expect_status as u64,
+            "{uri}: {result}"
+        );
+    } else {
+        assert_eq!(structured["response"], direct, "{uri}");
+        assert_eq!(
+            structured["provenance"]["endpoint"],
+            "/api/v1/relationships"
+        );
+        assert_eq!(
+            structured["provenance"]["snapshot_id"],
+            direct["snapshot_id"]
+        );
+        assert_eq!(
+            structured["limits"]["returned_edges"],
+            direct["edges"].as_array().unwrap().len()
+        );
+        assert_eq!(structured["limits"]["truncated"], direct["truncated"]);
+        assert_eq!(
+            structured["limits"]["complete"],
+            !direct["truncated"].as_bool().unwrap()
+        );
+    }
+    structured.clone()
+}
+
+#[test]
+fn mcp_stdio_relationships_one_hop_parity_flags_origins_limits_and_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let idx_a = tmp.path().join("index-a");
+    let idx_b = tmp.path().join("index-b");
+    let scip_dir = tmp.path().join("scip");
+    init_relationship_git(&corpus);
+    write_file(&corpus, "demo.c", "int src(void) { return 0; }\n");
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation A"]);
+    build_index(&IndexOptions::new(&corpus, &idx_a)).unwrap();
+    import_relationship_scip(&corpus, &scip_dir, &idx_a, "A");
+    import_relationship_scip(&corpus, &scip_dir, &idx_a, "B");
+    // Make one origin-A edge join to a missing source file so source_file is null.
+    let current_a = fs::read_to_string(idx_a.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let db_a = idx_a
+        .join("generations")
+        .join(&current_a)
+        .join("index.sqlite");
+    {
+        let store = xref_index::Store::open_rw(&db_a).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 UPDATE symbol_relationships SET source_file_id=999999
+                 WHERE origin='A' AND target_raw_symbol='cxx . external/ Missing#';
+                 PRAGMA foreign_keys=ON;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        let changed: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM symbol_relationships \
+                 WHERE origin='A' AND source_file_id=999999",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "expected one modified source_file_id row");
+    }
+    // Real Git generation B from a new commit.
+    write_file(&corpus, "demo.c", "int src(void) { return 1; }\n");
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation B"]);
+    build_index(&IndexOptions::new(&corpus, &idx_b)).unwrap();
+    import_relationship_scip(&corpus, &scip_dir, &idx_b, "A");
+    import_relationship_scip(&corpus, &scip_dir, &idx_b, "B");
+
+    let (snap_a_expected, source_a, target_a, local_a, local_b) = relationship_ids(&corpus, &idx_a);
+    let (snap_b_expected, source_b, _target_b, _local_b_a, _local_b_b) =
+        relationship_ids(&corpus, &idx_b);
+    assert_ne!(snap_a_expected, snap_b_expected);
+
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port_a = free_port();
+    let mut server_a = start_server(binary, &corpus, &idx_a, port_a);
+    let snap_a = stats_snapshot(port_a);
+    assert_eq!(snap_a, snap_a_expected);
+    let port_b = free_port();
+    let mut server_b = start_server(binary, &corpus, &idx_b, port_b);
+    let snap_b = stats_snapshot(port_b);
+    assert_eq!(snap_b, snap_b_expected);
+
+    let mut client = init_relationship_client(binary, port_a, "mcp-relationships-a");
+    let listed = client.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_relationships")
+        .expect("openxref_relationships tool definition");
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["snapshot_id", "symbol_id", "direction"])
+    );
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        tool["inputSchema"]["properties"]["direction"]["enum"],
+        json!(["incoming", "outgoing"])
+    );
+    assert_eq!(tool["inputSchema"]["properties"]["limit"]["minimum"], 1);
+    assert_eq!(tool["inputSchema"]["properties"]["limit"]["maximum"], 100);
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+    assert_eq!(tool["annotations"]["openWorldHint"], false);
+
+    // Truncated origin-filtered outgoing page: exact HTTP parity, order/flags/raw identity.
+    let full_a = check_relationship_parity(
+        &mut client,
+        port_a,
+        json!({"snapshot_id": snap_a, "symbol_id": source_a, "direction": "outgoing", "origin": "A"}),
+        &relationship_uri(&snap_a, source_a, "outgoing", Some("A"), None),
+        false,
+        200,
+    );
+    assert_eq!(full_a["response"]["limit"], 20);
+    assert_eq!(full_a["response"]["truncated"], false);
+    let edges_a = full_a["response"]["edges"].as_array().unwrap();
+    assert_eq!(edges_a.len(), 4);
+    assert!(edges_a.iter().all(|edge| edge["origin"] == "A"));
+    let target_edge = edges_a
+        .iter()
+        .find(|edge| edge["target_symbol"] == "cxx . demo/ Target#")
+        .expect("raw target edge");
+    assert_eq!(target_edge["source_symbol"], "cxx . demo/ Source#");
+    assert_eq!(target_edge["target_symbol_id"], target_a);
+    assert_eq!(target_edge["is_reference"], true);
+    assert_eq!(target_edge["is_implementation"], false);
+    assert_eq!(target_edge["is_type_definition"], false);
+    assert_eq!(target_edge["is_definition"], false);
+    assert_eq!(target_edge["source_file"], "demo.c");
+    let other_edge = edges_a
+        .iter()
+        .find(|edge| edge["target_symbol"] == "cxx . demo/ Other#")
+        .unwrap();
+    assert_eq!(other_edge["is_type_definition"], true);
+    assert_eq!(other_edge["is_reference"], false);
+    let local_edge = edges_a
+        .iter()
+        .find(|edge| edge["target_symbol"] == "local 0")
+        .unwrap();
+    assert_eq!(local_edge["target_symbol_id"], local_a);
+    let missing_source_file_edge = edges_a
+        .iter()
+        .find(|edge| edge["target_symbol"] == "cxx . external/ Missing#")
+        .expect("missing source file edge");
+    assert_eq!(missing_source_file_edge["source_file_id"], 999999);
+    assert!(missing_source_file_edge["source_file"].is_null());
+
+    let page_a = check_relationship_parity(
+        &mut client,
+        port_a,
+        json!({"snapshot_id": snap_a, "symbol_id": source_a, "direction": "outgoing", "origin": "A", "limit": 2}),
+        &relationship_uri(&snap_a, source_a, "outgoing", Some("A"), Some(2)),
+        false,
+        200,
+    );
+    assert_eq!(page_a["requested"]["limit"], 2);
+    assert_eq!(page_a["limits"]["truncated"], true);
+    assert_eq!(page_a["limits"]["complete"], false);
+    assert_eq!(page_a["limits"]["returned_edges"], 2);
+    assert_eq!(page_a["response"]["truncated"], true);
+    assert_eq!(page_a["response"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(page_a["response"]["limit"], 2);
+    let page_a_repeat = client.call_tool(
+        "openxref_relationships",
+        json!({"snapshot_id": snap_a, "symbol_id": source_a, "direction": "outgoing", "origin": "A", "limit": 2}),
+    );
+    assert_eq!(
+        page_a_repeat["result"]["structuredContent"], page_a,
+        "repeated call must be stable"
+    );
+
+    let page_b_origin = check_relationship_parity(
+        &mut client,
+        port_a,
+        json!({"snapshot_id": snap_a, "symbol_id": source_a, "direction": "outgoing", "origin": "B", "limit": 2}),
+        &relationship_uri(&snap_a, source_a, "outgoing", Some("B"), Some(2)),
+        false,
+        200,
+    );
+    assert_eq!(page_b_origin["response"]["truncated"], true);
+    assert!(page_b_origin["response"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|edge| edge["origin"] == "B"));
+    assert_ne!(local_a, local_b);
+
+    let all_origins = check_relationship_parity(
+        &mut client,
+        port_a,
+        json!({"snapshot_id": snap_a, "symbol_id": source_a, "direction": "outgoing"}),
+        &relationship_uri(&snap_a, source_a, "outgoing", None, None),
+        false,
+        200,
+    );
+    let all_edges = all_origins["response"]["edges"].as_array().unwrap();
+    assert_eq!(all_edges.len(), 8);
+    assert!(all_edges.iter().any(|edge| edge["origin"] == "A"));
+    assert!(all_edges.iter().any(|edge| edge["origin"] == "B"));
+
+    let incoming_a = check_relationship_parity(
+        &mut client,
+        port_a,
+        json!({"snapshot_id": snap_a, "symbol_id": local_a, "direction": "incoming", "origin": "A"}),
+        &relationship_uri(&snap_a, local_a, "incoming", Some("A"), None),
+        false,
+        200,
+    );
+    assert_eq!(incoming_a["response"]["edges"].as_array().unwrap().len(), 1);
+
+    // Empty result is a confirmed empty success, not a missing-handle error.
+    let empty = check_relationship_parity(
+        &mut client,
+        port_a,
+        json!({"snapshot_id": snap_a, "symbol_id": local_a, "direction": "incoming", "origin": "B"}),
+        &relationship_uri(&snap_a, local_a, "incoming", Some("B"), None),
+        false,
+        200,
+    );
+    assert_eq!(empty["response"]["edges"], json!([]));
+    assert_eq!(empty["response"]["truncated"], false);
+    assert_eq!(empty["limits"]["complete"], true);
+    assert_eq!(empty["limits"]["returned_edges"], 0);
+
+    let incoming_target = check_relationship_parity(
+        &mut client,
+        port_a,
+        json!({"snapshot_id": snap_a, "symbol_id": target_a, "direction": "incoming"}),
+        &relationship_uri(&snap_a, target_a, "incoming", None, None),
+        false,
+        200,
+    );
+    assert_eq!(
+        incoming_target["response"]["edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Typed backend errors are preserved byte-for-JSON with direct HTTP.
+    let wrong_pin = check_relationship_parity(
+        &mut client,
+        port_a,
+        json!({"snapshot_id": snap_b, "symbol_id": source_a, "direction": "outgoing", "origin": "A"}),
+        &relationship_uri(&snap_b, source_a, "outgoing", Some("A"), None),
+        true,
+        409,
+    );
+    assert_eq!(wrong_pin["code"], "snapshot_mismatch");
+    let wrong_pin_meta = client.call_tool(
+        "openxref_relationships",
+        json!({"snapshot_id": snap_b, "symbol_id": source_a, "direction": "outgoing", "origin": "A"}),
+    );
+    assert_eq!(wrong_pin_meta["result"]["_meta"]["http_status"], 409);
+    assert!(wrong_pin_meta["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+    assert!(wrong_pin_meta["result"]["structuredContent"]
+        .get("response")
+        .is_none());
+
+    let missing_handle = check_relationship_parity(
+        &mut client,
+        port_a,
+        json!({"snapshot_id": snap_a, "symbol_id": 999999999, "direction": "outgoing"}),
+        &relationship_uri(&snap_a, 999999999, "outgoing", None, None),
+        true,
+        404,
+    );
+    assert_eq!(missing_handle["code"], "not_found");
+
+    let bad_direction = check_relationship_parity(
+        &mut client,
+        port_a,
+        json!({"snapshot_id": snap_a, "symbol_id": source_a, "direction": "sideways"}),
+        &relationship_uri(&snap_a, source_a, "sideways", None, None),
+        true,
+        400,
+    );
+    assert_eq!(bad_direction["code"], "bad_request");
+    for limit in [0usize, 101] {
+        let over_limit = check_relationship_parity(
+            &mut client,
+            port_a,
+            json!({"snapshot_id": snap_a, "symbol_id": source_a, "direction": "outgoing", "limit": limit}),
+            &relationship_uri(&snap_a, source_a, "outgoing", None, Some(limit)),
+            true,
+            400,
+        );
+        assert_eq!(over_limit["code"], "bad_request");
+    }
+
+    // Local validation: missing pin, missing direction, and unknown arguments.
+    for args in [
+        json!({"symbol_id": source_a, "direction": "outgoing"}),
+        json!({"snapshot_id": snap_a, "symbol_id": source_a}),
+        json!({"snapshot_id": snap_a, "symbol_id": source_a, "direction": "outgoing", "unexpected": true}),
+    ] {
+        let result = client.call_tool("openxref_relationships", args);
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        let error = &result["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{result}");
+        assert_eq!(error["retryable"], false, "{result}");
+        assert!(error.get("response").is_none(), "{result}");
+        assert_eq!(result["result"]["_meta"]["http_status"], 400, "{result}");
+    }
+
+    let (stdout_lines_a, stderr_a) = client.finish();
+    assert!(!stdout_lines_a.is_empty());
+    assert!(stderr_a.is_empty(), "unexpected stderr: {stderr_a}");
+
+    // Real Git generation B: MCP parity against the B server/pin as well.
+    let mut client_b = init_relationship_client(binary, port_b, "mcp-relationships-b");
+    let b_page = check_relationship_parity(
+        &mut client_b,
+        port_b,
+        json!({"snapshot_id": snap_b, "symbol_id": source_b, "direction": "outgoing", "origin": "A", "limit": 2}),
+        &relationship_uri(&snap_b, source_b, "outgoing", Some("A"), Some(2)),
+        false,
+        200,
+    );
+    assert_eq!(b_page["response"]["snapshot_id"], snap_b);
+    assert_eq!(b_page["response"]["truncated"], true);
+    let (stdout_lines_b, stderr_b) = client_b.finish();
+    assert!(!stdout_lines_b.is_empty());
+    assert!(stderr_b.is_empty(), "unexpected stderr: {stderr_b}");
+    server_a.stop();
+    server_b.stop();
+}
+
+#[test]
+fn mcp_stdio_relationships_missing_origin_index_is_typed_409() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let index = tmp.path().join("index");
+    let scip_dir = tmp.path().join("scip");
+    init_relationship_git(&corpus);
+    write_file(&corpus, "demo.c", "int src(void) { return 0; }\n");
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation A"]);
+    build_index(&IndexOptions::new(&corpus, &index)).unwrap();
+    import_relationship_scip(&corpus, &scip_dir, &index, "A");
+    import_relationship_scip(&corpus, &scip_dir, &index, "B");
+    let (snapshot_expected, source_id, target_id, _local_a, _local_b) =
+        relationship_ids(&corpus, &index);
+    let db_path = index
+        .join("generations")
+        .join(&snapshot_expected)
+        .join("index.sqlite");
+    {
+        let store = xref_index::Store::open_rw(&db_path).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "DROP INDEX idx_relationships_source_origin;
+                 DROP INDEX idx_relationships_target_origin;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+    }
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port = free_port();
+    let mut server = start_server(binary, &corpus, &index, port);
+    let snapshot = stats_snapshot(port);
+    assert_eq!(snapshot, snapshot_expected);
+    let mut client = init_relationship_client(binary, port, "mcp-relationships-legacy");
+    for (direction, symbol_id, expected_index) in [
+        ("outgoing", source_id, "idx_relationships_source_origin"),
+        ("incoming", target_id, "idx_relationships_target_origin"),
+    ] {
+        let error = check_relationship_parity(
+            &mut client,
+            port,
+            json!({"snapshot_id": snapshot, "symbol_id": symbol_id, "direction": direction, "origin": "A"}),
+            &relationship_uri(&snapshot, symbol_id, direction, Some("A"), None),
+            true,
+            409,
+        );
+        assert_eq!(error["code"], "relationship_origin_index_missing");
+        assert_eq!(error["retryable"], false);
+        let message = error["error"].as_str().unwrap();
+        assert!(message.contains(expected_index), "{message}");
+        assert!(message.contains("fresh index"), "{message}");
+        assert!(message.contains("re-import SCIP"), "{message}");
+    }
+    // Unfiltered queries still work on the old snapshot (no slow fallback for origin).
+    let unfiltered = check_relationship_parity(
+        &mut client,
+        port,
+        json!({"snapshot_id": snapshot, "symbol_id": source_id, "direction": "outgoing"}),
+        &relationship_uri(&snapshot, source_id, "outgoing", None, None),
+        false,
+        200,
+    );
+    assert_eq!(unfiltered["response"]["edges"].as_array().unwrap().len(), 8);
+    assert_eq!(unfiltered["response"]["truncated"], false);
+    let (stdout_lines, stderr) = client.finish();
+    assert!(!stdout_lines.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    server.stop();
 }

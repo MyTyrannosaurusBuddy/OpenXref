@@ -3492,7 +3492,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   回退 `2024-11-05`；不支持的方法返回 JSON-RPC `-32601`，解析失败 `-32700`，
   非法 request `-32600`，未知工具/非法 params `-32602`。不实现 resources/prompts/
   远程 transport。
-- 仅暴露三个工具（`tools/list` 只返回这三个；均标注 `readOnlyHint=true`、
+- 仅暴露四个工具（`tools/list` 只返回这四个；均标注 `readOnlyHint=true`、
   `destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`）：
   - `openxref_file`：必填 `snapshot_id`/`path`，可选 `start_line`、`end_line`
     （0-based；沿用 `/api/v1/file` 默认窗口与 5000 行硬上限）。
@@ -3509,6 +3509,23 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     相等（含预算 partial 的 200 `complete=false`/`evidence_budget_reached=true`/
     `next_cursor`，不当作错误、不丢字段）。cursor 的 snapshot/symbol/origin
     所有权错误保留后端 `400 bad_request`，旧 pin 保留 `409 snapshot_mismatch`。
+  - `openxref_relationships`：必填 `snapshot_id`/`symbol_id`/`direction`
+    （`incoming`/`outgoing`），可选 `origin`、`limit`（默认 20、硬上限 100；
+    `0`/`>100` 由后端返回 typed `400 bad_request`，不 clamp）；原样转发
+    `GET /api/v1/relationships` 并只返回一页单跳存储关系证据。
+    `structuredContent.requested` 保留 `symbol_id`/`direction`/`origin`/`limit`
+    （未提供为 null），`provenance={endpoint:"/api/v1/relationships",snapshot_id}`，
+    `limits={truncated, complete=!truncated, returned_edges}`，`response` 与同 pin
+    HTTP JSON 逐字段相等（保留 `edges[]` 顺序、`relationship_id`、`origin`、
+    producer raw spelling `source_symbol`/`target_symbol`、`source_symbol_id`/
+    `target_symbol_id`、`source_file_id`/`source_file`（可空，null 原样保留）、四个
+    SCIP flags 与 `truncated`）。空结果是 `edges=[]`+`truncated=false` 的 confirmed
+    empty；`truncated=true` 不冒充全量；不推断 callers/callees/动态分派/span、
+    不做跨 origin 合并、图遍历或分页。错误保留后端 typed envelope：未知 handle
+    `404 not_found`、非法 direction/limit `400 bad_request`、错 pin `409
+    snapshot_mismatch`、旧 format-22 缺 origin 复合索引且带 `origin` 时 `409
+    relationship_origin_index_missing`（不返回空成功、不静默慢回落；不带 origin
+    的查询仍可用）。
   - 每次工具调用要求非空显式 `snapshot_id`，适配器将其原样传给对应 GET
     endpoint；缺 pin/空 pin 在调用后端前返回 typed `400 bad_request`，旧 pin
     原样返回后端 `409 snapshot_mismatch`，绝不静默换代；收到 200 响应后还校验
@@ -3516,16 +3533,19 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `snapshot_mismatch`。
   - 不提供 search/context/spans/symbols/files/tree/graph 工具，不新增或
     修改 HTTP route/求值器，不读取源码执行，不提供任意路径读取（只能通过固定
-    backend 读取已索引 snapshot 的文件窗口/点查/一页 refs）；源码内容只是数据
-    而非指令。
+    backend 读取已索引 snapshot 的文件窗口/点查/一页 refs/一页单跳关系证据）；
+    源码内容只是数据而非指令。
 - 工具结果：
   - 成功：`result` 为
     `{content:[{type:"text",text:<JSON>}], structuredContent:<对象>, isError:false}`；
     `structuredContent` 包含：
     - `snapshot_id`：请求并校验的 pinned snapshot；
     - `requested`：请求参数（file 为 `path,start_line,end_line`，xref 为
-      `path,line,character,origin`；未提供的可选参数为 null）；
-    - `provenance`：`{endpoint:"/api/v1/file"|"/api/v1/xref", snapshot_id}`；
+      `path,line,character,origin`，refs 为 `symbol_id,limit,offset,cursor,origin`，
+      relationships 为 `symbol_id,direction,origin,limit`；未提供的可选参数为
+      null）；
+    - `provenance`：`{endpoint:"/api/v1/file"|"/api/v1/xref"|"/api/v1/refs"|
+      "/api/v1/relationships", snapshot_id}`；
     - `limits`：file 为 `{truncated,complete,returned_start_line,
       returned_end_line,total_lines}`——`/api/v1/file` 响应没有显式
       `truncated/complete` 字段，适配器按服务端返回的窗口边界保守派生
@@ -3533,7 +3553,9 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
       到达文件末尾才 complete，不会把部分窗口补成完整）；xref 为
       `{truncated,complete,candidates_truncated}`，直接保留服务端
       `candidates_truncated` 并令 `truncated=candidates_truncated`、
-      `complete=!candidates_truncated`；
+      `complete=!candidates_truncated`；refs 为 `{complete,truncated,returned_references,
+      next_cursor,next_offset,evidence_complete,evidence_budget_reached,partial_reason}`；
+      relationships 为 `{truncated,complete,returned_edges}`；
     - `response`：后端 HTTP v1 响应 JSON 的逐字段原样对象（可与直接
       `GET /api/v1/file`/`/api/v1/xref` 对拍；不增删字段）。
   - 失败：仍返回 MCP tool result（`isError:true`），`structuredContent` 为对应
@@ -3549,7 +3571,12 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   `xref mcp` 子进程经 pipes 完成 stdio 会话，逐字段对比对应 v1 JSON、证明
   stdout 每行均为 JSON-RPC 响应（含错误/畸形输入时无日志污染）、覆盖 UTF-16、
   no-hit、404、缺 pin、旧 pin 在后端换 generation 后的 409 + re-pin 提示、
-  discovery 仅两工具和非 loopback backend 启动拒绝。
+  discovery 仅四个工具（file/xref/refs/relationships）和非 loopback backend
+  启动拒绝。relationships 额外覆盖真实 Git A/B + 两 origin SCIP 单跳 fixture
+  的 MCP/同 pin HTTP 逐字段对拍（incoming/outgoing、raw spelling、四个 flags、
+  source_file=null、顺序、truncated/empty、origin 过滤、limit 0/101、缺/错 pin、
+  不存在 handle、非法 direction、重复调用、未知/缺失参数本地 typed 400、旧
+  format-22 缺 origin 复合索引 typed 409 且不带 origin 仍可用）。
 
 ## 13. 未验证/限制
 
