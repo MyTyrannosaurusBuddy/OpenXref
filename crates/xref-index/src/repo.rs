@@ -4,20 +4,22 @@
 //! manifests. Projects map a subdirectory to a named repository;
 //! `<project name="X">` without `path` lives at `X`.
 //!
-//! Supported include layouts (deterministic, fail-closed):
-//! - Legacy relative layout: includes resolve relative to the including
-//!   file's directory (for example `.repo/sub/common.xml` includes
-//!   `again.xml` at `.repo/sub/again.xml`).
-//! - Standard repo root stub layout: when `.repo/manifests` exists as a real
-//!   directory inside `.repo`, it is the manifest root. A root stub
-//!   `.repo/manifest.xml` containing `<include name="default.xml"/>` therefore
-//!   resolves `.repo/manifests/default.xml`; nested includes can resolve either
-//!   relative to the including file or relative to the manifest root.
-//! - For every include the including file's directory and the manifest root
-//!   are both checked. If only one candidate exists it is used. If both exist
-//!   and canonicalize to the same file it is used once. If both exist as
-//!   different files the include is rejected as ambiguous instead of silently
-//!   preferring one. If neither exists it is a missing-include error.
+//! Include layout is decided once at entry and carried through recursion:
+//! - Standard repo root layout: when `.repo/manifests` exists as a real
+//!   directory inside `.repo`, it is the manifest root. Every include (root
+//!   stub and nested manifests) resolves **only** under that manifest root:
+//!   `.repo/manifest.xml` containing `<include name="default.xml"/>` resolves
+//!   `.repo/manifests/default.xml`, and a nested include `projects.xml` in
+//!   `.repo/manifests/layouts/main.xml` resolves `.repo/manifests/projects.xml`.
+//!   It never falls back to the including file's directory, so a file under a
+//!   subdirectory cannot shadow a manifest-root include and a missing root
+//!   include fails closed instead of loading a relative shadow file.
+//! - Legacy relative layout (no `.repo/manifests`): includes resolve relative
+//!   to the including file's directory (for example `.repo/sub/common.xml`
+//!   includes `again.xml` at `.repo/sub/again.xml`).
+//! - Layout cannot be guessed when `.repo/manifests` is not a real directory
+//!   inside `.repo` or the root manifest escapes `.repo`; those cases fail
+//!   explicitly.
 //! - Include names must be safe relative paths (no absolute path, `..`,
 //!   backslash, colon or NUL). Root manifest, `.repo/manifests` and every
 //!   include target must canonicalize inside the `.repo` directory; symlinks
@@ -34,12 +36,14 @@ use quick_xml::Reader;
 const MAX_DEPTH: usize = 16;
 const MAX_LOCAL_REVISION_BYTES: usize = 1024;
 
-/// Canonical manifest resolution roots for one checkout.
+/// Canonical manifest resolution roots for one checkout, decided once at
+/// entry and passed unchanged through include recursion.
 struct ManifestRoots {
     /// Canonical `.repo` directory; every manifest file must stay inside it.
     repo_root: PathBuf,
-    /// Canonical `.repo/manifests` when present; otherwise includes only use
-    /// the including file's directory (legacy relative layout).
+    /// Canonical `.repo/manifests` when present: standard layout where every
+    /// include resolves only under this manifest root. `None` means legacy
+    /// relative layout (includes resolve relative to the including file).
     manifest_root: Option<PathBuf>,
 }
 
@@ -144,46 +148,38 @@ fn clean_include_name(name: &str) -> Result<String> {
 
 fn resolve_include(name: &str, including_file: &Path, roots: &ManifestRoots) -> Result<PathBuf> {
     let clean = clean_include_name(name)?;
-    let including_dir = including_file.parent().unwrap_or(Path::new("."));
-    let mut candidates = vec![including_dir.join(&clean)];
-    if let Some(manifest_root) = &roots.manifest_root {
-        let from_root = manifest_root.join(&clean);
-        if from_root != candidates[0] {
-            candidates.push(from_root);
+    let candidate = match &roots.manifest_root {
+        // Standard layout: always resolve under the manifest root; never
+        // fall back to the including file's directory.
+        Some(manifest_root) => manifest_root.join(&clean),
+        // Legacy layout (no `.repo/manifests`): relative to the including file.
+        None => including_file
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(&clean),
+    };
+    match candidate.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("manifest include not found: {name}")
         }
-    }
-    let mut resolved: Vec<PathBuf> = Vec::new();
-    for candidate in candidates {
-        match candidate.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("inspect manifest include {}", candidate.display()))
-            }
-            Ok(_) => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspect manifest include {}", candidate.display()))
         }
-        let canon = candidate
-            .canonicalize()
-            .with_context(|| format!("resolve manifest include {}", candidate.display()))?;
-        anyhow::ensure!(
-            canon.starts_with(&roots.repo_root),
-            "manifest include escapes .repo manifest root: {name}"
-        );
-        anyhow::ensure!(
-            canon.is_file(),
-            "manifest include is not a regular file: {name}"
-        );
-        if !resolved.iter().any(|existing| existing == &canon) {
-            resolved.push(canon);
-        }
+        Ok(_) => {}
     }
-    match resolved.len() {
-        0 => anyhow::bail!("manifest include not found: {name}"),
-        1 => Ok(resolved.remove(0)),
-        _ => anyhow::bail!(
-            "ambiguous manifest include {name}: exists both relative to the including file and under the manifest root"
-        ),
-    }
+    let canon = candidate
+        .canonicalize()
+        .with_context(|| format!("resolve manifest include {}", candidate.display()))?;
+    anyhow::ensure!(
+        canon.starts_with(&roots.repo_root),
+        "manifest include escapes .repo manifest root: {name}"
+    );
+    anyhow::ensure!(
+        canon.is_file(),
+        "manifest include is not a regular file: {name}"
+    );
+    Ok(canon)
 }
 
 fn parse_local_manifests(
@@ -735,15 +731,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_standard_stub_manifest_root_nested_and_coexisting_legacy_include() {
+    fn parses_standard_stub_manifest_root_nested_includes_with_root_precedence() {
         let dir = tempfile::tempdir().unwrap();
         write(
             dir.path(),
             ".repo/manifest.xml",
-            r#"<manifest>
-                 <include name="default.xml"/>
-                 <include name="legacy/extra.xml"/>
-               </manifest>"#,
+            r#"<manifest><include name="default.xml"/></manifest>"#,
         );
         write(
             dir.path(),
@@ -763,33 +756,39 @@ mod tests {
                  <project name="platform/nested" path="nested"/>
                </manifest>"#,
         );
-        // Relative to the including file (sub/again.xml).
+        // Root manifest-repository files win even when a subdirectory contains
+        // same-named shadow files.
+        write(
+            dir.path(),
+            ".repo/manifests/again.xml",
+            r#"<manifest><project name="platform/root-again" path="root-again"/></manifest>"#,
+        );
         write(
             dir.path(),
             ".repo/manifests/sub/again.xml",
-            r#"<manifest><project name="platform/sub-again" path="sub-again"/></manifest>"#,
+            r#"<manifest><project name="platform/shadow-again" path="shadow-again"/></manifest>"#,
         );
-        // Relative to the manifest root (.repo/manifests/root-extra.xml).
         write(
             dir.path(),
             ".repo/manifests/root-extra.xml",
             r#"<manifest><project name="platform/root-extra" path="root-extra"/></manifest>"#,
         );
-        // Legacy relative include coexisting with the standard manifest root.
+        // Legacy relative file outside .repo/manifests must not be used.
         write(
             dir.path(),
             ".repo/legacy/extra.xml",
-            r#"<manifest><project name="platform/legacy" path="legacy-mount"/></manifest>"#,
+            r#"<manifest><project name="platform/legacy-shadow" path="legacy-shadow"/></manifest>"#,
         );
 
         let projects = load_projects(dir.path()).unwrap();
-        assert_eq!(projects.len(), 6);
+        assert_eq!(projects.len(), 5);
         assert_eq!(projects["mount-one"], "shared/project");
         assert_eq!(projects["mount-two"], "shared/project");
         assert_eq!(projects["nested"], "platform/nested");
-        assert_eq!(projects["sub-again"], "platform/sub-again");
+        assert_eq!(projects["root-again"], "platform/root-again");
         assert_eq!(projects["root-extra"], "platform/root-extra");
-        assert_eq!(projects["legacy-mount"], "platform/legacy");
+        assert!(!projects.contains_key("shadow-again"));
+        assert!(!projects.contains_key("legacy-shadow"));
         assert_eq!(
             project_entry_for(&projects, "mount-one/src/same.c"),
             Some(("mount-one", "shared/project"))
@@ -801,30 +800,105 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ambiguous_include_when_both_manifest_layouts_differ() {
+    fn standard_manifest_includes_resolve_only_from_manifest_root_root_only_both_shadow_only() {
+        // Fixture shape: .repo/manifest.xml -> .repo/manifests/layouts/main.xml
+        // -> include name="projects.xml". Standard mode must look only at
+        // .repo/manifests/projects.xml and never .repo/manifests/layouts/projects.xml.
+        let cases = [
+            ("root_only", true, false, true, true),
+            ("both", true, true, true, false),
+            ("shadow_only", false, true, false, false),
+        ];
+        for (label, root_exists, layout_exists, should_ok, expect_root) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            write(
+                dir.path(),
+                ".repo/manifest.xml",
+                r#"<manifest><include name="layouts/main.xml"/></manifest>"#,
+            );
+            write(
+                dir.path(),
+                ".repo/manifests/layouts/main.xml",
+                r#"<manifest><include name="projects.xml"/></manifest>"#,
+            );
+            if root_exists {
+                write(
+                    dir.path(),
+                    ".repo/manifests/projects.xml",
+                    r#"<manifest><project name="root/project" path="root-mount"/></manifest>"#,
+                );
+            }
+            if layout_exists {
+                write(
+                    dir.path(),
+                    ".repo/manifests/layouts/projects.xml",
+                    r#"<manifest><project name="shadow/project" path="shadow-mount"/></manifest>"#,
+                );
+            }
+            let loaded = load_workspace_projects(dir.path());
+            if should_ok {
+                let projects = loaded
+                    .unwrap_or_else(|error| panic!("{label}: {error:#}"))
+                    .projects;
+                assert_eq!(projects.len(), 1, "{label}");
+                if expect_root {
+                    assert_eq!(projects["root-mount"], "root/project", "{label}");
+                }
+                assert!(!projects.contains_key("shadow-mount"), "{label}");
+            } else {
+                let error = loaded.expect_err(label);
+                assert!(
+                    error.to_string().contains("manifest include not found"),
+                    "{label}: unexpected error: {error:#}"
+                );
+            }
+        }
+
+        // Standard mode also refuses to fall back to legacy-relative files
+        // under `.repo/` when the manifest-root include is missing.
         let dir = tempfile::tempdir().unwrap();
         write(
             dir.path(),
             ".repo/manifest.xml",
-            r#"<manifest><include name="conflict.xml"/></manifest>"#,
+            r#"<manifest><include name="legacy/extra.xml"/></manifest>"#,
         );
         write(
             dir.path(),
-            ".repo/conflict.xml",
+            ".repo/legacy/extra.xml",
             r#"<manifest><project name="legacy/project" path="legacy-mount"/></manifest>"#,
         );
         write(
             dir.path(),
-            ".repo/manifests/conflict.xml",
+            ".repo/manifests/default.xml",
             r#"<manifest><project name="standard/project" path="standard-mount"/></manifest>"#,
         );
-        let error =
-            load_workspace_projects(dir.path()).expect_err("ambiguous include must fail closed");
+        let error = load_workspace_projects(dir.path())
+            .expect_err("legacy relative shadow must not be used in standard mode");
         assert!(
-            error.to_string().contains("ambiguous manifest include"),
+            error.to_string().contains("manifest include not found"),
             "unexpected error: {error:#}"
         );
-        assert!(load_projects(dir.path()).is_err());
+
+        // Legacy relative layout (no .repo/manifests) remains supported.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".repo/manifest.xml",
+            r#"<manifest><include name="sub/common.xml"/></manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/sub/common.xml",
+            r#"<manifest><include name="again.xml"/></manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/sub/again.xml",
+            r#"<manifest><project name="legacy/project" path="legacy-mount"/></manifest>"#,
+        );
+        let projects = load_projects(dir.path()).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects["legacy-mount"], "legacy/project");
     }
 
     #[test]
@@ -994,7 +1068,8 @@ mod tests {
         .unwrap();
         assert!(load_projects(dir.path()).is_err());
 
-        // Same canonical target via two layouts is not ambiguous: use it once.
+        // Standard mode uses only the manifest-root file; a relative-path
+        // symlink outside `.repo/manifests` is ignored rather than shadowing it.
         let dir = tempfile::tempdir().unwrap();
         write(
             dir.path(),

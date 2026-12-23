@@ -195,9 +195,10 @@ provenance**：
 local_manifests/*.xml` 中单一受支持形式 `<extend-project name="..." revision="..."/>`
 对单个已存在且名称唯一项目声明的 revision override（独立记录于
 `revision_override`，不冒充实际 commit；主 manifest 声明仍不入身份/不泄漏）。
-标准 repo root manifest stub 与 include 根解析（#126：标准
-`.repo/manifests/` 布局、旧相对 include 布局、多级 include、显式歧义/
-symlink 逃逸拒绝）已支持；AOSP 全量多仓、完整 repo manifest 方言（groups/
+标准 repo root manifest stub 与 include 根解析（#126：入口一次判定标准
+`.repo/manifests/` 布局或旧相对 include 布局；标准模式下所有 include 只从
+manifest root 解析不回退子文件目录，旧相对布局仅在无 `.repo/manifests` 时
+保留；多级 include、symlink 逃逸拒绝）已支持；AOSP 全量多仓、完整 repo manifest 方言（groups/
 remote/default revision/`remove-project` 等）、`remove-project`/`<project>`/
 `include` local override、manifest 子集选择、远端同步、repo filter、嵌套
 worktree 和历史导航仍不在本切片。

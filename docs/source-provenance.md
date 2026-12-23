@@ -99,27 +99,32 @@
 `crates/xref-index/src/repo.rs` 支持以下确定性的 manifest 布局（仅合成 fixture
 测试；不读取真实源码/坐标）：
 
-- **旧相对 include 布局**：`.repo/manifest.xml` 及 include 以 including file 的
-  父目录为基准（如 `.repo/sub/common.xml` 的 `again.xml` 解析为
-  `.repo/sub/again.xml`）。
-- **标准 repo stub 布局**：当 `.repo/manifests` 是 `.repo` 内真实目录时，它是
-  manifest root。顶层 `.repo/manifest.xml` 可为
-  `<manifest><include name="default.xml"/></manifest>` stub，解析到
-  `.repo/manifests/default.xml`；多级嵌套 include 既可相对 including file 父
-  目录，也可相对 manifest root 解析（如 `.repo/manifests/sub/nested.xml` 的
-  `root-extra.xml` 解析到 `.repo/manifests/root-extra.xml`）。根 manifest 为
-  `.repo/manifests` 内文件的 symlink 且 canonical 仍在 `.repo` 内时同样支持。
-- **每 include 的明确规则**：同时计算候选 A（including file 父目录）与候选 B
-  （manifest root，若存在）；只有 A/B 之一存在时使用它；两者 canonical 为同一
-  文件时使用一次；两者都存在且为不同文件时显式报错 `ambiguous manifest
-  include`（不按先后隐式取一个）；都不存在时报 `manifest include not found`。
-  该歧义 fail-closed 是对旧行为（两候选路径同时存在时无显式规则）的有意收紧；
-  已核对旧相对 include、#58 local override、普通 manifest 及既有验收 fixture
-  均不存在这种冲突布局。
+- **布局入口一次判定并随递归传递**：当 `.repo/manifests` 是 `.repo` 内真实
+  目录（canonical 位于 `.repo` 内）时进入**标准 repo manifest 根模式**；否则进入
+  **旧相对 include 模式**（无 `.repo/manifests`）。`.repo/manifests` 非目录、
+  损坏或 symlink 引出 `.repo`、根 manifest canonical 越出 `.repo` 时显式失败，
+  不猜测布局。
+- **标准模式（`.repo/manifests` 存在）**：所有权重 include（顶层 stub 与递归
+  嵌套）**只从 manifest root 解析**，不回退到 including file 父目录。
+  `.repo/manifest.xml` 的 `<include name="default.xml"/>` 解析到
+  `.repo/manifests/default.xml`；`.repo/manifests/layouts/main.xml` 中
+  `<include name="projects.xml"/>` 只解析 `.repo/manifests/projects.xml`：
+  - 仅根文件存在 → 正常加载；
+  - 根文件与 `layouts/projects.xml` 同时存在 → 仍只使用根文件（子目录同名
+    文件不得 shadow 根文件）；
+  - 只有 `layouts/projects.xml` 存在 → 报 `manifest include not found`，绝不
+    静默加载子目录文件；
+  - `.repo/legacy/...` 等旧相对位置文件在标准模式下不会被回退查找。
+  根 manifest 为 `.repo/manifests` 内文件的 symlink 且 canonical 仍在 `.repo`
+  内时同样支持。
+- **旧相对 include 模式（无 `.repo/manifests`）**：`.repo/manifest.xml` 及
+  include 以 including file 的父目录为基准（如 `.repo/sub/common.xml` 的
+  `again.xml` 解析为 `.repo/sub/again.xml`）；旧 fixture 行为保持不变。
 - **安全边界**：include name 必须是安全相对路径（拒绝空路径、绝对路径、`..`、
   反斜杠、冒号、NUL）；根 manifest、`.repo/manifests` 目录与每个 include 目标
   canonical 后必须位于 `.repo` 真实根内，symlink 引出 `.repo` 一律报错；保留
-  `MAX_DEPTH=16`、`visited` 循环检测与缺失 include 报错，不静默加载错误文件。
+  `MAX_DEPTH=16`、`visited`（canonical 路径 key）循环检测与缺失 include 报错，
+  不静默加载错误文件。
 - **身份不变**：项目仍按 mount 映射与排序；同名 project 按 mount 区分不合并；
   `source_revision` 仍只以各 mount 实际 HEAD/dirty/unknown 与捕获文件 blob
   对拍为准，不用 manifest 声明 revision 冒充 commit；旧 generation 不可变。
