@@ -49,12 +49,13 @@ use xref_index::history::{
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, BasenamePrefixQueryError,
     QueryError, SearchDeadlineExceeded, Searcher, SearcherPool, SymbolLocationQueryError,
-    SymbolLocationResolution, SymbolPrefixQueryError, SymbolSubstringOutcome,
-    SymbolSubstringQueryError, TreeEntry, TreePageCursor, DEFAULT_AST_PLANNER_BUDGET,
-    DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT, DEFAULT_SYMBOL_PREFIX_LIMIT,
-    DEFAULT_SYMBOL_SUBSTRING_LIMIT, MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT,
-    MAX_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_SUBSTRING_BYTES, MAX_SYMBOL_SUBSTRING_LIMIT,
-    MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
+    SymbolLocationResolution, SymbolPrefixQueryError, SymbolQualifiedOutcome,
+    SymbolQualifiedQueryError, SymbolSubstringOutcome, SymbolSubstringQueryError, TreeEntry,
+    TreePageCursor, DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
+    DEFAULT_SYMBOL_PREFIX_LIMIT, DEFAULT_SYMBOL_QUALIFIED_LIMIT, DEFAULT_SYMBOL_SUBSTRING_LIMIT,
+    MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_QUALIFIED_BYTES,
+    MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS, MAX_SYMBOL_SUBSTRING_BYTES,
+    MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
 };
 use xref_index::store::{
     FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
@@ -94,6 +95,10 @@ const MAX_TREE_DEPTH: usize = 3;
 /// substring Top-K (#109). Registered always; disabled by default with typed
 /// `symbol_name_substring_unavailable` and `features.symbol_name_substring_top_k=false`.
 pub const SYMBOL_NAME_SUBSTRING_ENDPOINT: &str = "/api/v1/symbols/name-substring";
+/// Independent loopback-opt-in HTTP route for #118 qualified symbol exact
+/// Top-K (#119). Registered always; disabled by default with typed
+/// `symbol_name_qualified_unavailable` and `features.symbol_name_qualified_top_k=false`.
+pub const SYMBOL_NAME_QUALIFIED_ENDPOINT: &str = "/api/v1/symbols/name-qualified";
 /// Cooperative full-text search execution deadline (from worker start, not
 /// admission queue wait). Queue waiting remains governed by queue_timeout.
 const DEFAULT_SEARCH_EXECUTION_DEADLINE_MS: u64 = 5_000;
@@ -462,6 +467,10 @@ pub struct AppState {
     /// `GET /api/v1/symbols/name-substring`. `false` keeps the route disabled
     /// with typed `symbol_name_substring_unavailable`.
     symbol_name_substring: bool,
+    /// Explicit operator opt-in for the loopback-only #118 qualified route
+    /// `GET /api/v1/symbols/name-qualified`. `false` keeps the route disabled
+    /// with typed `symbol_name_qualified_unavailable`.
+    symbol_name_qualified: bool,
     readiness_cache: Mutex<Option<ReadinessCache>>,
 }
 
@@ -495,6 +504,7 @@ impl AppState {
             None,
             None,
             false,
+            false,
         )
     }
 
@@ -518,6 +528,7 @@ impl AppState {
             None,
             None,
             false,
+            false,
         )
     }
 
@@ -535,6 +546,7 @@ impl AppState {
         file_history_pages: Option<Arc<file_history_pages::FileHistoryPageStore>>,
         directory_history_pages: Option<Arc<directory_history_pages::DirectoryHistoryPageStore>>,
         symbol_name_substring: bool,
+        symbol_name_qualified: bool,
     ) -> Arc<Self> {
         let queue_timeout = queue_timeout.unwrap_or_else(|| {
             let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
@@ -562,6 +574,7 @@ impl AppState {
             file_history_pages,
             directory_history_pages,
             symbol_name_substring,
+            symbol_name_qualified,
             readiness_cache: Mutex::new(None),
         })
     }
@@ -854,6 +867,12 @@ pub struct ServerOptions {
     /// requires a loopback bind address and refuses non-loopback startup
     /// before opening any index pool/router.
     pub symbol_name_substring: bool,
+    /// Explicit operator opt-in for the loopback-only #118 route
+    /// `GET /api/v1/symbols/name-qualified`. `false` keeps the route disabled
+    /// with typed `symbol_name_qualified_unavailable`; when enabled, `serve()`
+    /// requires a loopback bind address and refuses non-loopback startup
+    /// before opening any index pool/router.
+    pub symbol_name_qualified: bool,
     /// Exact origins allowed for cross-origin requests. Empty = CORS off.
     pub cors_origins: Vec<String>,
 }
@@ -921,6 +940,7 @@ pub fn router_with_workers_and_file_diff_pair(
         None,
         None,
         false,
+        false,
     )
 }
 
@@ -949,6 +969,7 @@ pub fn router_with_workers_and_file_history_pages(
         None,
         file_history_pages,
         None,
+        false,
         false,
     )
 }
@@ -980,6 +1001,7 @@ pub fn router_with_workers_and_directory_history_pages(
         None,
         directory_history_pages,
         false,
+        false,
     )
 }
 
@@ -1008,6 +1030,7 @@ pub fn router_with_workers_and_paged_histories(
         None,
         file_history_pages,
         directory_history_pages,
+        false,
         false,
     )
 }
@@ -1039,6 +1062,38 @@ pub fn router_with_workers_and_symbol_name_substring(
         None,
         None,
         symbol_name_substring,
+        false,
+    )
+}
+
+/// Build the axum app with explicit opt-in for the loopback-only #118 qualified
+/// symbol exact route (`GET /api/v1/symbols/name-qualified`). This is the
+/// programmatic-equivalent explicit opt-in to `--symbol-name-qualified`;
+/// `false` keeps the route disabled with typed
+/// `symbol_name_qualified_unavailable`. Callers embedding the router on a
+/// network listener are responsible for applying the same loopback-only
+/// access boundary as `serve()`.
+pub fn router_with_workers_and_symbol_name_qualified(
+    pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    history_repo_root: Option<PathBuf>,
+    symbol_name_qualified: bool,
+) -> Router {
+    router_with_workers_settings(
+        pool,
+        static_dir,
+        workers,
+        cors_origins,
+        history_repo_root,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        symbol_name_qualified,
     )
 }
 
@@ -1064,6 +1119,7 @@ pub fn router_with_workers_and_limits(
         None,
         None,
         false,
+        false,
     )
 }
 
@@ -1087,6 +1143,7 @@ pub fn router_with_workers_and_ast_budget(
         None,
         None,
         None,
+        false,
         false,
     )
 }
@@ -1134,6 +1191,7 @@ fn router_with_workers_settings(
     file_history_pages: Option<FileHistoryPagesOptions>,
     directory_history_pages: Option<DirectoryHistoryPagesOptions>,
     symbol_name_substring: bool,
+    symbol_name_qualified: bool,
 ) -> Router {
     let workers = effective_workers(workers, pool.workers());
     let file_diff_pair = old_diff_pool.map(|old| file_diff_pair_from_pools(&pool, old));
@@ -1165,6 +1223,7 @@ fn router_with_workers_settings(
         file_history_pages,
         directory_history_pages,
         symbol_name_substring,
+        symbol_name_qualified,
     );
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
@@ -1205,6 +1264,10 @@ fn router_with_workers_settings(
         .route(
             SYMBOL_NAME_SUBSTRING_ENDPOINT,
             get(v1_symbols_name_substring).head(v1_symbols_name_substring_head_not_allowed),
+        )
+        .route(
+            SYMBOL_NAME_QUALIFIED_ENDPOINT,
+            get(v1_symbols_name_qualified).head(v1_symbols_name_qualified_head_not_allowed),
         )
         .route("/api/v1/files", get(v1_files))
         .route("/api/v1/files/prefix", get(v1_files_prefix))
@@ -1261,6 +1324,11 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
     if opts.symbol_name_substring && !addr.ip().is_loopback() {
         anyhow::bail!(
             "--symbol-name-substring enables the loopback-only symbol name substring endpoint and requires a loopback --bind address; got {addr}"
+        );
+    }
+    if opts.symbol_name_qualified && !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "--symbol-name-qualified enables the loopback-only qualified symbol endpoint and requires a loopback --bind address; got {addr}"
         );
     }
     if opts.file_history_pages && !addr.ip().is_loopback() {
@@ -1332,6 +1400,7 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
         opts.directory_history_pages
             .then(DirectoryHistoryPagesOptions::default),
         opts.symbol_name_substring,
+        opts.symbol_name_qualified,
     );
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
@@ -5673,6 +5742,197 @@ fn v1_symbols_name_substring_in(
     })))
 }
 
+/// `HEAD /api/v1/symbols/name-qualified` is explicitly rejected with `405`
+/// and `Allow: GET`, with zero query extraction or database work.
+async fn v1_symbols_name_qualified_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+#[derive(Deserialize)]
+struct V1SymbolsNameQualified {
+    snapshot_id: Option<String>,
+    container: Option<String>,
+    name: Option<String>,
+    limit: Option<String>,
+}
+
+/// Strict query whitelist and encoding check for
+/// `GET /api/v1/symbols/name-qualified`: only `snapshot_id`, `container`,
+/// `name` and `limit` are accepted; keys and values must each decode once as
+/// valid UTF-8 with valid percent escapes. Validation never writes the decoded
+/// value back, so the generic extractor's single form decoding remains
+/// untouched and there is no second decode. Unknown, duplicate and malformed
+/// parameters are typed 400.
+fn validate_symbols_name_qualified_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "snapshot_id" | "container" | "name" | "limit") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/symbols/name-qualified; only snapshot_id, container, name and limit are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/symbols/name-qualified"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict decimal `limit` for the qualified symbol endpoint: default 20,
+/// accepted range 1..=100, never clamped. Empty, signed (`+1`), fractional,
+/// non-digit and out-of-range values are typed 400.
+fn parse_symbol_name_qualified_limit(raw: Option<&str>) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_SYMBOL_QUALIFIED_LIMIT);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_SYMBOL_QUALIFIED_LIMIT}"
+        )));
+    }
+    let limit: usize = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_SYMBOL_QUALIFIED_LIMIT}"
+        ))
+    })?;
+    if !(1..=MAX_SYMBOL_QUALIFIED_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit {limit} must be between 1 and {MAX_SYMBOL_QUALIFIED_LIMIT}; values are not clamped"
+        )));
+    }
+    Ok(limit)
+}
+
+/// Split #118 typed library errors for HTTP: invalid limit/container/name stay
+/// typed 400, snapshot pin mismatch is typed 409, and storage/internal failures
+/// are a generic 500 that never echoes SQL, paths or other internal error text.
+fn symbol_name_qualified_api_error(error: SymbolQualifiedQueryError) -> ApiError {
+    match error {
+        SymbolQualifiedQueryError::InvalidLimit { .. }
+        | SymbolQualifiedQueryError::InvalidContainer { .. }
+        | SymbolQualifiedQueryError::InvalidSymbolName { .. } => {
+            ApiError::bad_request(error.to_string())
+        }
+        SymbolQualifiedQueryError::SnapshotMismatch { .. } => ApiError::conflict(error.to_string()),
+        SymbolQualifiedQueryError::Storage { .. } => {
+            ApiError::internal("symbol name qualified query failed".to_string())
+        }
+    }
+}
+
+/// Map the four explicit #118 terminal states verbatim to stable wire
+/// strings. `BudgetExhausted` and `MissingQualificationMetadata` are never
+/// flattened to 404/zero-results or `complete`.
+fn symbol_name_qualified_outcome_str(outcome: SymbolQualifiedOutcome) -> &'static str {
+    match outcome {
+        SymbolQualifiedOutcome::Complete => "complete",
+        SymbolQualifiedOutcome::Truncated => "truncated",
+        SymbolQualifiedOutcome::BudgetExhausted => "budget_exhausted",
+        SymbolQualifiedOutcome::MissingQualificationMetadata => "missing_qualification_metadata",
+    }
+}
+
+async fn v1_symbols_name_qualified(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1SymbolsNameQualified>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_symbols_name_qualified_query_parameters(raw.as_deref())?;
+    if !st.symbol_name_qualified {
+        return Err(ApiError::symbol_name_qualified_unavailable(
+            "GET /api/v1/symbols/name-qualified is not enabled on this server; start xref serve with --symbol-name-qualified on a loopback bind address to enable the loopback-only bounded qualified symbol exact endpoint"
+                .to_string(),
+        ));
+    }
+    run(&st, move |s| v1_symbols_name_qualified_in(s, p)).await
+}
+
+/// Read-only qualified symbol exact Top-K endpoint over the already-loaded
+/// immutable snapshot (#119). The adapter only calls the pinned #118 library
+/// query `Searcher::symbol_name_qualified_top_k` once with the independent
+/// literal `container` and `name` inputs; it does not trim, case-fold,
+/// normalize, split or synthesize a qualified name, and does not sort, filter,
+/// scan, locate or augment results. The explicit library outcome and work
+/// counters are surfaced verbatim; no total/cursor/location is exposed.
+fn v1_symbols_name_qualified_in(
+    searcher: &Searcher,
+    p: V1SymbolsNameQualified,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/symbols/name-qualified and must be non-empty"
+                .to_string(),
+        ));
+    }
+    // Pin validation happens before any limit/container/name handling or
+    // library scan. A wrong pin is typed 409 and never falls back to CURRENT
+    // or reads the worktree.
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let limit = parse_symbol_name_qualified_limit(p.limit.as_deref())?;
+    let container = p.container.as_deref().unwrap_or("");
+    let name = p.name.as_deref().unwrap_or("");
+    let page = searcher
+        .symbol_name_qualified_top_k(snapshot_id, container, name, Some(limit))
+        .map_err(symbol_name_qualified_api_error)?;
+    let entries: Vec<Value> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "symbol_id": entry.symbol_id,
+                "name": &entry.name,
+                "scheme": &entry.scheme,
+                "kind": &entry.kind,
+                "lang": &entry.lang,
+                "container": &entry.container,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": &page.snapshot_id,
+        "container": &page.container,
+        "name": &page.name,
+        "limit": page.limit,
+        "entries": entries,
+        "outcome": symbol_name_qualified_outcome_str(page.outcome),
+        "work": {
+            "algorithm": page.work.algorithm,
+            "scan_budget": page.work.scan_budget,
+            "scanned_rows": page.work.scanned_rows,
+            "matches_seen": page.work.matches_seen,
+            "unqualified_container_rows": page.work.unqualified_container_rows,
+            "entries_returned": page.work.entries_returned,
+            "cursor_probes": page.work.cursor_probes,
+            "sqlite_vm_steps": page.work.sqlite_vm_steps,
+        },
+    })))
+}
+
 /// `HEAD /api/v1/symbols/location` is explicitly rejected with `405` and
 /// `Allow: GET`, with zero query extraction, location lookup or side effects.
 async fn v1_symbols_location_head_not_allowed() -> Response {
@@ -6351,6 +6611,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             SYMBOL_NAME_SUBSTRING_ENDPOINT,
+            SYMBOL_NAME_QUALIFIED_ENDPOINT,
             "/api/v1/files",
             "/api/v1/files/prefix",
             "/api/v1/files/basename",
@@ -6407,6 +6668,10 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "symbol_name_substring_limit_max": MAX_SYMBOL_SUBSTRING_LIMIT,
             "symbol_name_substring_max_bytes": MAX_SYMBOL_SUBSTRING_BYTES,
             "symbol_name_substring_scan_rows": MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
+            "symbol_name_qualified_limit_default": DEFAULT_SYMBOL_QUALIFIED_LIMIT,
+            "symbol_name_qualified_limit_max": MAX_SYMBOL_QUALIFIED_LIMIT,
+            "symbol_name_qualified_max_bytes": MAX_SYMBOL_QUALIFIED_BYTES,
+            "symbol_name_qualified_scan_rows": MAX_SYMBOL_QUALIFIED_SCAN_ROWS,
             "files_limit_max": 500,
             "basename_limit_default": DEFAULT_BASENAME_LIMIT,
             "basename_limit_max": MAX_BASENAME_LIMIT,
@@ -6429,6 +6694,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "symbol_name_prefix_top_k": true,
             "symbol_location_by_id": true,
             "symbol_name_substring_top_k": st.symbol_name_substring,
+            "symbol_name_qualified_top_k": st.symbol_name_qualified,
             "file_path_search": true,
             "file_path_prefix_cursor": true,
             "file_basename_top_k": true,
@@ -6456,6 +6722,15 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "scan_row_budget": MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
             "covers_large_index_full_scan": false,
             "limitation": "Bounded single-cursor literal substring scan of at most 4096 symbol rows per query; outcome budget_exhausted is partial and does not prove a symbol is absent, and this is not a full-index substring search for large indexes.",
+        },
+        "symbol_name_qualified": {
+            "enabled": st.symbol_name_qualified,
+            "loopback_only": true,
+            "scan_row_budget": MAX_SYMBOL_QUALIFIED_SCAN_ROWS,
+            "covers_large_index_full_scan": false,
+            "outcome_after_budget_exhausted": "unknown",
+            "missing_qualification_metadata_is_not_no_match": true,
+            "limitation": "Bounded exact stored container+name scan of at most 4096 same-name symbol rows per query over idx_symbols_name; matches after 4096 rows are unknown and outcome budget_exhausted is partial (never complete/no-match); outcome missing_qualification_metadata is not a no-match and no name-only fallback is performed; existing indexes have no (name, container) composite index, so this is not a full-index or composite-index qualified search.",
         },
         "languages": xref_index::language_capabilities(),
     });
@@ -7133,6 +7408,13 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             code: "symbol_name_substring_unavailable",
+            message,
+        }
+    }
+    fn symbol_name_qualified_unavailable(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "symbol_name_qualified_unavailable",
             message,
         }
     }
@@ -8874,6 +9156,7 @@ mod tests {
             None,
             None,
             false,
+            false,
         )
     }
 
@@ -9414,6 +9697,76 @@ mod tests {
         assert_eq!(
             symbol_name_substring_outcome_str(SymbolSubstringOutcome::BudgetExhausted),
             "budget_exhausted"
+        );
+    }
+
+    #[tokio::test]
+    async fn symbol_name_qualified_error_mapping_splits_400_409_and_sanitized_500() {
+        let invalid_limit =
+            symbol_name_qualified_api_error(SymbolQualifiedQueryError::InvalidLimit {
+                limit: 0,
+                max: 100,
+            });
+        assert_eq!(invalid_limit.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_limit.code, "bad_request");
+        let invalid_container =
+            symbol_name_qualified_api_error(SymbolQualifiedQueryError::InvalidContainer {
+                message: "empty".to_string(),
+            });
+        assert_eq!(invalid_container.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_container.code, "bad_request");
+        let invalid_name =
+            symbol_name_qualified_api_error(SymbolQualifiedQueryError::InvalidSymbolName {
+                message: "empty".to_string(),
+            });
+        assert_eq!(invalid_name.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_name.code, "bad_request");
+        let mismatch =
+            symbol_name_qualified_api_error(SymbolQualifiedQueryError::SnapshotMismatch {
+                requested: "pin-A".to_string(),
+                loaded: "pin-B".to_string(),
+            });
+        assert_eq!(mismatch.status, StatusCode::CONFLICT);
+        assert_eq!(mismatch.code, "snapshot_mismatch");
+        let storage = symbol_name_qualified_api_error(SymbolQualifiedQueryError::Storage {
+            message: "SELECT name FROM symbols failed near /private/index.sqlite secret-token"
+                .to_string(),
+        });
+        assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(storage.code, "internal");
+        assert!(!storage.message.contains("SELECT"));
+        assert!(!storage.message.contains("private"));
+        assert!(!storage.message.contains("secret-token"));
+        let response = storage.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "internal");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("entries").is_none());
+        assert!(body.get("outcome").is_none());
+        assert!(body.get("work").is_none());
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("SELECT"), "{body}");
+        assert!(!error.contains("private"), "{body}");
+        assert!(!error.contains("secret-token"), "{body}");
+        assert_eq!(
+            symbol_name_qualified_outcome_str(SymbolQualifiedOutcome::Complete),
+            "complete"
+        );
+        assert_eq!(
+            symbol_name_qualified_outcome_str(SymbolQualifiedOutcome::Truncated),
+            "truncated"
+        );
+        assert_eq!(
+            symbol_name_qualified_outcome_str(SymbolQualifiedOutcome::BudgetExhausted),
+            "budget_exhausted"
+        );
+        assert_eq!(
+            symbol_name_qualified_outcome_str(SymbolQualifiedOutcome::MissingQualificationMetadata),
+            "missing_qualification_metadata"
         );
     }
 

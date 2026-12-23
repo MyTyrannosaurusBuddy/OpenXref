@@ -181,6 +181,10 @@ enum Cmd {
         /// route GET /api/v1/symbols/name-substring; requires a loopback --bind address.
         #[arg(long = "symbol-name-substring")]
         symbol_name_substring: bool,
+        /// Explicitly enable the loopback-only bounded qualified symbol exact
+        /// route GET /api/v1/symbols/name-qualified; requires a loopback --bind address.
+        #[arg(long = "symbol-name-qualified")]
+        symbol_name_qualified: bool,
         /// Directory with the built web UI (index.html).
         #[arg(long)]
         static_dir: Option<PathBuf>,
@@ -605,6 +609,7 @@ fn main() -> Result<()> {
             file_history_pages,
             directory_history_pages,
             symbol_name_substring,
+            symbol_name_qualified,
             static_dir,
             cors_origin,
         } => {
@@ -627,6 +632,7 @@ fn main() -> Result<()> {
                 file_history_pages,
                 directory_history_pages,
                 symbol_name_substring,
+                symbol_name_qualified,
                 cors_origins: cors_origin,
             })?;
         }

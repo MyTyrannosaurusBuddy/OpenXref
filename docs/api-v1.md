@@ -277,6 +277,22 @@ basename 前缀查询 #90 的 `/api/v1/files/basename-prefix` 也列入 `endpoin
 `covers_large_index_full_scan=false` 与 `limitation` 说明（4096 行有界单游标
 扫描不是大库全量字面搜索，`budget_exhausted` 为部分结果，不能当成“查无此
 符号”）。既有字段保持不变。详见 §8.8。
+固定快照全限定符号精确查询 #119 的 `/api/v1/symbols/name-qualified` 也列入
+`endpoints`；`features.symbol_name_qualified_top_k` 如实反映本进程是否经
+`--symbol-name-qualified` 显式 opt-in（默认 `false`，路由返回
+`409 symbol_name_qualified_unavailable`）；`limits` 增加
+`symbol_name_qualified_limit_default=20`、
+`symbol_name_qualified_limit_max=100`、
+`symbol_name_qualified_max_bytes=4096`、
+`symbol_name_qualified_scan_rows=4096`（同名等值扫描上限，不随 K 或无关
+符号数扩大）；顶层 `symbol_name_qualified` 对象给出 `enabled`、
+`loopback_only=true`、`scan_row_budget=4096`、
+`covers_large_index_full_scan=false`、
+`outcome_after_budget_exhausted="unknown"`、
+`missing_qualification_metadata_is_not_no_match=true` 与 `limitation` 说明
+（4096 行之后未知，`budget_exhausted` 为部分结果，`missing_qualification_metadata`
+不是无匹配；现有索引只有 `idx_symbols_name(name)`、没有 `(name, container)`
+复合索引，不是全库/复合索引限定名搜索）。既有字段保持不变。详见 §8.10。
 固定快照单目录历史 #93 的 `/api/v1/directory/history` 也列入 `endpoints`，
 独立 `features.directory_history=true`，`limits` 增加
 `directory_history_commit_scan_default=256`、
@@ -3532,3 +3548,147 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
 - 全文搜索的分页范围是有限枚举：`limit<=200`、`offset<=10000`，每个
   pattern 每文件最多 500 条；`complete=false && next_offset=null` 时必须显示
   硬上限，不得伪装成“已全部枚举”。symbols/files/refs 的 `complete` 同理。
+
+## 8.10 `GET /api/v1/symbols/name-qualified`（#119 固定快照全限定符号精确 Top-K，显式 opt-in）
+
+独立只读路由 `GET /api/v1/symbols/name-qualified`（与旧 `/api/v1/symbols`、
+#103 `/api/v1/symbols/name-prefix`、#105 `/api/v1/symbols/location`、#109
+`/api/v1/symbols/name-substring` 均无冲突），薄转发到已验收的 #118
+`Searcher::symbol_name_qualified_top_k(snapshot_id, container, name, Some(limit))`
+**一次**；不额外扫描、排序、过滤、定位或补结果，也不读取/切换 CURRENT 或
+工作树。不改库预算、schema/`INDEX_FORMAT`、默认搜索、Web/CLI 查询消费者、
+自动建议或跳转；不做前缀/模糊/跨项目。
+
+**显式启用与 loopback 边界**：
+
+- 默认关闭：未启用时路由仍注册，但 `GET` 返回 typed
+  `409 symbol_name_qualified_unavailable`（`retryable=false`，错误码已加入
+  `docs/api/schemas/error.schema.json`），无 `entries`/`outcome`/`work`。
+- `xref serve --symbol-name-qualified` 显式启用；启用时 `serve()` 在打开任何
+  index pool/router **之前**校验 `--bind` 必须是 loopback，否则启动立即失败
+  （stderr 含 `loopback`），即使索引路径不存在也先报 loopback 错误。程序化
+  嵌入可用
+  `xref_server::router_with_workers_and_symbol_name_qualified(..., true)`；旧
+  router 构造函数保持默认关闭。
+
+**请求**：严格只接受 `snapshot_id`、`container`、`name`、可选 `limit` 四个参数。
+
+- **严格四参数白名单与一次编码**：key 与 value 各 percent-decode 一次 + 有效
+  UTF-8 校验，只判定不写回，不二次解码；未知参数（含 `prefix`/`substring`/
+  `offset`/`cursor`/`role`/`path` 及编码 key）、重复 decoded key（含编码变体）、
+  畸形 `%`、非法/截断 UTF-8 一律 typed `400 bad_request`。
+- **两个独立字面入参**：`container` 与 `name` 分别经一次 form/URL 解码后原样
+  传入 #118；**HTTP 层不做 trim、不折叠大小写、不做 Unicode 归一化
+  （NFC/NFD 不同字节保持不同）、不按 `::`/`.` 拆分、不猜分类、不合成限定名**。
+  空格字面；`+` 按 form 解码为空格，字面 `+` 用 `%2B`，字面 `%` 用 `%25`；
+  `%`、`_`、`*` 普通字符。`container` 缺失/空串/含 NUL/超过 4096 UTF-8 字节
+  为 `400 bad_request`（绝不回退全仓/仅按 name 查询）；`name` 缺失/空串/NUL/
+  超过 4096 字节同为 `400 bad_request`；4096 字节边界合法。
+- **`limit`**：严格十进制整数，默认 20，范围 `1..=100`，不 clamp；`0`、`101`、
+  空、非数字、`+1`/`%2B1`、小数、负数、重复参数均 `400 bad_request`。
+- **pin 优先**：`snapshot_id` 必填且非空（缺失/空为 `400 bad_request`）；与
+  当前已加载快照不一致（含旧/其他代 pin）为 typed `409 snapshot_mismatch`，
+  由 `check_snapshot` 在 `limit`/`container`/`name` 校验与库查询之前判定；
+  错 pin 同时带非法输入仍为 409；绝不切 CURRENT、读工作树或回落。
+- **错误映射**：库 `InvalidLimit`/`InvalidContainer`/`InvalidSymbolName` →
+  `400 bad_request`；`SnapshotMismatch` → `409 snapshot_mismatch`；`Storage`
+  等内部错误 → 通用 `500 internal`（`retryable=false`，不泄露 SQL、路径或
+  库错误原文）。
+- **HEAD**：显式 `HEAD` handler 返回 `405 Method Not Allowed` +
+  `Allow: GET`、空 body，不提取 query、不执行数据库查询、零副作用；随后 GET
+  结果不变（禁用状态下同样 405 而非穿透 GET）。
+
+**返回（200）**：精确 7 个顶层字段：`snapshot_id`、`container`（回显字面值）、
+`name`（回显字面值）、`limit`、`entries[]`、明确四态 `outcome` 与 `work`：
+
+- `entries[]` 每项只含 #118 身份字段
+  `symbol_id,name,scheme,kind,lang,container`（`container` 为精确非空已存值，
+  等于请求 `container`），按 `symbol_id ASC` 排序；同名/同容器不同身份不合并；
+  不 join/返回/伪造位置，不按可导航性过滤。
+- `outcome` 原样透出 #118 四态，绝不压平：
+  - `"complete"`：同名有序游标读尽且无更多匹配；
+  - `"truncated"`：观察到第 K+1 个精确匹配，`entries` 为前 K 个，可证还有更多；
+  - `"budget_exhausted"`：同名 4096 行扫描预算先到，`entries` 为预算内已见
+    匹配（可为空）；**4096 之后是否还有匹配未知**，即使 `entries: []` 也
+    不是“查无此符号”，绝不映射成 404 或 `complete`；
+  - `"missing_qualification_metadata"`：游标读尽无精确匹配，但同名组出现
+    `container IS NULL`/空串的缺限定元数据行（或未支持/未填充 container 的
+    语种/来源行）；`entries: []` 但不是完整无匹配，绝不静默当无结果或回退
+    仅按 name 查询。若同时存在精确匹配，仍返回匹配并在
+    `work.unqualified_container_rows` 报告跳过行数。
+- `work` 逐项透出 #118 计数（不重新计数）：
+  `algorithm`, `scan_budget`, `scanned_rows`, `matches_seen`,
+  `unqualified_container_rows`, `entries_returned`, `cursor_probes`,
+  `sqlite_vm_steps`。
+- 不返回 `total`/`cursor`/`next_cursor`/`truncated`/`complete`/位置字段；
+  `budget_exhausted` 与 `missing_qualification_metadata` 均为 HTTP 200。
+
+**Capabilities**：`endpoints` 包含 `/api/v1/symbols/name-qualified`；
+`features.symbol_name_qualified_top_k` 与顶层 `symbol_name_qualified.enabled`
+如实区分禁用/启用；`limits` 增加
+`symbol_name_qualified_limit_default=20`、
+`symbol_name_qualified_limit_max=100`、
+`symbol_name_qualified_max_bytes=4096`、
+`symbol_name_qualified_scan_rows=4096`；顶层 `symbol_name_qualified` 对象声明
+`loopback_only=true`、`scan_row_budget=4096`、
+`covers_large_index_full_scan=false`、
+`outcome_after_budget_exhausted="unknown"`、
+`missing_qualification_metadata_is_not_no_match=true` 与 `limitation` 文案，
+明确 **4096 之后未知**、`budget_exhausted` 为部分结果、
+`missing_qualification_metadata` 不是无匹配，以及现有索引无
+`(name, container)` 复合索引、不是全库/复合索引限定名搜索。既有
+`symbol_name_substring_top_k`、`symbol_name_prefix_top_k`、
+`symbol_location_by_id`、`symbols_limit_max` 等字段保持不变。
+
+**测试与复现**：
+
+- `crates/xref-server/tests/symbol_name_qualified.rs` **4 passed**：
+  - `symbols_name_qualified_disabled_by_default_is_typed_unavailable_and_head_405`
+    （默认关闭 typed 409 unavailable、HEAD 405 + `Allow: GET`、capabilities
+    禁用态/4096 之后未知/缺元数据非无匹配声明、旧 symbols 路由不变、
+    CURRENT/generations 不变）；
+  - `symbols_name_qualified_matches_library_oracle_strict_query_and_regressions`
+    （真实临时索引与 #118 库逐项对拍完整 JSON/字段/顺序/work：不同容器同名
+    不同 ID、K/K+1/默认 20、21 个同容器同名身份、大小写/Unicode NFC/NFD/
+    空格/`+%_` 一次编码、缺限定 `missing_qualification_metadata` 非无匹配、
+    错 pin 优先 409、缺失/空/NUL/超长/limit/严格四参数白名单 400、4096 边界、
+    HEAD 405 后 GET 不变、旧 symbols/name-prefix 不变及旧 name-substring 默认
+    unavailable、CURRENT/generations 不变）；
+  - `symbols_name_qualified_budget_exhausted_and_missing_metadata_are_not_zero_results`
+    （插入 4200 个同名异容器 `hot` 行 + 目标 `Target`：直接 DB 证明目标存在
+    但在 4096 行预算外，HTTP 200 `budget_exhausted` + `entries:[]`、
+    `scanned_rows=4096`、`matches_seen=0`，绝非 404/complete；缺限定显式
+    `missing_qualification_metadata` + `unqualified_container_rows=1`）；
+  - `symbols_name_qualified_storage_failure_is_sanitized_500`（删除 `symbols`
+    表触发存储错误 → 500 `internal` 脱敏，不泄露 SQL/SQLite/路径，无
+    entries/outcome/work）。
+- `crates/xref-server/src/lib.rs` 单测
+  `symbol_name_qualified_error_mapping_splits_400_409_and_sanitized_500`
+  **1 passed**（InvalidLimit/InvalidContainer/InvalidSymbolName→400、
+  SnapshotMismatch→409、Storage 注入 SQL/路径/密钥→500 `internal` 脱敏、
+  四态 outcome 字符串精确映射）。
+- `crates/xref-cli/tests/symbol_name_qualified_serve.rs` **3 passed**：
+  - `cli_serve_symbol_name_qualified_requires_loopback_and_explicit_opt_in`
+    （`--symbol-name-qualified` 搭配非 loopback bind 在 pool/router 打开前失败
+    且不存在索引也先报 loopback；默认关闭 capabilities/typed 409/HEAD 405/
+    旧 symbols/name-prefix 可用；启用后 capabilities 开启、GET 与 #118 库
+    oracle 对拍、HEAD 405 后 GET 不变）；
+  - `cli_serve_symbol_name_qualified_real_git_two_generations_oracle_and_errors`
+    （真实 Git Python A/B/C + 实际 TCP `xref serve --snapshot` + #118 库
+    oracle：现有 pipeline 实际填充 container 的 `Outer.run`/`Other.run`、
+    `Café.método`/`Cafe.método`、21 个 `Over.tick`、顶层 `free_symbol` NULL；
+    A/B rename/add/remove 逐代对拍、K/K+1、大小写/Unicode/URL 编码与 `+` 一次
+    解码、`missing_qualification_metadata` 非无匹配、错 pin 优先 409、非法
+    参数 400、HEAD 405、旧 symbols/name-prefix/location 回归与 name-substring
+    默认 unavailable、CURRENT 推进 C 后旧 A/B 隔离且 pin C 409、dirty 工作树
+    不可见、CURRENT/generation 目录不被请求改写）；
+  - `cli_serve_symbol_name_qualified_budget_exhausted_real_tcp`（真实 Git A/B
+    + 实际 TCP `xref serve`：小代 A 为 complete+[]；大代 B 注入 4096 个
+    `hot`/`OtherNNNN` + 末端 `Target/hot`，直接 DB 证明目标存在但在预算外，
+    HTTP 200 `budget_exhausted`+[]+`scanned_rows=4096`+`matches_seen=0`；
+    `Other0000/hot` 预算内命中仍为 partial/entries 1；全与 #118 库 oracle
+    对拍；旧代 A 保持 complete+[]）。
+- 复现：
+  - `cargo test -p xref-server --test symbol_name_qualified -- --nocapture`
+  - `cargo test -p xref-server --lib symbol_name_qualified_error_mapping -- --nocapture`
+  - `cargo test -p xref-cli --test symbol_name_qualified_serve -- --nocapture`
