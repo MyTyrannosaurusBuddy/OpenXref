@@ -160,6 +160,12 @@ interface MockOptions {
   spansDelayMs?: number
   xrefDelayMs?: number | ((url: URL) => number)
   refsDelayMs?: number
+  /** Optional #130 reference-preview file window response/error per request. */
+  fileWindow?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> } | null)
+  fileWindowDelayMs?: number | ((url: URL) => number)
+  fileWindowGate?: Promise<void> | ((url: URL) => Promise<void>)
   /** Current backend snapshot id; read per request so a test can switch it. */
   snapshotId?: () => string
   /** Optional explicit history response/error per request. */
@@ -382,6 +388,29 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       return
     }
     if (p === '/api/v1/file') {
+      const delayMs =
+        typeof options.fileWindowDelayMs === 'function'
+          ? options.fileWindowDelayMs(url)
+          : options.fileWindowDelayMs ?? 0
+      await delay(delayMs)
+      if (options.fileWindowGate) {
+        const gate =
+          typeof options.fileWindowGate === 'function'
+            ? options.fileWindowGate(url)
+            : options.fileWindowGate
+        await gate
+      }
+      const custom =
+        typeof options.fileWindow === 'function'
+          ? options.fileWindow(url)
+          : options.fileWindow
+      if (custom) {
+        await route.fulfill({
+          status: custom.status ?? 200,
+          json: custom.json,
+        })
+        return
+      }
       const path = url.searchParams.get('path') ?? ''
       if (path === 'src/empty.c') {
         await route.fulfill({
@@ -24076,6 +24105,860 @@ test('stored SCIP relationships pending responses drop when refs/xref detail is 
   await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
   await expect(page.locator('body')).not.toContainText('STALE AFTER REFS')
   await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+})
+
+function refPreviewResponse(
+  snapshot_id: string,
+  path: string,
+  start_line: number,
+  lines: string[],
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    snapshot_id,
+    path,
+    lang: 'c',
+    encoding: 'utf-8-lossy',
+    start_line,
+    end_line: start_line + lines.length,
+    total_lines: start_line + lines.length,
+    lines,
+    ...overrides,
+  }
+}
+
+function refPreviewRow(overrides: Record<string, unknown>) {
+  return { ...defaultRefs.references[0], ...overrides }
+}
+
+function previewFileRequests(page: Page): URL[] {
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/file') {
+      requests.push(url)
+    }
+  })
+  return requests
+}
+
+test('reference preview is explicit, exact pinned 5-line window, raw text, line numbers and reference-start marker', async ({
+  page,
+}) => {
+  const previewCalls: URL[] = []
+  const weirdPath = 'src/中文 空格+%字面 file.c'
+  const previewLines = [
+    '  leading spaces',
+    '\tTAB 空格 😀',
+    '    panic("x");',
+    '<img src=x> & raw text',
+    'last line of window',
+  ]
+  await installMocks(page, {
+    refs: {
+      snapshot_id: SNAPSHOT,
+      references: [
+        refPreviewRow({
+          path: weirdPath,
+          start_line: 3,
+          start_character: 4,
+          end_line: 3,
+          end_character: 8,
+          start_byte: 20,
+          end_byte: 24,
+        }),
+      ],
+      next_offset: null,
+      complete: true,
+    },
+    fileWindow: (url) => {
+      if (
+        url.searchParams.get('path') === weirdPath &&
+        url.searchParams.get('start_line') === '1' &&
+        url.searchParams.get('end_line') === '6'
+      ) {
+        previewCalls.push(url)
+        return {
+          json: refPreviewResponse(
+            SNAPSHOT,
+            weirdPath,
+            1,
+            previewLines,
+            { total_lines: 12 },
+          ),
+        }
+      }
+      return null
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  const preview = page.locator('.xref-ref-preview-open')
+  await expect(preview).toBeVisible()
+  await expect(preview).toHaveJSProperty('tagName', 'BUTTON')
+  expect(
+    await preview.evaluate((el) => el.closest('button') === el),
+  ).toBe(true)
+  await expect(
+    page.locator('.xref-ref-row .xref-ref-preview-open'),
+  ).toHaveAttribute('data-ref-path', weirdPath)
+  await expect(preview).toHaveAttribute('data-ref-line', '3')
+  await expect(preview).toHaveAttribute('data-ref-character', '4')
+  const occurrenceKey = await preview.getAttribute('data-occurrence-key')
+  expect(occurrenceKey).toBe(weirdPath + '\n20\n24')
+  await page.waitForTimeout(120)
+  expect(previewCalls).toHaveLength(0)
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+
+  await preview.focus()
+  await page.keyboard.press('Enter')
+  const panel = page.locator('.xref-ref-preview-panel')
+  await expect(panel).toBeVisible()
+  await expect(panel).toHaveAttribute('data-snapshot-id', SNAPSHOT)
+  await expect(panel).toHaveAttribute('data-path', weirdPath)
+  await expect(panel).toHaveAttribute('data-reference-line', '3')
+  await expect(panel).toHaveAttribute('data-reference-character', '4')
+  await expect(panel).toHaveAttribute(
+    'data-occurrence-key',
+    occurrenceKey ?? '',
+  )
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(5)
+  expect(previewCalls).toHaveLength(1)
+  expect([...previewCalls[0].searchParams.keys()].sort()).toEqual([
+    'end_line',
+    'path',
+    'snapshot_id',
+    'start_line',
+  ])
+  expect(previewCalls[0].searchParams.get('path')).toBe(weirdPath)
+  expect(previewCalls[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(previewCalls[0].searchParams.get('start_line')).toBe('1')
+  expect(previewCalls[0].searchParams.get('end_line')).toBe('6')
+  const rawPreviewUrl = previewCalls[0].toString()
+  expect(rawPreviewUrl).toContain(
+    `path=${encodeURIComponent(weirdPath)}`,
+  )
+  expect(rawPreviewUrl).toContain(`path=src%2F%E4%B8%AD%E6%96%87%20%E7%A9%BA%E6%A0%BC%2B%25%E5%AD%97%E9%9D%A2%20file.c`)
+  expect(rawPreviewUrl).not.toContain(
+    `path=${encodeURIComponent(encodeURIComponent(weirdPath))}`,
+  )
+  await expect(page.locator('.xref-ref-preview-meta')).toContainText(SNAPSHOT)
+  await expect(page.locator('.xref-ref-preview-meta')).toContainText(weirdPath)
+  for (let i = 0; i < previewLines.length; i += 1) {
+    const line = page.locator('.xref-ref-preview-line').nth(i)
+    await expect(line.locator('.xref-ref-preview-line-no')).toHaveText(
+      String(i + 2),
+    )
+    await expect(line.locator('.xref-ref-preview-line-text')).toHaveText(
+      previewLines[i],
+    )
+  }
+  const refLine = page.locator('.xref-ref-preview-start')
+  await expect(refLine).toHaveCount(1)
+  await expect(refLine).toHaveAttribute('data-line-number', '4')
+  await expect(refLine).toContainText('reference start')
+  await expect(page.locator('.xref-ref-preview-panel img')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText(
+    '<img src=x> & raw text',
+  )
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+
+  await page.locator('.xref-ref-preview-close').click()
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(preview).toBeFocused()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+
+  // Reopening and closing while focus has moved elsewhere must not steal the
+  // moved focus back to the Preview entry.
+  await preview.focus()
+  await page.keyboard.press('Enter')
+  await expect(panel).toBeVisible()
+  await page.locator('#search').focus()
+  await page
+    .locator('.xref-ref-preview-close')
+    .evaluate((el: HTMLButtonElement) => el.click())
+  await expect(panel).toHaveCount(0)
+  await expect(page.locator('#search')).toBeFocused()
+  await expect(preview).not.toBeFocused()
+})
+
+test('reference preview handles first-line window, CRLF whitespace and safe 8KiB UTF-8 truncation', async ({
+  page,
+}) => {
+  const calls: URL[] = []
+  const refs = {
+    snapshot_id: SNAPSHOT,
+    references: [
+      refPreviewRow({
+        path: 'src/first.c',
+        start_line: 0,
+        start_character: 1,
+        end_line: 0,
+        end_character: 5,
+      }),
+      refPreviewRow({
+        path: 'src/crlf.c',
+        start_line: 2,
+        start_character: 4,
+        end_line: 2,
+        end_character: 8,
+      }),
+      refPreviewRow({
+        path: 'src/long.c',
+        start_line: 3,
+        start_character: 0,
+        end_line: 3,
+        end_character: 4,
+      }),
+    ],
+    next_offset: null,
+    complete: true,
+  }
+  await installMocks(page, {
+    refs,
+    fileWindow: (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      const start = Number(url.searchParams.get('start_line'))
+      const end = Number(url.searchParams.get('end_line'))
+      if (!['src/first.c', 'src/crlf.c', 'src/long.c'].includes(path)) {
+        return null
+      }
+      calls.push(url)
+      if (path === 'src/first.c') {
+        return {
+          json: refPreviewResponse(SNAPSHOT, path, start, [
+            'first row',
+            'second row',
+            'third row',
+          ]),
+        }
+      }
+      if (path === 'src/crlf.c') {
+        return {
+          json: refPreviewResponse(SNAPSHOT, path, start, [
+            'line0\r',
+            'line1\r',
+            '  line2\r',
+            'line3\r',
+            'line4\r',
+          ]),
+        }
+      }
+      if (path === 'src/long.c') {
+        const longLine = `  ${'😀'.repeat(2200)}`
+        return {
+          json: refPreviewResponse(SNAPSHOT, path, start, [
+            'short line 1',
+            'short line 2',
+            longLine,
+            'line after cutoff 4',
+            'line after cutoff 5',
+          ]),
+        }
+      }
+      return null
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(3)
+
+  await page.locator('.xref-ref-preview-open').nth(0).click()
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(3)
+  expect(calls).toHaveLength(1)
+  expect(calls[0].searchParams.get('start_line')).toBe('0')
+  expect(calls[0].searchParams.get('end_line')).toBe('3')
+  const firstLines = page.locator('.xref-ref-preview-line')
+  await expect(firstLines.nth(0)).toHaveClass(/xref-ref-preview-start/)
+  await expect(firstLines.nth(0).locator('.xref-ref-preview-line-no')).toHaveText('1')
+  await expect(firstLines.nth(2).locator('.xref-ref-preview-line-no')).toHaveText('3')
+  await expect(page.locator('.xref-ref-preview-truncated')).toHaveCount(0)
+
+  // CRLF window starts at 0 and preserves raw \r/space characters as text.
+  await page.locator('.xref-ref-preview-open').nth(1).click()
+  await expect.poll(() => calls.length).toBe(2)
+  expect(calls[1].searchParams.get('path')).toBe('src/crlf.c')
+  expect(calls[1].searchParams.get('start_line')).toBe('0')
+  expect(calls[1].searchParams.get('end_line')).toBe('5')
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(5)
+  await expect(page.locator('.xref-ref-preview-line').nth(2)).toHaveClass(
+    /xref-ref-preview-start/,
+  )
+  const crlfText = await page
+    .locator('.xref-ref-preview-line-text')
+    .nth(2)
+    .textContent()
+  expect(crlfText).toBe('  line2\r')
+
+  // 8 KiB UTF-8 display cap truncates on codepoint boundaries, marks partial
+  // display and never claims the whole line/text.
+  await page.locator('.xref-ref-preview-open').nth(2).click()
+  await expect.poll(() => calls.length).toBe(3)
+  expect(calls[2].searchParams.get('path')).toBe('src/long.c')
+  expect(calls[2].searchParams.get('start_line')).toBe('1')
+  expect(calls[2].searchParams.get('end_line')).toBe('6')
+  await expect(page.locator('.xref-ref-preview-truncated')).toBeVisible()
+  await expect(page.locator('.xref-ref-preview-truncated')).toContainText(
+    '8192',
+  )
+  await expect(page.locator('.xref-ref-preview-truncated')).toContainText(
+    'not full text',
+  )
+  const allText = await page
+    .locator('.xref-ref-preview-line-text')
+    .allTextContents()
+  const joined = allText.join('\n')
+  expect(new TextEncoder().encode(joined).length).toBeLessThanOrEqual(
+    8 * 1024,
+  )
+  expect(joined).not.toContain('\uFFFD')
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(3)
+  await expect(
+    page.locator('.xref-ref-preview-line').nth(2),
+  ).toHaveClass(/xref-ref-preview-start/)
+  const lineNumbers = await page
+    .locator('.xref-ref-preview-line-no')
+    .allTextContents()
+  expect(lineNumbers).toEqual(['2', '3', '4'])
+  await expect(page.locator('.xref-ref-preview-panel')).not.toContainText(
+    'line after cutoff 4',
+  )
+})
+
+test('reference preview errors are distinct and retry the same pinned row', async ({
+  page,
+}) => {
+  const calls: URL[] = []
+  const counts = new Map<string, number>()
+  const refs = {
+    snapshot_id: SNAPSHOT,
+    references: [
+      refPreviewRow({ path: 'src/wrongpin.c', start_line: 3, start_character: 1 }),
+      refPreviewRow({ path: 'src/notfound.c', start_line: 3, start_character: 2 }),
+      refPreviewRow({ path: 'src/server.c', start_line: 3, start_character: 3 }),
+      refPreviewRow({ path: 'src/outofrange.c', start_line: 3, start_character: 4 }),
+      refPreviewRow({ path: 'src/badrequest.c', start_line: 3, start_character: 5 }),
+    ],
+    next_offset: null,
+    complete: true,
+  }
+  await installMocks(page, {
+    refs,
+    fileWindow: (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      const start = Number(url.searchParams.get('start_line'))
+      if (!path.startsWith('src/') || !path.endsWith('.c') || start === undefined) {
+        return null
+      }
+      if (
+        ![
+          'src/wrongpin.c',
+          'src/notfound.c',
+          'src/server.c',
+          'src/outofrange.c',
+          'src/badrequest.c',
+        ].includes(path)
+      ) {
+        return null
+      }
+      calls.push(url)
+      const count = (counts.get(path) ?? 0) + 1
+      counts.set(path, count)
+      if (path === 'src/wrongpin.c') {
+        if (count === 1) {
+          return {
+            json: {
+              ...refPreviewResponse(SNAPSHOT, path, start, ['WRONG GEN CONTENT']),
+              snapshot_id: OLD_SNAPSHOT,
+            },
+          }
+        }
+        return {
+          json: refPreviewResponse(SNAPSHOT, path, start, [
+            'wrong line 2',
+            'wrong line 3',
+            'wrongpin recovered line',
+            'wrong line 5',
+            'wrong line 6',
+          ]),
+        }
+      }
+      if (path === 'src/notfound.c') {
+        return {
+          status: 404,
+          json: { error: 'file not found: src/notfound.c', code: 'not_found' },
+        }
+      }
+      if (path === 'src/server.c') {
+        if (count === 1) {
+          return {
+            status: 500,
+            json: { error: 'preview backend down', code: 'internal' },
+          }
+        }
+        return {
+          json: refPreviewResponse(SNAPSHOT, path, start, [
+            'server line 2',
+            'server line 3',
+            'server recovered line',
+            'server line 5',
+            'server line 6',
+          ]),
+        }
+      }
+      if (path === 'src/badrequest.c') {
+        return {
+          status: 400,
+          json: { error: 'invalid line range: start=10, total=2', code: 'bad_request' },
+        }
+      }
+      if (path === 'src/outofrange.c') {
+        return {
+          json: refPreviewResponse(
+            SNAPSHOT,
+            path,
+            start,
+            ['only line 2', 'only line 3'],
+            { total_lines: 3 },
+          ),
+        }
+      }
+      return null
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(5)
+  const previews = page.locator('.xref-ref-preview-open')
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+
+  // 200 response with another generation pin is explicit snapshot mismatch.
+  await previews.nth(0).click()
+  const error = page.locator('.xref-ref-preview-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveClass(/xref-ref-preview-snapshot-mismatch/)
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toContainText('No fallback to the current snapshot was performed')
+  await expect(error).toContainText(SNAPSHOT)
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-preview-empty')).toHaveCount(0)
+  await page.locator('.xref-ref-preview-retry').click()
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(5)
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText(
+    'wrongpin recovered line',
+  )
+  await expect(error).toHaveCount(0)
+  expect(calls).toHaveLength(2)
+  expect(calls[0].toString()).toBe(calls[1].toString())
+
+  // 404 is explicit unknown/unavailable file, not empty success.
+  await previews.nth(1).click()
+  await expect(error).toHaveClass(/xref-ref-preview-not-found/)
+  await expect(error).toHaveAttribute('data-error-code', 'not_found')
+  await expect(error).toHaveAttribute('data-http-status', '404')
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-preview-retry')).toBeVisible()
+
+  // 500 transient error recoverable with same pin/row.
+  await previews.nth(2).click()
+  await expect(error).toHaveAttribute('data-error-code', 'internal')
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(error).toContainText('HTTP 500')
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(0)
+  await page.locator('.xref-ref-preview-retry').click()
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText(
+    'server recovered line',
+  )
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(5)
+  expect(calls.filter((url) => url.searchParams.get('path') === 'src/server.c')).toHaveLength(2)
+
+  // 400 unavailable/out-of-range response is explicit bad_request error.
+  await previews.nth(4).click()
+  await expect(error).toHaveClass(/xref-ref-preview-unavailable/)
+  await expect(error).toHaveAttribute('data-error-code', 'bad_request')
+  await expect(error).toHaveAttribute('data-http-status', '400')
+  await expect(error).toContainText('invalid line range')
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-preview-retry')).toBeVisible()
+
+  // 200 window whose lines do not include the reference start line is an
+  // explicit out-of-range display error, never an empty preview.
+  await previews.nth(3).click()
+  await expect(error).toHaveClass(/xref-ref-preview-out-of-range/)
+  await expect(error).toHaveAttribute('data-error-code', 'out_of_range')
+  await expect(error).toContainText('Reference start line')
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-preview-empty')).toHaveCount(0)
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+})
+
+test('reference preview pending ownership drops across rows, close, refs load more, relationships and Back/Forward', async ({
+  page,
+}) => {
+  const gates = new Map<string, ReturnType<typeof makeTreeDescendantGate>>()
+  const previewCalls: URL[] = []
+  const rowsPageOne = [
+    refPreviewRow({ path: 'src/a.c', start_line: 3, start_character: 1 }),
+    refPreviewRow({ path: 'src/b.c', start_line: 3, start_character: 2 }),
+  ]
+  const refs = (url: URL) => {
+    const offset = Number(url.searchParams.get('offset') ?? '0')
+    if (offset === 0) {
+      return {
+        snapshot_id: SNAPSHOT,
+        references: rowsPageOne,
+        next_offset: 2,
+        complete: false,
+      }
+    }
+    return {
+      snapshot_id: SNAPSHOT,
+      references: [
+        refPreviewRow({ path: 'src/c.c', start_line: 0, start_character: 3 }),
+      ],
+      next_offset: null,
+      complete: true,
+    }
+  }
+  await installMocks(page, {
+    refs,
+    relationshipsCapability: true,
+    fileWindowGate: async (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      const gate = gates.get(path)
+      if (gate) {
+        gates.delete(path)
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    fileWindow: (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      if (!['src/a.c', 'src/b.c', 'src/c.c'].includes(path)) return null
+      previewCalls.push(url)
+      const start = Number(url.searchParams.get('start_line'))
+      return {
+        json: refPreviewResponse(SNAPSHOT, path, start, [
+          `${path} preview line ${start + 1}`,
+          `${path} preview line ${start + 2}`,
+          `${path} preview line ${start + 3}`,
+          `${path} preview line ${start + 4}`,
+          `${path} preview line ${start + 5}`,
+        ]),
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+  const previews = page.locator('.xref-ref-preview-open')
+
+  // Pending row A -> row B wins; late A response is dropped.
+  const gateA = makeTreeDescendantGate()
+  gates.set('src/a.c', gateA)
+  await previews.nth(0).click()
+  await gateA.started
+  await expect(page.locator('.xref-ref-preview-loading')).toBeVisible()
+  await previews.nth(1).click()
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText('src/b.c')
+  gateA.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText('src/b.c')
+  await expect(page.locator('.xref-ref-preview-panel')).not.toContainText('src/a.c')
+
+  // Pending row A -> Close drops old response and refocuses entry.
+  const gateA2 = makeTreeDescendantGate()
+  gates.set('src/a.c', gateA2)
+  await previews.nth(0).click()
+  await gateA2.started
+  await page.locator('.xref-ref-preview-close').click()
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(previews.nth(0)).toBeFocused()
+  gateA2.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('src/a.c preview line')
+
+  // Pending row A -> Load more refs invalidates preview and preserves list order.
+  const gateA3 = makeTreeDescendantGate()
+  gates.set('src/a.c', gateA3)
+  await previews.nth(0).click()
+  await gateA3.started
+  await expect(page.locator('.xref-ref-preview-loading')).toBeVisible()
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(3)
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  const orderedLoc = await page
+    .locator('.xref-ref-row .xref-ref .xref-ref-loc')
+    .allTextContents()
+  expect(orderedLoc.map((text) => text.split(':')[0])).toEqual([
+    'src/a.c',
+    'src/b.c',
+    'src/c.c',
+  ])
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  gateA3.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('src/a.c preview line')
+
+  // Pending preview -> opening relationships panel invalidates preview; old
+  // response does not revive; closing relationships leaves preview usable.
+  const gateC = makeTreeDescendantGate()
+  gates.set('src/c.c', gateC)
+  await previews.nth(2).click()
+  await gateC.started
+  await page.locator('.xref-relationships-open').click()
+  await expect(page.locator('.xref-relationships-panel')).toBeVisible()
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  gateC.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-panel')).toBeVisible()
+  await page.locator('.xref-relationships-close').click()
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  await previews.nth(2).click()
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText('src/c.c')
+
+  // Pending preview -> Back drops old response; Forward restores file view and
+  // a fresh explicit preview still works.
+  const gateA4 = makeTreeDescendantGate()
+  gates.set('src/a.c', gateA4)
+  await previews.nth(0).click()
+  await gateA4.started
+  await page.goBack()
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  gateA4.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await page.goForward()
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await page.goto(
+    `./?path=src/systemcalls.c&line=1&snapshot_id=${SNAPSHOT}`,
+  )
+  await expect(page.locator('.xref-symbol').first()).toBeVisible()
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row').first()).toBeVisible()
+  await page.locator('.xref-ref-preview-open').first().click()
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText('src/a.c')
+  expect(previewCalls.length).toBeGreaterThan(0)
+})
+
+test('reference preview pending responses drop when file history and file blame panels replace the right side', async ({
+  page,
+}) => {
+  const gates = new Map<string, ReturnType<typeof makeTreeDescendantGate>>()
+  await installMocks(page, {
+    fileHistoryCapability: true,
+    fileBlameCapability: true,
+    refs: {
+      snapshot_id: SNAPSHOT,
+      references: [
+        refPreviewRow({ path: 'src/a.c', start_line: 3, start_character: 1 }),
+        refPreviewRow({ path: 'src/b.c', start_line: 3, start_character: 2 }),
+      ],
+      next_offset: null,
+      complete: true,
+    },
+    fileWindowGate: async (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      const gate = gates.get(path)
+      if (gate) {
+        gates.delete(path)
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    fileWindow: (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      if (!['src/a.c', 'src/b.c'].includes(path)) return null
+      const start = Number(url.searchParams.get('start_line'))
+      return {
+        json: refPreviewResponse(SNAPSHOT, path, start, [
+          `${path} preview line ${start + 1}`,
+          `${path} preview line ${start + 2}`,
+          `${path} preview line ${start + 3}`,
+        ]),
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+  const previews = page.locator('.xref-ref-preview-open')
+
+  // Pending preview -> File history replaces the right side, old response is
+  // dropped, closing leaves the original Preview button usable.
+  const gateA = makeTreeDescendantGate()
+  gates.set('src/a.c', gateA)
+  await previews.nth(0).click()
+  await gateA.started
+  await expect(page.locator('.xref-ref-preview-loading')).toBeVisible()
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-panel')).toBeVisible()
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  gateA.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('src/a.c preview line')
+  await expect(page.locator('.file-history-panel')).toBeVisible()
+  await page.locator('.file-history-close').click()
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('.xref-symbol').first()).toBeVisible()
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+  await page.locator('.xref-ref-preview-open').nth(0).click()
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText('src/a.c')
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(3)
+
+  // Pending preview -> File blame likewise drops the stale response and does
+  // not revive the old panel after the newer panel closes.
+  const gateB = makeTreeDescendantGate()
+  gates.set('src/b.c', gateB)
+  await page.locator('.xref-ref-preview-open').nth(1).click()
+  await gateB.started
+  await expect(page.locator('.xref-ref-preview-loading')).toBeVisible()
+  await page.locator('.file-blame-open').click()
+  await expect(page.locator('.file-blame-panel')).toBeVisible()
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  gateB.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('src/b.c preview line')
+  await page.locator('.file-blame-close').click()
+  await expect(page.locator('.file-blame-panel')).toHaveCount(0)
+  await page.goto(`./?path=src/systemcalls.c&line=4&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('.xref-symbol').first()).toBeVisible()
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+  await page.locator('.xref-ref-preview-open').nth(1).click()
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText('src/b.c')
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(3)
+})
+
+test('reference preview pending responses drop on symbol switch and ref navigation without dead buttons', async ({
+  page,
+}) => {
+  const gate = makeTreeDescendantGate()
+  const gate2 = makeTreeDescendantGate()
+  let activeGate = gate
+  let holdFirstPreview = true
+  let previewCallCount = 0
+  const spans = {
+    ...defaultSpans,
+    spans: [
+      span('panic', 0, 5, 'resolved', 11, 'declaration'),
+      span('panic', 3, 4, 'resolved', 12, 'reference'),
+    ],
+  }
+  const xref = (url: URL) => {
+    const id = url.searchParams.get('line') === '0' ? 11 : 12
+    const t = target(id, 'panic', location('src/systemcalls.c', 0, 5), null)
+    return {
+      ...defaultXref,
+      primary_symbol_id: id,
+      refs_for: id,
+      targets: [{ ...t, location: null, definition: null, definitions: [] }],
+    }
+  }
+  await installMocks(page, {
+    spans,
+    xref: xref as never,
+    refs: {
+      snapshot_id: SNAPSHOT,
+      references: [
+        refPreviewRow({
+          path: 'src/defs.c',
+          start_line: 0,
+          start_character: 0,
+          end_line: 0,
+          end_character: 5,
+        }),
+      ],
+      next_offset: null,
+      complete: true,
+    },
+    fileWindowGate: async (url) => {
+      if (
+        holdFirstPreview &&
+        url.searchParams.get('path') === 'src/defs.c' &&
+        url.searchParams.get('start_line') === '0'
+      ) {
+        holdFirstPreview = false
+        activeGate.markStarted()
+        await activeGate.promise
+      }
+    },
+    fileWindow: (url) => {
+      if (
+        url.searchParams.get('path') === 'src/defs.c' &&
+        url.searchParams.get('start_line') === '0'
+      ) {
+        previewCallCount += 1
+        const marker =
+          previewCallCount === 1
+            ? 'STALE SYMBOL PREVIEW'
+            : 'FRESH SYMBOL PREVIEW'
+        return {
+          json: refPreviewResponse(SNAPSHOT, 'src/defs.c', 0, [
+            marker,
+            'line 2',
+            'line 3',
+          ]),
+        }
+      }
+      return null
+    },
+  })
+  await openPanicFile(page)
+  const symbols = page.locator('.xref-symbol').filter({ hasText: 'panic' })
+  await symbols.nth(0).click()
+  await expect(page.locator('.xref-ref-row').first()).toBeVisible()
+  await page.locator('.xref-ref-preview-open').first().click()
+  await gate.started
+  await expect(page.locator('.xref-ref-preview-loading')).toBeVisible()
+  await symbols.nth(1).click()
+  await expect(page.locator('.xref-ref-row').first()).toBeVisible()
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  gate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('STALE SYMBOL PREVIEW')
+  await page.locator('.xref-ref-preview-open').first().click()
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText(
+    'FRESH SYMBOL PREVIEW',
+  )
+  await expect(page.locator('.xref-ref-preview-panel')).not.toContainText(
+    'STALE SYMBOL PREVIEW',
+  )
+
+  // Pending preview -> click the original ref navigation button: navigation
+  // still works and stale preview cannot revive on the new file view.
+  holdFirstPreview = true
+  activeGate = gate2
+  await page.locator('.xref-ref-preview-open').first().click()
+  await gate2.started
+  await page.locator('.xref-ref').first().click()
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  gate2.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('STALE SYMBOL PREVIEW')
 })
 
 test('stored SCIP relationships pending responses drop when the location head rerenders xref/refs', async ({

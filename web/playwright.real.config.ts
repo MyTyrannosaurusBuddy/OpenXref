@@ -20,6 +20,7 @@ export default defineConfig({
     '**/directory-history-pages-real.e2e.ts',
     '**/tree-descendant-real.e2e.ts',
     '**/xref-relationships-real.e2e.ts',
+    '**/xref-ref-preview-real.e2e.ts',
   ],
   timeout: 120_000,
   expect: { timeout: 15_000 },

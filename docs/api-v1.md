@@ -3576,6 +3576,73 @@ handle（`resolved` 且 `primary_symbol_id` 对应 target；或 `ambiguous` 中�
     `npm run build` 后
     `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts xref-relationships-real.e2e.ts`。
 
+## 9.3 Web 固定快照引用源码预览（#130）
+
+**范围（Web-only）**：在现有 point xref 的每条 references 行旁增加显式
+`Preview` 按钮（`.xref-ref-preview-open`，与 `.xref-ref` 为兄弟原生
+`<button>`，不嵌套 button，键盘可达），不离开当前阅读位置即可查看该条引用的
+少量固定快照原文。复用既有 `GET /api/v1/file`，不新增 schema/backend/MCP/
+context/自动预取/批量 snippet/通用缓存/关系边跳转/定义预览；不读取 live
+工作树、CURRENT、其他同名候选。
+
+- **捕获与请求**：按钮及面板携带固定 pin、引用 `path`、0-based
+  `start_line`/`start_character`（UTF-16）和 occurrence identity
+  （`data-occurrence-key` 与既有 refs 去重键一致：优先 `path+start_byte+end_byte`，
+  否则 `path+start_line+start_character+end_line+end_character`）。仅显式
+  Preview 动作请求一次 `GET /api/v1/file?path=<path>&start_line=<start>&end_line=<end>&snapshot_id=<pin>`，
+  窗口为 `[max(0, ref.start_line - 2), ref.start_line + 3)`（最多 5 行），
+  `path`/`snapshot_id` 各 `encodeURIComponent` 一次；不携带 char/col/limit/
+  其他参数。服务端按 EOF 截取后的实际 `start_line`/`end_line`/`lines` 必须
+  与请求窗口一致；动作不写 URL/history、不改变主编辑器。
+- **展示**：`.xref-ref-preview-panel` 位于 `#xref` 当前详情下方，每次只有一个
+  preview，替换旧 preview。逐行显示服务端真实行号（`.xref-ref-preview-line-no`，
+  1-based 展示）与原文文本（`textContent` 纯文本，保留空白/tab/CRLF 字符与
+  HTML-like 文本），引用开始行加 `.xref-ref-preview-start` 与
+  `reference start` 标识；不编造列或位置。成功结果最多显示 8 KiB UTF-8
+  源文本（`MAX_REF_PREVIEW_BYTES=8192`，按 Unicode code point 安全截断，不拆
+  UTF-8 字符），超限显示 `.xref-ref-preview-truncated` 明确标记仅为部分显示且
+  该上限不是网络响应字节上限；不声称全文。
+- **响应校验与错误**：200 响应校验 `snapshot_id`、`path`、`start_line`/
+  `end_line`/`lines` 形状与长度；200 错 pin 按 `SnapshotError(409,
+  'snapshot_mismatch')` 处理，明确 no fallback 与请求 pin；窗口不含引用开始行
+  显示 `.xref-ref-preview-out-of-range` (`data-error-code="out_of_range"`)
+  而不是空成功。`.xref-ref-preview-error` (`role=alert`,
+  `data-error-code`/`data-http-status`) 区分：409 snapshot mismatch
+  (`.xref-ref-preview-snapshot-mismatch`，明确 no fallback 与请求 pin)、
+  404 不可用文件 (`.xref-ref-preview-not-found`)、400 不可用/越界区间
+  (`.xref-ref-preview-unavailable`)、500/网络/响应格式错误；失败面板提供
+  `.xref-ref-preview-retry` 用同一捕获 pin/row 重发，不自动重试、不回落
+  CURRENT、不把错误显示成空结果。
+- **异步 ownership**：独立 `refPreviewToken`/`refPreviewPanel` 捕获
+  token/snapshot/path/line/character/occurrence/viewEpoch/detailEpoch/contextPath/
+  refsBox/panel connected 校验，不改变共享 `viewEpoch`/`searchRequestSeq`/
+  `detailEpoch` 语义。A row pending→B row、同一 row 重复点击、Close、切符号、
+  refs Load more、文件/ref 导航、Back/Forward、打开关系/file history/blame/diff/
+  include 等右侧面板或详情替换时递增/失效旧 token 并移除旧 panel；丢弃的旧
+  成功/失败响应不覆盖、不复活、不留下死按钮。Close 仅对当前 token 生效并回焦
+  仍连接的 Preview 入口，焦点已移到别处时不偷焦点。保留 refs 列表原始顺序、
+  深分页和 #64/#129/#101/#122 行为；关闭历史等替换右侧详情的面板后，重新显式
+  打开 point xref 的 Preview 仍可用。
+- **测试与复现**：
+  - `web/tests/xref-nav.spec.ts` 6 项 hermetic（全量 `npm run test:ui`
+    **272 passed**）：显式按键 5 行窗口、纯文本/空白/行号/开始行标记/
+    occurrence/一次编码/URL-history-编辑器不变；首行窗口/CRLF/8 KiB UTF-8
+    安全截断与部分显示标记；错 pin 200、404/400/500/超界位置错误区分与同 row
+    重试；row A→B、同 row 重复、Close 回焦、Load more、关系面板、Back/Forward
+    的 pending ownership；文件历史与 blame 面板替换下旧响应不复活及重新打开；
+    符号切换/原 ref 导航旧响应丢弃且 Preview 仍可用。
+  - `web/tests/xref-ref-preview-real.e2e.ts` 3 项真实 Git A/B + dirty 工作树 +
+    实际 TCP `xref serve --snapshot` + Chromium（`playwright.real.config.ts`）：
+    固定 A pin 的首行/EOF 末行/CRLF+空格/CJK/emoji/HTML-like 文本/超长行显示
+    截断与 HTTP oracle 和 `git show` blob 逐项对拍；路径含空格、`+`、`%`、
+    CJK 仅编码一次；>200 refs 的 Load more 保持原始行序并预览第二页；原
+    `.xref-ref` 点击仍导航；B pin 与 dirty/CURRENT 隔离；200 错代、真实
+    TCP 409 错 pin、真实 TCP 404（路径改写）、500 和超界窗口均明确报错并同
+    pin/row 重试成功；旧 pin URL 零请求；真实 pending 跨 row/同 row/Close
+    回焦/关系面板/文件历史/Load more ownership。
+  - 三种部署 base：`cd web && npm run test:build-base`；真实 e2e：`npm run build`
+    后 `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts xref-ref-preview-real.e2e.ts`。
+
 ## 10. `GET /api/v1/tree`
 
 旧请求：`path?`（目录前缀）、`depth?`（默认 1，上限 3）、`snapshot_id?`。

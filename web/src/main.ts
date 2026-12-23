@@ -432,6 +432,7 @@ interface RelationshipsResponse {
   edges: RelationshipEdge[]
   truncated: boolean
 }
+const MAX_REF_PREVIEW_BYTES = 8 * 1024
 interface XrefSpan {
   start_line: number
   start_character: number
@@ -1123,6 +1124,25 @@ interface RelationshipsPanelState {
   panel: HTMLElement
 }
 let relationshipsPanel: RelationshipsPanelState | null = null
+/** Independent #130 reference-row source preview ownership. Does not reuse or
+ * change shared viewEpoch/searchRequestSeq/detailEpoch semantics. */
+let refPreviewToken = 0
+interface RefPreviewState {
+  token: number
+  snapshot: string
+  refPath: string
+  line0: number
+  character: number
+  occurrenceKey: string
+  symbolId: number
+  epoch: number
+  detail: number
+  contextPath: string
+  entry: HTMLButtonElement
+  refsBox: HTMLElement
+  panel: HTMLElement
+}
+let refPreviewPanel: RefPreviewState | null = null
 /** Independent ownership for the stateful #96 paged directory-history
  * session. Closing/reopening/leaving the panel gets a fresh identity and can
  * never reuse/continue an old page_token or accept its late success/error. */
@@ -5366,6 +5386,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
   dismissFileBlamePanel()
   dismissFileDiffPanel()
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   // Include resolution is a detail intent: a later symbol click, include
   // click, or navigation must invalidate this response.
   const detail = ++detailEpoch
@@ -5669,6 +5690,29 @@ function clearStaleRelationshipsRequest(state: RelationshipsPanelState) {
   }
 }
 
+function invalidateRefPreviewPanel() {
+  refPreviewToken += 1
+  refPreviewPanel = null
+  const panel = xrefEl.querySelector<HTMLElement>('.xref-ref-preview-panel')
+  if (panel) panel.remove()
+}
+
+function clearStaleRefPreviewRequest(state: RefPreviewState) {
+  if (
+    refPreviewPanel?.token === state.token &&
+    refPreviewPanel.panel === state.panel
+  ) {
+    refPreviewToken += 1
+    refPreviewPanel = null
+  }
+}
+
+function referenceOccurrenceKey(r: RefLocation): string {
+  return typeof r.start_byte === 'number' && typeof r.end_byte === 'number'
+    ? `${r.path}\n${r.start_byte}\n${r.end_byte}`
+    : `${r.path}\n${r.start_line}\n${r.start_character}\n${r.end_line}\n${r.end_character}`
+}
+
 /** A discarded directory-history page response must release its in-flight
  * flags even when the panel was already detached/replaced. Keeping a local
  * session state clean prevents unrelated right-panel swaps from leaving a
@@ -5699,6 +5743,7 @@ function clearXref() {
   invalidateSymbolPrefixLocation()
   invalidateTreeDescendantPanel()
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   fileHistoryToken += 1
   fileHistoryPanel = null
   fileHistoryPageToken += 1
@@ -6131,6 +6176,7 @@ async function openTreeDescendants(
   // revive rows or leave inFlight/restarting stuck.
   dismissDirectoryHistoryPanel()
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   const snapshot = snapshotId
   const epoch = viewEpoch
   const detail = detailEpoch
@@ -6464,6 +6510,7 @@ async function openDirectoryHistory(
   // dropping its token/panel state and stale late responses.
   invalidateTreeDescendantPanel()
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   const epoch = viewEpoch
   const detail = detailEpoch
   const activeLoadingSession = activeDirectoryHistoryPageSession
@@ -7785,6 +7832,7 @@ async function openFileHistory() {
   const snapshot = snapshotId
   if (!path || !snapshot) return
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   const epoch = viewEpoch
   const detail = detailEpoch
   if (
@@ -8100,6 +8148,7 @@ async function openFileBlame() {
   dismissFileHistoryPanel()
   dismissFileDiffPanel()
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   const path = currentPath
   const snapshot = snapshotId
   const context = path && snapshot ? currentBlameContext() : null
@@ -8494,6 +8543,7 @@ async function openFileDiff() {
   dismissFileHistoryPanel()
   dismissFileBlamePanel()
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   const path = currentPath
   const snapshot = snapshotId
   const pair = fileDiffPair
@@ -8993,6 +9043,7 @@ async function openRelationshipsPanel(
   ) {
     return
   }
+  invalidateRefPreviewPanel()
   const snapshot = snapshotId
   const path = currentPath
   const epoch = viewEpoch
@@ -9057,6 +9108,363 @@ async function openRelationshipsPanel(
   await requestRelationshipsPanel(state)
 }
 
+function makeRefPreviewRetry(state: RefPreviewState): HTMLButtonElement {
+  const retry = el('button', 'file-link xref-ref-preview-retry', 'Retry')
+  retry.type = 'button'
+  retry.setAttribute(
+    'aria-label',
+    'Retry reference preview with the same pinned row',
+  )
+  retry.onclick = () => {
+    if (
+      refPreviewPanel?.token !== state.token ||
+      refPreviewPanel.panel !== state.panel ||
+      !state.panel.isConnected ||
+      state.epoch !== viewEpoch ||
+      state.detail !== detailEpoch ||
+      snapshotId !== state.snapshot ||
+      currentPath !== state.contextPath ||
+      !state.refsBox.isConnected
+    ) {
+      return
+    }
+    void requestRefPreview(state)
+  }
+  return retry
+}
+
+function renderRefPreviewOutOfRange(
+  panel: HTMLElement,
+  res: FileResponse,
+  state: RefPreviewState,
+) {
+  const body = el('div', 'xref-ref-preview-result')
+  const box = el(
+    'div',
+    'xref-ref-preview-error xref-ref-preview-out-of-range',
+    `Reference start line ${state.line0 + 1} is unavailable in the returned preview window (lines ${res.start_line + 1}–${res.start_line + res.lines.length} of ${res.total_lines}).`,
+  )
+  box.dataset.errorCode = 'out_of_range'
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  body.appendChild(makeRefPreviewRetry(state))
+  panel.appendChild(body)
+}
+
+function renderRefPreviewError(
+  panel: HTMLElement,
+  error: unknown,
+  state: RefPreviewState,
+) {
+  let code = 'request_failed'
+  let status: number | null = null
+  let title = 'Reference preview failed'
+  let message = String(error)
+  let snapshotMismatch = false
+  let notFound = false
+  let unavailable = false
+  if (error instanceof SnapshotError) {
+    code = error.code || 'snapshot_mismatch'
+    status = error.status
+    snapshotMismatch = code === 'snapshot_mismatch'
+    title = snapshotMismatch
+      ? 'Snapshot mismatch'
+      : 'Reference preview request rejected'
+    message = error.message
+    if (snapshotMismatch) {
+      message = `${message}. No fallback to the current snapshot was performed (requested pin ${state.snapshot}).`
+    }
+  } else if (error instanceof ApiError) {
+    code = error.code || `http_${error.status}`
+    status = error.status
+    notFound = error.status === 404 && code === 'not_found'
+    unavailable = error.status === 400
+    title = notFound
+      ? 'Reference preview file unavailable'
+      : error.status >= 500
+        ? 'Reference preview failed'
+        : 'Reference preview unavailable'
+    message = `HTTP ${error.status}: ${error.message}`
+  }
+  const body = el('div', 'xref-ref-preview-result')
+  const classes = ['xref-ref-preview-error']
+  if (snapshotMismatch) classes.push('xref-ref-preview-snapshot-mismatch')
+  if (notFound) classes.push('xref-ref-preview-not-found')
+  if (unavailable) classes.push('xref-ref-preview-unavailable')
+  const box = el(
+    'div',
+    classes.join(' '),
+    `${title} (${code}): ${message}`,
+  )
+  box.dataset.errorCode = code
+  if (status !== null) box.dataset.httpStatus = String(status)
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  body.appendChild(makeRefPreviewRetry(state))
+  panel.appendChild(body)
+}
+
+function renderRefPreview(
+  panel: HTMLElement,
+  res: FileResponse,
+  state: RefPreviewState,
+) {
+  const meta = panel.querySelector<HTMLElement>('.xref-ref-preview-meta')
+  if (meta) {
+    meta.textContent =
+      `Pinned snapshot ${res.snapshot_id} · ${res.path} · reference start line ${state.line0 + 1}` +
+      ` · displayed lines ${res.start_line + 1}–${res.start_line + res.lines.length}`
+  }
+  const containsRefLine =
+    state.line0 >= res.start_line &&
+    state.line0 < res.start_line + res.lines.length
+  if (!containsRefLine) {
+    renderRefPreviewOutOfRange(panel, res, state)
+    return
+  }
+  const encoder = new TextEncoder()
+  let usedBytes = 0
+  let truncated = false
+  const lines: Array<{ lineNo: number; text: string; refStart: boolean }> = []
+  for (let index = 0; index < res.lines.length; index += 1) {
+    const sourceLine = res.lines[index]
+    let displayed = ''
+    for (const ch of sourceLine) {
+      const size = encoder.encode(ch).length
+      if (usedBytes + size > MAX_REF_PREVIEW_BYTES) {
+        truncated = true
+        break
+      }
+      displayed += ch
+      usedBytes += size
+    }
+    const lineNo = res.start_line + index
+    lines.push({
+      lineNo,
+      text: displayed,
+      refStart: lineNo === state.line0,
+    })
+    if (truncated) break
+    if (index < res.lines.length - 1) {
+      if (usedBytes + 1 > MAX_REF_PREVIEW_BYTES) {
+        truncated = true
+        break
+      }
+      usedBytes += 1
+    }
+  }
+  const body = el('div', 'xref-ref-preview-result')
+  body.dataset.snapshotId = res.snapshot_id
+  body.dataset.path = res.path
+  body.dataset.referenceLine = String(state.line0)
+  body.dataset.occurrenceKey = state.occurrenceKey
+  const linesEl = el('div', 'xref-ref-preview-lines')
+  for (const line of lines) {
+    const row = el(
+      'div',
+      line.refStart
+        ? 'xref-ref-preview-line xref-ref-preview-start'
+        : 'xref-ref-preview-line',
+    )
+    row.dataset.lineNumber = String(line.lineNo + 1)
+    row.dataset.referenceStart = String(line.refStart)
+    const no = el(
+      'span',
+      'xref-ref-preview-line-no',
+      String(line.lineNo + 1),
+    )
+    const text = el('span', 'xref-ref-preview-line-text')
+    text.textContent = line.text
+    row.appendChild(no)
+    row.appendChild(text)
+    if (line.refStart) {
+      row.appendChild(
+        el('span', 'xref-ref-preview-marker', 'reference start'),
+      )
+    }
+    linesEl.appendChild(row)
+  }
+  body.appendChild(linesEl)
+  if (truncated) {
+    const notice = el(
+      'div',
+      'xref-ref-preview-truncated',
+      `Preview truncated at ${MAX_REF_PREVIEW_BYTES} UTF-8 bytes for display (not full text; this is not a network response byte limit).`,
+    )
+    notice.setAttribute('role', 'status')
+    body.appendChild(notice)
+  }
+  panel.appendChild(body)
+}
+
+async function requestRefPreview(state: RefPreviewState) {
+  const {
+    token,
+    panel,
+    snapshot,
+    refPath,
+    line0,
+    epoch,
+    detail,
+    contextPath,
+    refsBox,
+  } = state
+  const isCurrent = () =>
+    refPreviewToken === token &&
+    refPreviewPanel?.token === token &&
+    refPreviewPanel.panel === panel &&
+    epoch === viewEpoch &&
+    detail === detailEpoch &&
+    snapshotId === snapshot &&
+    currentPath === contextPath &&
+    refsBox.isConnected &&
+    panel.isConnected
+  panel.querySelector('.xref-ref-preview-result')?.remove()
+  const oldLoading = panel.querySelector('.xref-ref-preview-loading')
+  if (oldLoading) oldLoading.remove()
+  const loading = el(
+    'div',
+    'loading xref-ref-preview-loading',
+    'Loading reference preview…',
+  )
+  panel.appendChild(loading)
+  const windowStart = Math.max(0, line0 - 2)
+  const windowEnd = line0 + 3
+  try {
+    const url =
+      `/api/v1/file?path=${qs(refPath)}` +
+      `&start_line=${windowStart}&end_line=${windowEnd}&snapshot_id=${qs(snapshot)}`
+    const res = await api<FileResponse>(url, { requireSnapshot: false })
+    if (!isCurrent()) {
+      clearStaleRefPreviewRequest(state)
+      return
+    }
+    if (res.snapshot_id !== snapshot) {
+      throw new SnapshotError(
+        `reference preview response snapshot_id ${String(res.snapshot_id)} does not match pinned snapshot ${snapshot}`,
+        409,
+        'snapshot_mismatch',
+      )
+    }
+    if (res.path !== refPath) {
+      throw new Error(
+        `reference preview response path ${String(res.path)} does not match requested path ${refPath}`,
+      )
+    }
+    if (
+      res.start_line !== windowStart ||
+      typeof res.end_line !== 'number' ||
+      res.end_line < res.start_line ||
+      res.end_line > windowEnd ||
+      !Array.isArray(res.lines) ||
+      res.lines.some((line) => typeof line !== 'string') ||
+      res.lines.length !== res.end_line - res.start_line ||
+      res.lines.length > 5
+    ) {
+      throw new Error('reference preview response has an invalid line window')
+    }
+    loading.remove()
+    renderRefPreview(panel, res, state)
+  } catch (e) {
+    if (!isCurrent()) {
+      clearStaleRefPreviewRequest(state)
+      return
+    }
+    loading.remove()
+    renderRefPreviewError(panel, e, state)
+  }
+}
+
+async function openRefPreview(
+  ref: RefLocation,
+  symbolId: number,
+  detail: number,
+  entry: HTMLButtonElement,
+  refsBox: HTMLElement,
+) {
+  if (
+    !snapshotId ||
+    currentPath === null ||
+    detail !== detailEpoch ||
+    !refsBox.isConnected ||
+    !entry.isConnected
+  ) {
+    return
+  }
+  const snapshot = snapshotId
+  const contextPath = currentPath
+  const epoch = viewEpoch
+  const token = ++refPreviewToken
+  xrefEl.querySelector('.xref-ref-preview-panel')?.remove()
+  const key = referenceOccurrenceKey(ref)
+  const panel = el('div', 'xref-ref-preview-panel')
+  panel.dataset.snapshotId = snapshot
+  panel.dataset.path = ref.path
+  panel.dataset.referenceLine = String(ref.start_line)
+  panel.dataset.referenceCharacter = String(ref.start_character)
+  panel.dataset.occurrenceKey = key
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', 'Reference source preview')
+  const state: RefPreviewState = {
+    token,
+    snapshot,
+    refPath: ref.path,
+    line0: ref.start_line,
+    character: ref.start_character,
+    occurrenceKey: key,
+    symbolId,
+    epoch,
+    detail,
+    contextPath,
+    entry,
+    refsBox,
+    panel,
+  }
+  refPreviewPanel = state
+  const head = el('div', 'xref-ref-preview-head')
+  head.appendChild(
+    el(
+      'div',
+      'xref-ref-preview-title',
+      `Reference preview · ${ref.path}:${ref.start_line + 1}`,
+    ),
+  )
+  const closeButton = el('button', 'xref-ref-preview-close', 'Close')
+  closeButton.type = 'button'
+  closeButton.setAttribute('aria-label', 'Close reference preview')
+  closeButton.onclick = () => {
+    if (refPreviewPanel?.token !== token) return
+    const hadFocusInside = panel.contains(document.activeElement)
+    refPreviewToken += 1
+    refPreviewPanel = null
+    panel.remove()
+    if (
+      entry.isConnected &&
+      (hadFocusInside || document.activeElement === document.body)
+    ) {
+      entry.focus()
+    }
+  }
+  head.appendChild(closeButton)
+  panel.appendChild(head)
+  panel.appendChild(
+    el(
+      'div',
+      'xref-ref-preview-meta',
+      `Pinned snapshot ${snapshot} · ${ref.path} · reference start line ${ref.start_line + 1}`,
+    ),
+  )
+  panel.appendChild(
+    el(
+      'div',
+      'loading xref-ref-preview-loading',
+      'Loading reference preview…',
+    ),
+  )
+  xrefEl.appendChild(panel)
+  await requestRefPreview(state)
+}
+
 async function showXref(
   line0: number,
   char0: number,
@@ -9068,6 +9476,7 @@ async function showXref(
   dismissFileBlamePanel()
   dismissFileDiffPanel()
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   const detail = ++detailEpoch
   xrefEl.replaceChildren(el('div', 'loading', 'Resolving…'))
   xrefEl.scrollTop = 0
@@ -9145,6 +9554,7 @@ function renderLocationHead(
   detail: number,
 ) {
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   xrefEl.replaceChildren()
   xrefEl.scrollTop = 0
   const head = el('div', 'xref-def')
@@ -9237,6 +9647,7 @@ function renderDefinitionHead(target: Target, title: string, detail: number) {
 function renderDefinitionChoices(target: Target, title: string, detail: number) {
   if (detail !== detailEpoch) return
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   xrefEl.replaceChildren()
   xrefEl.scrollTop = 0
   const head = el('div', 'xref-def')
@@ -9311,6 +9722,7 @@ async function navigateToTarget(target: Target, title: string, detail: number) {
 
 function renderXref(res: XrefResponse, detail: number) {
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   xrefEl.replaceChildren()
   xrefEl.scrollTop = 0
   const head = el('div', 'xref-def')
@@ -9353,6 +9765,7 @@ function renderXref(res: XrefResponse, detail: number) {
         } else {
           if (detail !== detailEpoch) return
           invalidateRelationshipsPanel()
+          invalidateRefPreviewPanel()
           xrefEl.replaceChildren()
           appendRelationshipsEntry(xrefEl, t.symbol_id, detail)
           void loadRefs(t.symbol_id, label, detail)
@@ -9409,6 +9822,7 @@ function renderXref(res: XrefResponse, detail: number) {
 async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   if (detail !== detailEpoch) return
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   const box = el('div', 'xref-refs')
   const head = el('div', 'xref-title', title || 'References')
   box.append(head, el('div', 'loading', 'Loading references…'))
@@ -9441,6 +9855,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
 
   const request = async (append: boolean) => {
     if (loading || detail !== detailEpoch) return
+    invalidateRefPreviewPanel()
     if (cursor != null && consumedCursors.has(cursor)) {
       showError(
         'Reference cursor loop detected; keeping the results already shown.',
@@ -9508,6 +9923,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       head.textContent = `${title || 'References'} (${shown}${res.complete ? '' : '+'})`
       if (!head.isConnected) box.appendChild(head)
       for (const r of res.references) {
+        const refRow = el('div', 'xref-ref-row')
         const b = el('button', 'xref-ref')
         b.append(
           el('span', 'xref-ref-loc', `${r.path}:${r.start_line + 1}:${r.start_character + 1}`),
@@ -9533,7 +9949,27 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
             recordChar: r.start_character,
           })
         }
-        box.appendChild(b)
+        refRow.appendChild(b)
+        const preview = el(
+          'button',
+          'file-link xref-ref-preview-open',
+          'Preview',
+        )
+        preview.type = 'button'
+        preview.dataset.refPath = r.path
+        preview.dataset.refLine = String(r.start_line)
+        preview.dataset.refCharacter = String(r.start_character)
+        preview.dataset.occurrenceKey = referenceOccurrenceKey(r)
+        preview.setAttribute(
+          'aria-label',
+          `Preview source at ${r.path} line ${r.start_line + 1} in pinned snapshot`,
+        )
+        preview.onclick = () => {
+          if (detail !== detailEpoch || !box.isConnected) return
+          void openRefPreview(r, symbolId, detail, preview, box)
+        }
+        refRow.appendChild(preview)
+        box.appendChild(refRow)
       }
       if (res.references.length === 0 && shown === 0) {
         box.appendChild(
@@ -9643,6 +10079,7 @@ async function applyUrlState(
   invalidateSymbolPrefixLocation()
   invalidateTreeDescendantPanel()
   invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
   const mode = normalizeSearchMode(state.mode)
   const q = searchQueryForMode(state.q ?? '', mode)
   searchInput.value = q
