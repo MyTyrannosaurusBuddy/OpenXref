@@ -27,7 +27,7 @@
 
 | 项 | 结论（脱敏） |
 |---|---|
-| `<AOSP_TREE>` | 存在且可读；manifest 默认 revision 绑定 `refs/heads/android17_beta3` |
+| `<AOSP_TREE>` | 存在且可读；manifest 默认 revision 为授权指定的 Android 17 beta3 revision（精确值仅存授权环境） |
 | 资源/权限 | 授权账户可读源树；索引/部署输出位于独立新建项目目录；源树未改动（核验后 `git status --porcelain` 仍为空） |
 | 选定语料 | 3 个独立单仓：`repo-a`（主部署）、`repo-b`、`repo-c`（身份/同名对照）；精确 repo 名称、路径与 revision 仅存授权环境 |
 | 部署目标 | 新建 `<DEPLOY_URL>` 子路径；使用独立后端进程/索引/web bundle，不覆盖既有 `xnu` 项目 |
