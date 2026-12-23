@@ -10,7 +10,11 @@
 //! `Searcher::symbol_name_substring_top_k(snapshot, query, Some(K))`, and
 //! serializes those exact entries/order/outcome/work counters. It never
 //! changes CURRENT, the production scan budget, the server or any persisted
-//! schema. The independent full-scan oracle lives in the Python harness
+//! schema. `--out` writes only a fresh report outside the read-only index tree
+//! through the shared `validate_report_output_path` / `write_report_new`
+//! guard (never overwrites, rejects reserved names, index-tree paths and
+//! symlink aliases into the tree); omitted `--out` still writes to stdout.
+//! The independent full-scan oracle lives in the Python harness
 //! (`tools/bench-symbol-substring-recall.py`).
 //!
 //! Build and run:
@@ -28,6 +32,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 
 use xref_index::symbol_substring_offline_router::OfflineBaseline108Reader;
+use xref_index::symbol_trigram_offline::{validate_report_output_path, write_report_new};
 use xref_index::{build_info, SymbolSubstringOutcome};
 
 fn parse_args() -> Result<(PathBuf, String, PathBuf, usize, Option<PathBuf>)> {
@@ -108,8 +113,32 @@ fn load_queries(path: &Path) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
+fn validate_probe_output(index_dir: &Path, out: Option<&Path>) -> Result<Option<PathBuf>> {
+    match out {
+        Some(path) => Ok(Some(
+            validate_report_output_path(index_dir, path)
+                .with_context(|| format!("invalid probe report output path {}", path.display()))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn write_probe_output(target: Option<&Path>, text: &str) -> Result<()> {
+    match target {
+        Some(path) => write_report_new(path, text)
+            .with_context(|| format!("write probe output {}", path.display())),
+        None => {
+            io::stdout().write_all(text.as_bytes())?;
+            Ok(())
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let (index_dir, snapshot, query_path, limit, out) = parse_args()?;
+    // Report output must be outside the read-only index tree and must be a
+    // fresh path created without overwriting. Validate before any work.
+    let output_target = validate_probe_output(&index_dir, out.as_deref())?;
     let queries = load_queries(&query_path)?;
 
     // Explicit published-generation reader on a truly non-writing immutable
@@ -186,15 +215,97 @@ fn main() -> Result<()> {
         "queries": results,
     });
     let text = serde_json::to_string_pretty(&report)? + "\n";
-    if let Some(path) = out {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create output directory {}", parent.display()))?;
-        }
-        fs::write(&path, &text)
-            .with_context(|| format!("write probe output {}", path.display()))?;
-    } else {
-        io::stdout().write_all(text.as_bytes())?;
-    }
+    write_probe_output(output_target.as_deref(), &text)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_index() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("index");
+        let generation = index.join("generations/gen-test");
+        fs::create_dir_all(&generation).unwrap();
+        fs::write(index.join("CURRENT"), "gen-test\n").unwrap();
+        fs::write(generation.join("index.sqlite"), "SQLITE_SENTINEL_BYTES").unwrap();
+        fs::write(generation.join("manifest.json"), "{\"sentinel\":true}\n").unwrap();
+        temp
+    }
+
+    #[test]
+    fn probe_output_rejects_inside_index_reserved_existing_and_symlink_alias() {
+        let temp = fixture_index();
+        let index = temp.path().join("index");
+        let generation = index.join("generations/gen-test");
+        let sentinel_files = [
+            index.join("CURRENT"),
+            generation.join("index.sqlite"),
+            generation.join("manifest.json"),
+        ];
+        let before: Vec<Vec<u8>> = sentinel_files
+            .iter()
+            .map(|path| fs::read(path).unwrap())
+            .collect();
+
+        for inside in [
+            index.join("new-report.json"),
+            generation.join("nested/new-report.json"),
+            index.join("..").join("index").join("report.json"),
+        ] {
+            let err = validate_probe_output(&index, Some(&inside)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("inside the read-only index tree"),
+                "{inside:?}: {err:#}"
+            );
+        }
+        for name in ["CURRENT", "index.sqlite", "manifest.json"] {
+            let reserved = temp.path().join("other-dir").join(name);
+            let err = validate_probe_output(&index, Some(&reserved)).unwrap_err();
+            assert!(format!("{err:#}").contains("reserved index file name"));
+            assert!(!reserved.exists());
+        }
+        let existing = temp.path().join("existing-report.json");
+        fs::write(&existing, "keep-me\n").unwrap();
+        let err = validate_probe_output(&index, Some(&existing)).unwrap_err();
+        assert!(format!("{err:#}").contains("already exists"));
+        write_probe_output(Some(&existing), "overwrite\n").unwrap_err();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep-me\n");
+
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link-to-index-db");
+            std::os::unix::fs::symlink(generation.join("index.sqlite"), &link).unwrap();
+            let err = validate_probe_output(&index, Some(&link)).unwrap_err();
+            assert!(format!("{err:#}").contains("inside the read-only index tree"));
+            assert_eq!(fs::read(&link).unwrap(), before[1]);
+        }
+
+        for (path, expected) in sentinel_files.iter().zip(before.iter()) {
+            assert_eq!(&fs::read(path).unwrap(), expected);
+        }
+        assert!(!index.join("new-report.json").exists());
+        assert!(!generation.join("nested").exists());
+    }
+
+    #[test]
+    fn probe_output_writes_fresh_outside_file_with_exact_text() {
+        let temp = fixture_index();
+        let index = temp.path().join("index");
+        let target = temp.path().join("reports/sub/probe.json");
+        let resolved = validate_probe_output(&index, Some(&target))
+            .unwrap()
+            .unwrap();
+        let text = "{\"schema_version\":1,\"kind\":\"sentinel\"}\n";
+        write_probe_output(Some(&resolved), text).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), text);
+        let err = validate_probe_output(&index, Some(&target)).unwrap_err();
+        assert!(format!("{err:#}").contains("already exists"));
+        assert!(matches!(
+            write_probe_output(Some(&resolved), "changed\n"),
+            Err(_)
+        ));
+        assert_eq!(fs::read_to_string(&target).unwrap(), text);
+    }
 }
