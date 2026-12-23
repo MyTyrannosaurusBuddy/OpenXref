@@ -22263,3 +22263,249 @@ test('qualified symbol mode reports errors, pinned Back/Forward and drops stale 
   await page.waitForTimeout(150)
   expect(requests.length).toBe(beforeOldPin)
 })
+
+test('qualified symbol container owns its IME composition lifecycle and submits the final value exactly once', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  await installMocks(page, {
+    symbolNameQualifiedCapability: true,
+    symbolLocationCapability: true,
+    symbolNameQualified: (url) => {
+      requests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const container = url.searchParams.get('container') ?? ''
+      const name = url.searchParams.get('name') ?? ''
+      return {
+        json: symbolNameQualifiedResponse(snapshot, container, name, [
+          symbolEntry(501, name, { kind: 'function', lang: 'c', container }),
+        ]),
+      }
+    },
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-qualified')
+  const container = page.locator('#symbol-qualified-container')
+  const input = page.locator('#search')
+  const pressSyntheticEnter = async (
+    locator: typeof container,
+    init: { isComposing: boolean; keyCode: number },
+  ) => {
+    await locator.evaluate(
+      (el, opts) => {
+        const event = new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          bubbles: true,
+          cancelable: true,
+          isComposing: opts.isComposing,
+        })
+        Object.defineProperty(event, 'keyCode', { value: opts.keyCode })
+        Object.defineProperty(event, 'which', { value: opts.keyCode })
+        el.dispatchEvent(event)
+      },
+      init,
+    )
+  }
+
+  await container.fill('Outer')
+  await input.fill('run')
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+
+  // Preserved event-level guards: IME candidate keys (isComposing or keyCode
+  // 229) never submit even when the container is not composing.
+  await pressSyntheticEnter(container, { isComposing: true, keyCode: 13 })
+  await pressSyntheticEnter(container, { isComposing: false, keyCode: 229 })
+  await page.waitForTimeout(100)
+  expect(requests).toHaveLength(0)
+  expect(page.url()).toBe(urlBefore)
+
+  // Container's own composition state: compositionstart -> composing input ->
+  // synthetic Enter(isComposing=false, keyCode=13) must be blocked without
+  // relying on the name input's searchImeComposing flag.
+  await container.evaluate((el) => {
+    el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    const field = el as HTMLInputElement
+    field.value = 'zhong'
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: true,
+        inputType: 'insertCompositionText',
+        data: 'zhong',
+      }),
+    )
+  })
+  await pressSyntheticEnter(container, { isComposing: false, keyCode: 13 })
+  await page.waitForTimeout(150)
+  expect(requests).toHaveLength(0)
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+
+  // compositionend + final Chinese value, then a normal Enter submits exactly
+  // once with the literal final value (no intermediate composing value, no
+  // duplicate submit).
+  await container.evaluate((el) => {
+    const field = el as HTMLInputElement
+    field.dispatchEvent(
+      new CompositionEvent('compositionend', { bubbles: true, data: '构造' }),
+    )
+    field.value = '构造'
+    field.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        isComposing: false,
+        inputType: 'insertCompositionText',
+        data: '构造',
+      }),
+    )
+  })
+  await container.press('Enter')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(1)
+  expect(requests).toHaveLength(1)
+  expect(requests[0].searchParams.get('container')).toBe('构造')
+  expect(requests[0].searchParams.get('name')).toBe('run')
+  await page.waitForTimeout(150)
+  expect(requests).toHaveLength(1)
+  const finalUrl = new URL(page.url())
+  expect(finalUrl.searchParams.get('container')).toBe('构造')
+  expect(finalUrl.searchParams.get('q')).toBe('run')
+  expect(finalUrl.searchParams.get('mode')).toBe('symbol-qualified')
+})
+
+test('empty-draft mode switch clears rendered qualified rows and resubmit recovers without late revive', async ({
+  page,
+}) => {
+  const qualifiedRequests: URL[] = []
+  const locationRequests: URL[] = []
+  const fallbackRequests: string[] = []
+  let releaseLocation!: () => void
+  let markLocationStarted!: () => void
+  const locationGate = new Promise<void>((resolve) => {
+    releaseLocation = resolve
+  })
+  const locationStarted = new Promise<void>((resolve) => {
+    markLocationStarted = resolve
+  })
+  await installMocks(page, {
+    symbolNameQualifiedCapability: true,
+    symbolLocationCapability: true,
+    symbolNameQualified: (url) => {
+      qualifiedRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const container = url.searchParams.get('container') ?? ''
+      const name = url.searchParams.get('name') ?? ''
+      return {
+        json: symbolNameQualifiedResponse(snapshot, container, name, [
+          symbolEntry(601, name, { kind: 'function', lang: 'c', container }),
+        ]),
+      }
+    },
+    symbolLocationGate: async (url) => {
+      locationRequests.push(url)
+      markLocationStarted()
+      await locationGate
+    },
+    symbolLocation: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      return {
+        json: symbolLocationLocated(
+          snapshot,
+          id,
+          symbolEntry(id, 'run', { container: 'Outer' }),
+          { path: 'src/defs.c', role: 'definition', line: 1 },
+        ),
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/symbols' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/symbols/name-prefix' ||
+      pathname === '/api/v1/symbols/name-substring'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-qualified')
+  const container = page.locator('#symbol-qualified-container')
+  const input = page.locator('#search')
+  await container.fill('Outer')
+  await input.fill('run')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(1)
+
+  // Start a candidate location request and leave it pending.
+  await page.locator('.symbol-qualified-hit').click()
+  await locationStarted
+  const submittedUrl = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+
+  // Empty draft + mode switch must clear the stale rendered qualified row
+  // instead of leaving a dead interactive button, without re-running a search
+  // or rewriting the URL/history.
+  await input.fill('')
+  await page.selectOption('#search-mode', 'full')
+  const inactive = page.locator('.symbol-qualified-inactive')
+  await expect(inactive).toBeVisible()
+  await expect(inactive).toContainText(
+    'This Qualified symbol search is no longer active',
+  )
+  await expect(inactive).toContainText(
+    'Submit a new Qualified symbol search to continue',
+  )
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-qualified-empty')).toHaveCount(0)
+  await expect(page.locator('.symbol-location-message')).toHaveCount(0)
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(container).toBeHidden()
+  expect(qualifiedRequests).toHaveLength(1)
+  expect(locationRequests).toHaveLength(1)
+  expect(fallbackRequests).toEqual([])
+  expect(page.url()).toBe(submittedUrl)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+
+  // Late location response after the mode switch cannot open the editor,
+  // revive rows/messages or rewrite the URL.
+  releaseLocation()
+  await page.waitForTimeout(150)
+  await expect(inactive).toBeVisible()
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-location-message')).toHaveCount(0)
+  await expect(page.locator('#editor')).toBeHidden()
+  expect(page.url()).toBe(submittedUrl)
+
+  // Returning to Qualified does not auto-run; explicit resubmit recovers.
+  await page.selectOption('#search-mode', 'symbol-qualified')
+  await expect(inactive).toBeVisible()
+  await expect(container).toBeVisible()
+  await expect(container).toHaveValue('Outer')
+  await expect(input).toHaveValue('')
+  expect(qualifiedRequests).toHaveLength(1)
+  await input.fill('run')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(1)
+  await expect(inactive).toHaveCount(0)
+  expect(qualifiedRequests).toHaveLength(2)
+
+  // An unrelated non-empty Full search is untouched by the empty-draft switch
+  // back to Full: its normal rows remain visible.
+  await input.fill('panic')
+  await page.selectOption('#search-mode', 'full')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+  await input.fill('')
+  await page.selectOption('#search-mode', 'symbol-qualified')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('.symbol-qualified-inactive')).toHaveCount(0)
+  expect(fallbackRequests.every((pathname) => pathname === '/api/v1/search')).toBe(
+    true,
+  )
+})

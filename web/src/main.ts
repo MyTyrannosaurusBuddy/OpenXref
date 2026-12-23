@@ -1406,6 +1406,7 @@ function syncSymbolQualifiedContainerInput() {
     symbolNameQualifiedModeAvailable()
   qualifiedContainerInput.hidden = !active
   qualifiedContainerInput.disabled = !active
+  if (!active) qualifiedContainerImeComposing = false
 }
 
 /** Absolute source line (0-based) of the first line in the editor. */
@@ -1437,6 +1438,9 @@ let focusIntentSeq = 0
 /** Search input IME composition state; programmatic focus must not disturb
  * active composition or move its selection. */
 let searchImeComposing = false
+/** The qualified container input owns an independent composition lifecycle;
+ * it must never rely on `searchImeComposing` from the name input. */
+let qualifiedContainerImeComposing = false
 type SpanState = 'unavailable' | 'partial' | 'complete'
 /** Complete blocks undecorated clicks; partial keeps the fallback. */
 let spanState: SpanState = 'unavailable'
@@ -3585,6 +3589,24 @@ function invalidateSymbolQualifiedSearch() {
   cancelPendingSymbolQualifiedFirstPage()
   symbolQualifiedRequestSeq += 1
   activeSymbolQualifiedCandidates = null
+}
+
+/** Leaving Qualified with no submittable draft must not leave stale rendered
+ * qualified result rows interactive (or keep the stale Qualified meta). Only
+ * replace already-rendered qualified results with an explicit inactive prompt;
+ * other modes' results are never touched and no search is re-run. */
+function deactivateRenderedSymbolQualifiedResults() {
+  const rendered = resultsEl.querySelector(
+    '.symbol-qualified-hit, .symbol-qualified-truncated, .symbol-qualified-budget, .symbol-qualified-missing, .symbol-qualified-empty, .symbol-qualified-error',
+  )
+  if (!rendered) return
+  const inactive = el(
+    'div',
+    'path-prefix-inactive symbol-qualified-inactive',
+    'This Qualified symbol search is no longer active. Submit a new Qualified symbol search to continue.',
+  )
+  inactive.setAttribute('role', 'status')
+  resultsEl.replaceChildren(inactive)
 }
 
 function invalidateSymbolPrefixLocation() {
@@ -8800,8 +8822,16 @@ window.addEventListener('popstate', () => {
   void applyUrlState(readUrlState(), { restoreSearchFocus: true })
 })
 
+qualifiedContainerInput.addEventListener('compositionstart', () => {
+  qualifiedContainerImeComposing = true
+})
+qualifiedContainerInput.addEventListener('compositionend', () => {
+  qualifiedContainerImeComposing = false
+})
 qualifiedContainerInput.addEventListener('keydown', (e) => {
-  if (searchImeComposing || e.isComposing || e.keyCode === 229) return
+  if (qualifiedContainerImeComposing || e.isComposing || e.keyCode === 229) {
+    return
+  }
   if (e.key === 'Enter') {
     e.preventDefault()
     void doSearch()
@@ -9044,7 +9074,10 @@ searchModeEl.addEventListener('change', () => {
   const mode = normalizeSearchMode(searchModeEl.value)
   syncSymbolQualifiedContainerInput()
   const q = searchQueryForMode(searchInput.value, mode)
-  if (!q) return
+  if (!q) {
+    deactivateRenderedSymbolQualifiedResults()
+    return
+  }
   void runSearch(q, true, mode)
 })
 

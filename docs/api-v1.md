@@ -3753,15 +3753,23 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
 - **独立请求归属/迟到响应**：新增独立 `symbolQualifiedRequestSeq` /
   `activeSymbolQualifiedFirstPage` / `activeSymbolQualifiedCandidates` 以及
   `.symbol-qualified-inactive`；不改变既有 `viewEpoch`/`searchRequestSeq`/
-  `detailEpoch` 语义。空草稿切换模式取消 pending first page 并替换
-  `Searching…` 为 inactive；较新查询/其他模式/旧代响应不会覆盖当前结果或
+  `detailEpoch` 语义。空草稿切换模式时：取消 pending first page 并替换
+  `Searching…` 为 inactive；若已渲染旧的 qualified 结果/可交互行，则把它们
+  替换为同一 `.symbol-qualified-inactive` 明确提示（不重跑搜索、不改
+  URL/history、不触碰其他模式正常结果），切回 Qualified 需显式提交恢复，
+  迟到 first-page/location 响应不能复活。container 输入维护独立 IME
+  composition 生命周期（`compositionstart`/`compositionend`，保留
+  `isComposing`/229 保护），不依赖 name 输入状态，`compositionend` 后正常
+  Enter 只提交一次最终值；较新查询/其他模式/旧代响应不会覆盖当前结果或
   触发 location；后端 400/409/503/500/502 显示
   `.symbol-qualified-error` 的 `data-http-status`/`data-error-code` 与明确文案。
 - **测试与复现**：
-  - `web/tests/xref-nav.spec.ts` 新增 4 个 hermetic mock 控制（能力门禁两项、
+  - `web/tests/xref-nav.spec.ts` 新增 6 个 hermetic mock 控制（能力门禁两项、
     explicit-only/独立字面输入/URL 编码一次/四态/候选定位与 no_readable、
     400/409/503/500/502 错误、pinned Back/Forward、空草稿取消与迟到响应丢弃、
-    capability 关闭零请求与旧模式回归）；
+    container 独立 IME composition 生命周期与中文最终值一次提交、空草稿切
+    模式清除旧已渲染 qualified 行/迟到 location 不复活/切回再提交恢复与其他
+    模式正常结果不受影响、capability 关闭零请求与旧模式回归）；
   - `web/tests/symbol-qualified-real.e2e.ts` **1 passed（真实 Git 两代 A/B +
     实际 TCP `xref serve --snapshot --symbol-name-qualified` + Chromium）**：
     现有 pipeline 真实填充 `Outer.run`/`Other.run`、`Café.método`/`Cafe.método`、
