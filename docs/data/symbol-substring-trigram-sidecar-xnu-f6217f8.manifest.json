@@ -1,0 +1,319 @@
+{
+  "schema_version": 1,
+  "kind": "openxref-symbol-substring-trigram-sidecar-manifest",
+  "tool": "tools/bench-symbol-substring-trigram-sidecar.py",
+  "boundary": "Offline Rust explicit sidecar file prototype over one fixed public XNU snapshot (commit f6217f891ac0bb64f3d375211650a4c1ff8ca1ea, L1 heuristic index). Sidecar files are explicit offline artifacts written only outside the formal index tree; this ticket does not modify production schema, INDEX_FORMAT, generation/release/GC, service/API/Web, default search or the #108 short-query policy, does not implement incremental updates or production persistence lifecycle, and the measurements are not an AOSP extrapolation or production SLO. No spliced baseline+prototype routing is implemented or tested.",
+  "limitations": [
+    "Single fixed public XNU snapshot, fixed 36 baseline + 16 holdout frozen queries; no AOSP/private corpus extrapolation.",
+    "Explicit offline sidecar format version 1 is prototype-only, not the production index format; sidecar files live only outside the index tree under the harness output directory.",
+    "Only offline roundtrip and fresh-process cost are accepted here; production sidecar persistence lifecycle, incremental updates, GC/release integration and service wiring are out of scope.",
+    "Short (<3 UTF-8 bytes) queries remain explicitly unsupported in the trigram prototype; existing #108 behavior is unchanged and no spliced route is implemented.",
+    "Process RSS includes binary/runtime/allocator/open history and is kept separate from structural logical-memory estimates; latency/memory are observations under normal (not dropped) page cache, no pass/fail SLO threshold."
+  ],
+  "environment": {
+    "platform": "Linux-5.4.0-148-generic-x86_64-with-glibc2.29",
+    "system": "Linux",
+    "machine": "x86_64",
+    "kernel": "5.4.0-148-generic",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "cpu_count": 256,
+    "ram_total_kb": 528179952,
+    "load_average_start": [
+      13.31,
+      13.89,
+      13.32
+    ],
+    "disk_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-sidecar-114-final2",
+    "disk_free_bytes": 2738400161792,
+    "disk_total_bytes": 22822030147584,
+    "python": "3.8.10",
+    "os_page_cache_dropped": false,
+    "timing_note": "Python prototype single-process wall/library-call observations; no cache drop, no SLO/pass threshold"
+  },
+  "corpus": {
+    "repository": "apple-oss-distributions/xnu",
+    "clone_url": "https://github.com/apple-oss-distributions/xnu.git",
+    "commit": "f6217f891ac0bb64f3d375211650a4c1ff8ca1ea",
+    "revision_subject": "xnu-12377.1.9",
+    "clean": true,
+    "tracked_files": 5698,
+    "total_bytes": 81118870,
+    "digest_algorithm": "sha256 over sorted git-ls-files paths: path_utf8 + NUL + sha256(file_bytes)_hex + LF",
+    "digest_sha256": "2cff3857b1315618e4b3860e0875e4fba8901a452a943ecd55182c30189b472a"
+  },
+  "index": {
+    "artifact": {
+      "index_dir": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final2/index",
+      "generation": "gen-1797987372992",
+      "format": 22,
+      "extractor_version": 43,
+      "builder": {
+        "commit": "1900462043f5174bc66df99b4eeabf70ac87a557",
+        "dirty": "false",
+        "index_format": 22,
+        "version": "0.1.0"
+      },
+      "manifest_sha256": "90155df7006f586f6d5e50e0db57770d15c4cc06067cecb1a6519cb7bd2c33a0",
+      "sqlite_sha256": "8e9577543e12641544a352acbaf7328ba14eb331ca0ff7e9531b5bcd41cbef3a",
+      "sqlite_bytes": 909811712,
+      "sqlite_counts": {
+        "files": 5683,
+        "symbols": 399018,
+        "refs": 2215111
+      },
+      "actual_symbols": 399018
+    },
+    "snapshot_read_only_mode": "read-only SQLite URI + read-only snapshot inspection; sidecar files and probe reports are created only outside the formal index tree",
+    "snapshot_read_only_verified": true,
+    "index_tree_paths_and_sizes_unchanged": true,
+    "index_tree_entry_count": 4328
+  },
+  "query_sets": {
+    "baseline_111": {
+      "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-queries.json",
+      "sha256": "97900604147c24f26aa1c9ffb346602695626350cd4a90988499bff0d7a3c0a0",
+      "query_count": 36,
+      "selection_rule": {
+        "version": 1,
+        "frozen_before_108_results": true,
+        "oracle_only_source": true,
+        "summary": "Fixed 36 literal queries selected from the pinned XNU symbol table distribution and crafted no-hit tokens before running any #108 substring result; no query is removed, replaced or cherry-picked after seeing #108 outcomes.",
+        "sorted_row_order": "UTF-8 symbol name bytes ascending, then symbol_id ascending; 1-based ordinal over all symbols in the pinned generation.",
+        "tag_definitions": {
+          "no_hit": "Independent oracle has zero literal substring matches in the pinned symbol table.",
+          "high_frequency": "Independent oracle has at least 1000 matching symbol rows.",
+          "medium_frequency": "Independent oracle has 21..999 matching symbol rows.",
+          "sparse": "Independent oracle has 1..20 matching symbol rows.",
+          "middle_match": "At least one oracle match starts strictly after byte 0 and ends before the end of the name (strict interior match).",
+          "end_match": "At least one oracle match ends at the final byte of the name (suffix match, including whole-name matches only when a longer name also ends with it).",
+          "whole_name": "Query is the full name of the fixed sorted-row anchor symbol.",
+          "lex_early": "First oracle match ordinal is in the first lexicographic third (1..floor(N/3)).",
+          "lex_mid": "First oracle match ordinal is in the middle lexicographic third (floor(N/3)+1..floor(2N/3)).",
+          "lex_late": "First oracle match ordinal is in the last lexicographic third (floor(2N/3)+1..N).",
+          "within_budget": "First oracle match ordinal is <= 4096 (inside the #108 single-cursor scan budget).",
+          "outside_budget": "First oracle match ordinal is > 4096 (outside the #108 single-cursor scan budget).",
+          "budget_boundary": "First oracle match ordinal is exactly 4096 or 4097, straddling the fixed 4096-row scan budget.",
+          "k_saturated_within_budget": "At least K+1=21 oracle matches occur within the first 4096 sorted rows, so the accepted #108 K+1 lookahead should saturate as truncated before the scan budget.",
+          "budget_partial_full_k": "Exactly K=20 oracle matches occur within the first 4096 sorted rows and no 21st match occurs before the budget, so the expected state is budget_exhausted with 20 entries (not complete/truncated despite full-K count)."
+        },
+        "fixed_construction": [
+          "no_hit_*: four fixed tokens (three ASCII, one Unicode) verified absent by the independent oracle; retained as no-hit controls.",
+          "high_*: fixed identifier fragments _lock, err, read, thread, buf, _t; oracle frequencies are >1000; buf intentionally has its first match at row 7900 (outside 4096) while thread/read/err/_t first match at rows 361/361/379/361 (inside 4096).",
+          "lex_*/boundary: full symbol names at fixed sorted-row anchors 200 (0.05%), 400 (0.1%), 3991 (1%), 4096 and 4097 (budget boundary), 99755 (25% anchor coal_list), 199492 (50% anchor key_larval_lifetime), 219458 (55% anchor mach_syscall_name_table), 299264 (75% anchor recordCrash), 379068 (95% anchor uuidsz), 391038 (98% anchor vp_zerocopy), 399017 (99.99% anchor ~safe_allocation); key_len is the full name at anchor row 199510 and intentionally documents that a short substring can first match earlier (row 71094) than its anchor because of suffix/prefix overlap.",
+          "mid_*/end_*: literal fragments taken from fixed anchor names or fixed identifier endings: KOBJECT_RDESC (interior of IPC_KOBJECT_RDESC_MAX), RNO_EP (interior slice of BSM_ERRNO_EPROCLIM), JECT_R (interior slice of IPC_KOBJECT_RDESC_MAX), ordCra (interior slice of recordCrash), _lock (fixed common fragment with middle+suffix matches), EPROCLIM (suffix of BSM_ERRNO_EPROCLIM).",
+          "medium_*: fixed fragments syscall, dispatch, wql with oracle total matches 233, 181, 72 and mixed middle/suffix matches.",
+          "dense_early_*: fixed uppercase/common fragments SET, MAX, _S, _T whose oracle table has at least K+1=21 matches inside the first 4096 rows (verified from the oracle symbol table), to cover the saturated truncated state; partial_k_PAGE has exactly K=20 oracle matches inside the first 4096 rows and a 21st after the budget, to cover budget_exhausted with a full-K result.",
+          "All 36 queries are frozen as a single set; selection used only the independent symbol table oracle/distribution, never #108 returned entries or outcome."
+        ]
+      },
+      "tag_counts": {
+        "no_hit": 4,
+        "high_frequency": 10,
+        "lex_early": 25,
+        "middle_match": 14,
+        "end_match": 11,
+        "within_budget": 15,
+        "outside_budget": 17,
+        "sparse": 17,
+        "whole_name": 12,
+        "budget_boundary": 2,
+        "medium_frequency": 5,
+        "lex_mid": 2,
+        "lex_late": 5,
+        "k_saturated_within_budget": 4,
+        "budget_partial_full_k": 1
+      }
+    },
+    "holdout": {
+      "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-holdout-queries.json",
+      "sha256": "a2deba44752cd518ba4bdd143cb87423cebe57bd558b9ae078dac44750b644eb",
+      "query_count": 16,
+      "selection_rule": {
+        "version": 1,
+        "frozen_before_prototype_results": true,
+        "oracle_only_source": true,
+        "summary": "16 independent holdout queries frozen from the pinned XNU symbol table oracle facts and fixed boundary/literal cases before running the trigram prototype; baseline #111 36 queries and order are retained unchanged and no holdout case is removed or replaced after seeing results.",
+        "fixed_construction": [
+          "short_*: fixed 2-byte UTF-8/ASCII literals ('ab', 'é', '_x') that the prototype must classify unsupported (<3 UTF-8 bytes), distinct from no-match; 'ab' and '_x' deliberately have oracle matches and are still unsupported.",
+          "boundary_*: fixed 3-byte UTF-8 literal '中' (supported lower byte boundary, zero oracle matches) to contrast with 2-byte 'é'.",
+          "literal_*: fixed literals exposing ordinary characters: 'operator+' (+), 'void*' (* in parser-derived symbol text), 'a_b' (_, oracle matches), 'a%b' (% literal, no wildcard, zero oracle matches).",
+          "nfc/nfd: 'café' (precomposed UTF-8) and 'cafe\\u0301' (decomposed combining sequence), distinct byte strings; no Unicode normalization.",
+          "false_candidate/no_hit: fixed 'abcde' and 'holdout_absent_qzxv_trigram' literals verified absent by the oracle; exact recheck/negative-gram paths must never be treated as unsupported.",
+          "sparse/high: oracle-frequency-calibrated fixed names 'proc_lock' (10 matches), 'task_create' (6 matches, first match row 353115), 'error' (4089 matches), 'result' (1726 matches); no cherry-pick removal after prototype results."
+        ]
+      },
+      "tag_counts": {
+        "short_unsupported": 3,
+        "utf8_3byte_boundary": 1,
+        "literal_plus": 1,
+        "literal_star": 1,
+        "literal_underscore": 1,
+        "literal_percent": 1,
+        "no_hit": 3,
+        "nfc": 1,
+        "nfd": 1,
+        "false_candidate": 1,
+        "sparse": 2,
+        "late_first_match": 1,
+        "high_frequency": 2
+      }
+    },
+    "combined_order": {
+      "query_count": 52,
+      "order_sha256": "239d17ad6a75996ddb2f27f203bcd3019c750887bcfe06f64bc465089d24fe3e",
+      "ids": [
+        "no_hit_ascii_1",
+        "no_hit_ascii_2",
+        "no_hit_ascii_3",
+        "no_hit_unicode_1",
+        "high_thread",
+        "high_read",
+        "high_err",
+        "high_underscore_t",
+        "high_buf",
+        "lex_early_0005pct",
+        "lex_early_01pct",
+        "lex_early_1pct",
+        "lex_boundary_inside_4096",
+        "lex_boundary_outside_4097",
+        "lex_mid_25pct",
+        "anchor_key_len",
+        "lex_mid_50pct",
+        "lex_mid_55pct",
+        "lex_late_75pct",
+        "lex_late_95pct",
+        "lex_late_98pct",
+        "lex_late_9999pct",
+        "mid_KOBJECT_RDESC",
+        "mid_RNO_EP",
+        "mid_JECT_R",
+        "mid_ordCra",
+        "mid_lock",
+        "end_EPROCLIM",
+        "medium_syscall",
+        "medium_dispatch",
+        "medium_wql",
+        "dense_early_SET",
+        "dense_early_MAX",
+        "dense_early_underscore_S",
+        "dense_early_underscore_T",
+        "partial_k_PAGE",
+        "holdout_short_ab",
+        "holdout_short_e_acute",
+        "holdout_short_underscore_x",
+        "holdout_boundary_zhong",
+        "holdout_literal_plus_operator",
+        "holdout_literal_star_void",
+        "holdout_literal_underscore",
+        "holdout_literal_percent_no_hit",
+        "holdout_nfc",
+        "holdout_nfd",
+        "holdout_false_candidate_abcde",
+        "holdout_sparse_proc_lock",
+        "holdout_sparse_task_create",
+        "holdout_high_error",
+        "holdout_high_result",
+        "holdout_no_hit_absent_gram"
+      ]
+    }
+  },
+  "memory_113_archive": {
+    "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-rust-xnu-f6217f8.results.json",
+    "sha256": "b5a9e2726d8284bea8c7be68952de312d2b2f00e33ec3116f1838679a9504498",
+    "query_count": 52,
+    "validation_failures": []
+  },
+  "sidecar": {
+    "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-sidecar-114-final2/runs/run-1/build-sidecar.bin",
+    "relative_path": "runs/run-1/build-sidecar.bin",
+    "format": "explicit offline prototype OXTRSIDE v1 (not production index format)",
+    "magic": "OXTRSIDE",
+    "format_version": 1,
+    "bytes": 4576880,
+    "sha256": "9b0f01f48aa8cf4dd21b3af7596ec5eb3c78ba40d03eef265afcfeac4ea24a2b",
+    "blake3": "aae286a6e437c9681008b420d30c80dfb9486f66e37527319eb10206f61462e1",
+    "written_outside_index_tree": true,
+    "deterministic_across_build_runs": true,
+    "input_unchanged_after_all_opens": true,
+    "persistent_sidecar_written_inside_index": false
+  },
+  "sidecar_probe": {
+    "binary_path": "/home/wangxiaojian3/openxref-bench/symbol_substring_trigram_sidecar_probe-114-final",
+    "binary_sha256": "4031881dae3a5a5934106f287d288a6d705eb3b53b2a74f9e56d07696c20b4dd",
+    "tool": {
+      "commit": "b24bf87dc7ce350e5eeda3bec7ed01c86e948496",
+      "dirty": "false",
+      "index_format": 22,
+      "source": "crates/xref-index/examples/symbol_substring_trigram_sidecar_probe.rs",
+      "version": "0.1.0"
+    },
+    "environment": {
+      "arch": "x86_64",
+      "cpu_count": 64,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "kernel_release": "5.4.0-148-generic",
+      "load_average_start": [
+        13.19,
+        13.85,
+        13.32
+      ],
+      "os": "linux",
+      "os_page_cache_dropped": false,
+      "platform": "linux-x86_64",
+      "ram_total_kb": 528179952,
+      "timing_note": "Rust offline sidecar probe single-process observations; no cache drop, no SLO/pass threshold"
+    },
+    "repeats": 100,
+    "runs_per_mode": 3,
+    "run_order": [
+      [
+        "build-1",
+        "open-1"
+      ],
+      [
+        "build-2",
+        "open-2"
+      ],
+      [
+        "build-3",
+        "open-3"
+      ]
+    ]
+  },
+  "measurement_conditions": {
+    "fresh_process_per_run": true,
+    "runs_per_mode": 3,
+    "repeats_per_query": 100,
+    "os_page_cache_dropped": false,
+    "normal_cache": true,
+    "run_order": "build-N then open-N for N=1..runs; all open runs read the fresh deterministic sidecar created by build run 1; no sleeps/cache drop",
+    "measurement_note": "latency/memory observations only; no SLO or must-be-faster threshold"
+  },
+  "status": "success",
+  "failed_reasons": [],
+  "created_unix": 1797995187,
+  "elapsed_wall_s": 19.475,
+  "metric_definitions": {
+    "sidecar_format": "Explicit offline OXTRSIDE format v1 magic + version/flags + full binding identity (snapshot_id, canonical database_path, symbol_count, blake3 symbol_table_fingerprint) + index stats + sorted grams + delta-varint sorted postings + blake3 checksum trailer; not production INDEX_FORMAT.",
+    "identity_binding": "Sidecar is bound to full pinned snapshot identity (canonical database path + generation) and symbol-table blake3 fingerprint/count; same generation name in another root is rejected; no fallback/rebuild/CURRENT switch.",
+    "corruption_rejection": "Wrong magic/version, truncated/missing file, checksum mismatch, inconsistent counts/order/out-of-range ordinals or wrong snapshot/symbol table are typed rejected; read-only inputs are not modified or locked.",
+    "bounded_decode": "Sidecar is read via 64 KiB buffered streaming with bounded string/count allocations and checksum verification; never fs::read whole file then parse.",
+    "fresh_process_measurement": "Each build and open run is a separate fresh probe process; build measures in-memory index build phases; open measures loading snapshot symbol table + bounded sidecar decode/identity validation/checksum; index_ready_plus_first_query_ns adds the first query elapsed; sidecar write time reported separately; normal page cache, no cache drop, runs/repeats recorded; observations only, no speed pass/fail threshold.",
+    "process_rss_vs_logical": "Process RSS from /proc/self/status includes binary/runtime/allocator/open history; structural logical-memory estimate is separate structural bytes.",
+    "roundtrip": "Build (in-memory), open (sidecar), and archived #113 memory baseline must have item-identical outcome/partial_reason/entries identity/order/work counters for all frozen 52 queries; independent oracle validates all."
+  },
+  "output_files": [
+    "manifest.json",
+    "probe-queries.json",
+    "results.json",
+    "runs/run-1/build-report.json",
+    "runs/run-1/build-sidecar.bin",
+    "runs/run-1/open-report.json",
+    "runs/run-2/build-report.json",
+    "runs/run-2/build-sidecar.bin",
+    "runs/run-2/open-report.json",
+    "runs/run-3/build-report.json",
+    "runs/run-3/build-sidecar.bin",
+    "runs/run-3/open-report.json"
+  ]
+}

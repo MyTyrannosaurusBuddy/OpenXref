@@ -688,6 +688,7 @@ def main():
                     "sidecar_write": sidecar_write,
                     "build": build_report.get("build"),
                     "memory_process": build_report.get("memory_process"),
+                    "environment": build_report.get("environment") or {},
                     "peak_rss_kb": build_peak,
                 }
             )
@@ -796,6 +797,7 @@ def main():
                     "first_query_elapsed_ns": open_report.get("first_query_elapsed_ns"),
                     "sidecar_load": open_load,
                     "memory_process": open_report.get("memory_process"),
+                    "environment": open_report.get("environment") or {},
                     "peak_rss_kb": open_peak,
                 }
             )
@@ -871,6 +873,7 @@ def main():
             "binary_path": str(probe),
             "binary_sha256": RECALL.file_sha256(probe),
             "tool": first_build_report.get("tool") or {},
+            "environment": first_build_report.get("environment") or {},
         }
         manifest["sidecar_probe"]["repeats"] = args.repeats
         manifest["sidecar_probe"]["runs_per_mode"] = args.runs

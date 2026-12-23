@@ -58,7 +58,10 @@ UTF-8 三字节 gram 候选索引并与 #108 baseline / #112 Python 原型逐项
   `Searcher::open_generation(Path::new(""), index_dir, generation)` 打开，
   复用其 snapshot/store 规范路径 + meta.generation 校验，并再次确认
   `store.is_read_only()`；随后从只读 SQLite 读取 symbols，释放连接后在内存中
-  保留符号表与 postings。模块**没有**接受 `Vec<Symbol>`、外部符号表或切换到
+  保留符号表与 postings。（#114 为满足输入严格只读，离线符号加载改为
+  manifest generation/format + SQLite meta/relationship 校验后用
+  `mode=ro&immutable=1` 读取，避免普通 WAL 只读连接创建/触碰
+  `index.sqlite-shm`；#113 归档测量二进制 `9f057410` 仍是当时的实现。）模块**没有**接受 `Vec<Symbol>`、外部符号表或切换到
   另一 generation 的构造/查询入口；索引字段私有。
 - **查询也强制 pin**：`OfflineTrigramIndex::query(snapshot_id, query)` 要求显式
   `snapshot_id` 等于绑定 generation；不一致返回 typed
