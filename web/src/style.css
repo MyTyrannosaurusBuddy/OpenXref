@@ -1807,7 +1807,8 @@ body.xref-resizing {
   min-width: 0;
 }
 
-.xref-ref-preview-open {
+.xref-ref-preview-open,
+.xref-location-preview-open {
   flex: 0 0 auto;
   align-self: flex-start;
   font-size: 10.5px;
@@ -1820,7 +1821,8 @@ body.xref-resizing {
   white-space: nowrap;
 }
 
-.xref-ref-preview-open:hover {
+.xref-ref-preview-open:hover,
+.xref-location-preview-open:hover {
   background: var(--hover);
 }
 
@@ -2044,7 +2046,8 @@ body.xref-resizing {
   font-weight: 600;
 }
 
-.xref-ref-preview-panel {
+.xref-ref-preview-panel,
+.xref-location-preview-panel {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2054,14 +2057,16 @@ body.xref-resizing {
   min-width: 0;
 }
 
-.xref-ref-preview-head {
+.xref-ref-preview-head,
+.xref-location-preview-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
 
-.xref-ref-preview-title {
+.xref-ref-preview-title,
+.xref-location-preview-title {
   color: var(--accent);
   font-weight: 600;
   font-size: 12px;
@@ -2069,7 +2074,9 @@ body.xref-resizing {
 }
 
 .xref-ref-preview-close,
-.xref-ref-preview-retry {
+.xref-ref-preview-retry,
+.xref-location-preview-close,
+.xref-location-preview-retry {
   border: 1px solid var(--border);
   background: var(--panel-2);
   color: var(--text);
@@ -2081,24 +2088,29 @@ body.xref-resizing {
 }
 
 .xref-ref-preview-close:hover,
-.xref-ref-preview-retry:hover {
+.xref-ref-preview-retry:hover,
+.xref-location-preview-close:hover,
+.xref-location-preview-retry:hover {
   background: var(--hover);
 }
 
-.xref-ref-preview-meta {
+.xref-ref-preview-meta,
+.xref-location-preview-meta {
   color: var(--muted);
   font-size: 11.5px;
   overflow-wrap: anywhere;
 }
 
-.xref-ref-preview-result {
+.xref-ref-preview-result,
+.xref-location-preview-result {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
 }
 
-.xref-ref-preview-lines {
+.xref-ref-preview-lines,
+.xref-location-preview-lines {
   display: flex;
   flex-direction: column;
   border: 1px solid var(--border);
@@ -2108,7 +2120,8 @@ body.xref-resizing {
   min-width: 0;
 }
 
-.xref-ref-preview-line {
+.xref-ref-preview-line,
+.xref-location-preview-line {
   display: flex;
   align-items: baseline;
   gap: 6px;
@@ -2119,11 +2132,13 @@ body.xref-resizing {
   white-space: pre;
 }
 
-.xref-ref-preview-start {
+.xref-ref-preview-start,
+.xref-location-preview-start {
   background: #fff8c5;
 }
 
-.xref-ref-preview-line-no {
+.xref-ref-preview-line-no,
+.xref-location-preview-line-no {
   flex: 0 0 auto;
   min-width: 2.5em;
   text-align: right;
@@ -2131,23 +2146,27 @@ body.xref-resizing {
   user-select: none;
 }
 
-.xref-ref-preview-line-text {
+.xref-ref-preview-line-text,
+.xref-location-preview-line-text {
   white-space: pre;
   color: var(--text);
 }
 
-.xref-ref-preview-marker {
+.xref-ref-preview-marker,
+.xref-location-preview-marker {
   flex: 0 0 auto;
   color: #9a6700;
   font-size: 10px;
   font-family: var(--sans, inherit);
 }
 
-.xref-ref-preview-line-partial {
+.xref-ref-preview-line-partial,
+.xref-location-preview-line-partial {
   background: #fffdf0;
 }
 
-.xref-ref-preview-line-partial-marker {
+.xref-ref-preview-line-partial-marker,
+.xref-location-preview-line-partial-marker {
   flex: 0 0 auto;
   color: #9a6700;
   font-size: 10px;
@@ -2155,7 +2174,9 @@ body.xref-resizing {
 }
 
 .xref-ref-preview-truncated,
-.xref-ref-preview-omitted {
+.xref-ref-preview-omitted,
+.xref-location-preview-truncated,
+.xref-location-preview-omitted {
   color: #9a6700;
   background: #fff8c5;
   border: 1px solid #d4a72c;
@@ -2165,7 +2186,8 @@ body.xref-resizing {
   overflow-wrap: anywhere;
 }
 
-.xref-ref-preview-error {
+.xref-ref-preview-error,
+.xref-location-preview-error {
   color: var(--error);
   background: #ffebe9;
   border: 1px solid #ff8182;
@@ -2178,6 +2200,29 @@ body.xref-resizing {
 .xref-ref-preview-snapshot-mismatch,
 .xref-ref-preview-not-found,
 .xref-ref-preview-unavailable,
-.xref-ref-preview-out-of-range {
+.xref-ref-preview-out-of-range,
+.xref-location-preview-snapshot-mismatch,
+.xref-location-preview-not-found,
+.xref-location-preview-unavailable,
+.xref-location-preview-out-of-range {
   font-weight: 600;
+}
+
+/* Shared concrete xref location rows and source-preview entry (#134). */
+.xref-loc-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.xref-location-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.xref-location-row .xref-target {
+  flex: 1 1 auto;
+  min-width: 0;
 }

@@ -1124,22 +1124,29 @@ interface RelationshipsPanelState {
   panel: HTMLElement
 }
 let relationshipsPanel: RelationshipsPanelState | null = null
-/** Independent #130 reference-row source preview ownership. Does not reuse or
- * change shared viewEpoch/searchRequestSeq/detailEpoch semantics. */
+/** Independent #130/#134 source preview ownership for reference rows and
+ * concrete xref locations. One shared state/token guarantees definition and
+ * reference previews are mutually exclusive; it never reuses or changes
+ * shared viewEpoch/searchRequestSeq/detailEpoch semantics. */
+type SourcePreviewKind = 'reference' | 'definition'
 let refPreviewToken = 0
 interface RefPreviewState {
   token: number
+  kind: SourcePreviewKind
   snapshot: string
   refPath: string
   line0: number
   character: number
+  endLine: number
+  endCharacter: number
+  role: string
   occurrenceKey: string
   symbolId: number
   epoch: number
   detail: number
   contextPath: string
   entry: HTMLButtonElement
-  refsBox: HTMLElement
+  anchorEl: HTMLElement
   panel: HTMLElement
 }
 let refPreviewPanel: RefPreviewState | null = null
@@ -5693,8 +5700,50 @@ function clearStaleRelationshipsRequest(state: RelationshipsPanelState) {
 function invalidateRefPreviewPanel() {
   refPreviewToken += 1
   refPreviewPanel = null
-  const panel = xrefEl.querySelector<HTMLElement>('.xref-ref-preview-panel')
+  const panel = xrefEl.querySelector<HTMLElement>(
+    '.xref-source-preview-panel, .xref-ref-preview-panel, .xref-location-preview-panel',
+  )
   if (panel) panel.remove()
+}
+
+function sourcePreviewPrefix(kind: SourcePreviewKind): string {
+  return kind === 'definition'
+    ? 'xref-location-preview'
+    : 'xref-ref-preview'
+}
+
+function sourcePreviewClasses(
+  kind: SourcePreviewKind,
+  suffix: string,
+): string {
+  return `${sourcePreviewPrefix(kind)}-${suffix} xref-source-preview-${suffix}`
+}
+
+function locationPreviewKey(
+  symbolId: number,
+  loc: TargetLocation,
+  role: string,
+): string {
+  return [
+    symbolId,
+    loc.path,
+    loc.start_line,
+    loc.start_character,
+    loc.end_line,
+    loc.end_character,
+    role,
+  ].join('\n')
+}
+
+function previewStartLabel(kind: SourcePreviewKind, role: string): string {
+  if (kind === 'reference') return 'reference start'
+  return `${role || 'location'} start`
+}
+
+function previewStartLineLabel(kind: SourcePreviewKind, role: string): string {
+  if (kind === 'reference') return 'Reference start line'
+  const name = role || 'location'
+  return `${name.charAt(0).toUpperCase()}${name.slice(1)} start line`
 }
 
 function clearStaleRefPreviewRequest(state: RefPreviewState) {
@@ -9109,11 +9158,17 @@ async function openRelationshipsPanel(
 }
 
 function makeRefPreviewRetry(state: RefPreviewState): HTMLButtonElement {
-  const retry = el('button', 'file-link xref-ref-preview-retry', 'Retry')
+  const retry = el(
+    'button',
+    `file-link ${sourcePreviewClasses(state.kind, 'retry')}`,
+    'Retry',
+  )
   retry.type = 'button'
   retry.setAttribute(
     'aria-label',
-    'Retry reference preview with the same pinned row',
+    state.kind === 'definition'
+      ? 'Retry source preview with the same pinned location'
+      : 'Retry reference preview with the same pinned row',
   )
   retry.onclick = () => {
     if (
@@ -9124,7 +9179,7 @@ function makeRefPreviewRetry(state: RefPreviewState): HTMLButtonElement {
       state.detail !== detailEpoch ||
       snapshotId !== state.snapshot ||
       currentPath !== state.contextPath ||
-      !state.refsBox.isConnected
+      !state.anchorEl.isConnected
     ) {
       return
     }
@@ -9138,11 +9193,11 @@ function renderRefPreviewOutOfRange(
   res: FileResponse,
   state: RefPreviewState,
 ) {
-  const body = el('div', 'xref-ref-preview-result')
+  const body = el('div', sourcePreviewClasses(state.kind, 'result'))
   const box = el(
     'div',
-    'xref-ref-preview-error xref-ref-preview-out-of-range',
-    `Reference start line ${state.line0 + 1} is unavailable in the returned preview window (lines ${res.start_line + 1}–${res.start_line + res.lines.length} of ${res.total_lines}).`,
+    `${sourcePreviewClasses(state.kind, 'error')} ${sourcePreviewClasses(state.kind, 'out-of-range')}`,
+    `${previewStartLineLabel(state.kind, state.role)} ${state.line0 + 1} is unavailable in the returned preview window (lines ${res.start_line + 1}–${res.start_line + res.lines.length} of ${res.total_lines}).`,
   )
   box.dataset.errorCode = 'out_of_range'
   box.setAttribute('role', 'alert')
@@ -9156,9 +9211,10 @@ function renderRefPreviewError(
   error: unknown,
   state: RefPreviewState,
 ) {
+  const previewNoun = state.kind === 'definition' ? 'Source' : 'Reference'
   let code = 'request_failed'
   let status: number | null = null
-  let title = 'Reference preview failed'
+  let title = `${previewNoun} preview failed`
   let message = String(error)
   let snapshotMismatch = false
   let notFound = false
@@ -9169,7 +9225,7 @@ function renderRefPreviewError(
     snapshotMismatch = code === 'snapshot_mismatch'
     title = snapshotMismatch
       ? 'Snapshot mismatch'
-      : 'Reference preview request rejected'
+      : `${previewNoun} preview request rejected`
     message = error.message
     if (snapshotMismatch) {
       message = `${message}. No fallback to the current snapshot was performed (requested pin ${state.snapshot}).`
@@ -9180,17 +9236,19 @@ function renderRefPreviewError(
     notFound = error.status === 404 && code === 'not_found'
     unavailable = error.status === 400
     title = notFound
-      ? 'Reference preview file unavailable'
+      ? `${previewNoun} preview file unavailable`
       : error.status >= 500
-        ? 'Reference preview failed'
-        : 'Reference preview unavailable'
+        ? `${previewNoun} preview failed`
+        : `${previewNoun} preview unavailable`
     message = `HTTP ${error.status}: ${error.message}`
   }
-  const body = el('div', 'xref-ref-preview-result')
-  const classes = ['xref-ref-preview-error']
-  if (snapshotMismatch) classes.push('xref-ref-preview-snapshot-mismatch')
-  if (notFound) classes.push('xref-ref-preview-not-found')
-  if (unavailable) classes.push('xref-ref-preview-unavailable')
+  const body = el('div', sourcePreviewClasses(state.kind, 'result'))
+  const classes = [sourcePreviewClasses(state.kind, 'error')]
+  if (snapshotMismatch) {
+    classes.push(sourcePreviewClasses(state.kind, 'snapshot-mismatch'))
+  }
+  if (notFound) classes.push(sourcePreviewClasses(state.kind, 'not-found'))
+  if (unavailable) classes.push(sourcePreviewClasses(state.kind, 'unavailable'))
   const box = el(
     'div',
     classes.join(' '),
@@ -9267,9 +9325,8 @@ function renderRefPreview(
   let usedBytes = 0
   let refPartial = false
   if (lineBytes(refText) > MAX_REF_PREVIEW_BYTES) {
-    // Reserve the display budget for the reference start line first so an
-    // overlong context line (before or after) can never hide the selected
-    // reference itself.
+    // Reserve the display budget for the location/reference start line first
+    // so an overlong context line (before or after) can never hide it.
     const cut = truncateRefPreviewUtf8(
       encoder,
       refText,
@@ -9359,48 +9416,74 @@ function renderRefPreview(
     (left, right) => left.lineNo - right.lineNo,
   )
   const truncated = lines.some((line) => line.partial) || omitted.length > 0
-  const meta = panel.querySelector<HTMLElement>('.xref-ref-preview-meta')
+  const meta = panel.querySelector<HTMLElement>('.xref-source-preview-meta')
   if (meta) {
+    const startText =
+      state.kind === 'definition'
+        ? `${state.role || 'location'} start line ${state.line0 + 1} · symbol ${state.symbolId}`
+        : `reference start line ${state.line0 + 1}`
     meta.textContent =
-      `Pinned snapshot ${res.snapshot_id} · ${res.path} · reference start line ${state.line0 + 1}` +
+      `Pinned snapshot ${res.snapshot_id} · ${res.path} · ${startText}` +
       ` · displayed lines ${formatRefPreviewLineRanges(
         lines.map((line) => line.lineNo + 1),
       )}`
   }
-  const body = el('div', 'xref-ref-preview-result')
+  const body = el('div', sourcePreviewClasses(state.kind, 'result'))
+  body.dataset.previewKind = state.kind
   body.dataset.snapshotId = res.snapshot_id
   body.dataset.path = res.path
-  body.dataset.referenceLine = String(state.line0)
-  body.dataset.occurrenceKey = state.occurrenceKey
   body.dataset.truncated = String(truncated)
-  const linesEl = el('div', 'xref-ref-preview-lines')
+  if (state.kind === 'definition') {
+    body.dataset.symbolId = String(state.symbolId)
+    body.dataset.locationRole = state.role
+    body.dataset.locationStartLine = String(state.line0)
+    body.dataset.locationStartCharacter = String(state.character)
+    body.dataset.locationEndLine = String(state.endLine)
+    body.dataset.locationEndCharacter = String(state.endCharacter)
+    body.dataset.locationKey = state.occurrenceKey
+  } else {
+    body.dataset.referenceLine = String(state.line0)
+    body.dataset.occurrenceKey = state.occurrenceKey
+  }
+  const linesEl = el('div', sourcePreviewClasses(state.kind, 'lines'))
   for (const line of lines) {
-    const classes = ['xref-ref-preview-line']
-    if (line.refStart) classes.push('xref-ref-preview-start')
-    if (line.partial) classes.push('xref-ref-preview-line-partial')
+    const classes = [sourcePreviewClasses(state.kind, 'line')]
+    if (line.refStart) classes.push(sourcePreviewClasses(state.kind, 'start'))
+    if (line.partial) {
+      classes.push(sourcePreviewClasses(state.kind, 'line-partial'))
+    }
     const row = el('div', classes.join(' '))
     row.dataset.lineNumber = String(line.lineNo + 1)
-    row.dataset.referenceStart = String(line.refStart)
+    row.dataset.previewKind = state.kind
+    if (state.kind === 'definition') {
+      row.dataset.locationStart = String(line.refStart)
+    } else {
+      row.dataset.referenceStart = String(line.refStart)
+    }
     row.dataset.partial = String(line.partial)
     const no = el(
       'span',
-      'xref-ref-preview-line-no',
+      sourcePreviewClasses(state.kind, 'line-no'),
       String(line.lineNo + 1),
     )
-    const text = el('span', 'xref-ref-preview-line-text')
+    const text = el('span', sourcePreviewClasses(state.kind, 'line-text'))
     text.textContent = line.text
     row.appendChild(no)
     row.appendChild(text)
     if (line.refStart) {
       row.appendChild(
-        el('span', 'xref-ref-preview-marker', 'reference start'),
+        el(
+          'span',
+          sourcePreviewClasses(state.kind, 'marker'),
+          previewStartLabel(state.kind, state.role),
+        ),
       )
     }
     if (line.partial) {
       row.appendChild(
         el(
           'span',
-          'xref-ref-preview-line-partial-marker',
+          sourcePreviewClasses(state.kind, 'line-partial-marker'),
           'line truncated',
         ),
       )
@@ -9411,7 +9494,7 @@ function renderRefPreview(
   if (truncated) {
     const notice = el(
       'div',
-      'xref-ref-preview-truncated',
+      sourcePreviewClasses(state.kind, 'truncated'),
       `Preview truncated at ${MAX_REF_PREVIEW_BYTES} UTF-8 bytes for display (not full text; this is not a network response byte limit).`,
     )
     notice.setAttribute('role', 'status')
@@ -9420,7 +9503,7 @@ function renderRefPreview(
   if (omitted.length > 0) {
     const omittedNotice = el(
       'div',
-      'xref-ref-preview-omitted',
+      sourcePreviewClasses(state.kind, 'omitted'),
       `Omitted context lines: ${omitted.map((lineNo) => lineNo + 1).join(', ')} (not displayed within the ${MAX_REF_PREVIEW_BYTES}-byte preview budget).`,
     )
     omittedNotice.setAttribute('role', 'status')
@@ -9432,6 +9515,7 @@ function renderRefPreview(
 async function requestRefPreview(state: RefPreviewState) {
   const {
     token,
+    kind,
     panel,
     snapshot,
     refPath,
@@ -9439,7 +9523,7 @@ async function requestRefPreview(state: RefPreviewState) {
     epoch,
     detail,
     contextPath,
-    refsBox,
+    anchorEl,
   } = state
   const isCurrent = () =>
     refPreviewToken === token &&
@@ -9449,15 +9533,17 @@ async function requestRefPreview(state: RefPreviewState) {
     detail === detailEpoch &&
     snapshotId === snapshot &&
     currentPath === contextPath &&
-    refsBox.isConnected &&
+    anchorEl.isConnected &&
     panel.isConnected
-  panel.querySelector('.xref-ref-preview-result')?.remove()
-  const oldLoading = panel.querySelector('.xref-ref-preview-loading')
+  panel.querySelector('.xref-source-preview-result')?.remove()
+  const oldLoading = panel.querySelector('.xref-source-preview-loading')
   if (oldLoading) oldLoading.remove()
   const loading = el(
     'div',
-    'loading xref-ref-preview-loading',
-    'Loading reference preview…',
+    `loading ${sourcePreviewClasses(kind, 'loading')}`,
+    kind === 'definition'
+      ? 'Loading source preview…'
+      : 'Loading reference preview…',
   )
   panel.appendChild(loading)
   const windowStart = Math.max(0, line0 - 2)
@@ -9471,16 +9557,17 @@ async function requestRefPreview(state: RefPreviewState) {
       clearStaleRefPreviewRequest(state)
       return
     }
+    const previewWord = kind === 'definition' ? 'source' : 'reference'
     if (res.snapshot_id !== snapshot) {
       throw new SnapshotError(
-        `reference preview response snapshot_id ${String(res.snapshot_id)} does not match pinned snapshot ${snapshot}`,
+        `${previewWord} preview response snapshot_id ${String(res.snapshot_id)} does not match pinned snapshot ${snapshot}`,
         409,
         'snapshot_mismatch',
       )
     }
     if (res.path !== refPath) {
       throw new Error(
-        `reference preview response path ${String(res.path)} does not match requested path ${refPath}`,
+        `${previewWord} preview response path ${String(res.path)} does not match requested path ${refPath}`,
       )
     }
     if (
@@ -9493,7 +9580,7 @@ async function requestRefPreview(state: RefPreviewState) {
       res.lines.length !== res.end_line - res.start_line ||
       res.lines.length > 5
     ) {
-      throw new Error('reference preview response has an invalid line window')
+      throw new Error(`${previewWord} preview response has an invalid line window`)
     }
     loading.remove()
     renderRefPreview(panel, res, state)
@@ -9507,63 +9594,92 @@ async function requestRefPreview(state: RefPreviewState) {
   }
 }
 
-async function openRefPreview(
-  ref: RefLocation,
+async function openSourcePreview(
+  kind: SourcePreviewKind,
+  snapshot: string,
+  path: string,
+  line0: number,
+  character: number,
+  endLine: number,
+  endCharacter: number,
+  role: string,
   symbolId: number,
+  occurrenceKey: string,
   detail: number,
   entry: HTMLButtonElement,
-  refsBox: HTMLElement,
+  anchor: HTMLElement,
 ) {
   if (
-    !snapshotId ||
+    !snapshot ||
     currentPath === null ||
     detail !== detailEpoch ||
-    !refsBox.isConnected ||
+    !anchor.isConnected ||
     !entry.isConnected
   ) {
     return
   }
-  const snapshot = snapshotId
   const contextPath = currentPath
   const epoch = viewEpoch
   const token = ++refPreviewToken
-  xrefEl.querySelector('.xref-ref-preview-panel')?.remove()
-  const key = referenceOccurrenceKey(ref)
-  const panel = el('div', 'xref-ref-preview-panel')
+  xrefEl.querySelector('.xref-source-preview-panel')?.remove()
+  const panel = el('div', sourcePreviewClasses(kind, 'panel'))
+  panel.dataset.previewKind = kind
   panel.dataset.snapshotId = snapshot
-  panel.dataset.path = ref.path
-  panel.dataset.referenceLine = String(ref.start_line)
-  panel.dataset.referenceCharacter = String(ref.start_character)
-  panel.dataset.occurrenceKey = key
+  panel.dataset.path = path
+  if (kind === 'definition') {
+    panel.dataset.symbolId = String(symbolId)
+    panel.dataset.locationRole = role
+    panel.dataset.locationStartLine = String(line0)
+    panel.dataset.locationStartCharacter = String(character)
+    panel.dataset.locationEndLine = String(endLine)
+    panel.dataset.locationEndCharacter = String(endCharacter)
+    panel.dataset.locationKey = occurrenceKey
+  } else {
+    panel.dataset.referenceLine = String(line0)
+    panel.dataset.referenceCharacter = String(character)
+    panel.dataset.occurrenceKey = occurrenceKey
+  }
   panel.setAttribute('role', 'region')
-  panel.setAttribute('aria-label', 'Reference source preview')
+  panel.setAttribute(
+    'aria-label',
+    kind === 'definition' ? 'Location source preview' : 'Reference source preview',
+  )
   const state: RefPreviewState = {
     token,
+    kind,
     snapshot,
-    refPath: ref.path,
-    line0: ref.start_line,
-    character: ref.start_character,
-    occurrenceKey: key,
+    refPath: path,
+    line0,
+    character,
+    endLine,
+    endCharacter,
+    role,
+    occurrenceKey,
     symbolId,
     epoch,
     detail,
     contextPath,
     entry,
-    refsBox,
+    anchorEl: anchor,
     panel,
   }
   refPreviewPanel = state
-  const head = el('div', 'xref-ref-preview-head')
+  const head = el('div', sourcePreviewClasses(kind, 'head'))
   head.appendChild(
     el(
       'div',
-      'xref-ref-preview-title',
-      `Reference preview · ${ref.path}:${ref.start_line + 1}`,
+      sourcePreviewClasses(kind, 'title'),
+      kind === 'definition'
+        ? `Source preview · ${path}:${line0 + 1} (${role})`
+        : `Reference preview · ${path}:${line0 + 1}`,
     ),
   )
-  const closeButton = el('button', 'xref-ref-preview-close', 'Close')
+  const closeButton = el('button', sourcePreviewClasses(kind, 'close'), 'Close')
   closeButton.type = 'button'
-  closeButton.setAttribute('aria-label', 'Close reference preview')
+  closeButton.setAttribute(
+    'aria-label',
+    kind === 'definition' ? 'Close source preview' : 'Close reference preview',
+  )
   closeButton.onclick = () => {
     if (refPreviewPanel?.token !== token) return
     const hadFocusInside = panel.contains(document.activeElement)
@@ -9579,22 +9695,117 @@ async function openRefPreview(
   }
   head.appendChild(closeButton)
   panel.appendChild(head)
+  const startText =
+    kind === 'definition'
+      ? `${role || 'location'} start line ${line0 + 1} · symbol ${symbolId}`
+      : `reference start line ${line0 + 1}`
   panel.appendChild(
     el(
       'div',
-      'xref-ref-preview-meta',
-      `Pinned snapshot ${snapshot} · ${ref.path} · reference start line ${ref.start_line + 1}`,
+      sourcePreviewClasses(kind, 'meta'),
+      `Pinned snapshot ${snapshot} · ${path} · ${startText}`,
     ),
   )
   panel.appendChild(
     el(
       'div',
-      'loading xref-ref-preview-loading',
-      'Loading reference preview…',
+      `loading ${sourcePreviewClasses(kind, 'loading')}`,
+      kind === 'definition'
+        ? 'Loading source preview…'
+        : 'Loading reference preview…',
     ),
   )
   xrefEl.appendChild(panel)
   await requestRefPreview(state)
+}
+
+async function openRefPreview(
+  ref: RefLocation,
+  symbolId: number,
+  detail: number,
+  entry: HTMLButtonElement,
+  refsBox: HTMLElement,
+) {
+  await openSourcePreview(
+    'reference',
+    snapshotId,
+    ref.path,
+    ref.start_line,
+    ref.start_character,
+    ref.end_line,
+    ref.end_character,
+    'reference',
+    symbolId,
+    referenceOccurrenceKey(ref),
+    detail,
+    entry,
+    refsBox,
+  )
+}
+
+function openLocationPreview(
+  target: Target,
+  loc: TargetLocation,
+  role: string,
+  detail: number,
+  entry: HTMLButtonElement,
+  anchor: HTMLElement,
+) {
+  void openSourcePreview(
+    'definition',
+    snapshotId,
+    loc.path,
+    loc.start_line,
+    loc.start_character,
+    loc.end_line,
+    loc.end_character,
+    role,
+    target.symbol_id,
+    locationPreviewKey(target.symbol_id, loc, role),
+    detail,
+    entry,
+    anchor,
+  )
+}
+
+/** Independent explicit Preview entry for one concrete xref location. It
+ * captures the pinned snapshot only when activated; rendering the location
+ * row itself never prefetches source. */
+function makeLocationPreviewButton(
+  target: Target,
+  loc: TargetLocation,
+  role: string,
+  detail: number,
+  anchor: HTMLElement,
+): HTMLButtonElement {
+  const button = el(
+    'button',
+    `file-link ${sourcePreviewClasses('definition', 'open')}`,
+    'Preview',
+  )
+  button.type = 'button'
+  button.dataset.symbolId = String(target.symbol_id)
+  button.dataset.locationPath = loc.path
+  button.dataset.locationStartLine = String(loc.start_line)
+  button.dataset.locationStartCharacter = String(loc.start_character)
+  button.dataset.locationEndLine = String(loc.end_line)
+  button.dataset.locationEndCharacter = String(loc.end_character)
+  button.dataset.locationRole = role
+  button.setAttribute(
+    'aria-label',
+    `Preview source at ${loc.path} line ${loc.start_line + 1} in pinned snapshot`,
+  )
+  button.onclick = () => {
+    if (
+      detail !== detailEpoch ||
+      !anchor.isConnected ||
+      !button.isConnected
+    ) {
+      return
+    }
+    openLocationPreview(target, loc, role, detail, button, anchor)
+  }
+  return button
 }
 
 async function showXref(
@@ -9702,7 +9913,18 @@ function renderLocationHead(
     `${loc.path}:${loc.start_line + 1}:${loc.start_character + 1}`,
   )
   current.onclick = () => void navigateToLocation(target, loc, title, detail)
-  head.appendChild(current)
+  const currentRow = el('div', 'xref-loc-row')
+  currentRow.appendChild(current)
+  currentRow.appendChild(
+    makeLocationPreviewButton(
+      target,
+      loc,
+      loc.role ?? target.role,
+      detail,
+      head,
+    ),
+  )
+  head.appendChild(currentRow)
 
   const currentKey = locationKey(loc)
   const others = targetLocations(target).filter(
@@ -9713,6 +9935,7 @@ function renderLocationHead(
       el('div', 'xref-target-loc', `All locations (${others.length + 1})`),
     )
     for (const other of others) {
+      const otherRole = other.role ?? target.role
       const button = el('button', 'xref-target xref-location')
       button.append(
         el('span', 'xref-name', other.path),
@@ -9724,13 +9947,18 @@ function renderLocationHead(
       )
       button.onclick = () => {
         void navigateToLocation(
-          { ...target, role: other.role ?? target.role },
+          { ...target, role: otherRole },
           other,
           title,
           detail,
         )
       }
-      head.appendChild(button)
+      const row = el('div', 'xref-location-row')
+      row.appendChild(button)
+      row.appendChild(
+        makeLocationPreviewButton(target, other, otherRole, detail, head),
+      )
+      head.appendChild(row)
     }
     const searchAll = el('button', 'file-link xref-search-occurrences', 'Search all occurrences')
     searchAll.onclick = () => {
@@ -9788,6 +10016,7 @@ function renderDefinitionChoices(target: Target, title: string, detail: number) 
   head.appendChild(status)
   head.appendChild(el('div', 'xref-name', title || `${target.kind} ${target.name}`))
   for (const definition of target.definitions ?? []) {
+    const definitionRole = definition.role ?? 'definition'
     const button = el('button', 'xref-target')
     button.append(
       el('span', 'xref-name', definition.path),
@@ -9800,7 +10029,18 @@ function renderDefinitionChoices(target: Target, title: string, detail: number) 
     button.onclick = () => {
       void navigateToLocation(target, definition, title, detail)
     }
-    head.appendChild(button)
+    const row = el('div', 'xref-location-row')
+    row.appendChild(button)
+    row.appendChild(
+      makeLocationPreviewButton(
+        target,
+        definition,
+        definitionRole,
+        detail,
+        head,
+      ),
+    )
+    head.appendChild(row)
   }
   appendRelationshipsEntry(head, target.symbol_id, detail)
   xrefEl.appendChild(head)
@@ -9931,7 +10171,18 @@ function renderXref(res: XrefResponse, detail: number) {
   if (targetLocation) {
     const loc = el('button', 'xref-loc', `${targetLocation.path}:${targetLocation.start_line + 1}:${targetLocation.start_character + 1}`)
     loc.onclick = () => void navigateToTarget(t, `${t.kind} ${t.name}`, detail)
-    head.appendChild(loc)
+    const row = el('div', 'xref-loc-row')
+    row.appendChild(loc)
+    row.appendChild(
+      makeLocationPreviewButton(
+        t,
+        targetLocation,
+        targetLocation.role ?? 'definition',
+        detail,
+        head,
+      ),
+    )
+    head.appendChild(row)
   } else if (t.location) {
     head.appendChild(
       el('div', 'xref-target-loc', 'No definition in this snapshot; declaration available:'),
@@ -9942,7 +10193,25 @@ function renderXref(res: XrefResponse, detail: number) {
       `${t.location.path}:${t.location.start_line + 1}:${t.location.start_character + 1}`,
     )
     loc.onclick = () => void navigateToDeclaration(t, `${t.kind} ${t.name}`, detail)
-    head.appendChild(loc)
+    const row = el('div', 'xref-loc-row')
+    row.appendChild(loc)
+    // This branch is the explicit "no definition; declaration available"
+    // fallback. Never let a contradictory/missing stored role label it as a
+    // definition in the preview marker or meta.
+    const declarationRole =
+      t.location.role && t.location.role !== 'definition'
+        ? t.location.role
+        : 'declaration'
+    row.appendChild(
+      makeLocationPreviewButton(
+        t,
+        t.location,
+        declarationRole,
+        detail,
+        head,
+      ),
+    )
+    head.appendChild(row)
   } else {
     head.appendChild(el('div', 'xref-target-loc', `external · ${t.scheme}:${t.raw_symbol}`))
   }

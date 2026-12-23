@@ -3583,8 +3583,9 @@ handle（`resolved` 且 `primary_symbol_id` 对应 target；或 `ambiguous` 中�
 `Preview` 按钮（`.xref-ref-preview-open`，与 `.xref-ref` 为兄弟原生
 `<button>`，不嵌套 button，键盘可达），不离开当前阅读位置即可查看该条引用的
 少量固定快照原文。复用既有 `GET /api/v1/file`，不新增 schema/backend/MCP/
-context/自动预取/批量 snippet/通用缓存/关系边跳转/定义预览；不读取 live
-工作树、CURRENT、其他同名候选。
+context/自动预取/批量 snippet/通用缓存/关系边跳转/#130 本身不包含定义或位置
+预览（#134 的定义/位置源码预览见 9.4）；不读取 live 工作树、CURRENT、其他同名
+候选。
 
 - **捕获与请求**：按钮及面板携带固定 pin、引用 `path`、0-based
   `start_line`/`start_character`（UTF-16）和 occurrence identity
@@ -3653,6 +3654,87 @@ context/自动预取/批量 snippet/通用缓存/关系边跳转/定义预览；
     回焦/关系面板/文件历史/Load more ownership。
   - 三种部署 base：`cd web && npm run test:build-base`；真实 e2e：`npm run build`
     后 `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts xref-ref-preview-real.e2e.ts`。
+
+## 9.4 Web 固定快照定义源码预览（#134）
+
+**范围（Web-only）**：在现有 point xref 已明确选中的 symbol 的具体
+definition/declaration/location 行旁增加独立、键盘可达的原生
+`<button>` `Preview`（`.xref-location-preview-open`，与 `.xref-loc` /
+`.xref-target` 为兄弟节点，不改变原点击或选择/跳转行为），覆盖当前
+location head、`All locations` 其它具体 location、多个 definitions 的显式
+候选行，以及 resolved 的单一 definition/declaration 行。没有可读位置的
+external/unknown/ambiguous 未选 target 不渲染 Preview、不发请求、不猜第一
+候选、不把声明冒充定义；既有 resolved 自动导航行为不变。复用 #130 的小范围
+请求/渲染函数、8 KiB 显示预算和单一 preview 面板；不新增 schema/backend/MCP/
+新导航流程/通用缓存/预取。
+
+- **捕获与请求**：按钮、面板和结果携带捕获的固定 pin、`symbol_id`、`path`、
+  真实 `role`、0-based UTF-16 `start_line`/`start_character`/`end_line`/
+  `end_character` 与 location identity（`data-symbol-id`、
+  `data-location-path`、`data-location-start-line`/`-start-character`/
+  `-end-line`/`-end-character`、`data-location-role`、`data-location-key`）。
+  仅显式 Preview 动作请求一次既有
+  `GET /api/v1/file?path=<path>&start_line=<start>&end_line=<end>&snapshot_id=<pin>`，
+  窗口为 `[max(0, location.start_line - 2), location.start_line + 3)`（最多
+  5 行，EOF 截取），`path`/`snapshot_id` 各 `encodeURIComponent` 一次；
+  不携带 char/col/limit 等参数。动作不写 URL/history、不移动主编辑器、不
+  重置或重排 refs、不直接跳转；原 location/ref 按钮仍可用。未点击时零
+  `/api/v1/file` 预取请求。
+- **展示与角色**：`.xref-location-preview-panel`（同时带共享
+  `.xref-source-preview-panel`）位于 `#xref` 当前详情下方，内部为
+  `.xref-location-preview-*`；每次只有一个源码 preview，定义 preview 与
+  #130 引用 preview 通过共享 `refPreviewPanel`/`refPreviewToken` 双向互斥。
+  逐行显示真实行号（1-based 展示）与原文纯文本（保留空白/tab/CRLF 字符与
+  HTML-like 文本），location 开始行带 `.xref-location-preview-start` 及
+  `${role} start`（`definition`/`declaration` 原样），meta 明确显示
+  `${role} start line ... · symbol ...`；复用 #130 的 8 KiB UTF-8 安全截断：
+  先保留 location 开始行，剩余预算按前 1、后 1、前 2、后 2 分配上下文并按
+  真实行号升序；超长行/上下文分别带 partial、`line truncated`、omitted
+  真实行号、truncated 说明，meta `displayed lines` 只写实际渲染 ranges。
+- **响应校验与错误**：校验 `snapshot_id`、`path`、窗口形状/长度与是否包含
+  location 开始行；200 错 pin 按 `SnapshotError(409, 'snapshot_mismatch')`
+  明确 no fallback 并显示请求 pin；200 错 `path`、窗口不含开始行
+  （`.xref-location-preview-out-of-range`，`out_of_range`）、404
+  (`.xref-location-preview-not-found`)、400
+  (`.xref-location-preview-unavailable`)、500/网络/格式错误均以
+  `.xref-location-preview-error`（`role=alert`、`data-error-code`/
+  `data-http-status`）区分，不显示空成功；`.xref-location-preview-retry`
+  使用完全相同捕获的 pin/location/window 重发，不自动重试、不回落
+  CURRENT/live 工作树。
+- **异步 ownership 与焦点**：共享 token/state 捕获
+  snapshot/symbol/role/path/start/end/key/viewEpoch/detailEpoch/contextPath/
+  anchor/entry/panel connected；不改变既有共享 `viewEpoch`/
+  `searchRequestSeq`/`detailEpoch` 语义。旧 HTTP 200 迟到时，跨不同具体
+  location、定义→引用、引用→定义、Close、切 symbol、文件/ref 导航、
+  Back/Forward、关系/file history/blame/diff 等面板替换、refs Load more
+  均丢弃旧成功/失败响应，不覆盖、不复活、不留死按钮；Close 仅对当前 token
+  生效并回焦仍连接的 Preview 入口，焦点已移到别处时不偷焦点。保留 #130 引用
+  preview、#129 关系面板、#64 固定行链接、既有引用顺序/分页/关系证据。
+- **测试与复现**：
+  - `web/tests/xref-nav.spec.ts` 新增 10 项 hermetic（全量
+    `npm run test:ui` **283 passed**）：显式按键精确 pin/窗口/一次编码/角色与
+    0-based UTF-16 范围 identity/真实行号/marker/纯文本/无预取与 URL-history-
+    编辑器-refs 不变；EOF clamp、CRLF/CJK/emoji/HTML-like 与 declaration
+    角色不冒充 definition；超长行位于 location 前/自身/后时的预算优先、
+    partial/omitted/真实 displayed lines；多 definitions 显式候选不隐式选择、
+    原候选仍导航；ambiguous 未选 target、external、declaration-only、多定义
+    角色与零请求；wrong pin/200 wrong path/404/400/500/out-of-range 错误区分
+    与同捕获 pin/location 重试；跨 location、定义↔引用互斥、Close 回焦/不偷
+    焦点、切 symbol、关系/history/文件/Back/Forward pending 丢弃。
+  - `web/tests/xref-definition-preview-real.e2e.ts` 3 项真实 Git A/B + dirty
+    工作树 + 真实 TCP `xref serve --snapshot` + Chromium（含真实 `xref
+    import-scip` 生成同 symbol 两 definition 与无位置 external 引用）：
+    definition/declaration 角色与范围 identity、真实原文/行号/marker 与 HTTP
+    oracle 和 `git show` blob 逐项对拍；首行/EOF 末行、CRLF+空格/CJK/emoji、
+    含空格/`+`/`%`/CJK 路径一次编码；超长行前/自身/后 8 KiB 截断与 blob
+    前缀对拍；同名不同文件 location、显式多定义候选选择、declaration-only、
+    external 零请求、A/B 与 dirty/CURRENT 隔离；refs 205 条首页/Load more 顺序
+    和面板行为保持；真实 409 错 pin/404/路径改写 200 错 path/500/400/超界窗口
+    错误后同 pin/location 重试成功；真实 HTTP 200 先完成再延迟交付的 pending
+    跨 location、定义↔引用、Close 回焦、关系/文件历史面板、symbol 切换与
+    Back/Forward ownership。
+  - 三种部署 base：`cd web && npm run test:build-base`；真实 e2e：`npm run build`
+    后 `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts xref-definition-preview-real.e2e.ts`。
 
 ## 10. `GET /api/v1/tree`
 
