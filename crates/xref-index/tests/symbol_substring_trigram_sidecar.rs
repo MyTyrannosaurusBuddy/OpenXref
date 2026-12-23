@@ -194,6 +194,21 @@ fn sidecar_roundtrip_cross_root_same_generation_mismatch_and_errors_preserve_inp
     assert_ne!(sidecar_a_report.blake3, sidecar_b_report.blake3);
     let sidecar_b_bytes = fs::read(&sidecar_b_path).unwrap();
 
+    // Ordinary same-generation-name A and B roots coexist; each bound memory
+    // instance sees only its own symbols.
+    let memory_a_alpha = memory_a.query(&gen_a, "alpha").unwrap();
+    assert_eq!(memory_a_alpha.outcome, OfflineTrigramOutcome::Complete);
+    assert_eq!(memory_a_alpha.entries.len(), 2);
+    let memory_a_beta = memory_a.query(&gen_a, "beta").unwrap();
+    assert_eq!(memory_a_beta.outcome, OfflineTrigramOutcome::Complete);
+    assert!(memory_a_beta.entries.is_empty());
+    let memory_b_beta = memory_b.query(&gen_a, "beta").unwrap();
+    assert_eq!(memory_b_beta.outcome, OfflineTrigramOutcome::Complete);
+    assert_eq!(memory_b_beta.entries.len(), 2);
+    let memory_b_alpha = memory_b.query(&gen_a, "alpha").unwrap();
+    assert_eq!(memory_b_alpha.outcome, OfflineTrigramOutcome::Complete);
+    assert!(memory_b_alpha.entries.is_empty());
+
     // Positive round-trip on the same generation/root/symbol table.
     let opened_a =
         OfflineTrigramIndex::open_sidecar_generation(&index_a_dir, &gen_a, &sidecar_a_path)
@@ -231,6 +246,13 @@ fn sidecar_roundtrip_cross_root_same_generation_mismatch_and_errors_preserve_inp
         opened_a.query("wrong-pin", "alpha"),
         Err(OfflineTrigramError::SnapshotMismatch { .. })
     ));
+    let opened_b =
+        OfflineTrigramIndex::open_sidecar_generation(&index_b_dir, &gen_a, &sidecar_b_path)
+            .unwrap();
+    assert_eq!(opened_b.binding(), memory_b.binding());
+    assert_eq!(opened_b.query(&gen_a, "beta").unwrap(), memory_b_beta);
+    let opened_b_alpha = opened_b.query(&gen_a, "alpha").unwrap();
+    assert!(opened_b_alpha.entries.is_empty());
 
     // Same generation name in another root is NOT identity: A sidecar + B
     // symbol table (and B sidecar + A symbol table) must be typed rejected.
