@@ -74,12 +74,40 @@ TRIGRAM = load_module("bench_symbol_substring_trigram", "bench-symbol-substring-
 RECALL = TRIGRAM.RECALL
 
 
+def validate_harness_output_dir(index_dir, out_dir):
+    """Reject harness --out inside the index tree, reserved names or existing
+    non-empty/file paths before creating/writing anything."""
+    out = Path(out_dir).resolve()
+    index = Path(index_dir).resolve()
+    if out == index or index in out.parents:
+        raise ValueError(
+            "output directory {} must be outside the read-only index tree {}".format(
+                out, index
+            )
+        )
+    if out.name in ("CURRENT", "index.sqlite", "manifest.json"):
+        raise ValueError(
+            "output directory {} uses reserved index file name".format(out)
+        )
+    if out.exists():
+        if not out.is_dir():
+            raise ValueError(
+                "output path {} exists and is not a directory".format(out)
+            )
+        if any(out.iterdir()):
+            raise ValueError(
+                "output directory exists and is not empty: {}; choose a fresh --out".format(
+                    out
+                )
+            )
+    return out
+
+
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    with path.open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
 def normalize_entries(entries):
@@ -653,11 +681,10 @@ def parse_args():
 
 def main():
     args = parse_args()
-    out = args.out.resolve()
-    if out.exists() and any(out.iterdir()):
-        raise SystemExit(
-            "output directory exists and is not empty: {}; choose a fresh --out".format(out)
-        )
+    try:
+        out = validate_harness_output_dir(args.index, args.out)
+    except ValueError as error:
+        raise SystemExit(str(error))
     out.mkdir(parents=True, exist_ok=True)
     if not (1 <= args.repeats <= 10000):
         raise SystemExit("--repeats must be in 1..=10000")

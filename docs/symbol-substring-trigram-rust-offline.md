@@ -102,17 +102,23 @@ UTF-8 三字节 gram 候选索引并与 #108 baseline / #112 Python 原型逐项
   harness 的查询/基线/归档 JSON；输出目录中不存在 `trigram-index.bin`（检查
   `persistent_sidecar_written=false`），不写索引库/CURRENT。
   `validate_report_output_path` 要求 `--out` 在规范化索引树之外且目标路径不
-  存在（包括经符号链接/`..` 指回索引树；`CURRENT`/`index.sqlite`/任意索引内
-  路径都 typed 拒绝），`write_report_new` 用 `create_new` 独占创建，**绝不覆盖
-  既有文件**；`--out` 省略时仍写 stdout，正常树外新报告路径可用。
+  存在（包括经符号链接/`..` 指回索引树；任意索引内路径都 typed
+  `OutputPathInsideIndex`），并对索引关键文件名 `CURRENT` / `index.sqlite` /
+  `manifest.json` 无论路径在哪都显式 typed `OutputPathReservedName` 拒绝；
+  `write_report_new` 用 `create_new` 独占创建，**绝不覆盖既有文件**（树外既有
+  文件也 typed `OutputPathAlreadyExists` 拒绝）；`--out` 省略时仍写 stdout，
+  正常树外新报告路径可用。Python harness 的 `--out` 目录同样先验证在索引树
+  外、非关键文件名、非既有文件/非空目录，且其 JSON 写文件用独占创建保护。
 
 ## 测试与负控（本地 WSL Linux）
 
 - `cargo test --locked -p xref-index --lib symbol_trigram_offline` → **6 passed**：
   - `report_output_must_be_outside_index_tree_and_never_overwrite_existing`：
-    临时索引负控——`CURRENT`、`index.sqlite`、索引内新路径、索引进出 `..`
-    路径及指向 `CURRENT` 的符号链接均被 typed 拒绝且内容逐字节不变；树外既有
-    文件绝不覆盖；正常树外新报告（含自动创建父目录）正控成功，重复写入被拒绝；
+    临时索引负控——索引内 `CURRENT`/`index.sqlite` 以及任意路径下这三个关键文件名
+    `CURRENT`/`index.sqlite`/`manifest.json` typed `OutputPathReservedName` 拒绝；
+    索引内新路径、`..` 绕回索引树路径及指向 `CURRENT` 的符号链接 typed
+    `OutputPathInsideIndex` 拒绝且内容逐字节不变、新文件未创建；树外既有文件绝不
+    覆盖；正常树外新报告（含自动创建父目录）正控成功，重复写入被拒绝；
   - `dense_false_candidate_total_postings_reads_are_budgeted_10k_and_100k`：
     10k/100k 稠密假候选（前 5,000 个 `abc_x_bcd`、其余 `bcd`，查询 `abcd`），
     `CountingList` 独立计数：两组 `total_postings_reads=4096`，实际元素读取
@@ -136,11 +142,13 @@ UTF-8 三字节 gram 候选索引并与 #108 baseline / #112 Python 原型逐项
   A pin B / B pin A 返回 typed `SnapshotMismatch`，缺失 generation 返回 typed
   `BoundOpen`；已有 #108 `symbol_name_substring_top_k` 在同一 generation 上
   行为仍原样（短查询未迁移）；CURRENT 回滚不影响显式绑定实例。
-- `python3 tools/test_bench_symbol_substring_trigram_rust.py -v` → **4 passed**：
+- `python3 tools/test_bench_symbol_substring_trigram_rust.py -v` → **5 passed**：
   36+16 冻结集合/顺序 SHA；strict validator 负控（complete 漏 oracle 匹配/
   未消费完 driver/错序/错 pin/读数和不等/超预算；truncated 少条目/无 K+1；
   partial 未命中预算/候选未达上限；unsupported 伪报 complete、返回条目或对
-  ≥3 字节伪报 unsupported）。
+  ≥3 字节伪报 unsupported）；`test_harness_output_dir_must_be_outside_index_and_not_overwrite`：
+  harness `--out` 在索引内/关键文件名（`CURRENT`/`index.sqlite`/`manifest.json`）
+  /既有文件/非空目录均拒绝且不改内容，树外空目录/新路径正控通过。
 - 既有 #108/#112 测试未修改；CI package job 新增了 Rust harness 负控步骤
   （`python3 tools/test_bench_symbol_substring_trigram_rust.py -v`）；Rust 测试由
   现有 `cargo test --locked --workspace` 覆盖。

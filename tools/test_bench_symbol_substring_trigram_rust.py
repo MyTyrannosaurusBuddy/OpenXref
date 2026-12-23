@@ -4,6 +4,7 @@
 import hashlib
 import importlib.util
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -103,6 +104,63 @@ class QuerySetAndHarnessContractTest(unittest.TestCase):
             json.dumps(combined, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
         self.assertEqual(order_sha, module.EXPECTED_COMBINED_ORDER_SHA256)
+
+    def test_harness_output_dir_must_be_outside_index_and_not_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            index = root / "index"
+            index.mkdir()
+            current = index / "CURRENT"
+            sqlite = index / "index.sqlite"
+            manifest = index / "manifest.json"
+            current.write_text("gen-abc-123456789\n", encoding="utf-8")
+            sqlite.write_bytes(b"SQLITE_SENTINEL_BYTES")
+            manifest.write_text("{\"sentinel\":true}\n", encoding="utf-8")
+            before = (current.read_bytes(), sqlite.read_bytes(), manifest.read_bytes())
+
+            for target in (
+                index,
+                index / "new-out",
+                index / "CURRENT",
+                index / "nested" / "out",
+                root / "CURRENT",
+                root / "index.sqlite",
+                root / "manifest.json",
+            ):
+                with self.assertRaises(ValueError, msg=str(target)):
+                    module.validate_harness_output_dir(index, target)
+                if target not in (index, current, sqlite, manifest):
+                    self.assertFalse(target.exists(), str(target))
+
+            existing_file = root / "existing.json"
+            existing_file.write_text("keep-me\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                module.validate_harness_output_dir(index, existing_file)
+            self.assertEqual(existing_file.read_text(encoding="utf-8"), "keep-me\n")
+
+            nonempty = root / "nonempty"
+            nonempty.mkdir()
+            (nonempty / "old.txt").write_text("old\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                module.validate_harness_output_dir(index, nonempty)
+            self.assertEqual(
+                (nonempty / "old.txt").read_text(encoding="utf-8"), "old\n"
+            )
+
+            empty = root / "empty-out"
+            empty.mkdir()
+            self.assertEqual(
+                module.validate_harness_output_dir(index, empty), empty.resolve()
+            )
+            fresh = root / "fresh" / "nested-out"
+            self.assertEqual(
+                module.validate_harness_output_dir(index, fresh), fresh.resolve()
+            )
+            self.assertFalse(fresh.exists())
+            self.assertEqual(
+                (current.read_bytes(), sqlite.read_bytes(), manifest.read_bytes()),
+                before,
+            )
 
 
 class RustValidatorNegativeControlTest(unittest.TestCase):

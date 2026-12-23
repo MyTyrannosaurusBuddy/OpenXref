@@ -78,6 +78,9 @@ pub enum OfflineTrigramError {
     /// The report output path is inside the read-only index tree.
     #[error("report output path {output:?} is inside the read-only index tree {index_dir:?}")]
     OutputPathInsideIndex { output: String, index_dir: String },
+    /// Reserved index file names are never accepted as probe output anywhere.
+    #[error("report output path {path:?} uses reserved index file name {name:?}")]
+    OutputPathReservedName { path: String, name: String },
     /// Probe report output I/O error.
     #[error("report output error at {path:?}: {message}")]
     OutputIo { path: String, message: String },
@@ -120,6 +123,14 @@ pub fn validate_report_output_path(
             .join(output)
     };
     let normalized = lexical_normalize(&absolute);
+    if let Some(name) = normalized.file_name().and_then(|value| value.to_str()) {
+        if matches!(name, "CURRENT" | "index.sqlite" | "manifest.json") {
+            return Err(OfflineTrigramError::OutputPathReservedName {
+                path: normalized.display().to_string(),
+                name: name.to_string(),
+            });
+        }
+    }
     match fs::symlink_metadata(&normalized) {
         Ok(_) => {
             let resolved = fs::canonicalize(&normalized).map_err(|_| {
@@ -1096,12 +1107,20 @@ mod tests {
         let current_before = fs::read(&current).unwrap();
         let sqlite_before = fs::read(&sqlite).unwrap();
 
-        for target in [
-            current.clone(),
-            sqlite.clone(),
-            index.join("new-report.json"),
-            index.clone(),
+        for (target, expected_name) in [
+            (current.clone(), "CURRENT"),
+            (sqlite.clone(), "index.sqlite"),
         ] {
+            match validate_report_output_path(&index, &target) {
+                Err(OfflineTrigramError::OutputPathReservedName { name, .. }) => {
+                    assert_eq!(name, expected_name);
+                }
+                other => {
+                    panic!("index critical file {target:?} must be rejected as reserved: {other:?}")
+                }
+            }
+        }
+        for target in [index.join("new-report.json"), index.clone()] {
             match validate_report_output_path(&index, &target) {
                 Err(OfflineTrigramError::OutputPathInsideIndex { .. }) => {}
                 other => {
@@ -1112,6 +1131,19 @@ mod tests {
         assert_eq!(fs::read(&current).unwrap(), current_before);
         assert_eq!(fs::read(&sqlite).unwrap(), sqlite_before);
         assert!(!index.join("new-report.json").exists());
+
+        // Reserved index file names are rejected anywhere, even outside the
+        // index tree or when they do not exist yet.
+        for name in ["CURRENT", "index.sqlite", "manifest.json"] {
+            let reserved = temp.path().join("other-dir").join(name);
+            match validate_report_output_path(&index, &reserved) {
+                Err(OfflineTrigramError::OutputPathReservedName { name: got, .. }) => {
+                    assert_eq!(got, name);
+                }
+                other => panic!("reserved name {name} must be rejected: {other:?}"),
+            }
+            assert!(!reserved.exists());
+        }
 
         // Lexical `..` entry back into the index tree is still rejected.
         let dotted = temp
