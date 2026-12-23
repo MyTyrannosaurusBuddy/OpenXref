@@ -127,6 +127,24 @@ interface SymbolNameSubstringResponse extends SymbolCandidateResponse {
   entries: SymbolNameSubstringEntry[]
   outcome: SymbolSubstringOutcome
 }
+/** Explicit four-state outcome of the bounded #119 qualified query. */
+type SymbolQualifiedOutcome =
+  | 'complete'
+  | 'truncated'
+  | 'budget_exhausted'
+  | 'missing_qualification_metadata'
+/** One #119 fixed-snapshot qualified symbol candidate. */
+type SymbolNameQualifiedEntry = SymbolCandidateIdentity
+/** One #119 response; entries keep API order and same-name identities are not
+ * merged. */
+interface SymbolNameQualifiedResponse extends SymbolCandidateResponse {
+  snapshot_id: string
+  container: string
+  name: string
+  limit: number
+  entries: SymbolNameQualifiedEntry[]
+  outcome: SymbolQualifiedOutcome
+}
 /** One #105 location coordinate; byte offsets are 0-based UTF-8 half-open,
  * while line/col are stored 1-based line / 1-based byte-column values. */
 interface SymbolLocationPosition {
@@ -467,6 +485,8 @@ interface CapabilitiesResponse {
     symbol_name_prefix_top_k?: boolean
     /** #109 bounded literal symbol-name substring candidates. */
     symbol_name_substring_top_k?: boolean
+    /** #119 bounded qualified symbol exact candidates. */
+    symbol_name_qualified_top_k?: boolean
     /** #105 single-identity location lookup. */
     symbol_location_by_id?: boolean
   }
@@ -707,6 +727,8 @@ interface UrlState {
   /** Explicit pinned snapshot for a file permalink or exact-filename search
    * history entry (captured loaded snapshot id). */
   snapshot?: string
+  /** Literal container input for qualified symbol history entries. */
+  container?: string
 }
 
 function normalizeSearchMode(value: string | null | undefined): SearchMode {
@@ -717,7 +739,8 @@ function normalizeSearchMode(value: string | null | undefined): SearchMode {
     value === 'basename' ||
     value === 'basename-prefix' ||
     value === 'symbol-prefix' ||
-    value === 'symbol-substring'
+    value === 'symbol-substring' ||
+    value === 'symbol-qualified'
     ? value
     : 'full'
 }
@@ -739,6 +762,7 @@ function readUrlState(): UrlState {
     line: positiveInt(params.get('line')),
     char: positiveInt(params.get('char')),
     snapshot: params.get('snapshot_id') || undefined,
+    container: params.has('container') ? params.get('container') ?? '' : undefined,
   }
 }
 
@@ -823,6 +847,7 @@ function recordState(state: UrlState, mode: 'push' | 'replace' = 'push') {
   viewPinnedSnapshotUnavailable = false
   const params = new URLSearchParams()
   if (state.q) params.set('q', state.q)
+  if (state.container !== undefined) params.set('container', state.container)
   if (state.mode && state.mode !== 'full') params.set('mode', state.mode)
   if (state.dir !== undefined) params.set('dir', state.dir)
   if (state.path) params.set('path', state.path)
@@ -867,6 +892,12 @@ const searchModeSymbolPrefixEl = document.getElementById(
 const searchModeSymbolSubstringEl = document.getElementById(
   'search-mode-symbol-substring',
 ) as HTMLOptionElement | null
+const searchModeSymbolQualifiedEl = document.getElementById(
+  'search-mode-symbol-qualified',
+) as HTMLOptionElement | null
+const qualifiedContainerInput = document.getElementById(
+  'symbol-qualified-container',
+) as HTMLInputElement
 let searchMode: SearchMode = 'full'
 /** Set when an Enter keydown consumed a selected suggestion so repeated
  * keydown events from the same held key cannot fall through to explicit
@@ -1065,12 +1096,16 @@ let symbolNamePrefixCapability = false
  * (default disabled) and #105 single-identity location lookup for selecting a
  * candidate; missing capabilities never render as an empty result. */
 let symbolNameSubstringCapability = false
+let symbolNameQualifiedCapability = false
 let symbolLocationCapability = false
 function symbolNamePrefixModeAvailable(): boolean {
   return symbolNamePrefixCapability && symbolLocationCapability
 }
 function symbolNameSubstringModeAvailable(): boolean {
   return symbolNameSubstringCapability && symbolLocationCapability
+}
+function symbolNameQualifiedModeAvailable(): boolean {
+  return symbolNameQualifiedCapability && symbolLocationCapability
 }
 /** Independent ownership for selecting one candidate and fetching its #105
  * location. Candidate search responses use the existing search sequencing;
@@ -1101,6 +1136,14 @@ interface SymbolSubstringCandidateView {
   snapshotId: string
 }
 let activeSymbolSubstringCandidates: SymbolSubstringCandidateView | null = null
+interface SymbolQualifiedCandidateView {
+  response: SymbolNameQualifiedResponse
+  token: number
+  snapshotId: string
+  container: string
+  name: string
+}
+let activeSymbolQualifiedCandidates: SymbolQualifiedCandidateView | null = null
 let activeSymbolLocationContext: SymbolLocationContext | null = null
 interface SymbolPrefixFirstPageRequest {
   requestId: number
@@ -1118,6 +1161,15 @@ interface SymbolSubstringFirstPageRequest {
   placeholder: HTMLDivElement
 }
 let activeSymbolSubstringFirstPage: SymbolSubstringFirstPageRequest | null = null
+let symbolQualifiedRequestSeq = 0
+interface SymbolQualifiedFirstPageRequest {
+  token: number
+  query: string
+  container: string
+  pin: string
+  placeholder: HTMLDivElement
+}
+let activeSymbolQualifiedFirstPage: SymbolQualifiedFirstPageRequest | null = null
 /** Independent ownership for the stateful #84 paged history session. It is
  * deliberately separate from fileHistoryToken: closing and reopening the
  * same path gets a fresh identity and can never reuse/continue an old
@@ -1233,6 +1285,7 @@ async function loadDirectoryPaginationCapability() {
   filePathPrefixCapability = false
   symbolNamePrefixCapability = false
   symbolNameSubstringCapability = false
+  symbolNameQualifiedCapability = false
   symbolLocationCapability = false
   fileBlameCapability = null
   fileDiffCapability = null
@@ -1253,6 +1306,8 @@ async function loadDirectoryPaginationCapability() {
     symbolNamePrefixCapability = caps.features?.symbol_name_prefix_top_k === true
     symbolNameSubstringCapability =
       caps.features?.symbol_name_substring_top_k === true
+    symbolNameQualifiedCapability =
+      caps.features?.symbol_name_qualified_top_k === true
     symbolLocationCapability = caps.features?.symbol_location_by_id === true
     fileBlameCapability = caps.features?.file_blame === true
     fileDiffCapability = caps.features?.file_diff === true
@@ -1280,6 +1335,7 @@ async function loadDirectoryPaginationCapability() {
       filePathPrefixCapability = false
       symbolNamePrefixCapability = false
       symbolNameSubstringCapability = false
+      symbolNameQualifiedCapability = false
       symbolLocationCapability = false
       fileBlameCapability = false
       fileDiffCapability = false
@@ -1298,6 +1354,7 @@ async function loadDirectoryPaginationCapability() {
     filePathPrefixCapability = false
     symbolNamePrefixCapability = false
     symbolNameSubstringCapability = false
+    symbolNameQualifiedCapability = false
     symbolLocationCapability = false
     fileDiffCapability = false
     fileDiffPair = null
@@ -1335,7 +1392,22 @@ function syncBasenameModeOptions() {
     searchModeSymbolSubstringEl.disabled = !available
     searchModeSymbolSubstringEl.hidden = !available
   }
+  if (searchModeSymbolQualifiedEl) {
+    const available = symbolNameQualifiedModeAvailable()
+    searchModeSymbolQualifiedEl.disabled = !available
+    searchModeSymbolQualifiedEl.hidden = !available
+  }
+  syncSymbolQualifiedContainerInput()
 }
+
+function syncSymbolQualifiedContainerInput() {
+  const active =
+    normalizeSearchMode(searchModeEl.value) === 'symbol-qualified' &&
+    symbolNameQualifiedModeAvailable()
+  qualifiedContainerInput.hidden = !active
+  qualifiedContainerInput.disabled = !active
+}
+
 /** Absolute source line (0-based) of the first line in the editor. */
 let currentStartLine = 0
 /** Exclusive 0-based end line of the currently loaded file window. */
@@ -1578,6 +1650,7 @@ type SearchMode =
   | 'basename-prefix'
   | 'symbol-prefix'
   | 'symbol-substring'
+  | 'symbol-qualified'
 type FileBasenameMode = 'basename' | 'basename-prefix'
 
 function isFileBasenameMode(mode: SearchMode): mode is FileBasenameMode {
@@ -1593,7 +1666,8 @@ function isLiteralSearchMode(mode: SearchMode): boolean {
     isFileBasenameMode(mode) ||
     isPathPrefixMode(mode) ||
     mode === 'symbol-prefix' ||
-    mode === 'symbol-substring'
+    mode === 'symbol-substring' ||
+    mode === 'symbol-qualified'
   )
 }
 
@@ -1728,6 +1802,62 @@ function showSymbolSubstringModeUnavailable() {
     ),
   )
   resultsEl.appendChild(box)
+}
+
+function showSymbolQualifiedModeUnavailable() {
+  currentPath = null
+  clearXref()
+  clearSpanDecorations()
+  show('results')
+  resultsEl.replaceChildren()
+  activeSymbolQualifiedCandidates = null
+  const box = el(
+    'div',
+    'basename-unavailable symbol-qualified-unavailable',
+  )
+  box.setAttribute('role', 'alert')
+  box.appendChild(
+    el('div', 'error', 'Qualified symbol search is unavailable on this server.'),
+  )
+  box.appendChild(
+    el(
+      'div',
+      'basename-unavailable-note symbol-qualified-unavailable-note',
+      'The server does not advertise both features.symbol_name_qualified_top_k (enabled via --symbol-name-qualified) and features.symbol_location_by_id; no fallback to full-text, symbol substring, symbol name prefix, or file-path search was performed.',
+    ),
+  )
+  resultsEl.appendChild(box)
+}
+
+function renderSymbolQualifiedModeError(error: unknown, pin: string) {
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const message = error instanceof Error ? error.message : String(error)
+  const box = el('div', 'symbol-qualified-error error')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  if (status === 400) {
+    box.textContent = `Invalid qualified symbol query (400 ${code}): ${message}`
+  } else if (status === 409) {
+    box.textContent =
+      `Snapshot mismatch (409 ${code}): ${message}. ` +
+      `No fallback to the current snapshot was performed (requested pin ${pin}).`
+  } else if (status === 503) {
+    box.textContent = `Qualified symbol search temporarily unavailable (503 ${code}): ${message}. Retry after a short wait; this is not a no-match result.`
+  } else {
+    box.textContent = `Qualified symbol search failed (${status || 'network'} ${code}): ${message}`
+  }
+  resultsEl.replaceChildren(box)
 }
 
 function renderSymbolPrefixModeError(error: unknown, pin: string) {
@@ -1865,6 +1995,8 @@ async function runSearch(
   mode = normalizeSearchMode(mode)
   const query = searchQueryForMode(q, mode)
   if (!query) return
+  const requestContainer = mode === 'symbol-qualified' ? qualifiedContainerInput.value : ''
+  if (mode === 'symbol-qualified' && requestContainer === '') return
   if (isPinnedSearchMode(mode) && !viewPinnedSnapshotMatchesLoaded()) {
     // Pinned search modes (exact filename, filename prefix, raw path prefix)
     // must respect the current view's pinned snapshot. When history restored
@@ -1884,11 +2016,13 @@ async function runSearch(
   restoreNormalStats()
   searchMode = mode
   searchModeEl.value = mode
+  syncSymbolQualifiedContainerInput()
   const epoch = ++viewEpoch
   // A search is a new view intent: any in-flight file or xref response from
   // the previous view must not commit UI or rewrite the URL.
   ++detailEpoch
   searchQuery = query
+  searchContainer = requestContainer
   searchOffset = 0
   searchShown = 0
   resultFocusIndex = 0
@@ -1901,9 +2035,11 @@ async function runSearch(
     // Back history entries cannot silently fall back to a different loaded
     // snapshot. Existing Full/File/etc. history semantics stay unpinned.
     recordState(
-      isPinnedSearchMode(mode)
-        ? { q: query, mode, snapshot: requestPin }
-        : { q: query, mode },
+      mode === 'symbol-qualified'
+        ? { q: query, mode, container: requestContainer, snapshot: requestPin }
+        : isPinnedSearchMode(mode)
+          ? { q: query, mode, snapshot: requestPin }
+          : { q: query, mode },
       'push',
     )
   }
@@ -1930,6 +2066,10 @@ async function runSearch(
   }
   if (mode === 'symbol-substring' && !symbolNameSubstringModeAvailable()) {
     showSymbolSubstringModeUnavailable()
+    return
+  }
+  if (mode === 'symbol-qualified' && !symbolNameQualifiedModeAvailable()) {
+    showSymbolQualifiedModeUnavailable()
     return
   }
   const loadingPlaceholder = el('div', 'loading', 'Searching…')
@@ -1977,20 +2117,34 @@ async function runSearch(
   if (symbolSubstringFirstPage) {
     activeSymbolSubstringFirstPage = symbolSubstringFirstPage
   }
+  const symbolQualifiedFirstPage =
+    mode === 'symbol-qualified'
+      ? {
+          token: symbolQualifiedRequestSeq,
+          query,
+          container: requestContainer,
+          pin: requestPin,
+          placeholder: loadingPlaceholder,
+        }
+      : null
+  if (symbolQualifiedFirstPage) activeSymbolQualifiedFirstPage = symbolQualifiedFirstPage
   const isStale = () =>
     epoch !== viewEpoch ||
     requestId !== searchRequestSeq ||
     searchMode !== mode ||
     searchQuery !== query ||
+    searchContainer !== requestContainer ||
     snapshotId !== requestPin ||
     (pathPrefixFirstPage !== null &&
       activePathPrefixFirstPage !== pathPrefixFirstPage) ||
     (symbolPrefixFirstPage !== null &&
       activeSymbolPrefixFirstPage !== symbolPrefixFirstPage) ||
     (symbolSubstringFirstPage !== null &&
-      activeSymbolSubstringFirstPage !== symbolSubstringFirstPage)
+      activeSymbolSubstringFirstPage !== symbolSubstringFirstPage) ||
+    (symbolQualifiedFirstPage !== null &&
+      activeSymbolQualifiedFirstPage !== symbolQualifiedFirstPage)
   try {
-    const res = await fetchSearchPage(mode, query, 0, requestPin)
+    const res = await fetchSearchPage(mode, query, 0, requestPin, requestContainer)
     if (isStale()) return
     renderSearchPage(mode, res, false)
     if (opts.restoreSearchFocus) restoreSearchFocus(epoch)
@@ -2008,6 +2162,11 @@ async function runSearch(
     }
     if (mode === 'symbol-substring') {
       renderSymbolSubstringModeError(e, requestPin)
+      if (isSnapshotError(e)) showSnapshotError(e)
+      return
+    }
+    if (mode === 'symbol-qualified') {
+      renderSymbolQualifiedModeError(e, requestPin)
       if (isSnapshotError(e)) showSnapshotError(e)
       return
     }
@@ -2040,6 +2199,12 @@ async function runSearch(
     ) {
       activeSymbolSubstringFirstPage = null
     }
+    if (
+      symbolQualifiedFirstPage !== null &&
+      activeSymbolQualifiedFirstPage === symbolQualifiedFirstPage
+    ) {
+      activeSymbolQualifiedFirstPage = null
+    }
   }
 }
 
@@ -2054,8 +2219,10 @@ type SearchPage =
   | { kind: 'basename-prefix'; res: FileBasenamePrefixResponse }
   | { kind: 'symbol-prefix'; res: SymbolNamePrefixResponse }
   | { kind: 'symbol-substring'; res: SymbolNameSubstringResponse }
+  | { kind: 'symbol-qualified'; res: SymbolNameQualifiedResponse }
 
 let searchQuery = ''
+let searchContainer = ''
 let searchOffset = 0
 let searchShown = 0
 let searchRequestSeq = 0
@@ -2747,6 +2914,7 @@ async function fetchSearchPage(
   query: string,
   offset: number,
   requestPin: string = snapshotId,
+  container: string = searchContainer,
 ): Promise<SearchPage> {
   if (mode === 'path-prefix') {
     if (!requestPin) throw new SnapshotError('snapshot not initialized')
@@ -2809,6 +2977,35 @@ async function fetchSearchPage(
     }
     return { kind: 'symbol-substring', res }
   }
+  if (mode === 'symbol-qualified') {
+    if (!requestPin) throw new SnapshotError('snapshot not initialized')
+    // Exactly the three #119 explicit-submit parameters: snapshot_id + literal
+    // once-encoded container + literal once-encoded name (no limit/offset).
+    const res = await api<SymbolNameQualifiedResponse>(
+      `/api/v1/symbols/name-qualified?snapshot_id=${qs(requestPin)}&container=${qs(container)}&name=${qs(query)}`,
+      { expectedSnapshot: requestPin },
+    )
+    if (
+      res.outcome !== 'complete' &&
+      res.outcome !== 'truncated' &&
+      res.outcome !== 'budget_exhausted' &&
+      res.outcome !== 'missing_qualification_metadata'
+    ) {
+      throw new ApiError(
+        'qualified symbol response has an unsupported outcome',
+        502,
+        'symbol_qualified_invalid',
+      )
+    }
+    if (res.container !== container || res.name !== query) {
+      throw new ApiError(
+        'qualified symbol response echo does not match the request',
+        502,
+        'symbol_qualified_invalid',
+      )
+    }
+    return { kind: 'symbol-qualified', res }
+  }
   const pin = requestPin ? `&snapshot_id=${qs(requestPin)}` : ''
   if (mode === 'defs' || mode === 'symbol') {
     const role = mode === 'defs' ? '&role=definition' : ''
@@ -2850,7 +3047,8 @@ async function loadMoreSearch() {
     isFileBasenameMode(mode) ||
     isPathPrefixMode(mode) ||
     mode === 'symbol-prefix' ||
-    mode === 'symbol-substring'
+    mode === 'symbol-substring' ||
+    mode === 'symbol-qualified'
   ) {
     return
   }
@@ -2996,6 +3194,13 @@ function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
     resultFocusIndex = 0
     resultsEl.replaceChildren()
     renderSymbolSubstringResults(page.res)
+    return
+  }
+  if (page.kind === 'symbol-qualified') {
+    if (append) return
+    resultFocusIndex = 0
+    resultsEl.replaceChildren()
+    renderSymbolQualifiedResults(page.res)
     return
   }
   const cursor = searchPageCursor(page)
@@ -3362,6 +3567,26 @@ function cleanupSymbolLocationRequest(
   }
 }
 
+function cancelPendingSymbolQualifiedFirstPage() {
+  const pending = activeSymbolQualifiedFirstPage
+  if (!pending) return
+  activeSymbolQualifiedFirstPage = null
+  if (pending.placeholder.parentElement !== resultsEl) return
+  const inactive = el(
+    'div',
+    'path-prefix-inactive symbol-qualified-inactive',
+    'This Qualified symbol search is no longer active. Submit a new Qualified symbol search to continue.',
+  )
+  inactive.setAttribute('role', 'status')
+  pending.placeholder.replaceWith(inactive)
+}
+
+function invalidateSymbolQualifiedSearch() {
+  cancelPendingSymbolQualifiedFirstPage()
+  symbolQualifiedRequestSeq += 1
+  activeSymbolQualifiedCandidates = null
+}
+
 function invalidateSymbolPrefixLocation() {
   const pending = activeSymbolLocationRequest
   if (pending) {
@@ -3370,9 +3595,11 @@ function invalidateSymbolPrefixLocation() {
   }
   cancelPendingSymbolPrefixFirstPage()
   cancelPendingSymbolSubstringFirstPage()
+  invalidateSymbolQualifiedSearch()
   symbolLocationRequestSeq += 1
   activeSymbolPrefixCandidates = null
   activeSymbolSubstringCandidates = null
+  activeSymbolQualifiedCandidates = null
   clearSymbolLocationMessage()
 }
 
@@ -3511,6 +3738,83 @@ function renderSymbolSubstringResults(res: SymbolNameSubstringResponse) {
         'loading symbol-substring-empty',
         'No symbols match this name substring.',
       ),
+    )
+  }
+}
+
+function renderSymbolQualifiedResults(res: SymbolNameQualifiedResponse) {
+  searchShown = res.entries.length
+  activeSymbolQualifiedCandidates = {
+    response: res,
+    token: symbolQualifiedRequestSeq,
+    snapshotId: res.snapshot_id,
+    container: res.container,
+    name: res.name,
+  }
+  const outcomeSuffix =
+    res.outcome === 'truncated'
+      ? ` · truncated at ${res.limit}`
+      : res.outcome === 'budget_exhausted'
+        ? ' · scan budget exhausted · after 4096 unknown'
+        : res.outcome === 'missing_qualification_metadata'
+          ? ' · missing qualification metadata'
+          : ''
+  searchMeta(
+    `Qualified symbol · ${res.entries.length} symbols${outcomeSuffix} · ${res.snapshot_id}`,
+    false,
+  )
+  for (const entry of res.entries) {
+    const row = el('button', 'hit symbol-qualified-hit')
+    row.type = 'button'
+    row.dataset.symbolId = String(entry.symbol_id)
+    row.dataset.snapshotId = res.snapshot_id
+    row.dataset.name = entry.name
+    row.dataset.scheme = entry.scheme
+    row.dataset.kind = entry.kind
+    row.dataset.lang = entry.lang
+    row.dataset.container = entry.container ?? ''
+    row.append(
+      el('span', 'ln', entry.kind),
+      el(
+        'span',
+        'tx',
+        `${entry.name} · lang ${entry.lang || '—'} · ${entry.scheme} · container ${entry.container ?? '—'}`,
+      ),
+    )
+    registerResultRow(
+      row,
+      `Locate ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${entry.symbol_id}) in snapshot ${res.snapshot_id}`,
+      (intent) => selectSymbolQualifiedCandidate(entry, res, row, intent),
+    )
+    resultsEl.appendChild(row)
+  }
+  if (res.outcome === 'truncated') {
+    const notice = el(
+      'div',
+      'basename-truncated symbol-qualified-truncated',
+      `Truncated: showing the first ${res.limit} exact container and name symbol matches. More symbol identities match this container and name; this mode has no Load more or pagination.`,
+    )
+    notice.setAttribute('role', 'status')
+    resultsEl.appendChild(notice)
+  } else if (res.outcome === 'budget_exhausted') {
+    const notice = el(
+      'div',
+      'basename-truncated symbol-qualified-budget',
+      'Scan budget exhausted after 4096 same-name symbol rows: matches after 4096 are unknown and more may still exist. This is a partial result, not a no-match answer; no automatic rescan, no Load more, and no pagination was performed, and this mode does not claim full-index coverage.',
+    )
+    notice.setAttribute('role', 'status')
+    resultsEl.appendChild(notice)
+  } else if (res.outcome === 'missing_qualification_metadata') {
+    const notice = el(
+      'div',
+      'basename-truncated symbol-qualified-missing',
+      'Qualification metadata missing: some same-name symbols have no stored container metadata (NULL/empty or unsupported language/source) and cannot be matched by this qualified query. This is not a complete no-match answer; no name-only fallback was performed.',
+    )
+    notice.setAttribute('role', 'status')
+    resultsEl.appendChild(notice)
+  } else if (res.entries.length === 0) {
+    resultsEl.appendChild(
+      el('div', 'loading symbol-qualified-empty', 'No symbols match this container and name.'),
     )
   }
 }
@@ -3712,6 +4016,32 @@ async function selectSymbolSubstringCandidate(
       row.dataset.resultBatch === String(resultBatch),
     resultsEl,
   )
+}
+
+async function selectSymbolQualifiedCandidate(
+  entry: SymbolNameQualifiedEntry,
+  res: SymbolNameQualifiedResponse,
+  row: HTMLButtonElement,
+  intent: KeyboardOpenIntent | null,
+) {
+  const pin = res.snapshot_id
+  const source = activeSymbolQualifiedCandidates
+  if (!source || source.response !== res) return
+  if (!row.isConnected || !resultsEl.contains(row) || resultsEl.hidden || !isCurrentResultRow(row)) return
+  const current = () =>
+    activeSymbolQualifiedCandidates === source &&
+    source.response === res &&
+    source.token === symbolQualifiedRequestSeq &&
+    searchMode === 'symbol-qualified' &&
+    searchQuery === res.name &&
+    searchContainer === res.container &&
+    snapshotId === pin &&
+    viewPinnedSnapshotMatchesLoaded() &&
+    !resultsEl.hidden &&
+    isCurrentResultRow(row) &&
+    row.dataset.resultBatch === String(resultBatch)
+  if (!current()) return
+  await runSymbolLocationSelection(entry, res, row, intent, 'results', current, resultsEl)
 }
 
 async function runSymbolLocationSelection(
@@ -8432,6 +8762,11 @@ async function applyUrlState(
   const mode = normalizeSearchMode(state.mode)
   const q = searchQueryForMode(state.q ?? '', mode)
   searchInput.value = q
+  qualifiedContainerInput.value = state.container ?? ''
+  if (mode === 'symbol-qualified') {
+    searchModeEl.value = mode
+    syncSymbolQualifiedContainerInput()
+  }
   // History restoration must obey the same no-fallback contract as initial
   // bootstrap: a pinned URL that does not match the loaded snapshot never
   // opens the current version and never rewrites the URL.
@@ -8463,6 +8798,14 @@ async function applyUrlState(
 window.addEventListener('popstate', () => {
   if (!snapshotId) return
   void applyUrlState(readUrlState(), { restoreSearchFocus: true })
+})
+
+qualifiedContainerInput.addEventListener('keydown', (e) => {
+  if (searchImeComposing || e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    void doSearch()
+  }
 })
 
 searchInput.addEventListener('compositionstart', () => {
@@ -8699,6 +9042,7 @@ searchModeEl.addEventListener('change', () => {
   invalidatePathPrefixSearch()
   invalidateSymbolPrefixLocation()
   const mode = normalizeSearchMode(searchModeEl.value)
+  syncSymbolQualifiedContainerInput()
   const q = searchQueryForMode(searchInput.value, mode)
   if (!q) return
   void runSearch(q, true, mode)

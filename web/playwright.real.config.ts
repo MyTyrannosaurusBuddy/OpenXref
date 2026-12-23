@@ -15,6 +15,7 @@ export default defineConfig({
     '**/symbol-prefix-real.e2e.ts',
     '**/symbol-prefix-suggestions-real.e2e.ts',
     '**/symbol-substring-real.e2e.ts',
+    '**/symbol-qualified-real.e2e.ts',
     '**/directory-history-real.e2e.ts',
     '**/directory-history-pages-real.e2e.ts',
   ],

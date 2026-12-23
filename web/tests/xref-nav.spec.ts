@@ -229,6 +229,7 @@ interface MockOptions {
   symbolNamePrefixCapability?: boolean
   /** Symbol-name substring mode (#110) is gated on both #109 and #105 features. */
   symbolNameSubstringCapability?: boolean
+  symbolNameQualifiedCapability?: boolean
   symbolLocationCapability?: boolean
   symbolNamePrefix?:
     | { status?: number; json: Record<string, unknown> }
@@ -240,6 +241,11 @@ interface MockOptions {
     | ((url: URL) => { status?: number; json: Record<string, unknown> })
   symbolNameSubstringDelayMs?: number | ((url: URL) => number)
   symbolNameSubstringGate?: Promise<void> | ((url: URL) => Promise<void>)
+  symbolNameQualified?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  symbolNameQualifiedDelayMs?: number | ((url: URL) => number)
+  symbolNameQualifiedGate?: Promise<void> | ((url: URL) => Promise<void>)
   symbolLocation?:
     | { status?: number; json: Record<string, unknown> }
     | ((url: URL) => { status?: number; json: Record<string, unknown> })
@@ -499,6 +505,42 @@ async function installMocks(page: Page, options: MockOptions = {}) {
         json: {
           snapshot_id: snapshotNow,
           substring: url.searchParams.get('substring') ?? '',
+          limit: 20,
+          entries: [],
+          outcome: 'complete',
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/symbols/name-qualified') {
+      const delayMs =
+        typeof options.symbolNameQualifiedDelayMs === 'function'
+          ? options.symbolNameQualifiedDelayMs(url)
+          : options.symbolNameQualifiedDelayMs ?? 0
+      await delay(delayMs)
+      if (options.symbolNameQualifiedGate) {
+        const gate =
+          typeof options.symbolNameQualifiedGate === 'function'
+            ? options.symbolNameQualifiedGate(url)
+            : options.symbolNameQualifiedGate
+        await gate
+      }
+      const custom =
+        typeof options.symbolNameQualified === 'function'
+          ? options.symbolNameQualified(url)
+          : options.symbolNameQualified
+      if (custom) {
+        await route.fulfill({
+          status: custom.status ?? 200,
+          json: custom.json,
+        })
+        return
+      }
+      await route.fulfill({
+        json: {
+          snapshot_id: snapshotNow,
+          container: url.searchParams.get('container') ?? '',
+          name: url.searchParams.get('name') ?? '',
           limit: 20,
           entries: [],
           outcome: 'complete',
@@ -842,6 +884,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             ...(options.symbolNameSubstringCapability === true
               ? ['/api/v1/symbols/name-substring']
               : []),
+            ...(options.symbolNameQualifiedCapability === true
+              ? ['/api/v1/symbols/name-qualified']
+              : []),
             ...(options.symbolLocationCapability === true
               ? ['/api/v1/symbols/location']
               : []),
@@ -868,6 +913,8 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               options.symbolNamePrefixCapability === true,
             symbol_name_substring_top_k:
               options.symbolNameSubstringCapability === true,
+            symbol_name_qualified_top_k:
+              options.symbolNameQualifiedCapability === true,
             symbol_location_by_id: options.symbolLocationCapability === true,
           },
           ...(diffPair ? { file_diff_pair: diffPair } : {}),
@@ -8462,6 +8509,21 @@ function symbolNameSubstringResponse(
   limit = 20,
 ) {
   return { snapshot_id, substring, limit, entries, outcome }
+}
+
+function symbolNameQualifiedResponse(
+  snapshot_id: string,
+  container: string,
+  name: string,
+  entries: ReturnType<typeof symbolEntry>[],
+  outcome:
+    | 'complete'
+    | 'truncated'
+    | 'budget_exhausted'
+    | 'missing_qualification_metadata' = 'complete',
+  limit = 20,
+) {
+  return { snapshot_id, container, name, limit, entries, outcome }
 }
 
 function symbolLocationLocated(
@@ -21626,4 +21688,578 @@ test('symbol substring mode leaves symbol prefix explicit search and suggestions
   await input.fill('again')
   await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(1)
   expect(substringRequests).toHaveLength(1)
+})
+
+for (const missingFeature of [
+  'symbol_name_qualified_top_k',
+  'symbol_location_by_id',
+] as const) {
+  test(`qualified symbol mode is gated on both capabilities and deep links send zero requests when ${missingFeature} is missing`, async ({
+    page,
+  }) => {
+    await installMocks(page, {
+      symbolNameQualifiedCapability:
+        missingFeature !== 'symbol_name_qualified_top_k',
+      symbolLocationCapability: missingFeature !== 'symbol_location_by_id',
+      symbolNameQualified: (url) => ({
+        json: symbolNameQualifiedResponse(
+          url.searchParams.get('snapshot_id') ?? '',
+          url.searchParams.get('container') ?? '',
+          url.searchParams.get('name') ?? '',
+          [symbolEntry(1, 'run', { container: 'Outer' })],
+        ),
+      }),
+    })
+    const forbidden: string[] = []
+    page.on('request', (request) => {
+      const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+      if (
+        pathname === '/api/v1/symbols/name-qualified' ||
+        pathname === '/api/v1/symbols/name-substring' ||
+        pathname === '/api/v1/symbols/name-prefix' ||
+        pathname === '/api/v1/symbols/location' ||
+        pathname === '/api/v1/symbols' ||
+        pathname === '/api/v1/search' ||
+        pathname === '/api/v1/files'
+      ) {
+        forbidden.push(pathname)
+      }
+    })
+    await page.goto('./?q=run&mode=symbol-qualified&container=Outer')
+    const unavailable = page.locator('.symbol-qualified-unavailable')
+    await expect(unavailable).toBeVisible()
+    await expect(unavailable).toContainText(
+      'Qualified symbol search is unavailable on this server.',
+    )
+    await expect(unavailable).toContainText('features.symbol_name_qualified_top_k')
+    await expect(unavailable).toContainText('--symbol-name-qualified')
+    await expect(unavailable).toContainText('features.symbol_location_by_id')
+    await expect(unavailable).toContainText('no fallback')
+    await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+    await expect(page.locator('.symbol-qualified-empty')).toHaveCount(0)
+    await expect(page.locator('.symbol-qualified-error')).toHaveCount(0)
+    await expect(page.locator('#search')).toHaveValue('run')
+    await expect(page.locator('#symbol-qualified-container')).toBeHidden()
+    await expect(page.locator('#symbol-qualified-container')).toBeDisabled()
+    await expect(page.locator('#search-mode')).toHaveValue('symbol-qualified')
+    expect(
+      await page.locator('#search-mode-symbol-qualified').evaluate(
+        (el: HTMLOptionElement) => ({
+          disabled: el.disabled,
+          hidden: el.hidden,
+          text: el.textContent,
+        }),
+      ),
+    ).toEqual({ disabled: true, hidden: true, text: 'Qualified symbol' })
+    await page.waitForTimeout(150)
+    expect(forbidden).toEqual([])
+    const url = new URL(page.url())
+    expect(url.searchParams.get('mode')).toBe('symbol-qualified')
+    expect(url.searchParams.get('q')).toBe('run')
+    expect(url.searchParams.get('container')).toBe('Outer')
+
+    await page.selectOption('#search-mode', 'full')
+    await page.locator('#search').fill('panic')
+    await page.locator('#search').press('Enter')
+    await expect(page.locator('.hit').first()).toBeVisible()
+    expect(new URL(page.url()).searchParams.get('mode')).toBeNull()
+    expect(
+      forbidden.every(
+        (pathname) =>
+          pathname === '/api/v1/search' || pathname === '/api/v1/files',
+      ),
+    ).toBe(true)
+  })
+}
+
+test('qualified symbol mode is explicit-only with independent literal container/name inputs, four outcomes and candidate location', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  const rawRequests: string[] = []
+  const locationRequests: URL[] = []
+  const fallbackRequests: string[] = []
+  const entries = [
+    symbolEntry(301, 'run', { kind: 'function', lang: 'c', container: 'Outer' }),
+    symbolEntry(302, 'run', { kind: 'method', lang: 'c', container: 'Outer' }),
+    symbolEntry(303, 'run', { kind: 'variable', lang: 'c', container: 'Outer' }),
+  ]
+  await installMocks(page, {
+    symbolNameQualifiedCapability: true,
+    symbolLocationCapability: true,
+    symbolNameQualified: (url) => {
+      requests.push(url)
+      const container = url.searchParams.get('container') ?? ''
+      const name = url.searchParams.get('name') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (name === 'run' && container === 'Outer') {
+        return { json: symbolNameQualifiedResponse(snapshot, container, name, entries) }
+      }
+      if (name === 'many') {
+        return {
+          json: symbolNameQualifiedResponse(
+            snapshot,
+            container,
+            name,
+            entries.slice(0, 2),
+            'truncated',
+          ),
+        }
+      }
+      if (name === 'budget-hits') {
+        return {
+          json: symbolNameQualifiedResponse(
+            snapshot,
+            container,
+            name,
+            entries,
+            'budget_exhausted',
+          ),
+        }
+      }
+      if (name === 'budget-empty') {
+        return {
+          json: symbolNameQualifiedResponse(
+            snapshot,
+            container,
+            name,
+            [],
+            'budget_exhausted',
+          ),
+        }
+      }
+      if (name === 'missing-meta') {
+        return {
+          json: symbolNameQualifiedResponse(
+            snapshot,
+            container,
+            name,
+            [],
+            'missing_qualification_metadata',
+          ),
+        }
+      }
+      return { json: symbolNameQualifiedResponse(snapshot, container, name, []) }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 301) {
+        return {
+          json: symbolLocationLocated(snapshot, 301, entries[0], {
+            path: 'include/api.h',
+            role: 'declaration',
+            line: 2,
+          }),
+        }
+      }
+      if (id === 302) {
+        return {
+          json: symbolLocationLocated(snapshot, 302, entries[1], {
+            path: 'src/defs.c',
+            role: 'definition',
+            line: 2,
+          }),
+        }
+      }
+      return {
+        json: {
+          snapshot_id: snapshot,
+          symbol_id: 303,
+          name: entries[2].name,
+          scheme: entries[2].scheme,
+          kind: entries[2].kind,
+          lang: entries[2].lang,
+          container: entries[2].container,
+          status: 'no_readable_location',
+        },
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const raw = request.url()
+    const url = new URL(raw)
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/symbols/name-qualified') rawRequests.push(raw)
+    if (
+      pathname === '/api/v1/symbols' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/symbols/name-prefix' ||
+      pathname === '/api/v1/symbols/name-substring'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  expect(
+    await page.locator('#search-mode-symbol-qualified').evaluate(
+      (el: HTMLOptionElement) => ({
+        disabled: el.disabled,
+        hidden: el.hidden,
+        text: el.textContent,
+      }),
+    ),
+  ).toEqual({ disabled: false, hidden: false, text: 'Qualified symbol' })
+  await expect(page.locator('#symbol-qualified-container')).toBeHidden()
+  await page.selectOption('#search-mode', 'symbol-qualified')
+  const containerInput = page.locator('#symbol-qualified-container')
+  const nameInput = page.locator('#search')
+  await expect(containerInput).toBeVisible()
+  await expect(containerInput).toBeEnabled()
+
+  // Explicit-only: empty container/name issues zero requests and no suggestions.
+  await nameInput.fill('')
+  await containerInput.fill('')
+  await nameInput.press('Enter')
+  await containerInput.fill('')
+  await nameInput.fill('run')
+  await nameInput.press('Enter')
+  await page.waitForTimeout(150)
+  expect(requests).toHaveLength(0)
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  await containerInput.fill('Outer')
+  await containerInput.press('Enter')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(3)
+  await expect(page.locator('.symbol-qualified-hit .ln')).toHaveText([
+    'function',
+    'method',
+    'variable',
+  ])
+  await expect(page.locator('.symbol-qualified-hit .tx')).toHaveText([
+    'run · lang c · l1 · container Outer',
+    'run · lang c · l1 · container Outer',
+    'run · lang c · l1 · container Outer',
+  ])
+  expect(
+    await page
+      .locator('.symbol-qualified-hit')
+      .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-symbol-id'))),
+  ).toEqual(['301', '302', '303'])
+  await expect(page.locator('.meta')).toContainText('Qualified symbol · 3 symbols')
+  await expect(page.locator('.meta')).toContainText(SNAPSHOT)
+  await expect(page.locator('.symbol-qualified-empty')).toHaveCount(0)
+  await expect(page.locator('.symbol-qualified-truncated')).toHaveCount(0)
+  await expect(page.locator('.symbol-qualified-budget')).toHaveCount(0)
+  await expect(page.locator('.symbol-qualified-missing')).toHaveCount(0)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  expect(requests).toHaveLength(1)
+  expect([...requests[0].searchParams.keys()].sort()).toEqual([
+    'container',
+    'name',
+    'snapshot_id',
+  ])
+  expect(requests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requests[0].searchParams.get('container')).toBe('Outer')
+  expect(requests[0].searchParams.get('name')).toBe('run')
+  expect(requests[0].searchParams.has('limit')).toBe(false)
+  expect(rawRequests[0]).toContain('container=Outer')
+  expect(rawRequests[0]).toContain('name=run')
+  expect(rawRequests[0]).not.toContain('limit=')
+  const urlAfterRun = new URL(page.url())
+  expect(urlAfterRun.searchParams.get('q')).toBe('run')
+  expect(urlAfterRun.searchParams.get('container')).toBe('Outer')
+  expect(urlAfterRun.searchParams.get('mode')).toBe('symbol-qualified')
+  expect(urlAfterRun.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationRequests).toHaveLength(0)
+
+  // Literal container/name: no split/trim/normalization; each encoded once.
+  const literalContainer = '  A::b.c %_+中文  '
+  const literalName = '  café\u0301::x%_+  '
+  await containerInput.fill(literalContainer)
+  await nameInput.fill(literalName)
+  await nameInput.press('Enter')
+  await expect(page.locator('.symbol-qualified-empty')).toBeVisible()
+  expect(requests.at(-1)!.searchParams.get('container')).toBe(literalContainer)
+  expect(requests.at(-1)!.searchParams.get('name')).toBe(literalName)
+  expect(rawRequests.at(-1)).toContain(
+    `container=${encodeURIComponent(literalContainer)}`,
+  )
+  expect(rawRequests.at(-1)).toContain(`name=${encodeURIComponent(literalName)}`)
+  await expect(containerInput).toHaveValue(literalContainer)
+  await expect(nameInput).toHaveValue(literalName)
+  const literalUrl = new URL(page.url())
+  expect(literalUrl.searchParams.get('q')).toBe(literalName)
+  expect(literalUrl.searchParams.get('container')).toBe(literalContainer)
+
+  // Four outcomes are rendered distinctly; budget/missing are never no-match.
+  await containerInput.fill('Outer')
+  await nameInput.fill('many')
+  await nameInput.press('Enter')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(2)
+  await expect(page.locator('.symbol-qualified-truncated')).toBeVisible()
+  await expect(page.locator('.symbol-qualified-truncated')).toContainText(
+    'showing the first 20',
+  )
+  await expect(page.locator('.symbol-qualified-truncated')).toContainText('no Load more')
+  await expect(page.locator('.meta')).toContainText('truncated at 20')
+
+  await nameInput.fill('budget-hits')
+  await nameInput.press('Enter')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(3)
+  const budget = page.locator('.symbol-qualified-budget')
+  await expect(budget).toBeVisible()
+  await expect(budget).toContainText('4096')
+  await expect(budget).toContainText('unknown')
+  await expect(budget).toContainText('partial result')
+  await expect(budget).toContainText('not a no-match')
+  await expect(page.locator('.symbol-qualified-empty')).toHaveCount(0)
+
+  await nameInput.fill('budget-empty')
+  await nameInput.press('Enter')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-qualified-budget')).toBeVisible()
+  await expect(page.locator('.symbol-qualified-empty')).toHaveCount(0)
+  await expect(page.locator('.symbol-qualified-error')).toHaveCount(0)
+
+  await nameInput.fill('missing-meta')
+  await nameInput.press('Enter')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+  const missing = page.locator('.symbol-qualified-missing')
+  await expect(missing).toBeVisible()
+  await expect(missing).toContainText('Qualification metadata missing')
+  await expect(missing).toContainText('not a complete no-match')
+  await expect(missing).toContainText('no name-only fallback')
+  await expect(page.locator('.symbol-qualified-empty')).toHaveCount(0)
+  await expect(page.locator('.symbol-qualified-budget')).toHaveCount(0)
+
+  await nameInput.fill('no-match')
+  await nameInput.press('Enter')
+  await expect(page.locator('.symbol-qualified-empty')).toContainText(
+    'No symbols match this container and name.',
+  )
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-qualified-missing')).toHaveCount(0)
+  expect(locationRequests).toHaveLength(0)
+  expect(fallbackRequests).toEqual([])
+
+  // Clicking an identity uses only its candidate pin/id, preserves the raw
+  // role; no_readable preserves candidates and the search URL.
+  await containerInput.fill('Outer')
+  await nameInput.fill('run')
+  await nameInput.press('Enter')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(3)
+  await page.locator('.symbol-qualified-hit[data-symbol-id="301"]').click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('include/api.h')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('declaration')
+  expect(locationRequests).toHaveLength(1)
+  expect([...locationRequests[0].searchParams.keys()].sort()).toEqual([
+    'snapshot_id',
+    'symbol_id',
+  ])
+  expect(locationRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationRequests[0].searchParams.get('symbol_id')).toBe('301')
+  await page.goBack()
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(3)
+  await expect(containerInput).toHaveValue('Outer')
+  await expect(nameInput).toHaveValue('run')
+
+  const searchUrl = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  await page.locator('.symbol-qualified-hit[data-symbol-id="303"]').click()
+  const noReadable = page.locator('.symbol-location-no-readable')
+  await expect(noReadable).toBeVisible()
+  await expect(noReadable).toContainText('The candidate list is preserved')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(3)
+  await expect(page.locator('#editor')).toBeHidden()
+  expect(page.url()).toBe(searchUrl)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+
+  await page.selectOption('#search-mode', 'full')
+  await expect(page.locator('#symbol-qualified-container')).toBeHidden()
+})
+
+test('qualified symbol mode reports errors, pinned Back/Forward and drops stale responses without touching other modes', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  const fallback: string[] = []
+  let slowRelease!: () => void
+  let slowStarted!: () => void
+  const slowGate = new Promise<void>((resolve) => {
+    slowRelease = resolve
+  })
+  const slowStartedPromise = new Promise<void>((resolve) => {
+    slowStarted = resolve
+  })
+  await installMocks(page, {
+    symbolNameQualifiedCapability: true,
+    symbolLocationCapability: true,
+    symbolNameQualifiedGate: async (url) => {
+      if (url.searchParams.get('name') === 'slow') {
+        slowStarted()
+        await slowGate
+      }
+    },
+    symbolNameQualified: (url) => {
+      requests.push(url)
+      const container = url.searchParams.get('container') ?? ''
+      const name = url.searchParams.get('name') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (name === 'slow') {
+        return {
+          json: symbolNameQualifiedResponse(snapshot, container, name, [
+            symbolEntry(401, 'slow', { container }),
+          ]),
+        }
+      }
+      if (name === 'conflict') {
+        return {
+          status: 409,
+          json: { error: 'snapshot mismatch', code: 'snapshot_mismatch' },
+        }
+      }
+      if (name === 'bad') {
+        return {
+          status: 400,
+          json: { error: 'invalid qualified query', code: 'bad_request' },
+        }
+      }
+      if (name === 'busy') {
+        return {
+          status: 503,
+          json: { error: 'admission queue busy', code: 'busy' },
+        }
+      }
+      if (name === 'fail') {
+        return {
+          status: 500,
+          json: { error: 'internal qualified failure', code: 'internal' },
+        }
+      }
+      if (name === 'late-pin') {
+        return {
+          json: symbolNameQualifiedResponse(
+            'other-snapshot',
+            container,
+            name,
+            [symbolEntry(901, 'late_candidate', { container })],
+          ),
+        }
+      }
+      if (name === 'bad-outcome') {
+        return {
+          json: {
+            snapshot_id: snapshot,
+            container,
+            name,
+            limit: 20,
+            entries: [],
+            outcome: 'mystery',
+          },
+        }
+      }
+      return {
+        json: symbolNameQualifiedResponse(
+          snapshot,
+          container,
+          name,
+          [symbolEntry(402, name, { container })],
+        ),
+      }
+    },
+    symbolLocation: (url) => {
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      return {
+        json: symbolLocationLocated(
+          snapshot,
+          id,
+          symbolEntry(id, 'run', { container: 'Outer' }),
+          { path: 'src/defs.c', role: 'definition', line: 1 },
+        ),
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/symbols' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/symbols/name-prefix' ||
+      pathname === '/api/v1/symbols/name-substring'
+    ) {
+      fallback.push(pathname)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-qualified')
+  const container = page.locator('#symbol-qualified-container')
+  const input = page.locator('#search')
+  const error = page.locator('.symbol-qualified-error')
+  for (const [name, status, code, text] of [
+    ['conflict', '409', 'snapshot_mismatch', 'No fallback to the current snapshot'],
+    ['bad', '400', 'bad_request', 'Invalid qualified symbol query (400 bad_request)'],
+    ['busy', '503', 'busy', 'not a no-match result'],
+    ['fail', '500', 'internal', 'Qualified symbol search failed (500 internal)'],
+    ['late-pin', '409', 'snapshot_mismatch', 'No fallback to the current snapshot'],
+    ['bad-outcome', '502', 'symbol_qualified_invalid', 'Qualified symbol search failed'],
+  ] as const) {
+    await container.fill('Outer')
+    await input.fill(name)
+    await input.press('Enter')
+    await expect(error).toBeVisible()
+    await expect(error).toHaveAttribute('data-http-status', status)
+    await expect(error).toHaveAttribute('data-error-code', code)
+    await expect(error).toContainText(text)
+    await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+    await expect(page.locator('.symbol-qualified-empty')).toHaveCount(0)
+    await expect(page.locator('.symbol-qualified-budget')).toHaveCount(0)
+    await expect(page.locator('.symbol-qualified-missing')).toHaveCount(0)
+  }
+  expect(fallback).toEqual([])
+
+  // Delayed first page cancelled by empty-draft mode switch: no late revive.
+  await page.goto('./')
+  await page.selectOption('#search-mode', 'symbol-qualified')
+  await container.fill('Outer')
+  await input.fill('slow')
+  await input.press('Enter')
+  await slowStartedPromise
+  await expect(page.locator('.loading')).toContainText('Searching…')
+  await input.fill('')
+  await page.selectOption('#search-mode', 'full')
+  const inactive = page.locator('.symbol-qualified-inactive')
+  await expect(inactive).toBeVisible()
+  slowRelease()
+  await page.waitForTimeout(150)
+  await expect(inactive).toBeVisible()
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-qualified-error')).toHaveCount(0)
+
+  // Back/Forward restores both independent inputs and pinned history without
+  // silently switching CURRENT; an unavailable old-pin URL issues zero requests.
+  await page.goto('./?q=run&mode=symbol-qualified&container=Outer')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(1)
+  const firstSearchUrl = page.url()
+  await container.fill('Other')
+  await input.fill('other')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(1)
+  expect(new URL(page.url()).searchParams.get('container')).toBe('Other')
+  await page.goBack()
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(1)
+  await expect(page.locator('#symbol-qualified-container')).toHaveValue('Outer')
+  await expect(page.locator('#search')).toHaveValue('run')
+  expect(new URL(page.url()).searchParams.get('container')).toBe('Outer')
+  expect(
+    await page.locator('.symbol-qualified-hit').getAttribute('data-symbol-id'),
+  ).toBe('402')
+  await page.goForward()
+  await expect(page.locator('#symbol-qualified-container')).toHaveValue('Other')
+  await expect(page.locator('#search')).toHaveValue('other')
+  expect(new URL(page.url()).searchParams.get('container')).toBe('Other')
+  expect(firstSearchUrl).toContain('container=Outer')
+
+  const beforeOldPin = requests.length
+  await page.goto('./?q=run&mode=symbol-qualified&container=Outer&snapshot_id=fixture-snapshot-old')
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.symbol-qualified-hit')).toHaveCount(0)
+  await page.waitForTimeout(150)
+  expect(requests.length).toBe(beforeOldPin)
 })

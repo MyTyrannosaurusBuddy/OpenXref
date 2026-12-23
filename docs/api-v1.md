@@ -3692,3 +3692,75 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   - `cargo test -p xref-server --test symbol_name_qualified -- --nocapture`
   - `cargo test -p xref-server --lib symbol_name_qualified_error_mapping -- --nocapture`
   - `cargo test -p xref-cli --test symbol_name_qualified_serve -- --nocapture`
+
+## 8.11 Web 显式「Qualified symbol」模式与选中定位（#122）
+
+纯 Web 手动入口（`web/index.html` / `web/src/main.ts` / `web/src/style.css`），
+复用 #119 `GET /api/v1/symbols/name-qualified` 四态响应、#105
+`GET /api/v1/symbols/location` 单身份定位及既有文件打开/延迟文件提交链路；
+**不改后端契约**、旧搜索模式、Web/MCP/CLI 消费者或 schema/`INDEX_FORMAT`。
+不做自动建议、续页/cursor/total、跨项目、默认模式切换或位置跳转算法。
+
+- **入口与能力门禁**：新增 `#search-mode-symbol-qualified`（value
+  `symbol-qualified`，标签 `Qualified symbol`），仅当
+  `features.symbol_name_qualified_top_k === true`（默认关闭，需
+  `--symbol-name-qualified` 启用）且 `features.symbol_location_by_id === true`
+  时显示可选；任一缺失时 option 隐藏且 disabled，直接 deep link 显示
+  `.symbol-qualified-unavailable`（含两个 feature 名、`--symbol-name-qualified`
+  与 no-fallback 说明），不发任何 qualified/location/旧搜索请求，也不渲染成空结果。
+- **两个独立字面输入**：模式激活时显示独立 `#symbol-qualified-container`
+  （container）与既有 `#search`（name）；两者都按原始字符串独立提交，**不在
+  Web 层拆分 `::`/`.`、不猜分类、不 trim/casefold/Unicode 归一化/合成限定名**。
+  任一为空时显式提交不发请求；键入不调度建议请求。
+- **请求与固定 pin**：显式提交仅发送三个参数
+  `snapshot_id` + 一次 `encodeURIComponent` 的 `container` + 一次编码的 `name`
+  到 `/api/v1/symbols/name-qualified`（无 `limit`/offset/cursor/budget）；
+  两个 echo 字段必须与请求完全一致（或不支持 outcome 则 502
+  `symbol_qualified_invalid`）。固定 pin 由 `api(..., expectedSnapshot)` 校验；
+  响应 pin 不符抛 typed `SnapshotError` 409 并显示 Reload，不切换 CURRENT；
+  pinned 历史记录 `?q=<name>&mode=symbol-qualified&container=<container>&snapshot_id=<pin>`，
+  旧/不可用 pinned URL 显示 `.snapshot-unavailable` 且零请求，Back/Forward
+  恢复独立 container/name 输入与结果，不暗切 CURRENT。
+- **四态与显示**：响应四态逐项保留且互不混淆：
+  - `complete` 正常显示 `.symbol-qualified-hit` 行；仅 `complete` + 空 entries
+    显示 `.symbol-qualified-empty`；
+  - `truncated` 显示 `.symbol-qualified-truncated`（截断/无 Load more）；
+  - `budget_exhausted` 显示 `.symbol-qualified-budget`（4096 后未知、partial
+    result、不是 no-match、无自动重扫/Load more/全索引声明），保留已返回 entries，
+    空 entries 也不显示 empty/complete；
+  - `missing_qualification_metadata` 显示 `.symbol-qualified-missing`
+    （缺限定元数据/未支持语种/来源，不是完整 no-match、无 name-only 回退），
+    空 entries 不显示 empty/complete。
+  `entries[]` 保持 API 顺序与同名不同 `symbol_id` 身份；行 `.ln` kind / `.tx`
+  name/lang/scheme/container，data-symbol-id/snapshot-id/name/scheme/kind/lang/container。
+- **选中定位**：点击/键盘 Enter 选中一行只发送一次 #105
+  `snapshot_id + symbol_id`（verified response identity/pin），`located` 复用既有
+  deferred file open + raw role `#symbol-location-context`（`declaration` 保持原样）；
+  `no_readable_location` 显示 `.symbol-location-no-readable` 并保留候选列表和搜索
+  URL/history；location/file 错误显示 `.symbol-location-error` /
+  `.symbol-location-file-error` 并保留候选，支持重试；不静默丢候选、不回退 CURRENT
+  或同名校验。未选中行不触发 #105。
+- **独立请求归属/迟到响应**：新增独立 `symbolQualifiedRequestSeq` /
+  `activeSymbolQualifiedFirstPage` / `activeSymbolQualifiedCandidates` 以及
+  `.symbol-qualified-inactive`；不改变既有 `viewEpoch`/`searchRequestSeq`/
+  `detailEpoch` 语义。空草稿切换模式取消 pending first page 并替换
+  `Searching…` 为 inactive；较新查询/其他模式/旧代响应不会覆盖当前结果或
+  触发 location；后端 400/409/503/500/502 显示
+  `.symbol-qualified-error` 的 `data-http-status`/`data-error-code` 与明确文案。
+- **测试与复现**：
+  - `web/tests/xref-nav.spec.ts` 新增 4 个 hermetic mock 控制（能力门禁两项、
+    explicit-only/独立字面输入/URL 编码一次/四态/候选定位与 no_readable、
+    400/409/503/500/502 错误、pinned Back/Forward、空草稿取消与迟到响应丢弃、
+    capability 关闭零请求与旧模式回归）；
+  - `web/tests/symbol-qualified-real.e2e.ts` **1 passed（真实 Git 两代 A/B +
+    实际 TCP `xref serve --snapshot --symbol-name-qualified` + Chromium）**：
+    现有 pipeline 真实填充 `Outer.run`/`Other.run`、`Café.método`/`Cafe.método`、
+    21 个 `Over.tick` 与顶层 `free_symbol` NULL；覆盖精确组件、Unicode/URL 编码
+    一次、`::`/`.` 不拆不合成、同名同容器不同 ID、四态（含 4200 同名行后
+    `budget_exhausted` 空/有 entries 与 missing metadata）、真实位置打开/raw role、
+    no_readable 保留候选/URL、A/B 隔离、错 pin 409、旧 pinned URL 零请求、
+    默认未启用能力关闭、dirty 工作树不可见、迟到旧响应不污染新查询；
+  - `npm run test:build-base`（`/`、`/openxref/`、`/openxref/xnu/` 三种部署 base
+    构建检查）通过；`cd web && npm run test:ui` 全量通过；
+    `XREF_BIN=... npx playwright test -c playwright.real.config.ts
+    symbol-qualified-real.e2e.ts` 通过。

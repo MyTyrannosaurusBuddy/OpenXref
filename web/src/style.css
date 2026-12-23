@@ -83,6 +83,24 @@ header {
   box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.15);
 }
 
+#symbol-qualified-container {
+  width: 180px;
+  height: 30px;
+  padding: 0 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  outline: none;
+}
+
+#symbol-qualified-container:focus {
+  border-color: var(--accent-dim);
+  box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.15);
+}
+
 .basename-prefix-suggestions,
 .path-prefix-suggestions,
 .symbol-prefix-suggestions {
