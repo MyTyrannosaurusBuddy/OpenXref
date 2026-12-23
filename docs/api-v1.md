@@ -239,7 +239,8 @@ dry-run、自动 rollback）仍是后续工作。
 `limits`（search/search execution deadline/offset/file lines/file symbols/refs/relationships/file history/file blame/file diff/symbols/files/spans）、
 `features`（full text、query AST text/path、definition/symbol/file search、file path prefix cursor、refs、relationships、
 refs keyset cursor、include、workspace/snapshot catalog、file outline、
-file history、file blame、file diff）以及 `languages[]`。关系端点限额为
+file history、file blame、file diff、context batch/context relationships）
+以及 `languages[]`。关系端点限额为
 `relationship_limit_default=20`、`relationship_limit_max=100`；文件历史限额为
 `history_limit_default=20`/`history_limit_max=100`、
 `history_commit_scan_default=256`/`history_commit_scan_max=4096`、
@@ -2017,8 +2018,8 @@ UI 契约：
 
 ## 6.1 `POST /api/v1/context`
 
-最小 bounded Agent context 批量读取（组合既有 file window、point xref 与
-pinned refs 第一页）。
+最小 bounded Agent context 批量读取（组合既有 file window、point xref、
+pinned refs 第一页与固定快照单跳 relationships 第一页）。
 
 请求体（JSON，强制显式 `snapshot_id`；未知字段/未知 `kind` 返回 400）：
 
@@ -2028,7 +2029,8 @@ pinned refs 第一页）。
   "items": [
     {"kind": "file", "path": "src/a.c", "start_line": 0, "end_line": 50},
     {"kind": "xref", "path": "src/a.c", "line": 0, "character": 13, "origin": "l1"},
-    {"kind": "refs", "symbol_id": 42, "limit": 100, "origin": "l1"}
+    {"kind": "refs", "symbol_id": 42, "limit": 100, "origin": "l1"},
+    {"kind": "relationships", "symbol_id": 42, "direction": "outgoing", "origin": "l1", "limit": 20}
   ]
 }
 ```
@@ -2060,6 +2062,35 @@ pinned refs 第一页）。
   页面字节上限。`refs` item 的 `data.complete=false`/`next_cursor` 是 refs
   单页 partial，由调用方用 `GET /api/v1/refs` 继续翻页；不使 batch 顶层
   `complete` 变 false（顶层 `complete` 只表示 batch 是否因累计预算而中止）。
+- `relationships`（#128）：字段仅 `symbol_id`（必填）、`direction`（必填
+  `incoming`/`outgoing`）、可选 `origin`、可选 `limit`（默认 20、硬上限 100，
+  与单条 `GET /api/v1/relationships` 一致；不 clamp，0/101 为 item
+  `bad_request`），不接受 `offset`/`cursor`/`page_token` 等未知字段（请求解析
+  阶段 400，不读取任何 item）。复用同一个已加载 `Searcher`/快照与
+  `Searcher::relationships_one_hop`：`data` 与同 snapshot 直接
+  `GET /api/v1/relationships?snapshot_id=...&symbol_id=...&direction=...&origin=...&limit=...`
+  响应逐字段一致（`snapshot_id`/`symbol_id`/`direction`/`origin`/`limit`/
+  `edges[]`/`truncated`），原样保留 producer raw `source_symbol`/
+  `target_symbol`、endpoints、`source_file_id`、可为 `null` 的 `source_file` 与
+  四个 SCIP flags（`is_reference`/`is_implementation`/`is_type_definition`/
+  `is_definition`），按 `relationship_id` 升序；`truncated=true` 表示已知还有
+  更多且本页最多 `limit` 条（无续页/总数推断），空结果为 `edges=[]` +
+  `truncated=false` 成功，不把截断/错误当空。**不做**图遍历、callers/callees
+  推断、位置伪造、重排或 origin 合并。
+  - item 错误隔离且不污染 sibling：不存在 symbol → `not_found`；非法/空
+    direction → `bad_request`；limit 0/101 → `bad_request`；旧 format-22
+    快照缺少复合 origin 索引（显式 `origin` 且 outgoing/incoming 对应
+    `idx_relationships_source_origin`/`idx_relationships_target_origin` 缺失）
+    → `code="relationship_origin_index_missing"`、`retryable=false`，message
+    含缺失索引名、`fresh index` 与 `re-import SCIP` 指引（不回退逐行过滤/空
+    成功/CURRENT）；错误项不含 `data`，后续合法项照常处理。
+  - **不读取源码 / 不虚报 work**：`relationships` item 只读已存关系证据，不读
+    文件、不增加 `work.file_bytes_read`，也不占 8 MiB 实际 source 读取预算；
+    其完整 `data` 仍进入批次 2 MiB `MAX_CONTEXT_RESPONSE_BYTES` 累计输出预算与
+    batch deadline（密集/大字段结果超限时该 item 返回 typed
+    `batch_limit_exceeded`（`limit.kind="response_bytes"`）且无 `data`，后续
+    items 按既有 `not processed` 契约结算；每个 item 仍受单跳 `limit<=100`
+    限制，不能借批处理放大单条上限）。
 - **合并计账（refs 不绕开批次预算）**：`refs` item 为计算 UTF-16 坐标实际
   读取的每个源文件（按 item 内路径缓存，命中不重复读取/计费）都进入与
   `file`/`xref` 相同的 8 MiB `MAX_CONTEXT_WORK_FILE_BYTES` 批次实际源码读取
@@ -2117,23 +2148,46 @@ pinned refs 第一页）。
   item 数超限外，200 partial 不再被最终检查改写成 `413`。
 - 顶层还包含 `schema_version=1`、`snapshot_id`、`response_bytes`、
   `work:{items_requested,items_processed,successful_items,failed_items,
-  skipped_items,file_items_ok,xref_items_ok,refs_items_ok,file_bytes_read,budget:{items,
-  request_bytes,response_bytes,work_file_bytes,deadline_ms}}`；旧字段名称/
-  含义与 `schema_version=1` 保持不变，`refs_items_ok` 为新增计数（旧客户端可
-  忽略）。`context-item-error.schema.json` 闭集与既有 `limit.kind`
+  skipped_items,file_items_ok,xref_items_ok,refs_items_ok,relationships_items_ok,
+  file_bytes_read,budget:{items,request_bytes,response_bytes,work_file_bytes,
+  deadline_ms}}`；旧字段名称/含义与 `schema_version=1` 保持不变，
+  `refs_items_ok`（#66）与 `relationships_items_ok`（#128）为新增计数（旧客户端
+  可忽略）。`context-item-error.schema.json` 闭集新增
+  `relationship_origin_index_missing`（#128），既有 `limit.kind`
   （`request_work_bytes`/`response_bytes`/`deadline`）不变。
   `/api/v1/capabilities` 暴露对应 limits（含 `context_body_read_timeout_ms`、
-  `context_batch_deadline_ms`）与 `features.context_batch=true`；refs 限额复用
-  `/api/v1/refs` 的 capabilities/文档口径。
+  `context_batch_deadline_ms`）与 `features.context_batch=true`、
+  `features.context_relationships=true`；refs/relationships 限额复用
+  `/api/v1/refs` 与 `/api/v1/relationships` 的 capabilities/文档口径。
 - 具名限制：请求体/item 数/Content-Type 是请求级 4xx（415/413/400）；累计
   output/work/deadline 是 200 内可机器识别的 `limit_status` + item typed error；
-  包含 file/xref/refs 第一页，不包含 search、graph、refs continuation/MCP。
+  包含 file/xref/refs/relationships 第一页，不包含 search、graph、分页续页、
+  边推断/跳转、MCP batch。
 - 测试：`crates/xref-server/tests/context_refs.rs` 4 项 HTTP fixture 用例覆盖
   混合 file/xref/refs 顺序/独立错误/单路由逐字段对拍、跨 origin 与 limit
   clamp、密集未定向 refs 行预算 partial 原样保留、多个 refs items 触发共享
   8 MiB work 预算与 2 MiB output 预算（typed `batch_limit_exceeded` 与
   skipped），以及首屏字段/未知 `cursor`/`offset` 400 与旧 top-level 字段兼容。
   复现：`cargo test -p xref-server --test context_refs -- --nocapture`。
+- `crates/xref-server/tests/context_relationships.rs` **3 passed**（#128）：真实
+  两 origin SCIP + nullable `source_file` fixture，同一批 mixed file/xref/refs/
+  relationships（16 items 上限内）逐项对拍直接路由 `data`，覆盖 incoming/
+  outgoing、各 origin/无 origin、raw source/target、四 flags true/false、
+  source_file null、稳定顺序、limit 默认/边界/truncated 与空结果、not_found/
+  非法或空 direction/limit 0/101 item 错误隔离且后续合法 sibling 成功、请求级
+  缺字段/未知字段 400、错 pin 批级 409 无回落、relationships-only
+  `file_bytes_read=0`、`relationships_items_ok`/capabilities；旧 format-22 缺
+  复合 origin 索引时 filtered item 为 typed `relationship_origin_index_missing`
+  无空成功/无回落，同时无 origin 查询与 file sibling 正常；密集 105 边长字段
+  结果 100/truncated 单跳上限保持，多 item 进入 2 MiB 累计响应预算时返回 typed
+  `batch_limit_exceeded` 无越界 `data`、后续 items skipped。
+- `crates/xref-cli/tests/context_relationships_serve.rs` **1 passed（真实 TCP）**：
+  真实 Git A/B + 两 origin SCIP，两代真实 `xref serve` 同批 file/xref/refs/
+  relationships 与同 pin 直接 HTTP 逐字段对拍；A 专属 symbol handle 在 B 代
+  `not_found` 且 B sibling 正常；错 pin 批级 409 不回落；真实旧索引缺复合
+  origin 索引 TCP item typed error 且 sibling 成功。
+- 复现：`cargo test -p xref-server --test context_relationships -- --nocapture`、
+  `cargo test -p xref-cli --test context_relationships_serve -- --nocapture`。
 - 部署可达性：当前公开 Tomcat proxy 只放行 GET 与 `POST /api/v1/search`，对
   `POST /api/v1/context` 有意返回 `405`；context batch 仅限 loopback/受信任
   调用方（MCP stdio 等直接访问 `127.0.0.1` 后端）。公开暴露需单独设计 proxy

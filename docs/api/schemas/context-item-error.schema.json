@@ -16,6 +16,7 @@
         "internal",
         "busy",
         "snapshot_mismatch",
+        "relationship_origin_index_missing",
         "response_too_large",
         "request_too_large",
         "batch_limit_exceeded",

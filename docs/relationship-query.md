@@ -66,6 +66,24 @@ index build，再用原 origin 重新严格导入 SCIP（不会静默退回逐�
   计划在 100,000 扇出下会达到数十万步）。这是 SQLite 查询工作量上界证明，
   不是生产延迟测量。
 
+## 本地 context HTTP batch item（#128）
+
+`POST /api/v1/context` 新增只读 `{"kind":"relationships","symbol_id":...,"direction":"incoming|outgoing","origin"?,"limit"?}`
+item（`origin`/`limit` 可选，limit 默认 20、硬上限 100，与单条一致，不
+clamp）。它复用同一 `Searcher::relationships_one_hop` 与同一个已加载快照，
+`data` 与同 pin 的 `GET /api/v1/relationships` 逐字段一致（同一 `edges[]`、
+raw source/target、可为 null 的 `source_file`、四 flags、顺序与 `truncated`），
+不读源码、不计入 `file_bytes_read`，不做图遍历/推断/续页/跳转。错误按 item
+隔离：不存在 symbol `not_found`、非法/空 direction 或 limit 0/101
+`bad_request`、旧 format-22 缺复合 origin 索引
+`relationship_origin_index_missing`（`retryable=false`，无空成功/无慢回落），
+sibling item 仍按既有契约处理；错 pin 走 batch 级 409 `snapshot_mismatch`。
+密集结果与其它 item 共用 2 MiB 累计响应预算与 5 s batch deadline；超预算返回
+typed `batch_limit_exceeded` 且不返回 `data`。详见 `docs/api-v1.md` §6.1。
+测试：`crates/xref-server/tests/context_relationships.rs` 3 passed +
+`crates/xref-cli/tests/context_relationships_serve.rs` 1 passed（真实 TCP
+Git A/B 两 origin 逐项对拍/旧索引负控）。
+
 ## 返回值（只含已有证据）
 
 `RelationshipPage { snapshot_id, symbol_id, direction, origin, limit, edges, truncated }`；

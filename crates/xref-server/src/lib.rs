@@ -60,7 +60,7 @@ use xref_index::search::{
     MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
 };
 use xref_index::store::{
-    FileMeta, RelationshipDirection, RelationshipEdge, RelationshipQueryError,
+    FileMeta, RelationshipDirection, RelationshipEdge, RelationshipPage, RelationshipQueryError,
 };
 use xref_search::{
     parse_query, parse_query_ast, CompiledQueryAst, EvalError, EvalFileHits, EvalHit, QueryAst,
@@ -187,6 +187,9 @@ impl ContextWorkBudget {
 
 enum SourceReadError {
     Point(PointXrefError),
+    /// Typed per-item error from a non-source context item (for example the
+    /// relationships item), isolated from sibling items and batch budgets.
+    Api(ApiError),
     /// One bounded refs item cannot be represented within the existing refs
     /// item/page byte caps (an item-local error, not a batch budget).
     TooLarge(String),
@@ -3713,6 +3716,7 @@ fn file_window_json(
 fn source_read_api_error(error: SourceReadError) -> ApiError {
     match error {
         SourceReadError::Point(error) => point_xref_api_error(error),
+        SourceReadError::Api(error) => error,
         SourceReadError::TooLarge(message) => ApiError::too_large(message),
         SourceReadError::WorkLimit(_) => {
             ApiError::internal("context work budget used outside a context batch".into())
@@ -4489,6 +4493,9 @@ pub fn point_xref_json(
     point_xref_json_budgeted(searcher, path, line, character, origin, None).map_err(|error| {
         match error {
             SourceReadError::Point(error) => error,
+            SourceReadError::Api(_) => PointXrefError::Internal(anyhow::anyhow!(
+                "non-point API error used outside a context batch"
+            )),
             SourceReadError::TooLarge(message) => {
                 PointXrefError::Internal(anyhow::anyhow!(message))
             }
@@ -4677,6 +4684,18 @@ enum ContextItem {
         limit: Option<usize>,
         #[serde(default)]
         origin: Option<String>,
+    },
+    /// First bounded one-hop relationship evidence page for an existing symbol
+    /// in the batch's pinned snapshot. Reuses the accepted
+    /// `/api/v1/relationships` contract verbatim; no graph inference, source
+    /// reads, or continuation.
+    Relationships {
+        symbol_id: i64,
+        direction: String,
+        #[serde(default)]
+        origin: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
     },
 }
 
@@ -4869,6 +4888,7 @@ fn v1_context_in_with_deadline(
     let mut file_ok = 0usize;
     let mut xref_ok = 0usize;
     let mut refs_ok = 0usize;
+    let mut relationships_ok = 0usize;
     let mut work_budget = ContextWorkBudget::with_deadline(deadline);
     let mut used_items: usize = 0;
     let mut limit_hit = false;
@@ -4881,6 +4901,7 @@ fn v1_context_in_with_deadline(
             ContextItem::File { .. } => "file",
             ContextItem::Xref { .. } => "xref",
             ContextItem::Refs { .. } => "refs",
+            ContextItem::Relationships { .. } => "relationships",
         };
         if limit_hit {
             skipped_items += 1;
@@ -4963,6 +4984,19 @@ fn v1_context_in_with_deadline(
                 origin.as_deref(),
                 &mut work_budget,
             ),
+            ContextItem::Relationships {
+                symbol_id,
+                direction,
+                origin,
+                limit,
+            } => context_relationships_item_json(
+                searcher,
+                *symbol_id,
+                direction,
+                origin.as_deref(),
+                *limit,
+                &mut work_budget,
+            ),
         };
         match outcome {
             Ok(data) => {
@@ -5001,6 +5035,7 @@ fn v1_context_in_with_deadline(
                     "file" => file_ok += 1,
                     "xref" => xref_ok += 1,
                     "refs" => refs_ok += 1,
+                    "relationships" => relationships_ok += 1,
                     _ => {}
                 }
                 results.push(item_value);
@@ -5040,6 +5075,12 @@ fn v1_context_in_with_deadline(
             }
             Err(SourceReadError::Point(error)) => {
                 let error = point_xref_api_error(error);
+                let item_value = context_error_item(index, kind, &error);
+                used_items = used_items.saturating_add(json_size(&item_value));
+                failed_items += 1;
+                results.push(item_value);
+            }
+            Err(SourceReadError::Api(error)) => {
                 let item_value = context_error_item(index, kind, &error);
                 used_items = used_items.saturating_add(json_size(&item_value));
                 failed_items += 1;
@@ -5091,6 +5132,7 @@ fn v1_context_in_with_deadline(
             "file_items_ok": file_ok,
             "xref_items_ok": xref_ok,
             "refs_items_ok": refs_ok,
+            "relationships_items_ok": relationships_ok,
             "file_bytes_read": work_budget.used,
             "budget": {
                 "items": MAX_CONTEXT_ITEMS,
@@ -6617,6 +6659,30 @@ fn context_refs_item_json(
     )
 }
 
+/// Context `relationships` item (#128): bounded one-hop stored relationship
+/// evidence for the batch's already-validated pinned snapshot. It reuses the
+/// exact `Searcher::relationships_one_hop` evaluator and `/api/v1/relationships`
+/// response shape, charges no source-file work, and maps typed relationship
+/// errors (invalid direction/limit, unknown symbol, missing composite origin
+/// index) to isolated per-item errors without falling back to CURRENT or an
+/// empty success.
+fn context_relationships_item_json(
+    searcher: &Searcher,
+    symbol_id: i64,
+    direction: &str,
+    origin: Option<&str>,
+    limit: Option<usize>,
+    budget: &mut ContextWorkBudget,
+) -> Result<Value, SourceReadError> {
+    budget.check_deadline()?;
+    let direction = parse_relationship_direction(direction).map_err(SourceReadError::Api)?;
+    let page = searcher
+        .relationships_one_hop(searcher.snapshot_id(), symbol_id, direction, origin, limit)
+        .map_err(|error| SourceReadError::Api(relationship_query_api_error(error)))?;
+    budget.check_deadline()?;
+    Ok(relationship_page_json(&page))
+}
+
 async fn v1_refs(
     State(st): State<Shared>,
     ApiQuery(p): ApiQuery<V1Refs>,
@@ -6724,6 +6790,28 @@ fn relationship_edge_json(edge: &RelationshipEdge) -> Value {
     })
 }
 
+fn parse_relationship_direction(raw: &str) -> Result<RelationshipDirection, ApiError> {
+    match raw {
+        "incoming" => Ok(RelationshipDirection::Incoming),
+        "outgoing" => Ok(RelationshipDirection::Outgoing),
+        other => Err(ApiError::bad_request(format!(
+            "direction must be incoming or outgoing, got {other:?}"
+        ))),
+    }
+}
+
+fn relationship_page_json(page: &RelationshipPage) -> Value {
+    json!({
+        "snapshot_id": page.snapshot_id,
+        "symbol_id": page.symbol_id,
+        "direction": page.direction.as_str(),
+        "origin": page.origin,
+        "limit": page.limit,
+        "edges": page.edges.iter().map(relationship_edge_json).collect::<Vec<_>>(),
+        "truncated": page.truncated,
+    })
+}
+
 fn relationship_query_api_error(error: RelationshipQueryError) -> ApiError {
     match error {
         RelationshipQueryError::SnapshotMismatch { requested, loaded } => ApiError::conflict(
@@ -6753,15 +6841,7 @@ fn v1_relationships_in(searcher: &Searcher, p: V1Relationships) -> Result<Json<V
         ));
     }
     check_snapshot(searcher, Some(snapshot_id))?;
-    let direction = match p.direction.as_str() {
-        "incoming" => RelationshipDirection::Incoming,
-        "outgoing" => RelationshipDirection::Outgoing,
-        other => {
-            return Err(ApiError::bad_request(format!(
-                "direction must be incoming or outgoing, got {other:?}"
-            )))
-        }
-    };
+    let direction = parse_relationship_direction(&p.direction)?;
     let page = searcher
         .relationships_one_hop(
             snapshot_id,
@@ -6771,15 +6851,7 @@ fn v1_relationships_in(searcher: &Searcher, p: V1Relationships) -> Result<Json<V
             p.limit,
         )
         .map_err(relationship_query_api_error)?;
-    Ok(Json(json!({
-        "snapshot_id": page.snapshot_id,
-        "symbol_id": page.symbol_id,
-        "direction": page.direction.as_str(),
-        "origin": page.origin,
-        "limit": page.limit,
-        "edges": page.edges.iter().map(relationship_edge_json).collect::<Vec<_>>(),
-        "truncated": page.truncated,
-    })))
+    Ok(Json(relationship_page_json(&page)))
 }
 
 #[derive(Deserialize)]
@@ -6944,6 +7016,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "tree_descendant_top_k": st.tree_descendants,
             "refs_keyset_cursor": true,
             "context_batch": true,
+            "context_relationships": true,
             "cors": st.cors_enabled,
         },
         "symbol_name_substring": {
