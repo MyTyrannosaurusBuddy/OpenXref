@@ -408,6 +408,30 @@ interface RefsResponse {
   next_cursor?: string | null
   complete: boolean
 }
+/** One stored SCIP producer relationship edge (#129). */
+interface RelationshipEdge {
+  relationship_id: number
+  origin: string
+  source_symbol: string
+  target_symbol: string
+  source_symbol_id: number
+  target_symbol_id: number
+  source_file_id: number | null
+  source_file: string | null
+  is_reference: boolean
+  is_implementation: boolean
+  is_type_definition: boolean
+  is_definition: boolean
+}
+interface RelationshipsResponse {
+  snapshot_id: string
+  symbol_id: number
+  direction: 'incoming' | 'outgoing'
+  origin: string | null
+  limit: number
+  edges: RelationshipEdge[]
+  truncated: boolean
+}
 interface XrefSpan {
   start_line: number
   start_character: number
@@ -490,6 +514,8 @@ interface CapabilitiesResponse {
     file_history_pages?: boolean
     directory_history?: boolean
     directory_history_pages?: boolean
+    /** #129 stored SCIP single-hop relationship browsing capability. */
+    relationships?: boolean
     file_blame?: boolean
     file_diff?: boolean
     file_basename_top_k?: boolean
@@ -1081,6 +1107,22 @@ let treeDescendantPanel: {
   epoch: number
   detail: number
 } | null = null
+/** Independent #129 stored-SCIP-relationships panel capability/request
+ * ownership. Does not reuse or change viewEpoch/searchRequestSeq/detailEpoch. */
+let relationshipsCapability = false
+let relationshipsToken = 0
+interface RelationshipsPanelState {
+  token: number
+  symbolId: number
+  snapshot: string
+  direction: 'incoming' | 'outgoing'
+  epoch: number
+  detail: number
+  path: string
+  entry: HTMLButtonElement
+  panel: HTMLElement
+}
+let relationshipsPanel: RelationshipsPanelState | null = null
 /** Independent ownership for the stateful #96 paged directory-history
  * session. Closing/reopening/leaving the panel gets a fresh identity and can
  * never reuse/continue an old page_token or accept its late success/error. */
@@ -1305,6 +1347,7 @@ async function loadDirectoryPaginationCapability() {
   directoryHistoryCapability = false
   directoryHistoryPagesCapability = false
   treeDescendantCapability = false
+  relationshipsCapability = false
   fileBasenameCapability = false
   fileBasenamePrefixCapability = false
   filePathPrefixCapability = false
@@ -1325,6 +1368,7 @@ async function loadDirectoryPaginationCapability() {
       caps.features?.directory_history_pages === true
     treeDescendantCapability =
       caps.features?.tree_descendant_top_k === true
+    relationshipsCapability = caps.features?.relationships === true
     fileBasenameCapability = caps.features?.file_basename_top_k === true
     fileBasenamePrefixCapability = caps.features?.file_basename_prefix_top_k === true
     filePathPrefixCapability =
@@ -1358,6 +1402,7 @@ async function loadDirectoryPaginationCapability() {
       directoryHistoryCapability = false
       directoryHistoryPagesCapability = false
       treeDescendantCapability = false
+      relationshipsCapability = false
       fileBasenameCapability = false
       fileBasenamePrefixCapability = false
       filePathPrefixCapability = false
@@ -1378,6 +1423,7 @@ async function loadDirectoryPaginationCapability() {
     directoryHistoryCapability = false
     directoryHistoryPagesCapability = false
     treeDescendantCapability = false
+    relationshipsCapability = false
     fileBasenameCapability = false
     fileBasenamePrefixCapability = false
     filePathPrefixCapability = false
@@ -5319,6 +5365,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
   dismissFileHistoryPanel()
   dismissFileBlamePanel()
   dismissFileDiffPanel()
+  invalidateRelationshipsPanel()
   // Include resolution is a detail intent: a later symbol click, include
   // click, or navigation must invalidate this response.
   const detail = ++detailEpoch
@@ -5603,6 +5650,25 @@ function invalidateTreeDescendantPanel() {
   }
 }
 
+function invalidateRelationshipsPanel() {
+  relationshipsToken += 1
+  relationshipsPanel = null
+  const panel = xrefEl.querySelector<HTMLElement>('.xref-relationships-panel')
+  if (panel) panel.remove()
+}
+
+/** A discarded relationship response must release the local panel identity
+ * even if its DOM was detached by a path that did not explicitly invalidate. */
+function clearStaleRelationshipsRequest(state: RelationshipsPanelState) {
+  if (
+    relationshipsPanel?.token === state.token &&
+    relationshipsPanel.panel === state.panel
+  ) {
+    relationshipsToken += 1
+    relationshipsPanel = null
+  }
+}
+
 /** A discarded directory-history page response must release its in-flight
  * flags even when the panel was already detached/replaced. Keeping a local
  * session state clean prevents unrelated right-panel swaps from leaving a
@@ -5632,6 +5698,7 @@ function clearXref() {
   invalidateSymbolPrefixSuggestions()
   invalidateSymbolPrefixLocation()
   invalidateTreeDescendantPanel()
+  invalidateRelationshipsPanel()
   fileHistoryToken += 1
   fileHistoryPanel = null
   fileHistoryPageToken += 1
@@ -6063,6 +6130,7 @@ async function openTreeDescendants(
   // panel and its page session so a discarded history response can never
   // revive rows or leave inFlight/restarting stuck.
   dismissDirectoryHistoryPanel()
+  invalidateRelationshipsPanel()
   const snapshot = snapshotId
   const epoch = viewEpoch
   const detail = detailEpoch
@@ -6395,6 +6463,7 @@ async function openDirectoryHistory(
   // Opening directory history supersedes any open/pending descendant panel,
   // dropping its token/panel state and stale late responses.
   invalidateTreeDescendantPanel()
+  invalidateRelationshipsPanel()
   const epoch = viewEpoch
   const detail = detailEpoch
   const activeLoadingSession = activeDirectoryHistoryPageSession
@@ -7715,6 +7784,7 @@ async function openFileHistory() {
   const path = currentPath
   const snapshot = snapshotId
   if (!path || !snapshot) return
+  invalidateRelationshipsPanel()
   const epoch = viewEpoch
   const detail = detailEpoch
   if (
@@ -8029,6 +8099,7 @@ function renderFileBlame(
 async function openFileBlame() {
   dismissFileHistoryPanel()
   dismissFileDiffPanel()
+  invalidateRelationshipsPanel()
   const path = currentPath
   const snapshot = snapshotId
   const context = path && snapshot ? currentBlameContext() : null
@@ -8422,6 +8493,7 @@ function renderFileDiff(panel: HTMLElement, res: FileDiffResponse) {
 async function openFileDiff() {
   dismissFileHistoryPanel()
   dismissFileBlamePanel()
+  invalidateRelationshipsPanel()
   const path = currentPath
   const snapshot = snapshotId
   const pair = fileDiffPair
@@ -8552,6 +8624,439 @@ async function openFileDiff() {
   }
 }
 
+function appendRelationshipsEntry(
+  container: HTMLElement,
+  symbolId: number,
+  detail: number,
+) {
+  const entry = el('div', 'xref-relationships-entry')
+  entry.dataset.symbolId = String(symbolId)
+  if (relationshipsCapability !== true) {
+    const unavailable = el(
+      'div',
+      'xref-relationships-unavailable',
+      'Stored SCIP relationships are unavailable on this server: features.relationships is not advertised; no fallback was performed.',
+    )
+    unavailable.setAttribute('role', 'status')
+    entry.appendChild(unavailable)
+    container.appendChild(entry)
+    return
+  }
+  entry.appendChild(
+    el('div', 'xref-relationships-title', 'Stored SCIP relationships'),
+  )
+  entry.appendChild(
+    el(
+      'div',
+      'xref-relationships-note',
+      'Stored SCIP relationships are raw stored SCIP producer evidence; not inferred callers/callees.',
+    ),
+  )
+  const controls = el('div', 'xref-relationships-controls')
+  const label = el('label', 'xref-relationships-direction-label')
+  label.appendChild(document.createTextNode('Direction '))
+  const select = document.createElement('select')
+  select.className = 'xref-relationships-direction'
+  select.setAttribute('aria-label', 'Relationship direction')
+  for (const direction of ['outgoing', 'incoming'] as const) {
+    const option = document.createElement('option')
+    option.value = direction
+    option.textContent =
+      direction === 'outgoing' ? 'Outgoing' : 'Incoming'
+    option.selected = direction === 'outgoing'
+    select.appendChild(option)
+  }
+  label.appendChild(select)
+  controls.appendChild(label)
+  const open = el(
+    'button',
+    'file-link xref-relationships-open',
+    'Stored SCIP relationships',
+  )
+  open.type = 'button'
+  open.dataset.symbolId = String(symbolId)
+  open.title =
+    'Show bounded one-hop stored SCIP producer relationship evidence at the pinned snapshot'
+  open.setAttribute(
+    'aria-label',
+    `Stored SCIP relationships for symbol ${symbolId}`,
+  )
+  open.onclick = () => {
+    if (
+      detail !== detailEpoch ||
+      currentPath === null ||
+      !snapshotId ||
+      relationshipsCapability !== true
+    ) {
+      return
+    }
+    const direction = select.value === 'incoming' ? 'incoming' : 'outgoing'
+    void openRelationshipsPanel(symbolId, direction, open, detail)
+  }
+  controls.appendChild(open)
+  entry.appendChild(controls)
+  container.appendChild(entry)
+}
+
+function validateRelationshipsResponse(
+  res: RelationshipsResponse,
+  symbolId: number,
+  snapshot: string,
+  direction: 'incoming' | 'outgoing',
+) {
+  if (!res || typeof res !== 'object') {
+    throw new Error('stored relationships response is not an object')
+  }
+  if (res.snapshot_id !== snapshot) {
+    throw new SnapshotError(
+      `stored relationships response snapshot_id ${String(res.snapshot_id)} does not match pinned snapshot ${snapshot}`,
+      409,
+      'snapshot_mismatch',
+    )
+  }
+  if (res.symbol_id !== symbolId) {
+    throw new Error(
+      `stored relationships response symbol_id ${String(res.symbol_id)} does not match requested symbol ${symbolId}`,
+    )
+  }
+  if (res.direction !== direction) {
+    throw new Error(
+      `stored relationships response direction ${String(res.direction)} does not match requested direction ${direction}`,
+    )
+  }
+  if (
+    res.origin !== null &&
+    typeof res.origin !== 'string'
+  ) {
+    throw new Error('stored relationships response has invalid origin')
+  }
+  if (
+    typeof res.limit !== 'number' ||
+    !Number.isFinite(res.limit) ||
+    res.limit < 1 ||
+    typeof res.truncated !== 'boolean'
+  ) {
+    throw new Error(
+      'stored relationships response has invalid limit/truncated fields',
+    )
+  }
+  if (!Array.isArray(res.edges)) {
+    throw new Error('stored relationships response has no edges array')
+  }
+  for (const edge of res.edges) {
+    if (!edge || typeof edge !== 'object') {
+      throw new Error('stored relationships response has an invalid edge')
+    }
+    const valid =
+      typeof edge.relationship_id === 'number' &&
+      Number.isFinite(edge.relationship_id) &&
+      typeof edge.origin === 'string' &&
+      typeof edge.source_symbol === 'string' &&
+      typeof edge.target_symbol === 'string' &&
+      typeof edge.source_symbol_id === 'number' &&
+      Number.isFinite(edge.source_symbol_id) &&
+      typeof edge.target_symbol_id === 'number' &&
+      Number.isFinite(edge.target_symbol_id) &&
+      (edge.source_file_id === null ||
+        (typeof edge.source_file_id === 'number' &&
+          Number.isFinite(edge.source_file_id))) &&
+      (edge.source_file === null || typeof edge.source_file === 'string') &&
+      typeof edge.is_reference === 'boolean' &&
+      typeof edge.is_implementation === 'boolean' &&
+      typeof edge.is_type_definition === 'boolean' &&
+      typeof edge.is_definition === 'boolean'
+    if (!valid) {
+      throw new Error('stored relationships response has an invalid edge')
+    }
+  }
+}
+
+function renderRelationshipEdge(edge: RelationshipEdge): HTMLElement {
+  const row = el('div', 'xref-relationships-edge')
+  row.dataset.relationshipId = String(edge.relationship_id)
+  row.dataset.origin = edge.origin
+  row.dataset.sourceSymbolId = String(edge.source_symbol_id)
+  row.dataset.targetSymbolId = String(edge.target_symbol_id)
+  row.dataset.sourceFileId =
+    edge.source_file_id === null ? '' : String(edge.source_file_id)
+  row.dataset.sourceFile = edge.source_file ?? ''
+  row.dataset.isReference = String(edge.is_reference)
+  row.dataset.isImplementation = String(edge.is_implementation)
+  row.dataset.isTypeDefinition = String(edge.is_type_definition)
+  row.dataset.isDefinition = String(edge.is_definition)
+  const main = el('div', 'xref-relationships-edge-main')
+  main.appendChild(
+    el('span', 'xref-relationships-origin', `origin ${edge.origin}`),
+  )
+  main.appendChild(
+    el('span', 'xref-relationships-source', edge.source_symbol),
+  )
+  main.appendChild(el('span', 'xref-relationships-arrow', '→'))
+  main.appendChild(
+    el('span', 'xref-relationships-target', edge.target_symbol),
+  )
+  row.appendChild(main)
+  row.appendChild(
+    el(
+      'div',
+      'xref-relationships-edge-meta',
+      `relationship_id: ${edge.relationship_id} · source_file: ${edge.source_file === null ? 'null' : edge.source_file} · source_file_id: ${edge.source_file_id === null ? 'null' : edge.source_file_id} · source_symbol_id: ${edge.source_symbol_id} · target_symbol_id: ${edge.target_symbol_id}`,
+    ),
+  )
+  const flags = el('div', 'xref-relationships-flags')
+  for (const [name, value] of [
+    ['is_reference', edge.is_reference],
+    ['is_implementation', edge.is_implementation],
+    ['is_type_definition', edge.is_type_definition],
+    ['is_definition', edge.is_definition],
+  ] as const) {
+    const flag = el(
+      'span',
+      'xref-relationships-flag',
+      `${name}: ${String(value)}`,
+    )
+    flag.dataset.flag = name
+    flag.dataset.value = String(value)
+    flags.appendChild(flag)
+  }
+  row.appendChild(flags)
+  return row
+}
+
+function renderRelationshipsResult(
+  panel: HTMLElement,
+  res: RelationshipsResponse,
+) {
+  const body = el('div', 'xref-relationships-result')
+  body.dataset.snapshotId = res.snapshot_id
+  body.dataset.symbolId = String(res.symbol_id)
+  body.dataset.direction = res.direction
+  body.dataset.limit = String(res.limit)
+  body.dataset.truncated = String(res.truncated)
+  const meta = panel.querySelector<HTMLElement>('.xref-relationships-meta')
+  if (meta) {
+    meta.textContent =
+      `Pinned snapshot ${res.snapshot_id} · symbol ${res.symbol_id} · direction ${res.direction} · limit ${res.limit}` +
+      (res.origin === null ? ' · all origins' : ` · origin ${res.origin}`)
+  }
+  if (res.edges.length === 0 && !res.truncated) {
+    const empty = el(
+      'div',
+      'xref-relationships-empty',
+      'No stored SCIP relationships for this symbol and direction in the pinned snapshot.',
+    )
+    empty.setAttribute('role', 'status')
+    body.appendChild(empty)
+  } else {
+    const list = el('div', 'xref-relationships-list')
+    for (const edge of res.edges) {
+      list.appendChild(renderRelationshipEdge(edge))
+    }
+    body.appendChild(list)
+    if (res.truncated) {
+      const notice = el(
+        'div',
+        'xref-relationships-truncated',
+        `Truncated: showing the first ${res.limit} stored relationship edges. More stored SCIP relationships exist; this view has no Load more, pagination and does not infer a total.`,
+      )
+      notice.setAttribute('role', 'status')
+      body.appendChild(notice)
+    }
+  }
+  panel.appendChild(body)
+}
+
+function renderRelationshipsError(
+  panel: HTMLElement,
+  error: unknown,
+  state: RelationshipsPanelState,
+) {
+  let code = 'request_failed'
+  let status: number | null = null
+  let title = 'Stored SCIP relationships request failed'
+  let message = String(error)
+  let snapshotMismatch = false
+  let notFound = false
+  if (error instanceof SnapshotError) {
+    code = error.code || 'snapshot_mismatch'
+    status = error.status
+    snapshotMismatch = code === 'snapshot_mismatch'
+    title = snapshotMismatch
+      ? 'Snapshot mismatch'
+      : 'Stored SCIP relationships request rejected'
+    message = error.message
+    if (snapshotMismatch) {
+      message = `${message}. No fallback to the current snapshot was performed (requested pin ${state.snapshot}).`
+    }
+  } else if (error instanceof ApiError) {
+    code = error.code || `http_${error.status}`
+    status = error.status
+    notFound = error.status === 404 && code === 'not_found'
+    title = notFound
+      ? 'Unknown symbol handle'
+      : error.status >= 500
+        ? 'Stored SCIP relationships request failed'
+        : 'Stored SCIP relationships request rejected'
+    message = `HTTP ${error.status}: ${error.message}`
+  }
+  const body = el('div', 'xref-relationships-result')
+  const classes = ['xref-relationships-error']
+  if (snapshotMismatch) classes.push('xref-relationships-snapshot-mismatch')
+  if (notFound) classes.push('xref-relationships-not-found')
+  const box = el(
+    'div',
+    classes.join(' '),
+    `${title} (${code}): ${message}`,
+  )
+  box.dataset.errorCode = code
+  if (status !== null) box.dataset.httpStatus = String(status)
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  const retry = el('button', 'file-link xref-relationships-retry', 'Retry')
+  retry.type = 'button'
+  retry.setAttribute('aria-label', 'Retry stored SCIP relationships with the same pin, symbol and direction')
+  retry.onclick = () => {
+    if (
+      relationshipsPanel?.token !== state.token ||
+      relationshipsPanel.panel !== state.panel ||
+      !state.panel.isConnected ||
+      relationshipsCapability !== true ||
+      state.detail !== detailEpoch ||
+      state.epoch !== viewEpoch ||
+      snapshotId !== state.snapshot ||
+      currentPath !== state.path
+    ) {
+      return
+    }
+    void requestRelationshipsPanel(state)
+  }
+  body.appendChild(retry)
+  panel.appendChild(body)
+}
+
+async function requestRelationshipsPanel(state: RelationshipsPanelState) {
+  const { token, panel, symbolId, snapshot, direction, epoch, detail, path } =
+    state
+  const isCurrent = () =>
+    relationshipsToken === token &&
+    relationshipsPanel?.token === token &&
+    relationshipsPanel.panel === panel &&
+    epoch === viewEpoch &&
+    detail === detailEpoch &&
+    snapshotId === snapshot &&
+    currentPath === path &&
+    panel.isConnected
+  panel.querySelector('.xref-relationships-result')?.remove()
+  const oldLoading = panel.querySelector('.xref-relationships-loading')
+  if (oldLoading) oldLoading.remove()
+  const loading = el(
+    'div',
+    'loading xref-relationships-loading',
+    'Loading stored SCIP relationships…',
+  )
+  panel.appendChild(loading)
+  try {
+    const url =
+      `/api/v1/relationships?snapshot_id=${qs(snapshot)}` +
+      `&symbol_id=${String(symbolId)}&direction=${qs(direction)}`
+    const res = await api<RelationshipsResponse>(url, {
+      requireSnapshot: false,
+    })
+    if (!isCurrent()) {
+      clearStaleRelationshipsRequest(state)
+      return
+    }
+    validateRelationshipsResponse(res, symbolId, snapshot, direction)
+    loading.remove()
+    renderRelationshipsResult(panel, res)
+  } catch (e) {
+    if (!isCurrent()) {
+      clearStaleRelationshipsRequest(state)
+      return
+    }
+    loading.remove()
+    renderRelationshipsError(panel, e, state)
+  }
+}
+
+async function openRelationshipsPanel(
+  symbolId: number,
+  direction: 'incoming' | 'outgoing',
+  entryButton: HTMLButtonElement,
+  detail: number,
+) {
+  if (
+    relationshipsCapability !== true ||
+    !snapshotId ||
+    currentPath === null ||
+    detail !== detailEpoch
+  ) {
+    return
+  }
+  const snapshot = snapshotId
+  const path = currentPath
+  const epoch = viewEpoch
+  const token = ++relationshipsToken
+  xrefEl.querySelector('.xref-relationships-panel')?.remove()
+  const panel = el('div', 'xref-relationships-panel')
+  panel.dataset.symbolId = String(symbolId)
+  panel.dataset.snapshotId = snapshot
+  panel.dataset.direction = direction
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', 'Stored SCIP relationships')
+  const state: RelationshipsPanelState = {
+    token,
+    symbolId,
+    snapshot,
+    direction,
+    epoch,
+    detail,
+    path,
+    entry: entryButton,
+    panel,
+  }
+  relationshipsPanel = state
+  const head = el('div', 'xref-relationships-head')
+  head.appendChild(
+    el(
+      'div',
+      'xref-relationships-title',
+      `Stored SCIP relationships · ${direction}`,
+    ),
+  )
+  const closeButton = el('button', 'xref-relationships-close', 'Close')
+  closeButton.type = 'button'
+  closeButton.setAttribute(
+    'aria-label',
+    'Close stored SCIP relationships panel',
+  )
+  closeButton.onclick = () => {
+    if (relationshipsPanel?.token !== token) return
+    relationshipsToken += 1
+    relationshipsPanel = null
+    panel.remove()
+    if (epoch === viewEpoch && entryButton.isConnected) entryButton.focus()
+  }
+  head.appendChild(closeButton)
+  panel.appendChild(head)
+  panel.appendChild(
+    el(
+      'div',
+      'xref-relationships-note',
+      'Stored SCIP relationships are raw stored SCIP producer evidence; not inferred callers/callees.',
+    ),
+  )
+  panel.appendChild(
+    el(
+      'div',
+      'xref-relationships-meta',
+      `Pinned snapshot ${snapshot} · symbol ${symbolId} · direction ${direction}`,
+    ),
+  )
+  xrefEl.appendChild(panel)
+  await requestRelationshipsPanel(state)
+}
+
 async function showXref(
   line0: number,
   char0: number,
@@ -8562,6 +9067,7 @@ async function showXref(
   dismissFileHistoryPanel()
   dismissFileBlamePanel()
   dismissFileDiffPanel()
+  invalidateRelationshipsPanel()
   const detail = ++detailEpoch
   xrefEl.replaceChildren(el('div', 'loading', 'Resolving…'))
   xrefEl.scrollTop = 0
@@ -8638,6 +9144,7 @@ function renderLocationHead(
   title: string,
   detail: number,
 ) {
+  invalidateRelationshipsPanel()
   xrefEl.replaceChildren()
   xrefEl.scrollTop = 0
   const head = el('div', 'xref-def')
@@ -8690,6 +9197,7 @@ function renderLocationHead(
     }
     head.appendChild(searchAll)
   }
+  appendRelationshipsEntry(head, target.symbol_id, detail)
   xrefEl.appendChild(head)
 }
 
@@ -8728,6 +9236,7 @@ function renderDefinitionHead(target: Target, title: string, detail: number) {
 
 function renderDefinitionChoices(target: Target, title: string, detail: number) {
   if (detail !== detailEpoch) return
+  invalidateRelationshipsPanel()
   xrefEl.replaceChildren()
   xrefEl.scrollTop = 0
   const head = el('div', 'xref-def')
@@ -8750,6 +9259,7 @@ function renderDefinitionChoices(target: Target, title: string, detail: number) 
     }
     head.appendChild(button)
   }
+  appendRelationshipsEntry(head, target.symbol_id, detail)
   xrefEl.appendChild(head)
 }
 
@@ -8800,6 +9310,7 @@ async function navigateToTarget(target: Target, title: string, detail: number) {
 }
 
 function renderXref(res: XrefResponse, detail: number) {
+  invalidateRelationshipsPanel()
   xrefEl.replaceChildren()
   xrefEl.scrollTop = 0
   const head = el('div', 'xref-def')
@@ -8841,7 +9352,9 @@ function renderXref(res: XrefResponse, detail: number) {
           void navigateToDeclaration(t, label, detail)
         } else {
           if (detail !== detailEpoch) return
+          invalidateRelationshipsPanel()
           xrefEl.replaceChildren()
+          appendRelationshipsEntry(xrefEl, t.symbol_id, detail)
           void loadRefs(t.symbol_id, label, detail)
         }
       }
@@ -8888,12 +9401,14 @@ function renderXref(res: XrefResponse, detail: number) {
   } else {
     head.appendChild(el('div', 'xref-target-loc', `external · ${t.scheme}:${t.raw_symbol}`))
   }
+  appendRelationshipsEntry(head, t.symbol_id, detail)
   xrefEl.appendChild(head)
   if (res.refs_for != null) void loadRefs(res.refs_for, '', detail)
 }
 
 async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   if (detail !== detailEpoch) return
+  invalidateRelationshipsPanel()
   const box = el('div', 'xref-refs')
   const head = el('div', 'xref-title', title || 'References')
   box.append(head, el('div', 'loading', 'Loading references…'))
@@ -9127,6 +9642,7 @@ async function applyUrlState(
   invalidatePathPrefixSearch()
   invalidateSymbolPrefixLocation()
   invalidateTreeDescendantPanel()
+  invalidateRelationshipsPanel()
   const mode = normalizeSearchMode(state.mode)
   const q = searchQueryForMode(state.q ?? '', mode)
   searchInput.value = q

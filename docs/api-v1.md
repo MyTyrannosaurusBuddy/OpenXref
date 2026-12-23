@@ -3491,6 +3491,91 @@ snapshot_mismatch`；不存在的 `symbol_id` 返回 `404 not_found`；非法
 不把边解释为已证明的调用边/动态分派或跨 origin 合并；调用方需结合 flags 与
 raw 证据读取。
 
+## 9.2 Web 固定快照 SCIP 单跳关系浏览（#129）
+
+**范围（Web-only）**：在现有 point xref 详情中，当存在明确已选稳定 symbol
+handle（`resolved` 且 `primary_symbol_id` 对应 target；或 `ambiguous` 中用户
+显式点击某个候选后的 target）时，提供显式 `Stored SCIP relationships` 只读
+入口；复用 #72 `GET /api/v1/relationships`，不改 backend/schema/MCP/context/
+全图/分页/推断/私有源。`ambiguous` 候选列表阶段不猜测首候选、不展示入口、
+不发请求；无 target/`unresolved`/primary target unavailable 同样不请求。
+外部无位置候选被显式选择后仍展示该 handle 的原始关系证据，不伪造跳转位置。
+现有 refs/定义/候选/文件行链接不变。
+
+- **Capability 门禁**：严格 `capabilities.features.relationships === true`；
+  缺失/false/加载失败时在明确 handle 的入口位置渲染
+  `.xref-relationships-unavailable`（`role=status`，含
+  `features.relationships` 与 `no fallback`），不渲染按钮/方向选择、不发
+  `/api/v1/relationships` 请求，也不显示成 `.xref-relationships-empty`
+  “无关系”。
+- **显式方向与请求**：capability 为 true 时入口含说明（标注 raw stored SCIP
+  producer evidence，not inferred callers/callees）、方向 `<select>`
+  `.xref-relationships-direction`（`outgoing`/`incoming`，默认 `outgoing`，
+  只读状态不自动提交）与显式按钮 `.xref-relationships-open`（带
+  `data-symbol-id`）。改变方向不自动请求；每次显式点击捕获当前固定
+  `snapshotId`、当前文件路径、`detailEpoch`、精确 `symbol_id` 与方向，只请求
+  `GET /api/v1/relationships?snapshot_id=<pin>&symbol_id=<id>&direction=<dir>`
+  （两方向/三参数各 `encodeURIComponent` 一次；不发送 `origin`/`limit`/其他
+  参数，使用服务端默认 limit=20；不提供复杂 origin 选择器）。动作不写 URL 或
+  历史栈。响应校验 `snapshot_id`、`symbol_id`、`direction`、`origin`
+  （string/null）、`limit`、`truncated`、`edges[]` 各字段类型与四 flags；200
+  响应 snapshot 不符按 `SnapshotError(409, 'snapshot_mismatch')` 呈现，不回落
+  CURRENT。
+- **展示（只读原始证据）**：结果面板 `.xref-relationships-panel` 位于 `#xref`
+  当前详情下方，含标题（方向）、Close（`.xref-relationships-close`）、原始
+  producer 证据说明与固定 pin/symbol/direction/limit meta。成功按 API 原序渲染
+  `.xref-relationships-edge`（`data-relationship-id`/`data-origin`/
+  `data-source-symbol-id`/`data-target-symbol-id`/`data-source-file`/四 flags
+  data 属性）：origin、raw `source_symbol`/`target_symbol` 原文（`textContent`
+  普通文本）、`relationship_id`、`source_file_id`、可为 `null` 的
+  `source_file`（字面 `source_file: null`）及四个 SCIP flags
+  `is_reference`/`is_implementation`/`is_type_definition`/`is_definition` 的
+  true/false；边是不可点击的展示行，不提供选中跳转/位置伪造/排序重排/
+  callers/callees 推断。`truncated=true` 显示 `.xref-relationships-truncated`
+  （已知还有更多、展示前 `limit` 条、无总数推断、无 Load more/分页/自动请求）；
+  `edges.length===0 && !truncated` 显示 `.xref-relationships-empty` 成功态，
+  与截断/不可用/错误明确区分。
+- **错误与重试**：`.xref-relationships-error`（`role=alert`，
+  `data-error-code`/`data-http-status`）区分：
+  - 409 `snapshot_mismatch`（`.xref-relationships-snapshot-mismatch`，明确
+    “No fallback to the current snapshot was performed” 与捕获 pin）；
+  - 404 `not_found`（`.xref-relationships-not-found`，`Unknown symbol handle`）；
+  - 400（非法/空 direction、limit 0/101 等由服务端 typed 拒绝，不在 UI clamp）、
+    500/网络/响应格式错误（明确失败且无 fake empty/success data）；
+  - 旧 format-22 缺复合 origin 索引的 #72 行为保持不变（本入口不发送 origin，
+    后端 typed 错误若返回原样呈现）。
+  失败面板提供 `.xref-relationships-retry`，用同一捕获 pin/symbol/direction
+  重发全新请求；不自动重试/不回落 CURRENT。旧 pinned URL 仍走既有
+  `.snapshot-unavailable`，零关系请求且不改写 URL。
+- **异步 ownership**：独立 `relationshipsToken` + `relationshipsPanel` 捕获
+  token/snapshot/symbol/direction/`viewEpoch`/`detailEpoch`/file path/DOM
+  connected 校验；不递增/不改变共享 `viewEpoch`/`searchRequestSeq`/
+  `detailEpoch` 既有语义。`showXref`/`renderXref`/`renderLocationHead`/
+  `renderDefinitionChoices`/`loadRefs`/`clearXref`/`applyUrlState`、打开目录历史/
+  descendant/file history/blame/diff/include 等 xref/refs 详情或面板替换时主动
+  失效 token/panel；被丢弃的旧成功/失败响应清理局部状态并直接丢弃，不复活旧
+  面板/不覆盖当前详情/不产生死按钮。重复显式点击或切方向提交递增 token 替换
+  面板；Close 仅对当前 token 生效，移除面板并回焦入口，保留现有详情/refs；
+  切文件/Back/Forward/点击 ref 或 location 后旧响应不复活。
+- **测试与复现**：
+  - `web/tests/xref-nav.spec.ts` 9 项 hermetic（当前全量 `npm run test:ui`
+    **266 passed**）：capability 关闭明确 unavailable 零请求；旧 pinned URL
+    零请求；显式入口/两方向请求/重复点击新鲜 token/截断 vs 空结果/显式
+    direction 提交/关闭回焦/URL 与历史不变/边不跳转；404/409/500/200 错 pin
+    响应与同 pin 重试；ambiguous 不猜候选、显式选择外部候选后精确 handle
+    请求；same-file 换符号/Close/Back/Forward/ref 导航/location head 重渲染旧
+    响应不复活。
+  - `web/tests/xref-relationships-real.e2e.ts` 3 项真实 Git A/B + 两 origin
+    SCIP + 实际 TCP `xref serve` + Chromium（`playwright.real.config.ts`）：
+    固定 pin 的 20 条截断结果/两 origin 顺序/raw source+target/四 flags/
+    nullable `source_file` 与直接 HTTP oracle 逐项对拍；incoming Source 空成功
+    vs Target 两 origin 非截断；重复显式请求与关闭焦点；B pin 对拍与旧 A pin
+    URL 零请求；404/409/500 错误区分与同 pin/symbol/direction 重试回真实 TCP
+    服务；pending 切符号后旧响应不复活且新显式请求可用。
+  - 三种部署 base：`cd web && npm run test:build-base`；真实 e2e：
+    `npm run build` 后
+    `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts xref-relationships-real.e2e.ts`。
+
 ## 10. `GET /api/v1/tree`
 
 旧请求：`path?`（目录前缀）、`depth?`（默认 1，上限 3）、`snapshot_id?`。

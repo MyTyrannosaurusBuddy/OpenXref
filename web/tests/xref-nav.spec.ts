@@ -190,6 +190,13 @@ interface MockOptions {
     | ((url: URL) => { status?: number; json: Record<string, unknown> })
   treeDescendantDelayMs?: number | ((url: URL) => number)
   treeDescendantGate?: Promise<void> | ((url: URL) => Promise<void>)
+  /** Independent #129 stored SCIP relationships capability/response. */
+  relationshipsCapability?: boolean
+  relationships?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  relationshipsDelayMs?: number | ((url: URL) => number)
+  relationshipsGate?: Promise<void> | ((url: URL) => Promise<void>)
   /** Optional opt-in #84 paged history response/error per request. */
   fileHistoryPagesCapability?: boolean
   fileHistoryPages?:
@@ -900,10 +907,16 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             ...(options.treeDescendantCapability === true
               ? ['/api/v1/tree/descendants']
               : []),
+            ...(options.relationshipsCapability === true
+              ? ['/api/v1/relationships']
+              : []),
           ],
           limits: { tree_page_size_max: 500 },
           features: {
             tree_direct_children_pagination: true,
+            ...(options.relationshipsCapability === true
+              ? { relationships: true }
+              : {}),
             ...(options.fileHistoryCapability === false ? {} : { file_history: true }),
             ...(options.directoryHistoryCapability === false
               ? {}
@@ -1117,6 +1130,37 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           start_line: requestStart,
           end_line: requestEnd,
         },
+      })
+      return
+    }
+    if (p === '/api/v1/relationships') {
+      const delayMs =
+        typeof options.relationshipsDelayMs === 'function'
+          ? options.relationshipsDelayMs(url)
+          : options.relationshipsDelayMs ?? 0
+      await delay(delayMs)
+      if (options.relationshipsGate) {
+        const gate =
+          typeof options.relationshipsGate === 'function'
+            ? options.relationshipsGate(url)
+            : options.relationshipsGate
+        await gate
+      }
+      const custom =
+        typeof options.relationships === 'function'
+          ? options.relationships(url)
+          : options.relationships
+      if (custom) {
+        await route.fulfill({
+          status: custom.status ?? 200,
+          json: custom.json,
+        })
+        return
+      }
+      const symbolId = Number(url.searchParams.get('symbol_id') ?? '0')
+      const direction = url.searchParams.get('direction') ?? 'outgoing'
+      await route.fulfill({
+        json: relationshipsResponse(symbolId, direction, []),
       })
       return
     }
@@ -22581,6 +22625,44 @@ test('empty-draft mode switch clears rendered qualified rows and resubmit recove
   )
 })
 
+function relationshipEdge(
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    relationship_id: 1,
+    origin: 'A',
+    source_symbol: 'cxx . demo/ Source#',
+    target_symbol: 'cxx . demo/ Target#',
+    source_symbol_id: 1,
+    target_symbol_id: 2,
+    source_file_id: 1,
+    source_file: 'src/defs.c',
+    is_reference: true,
+    is_implementation: false,
+    is_type_definition: false,
+    is_definition: false,
+    ...overrides,
+  }
+}
+
+function relationshipsResponse(
+  symbol_id: number,
+  direction: string,
+  edges: Array<Record<string, unknown>>,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    snapshot_id: SNAPSHOT,
+    symbol_id,
+    direction,
+    origin: null,
+    limit: 20,
+    edges,
+    truncated: false,
+    ...overrides,
+  }
+}
+
 function makeTreeDescendantGate() {
   let release!: () => void
   let markStarted!: () => void
@@ -23374,4 +23456,662 @@ test('recursive descendant swap with pending directory history restart does not 
     null,
     null,
   ])
+})
+
+test('stored SCIP relationships capability gate shows explicit no-fallback unavailable with zero requests', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/relationships') {
+      requests.push(url)
+    }
+  })
+  await installMocks(page)
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#xref')).toContainText('RESOLVED')
+  const unavailable = page.locator('.xref-relationships-unavailable')
+  await expect(unavailable).toBeVisible()
+  await expect(unavailable).toContainText('features.relationships')
+  await expect(unavailable).toContainText('no fallback')
+  await expect(page.locator('.xref-relationships-open')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-direction')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-empty')).toHaveCount(0)
+  await page.locator('#search').focus()
+  await page.waitForTimeout(120)
+  expect(requests).toHaveLength(0)
+})
+
+test('stored SCIP relationships old pinned URL stays unavailable with zero requests', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/relationships') {
+      requests.push(url)
+    }
+  })
+  await installMocks(page, { relationshipsCapability: true })
+  await page.goto(
+    `./?path=src/systemcalls.c&line=1&snapshot_id=${OLD_SNAPSHOT}`,
+  )
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.xref-relationships-open')).toHaveCount(0)
+  await page.waitForTimeout(150)
+  expect(requests).toHaveLength(0)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(
+    OLD_SNAPSHOT,
+  )
+})
+
+test('stored SCIP relationships are explicit raw producer evidence with exact request and direction submit', async ({
+  page,
+}) => {
+  const edges = [
+    relationshipEdge({
+      relationship_id: 7,
+      origin: 'B',
+      source_symbol: 'raw/source B',
+      target_symbol: 'raw target B',
+      source_symbol_id: 11,
+      target_symbol_id: 12,
+      source_file_id: 999999,
+      source_file: null,
+      is_reference: false,
+      is_implementation: true,
+      is_type_definition: false,
+      is_definition: false,
+    }),
+    relationshipEdge({
+      relationship_id: 8,
+      origin: 'A',
+      source_symbol: 'raw/source A',
+      target_symbol: 'raw target A',
+      source_symbol_id: 11,
+      target_symbol_id: 13,
+      source_file_id: 1,
+      source_file: 'src/defs.c',
+      is_reference: false,
+      is_implementation: false,
+      is_type_definition: true,
+      is_definition: false,
+    }),
+  ]
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/relationships') {
+      requests.push(url)
+    }
+  })
+  await installMocks(page, {
+    relationshipsCapability: true,
+    relationships: (url) => ({
+      json: relationshipsResponse(
+        Number(url.searchParams.get('symbol_id')),
+        url.searchParams.get('direction') ?? '',
+        edges,
+      ),
+    }),
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  await expect(page.locator('.xref-relationships-open')).toBeVisible()
+  await expect(page.locator('.xref-relationships-note')).toContainText(
+    'raw stored SCIP producer evidence',
+  )
+  await expect(page.locator('.xref-relationships-note')).toContainText(
+    'not inferred callers/callees',
+  )
+  await expect(page.locator('.xref-relationships-direction')).toHaveValue(
+    'outgoing',
+  )
+  expect(requests).toHaveLength(0)
+  await page.locator('#search').focus()
+  await page.waitForTimeout(120)
+  expect(requests).toHaveLength(0)
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+
+  await page.locator('.xref-relationships-open').click()
+  await expect(page.locator('.xref-relationships-panel')).toBeVisible()
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(2)
+  const firstEdge = page.locator('.xref-relationships-edge').nth(0)
+  await expect(firstEdge).toContainText('origin B')
+  await expect(firstEdge).toContainText('raw/source B')
+  await expect(firstEdge).toContainText('raw target B')
+  await expect(firstEdge).toContainText('source_file: null')
+  await expect(firstEdge).toContainText('is_reference: false')
+  await expect(firstEdge).toContainText('is_implementation: true')
+  await expect(firstEdge).toContainText('is_type_definition: false')
+  await expect(firstEdge).toContainText('is_definition: false')
+  const secondEdge = page.locator('.xref-relationships-edge').nth(1)
+  await expect(secondEdge).toContainText('raw/source A')
+  await expect(secondEdge).toContainText('raw target A')
+  await expect(secondEdge).toContainText('source_file: src/defs.c')
+  await expect(secondEdge).toContainText('is_type_definition: true')
+  await expect(page.locator('.xref-relationships-panel')).toContainText(
+    'not inferred callers/callees',
+  )
+  expect(requests).toHaveLength(1)
+  expect([...requests[0].searchParams.keys()].sort()).toEqual([
+    'direction',
+    'snapshot_id',
+    'symbol_id',
+  ])
+  expect(requests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requests[0].searchParams.get('symbol_id')).toBe('1')
+  expect(requests[0].searchParams.get('direction')).toBe('outgoing')
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+
+  // Edge rows are display-only raw evidence: clicking does not navigate.
+  await firstEdge.click()
+  expect(page.url()).toBe(urlBefore)
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+
+  // Changing direction does not request automatically; explicit submit does.
+  await page.locator('.xref-relationships-direction').selectOption('incoming')
+  await page.waitForTimeout(100)
+  expect(requests).toHaveLength(1)
+  await page.locator('.xref-relationships-open').click()
+  await expect.poll(() => requests.length).toBe(2)
+  expect(requests[1].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requests[1].searchParams.get('symbol_id')).toBe('1')
+  expect(requests[1].searchParams.get('direction')).toBe('incoming')
+  await expect(page.locator('.xref-relationships-panel')).toContainText(
+    'incoming',
+  )
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(2)
+
+  await page.locator('.xref-relationships-close').click()
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-open')).toBeFocused()
+  await expect(page.locator('#xref')).toContainText('RESOLVED')
+  await expect(page.locator('.xref-ref').first()).toBeVisible()
+  await expect(page.locator('.xref-relationships-open')).toBeVisible()
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+})
+
+test('stored SCIP relationships repeated clicks switch direction and distinguish truncated from empty', async ({
+  page,
+}) => {
+  const gate = makeTreeDescendantGate()
+  let gateCalls = 0
+  let responseCalls = 0
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/relationships') {
+      requests.push(url)
+    }
+  })
+  await installMocks(page, {
+    relationshipsCapability: true,
+    relationshipsGate: async () => {
+      gateCalls += 1
+      if (gateCalls === 1) {
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    relationships: (url) => {
+      responseCalls += 1
+      const symbolId = Number(url.searchParams.get('symbol_id'))
+      const direction = url.searchParams.get('direction') ?? ''
+      if (direction === 'incoming') {
+        return {
+          json: relationshipsResponse(
+            symbolId,
+            direction,
+            [
+              relationshipEdge({ relationship_id: 21, target_symbol: 'in-1' }),
+              relationshipEdge({ relationship_id: 22, target_symbol: 'in-2' }),
+            ],
+            { limit: 2, truncated: true },
+          ),
+        }
+      }
+      if (responseCalls === 1) {
+        return {
+          json: relationshipsResponse(symbolId, direction, [
+            relationshipEdge({ relationship_id: 32, target_symbol: 'CURRENT SECOND' }),
+          ]),
+        }
+      }
+      if (responseCalls === 2) {
+        return {
+          json: relationshipsResponse(symbolId, direction, [
+            relationshipEdge({ relationship_id: 31, target_symbol: 'STALE FIRST' }),
+          ]),
+        }
+      }
+      return {
+        json: relationshipsResponse(symbolId, direction, []),
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-relationships-open')).toBeVisible()
+
+  // Explicit repeated click gets a fresh token; the older pending response is
+  // dropped and the second response wins.
+  await page.locator('.xref-relationships-open').click()
+  await gate.started
+  await expect(page.locator('.xref-relationships-loading')).toBeVisible()
+  await page.locator('.xref-relationships-open').click()
+  await expect(page.locator('.xref-relationships-entry')).toBeVisible()
+  await expect(page.locator('.xref-relationships-edge')).toHaveText([
+    /CURRENT SECOND/,
+  ])
+  gate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-relationships-edge')).toHaveText([
+    /CURRENT SECOND/,
+  ])
+  await expect(page.locator('.xref-relationships-edge')).not.toContainText([
+    'STALE FIRST',
+  ])
+  expect(requests).toHaveLength(2)
+  expect(requests.every((url) => url.searchParams.get('direction') === 'outgoing')).toBe(true)
+
+  // Explicit switch to incoming: truncated known-more notice, no pagination.
+  await page.locator('.xref-relationships-direction').selectOption('incoming')
+  await page.locator('.xref-relationships-open').click()
+  await expect.poll(() => requests.length).toBe(3)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(2)
+  const truncated = page.locator('.xref-relationships-truncated')
+  await expect(truncated).toBeVisible()
+  await expect(truncated).toContainText('first 2')
+  await expect(truncated).toContainText('no Load more')
+  await expect(truncated).toContainText('does not infer a total')
+  await expect(page.locator('.xref-relationships-panel button', { hasText: /load more|next|page/i })).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-empty')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-edge')).not.toContainText([
+    'CURRENT SECOND',
+  ])
+  expect(requests[2].searchParams.get('direction')).toBe('incoming')
+  expect(requests[2].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requests[2].searchParams.get('symbol_id')).toBe('1')
+
+  // Empty is a confirmed empty success, distinct from truncated/error.
+  await page.locator('.xref-relationships-direction').selectOption('outgoing')
+  await page.locator('.xref-relationships-open').click()
+  await expect(page.locator('.xref-relationships-empty')).toBeVisible()
+  await expect(page.locator('.xref-relationships-empty')).toContainText(
+    'No stored SCIP relationships',
+  )
+  await expect(page.locator('.xref-relationships-truncated')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-error')).toHaveCount(0)
+  expect(requests).toHaveLength(4)
+})
+
+test('stored SCIP relationships errors are distinct, retry same pin/symbol/direction and never fall back', async ({
+  page,
+}) => {
+  let responseCalls = 0
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/relationships') {
+      requests.push(url)
+    }
+  })
+  await installMocks(page, {
+    relationshipsCapability: true,
+    relationships: (url) => {
+      responseCalls += 1
+      const symbolId = Number(url.searchParams.get('symbol_id'))
+      const direction = url.searchParams.get('direction') ?? ''
+      if (responseCalls === 1) {
+        return {
+          status: 404,
+          json: { error: 'symbol does not exist in this snapshot', code: 'not_found' },
+        }
+      }
+      if (responseCalls === 2) {
+        return {
+          status: 409,
+          json: { error: 'snapshot mismatch: current snapshot is other', code: 'snapshot_mismatch' },
+        }
+      }
+      if (responseCalls === 3) {
+        return {
+          status: 500,
+          json: { error: 'relationship store down', code: 'internal' },
+        }
+      }
+      if (responseCalls === 4) {
+        return {
+          json: relationshipsResponse(symbolId, direction, [
+            relationshipEdge({ target_symbol: 'WRONG PIN RESPONSE' }),
+          ], { snapshot_id: OLD_SNAPSHOT }),
+        }
+      }
+      return {
+        json: relationshipsResponse(symbolId, direction, [
+          relationshipEdge({ relationship_id: 41, target_symbol: 'RECOVERED EDGE' }),
+        ]),
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  const urlBefore = page.url()
+  await page.locator('.xref-relationships-open').click()
+  const error = page.locator('.xref-relationships-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-error-code', 'not_found')
+  await expect(error).toHaveAttribute('data-http-status', '404')
+  await expect(error).toHaveClass(/xref-relationships-not-found/)
+  await expect(error).toContainText('Unknown symbol handle')
+  await expect(page.locator('.xref-relationships-empty')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+
+  await page.locator('.xref-relationships-retry').click()
+  await expect(error).toHaveClass(/xref-relationships-snapshot-mismatch/)
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toContainText('No fallback to the current snapshot was performed')
+  await expect(error).toContainText(SNAPSHOT)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+
+  await page.locator('.xref-relationships-retry').click()
+  await expect(error).toHaveAttribute('data-error-code', 'internal')
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(error).toContainText('HTTP 500')
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+
+  await page.locator('.xref-relationships-retry').click()
+  await expect(error).toHaveClass(/xref-relationships-snapshot-mismatch/)
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText('No fallback to the current snapshot was performed')
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+
+  await page.locator('.xref-relationships-retry').click()
+  await expect(page.locator('.xref-relationships-edge')).toHaveText([
+    /RECOVERED EDGE/,
+  ])
+  await expect(page.locator('.xref-relationships-error')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-empty')).toHaveCount(0)
+  expect(requests).toHaveLength(5)
+  expect(
+    requests.every((request) => {
+      expect(request.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+      expect(request.searchParams.get('symbol_id')).toBe('1')
+      expect(request.searchParams.get('direction')).toBe('outgoing')
+      expect([...request.searchParams.keys()].sort()).toEqual([
+        'direction',
+        'snapshot_id',
+        'symbol_id',
+      ])
+      return true
+    }),
+  ).toBe(true)
+  expect(page.url()).toBe(urlBefore)
+})
+
+test('stored SCIP relationships waits for explicit candidate selection and never guesses on ambiguous or external targets', async ({
+  page,
+}) => {
+  const externalTarget = (symbolId: number, name: string) => {
+    const t = target(symbolId, name, location('src/systemcalls.c', 0, 5), null)
+    return { ...t, location: null, definition: null, definitions: [] }
+  }
+  const ambiguous = {
+    ...defaultXref,
+    status: 'ambiguous',
+    primary_symbol_id: null,
+    refs_for: null,
+    targets: [externalTarget(21, 'same_name'), externalTarget(22, 'same_name')],
+  }
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/relationships') {
+      requests.push(url)
+    }
+  })
+  await installMocks(page, {
+    relationshipsCapability: true,
+    xref: ambiguous as never,
+    relationships: (url) => ({
+      json: relationshipsResponse(
+        Number(url.searchParams.get('symbol_id')),
+        url.searchParams.get('direction') ?? '',
+        [relationshipEdge({ target_symbol: 'EXTERNAL EDGE', target_symbol_id: 22 })],
+      ),
+    }),
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#xref')).toContainText('Choose a target (2)')
+  await expect(page.locator('.xref-relationships-open')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-direction')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-unavailable')).toHaveCount(0)
+  await page.waitForTimeout(120)
+  expect(requests).toHaveLength(0)
+  const urlBefore = page.url()
+
+  // Explicitly choosing the external second candidate exposes that exact handle.
+  await page.locator('.xref-target', { hasText: 'same_name' }).nth(1).click()
+  await expect(page.locator('.xref-relationships-open')).toBeVisible()
+  await expect(page.locator('.xref-relationships-open')).toHaveAttribute(
+    'data-symbol-id',
+    '22',
+  )
+  expect(requests).toHaveLength(0)
+  await page.locator('.xref-relationships-open').click()
+  await expect(page.locator('.xref-relationships-edge')).toHaveText([
+    /EXTERNAL EDGE/,
+  ])
+  expect(requests).toHaveLength(1)
+  expect(requests[0].searchParams.get('symbol_id')).toBe('22')
+  expect(requests[0].searchParams.get('direction')).toBe('outgoing')
+  expect(page.url()).toBe(urlBefore)
+})
+
+test('stored SCIP relationships pending responses drop on same-file symbol switch, close, Back/Forward and ref navigation', async ({
+  page,
+}) => {
+  const gates = [
+    makeTreeDescendantGate(),
+    makeTreeDescendantGate(),
+    makeTreeDescendantGate(),
+    makeTreeDescendantGate(),
+  ]
+  let gateCalls = 0
+  const spans = {
+    ...defaultSpans,
+    spans: [
+      span('panic', 0, 5, 'resolved', 11, 'declaration'),
+      span('panic', 3, 4, 'resolved', 12, 'reference'),
+    ],
+  }
+  const xref = (url: URL) => {
+    const id = url.searchParams.get('line') === '0' ? 11 : 12
+    const t = target(id, 'panic', location('src/systemcalls.c', 0, 5), null)
+    return {
+      ...defaultXref,
+      primary_symbol_id: id,
+      refs_for: null,
+      targets: [{ ...t, location: null, definition: null, definitions: [] }],
+    }
+  }
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/relationships') {
+      requests.push(url)
+    }
+  })
+  await installMocks(page, {
+    relationshipsCapability: true,
+    spans,
+    xref: xref as never,
+    relationshipsGate: async () => {
+      const gate = gates[gateCalls]
+      gateCalls += 1
+      if (gate) {
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    relationships: (url) => {
+      const symbolId = Number(url.searchParams.get('symbol_id'))
+      return {
+        json: relationshipsResponse(
+          symbolId,
+          url.searchParams.get('direction') ?? '',
+          [relationshipEdge({ target_symbol: `EDGE ${symbolId}` })],
+        ),
+      }
+    },
+  })
+  await openPanicFile(page)
+  const symbols = page.locator('.xref-symbol').filter({ hasText: 'panic' })
+  await symbols.nth(0).click()
+  await expect(page.locator('.xref-relationships-open')).toHaveAttribute(
+    'data-symbol-id',
+    '11',
+  )
+  await page.locator('.xref-relationships-open').click()
+  await gates[0].started
+  await expect(page.locator('.xref-relationships-loading')).toBeVisible()
+  await symbols.nth(1).click()
+  await expect(page.locator('.xref-relationships-open')).toHaveAttribute(
+    'data-symbol-id',
+    '12',
+  )
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  gates[0].release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-open')).toBeEnabled()
+
+  // Pending then Close: old response never revives; reopening uses fresh token.
+  await page.locator('.xref-relationships-open').click()
+  await gates[1].started
+  await expect(page.locator('.xref-relationships-loading')).toBeVisible()
+  await page.locator('.xref-relationships-close').click()
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-open')).toBeFocused()
+  gates[1].release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+  await page.locator('.xref-relationships-open').click()
+  await gates[2].started
+  gates[2].release()
+  await expect(page.locator('.xref-relationships-edge')).toHaveText([
+    /EDGE 12/,
+  ])
+  await expect(page.locator('.xref-relationships-open')).toBeEnabled()
+
+  // Pending then Back: old response dropped; Forward restores detail and a
+  // later explicit click works.
+  await page.locator('.xref-relationships-open').click()
+  await gates[3].started
+  await page.goBack()
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  gates[3].release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+  await page.goForward()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.xref-symbol').first()).toBeVisible()
+  await page.locator('.xref-symbol').filter({ hasText: 'panic' }).nth(0).click()
+  await expect(page.locator('.xref-relationships-open')).toBeVisible()
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  expect(requests.length).toBe(4)
+})
+
+test('stored SCIP relationships pending responses drop when refs/xref detail is replaced', async ({
+  page,
+}) => {
+  const gate = makeTreeDescendantGate()
+  await installMocks(page, {
+    relationshipsCapability: true,
+    relationshipsGate: async () => {
+      gate.markStarted()
+      await gate.promise
+    },
+    relationships: (url) => ({
+      json: relationshipsResponse(
+        Number(url.searchParams.get('symbol_id')),
+        url.searchParams.get('direction') ?? '',
+        [relationshipEdge({ target_symbol: 'STALE AFTER REFS' })],
+      ),
+    }),
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await expect(page.locator('.xref-relationships-open')).toBeVisible()
+  await page.locator('.xref-relationships-open').click()
+  await gate.started
+  await expect(page.locator('.xref-relationships-loading')).toBeVisible()
+  // Replacing the xref/refs detail by clicking a reference navigates away and
+  // must invalidate the relationship panel/token.
+  await page.locator('.xref-ref').first().click()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+  gate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('STALE AFTER REFS')
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+})
+
+test('stored SCIP relationships pending responses drop when the location head rerenders xref/refs', async ({
+  page,
+}) => {
+  const gate = makeTreeDescendantGate()
+  await installMocks(page, {
+    relationshipsCapability: true,
+    relationshipsGate: async () => {
+      gate.markStarted()
+      await gate.promise
+    },
+    relationships: (url) => ({
+      json: relationshipsResponse(
+        Number(url.searchParams.get('symbol_id')),
+        url.searchParams.get('direction') ?? '',
+        [relationshipEdge({ target_symbol: 'STALE AFTER LOCATION' })],
+      ),
+    }),
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#filebar')).toContainText('defs.c')
+  await expect(page.locator('.xref-relationships-open')).toBeVisible()
+  await page.locator('.xref-relationships-open').click()
+  await gate.started
+  await expect(page.locator('.xref-relationships-loading')).toBeVisible()
+  await page.locator('#xref .xref-loc').first().click()
+  await expect(page.locator('#xref')).toContainText('RESOLVED')
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+  await expect(page.locator('.xref-ref').first()).toBeVisible()
+  await expect(page.locator('.xref-relationships-open')).toBeVisible()
+  gate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-relationships-panel')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-edge')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('STALE AFTER LOCATION')
 })
