@@ -1,5 +1,5 @@
 {
-  "snapshot_label": "fixed-pin-A",
+  "expected_snapshot_id": "<SNAPSHOT_ID>",
   "health_path": "/api/v1/health",
   "light": [
     {

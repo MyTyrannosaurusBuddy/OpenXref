@@ -17,8 +17,11 @@
   RSS `512 MiB`、索引磁盘体积 `1,263,591,056 bytes`；no-op wall `0.74 s`、
   峰值 RSS `25 MiB`、`noop=true` 且 generation 不变。
 - 冻结 API 轻操作与重搜索对照测量 `accounting_ok=true`、全阶段
-  `busy=0/partial=0/error=0`；空载轻操作 80 请求 p50/p95 `0.642/2.047 ms`，
-  并发阶段 120 轻请求 p50/p95 `5.092/25.407 ms`。
+  `busy=0/partial=0/error=0`（客户端墙钟含 body read + JSON decode/失败处理；
+  每条响应校验固定 pin 与最小 payload；零/负样本、非正并发、错误 pin/结构均拒绝
+  计通过）；空载轻操作 80 请求 p50/p95 `0.721/2.313 ms`，并发阶段 120 轻请求
+  p50/p95 `5.629/26.678 ms`；结构化公开汇总见
+  `docs/data/aosp-frozen-api-public-summary.json`。
 - **未完成/不声称**：全树索引与全树部署、单快照多仓统一身份（受 #33 对真实
   AOSP `.repo` stub manifest 的最小契约缺口限制，见 §4）；本票未修改
   manifest/schema/解析器/产品功能，也没有把多个 repo 拼成单仓冒充多仓。
@@ -145,9 +148,24 @@ Harness：`tools/bench-frozen-api.py`；配置模板：`docs/data/aosp-frozen-ap
 （真实查询配置/快照 ID/路径代号映射在授权环境）。测量在部署主机本地 loopback
 的常驻 warm server 上进行，固定加载 `fixed-pin-A`，未改服务默认配置
 （HTTP `workers=64`、`queue_timeout_ms=10000`）；测量期间无其他受控重负载；
-未清空 OS/进程缓存（warm）。每次请求用客户端 `time.perf_counter()` 包裹至 JSON
-解析完成，百分位为 nearest-rank；成功/忙/部分/错误分开统计；所有阶段
-`planned_requests == accounted_requests`。
+未清空 OS/进程缓存（warm）。计时为客户端 `time.perf_counter()` 从发起请求到
+body read **且 JSON decode/解析失败处理完成**后的墙钟（含解析），百分位为
+nearest-rank；成功/忙/部分/错误分开统计且不混入 success。
+
+固定负载与校验：私有配置要求 `expected_snapshot_id` 且每个请求路径携带同一
+`snapshot_id`；响应必须匹配该 pin 且满足 endpoint 最小 payload（tree/file/xref/
+refs/search；错/缺 pin、缺字段、错误结构计 `error` 不得 success）。`refs` 的
+`evidence_complete=false` 或 `origins_truncated=true` 计 `partial`，而正常分页
+`complete=false`+`next_cursor` 且 `evidence_complete=true` 仍计 `success`；
+`search` 的 `complete=false`/`truncated=true` 计 `partial`；`busy`/`partial`
+不混入 success，任一非 success 使 `status=failed` 且退出非零。所有必测阶段
+（light_alone/heavy_alone/mixed_light/mixed_heavy/recovery）必须有正样本、正并发
+且 `planned_requests == accounted_requests`，否则直接拒绝/失败。
+`--out` 原始报告仅限授权私有环境（标记 `private-authorized-environment-only`）；
+`--public-out` 以默认拒绝白名单只构造显式列出字段（`public-safe`），不输出
+config/label/路径/请求/响应/异常字符串/`health_after` 原始 JSON；公开汇总
+归档于 `docs/data/aosp-frozen-api-public-summary.json`（仓库公开文件只含白名单
+字段）。配置校验/传输错误消息不回声原始路径、pin、label 或异常文本。
 
 轻操作固定为 4 个端点（路径定位 `/api/v1/tree`、源码窗口 `/api/v1/file`、点位
 `/api/v1/xref`、首屏 `/api/v1/refs`，均带固定 `snapshot_id`）；重搜索固定为一个
@@ -155,27 +173,27 @@ Harness：`tools/bench-frozen-api.py`；配置模板：`docs/data/aosp-frozen-ap
 
 | 阶段 | 并发/负载 | 请求数 | success / busy / partial / error | p50 ms | p95 ms | p99 ms |
 |---|---|---:|---|---:|---:|---:|
-| `light_alone`（空载轻操作） | light=1 | 80 | 80 / 0 / 0 / 0 | 0.642 | 2.047 | 2.095 |
-| `heavy_alone`（重搜索空载） | heavy=1 | 20 | 20 / 0 / 0 / 0 | 22.927 | 23.692 | 24.112 |
-| `mixed_light`（并发轻操作） | light=4 + heavy=8 | 120 | 120 / 0 / 0 / 0 | 5.092 | 25.407 | 30.370 |
-| `mixed_heavy`（并发重搜索） | heavy=8 | 48 | 48 / 0 / 0 / 0 | 54.150 | 59.122 | 59.619 |
-| `recovery`（撤重后轻操作） | light=1 | 40 | 40 / 0 / 0 / 0 | 0.779 | 2.363 | 2.434 |
+| `light_alone`（空载轻操作） | light=1 | 80 | 80 / 0 / 0 / 0 | 0.721 | 2.313 | 2.475 |
+| `heavy_alone`（重搜索空载） | heavy=1 | 20 | 20 / 0 / 0 / 0 | 23.075 | 24.204 | 24.970 |
+| `mixed_light`（并发轻操作） | light=4 + heavy=8 | 120 | 120 / 0 / 0 / 0 | 5.629 | 26.678 | 33.312 |
+| `mixed_heavy`（并发重搜索） | heavy=8 | 54 | 54 / 0 / 0 / 0 | 57.445 | 63.816 | 64.763 |
+| `recovery`（撤重后轻操作） | light=1 | 40 | 40 / 0 / 0 / 0 | 0.798 | 2.673 | 3.114 |
 
 按端点轻操作（`light_alone` / `mixed_light`，各端点样本数 20 / 30）：
 
 | 端点（kind） | empty：p50 / p95 ms | mixed：p50 / p95 ms |
 |---|---|---|
-| tree（路径定位） | 0.442 / 0.543 | 3.892 / 5.356 |
-| file（源码窗口） | 0.391 / 0.454 | 1.352 / 1.818 |
-| xref（点位） | 0.666 / 0.702 | 5.992 / 9.123 |
-| refs（引用首屏） | 1.990 / 2.094 | 21.088 / 30.370 |
-| search（重搜索） | 22.927 / 23.692（20 样本） | 54.150 / 59.122（48 样本） |
+| tree（路径定位） | 0.528 / 1.132 | 4.483 / 5.903 |
+| file（源码窗口） | 0.403 / 0.481 | 1.651 / 2.964 |
+| xref（点位） | 0.744 / 0.807 | 7.044 / 9.814 |
+| refs（引用首屏） | 2.287 / 2.381 | 24.434 / 33.312 |
+| search（重搜索） | 23.075 / 24.204（20 样本） | 57.445 / 63.816（54 样本） |
 
-- 并发重叠：mixed 轻窗口 `254.709 ms`；mixed 重搜索 48 条中，窗口前完成 8、
-  窗口内完成 32、窗口后 8（分桶合计 48）。
-- 并发健康采样：15 个样本，`active_jobs_max=12`、`available_workers_min=52`、
-  `overloaded=0`、`ready_false=0`；结束后 health 200 `ready=true`、
-  `failed_checks=[]`。
+- 并发重叠：mixed 轻窗口 `293.064 ms`；mixed 重搜索 54 条中，窗口前完成 8、
+  窗口内完成 40、窗口后 6（分桶合计 54）。
+- 并发健康采样：16 个样本，`active_jobs_max=12`、`available_workers_min=52`、
+  `overloaded=0`、`ready_false=0`；结束后 health 校验 `ok=true`、
+  `ready=true`、`failed_checks=[]`、`snapshot_id` 与固定 pin 匹配。
 - 口径限制：以上是授权环境共享 Linux 主机本地 loopback 的当前固定语料基线，
   不是 SLO，不含 HTTPS 代理/Tomcat 跳数，不外推全树或线上并发。
 
@@ -189,17 +207,23 @@ python3 tools/test_bench_frozen_api.py -v
 python3 tools/bench-frozen-api.py \
   --base-url <BASE_URL> \
   --config <operator-frozen-config.json> \
-  --out <results.json> \
+  --out <private-raw-report.json> \
+  --public-out <public-summary.json> \
   --light-rounds 20 --heavy-rounds 20 \
   --mixed-light-rounds 30 --recovery-rounds 10 \
   --light-concurrency 1 --heavy-concurrency 1 \
   --mixed-light-concurrency 4 --mixed-heavy-concurrency 8 \
-  --health-interval-ms 20 \
-  --env-condition "<condition-label>"
+  --health-interval-ms 20
 ```
 
-配置模板字段：`light[]`（`label`/`kind`/`path`）与 `heavy[]`（`label`/`kind`/`path`）
-均需指向 `/api/v1/...`；`kind` 取 `tree`/`file`/`xref`/`refs`/`search`。
+配置模板字段：`expected_snapshot_id`（固定 pin，必须与每个请求 query 的
+`snapshot_id` 一致）、`health_path`（固定 `/api/v1/health`）、`light[]` 与
+`heavy[]`（每条含安全字符 `label`/`kind`/`path`）。`light` 的 `kind` 仅允许
+`tree`/`file`/`xref`/`refs` 且 `path` endpoint 必须一一对应；`heavy` 仅允许
+`search` 且 `path` 必须为 `/api/v1/search`；`refs` 的 `symbol_id` 必须为十进制
+整数。轮数/并发全部要求正整数，零/负值在参数解析阶段拒绝。`--out` 是授权私有
+环境的原始报告；`--public-out` 是默认拒绝白名单生成的 public-safe 汇总，可公开
+提交（本轮归档 `docs/data/aosp-frozen-api-public-summary.json`）。
 
 ## 8. 实际完成范围与未完成条件
 
@@ -213,7 +237,8 @@ python3 tools/bench-frozen-api.py \
   （HTTP 200、health、identity、tree/file/xref/refs/search）与负控（错 pin、
   缺失文件、缺参、405、未知项目、旧无前缀 API），既有 `xnu`/OpenGrok 回归正常；
 - 完成冻结 API 轻操作/重搜索空载与并发测量（含记账、健康采样与恢复）；
-- 提交脱敏 harness + 回归测试 + 配置模板 + 本执行记录，并在 CI 运行 harness 测试。
+- 提交脱敏 harness + 回归测试 + 配置模板 + public-safe 汇总 + 本执行记录，并在
+  CI 运行 harness 测试。
 
 **未完成/明确限制**：
 
@@ -225,5 +250,9 @@ python3 tools/bench-frozen-api.py \
   200 复核相同身份/内容）；完整 HTTPS 证书链校验未在部署主机完成，不能视为完整
   HTTPS/TLS 链校验已通过；
 - 未编译 AOSP、未导入真实 Soong SCIP、未做 OpenGrok 对照、不承诺 SLO（票面外）；
+- **公开 git 历史说明**：提交 `3bac07e908fb1ab684a7b4400b6c895acf275fdd` 曾包含
+  manifest revision 标识符（分支名），`e336a4b6a2a0c761c017ab66db715b48ffa261d1`
+  已在当前树脱敏，当前树与最新提交干净；是否处理公开 git 历史由 owner 单独决定，
+  不自行改写历史、不在公开位置扩散该标识符；
 - 真实部署域名/主机/路径/精确私有 revision/查询配置/原始证据只保留在用户授权的
   非公开环境，公仓与 CI 不包含这些坐标或源码内容。
