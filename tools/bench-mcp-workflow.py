@@ -710,7 +710,12 @@ class McpClient:
             raise WorkflowError("protocol_failed", f"MCP tools/list failed: {listed['message']['error']}")
         tools = listed["message"]["result"].get("tools", [])
         names = {tool.get("name") for tool in tools if isinstance(tool, dict)}
-        expected_tools = {"openxref_file", "openxref_xref", "openxref_refs"}
+        expected_tools = {
+            "openxref_file",
+            "openxref_xref",
+            "openxref_refs",
+            "openxref_relationships",
+        }
         if names != expected_tools:
             raise WorkflowError(
                 "validation_failed", f"unexpected MCP tool set: {sorted(names)}"
