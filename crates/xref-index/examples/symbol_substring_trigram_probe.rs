@@ -26,8 +26,9 @@ use serde_json::json;
 
 use xref_index::build_info;
 use xref_index::symbol_trigram_offline::{
-    OfflineTrigramIndex, OFFLINE_MAX_CANDIDATE_ROWS_ACCESSED,
-    OFFLINE_MAX_POSTINGS_ENTRIES_ACCESSED, OFFLINE_MAX_TOTAL_POSTINGS_READS, OFFLINE_TRIGRAM_K,
+    validate_report_output_path, write_report_new, OfflineTrigramIndex,
+    OFFLINE_MAX_CANDIDATE_ROWS_ACCESSED, OFFLINE_MAX_POSTINGS_ENTRIES_ACCESSED,
+    OFFLINE_MAX_TOTAL_POSTINGS_READS, OFFLINE_TRIGRAM_K,
 };
 
 fn parse_args() -> Result<(PathBuf, String, PathBuf, usize, Option<PathBuf>)> {
@@ -230,6 +231,15 @@ fn entries_json(
 fn main() -> Result<()> {
     let probe_started = Instant::now();
     let (index_dir, snapshot, query_path, repeats, out) = parse_args()?;
+    // Report output must be outside the read-only index tree and must be a
+    // fresh path created without overwriting. Validate before any work.
+    let output_target = match out.as_ref() {
+        Some(path) => Some(
+            validate_report_output_path(&index_dir, path)
+                .with_context(|| format!("invalid probe report output path {}", path.display()))?,
+        ),
+        None => None,
+    };
     let queries = load_queries(&query_path)?;
     let probe_environment = environment();
     let (rss_before_open_kb, vm_hwm_before_open_kb) = read_proc_memory_kb();
@@ -394,12 +404,8 @@ fn main() -> Result<()> {
         "total_probe_wall_ns": to_ns(probe_started.elapsed().as_nanos()),
     });
     let text = serde_json::to_string_pretty(&report)? + "\n";
-    if let Some(path) = out {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create output directory {}", parent.display()))?;
-        }
-        fs::write(&path, &text)
+    if let Some(path) = output_target {
+        write_report_new(&path, &text)
             .with_context(|| format!("write probe output {}", path.display()))?;
     } else {
         io::stdout().write_all(text.as_bytes())?;

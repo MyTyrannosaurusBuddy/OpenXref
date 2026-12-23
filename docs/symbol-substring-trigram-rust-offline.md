@@ -44,6 +44,9 @@ UTF-8 三字节 gram 候选索引并与 #108 baseline / #112 Python 原型逐项
     构建（`dirty=false`，version 0.1.0，index_format 22，静态 musl Linux
     x86_64，3,467,736 bytes，SHA-256
     `19f49974ef770832692ead71653d95f5b75bb45b69d3b0efe8b110afbfb0829a`）。
+    后续复审只补了报告输出边界 guard（输出必须在索引树外且 `create_new`
+    不覆盖既有文件）和临时索引正负控，未改查询/索引实现，按复审要求未重跑
+    本轮 XNU 成本测量，上述测量数字仍来自该干净二进制。
   - 本票最终交付的 main SHA（追加文档/归档后的提交）见 issue #113 评论；探针
     本身只包含 #113 离线模块/示例改动，未触碰生产 searcher/server/API/Web。
 
@@ -95,13 +98,21 @@ UTF-8 三字节 gram 候选索引并与 #108 baseline / #112 Python 原型逐项
   oracle Top-K 前缀且确实命中声明预算（总读/driver/candidate）、`exact_matches_seen==len(entries)`；
   unsupported 必须查询 <3 bytes、零访问、无 partial_reason；任何字段/排序/
   工作计数不一致都以结构化 issues 拒绝。
-- **无持久 sidecar**：Rust 探针只写一个 JSON 报告（`--out`）及 harness 的
-  查询/基线/归档 JSON；输出目录中不存在 `trigram-index.bin`（检查
+- **无持久 sidecar 与输出边界**：Rust 探针只写一个 JSON 报告（`--out`）及
+  harness 的查询/基线/归档 JSON；输出目录中不存在 `trigram-index.bin`（检查
   `persistent_sidecar_written=false`），不写索引库/CURRENT。
+  `validate_report_output_path` 要求 `--out` 在规范化索引树之外且目标路径不
+  存在（包括经符号链接/`..` 指回索引树；`CURRENT`/`index.sqlite`/任意索引内
+  路径都 typed 拒绝），`write_report_new` 用 `create_new` 独占创建，**绝不覆盖
+  既有文件**；`--out` 省略时仍写 stdout，正常树外新报告路径可用。
 
 ## 测试与负控（本地 WSL Linux）
 
-- `cargo test --locked -p xref-index --lib symbol_trigram_offline` → **5 passed**：
+- `cargo test --locked -p xref-index --lib symbol_trigram_offline` → **6 passed**：
+  - `report_output_must_be_outside_index_tree_and_never_overwrite_existing`：
+    临时索引负控——`CURRENT`、`index.sqlite`、索引内新路径、索引进出 `..`
+    路径及指向 `CURRENT` 的符号链接均被 typed 拒绝且内容逐字节不变；树外既有
+    文件绝不覆盖；正常树外新报告（含自动创建父目录）正控成功，重复写入被拒绝；
   - `dense_false_candidate_total_postings_reads_are_budgeted_10k_and_100k`：
     10k/100k 稠密假候选（前 5,000 个 `abc_x_bcd`、其余 `bcd`，查询 `abcd`），
     `CountingList` 独立计数：两组 `total_postings_reads=4096`，实际元素读取

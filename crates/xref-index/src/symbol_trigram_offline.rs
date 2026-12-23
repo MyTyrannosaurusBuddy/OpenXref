@@ -28,7 +28,8 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use thiserror::Error;
@@ -71,6 +72,149 @@ pub enum OfflineTrigramError {
     /// Read-only SQLite symbol-table error.
     #[error("offline trigram symbol table storage error: {message}")]
     Storage { message: String },
+    /// The report output path already exists; probe output never overwrites.
+    #[error("report output path {path:?} already exists; refusing to overwrite existing file")]
+    OutputPathAlreadyExists { path: String },
+    /// The report output path is inside the read-only index tree.
+    #[error("report output path {output:?} is inside the read-only index tree {index_dir:?}")]
+    OutputPathInsideIndex { output: String, index_dir: String },
+    /// Probe report output I/O error.
+    #[error("report output error at {path:?}: {message}")]
+    OutputIo { path: String, message: String },
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Validate the probe report output path: it must be outside the canonical
+/// index tree (never CURRENT/generation files/SQLite) and must not exist yet.
+/// Returns the resolved target path without creating anything.
+pub fn validate_report_output_path(
+    index_dir: &Path,
+    output: &Path,
+) -> Result<PathBuf, OfflineTrigramError> {
+    let canonical_index =
+        fs::canonicalize(index_dir).map_err(|error| OfflineTrigramError::OutputIo {
+            path: index_dir.display().to_string(),
+            message: error.to_string(),
+        })?;
+    let absolute = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| OfflineTrigramError::OutputIo {
+                path: output.display().to_string(),
+                message: error.to_string(),
+            })?
+            .join(output)
+    };
+    let normalized = lexical_normalize(&absolute);
+    match fs::symlink_metadata(&normalized) {
+        Ok(_) => {
+            let resolved = fs::canonicalize(&normalized).map_err(|_| {
+                OfflineTrigramError::OutputPathAlreadyExists {
+                    path: normalized.display().to_string(),
+                }
+            })?;
+            if resolved.starts_with(&canonical_index) {
+                return Err(OfflineTrigramError::OutputPathInsideIndex {
+                    output: normalized.display().to_string(),
+                    index_dir: canonical_index.display().to_string(),
+                });
+            }
+            return Err(OfflineTrigramError::OutputPathAlreadyExists {
+                path: normalized.display().to_string(),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(OfflineTrigramError::OutputIo {
+                path: normalized.display().to_string(),
+                message: error.to_string(),
+            })
+        }
+    }
+    let mut cursor = normalized.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(cursor) {
+            Ok(mut resolved) => {
+                for name in suffix.iter().rev() {
+                    resolved.push(name);
+                }
+                if resolved.starts_with(&canonical_index) {
+                    return Err(OfflineTrigramError::OutputPathInsideIndex {
+                        output: normalized.display().to_string(),
+                        index_dir: canonical_index.display().to_string(),
+                    });
+                }
+                return Ok(resolved);
+            }
+            Err(_) => {
+                let Some(name) = cursor.file_name() else {
+                    return Err(OfflineTrigramError::OutputIo {
+                        path: normalized.display().to_string(),
+                        message: "cannot resolve output parent directory".to_string(),
+                    });
+                };
+                suffix.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    return Err(OfflineTrigramError::OutputIo {
+                        path: normalized.display().to_string(),
+                        message: "cannot resolve output parent directory".to_string(),
+                    });
+                };
+                cursor = parent;
+            }
+        }
+    }
+}
+
+/// Create a new probe report file without overwriting any existing path.
+/// Callers must validate the path with [`validate_report_output_path`] first.
+pub fn write_report_new(path: &Path, text: &str) -> Result<(), OfflineTrigramError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|error| OfflineTrigramError::OutputIo {
+                path: parent.display().to_string(),
+                message: error.to_string(),
+            })?;
+        }
+    }
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(OfflineTrigramError::OutputPathAlreadyExists {
+                path: path.display().to_string(),
+            })
+        }
+        Err(error) => {
+            return Err(OfflineTrigramError::OutputIo {
+                path: path.display().to_string(),
+                message: error.to_string(),
+            })
+        }
+    };
+    file.write_all(text.as_bytes())
+        .map_err(|error| OfflineTrigramError::OutputIo {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })
 }
 
 /// Immutable binding identity attached to an [`OfflineTrigramIndex`].
@@ -938,6 +1082,87 @@ mod tests {
             symbols.push(entry(1_000_000 + index as i64, "bcd"));
         }
         sorted_symbols(symbols)
+    }
+
+    #[test]
+    fn report_output_must_be_outside_index_tree_and_never_overwrite_existing() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("index");
+        fs::create_dir_all(&index).unwrap();
+        let current = index.join("CURRENT");
+        let sqlite = index.join("index.sqlite");
+        fs::write(&current, "gen-abc-123456789\n").unwrap();
+        fs::write(&sqlite, "SQLITE_SENTINEL_BYTES").unwrap();
+        let current_before = fs::read(&current).unwrap();
+        let sqlite_before = fs::read(&sqlite).unwrap();
+
+        for target in [
+            current.clone(),
+            sqlite.clone(),
+            index.join("new-report.json"),
+            index.clone(),
+        ] {
+            match validate_report_output_path(&index, &target) {
+                Err(OfflineTrigramError::OutputPathInsideIndex { .. }) => {}
+                other => {
+                    panic!("index target {target:?} must be rejected as inside index: {other:?}")
+                }
+            }
+        }
+        assert_eq!(fs::read(&current).unwrap(), current_before);
+        assert_eq!(fs::read(&sqlite).unwrap(), sqlite_before);
+        assert!(!index.join("new-report.json").exists());
+
+        // Lexical `..` entry back into the index tree is still rejected.
+        let dotted = temp
+            .path()
+            .join("index")
+            .join("..")
+            .join("index")
+            .join("report.json");
+        assert!(matches!(
+            validate_report_output_path(&index, &dotted),
+            Err(OfflineTrigramError::OutputPathInsideIndex { .. })
+        ));
+        assert!(!index.join("report.json").exists());
+
+        // Existing file outside the tree is never overwritten.
+        let existing = temp.path().join("existing-report.json");
+        fs::write(&existing, "keep-me\n").unwrap();
+        assert!(matches!(
+            validate_report_output_path(&index, &existing),
+            Err(OfflineTrigramError::OutputPathAlreadyExists { .. })
+        ));
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep-me\n");
+        assert!(matches!(
+            write_report_new(&existing, "overwrite\n"),
+            Err(OfflineTrigramError::OutputPathAlreadyExists { .. })
+        ));
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep-me\n");
+
+        // Positive control: a fresh report outside the tree succeeds, even
+        // when its parent directory does not exist yet.
+        let new_output = temp.path().join("reports/sub/rust-probe.json");
+        let resolved = validate_report_output_path(&index, &new_output).unwrap();
+        write_report_new(&resolved, "{\"ok\":true}\n").unwrap();
+        assert_eq!(fs::read_to_string(&new_output).unwrap(), "{\"ok\":true}\n");
+        assert_eq!(fs::read(&current).unwrap(), current_before);
+        assert_eq!(fs::read(&sqlite).unwrap(), sqlite_before);
+        assert!(matches!(
+            validate_report_output_path(&index, &new_output),
+            Err(OfflineTrigramError::OutputPathAlreadyExists { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link-to-current");
+            std::os::unix::fs::symlink(&current, &link).unwrap();
+            assert!(matches!(
+                validate_report_output_path(&index, &link),
+                Err(OfflineTrigramError::OutputPathInsideIndex { .. })
+            ));
+            assert_eq!(fs::read(&current).unwrap(), current_before);
+        }
     }
 
     #[test]
