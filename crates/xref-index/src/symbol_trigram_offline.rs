@@ -755,11 +755,21 @@ fn immutable_sqlite_uri(database_path: &Path) -> Result<String, OfflineTrigramEr
         })?;
     if cfg!(windows) {
         // On Windows backslash is a path separator; convert to URI '/' and
-        // use the standard file:///C:/... form.
+        // strip Rust canonicalize's extended-length `\\?\` (or `\\?\UNC\`)
+        // prefix before using the standard file:///C:/... or file://server/...
+        // URI forms.
         let normalized = text.replace('\\', "/");
-        let encoded = percent_encode_sqlite_uri_path(&normalized);
-        let trimmed = encoded.trim_start_matches('/');
-        Ok(format!("file:///{}?mode=ro&immutable=1", trimmed))
+        if let Some(unc_path) = normalized.strip_prefix("//?/UNC/") {
+            let encoded = percent_encode_sqlite_uri_path(unc_path);
+            Ok(format!("file://{}?mode=ro&immutable=1", encoded))
+        } else {
+            let normalized = normalized
+                .strip_prefix("//?/")
+                .unwrap_or(normalized.as_str());
+            let encoded = percent_encode_sqlite_uri_path(normalized);
+            let trimmed = encoded.trim_start_matches('/');
+            Ok(format!("file:///{}?mode=ro&immutable=1", trimmed))
+        }
     } else {
         // On Unix backslash is an ordinary filename byte and must stay part
         // of the same path component: percent-encode it literally (%5C), never
