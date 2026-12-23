@@ -29,6 +29,21 @@ def ids(entries):
     return [entry["symbol_id"] for entry in entries]
 
 
+class CountingSequence:
+    """Wrap a postings list and count every element read via __getitem__."""
+
+    def __init__(self, values):
+        self._values = values
+        self.reads = 0
+
+    def __len__(self):
+        return len(self._values)
+
+    def __getitem__(self, index):
+        self.reads += 1
+        return self._values[index]
+
+
 class QuerySetContractTest(unittest.TestCase):
     def test_baseline_36_is_unchanged_and_holdout_has_required_independent_queries(self):
         baseline_path = Path(__file__).with_name("symbol-substring-recall-queries.json")
@@ -133,6 +148,298 @@ class QuerySetContractTest(unittest.TestCase):
         self.assertGreaterEqual(result["work"]["candidate_rows_accessed"], 4)
         self.assertEqual(result["work"]["exact_matches_seen"], 3)
         self.assertEqual(result["work"]["entries_returned"], 3)
+
+    def test_dense_false_candidate_total_postings_reads_are_budgeted_10k_and_100k(self):
+        # Independent review counterexample: first 5,000 names `abc_x_bcd`
+        # match both grams abc/bcd but not literal `abcd`; the rest are `bcd`.
+        # Driver postings are only 5,000, but membership probes into the 10k /
+        # 100k `bcd` list must count against the total postings read budget.
+        for total_symbols in (10000, 100000):
+            half = total_symbols // 2
+            symbols = [symbol(i + 1, "abc_x_bcd") for i in range(half)]
+            symbols.extend(
+                symbol(1_000_000 + i, "bcd") for i in range(total_symbols - half)
+            )
+            index = module.build_trigram_index(symbols)
+            wrapped = dict(index)
+            wrapped["postings"] = {
+                gram: CountingSequence(postings_list)
+                for gram, postings_list in index["postings"].items()
+            }
+            actual = module.query_trigram_index(wrapped, "abcd")
+            oracle = module.RECALL.oracle_for_query(
+                index["symbols"], "abcd", module.FIXED_K
+            )
+            self.assertEqual(oracle["total_matches"], 0)
+            validation = module.validate_prototype_result(actual, oracle, "abcd")
+            self.assertTrue(validation["consistent"], validation["issues"])
+            self.assertEqual(actual["outcome"], "partial", total_symbols)
+            self.assertEqual(
+                actual["partial_reason"], "postings_budget_exhausted", total_symbols
+            )
+            self.assertEqual(actual["entries"], [], total_symbols)
+            work = actual["work"]
+            self.assertEqual(
+                work["total_postings_reads"], module.MAX_TOTAL_POSTINGS_READS
+            )
+            self.assertLess(
+                work["postings_entries_accessed"],
+                module.MAX_POSTINGS_ENTRIES_ACCESSED,
+            )
+            self.assertGreater(work["postings_membership_probes"], 0)
+            self.assertEqual(
+                work["total_postings_reads"],
+                work["postings_entries_accessed"]
+                + work["postings_membership_probes"]
+                + work["postings_membership_equality_reads"],
+            )
+            actual_list_reads = sum(
+                sequence.reads for sequence in wrapped["postings"].values()
+            )
+            self.assertEqual(actual_list_reads, work["total_postings_reads"])
+            driver_gram = bytes.fromhex(work["driver_gram_hex"])
+            self.assertEqual(
+                wrapped["postings"][driver_gram].reads,
+                work["postings_entries_accessed"],
+            )
+            self.assertEqual(work["exact_matches_seen"], 0)
+            self.assertEqual(work["entries_returned"], 0)
+
+    def test_total_postings_read_boundary_and_partial_keeps_prior_ordered_matches(self):
+        # Query `abcd` against one matching symbol: driver read 1 + probe 1 +
+        # equality confirmation 1 = 3 total postings reads.
+        one = module.build_trigram_index([symbol(1, "abcd")])
+        oracle_one = module.RECALL.oracle_for_query(
+            one["symbols"], "abcd", module.FIXED_K
+        )
+        complete = module.query_trigram_index(
+            one,
+            "abcd",
+            max_postings=10,
+            max_total_postings_reads=3,
+            max_candidates=10,
+        )
+        self.assertTrue(
+            module.validate_prototype_result(
+                complete,
+                oracle_one,
+                "abcd",
+                max_postings=10,
+                max_total_postings_reads=3,
+                max_candidates=10,
+            )["consistent"]
+        )
+        self.assertEqual(complete["outcome"], "complete")
+        self.assertEqual(ids(complete["entries"]), [1])
+        self.assertEqual(complete["work"]["total_postings_reads"], 3)
+        self.assertEqual(complete["work"]["postings_entries_accessed"], 1)
+        self.assertEqual(complete["work"]["postings_membership_probes"], 1)
+        self.assertEqual(complete["work"]["postings_membership_equality_reads"], 1)
+
+        # One read short exhausts the budget before equality confirmation proves
+        # the candidate: explicit partial, never complete/no-match.
+        unproven = module.query_trigram_index(
+            one,
+            "abcd",
+            max_postings=10,
+            max_total_postings_reads=2,
+            max_candidates=10,
+        )
+        self.assertTrue(
+            module.validate_prototype_result(
+                unproven,
+                oracle_one,
+                "abcd",
+                max_postings=10,
+                max_total_postings_reads=2,
+                max_candidates=10,
+            )["consistent"]
+        )
+        self.assertEqual(unproven["outcome"], "partial")
+        self.assertEqual(unproven["partial_reason"], "postings_budget_exhausted")
+        self.assertEqual(unproven["entries"], [])
+        self.assertEqual(unproven["work"]["total_postings_reads"], 2)
+        self.assertEqual(unproven["work"]["candidate_rows_accessed"], 0)
+        self.assertEqual(unproven["work"]["postings_membership_equality_reads"], 0)
+
+        # Single-gram driver boundary: exactly 4 reads consumes 4 entries
+        # (complete); a fifth driver entry forces partial with 4 entries kept.
+        four = module.build_trigram_index(
+            [symbol(1 + i, "aaa_%d" % i) for i in range(4)]
+        )
+        oracle_four = module.RECALL.oracle_for_query(
+            four["symbols"], "aaa", module.FIXED_K
+        )
+        complete_four = module.query_trigram_index(
+            four,
+            "aaa",
+            max_postings=10,
+            max_total_postings_reads=4,
+            max_candidates=10,
+        )
+        self.assertEqual(complete_four["outcome"], "complete")
+        self.assertEqual(len(complete_four["entries"]), 4)
+        self.assertEqual(complete_four["work"]["total_postings_reads"], 4)
+        self.assertTrue(
+            module.validate_prototype_result(
+                complete_four,
+                oracle_four,
+                "aaa",
+                max_postings=10,
+                max_total_postings_reads=4,
+                max_candidates=10,
+            )["consistent"]
+        )
+        five = module.build_trigram_index(
+            [symbol(1 + i, "aaa_%d" % i) for i in range(5)]
+        )
+        oracle_five = module.RECALL.oracle_for_query(
+            five["symbols"], "aaa", module.FIXED_K
+        )
+        partial_five = module.query_trigram_index(
+            five,
+            "aaa",
+            max_postings=10,
+            max_total_postings_reads=4,
+            max_candidates=10,
+        )
+        self.assertEqual(partial_five["outcome"], "partial")
+        self.assertEqual(partial_five["partial_reason"], "postings_budget_exhausted")
+        self.assertEqual(len(partial_five["entries"]), 4)
+        self.assertEqual(partial_five["work"]["total_postings_reads"], 4)
+        self.assertTrue(
+            module.validate_prototype_result(
+                partial_five,
+                oracle_five,
+                "aaa",
+                max_postings=10,
+                max_total_postings_reads=4,
+                max_candidates=10,
+            )["consistent"]
+        )
+
+        # Prior real matches retained in sorted order while later dense false
+        # candidates exhaust the total postings read budget mid-candidate.
+        symbols = [symbol(1, "abcd_a"), symbol(2, "abcd_b")]
+        symbols.extend(
+            symbol(1000 + i, "abc~bcd_%04d" % i) for i in range(5000)
+        )
+        mixed = module.build_trigram_index(symbols)
+        oracle_mixed = module.RECALL.oracle_for_query(
+            mixed["symbols"], "abcd", module.FIXED_K
+        )
+        self.assertEqual(oracle_mixed["total_matches"], 2)
+        partial_keep = module.query_trigram_index(mixed, "abcd")
+        validation = module.validate_prototype_result(
+            partial_keep, oracle_mixed, "abcd"
+        )
+        self.assertTrue(validation["consistent"], validation["issues"])
+        self.assertEqual(partial_keep["outcome"], "partial")
+        self.assertEqual(partial_keep["partial_reason"], "postings_budget_exhausted")
+        self.assertEqual(ids(partial_keep["entries"]), [1, 2])
+        self.assertEqual(partial_keep["work"]["exact_matches_seen"], 2)
+        self.assertEqual(
+            partial_keep["work"]["total_postings_reads"],
+            module.MAX_TOTAL_POSTINGS_READS,
+        )
+
+    def test_validator_rejects_total_read_budget_and_work_negative_controls(self):
+        one = module.build_trigram_index([symbol(1, "abcd")])
+        oracle_one = module.RECALL.oracle_for_query(
+            one["symbols"], "abcd", module.FIXED_K
+        )
+        partial = module.query_trigram_index(
+            one,
+            "abcd",
+            max_postings=10,
+            max_total_postings_reads=2,
+            max_candidates=10,
+        )
+        self.assertEqual(partial["outcome"], "partial")
+
+        def issues_for(actual, oracle, query, **kwargs):
+            validation = module.validate_prototype_result(
+                actual, oracle, query, **kwargs
+            )
+            self.assertFalse(validation["consistent"], validation["issues"])
+            return validation["issues"]
+
+        over_total = dict(partial)
+        over_total["work"] = dict(partial["work"])
+        over_total["work"]["total_postings_reads"] = (
+            module.MAX_TOTAL_POSTINGS_READS + 1
+        )
+        issues = issues_for(
+            over_total,
+            oracle_one,
+            "abcd",
+            max_postings=10,
+            max_total_postings_reads=2,
+            max_candidates=10,
+        )
+        self.assertTrue(any("total_postings_reads" in issue for issue in issues))
+
+        bad_relation = dict(partial)
+        bad_relation["work"] = dict(partial["work"])
+        bad_relation["work"]["total_postings_reads"] = 3
+        issues = issues_for(
+            bad_relation,
+            oracle_one,
+            "abcd",
+            max_postings=10,
+            max_total_postings_reads=2,
+            max_candidates=10,
+        )
+        self.assertTrue(
+            any("membership probes + equality reads" in issue for issue in issues)
+        )
+
+        no_budget_hit = dict(partial)
+        no_budget_hit["work"] = dict(partial["work"])
+        no_budget_hit["work"]["total_postings_reads"] = 1
+        no_budget_hit["work"]["postings_membership_probes"] = 0
+        issues = issues_for(
+            no_budget_hit,
+            oracle_one,
+            "abcd",
+            max_postings=10,
+            max_total_postings_reads=2,
+            max_candidates=10,
+        )
+        self.assertTrue(
+            any("postings partial requires" in issue for issue in issues)
+        )
+
+        # A complete claim that did not consume all driver postings is invalid
+        # even when entries equal the oracle total.
+        four = module.build_trigram_index(
+            [symbol(1 + i, "aaa_%d" % i) for i in range(4)]
+        )
+        oracle_four = module.RECALL.oracle_for_query(
+            four["symbols"], "aaa", module.FIXED_K
+        )
+        complete_four = module.query_trigram_index(
+            four,
+            "aaa",
+            max_postings=10,
+            max_total_postings_reads=4,
+            max_candidates=10,
+        )
+        incomplete_driver = dict(complete_four)
+        incomplete_driver["work"] = dict(complete_four["work"])
+        incomplete_driver["work"]["postings_entries_accessed"] = 3
+        incomplete_driver["work"]["total_postings_reads"] = 3
+        issues = issues_for(
+            incomplete_driver,
+            oracle_four,
+            "aaa",
+            max_postings=10,
+            max_total_postings_reads=4,
+            max_candidates=10,
+        )
+        self.assertTrue(
+            any("consume all driver postings" in issue for issue in issues)
+        )
 
     def test_literal_unicode_nfc_nfd_and_plus_percent_underscore_star(self):
         symbols = [

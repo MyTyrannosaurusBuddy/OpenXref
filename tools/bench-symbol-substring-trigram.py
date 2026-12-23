@@ -16,16 +16,16 @@ Prototype rules:
   "no match".
 - Query order is the global (name UTF-8 bytes, symbol_id) ordinal order; same
   names keep distinct IDs.
-- Postings-entry accesses, candidate-row accesses and exact matches are counted
-  separately. A per-query postings/candidate budget returns explicit `partial`
-  state, never complete/no-result, and query execution never materializes all
-  postings or scans all names.
+- Postings reads (driver sequential reads, binary-search membership probes and
+  final equality confirmation reads), candidate-row accesses and exact matches
+  are counted separately. A per-query total postings-read/candidate budget
+  returns explicit `partial` state, never complete/no-result, and query
+  execution never materializes all postings or scans all names.
 """
 
 from __future__ import annotations
 
 import argparse
-import bisect
 import hashlib
 import importlib.util
 import json
@@ -47,6 +47,7 @@ TOOL = "tools/bench-symbol-substring-trigram.py"
 TRIGRAM_BYTES = 3
 FIXED_K = 20
 MAX_POSTINGS_ENTRIES_ACCESSED = 4096
+MAX_TOTAL_POSTINGS_READS = 4096
 MAX_CANDIDATE_ROWS_ACCESSED = 4096
 SIDECAR_MAGIC = b"OXTRIG1\n"
 PROTOTYPE_ALGORITHM = "python_offline_utf8_trigram_probe"
@@ -71,7 +72,7 @@ LIMITATIONS = [
     "Python offline prototype, not production Rust: build time, query latency and process peak RSS include Python/interpreter overhead and are observations only.",
     "Sidecar format is prototype-only varint delta postings; it is not written into the production index schema or served by the product.",
     "Queries shorter than 3 UTF-8 bytes are explicitly unsupported and are not counted as no-match.",
-    "Partial under the prototype postings/candidate budgets is a partial result, never a no-match/completeness claim.",
+    "Partial under the prototype total postings-read/candidate budgets is a partial result, never a no-match/completeness claim.",
     "No SLO/pass threshold uses timing; oracle is offline validation only, never wired into a service.",
 ]
 
@@ -417,6 +418,7 @@ def query_trigram_index(
     query,
     k=FIXED_K,
     max_postings=MAX_POSTINGS_ENTRIES_ACCESSED,
+    max_total_postings_reads=MAX_TOTAL_POSTINGS_READS,
     max_candidates=MAX_CANDIDATE_ROWS_ACCESSED,
 ):
     query_bytes = query.encode("utf-8")
@@ -430,6 +432,7 @@ def query_trigram_index(
                 "trigram_bytes": TRIGRAM_BYTES,
                 "k": k,
                 "max_postings_entries_accessed": max_postings,
+                "max_total_postings_reads": max_total_postings_reads,
                 "max_candidate_rows_accessed": max_candidates,
                 "query_bytes_len": len(query_bytes),
                 "query_trigram_occurrences": 0,
@@ -437,6 +440,9 @@ def query_trigram_index(
                 "postings_lists_fetched": 0,
                 "missing_trigram_count": 0,
                 "postings_entries_accessed": 0,
+                "total_postings_reads": 0,
+                "postings_membership_probes": 0,
+                "postings_membership_equality_reads": 0,
                 "gram_membership_checks": 0,
                 "candidate_rows_accessed": 0,
                 "exact_matches_seen": 0,
@@ -467,6 +473,7 @@ def query_trigram_index(
         "trigram_bytes": TRIGRAM_BYTES,
         "k": k,
         "max_postings_entries_accessed": max_postings,
+        "max_total_postings_reads": max_total_postings_reads,
         "max_candidate_rows_accessed": max_candidates,
         "query_bytes_len": len(query_bytes),
         "query_trigram_occurrences": occurrences,
@@ -478,6 +485,9 @@ def query_trigram_index(
         base_work.update(
             {
                 "postings_entries_accessed": 0,
+                "total_postings_reads": 0,
+                "postings_membership_probes": 0,
+                "postings_membership_equality_reads": 0,
                 "gram_membership_checks": 0,
                 "candidate_rows_accessed": 0,
                 "exact_matches_seen": 0,
@@ -501,26 +511,67 @@ def query_trigram_index(
     ]
     entries = []
     postings_entries_accessed = 0
+    total_postings_reads = 0
+    membership_probes = 0
+    membership_equality_reads = 0
     gram_membership_checks = 0
     candidate_rows_accessed = 0
     matches_seen = 0
     truncated = False
     partial_reason = None
     cursor = 0
+
+    def membership_contains(ordered_list, ordinal):
+        """Count every postings element read: probes and final equality confirm."""
+        nonlocal total_postings_reads, membership_probes, membership_equality_reads
+        low = 0
+        high = len(ordered_list)
+        while low < high:
+            if total_postings_reads >= max_total_postings_reads:
+                return None
+            middle = (low + high) // 2
+            value = ordered_list[middle]
+            total_postings_reads += 1
+            membership_probes += 1
+            if value < ordinal:
+                low = middle + 1
+            else:
+                high = middle
+        if low < len(ordered_list):
+            if total_postings_reads >= max_total_postings_reads:
+                return None
+            value = ordered_list[low]
+            total_postings_reads += 1
+            membership_equality_reads += 1
+            return value == ordinal
+        return False
+
     while cursor < len(driver):
-        if postings_entries_accessed >= max_postings:
+        if (
+            postings_entries_accessed >= max_postings
+            or total_postings_reads >= max_total_postings_reads
+        ):
             partial_reason = "postings_budget_exhausted"
             break
         ordinal = driver[cursor]
         cursor += 1
         postings_entries_accessed += 1
+        total_postings_reads += 1
         all_present = True
         for other in other_lists:
+            if total_postings_reads >= max_total_postings_reads:
+                partial_reason = "postings_budget_exhausted"
+                break
             gram_membership_checks += 1
-            position = bisect.bisect_left(other, ordinal)
-            if position >= len(other) or other[position] != ordinal:
+            present = membership_contains(other, ordinal)
+            if present is None:
+                partial_reason = "postings_budget_exhausted"
+                break
+            if not present:
                 all_present = False
                 break
+        if partial_reason is not None:
+            break
         if not all_present:
             continue
         if candidate_rows_accessed >= max_candidates:
@@ -543,6 +594,9 @@ def query_trigram_index(
     base_work.update(
         {
             "postings_entries_accessed": postings_entries_accessed,
+            "total_postings_reads": total_postings_reads,
+            "postings_membership_probes": membership_probes,
+            "postings_membership_equality_reads": membership_equality_reads,
             "gram_membership_checks": gram_membership_checks,
             "candidate_rows_accessed": candidate_rows_accessed,
             "exact_matches_seen": matches_seen,
@@ -566,6 +620,7 @@ def validate_prototype_result(
     k=FIXED_K,
     max_postings=MAX_POSTINGS_ENTRIES_ACCESSED,
     max_candidates=MAX_CANDIDATE_ROWS_ACCESSED,
+    max_total_postings_reads=MAX_TOTAL_POSTINGS_READS,
 ):
     issues = []
     query_bytes = query.encode("utf-8")
@@ -598,8 +653,13 @@ def validate_prototype_result(
             issues.append("unsupported query must not return entries")
         if partial_reason is not None:
             issues.append("unsupported query must not carry partial_reason")
+        if work.get("max_total_postings_reads") != max_total_postings_reads:
+            issues.append("prototype work.max_total_postings_reads budget mismatch")
         for field in (
             "postings_entries_accessed",
+            "total_postings_reads",
+            "postings_membership_probes",
+            "postings_membership_equality_reads",
             "candidate_rows_accessed",
             "gram_membership_checks",
             "exact_matches_seen",
@@ -644,6 +704,8 @@ def validate_prototype_result(
         issues.append("prototype work trigram_bytes/k mismatch")
     if work.get("max_postings_entries_accessed") != max_postings:
         issues.append("prototype work max_postings budget mismatch")
+    if work.get("max_total_postings_reads") != max_total_postings_reads:
+        issues.append("prototype work max_total_postings_reads budget mismatch")
     if work.get("max_candidate_rows_accessed") != max_candidates:
         issues.append("prototype work max_candidates budget mismatch")
     if work.get("entries_returned") != len(clean_entries):
@@ -651,6 +713,9 @@ def validate_prototype_result(
     for field in (
         "postings_lists_fetched",
         "postings_entries_accessed",
+        "total_postings_reads",
+        "postings_membership_probes",
+        "postings_membership_equality_reads",
         "gram_membership_checks",
         "candidate_rows_accessed",
         "exact_matches_seen",
@@ -659,9 +724,29 @@ def validate_prototype_result(
         if not isinstance(value, int) or value < 0:
             issues.append("prototype work.{} invalid".format(field))
     postings_accessed = work.get("postings_entries_accessed")
+    total_reads = work.get("total_postings_reads")
+    membership_probes = work.get("postings_membership_probes")
+    membership_equality_reads = work.get("postings_membership_equality_reads")
     candidates_accessed = work.get("candidate_rows_accessed")
     if isinstance(postings_accessed, int) and postings_accessed > max_postings:
         issues.append("postings_entries_accessed {} > budget {}".format(postings_accessed, max_postings))
+    if isinstance(total_reads, int) and total_reads > max_total_postings_reads:
+        issues.append(
+            "total_postings_reads {} > budget {}".format(
+                total_reads, max_total_postings_reads
+            )
+        )
+    if (
+        isinstance(postings_accessed, int)
+        and isinstance(total_reads, int)
+        and isinstance(membership_probes, int)
+        and isinstance(membership_equality_reads, int)
+        and total_reads
+        != postings_accessed + membership_probes + membership_equality_reads
+    ):
+        issues.append(
+            "total_postings_reads != postings_entries_accessed + membership probes + equality reads"
+        )
     if isinstance(candidates_accessed, int) and candidates_accessed > max_candidates:
         issues.append("candidate_rows_accessed {} > budget {}".format(candidates_accessed, max_candidates))
     driver_length = work.get("driver_postings_length")
@@ -680,6 +765,8 @@ def validate_prototype_result(
             )
         if work.get("exact_matches_seen") != len(clean_entries):
             issues.append("complete exact_matches_seen mismatch")
+        if isinstance(driver_length, int) and postings_accessed != driver_length:
+            issues.append("complete outcome must consume all driver postings")
     elif outcome == "truncated":
         if partial_reason is not None:
             issues.append("truncated outcome must not have partial_reason")
@@ -695,10 +782,15 @@ def validate_prototype_result(
         if work.get("exact_matches_seen") != len(clean_entries):
             issues.append("partial exact_matches_seen must equal entries")
         if partial_reason == "postings_budget_exhausted":
-            if postings_accessed != max_postings:
-                issues.append("postings partial requires postings_entries_accessed == budget")
-            if not isinstance(driver_length, int) or postings_accessed >= driver_length:
-                issues.append("postings partial requires remaining driver postings")
+            driver_budget_hit = postings_accessed == max_postings
+            total_budget_hit = total_reads == max_total_postings_reads
+            if not (driver_budget_hit or total_budget_hit):
+                issues.append(
+                    "postings partial requires driver or total postings read budget reached"
+                )
+            if driver_budget_hit and not total_budget_hit:
+                if not isinstance(driver_length, int) or postings_accessed >= driver_length:
+                    issues.append("driver-budget postings partial requires remaining driver postings")
         if partial_reason == "candidate_budget_exhausted":
             if candidates_accessed != max_candidates:
                 issues.append("candidate partial requires candidate_rows_accessed == budget")
@@ -822,6 +914,7 @@ def subset_summary(items):
     )
     baseline_outcomes = {}
     prototype_outcomes = {}
+    prototype_partial_reasons = {}
     unsupported_ids = []
     unsupported_with_oracle_matches = []
     prototype_partial_empty = []
@@ -835,6 +928,9 @@ def subset_summary(items):
         prototype_outcome = item["prototype"]["outcome"]
         baseline_outcomes[baseline_outcome] = baseline_outcomes.get(baseline_outcome, 0) + 1
         prototype_outcomes[prototype_outcome] = prototype_outcomes.get(prototype_outcome, 0) + 1
+        if prototype_outcome == "partial":
+            reason = item["prototype"]["partial_reason"]
+            prototype_partial_reasons[reason] = prototype_partial_reasons.get(reason, 0) + 1
         if prototype_outcome == "unsupported":
             unsupported_ids.append(item["id"])
             if item["oracle"]["total_matches"] > 0:
@@ -885,6 +981,7 @@ def subset_summary(items):
         "queries_recovering_baseline_misses_ids": baseline_misses_recovered_queries,
         "baseline_108_outcome_counts": baseline_outcomes,
         "prototype_outcome_counts": prototype_outcomes,
+        "prototype_partial_reason_counts": prototype_partial_reasons,
         "baseline_108_partial_empty_results": len(baseline_partial_empty),
         "baseline_108_partial_empty_with_oracle_matches": len(
             baseline_partial_empty_with_matches
@@ -905,6 +1002,15 @@ def subset_summary(items):
         "work": {
             "postings_entries_accessed": numeric_summary(
                 [w["postings_entries_accessed"] for w in prototype_work]
+            ),
+            "total_postings_reads": numeric_summary(
+                [w["total_postings_reads"] for w in prototype_work]
+            ),
+            "postings_membership_probes": numeric_summary(
+                [w["postings_membership_probes"] for w in prototype_work]
+            ),
+            "postings_membership_equality_reads": numeric_summary(
+                [w["postings_membership_equality_reads"] for w in prototype_work]
             ),
             "gram_membership_checks": numeric_summary(
                 [w["gram_membership_checks"] for w in prototype_work]
@@ -1312,11 +1418,12 @@ def main():
             "algorithm": "UTF-8 overlapping 3-byte grams; postings by sorted ordinal; repeated grams within one symbol deduped",
             "k": FIXED_K,
             "max_postings_entries_accessed": MAX_POSTINGS_ENTRIES_ACCESSED,
+            "max_total_postings_reads": MAX_TOTAL_POSTINGS_READS,
             "max_candidate_rows_accessed": MAX_CANDIDATE_ROWS_ACCESSED,
             "query_order": "name UTF-8 bytes ascending, then symbol_id ascending",
             "exact_recheck": "original name UTF-8 bytes literal containment; case-sensitive; no trim/casefold/Unicode normalization; +%_* ordinary",
             "short_query_policy": "queries shorter than 3 UTF-8 bytes are explicitly unsupported, never no-match",
-            "bounded_query": "query never materializes all postings or scans all names; driver postings streamed entry-by-entry with postings/candidate budgets, other grams checked by binary-search membership, exact check only for intersection candidates; over-budget returns explicit partial, not complete/no-result",
+            "bounded_query": "query never materializes all postings or scans all names; driver postings streamed entry-by-entry, other grams checked by explicit binary-search membership; every postings element read (driver entry, binary probe and final equality confirmation) counts against the hard total_postings_reads budget; exact check only for intersection candidates; over-budget mid-candidate returns explicit partial retaining prior ordered entries, not complete/no-result",
             "implementation": TOOL,
             "stats": prototype_index["stats"],
             "timing": {
@@ -1359,6 +1466,7 @@ def main():
             "budgets": {
                 "k": FIXED_K,
                 "max_postings_entries_accessed": MAX_POSTINGS_ENTRIES_ACCESSED,
+                "max_total_postings_reads": MAX_TOTAL_POSTINGS_READS,
                 "max_candidate_rows_accessed": MAX_CANDIDATE_ROWS_ACCESSED,
             },
             "index_stats": prototype_index["stats"],
@@ -1370,8 +1478,11 @@ def main():
             manifest["archived_111_cross_check"] = archived_comparison
         manifest["metric_definitions"] = {
             "unsupported": "Query UTF-8 byte length <3; no postings/candidates accessed; not a no-match result.",
-            "partial": "Prototype postings/candidate budget reached before K+1 match or driver exhaustion; entries are exact-match prefix from sorted order; never complete/no-match.",
-            "postings_entries_accessed": "Driver postings entries read from the candidate index (separate from exact matches).",
+            "partial": "Prototype total postings-read, driver postings-entry or candidate budget reached before K+1 match or driver exhaustion; entries are exact-match prefix from sorted order; never complete/no-match.",
+            "postings_entries_accessed": "Driver postings entries sequentially read from the candidate index (separate from total reads and exact matches).",
+            "total_postings_reads": "Every postings element read: driver sequential reads + binary-search membership probes + final equality confirmation reads; hard-capped by max_total_postings_reads.",
+            "postings_membership_probes": "Postings elements read as binary-search midpoint probes when checking other query grams.",
+            "postings_membership_equality_reads": "Postings elements read for final equality confirmation after binary search.",
             "gram_membership_checks": "Binary-search membership checks of other distinct query grams in driver candidates.",
             "candidate_rows_accessed": "Candidate rows surviving all-gram membership whose original name bytes were exact-rechecked (separate from postings and matches).",
             "exact_matches_seen": "Exact literal original-name matches observed (includes K+1 lookahead for truncated).",

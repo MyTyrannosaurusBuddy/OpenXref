@@ -8,7 +8,7 @@
     "Python offline prototype, not production Rust: build time, query latency and process peak RSS include Python/interpreter overhead and are observations only.",
     "Sidecar format is prototype-only varint delta postings; it is not written into the production index schema or served by the product.",
     "Queries shorter than 3 UTF-8 bytes are explicitly unsupported and are not counted as no-match.",
-    "Partial under the prototype postings/candidate budgets is a partial result, never a no-match/completeness claim.",
+    "Partial under the prototype total postings-read/candidate budgets is a partial result, never a no-match/completeness claim.",
     "No SLO/pass threshold uses timing; oracle is offline validation only, never wired into a service."
   ],
   "environment": {
@@ -20,12 +20,12 @@
     "cpu_count": 256,
     "ram_total_kb": 528179952,
     "load_average_start": [
-      12.04,
-      11.97,
-      12.12
+      12.37,
+      12.57,
+      12.69
     ],
-    "disk_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-final",
-    "disk_free_bytes": 2745699131392,
+    "disk_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-budget-20261223",
+    "disk_free_bytes": 2745689403392,
     "disk_total_bytes": 22822030147584,
     "python": "3.8.10",
     "os_page_cache_dropped": false,
@@ -224,15 +224,15 @@
       "--snapshot",
       "gen-1797987372992",
       "--queries",
-      "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-final/probe-queries.json",
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-budget-20261223/probe-queries.json",
       "--limit",
       "20",
       "--out",
-      "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-final/probe-108.json"
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-budget-20261223/probe-108.json"
     ],
     "exit": 0,
-    "wall_s": 0.2263,
-    "output_sha256": "e2b532a4962b79b2d85835862327c16943cd5e2d262a94087a8bb47b9e5ee237",
+    "wall_s": 0.2237,
+    "output_sha256": "054f0016faa3c32d4ea258e7a46867b87c894c04501dcf3f6ad2a56718bb4a59",
     "tool": {
       "commit": "1900462043f5174bc66df99b4eeabf70ac87a557",
       "dirty": "false",
@@ -247,11 +247,12 @@
     "algorithm": "UTF-8 overlapping 3-byte grams; postings by sorted ordinal; repeated grams within one symbol deduped",
     "k": 20,
     "max_postings_entries_accessed": 4096,
+    "max_total_postings_reads": 4096,
     "max_candidate_rows_accessed": 4096,
     "query_order": "name UTF-8 bytes ascending, then symbol_id ascending",
     "exact_recheck": "original name UTF-8 bytes literal containment; case-sensitive; no trim/casefold/Unicode normalization; +%_* ordinary",
     "short_query_policy": "queries shorter than 3 UTF-8 bytes are explicitly unsupported, never no-match",
-    "bounded_query": "query never materializes all postings or scans all names; driver postings streamed entry-by-entry with postings/candidate budgets, other grams checked by binary-search membership, exact check only for intersection candidates; over-budget returns explicit partial, not complete/no-result",
+    "bounded_query": "query never materializes all postings or scans all names; driver postings streamed entry-by-entry, other grams checked by explicit binary-search membership; every postings element read (driver entry, binary probe and final equality confirmation) counts against the hard total_postings_reads budget; exact check only for intersection candidates; over-budget mid-candidate returns explicit partial retaining prior ordered entries, not complete/no-result",
     "implementation": "tools/bench-symbol-substring-trigram.py",
     "stats": {
       "symbols_total": 399018,
@@ -266,26 +267,26 @@
       "mean_postings_length": 112.6913
     },
     "timing": {
-      "snapshot_read_wall_s": 1.2975,
-      "index_build_wall_s": 1.8288,
-      "sidecar_serialize_wall_s": 0.6359,
-      "prototype_queries_wall_s": 0.0039,
-      "probe_108_wall_s": 0.2263,
-      "oracle_validation_wall_s": 10.7048,
-      "total_wall_s": 16.9397
+      "snapshot_read_wall_s": 1.0831,
+      "index_build_wall_s": 1.7548,
+      "sidecar_serialize_wall_s": 0.6422,
+      "prototype_queries_wall_s": 0.0089,
+      "probe_108_wall_s": 0.2237,
+      "oracle_validation_wall_s": 9.9759,
+      "total_wall_s": 16.2047
     },
     "memory": {
       "measurement": "Linux /proc/self/status VmRSS/VmHWM in this Python prototype process; includes interpreter and loaded snapshot symbols; peak_final may include offline oracle validation",
-      "rss_after_symbols_kb": 356852,
-      "rss_after_index_build_kb": 389852,
-      "rss_after_sidecar_serialize_kb": 391044,
-      "rss_after_prototype_queries_kb": 391044,
-      "peak_rss_after_prototype_queries_kb": 391044,
-      "peak_rss_final_kb": 391044,
+      "rss_after_symbols_kb": 357008,
+      "rss_after_index_build_kb": 389688,
+      "rss_after_sidecar_serialize_kb": 390660,
+      "rss_after_prototype_queries_kb": 390848,
+      "peak_rss_after_prototype_queries_kb": 390848,
+      "peak_rss_final_kb": 390848,
       "peak_rss_source": "VmHWM"
     },
     "sidecar": {
-      "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-final/trigram-index.bin",
+      "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-budget-20261223/trigram-index.bin",
       "relative_path": "trigram-index.bin",
       "format": "prototype-only magic OXTRIG1 + sorted 3-byte grams + varint posting count + delta-varint ordinal postings",
       "bytes": 4576552,
@@ -303,8 +304,11 @@
   },
   "metric_definitions": {
     "unsupported": "Query UTF-8 byte length <3; no postings/candidates accessed; not a no-match result.",
-    "partial": "Prototype postings/candidate budget reached before K+1 match or driver exhaustion; entries are exact-match prefix from sorted order; never complete/no-match.",
-    "postings_entries_accessed": "Driver postings entries read from the candidate index (separate from exact matches).",
+    "partial": "Prototype total postings-read, driver postings-entry or candidate budget reached before K+1 match or driver exhaustion; entries are exact-match prefix from sorted order; never complete/no-match.",
+    "postings_entries_accessed": "Driver postings entries sequentially read from the candidate index (separate from total reads and exact matches).",
+    "total_postings_reads": "Every postings element read: driver sequential reads + binary-search membership probes + final equality confirmation reads; hard-capped by max_total_postings_reads.",
+    "postings_membership_probes": "Postings elements read as binary-search midpoint probes when checking other query grams.",
+    "postings_membership_equality_reads": "Postings elements read for final equality confirmation after binary search.",
     "gram_membership_checks": "Binary-search membership checks of other distinct query grams in driver candidates.",
     "candidate_rows_accessed": "Candidate rows surviving all-gram membership whose original name bytes were exact-rechecked (separate from postings and matches).",
     "exact_matches_seen": "Exact literal original-name matches observed (includes K+1 lookahead for truncated).",
@@ -313,6 +317,6 @@
     "latency": "Per-query Python prototype call elapsed_ms and #108 probe library elapsed_ms; observations only, no SLO threshold."
   },
   "status": "success",
-  "created_unix": 1797988825,
-  "elapsed_wall_s": 16.9397
+  "created_unix": 1797990043,
+  "elapsed_wall_s": 16.2047
 }
