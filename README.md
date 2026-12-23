@@ -52,6 +52,9 @@ cargo build --release -p xref-cli
 xref index /path/to/source -o /path/to/source/.xref
 # Bounded machine-readable summary: generation/counts + skip diagnostics
 xref index /path/to/source -o /path/to/source/.xref --json
+# Optional fixed-snapshot `.repo` manifest mount subset (repeatable; normalized
+# workspace-relative mount path, never project name; omit for full workspace)
+xref index /path/to/workspace -o /path/to/index --mount mount-a --mount mount-b
 
 # Search
 xref search "pthread_mutex" -i /path/to/source/.xref
@@ -98,9 +101,23 @@ stdout. It never silently reads another snapshot.
 `xref index --json` emits one JSON object (`kind: openxref-index-summary`)
 without changing the legacy text output. Its `diagnostics` block uses
 `discovered_files` (regular files yielded by the walker after pre-exclusions,
-including over-size files) as the denominator and counts each skipped file once
-with priority `size > nul > encoding > other`; `counts_consistent` checks
-`captured_files + skipped_files_total == discovered_files`. Captured files with
+including over-size files; with `--mount`, scoped to files owned by selected
+mounts) as the denominator and counts each skipped file once with priority
+`size > nul > encoding > other`; `counts_consistent` checks
+`captured_files + skipped_files_total == discovered_files`.
+
+`xref index --mount <MOUNT>` restricts capture to explicit `.repo` manifest
+project mounts by normalized workspace-relative mount path (not project name).
+Ownership is the longest segment-boundary manifest mount over the complete
+manifest before filtering, so choosing `a` excludes nested `a/tools` and
+same-prefix sibling `a2`; unselected/unowned files are not counted as skipped
+or errors and never appear in workspace repositories, tree/file APIs, search,
+symbols or refs. Empty, duplicate/ambiguous, unknown, project-name-only and
+invalid-path selectors fail closed before publishing; selection changes publish
+a new generation, same selection/source remains no-op, and old pinned
+generations stay readable. The JSON summary and `GET /api/v1/workspace` include
+the `selection` metadata (`selected_mounts`, `captured_files`); see
+[docs/source-provenance.md](docs/source-provenance.md). Captured files with
 no L1 parser remain L0-searchable and count in `captured_l0_only_files`, not in
 any skip bucket; `captured_l1_files = captured_files - captured_l0_only_files`.
 L1 parse outcomes are mutually exclusive counts with priority

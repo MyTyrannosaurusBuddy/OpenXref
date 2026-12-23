@@ -19,12 +19,13 @@
   声明只作为 `revision_override` 元数据分别呈现；实际 `source_revision.commit`
   / `observed_head` / HTTP `revision` 始终来自真实 mount HEAD。非法/不支持
   形式 fail closed（构建报错，不发布/不改旧快照）。
-- 标准 repo root manifest stub 与 include 根解析由 #126 支持（见下节）；仍不覆盖：
-  AOSP 全量多仓/嵌套 worktree、完整 repo manifest/local manifest 方言
-  （主 manifest 的 `remove-project`/`extend-project`、local override 的
-  `remove-project`/`project`/`include`/path override、groups/remote/default
-  revision 选择等）、远端同步、repo filter、manifest 子集选择、历史导航、完整
-  多仓库分布式模型。
+- 标准 repo root manifest stub 与 include 根解析由 #126 支持；固定快照
+  manifest 项目子集捕获（按规范化 workspace-relative mount 路径，可选
+  `--mount` 重复参数）由 #127 支持（均见下节）。仍不覆盖：AOSP 全量多仓/嵌套
+  worktree、完整 repo manifest/local manifest 方言（主 manifest 的
+  `remove-project`/`extend-project`、local override 的 `remove-project`/
+  `project`/`include`/path override、groups/remote/default revision 选择等）、
+  远端同步、repo filter、历史导航、完整多仓库分布式模型。
 
 ## 多仓 `.repo` mount 的版本化元数据（#33 新切片）
 
@@ -52,12 +53,15 @@
   HEAD tree blob 逐文件对拍。只有 clean、worktree 前后稳定且所有捕获文件
   匹配 HEAD blob 时才记录 `commit`；dirty/unknown 时 `commit=null`。
 - `mount` 字段保证不同 mount 的同名 `name` 项目互不碰撞；条目按 mount 排序。
+  使用 `--mount` 子集时，`repositories[]` **只包含所选 mount**，并在同一区块
+  增加可选 `selection`（见 #127 节）。
 - 不记录 manifest 声明 branch 作为版本，不记录远端 URL、宿主绝对路径或
   builder commit；缺失/非 Git/无法验证的 mount 明确输出 `kind=unknown` 或
   `directory`、`status=unknown`、`commit=null` 及安全 reason。
-- `is_noop` 同时比较该区块：一个 mount 仅同字节换 HEAD 必须发布新
-  generation（内容 facts 可复用），相同内容与 revision 重跑才 no-op；
-  旧 generation manifest 保持不可变。
+- `is_noop` 同时比较该区块（含 `selection`）与捕获文件/provenance：一个 mount
+  仅同字节换 HEAD、选择集合变化或 local override 变化必须发布新 generation
+  （内容 facts 可复用），相同内容、选择与 revision 重跑才 no-op；旧 generation
+  manifest 保持不可变。
 - 旧 manifest 无 `workspace_repositories` 时仍可加载；API 退回到既有
   `repo_counts()` 列表，每项 `revision`/`revision_status` 均为 `unknown`
   并给 legacy reason（同名 mount 在旧存储中会合并计数）。不支持的
@@ -131,6 +135,79 @@
 - **仍未支持**：主 manifest `<remove-project>`/`<extend-project>`、groups/
   remote/default revision 选择、include URL/子集选择、local manifest 其他元素
   形式、AOSP 全量多仓/嵌套 worktree、repo filter、历史导航（后续子票）。
+
+## 固定快照 manifest 项目子集捕获（#127）
+
+CLI 显式选择在一次固定工作区快照中只捕获所选 manifest project mount 的源
+文件（仅合成 fixture；不访问真实 AOSP 源码或私有坐标）：
+
+```sh
+xref index <WORKSPACE> -o <INDEX> --mount a --mount a/tools --json
+```
+
+- **Selector 口径（重复参数，不提供清单文件）**：`--mount <MOUNT>` 可重复；
+  `<MOUNT>` 是**规范化 workspace-relative mount 路径**，不是 project name。
+  规范化规则与 manifest `<project path>` 一致：`\` 视为 `/`、空段与 `.` 去除、
+  首尾 `/` 归一（如 `./a//` → `a`）；绝对路径（前导 `/`）、`:`、`..` 逃逸、
+  NUL 与空路径明确拒绝。空选择（`--mount` 值空、空列表越界无法从 CLI 构造但
+  API 拒绝 `Some(vec![])`）、规范化后重复/歧义（如 `a` 与 `./a`）、未知 mount、
+  只匹配 project name（例如共享名 `shared/project`）一律 fail closed：在任何
+  staging generation 创建前报错，CURRENT/旧 generation 不变，绝不静默退回
+  全量或按 project name 选中全部同名 mount。无 manifest/单仓 checkout 使用
+  `--mount` 同样明确拒绝，不伪装多仓。省略 `--mount` 完全保持既有全量行为。
+- **所有权先于过滤（最长段边界）**：先基于**完整** manifest mount map 对每个
+  discovery 文件计算最长段边界 owner（`path == mount` 或 `mount/` 前缀），再仅
+  保留 owner 属于所选集合的文件；未选 mount 与不属于任何 mount 的文件在
+  parent 一致性、诊断分母、捕获/跳过统计与索引内容之前被排除，不计入
+  `discovered_files`/`skipped_files`/错误。选中 `a` 不会吞掉嵌套项目
+  `a/tools` 或同前缀 sibling `a2`；child-only 选 `a/tools` 只含该嵌套 mount；
+  同时选 `a` 与 `a/tools` 时两文件分别归属各自最长 owner，不重复计数。
+  同名 project 按 mount 区分，不按名称聚合。
+- **捕获与身份**：只观测/捕获所选 mount；`workspace_repositories.repositories[]`
+  只列所选 mount（按 mount 排序），每个条目沿用真实 Git HEAD/dirty/unknown 与
+  HEAD tree blob 逐文件对拍口径；未选 mount 不进入可读文件、树、搜索、符号/refs
+  与 `/api/v1/workspace` 仓列表。所选非 Git 目录/缺失 mount 明确 unknown，
+  所选 dirty Git mount 明确 dirty（`commit=null`，`observed_head` 为观测值）。
+- **选择元数据与有效计数**：开启子集时 `workspace_repositories` 增加：
+  ```json
+  {
+    "schema_version": 1,
+    "kind": "openxref-manifest-mount-subset",
+    "mode": "explicit_mounts",
+    "selected_mounts": ["a", "a/tools"],
+    "captured_files": 2
+  }
+  ```
+  `selected_mounts` 为规范化排序集合，`captured_files` 与诊断
+  `captured_files`/`discovered_files`（所选 ownership 范围内）及
+  `repositories[].files` 合计一致；`xref index --json` 顶层与
+  `/api/v1/workspace` 顶层均返回同一 `selection` 对象（无选择器/旧 manifest
+  为 `null`，旧 `workspace_repositories` 形态保持不变）。旧 manifest 无该
+  字段时 API 仍返回 `selection=null` 且 `repositories` 兼容。
+- **快照变化/isolated 复用**：`workspace_repositories` 区块包含 `selection`，
+  因此选择集合变化（增删/替换/move，如 `a+b` → `a` → `a+c` → `c`）必然发布
+  不同 generation，不会 no-op 保留旧成员；同选集、同所选源内容与身份重跑才
+  no-op；未选 mount 的内容变化不进入所选快照且不阻止 no-op。旧固定 generation
+  的清单/文件/仓库身份保持不可变，可由 `xref serve --snapshot <old>` 或
+  `Searcher::open_generation` 读取；错/未知 pin 仍 typed 409 `snapshot_mismatch`，
+  不回落 CURRENT。
+- **不支持**：完整 Repo manifest 方言、worktree 复杂布局、通用 repo query
+  filter、按 group/name 选择、清单文件 selector、实际 Android 全树或部署。
+- **测试与复现**：
+  - `crates/xref-index/tests/workspace_mount_subset.rs` **5 passed**：无 selector
+    全量正控；`a`/child-only/`a+a/tools`/sibling/a2 最长归属与诊断计数；
+    dirty/unknown 所选身份；选择集合变化发布/旧代不可变/同选集 no-op/未选变化
+    no-op；空/重复/未知/project-name/非法路径/单仓伪多仓 fail closed 与 CURRENT
+    不变。
+  - `crates/xref-cli/tests/manifest_subset.rs` **6 passed**：真实 CLI `xref index`
+    + 真实 TCP `xref serve` + `/workspace`/`/tree`/`/file`/`/file/symbols`/
+    `/search`：标准 stub include、按 mount 选两仓（含两个同名 project mount 的
+    `/workspace` 独立 name/mount/commit/文件/搜索）、同名 project/同相对文件不同
+    commit、未选不可读/搜不到；parent-only/child-only 与 `./mount-a//` 规范化；
+    selection 变化/无操作/旧 pinned server 冻结/错 pin 409；dirty/unknown 身份；
+    非法/歧义/空选择失败且不发布、无 selector 全量回归。
+  - 复现：`cargo test -p xref-index --test workspace_mount_subset`、
+    `cargo test -p xref-cli --test manifest_subset`。
 
 ## 捕获与 no-op 判定
 
@@ -225,6 +302,10 @@
   pin 校验、HEAD 切换后旧 snapshot 不变、legacy/unsupported manifest 降级为
   unknown 且 `commit=null`；额外覆盖同字节换 HEAD 后新 generation pinned
   workspace 为 B、旧进程/回滚旧 generation 为 A，以及 legacy 原地补全发布。
+- `crates/xref-index/tests/workspace_mount_subset.rs` 5 项与
+  `crates/xref-cli/tests/manifest_subset.rs` 6 项（真实 CLI/TCP）：覆盖上述
+  `--mount` 规范化/最长段边界归属/嵌套与同前缀 sibling/同名 project/集合变化与
+  no-op/旧代不可变/未选零泄漏/符号与搜索隔离/dirty+unknown/fail-closed 负控。
 - 手工复现命令（在任意本地 Git 仓库或非 Git 目录）：
 
 ```bash
@@ -236,7 +317,8 @@ curl -s 'http://127.0.0.1:7891/api/v1/workspace?snapshot_id=<generation>'
 ## 未验证
 
 - 未做 AOSP 全量多仓/嵌套 worktree、repo manifest 完整方言（groups/remote/
-  default revision/remove-project 等）、manifest 项目子集选择、repo filter、
-  历史/分支导航（明确不在本切片）；#126 已支持标准 stub 与 include 根解析。
+  default revision/remove-project 等）、repo filter、历史/分支导航（明确不在
+  本切片）；#126 已支持标准 stub 与 include 根解析，#127 已支持按 mount
+  子集捕获（仅合成 fixture，不涉及真实 Android 树/部署）。
 - 未改 v1 `search`/`file`/`xref/spans` 契约（#42 范围）。
 - 未验证 filters/clean-smudge 定制配置下的精确 commit（按上节保守降级）。

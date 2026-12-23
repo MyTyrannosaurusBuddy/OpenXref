@@ -75,6 +75,10 @@ pub struct IndexOptions {
     pub parse_chunk: usize,
     /// References resolved per batch (bounds resolver memory).
     pub ref_batch: usize,
+    /// Explicit `.repo` manifest mount subset (#127): normalized
+    /// workspace-relative mount paths, never project names. `None` keeps the
+    /// existing full-workspace indexing behavior; `Some(vec![])` is rejected.
+    pub selected_mounts: Option<Vec<String>>,
 }
 
 impl IndexOptions {
@@ -85,6 +89,7 @@ impl IndexOptions {
             max_file_size: 8 * 1024 * 1024,
             parse_chunk: 256,
             ref_batch: 100_000,
+            selected_mounts: None,
         }
     }
 }
@@ -107,6 +112,9 @@ pub struct IndexReport {
     pub trigram_bytes: u64,
     /// Bounded discovery/capture/skip diagnostics (no full path listing).
     pub diagnostics: IndexDiagnostics,
+    /// Explicit manifest mount subset metadata when selected; `None` means the
+    /// existing full-workspace scope.
+    pub selection: Option<serde_json::Value>,
 }
 
 /// Number of example paths retained per skip reason in bounded diagnostics.
@@ -203,6 +211,7 @@ impl IndexReport {
             "elapsed_ms": self.elapsed_ms as u64,
             "trigram_bytes": self.trigram_bytes,
             "diagnostics": self.diagnostics.to_json(),
+            "selection": self.selection,
         })
     }
 }
@@ -394,6 +403,9 @@ pub(crate) struct CapturedTree {
     /// Capture-time per-mount repository provenance from `.repo` mappings.
     /// `None` when there is no valid mapped mount (single-repo/non-.repo root).
     workspace_repositories: Option<serde_json::Value>,
+    /// Explicit `.repo` manifest mount subset metadata when selected; `None`
+    /// for the existing full-workspace scope.
+    manifest_selection: Option<serde_json::Value>,
     /// Capture-time diagnostics for this run (bounded path examples only).
     discovered_files: usize,
     skip_by_reason: IndexSkipBreakdown,
@@ -501,12 +513,46 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         anyhow::bail!("root is not a directory: {}", root.display());
     }
 
+    // Load the complete `.repo` manifest first and validate any explicit mount
+    // selection before discovery, parent reuse or staging creation. Ownership
+    // is always computed against the complete manifest map; only after that
+    // ownership decision is the file list filtered to selected mount owners
+    // (#127).
+    let repo_workspace = crate::repo::load_workspace_projects(&root)?;
+    let projects = &repo_workspace.projects;
+    let selected_mounts: Option<Vec<String>> = match opts.selected_mounts.as_deref() {
+        Some(raw) => Some(crate::repo::resolve_manifest_mount_selection(
+            projects, raw,
+        )?),
+        None => None,
+    };
+    let selected_mount_set: Option<HashSet<String>> = selected_mounts
+        .as_ref()
+        .map(|mounts| mounts.iter().cloned().collect());
+
     // 1. Discover files. The denominator is every regular file yielded by the
     //    walker after pre-exclusions (including files above max_file_size, which
-    //    capture classifies as `size` below).
+    //    capture classifies as `size` below). With an explicit mount subset,
+    //    the denominator is scoped to files whose longest manifest mount owner
+    //    is selected; unselected/unowned files are excluded before parent
+    //    consistency, diagnostics and capture, never counted as skips/errors.
     let t_discover = Instant::now();
-    let discovered = discover_files(&root)?;
+    let discovered_all = discover_files(&root)?;
     mark!("discover", t_discover);
+    let discovered: Vec<PathBuf> = match &selected_mount_set {
+        Some(selected) => discovered_all
+            .into_iter()
+            .filter(|abs| {
+                xref_core::path::normalize_path(&root, abs)
+                    .and_then(|rel| {
+                        crate::repo::project_entry_for(projects, &rel)
+                            .map(|(mount, _)| selected.contains(mount))
+                    })
+                    .unwrap_or(false)
+            })
+            .collect(),
+        None => discovered_all,
+    };
     let discovered_count = discovered.len();
 
     // Everything the next generation inherits: old segments, doc states and
@@ -550,11 +596,9 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         }
     }
 
-    // Validate/load `.repo` mappings and supported local revision overrides
-    // before creating a staging generation: illegal overrides fail closed and
-    // leave CURRENT/old generations untouched.
-    let repo_workspace = crate::repo::load_workspace_projects(&root)?;
-    let projects = &repo_workspace.projects;
+    // `.repo` mappings and supported local revision overrides were validated
+    // above before creating the staging generation; illegal overrides and
+    // invalid selectors fail closed and leave CURRENT/old generations untouched.
     let (gen_id, gen_dir) = create_generation_dir(&opts.out_dir)?;
 
     // 2. Capture each file exactly once into the immutable content pack.
@@ -564,6 +608,11 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     let ignore_prefix = output_ignore_prefix(&root, &opts.out_dir);
     let mut mount_specs: Vec<(String, String, PathBuf, Option<String>)> = projects
         .iter()
+        .filter(|(mount, _)| {
+            selected_mount_set
+                .as_ref()
+                .is_none_or(|selected| selected.contains(mount.as_str()))
+        })
         .map(|(mount, name)| {
             let abs = root.join(mount);
             let ignore = output_ignore_prefix(&abs, &opts.out_dir);
@@ -652,6 +701,15 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
             );
         }
     }
+    let manifest_selection = selected_mounts.as_ref().map(|mounts| {
+        serde_json::json!({
+            "schema_version": 1,
+            "kind": "openxref-manifest-mount-subset",
+            "mode": "explicit_mounts",
+            "selected_mounts": mounts,
+            "captured_files": inputs.len(),
+        })
+    });
     let workspace_repositories = if mount_specs.is_empty() {
         None
     } else {
@@ -704,12 +762,16 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
                 "source_revision": provenance,
             }));
         }
-        Some(serde_json::json!({
+        let mut block = serde_json::json!({
             "schema_version": 1,
             "kind": "openxref-workspace-repositories",
             "mode": "repo_manifest_mounts",
             "repositories": repositories,
-        }))
+        });
+        if let Some(selection) = &manifest_selection {
+            block["selection"] = selection.clone();
+        }
+        Some(block)
     };
     Ok(CapturedTree {
         root,
@@ -724,6 +786,7 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
         parent,
         source_revision,
         workspace_repositories,
+        manifest_selection,
         discovered_files: discovered_count,
         skip_by_reason: skips.by_reason,
         skip_examples: skips.examples,
@@ -747,6 +810,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         parent,
         source_revision,
         workspace_repositories,
+        manifest_selection,
         discovered_files,
         skip_by_reason,
         skip_examples,
@@ -801,6 +865,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
                 elapsed_ms: started.elapsed().as_millis(),
                 trigram_bytes: 0,
                 diagnostics: diagnostics_for(ParseOutcomeCounts::default()),
+                selection: manifest_selection.clone(),
             });
         }
     }
@@ -1469,6 +1534,7 @@ pub(crate) fn finish_index(tree: CapturedTree) -> Result<IndexReport> {
         elapsed_ms,
         trigram_bytes,
         diagnostics: diagnostics_for(parse_outcomes),
+        selection: manifest_selection,
     })
 }
 

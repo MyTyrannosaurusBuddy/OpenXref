@@ -162,6 +162,16 @@ provenance**：
   无 `workspace_repositories` 时回退到 `repo_counts()` 且明确标 unknown
   并给 `revision_override=null`；没有 `.repo` manifest 的普通 checkout
   返回空数组
+- `selection`（#127）：`xref index --mount <MOUNT>...` 固定快照 manifest
+  项目子集捕获时为
+  `{"schema_version":1,"kind":"openxref-manifest-mount-subset","mode":"explicit_mounts","selected_mounts":[...],"captured_files":N}`；
+  无选择器、legacy 或畸形/不支持的 selection 区块为 `null`。`selected_mounts`
+  为规范化排序的 workspace-relative mount 路径（非 project name），与
+  `workspace_repositories.repositories[]` 只包含所选 mount 一致；
+  `captured_files` 等于诊断与各所选仓 `files` 合计。未选 mount 不进入
+  `repositories[]`、可读文件/树/搜索/符号/refs。子集捕获的 `--mount` 规范化、
+  最长段边界所有权、集合变化发布/同选集 no-op/旧 generation 不变与负控见
+  `docs/source-provenance.md`。
 - `source_revision`：保存在该 generation 的 `manifest.json` 中的捕获期区块，
   只读返回，不会读取 live worktree/Git HEAD：
   - `schema_version`: `1`
@@ -198,10 +208,12 @@ local_manifests/*.xml` 中单一受支持形式 `<extend-project name="..." revi
 标准 repo root manifest stub 与 include 根解析（#126：入口一次判定标准
 `.repo/manifests/` 布局或旧相对 include 布局；标准模式下所有 include 只从
 manifest root 解析不回退子文件目录，旧相对布局仅在无 `.repo/manifests` 时
-保留；多级 include、symlink 逃逸拒绝）已支持；AOSP 全量多仓、完整 repo manifest 方言（groups/
+保留；多级 include、symlink 逃逸拒绝）以及固定快照 manifest 项目子集捕获
+（#127：`xref index --mount <MOUNT>...` 按规范化 workspace-relative mount
+路径选择，完整 manifest 最长段边界所有权先于过滤，空/未知/歧义/非法路径
+fail closed，集合变化发布新代且旧代固定可读）已支持；AOSP 全量多仓、完整 repo manifest 方言（groups/
 remote/default revision/`remove-project` 等）、`remove-project`/`<project>`/
-`include` local override、manifest 子集选择、远端同步、repo filter、嵌套
-worktree 和历史导航仍不在本切片。
+`include` local override、远端同步、repo filter、嵌套 worktree 和历史导航仍不在本切片。
 请求可带
 `snapshot_id`；不匹配返回 `409 snapshot_mismatch`，与其它快照 API 一致。更详细的
 抓取与证明规则见 `docs/source-provenance.md`。

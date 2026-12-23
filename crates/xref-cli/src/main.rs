@@ -66,6 +66,11 @@ enum Cmd {
         /// Emit a bounded machine-readable index summary (counts + skip diagnostics).
         #[arg(long)]
         json: bool,
+        /// Restrict capture to one or more `.repo` manifest project mounts
+        /// (repeatable; normalized workspace-relative mount path, not project
+        /// name). Omit for the existing full-workspace index behavior.
+        #[arg(long = "mount", value_name = "MOUNT")]
+        mount: Vec<String>,
     },
     /// Run a text query against an index.
     Search {
@@ -221,14 +226,30 @@ fn main() -> Result<()> {
             parse_chunk,
             ref_batch,
             json,
+            mount,
         } => {
             let mut opts = IndexOptions::new(&root, &out);
             opts.parse_chunk = parse_chunk;
             opts.ref_batch = ref_batch;
+            if !mount.is_empty() {
+                opts.selected_mounts = Some(mount);
+            }
             let r = build_index(&opts)?;
             if json {
                 println!("{}", r.to_json());
                 return Ok(());
+            }
+            if let Some(selected) = r
+                .selection
+                .as_ref()
+                .and_then(|selection| selection["selected_mounts"].as_array())
+            {
+                let mounts = selected
+                    .iter()
+                    .filter_map(|mount| mount.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("selection:  {mounts}");
             }
             if r.noop {
                 println!("generation: {} (noop, not published)", r.generation);

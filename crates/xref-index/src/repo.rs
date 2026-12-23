@@ -470,6 +470,58 @@ fn clean_project_path(p: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Normalize and validate an explicit `--mount` selector list against the
+/// complete `.repo` manifest mount map (#127). Selectors are workspace-relative
+/// mount paths, never project names; duplicates after normalization are
+/// rejected as ambiguous rather than silently deduplicated. Returns the sorted
+/// effective mount set. Errors always fail closed before capture/staging.
+pub fn resolve_manifest_mount_selection(
+    projects: &HashMap<String, String>,
+    raw_selection: &[String],
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        !raw_selection.is_empty(),
+        "empty manifest mount selection: provide at least one --mount <workspace-relative-mount-path>; omit --mount to index the full workspace"
+    );
+    let mut seen = HashSet::new();
+    let mut selected = Vec::with_capacity(raw_selection.len());
+    for raw in raw_selection {
+        anyhow::ensure!(
+            !raw.contains('\0'),
+            "invalid --mount selector {raw:?}: selector contains NUL"
+        );
+        let normalized = match clean_project_path(raw) {
+            Ok(value) => value,
+            Err(error) => {
+                anyhow::bail!("invalid --mount selector {raw:?}: {error}")
+            }
+        };
+        if !seen.insert(normalized.clone()) {
+            anyhow::bail!(
+                "duplicate/ambiguous --mount selector {raw:?}: normalizes to already-selected mount {normalized:?}"
+            );
+        }
+        if !projects.contains_key(&normalized) {
+            if projects.is_empty() {
+                anyhow::bail!(
+                    "unknown manifest mount {normalized:?} in --mount selector {raw:?}: no .repo manifest project mounts are available; selection never falls back to full or single-repo indexing"
+                );
+            }
+            if projects.values().any(|name| name == &normalized) {
+                anyhow::bail!(
+                    "unknown manifest mount {normalized:?} in --mount selector {raw:?}: matches a project name only; select by workspace-relative mount path, not project name"
+                );
+            }
+            anyhow::bail!(
+                "unknown manifest mount {normalized:?} in --mount selector {raw:?}; available mount paths come from the complete .repo manifest"
+            );
+        }
+        selected.push(normalized);
+    }
+    selected.sort();
+    Ok(selected)
+}
+
 /// Project owning a file path: the longest project path prefix.
 /// Returns `(mount, project_name)` so duplicate project names at different
 /// mounts stay distinguishable by the caller.

@@ -7127,6 +7127,42 @@ fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError
     Ok(repositories)
 }
 
+/// Optional explicit manifest mount-subset metadata (#127). Legacy/no-selector
+/// manifests have no selection block and expose `null`; malformed/unsupported
+/// selection blocks are not treated as a selection (repositories handling above
+/// stays authoritative).
+fn workspace_selection_in(searcher: &Searcher) -> Value {
+    let Some(selection) = searcher
+        .workspace_repositories_metadata()
+        .and_then(|meta| meta.get("selection"))
+        .filter(|value| !value.is_null())
+    else {
+        return Value::Null;
+    };
+    let valid_mounts = selection
+        .get("selected_mounts")
+        .and_then(Value::as_array)
+        .is_some_and(|mounts| {
+            !mounts.is_empty()
+                && mounts
+                    .iter()
+                    .all(|mount| mount.as_str().is_some_and(|value| !value.is_empty()))
+        });
+    let valid = selection.get("schema_version").and_then(Value::as_u64) == Some(1)
+        && selection.get("kind").and_then(Value::as_str) == Some("openxref-manifest-mount-subset")
+        && selection.get("mode").and_then(Value::as_str) == Some("explicit_mounts")
+        && valid_mounts
+        && selection
+            .get("captured_files")
+            .and_then(Value::as_u64)
+            .is_some();
+    if valid {
+        selection.clone()
+    } else {
+        Value::Null
+    }
+}
+
 fn v1_workspace_in(searcher: &Searcher, p: V1Workspace) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let repositories = workspace_repositories_in(searcher)?;
@@ -7140,6 +7176,7 @@ fn v1_workspace_in(searcher: &Searcher, p: V1Workspace) -> Result<Json<Value>, A
         "snapshot_id": searcher.snapshot_id(),
         "generation": searcher.generation(),
         "repositories": repositories,
+        "selection": workspace_selection_in(searcher),
         // These are different identities: the builder commit is the tool, not
         // the corpus revision.
         "source_revision": source_revision,
