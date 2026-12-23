@@ -394,8 +394,8 @@ def prototype_summary(items):
 
 
 def routed_summary(items):
-    short_items = [i for i in items if i["backend_expected"] == "baseline_108_short"]
-    long_items = [i for i in items if i["backend_expected"] == "prototype_113_long"]
+    short_items = [i for i in items if i["expected_backend"] == "baseline_108_short"]
+    long_items = [i for i in items if i["expected_backend"] == "prototype_113_long"]
     total_entries = 0
     total_recovered = 0
     for item in items:
@@ -533,7 +533,7 @@ def parse_args():
 def main():
     args = parse_args()
     try:
-        out = SIDECAR.validate_harness_output_dir(args.index, args.out)
+        out = RUST113.validate_harness_output_dir(args.index, args.out)
     except ValueError as error:
         raise SystemExit(str(error))
     out.mkdir(parents=True, exist_ok=True)
