@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "kind": "openxref-symbol-substring-recall-manifest",
+  "tool": "tools/bench-symbol-substring-recall.py",
+  "probe_example": "crates/xref-index/examples/symbol_substring_probe.rs",
+  "boundary": "Fixed public XNU corpus at commit f6217f891ac0bb64f3d375211650a4c1ff8ca1ea (L1 tree-sitter heuristic index, no SCIP/semantic origin). Results are an offline single-process recall observation over one fixed 31-query sample at fixed K=20 and the unchanged #108 4096-row scan budget; they are not an AOSP/OpenGrok extrapolation, not an accuracy/SLO claim, and not evidence that large-index substring queries are exhaustive.",
+  "limitations": [
+    "One fixed public corpus (XNU at the pinned commit); no AOSP, private corpus or other-repository extrapolation.",
+    "One fixed, pre-declared 31-query sample (not a random sample or query population estimate).",
+    "L1 heuristic index only; symbol rows include parser-derived identities, not semantic truth.",
+    "K=20 and the production 4096-row scan budget were not modified; no full oracle was wired into any service.",
+    "Index was built fresh from the clean pinned checkout for measurement; no production index or service was touched.",
+    "Per-query timing is a single-process observation (probe library call and index build wall clock); no cache drop and no latency SLO/pass threshold.",
+    "Metrics describe oracle Top-K misses and partial-empty outcomes for this sample only; they do not prescribe a candidate-acceleration design."
+  ],
+  "tool_identity": {
+    "version": "0.1.0",
+    "commit": "1900462043f5174bc66df99b4eeabf70ac87a557",
+    "dirty": "false",
+    "index_format": "22",
+    "binary_sha256": "ff8345498af973959c7b29a34f5a119526d18478da4ce681a12aac6c259e8b3f"
+  },
+  "probe_binary_sha256": "589e1dabc4afca4c35ecd4b212c09361a5b52748e04c53dc0b30a786e5fa58a8",
+  "environment": {
+    "platform": "Linux-5.4.0-148-generic-x86_64-with-glibc2.29",
+    "system": "Linux",
+    "machine": "x86_64",
+    "kernel": "5.4.0-148-generic",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "cpu_count": 256,
+    "ram_total_kb": 528179952,
+    "load_average_start": [
+      11.72,
+      12.11,
+      12.28
+    ],
+    "disk_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final",
+    "disk_free_bytes": 2748925575168,
+    "disk_total_bytes": 22822030147584,
+    "python": "3.8.10",
+    "threads_requested_rayon": 4,
+    "os_page_cache_dropped": false,
+    "timing_note": "single-process wall/library-call observations; no cache drop, no SLO/pass threshold"
+  },
+  "corpus": {
+    "repository": "apple-oss-distributions/xnu",
+    "clone_url": "https://github.com/apple-oss-distributions/xnu.git",
+    "commit": "f6217f891ac0bb64f3d375211650a4c1ff8ca1ea",
+    "revision_subject": "xnu-12377.1.9",
+    "clean": true,
+    "tracked_files": 5698,
+    "total_bytes": 81118870,
+    "digest_algorithm": "sha256 over sorted git-ls-files paths: path_utf8 + NUL + sha256(file_bytes)_hex + LF",
+    "digest_sha256": "2cff3857b1315618e4b3860e0875e4fba8901a452a943ecd55182c30189b472a"
+  },
+  "query_set": {
+    "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-queries.json",
+    "sha256": "58450058cfe3dc4fd6adda98120507ae4fefbfe4c923ba4729ad925562f1d1a9",
+    "k": 20,
+    "query_count": 36,
+    "required_coverage_tags": [
+      "no_hit",
+      "high_frequency",
+      "medium_frequency",
+      "sparse",
+      "middle_match",
+      "end_match",
+      "lex_early",
+      "lex_mid",
+      "lex_late",
+      "within_budget",
+      "outside_budget",
+      "budget_boundary",
+      "k_saturated_within_budget",
+      "budget_partial_full_k"
+    ],
+    "tag_counts": {
+      "no_hit": 4,
+      "high_frequency": 10,
+      "lex_early": 25,
+      "middle_match": 14,
+      "end_match": 11,
+      "within_budget": 15,
+      "outside_budget": 17,
+      "sparse": 17,
+      "whole_name": 12,
+      "budget_boundary": 2,
+      "medium_frequency": 5,
+      "lex_mid": 2,
+      "lex_late": 5,
+      "k_saturated_within_budget": 4,
+      "budget_partial_full_k": 1
+    },
+    "selection_rule": {
+      "version": 1,
+      "frozen_before_108_results": true,
+      "oracle_only_source": true,
+      "summary": "Fixed 31 literal queries selected from the pinned XNU symbol table distribution and crafted no-hit tokens before running any #108 substring result; no query is removed, replaced or cherry-picked after seeing #108 outcomes.",
+      "sorted_row_order": "UTF-8 symbol name bytes ascending, then symbol_id ascending; 1-based ordinal over all symbols in the pinned generation.",
+      "tag_definitions": {
+        "no_hit": "Independent oracle has zero literal substring matches in the pinned symbol table.",
+        "high_frequency": "Independent oracle has at least 1000 matching symbol rows.",
+        "medium_frequency": "Independent oracle has 21..999 matching symbol rows.",
+        "sparse": "Independent oracle has 1..20 matching symbol rows.",
+        "middle_match": "At least one oracle match starts strictly after byte 0 and ends before the end of the name (strict interior match).",
+        "end_match": "At least one oracle match ends at the final byte of the name (suffix match, including whole-name matches only when a longer name also ends with it).",
+        "whole_name": "Query is the full name of the fixed sorted-row anchor symbol.",
+        "lex_early": "First oracle match ordinal is in the first lexicographic third (1..floor(N/3)).",
+        "lex_mid": "First oracle match ordinal is in the middle lexicographic third (floor(N/3)+1..floor(2N/3)).",
+        "lex_late": "First oracle match ordinal is in the last lexicographic third (floor(2N/3)+1..N).",
+        "within_budget": "First oracle match ordinal is <= 4096 (inside the #108 single-cursor scan budget).",
+        "outside_budget": "First oracle match ordinal is > 4096 (outside the #108 single-cursor scan budget).",
+        "budget_boundary": "First oracle match ordinal is exactly 4096 or 4097, straddling the fixed 4096-row scan budget.",
+        "k_saturated_within_budget": "At least K+1=21 oracle matches occur within the first 4096 sorted rows, so the accepted #108 K+1 lookahead should saturate as truncated before the scan budget.",
+        "budget_partial_full_k": "Exactly K=20 oracle matches occur within the first 4096 sorted rows and no 21st match occurs before the budget, so the expected state is budget_exhausted with 20 entries (not complete/truncated despite full-K count)."
+      },
+      "fixed_construction": [
+        "no_hit_*: four fixed tokens (three ASCII, one Unicode) verified absent by the independent oracle; retained as no-hit controls.",
+        "high_*: fixed identifier fragments _lock, err, read, thread, buf, _t; oracle frequencies are >1000; buf intentionally has its first match at row 7900 (outside 4096) while thread/read/err/_t first match at rows 361/361/379/361 (inside 4096).",
+        "lex_*/boundary: full symbol names at fixed sorted-row anchors 200 (0.05%), 400 (0.1%), 3991 (1%), 4096 and 4097 (budget boundary), 99755 (25% anchor coal_list), 199492 (50% anchor key_larval_lifetime), 219458 (55% anchor mach_syscall_name_table), 299264 (75% anchor recordCrash), 379068 (95% anchor uuidsz), 391038 (98% anchor vp_zerocopy), 399017 (99.99% anchor ~safe_allocation); key_len is the full name at anchor row 199510 and intentionally documents that a short substring can first match earlier (row 71094) than its anchor because of suffix/prefix overlap.",
+        "mid_*/end_*: literal fragments taken from fixed anchor names or fixed identifier endings: KOBJECT_RDESC (interior of IPC_KOBJECT_RDESC_MAX), RNO_EP (interior slice of BSM_ERRNO_EPROCLIM), JECT_R (interior slice of IPC_KOBJECT_RDESC_MAX), ordCra (interior slice of recordCrash), _lock (fixed common fragment with middle+suffix matches), EPROCLIM (suffix of BSM_ERRNO_EPROCLIM).",
+        "medium_*: fixed fragments syscall, dispatch, wql with oracle total matches 233, 181, 72 and mixed middle/suffix matches.",
+        "dense_early_*: fixed uppercase/common fragments SET, MAX, _S, _T whose oracle table has at least K+1=21 matches inside the first 4096 rows (verified from the oracle symbol table), to cover the saturated truncated state; partial_k_PAGE has exactly K=20 oracle matches inside the first 4096 rows and a 21st after the budget, to cover budget_exhausted with a full-K result.",
+        "All 36 queries are frozen as a single set; selection used only the independent symbol table oracle/distribution, never #108 returned entries or outcome."
+      ]
+    }
+  },
+  "index": {
+    "build": {
+      "reused": false,
+      "command": [
+        "/home/wangxiaojian3/openxref/bin/xref-111-final",
+        "index",
+        "/home/wangxiaojian3/decompile/xnu",
+        "-o",
+        "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final/index",
+        "--json"
+      ],
+      "env_RAYON_NUM_THREADS": 4,
+      "exit": 0,
+      "wall_s": 166.1195,
+      "stderr_tail": "",
+      "report": {
+        "elapsed_ms": 166113,
+        "files": 5683,
+        "symbols": 399018,
+        "refs": 2215111,
+        "generation": "gen-1797986469203",
+        "noop": false
+      }
+    },
+    "artifact": {
+      "index_dir": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final/index",
+      "generation": "gen-1797986469203",
+      "format": 22,
+      "extractor_version": 43,
+      "builder": {
+        "commit": "1900462043f5174bc66df99b4eeabf70ac87a557",
+        "dirty": "false",
+        "index_format": 22,
+        "version": "0.1.0"
+      },
+      "manifest_sha256": "35ba466e54a2ae707e69b2d7879f5b96415a20d07f026ce7fa7cfd47184275c9",
+      "manifest_counts": {
+        "files": 5683,
+        "symbols": 399018,
+        "refs": 2215111
+      },
+      "sqlite_sha256": "6b995b9c1bb2c024450b8a7e5ca3148c604375ecac43fac636ffcf3063cfdb0c",
+      "sqlite_bytes": 909811712,
+      "sqlite_counts": {
+        "files": 5683,
+        "symbols": 399018,
+        "refs": 2215111
+      },
+      "actual_symbols": 399018,
+      "symbols_ge_100k": true,
+      "index_dir_bytes": 1604243107,
+      "current": "gen-1797986469203"
+    },
+    "snapshot_read_only_mode": "read-only SQLite URI + pinned Searcher::open_generation",
+    "snapshot_read_only_verified": true
+  },
+  "probe": {
+    "command": [
+      "/home/wangxiaojian3/openxref/bin/symbol_substring_probe-111-final",
+      "--index",
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final/index",
+      "--snapshot",
+      "gen-1797986469203",
+      "--queries",
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-queries.json",
+      "--limit",
+      "20",
+      "--out",
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final/probe.json"
+    ],
+    "exit": 0,
+    "wall_s": 0.1689,
+    "output_sha256": "28ea56e945c0f8ab663c571785584aca5df52b8c593e016ee9ce6d75bf99b763",
+    "tool": {
+      "commit": "1900462043f5174bc66df99b4eeabf70ac87a557",
+      "dirty": "false",
+      "index_format": 22,
+      "version": "0.1.0"
+    },
+    "snapshot_id": "gen-1797986469203",
+    "limit": 20,
+    "query_count": 36
+  },
+  "oracle": {
+    "source": "independent offline read-only SELECT id,name,scheme,kind,lang,container FROM symbols",
+    "ordering": "UTF-8 name bytes ascending, then symbol_id ascending (Python bytes sort)",
+    "matching": "literal UTF-8 byte substring (Python bytes find) on the original name; no normalization/folding",
+    "symbols_rows": 399018,
+    "k": 20,
+    "scan_budget_under_test": 4096,
+    "tag_audit": "every declared query tag is checked against independent oracle facts; unknown or unsupported tags fail the run",
+    "not_wired_to_service": true
+  },
+  "metric_definitions": {
+    "first_match_ordinal": "1-based ordinal of the first oracle match in the full UTF-8 name bytes + symbol_id sorted symbol list; null when total_matches is 0.",
+    "matches_within_scan_budget": "Number of oracle matches whose ordinal is <= 4096 (the fixed #108 scan budget); used to distinguish K+1 saturation inside the budget from matches outside it.",
+    "oracle_top_k": "First K=20 oracle matches in exact UTF-8 bytes name + symbol_id order.",
+    "actual_top_k": "Exact #108 entries (identity fields and order) returned by Searcher::symbol_name_substring_top_k(..., Some(20)).",
+    "missed_oracle_top_k_count": "Number of oracle Top-K identities absent from actual_top_k; includes the empty result of budget_exhausted when oracle matches exist outside the 4096-row budget. Never treats budget_exhausted as no-match.",
+    "missed_oracle_total_matches": "max(0, oracle_total_matches - len(actual_top_k)) for the fixed query (matches not returned anywhere in the K-limited page).",
+    "partial_empty_results": "Queries whose actual outcome is budget_exhausted and actual_top_k is empty.",
+    "partial_empty_real_match_fraction": "partial_empty_with_oracle_matches / partial_empty_results; null when partial_empty_results is 0.",
+    "scanned_rows": "#108 work.scanned_rows actually read from the single bounded ordered cursor (max 4096).",
+    "sqlite_vm_steps": "#108 work.sqlite_vm_steps measured SQLite VmStep count for the one cursor statement.",
+    "timing": "elapsed_ms from the probe's library call and wall times are observations only; no SLO or pass/fail threshold uses timing."
+  },
+  "status": "success",
+  "created_unix": 1797986468,
+  "elapsed_wall_s": 178.7805
+}

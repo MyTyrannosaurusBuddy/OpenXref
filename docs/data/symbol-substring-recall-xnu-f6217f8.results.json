@@ -1,0 +1,6455 @@
+{
+  "schema_version": 1,
+  "kind": "openxref-symbol-substring-recall-baseline",
+  "status": "success",
+  "failed_reasons": [],
+  "boundary": "Fixed public XNU corpus at commit f6217f891ac0bb64f3d375211650a4c1ff8ca1ea (L1 tree-sitter heuristic index, no SCIP/semantic origin). Results are an offline single-process recall observation over one fixed 31-query sample at fixed K=20 and the unchanged #108 4096-row scan budget; they are not an AOSP/OpenGrok extrapolation, not an accuracy/SLO claim, and not evidence that large-index substring queries are exhaustive.",
+  "identity": {
+    "tool": {
+      "version": "0.1.0",
+      "commit": "1900462043f5174bc66df99b4eeabf70ac87a557",
+      "dirty": "false",
+      "index_format": "22",
+      "binary_sha256": "ff8345498af973959c7b29a34f5a119526d18478da4ce681a12aac6c259e8b3f"
+    },
+    "corpus": {
+      "repository": "apple-oss-distributions/xnu",
+      "clone_url": "https://github.com/apple-oss-distributions/xnu.git",
+      "commit": "f6217f891ac0bb64f3d375211650a4c1ff8ca1ea",
+      "revision_subject": "xnu-12377.1.9",
+      "clean": true,
+      "tracked_files": 5698,
+      "total_bytes": 81118870,
+      "digest_algorithm": "sha256 over sorted git-ls-files paths: path_utf8 + NUL + sha256(file_bytes)_hex + LF",
+      "digest_sha256": "2cff3857b1315618e4b3860e0875e4fba8901a452a943ecd55182c30189b472a"
+    },
+    "query_set_sha256": "58450058cfe3dc4fd6adda98120507ae4fefbfe4c923ba4729ad925562f1d1a9",
+    "index": {
+      "generation": "gen-1797986469203",
+      "format": 22,
+      "extractor_version": 43,
+      "manifest_sha256": "35ba466e54a2ae707e69b2d7879f5b96415a20d07f026ce7fa7cfd47184275c9",
+      "sqlite_sha256": "6b995b9c1bb2c024450b8a7e5ca3148c604375ecac43fac636ffcf3063cfdb0c",
+      "sqlite_bytes": 909811712,
+      "actual_symbols": 399018,
+      "symbols_ge_100k": true,
+      "builder": {
+        "commit": "1900462043f5174bc66df99b4eeabf70ac87a557",
+        "dirty": "false",
+        "index_format": 22,
+        "version": "0.1.0"
+      },
+      "snapshot_read_only_verified": true
+    }
+  },
+  "probe": {
+    "command": [
+      "/home/wangxiaojian3/openxref/bin/symbol_substring_probe-111-final",
+      "--index",
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final/index",
+      "--snapshot",
+      "gen-1797986469203",
+      "--queries",
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-queries.json",
+      "--limit",
+      "20",
+      "--out",
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final/probe.json"
+    ],
+    "wall_s": 0.1689,
+    "output_sha256": "28ea56e945c0f8ab663c571785584aca5df52b8c593e016ee9ce6d75bf99b763",
+    "tool": {
+      "commit": "1900462043f5174bc66df99b4eeabf70ac87a557",
+      "dirty": "false",
+      "index_format": 22,
+      "version": "0.1.0"
+    }
+  },
+  "oracle": {
+    "source": "independent offline read-only SELECT id,name,scheme,kind,lang,container FROM symbols",
+    "ordering": "UTF-8 name bytes ascending, then symbol_id ascending (Python bytes sort)",
+    "matching": "literal UTF-8 byte substring (Python bytes find) on the original name; no normalization/folding",
+    "symbols_rows": 399018,
+    "k": 20,
+    "scan_budget_under_test": 4096,
+    "tag_audit": "every declared query tag is checked against independent oracle facts; unknown or unsupported tags fail the run",
+    "not_wired_to_service": true
+  },
+  "metric_definitions": {
+    "first_match_ordinal": "1-based ordinal of the first oracle match in the full UTF-8 name bytes + symbol_id sorted symbol list; null when total_matches is 0.",
+    "matches_within_scan_budget": "Number of oracle matches whose ordinal is <= 4096 (the fixed #108 scan budget); used to distinguish K+1 saturation inside the budget from matches outside it.",
+    "oracle_top_k": "First K=20 oracle matches in exact UTF-8 bytes name + symbol_id order.",
+    "actual_top_k": "Exact #108 entries (identity fields and order) returned by Searcher::symbol_name_substring_top_k(..., Some(20)).",
+    "missed_oracle_top_k_count": "Number of oracle Top-K identities absent from actual_top_k; includes the empty result of budget_exhausted when oracle matches exist outside the 4096-row budget. Never treats budget_exhausted as no-match.",
+    "missed_oracle_total_matches": "max(0, oracle_total_matches - len(actual_top_k)) for the fixed query (matches not returned anywhere in the K-limited page).",
+    "partial_empty_results": "Queries whose actual outcome is budget_exhausted and actual_top_k is empty.",
+    "partial_empty_real_match_fraction": "partial_empty_with_oracle_matches / partial_empty_results; null when partial_empty_results is 0.",
+    "scanned_rows": "#108 work.scanned_rows actually read from the single bounded ordered cursor (max 4096).",
+    "sqlite_vm_steps": "#108 work.sqlite_vm_steps measured SQLite VmStep count for the one cursor statement.",
+    "timing": "elapsed_ms from the probe's library call and wall times are observations only; no SLO or pass/fail threshold uses timing."
+  },
+  "summary": {
+    "query_count": 36,
+    "k": 20,
+    "outcome_counts": {
+      "budget_exhausted": 32,
+      "truncated": 4
+    },
+    "complete_empty_results": 0,
+    "complete_empty_no_match": 0,
+    "complete_empty_with_oracle_matches": 0,
+    "truncated_count": 4,
+    "budget_exhausted_count": 32,
+    "budget_exhausted_with_entries": 11,
+    "budget_exhausted_empty": 21,
+    "partial_empty_results": 21,
+    "partial_empty_with_oracle_matches": 17,
+    "partial_empty_real_match_fraction": 0.8095238095238095,
+    "partial_empty_real_match_query_ids": [
+      "high_buf",
+      "lex_boundary_outside_4097",
+      "lex_mid_25pct",
+      "anchor_key_len",
+      "lex_mid_50pct",
+      "lex_mid_55pct",
+      "lex_late_75pct",
+      "lex_late_95pct",
+      "lex_late_98pct",
+      "lex_late_9999pct",
+      "mid_KOBJECT_RDESC",
+      "mid_JECT_R",
+      "mid_ordCra",
+      "mid_lock",
+      "medium_syscall",
+      "medium_dispatch",
+      "medium_wql"
+    ],
+    "queries_with_missed_oracle_top_k": 22,
+    "missed_oracle_top_k_total": 204,
+    "missed_oracle_total_matches_total": 73657,
+    "oracle_total_matches_sum": 73801,
+    "actual_top_k_entries_total": 144,
+    "scanned_rows": {
+      "min": 104,
+      "max": 4096,
+      "mean": 3666.3611,
+      "sum": 131989
+    },
+    "sqlite_vm_steps": {
+      "min": 1046,
+      "max": 40966,
+      "mean": 36669.6111,
+      "sum": 1320106
+    },
+    "probe_elapsed_ms": {
+      "min": 0.1196,
+      "max": 7.4179,
+      "mean": 3.1726,
+      "sum": 114.21420000000003
+    },
+    "all_validation_consistent": true,
+    "by_tag": {
+      "no_hit": {
+        "query_count": 4,
+        "outcome_counts": {
+          "budget_exhausted": 4
+        },
+        "queries_with_missed_oracle_top_k": [],
+        "partial_empty_queries": [
+          "no_hit_ascii_1",
+          "no_hit_ascii_2",
+          "no_hit_ascii_3",
+          "no_hit_unicode_1"
+        ]
+      },
+      "high_frequency": {
+        "query_count": 10,
+        "outcome_counts": {
+          "budget_exhausted": 6,
+          "truncated": 4
+        },
+        "queries_with_missed_oracle_top_k": [
+          "high_thread",
+          "high_read",
+          "high_err",
+          "high_underscore_t",
+          "high_buf",
+          "mid_lock"
+        ],
+        "partial_empty_queries": [
+          "high_buf",
+          "mid_lock"
+        ]
+      },
+      "lex_early": {
+        "query_count": 25,
+        "outcome_counts": {
+          "budget_exhausted": 21,
+          "truncated": 4
+        },
+        "queries_with_missed_oracle_top_k": [
+          "high_thread",
+          "high_read",
+          "high_err",
+          "high_underscore_t",
+          "high_buf",
+          "lex_boundary_outside_4097",
+          "lex_mid_25pct",
+          "anchor_key_len",
+          "mid_KOBJECT_RDESC",
+          "mid_JECT_R",
+          "mid_lock",
+          "end_EPROCLIM",
+          "medium_syscall",
+          "medium_dispatch",
+          "medium_wql"
+        ],
+        "partial_empty_queries": [
+          "high_buf",
+          "lex_boundary_outside_4097",
+          "lex_mid_25pct",
+          "anchor_key_len",
+          "mid_KOBJECT_RDESC",
+          "mid_JECT_R",
+          "mid_lock",
+          "medium_syscall",
+          "medium_dispatch",
+          "medium_wql"
+        ]
+      },
+      "middle_match": {
+        "query_count": 14,
+        "outcome_counts": {
+          "budget_exhausted": 14
+        },
+        "queries_with_missed_oracle_top_k": [
+          "high_thread",
+          "high_read",
+          "high_err",
+          "high_underscore_t",
+          "high_buf",
+          "anchor_key_len",
+          "mid_KOBJECT_RDESC",
+          "mid_JECT_R",
+          "mid_ordCra",
+          "mid_lock",
+          "medium_syscall",
+          "medium_dispatch",
+          "medium_wql"
+        ],
+        "partial_empty_queries": [
+          "high_buf",
+          "anchor_key_len",
+          "mid_KOBJECT_RDESC",
+          "mid_JECT_R",
+          "mid_ordCra",
+          "mid_lock",
+          "medium_syscall",
+          "medium_dispatch",
+          "medium_wql"
+        ]
+      },
+      "end_match": {
+        "query_count": 11,
+        "outcome_counts": {
+          "budget_exhausted": 11
+        },
+        "queries_with_missed_oracle_top_k": [
+          "high_thread",
+          "high_read",
+          "high_err",
+          "high_underscore_t",
+          "high_buf",
+          "anchor_key_len",
+          "mid_lock",
+          "end_EPROCLIM",
+          "medium_syscall",
+          "medium_dispatch",
+          "medium_wql"
+        ],
+        "partial_empty_queries": [
+          "high_buf",
+          "anchor_key_len",
+          "mid_lock",
+          "medium_syscall",
+          "medium_dispatch",
+          "medium_wql"
+        ]
+      },
+      "within_budget": {
+        "query_count": 15,
+        "outcome_counts": {
+          "budget_exhausted": 11,
+          "truncated": 4
+        },
+        "queries_with_missed_oracle_top_k": [
+          "high_thread",
+          "high_read",
+          "high_err",
+          "high_underscore_t",
+          "end_EPROCLIM"
+        ],
+        "partial_empty_queries": []
+      },
+      "outside_budget": {
+        "query_count": 17,
+        "outcome_counts": {
+          "budget_exhausted": 17
+        },
+        "queries_with_missed_oracle_top_k": [
+          "high_buf",
+          "lex_boundary_outside_4097",
+          "lex_mid_25pct",
+          "anchor_key_len",
+          "lex_mid_50pct",
+          "lex_mid_55pct",
+          "lex_late_75pct",
+          "lex_late_95pct",
+          "lex_late_98pct",
+          "lex_late_9999pct",
+          "mid_KOBJECT_RDESC",
+          "mid_JECT_R",
+          "mid_ordCra",
+          "mid_lock",
+          "medium_syscall",
+          "medium_dispatch",
+          "medium_wql"
+        ],
+        "partial_empty_queries": [
+          "high_buf",
+          "lex_boundary_outside_4097",
+          "lex_mid_25pct",
+          "anchor_key_len",
+          "lex_mid_50pct",
+          "lex_mid_55pct",
+          "lex_late_75pct",
+          "lex_late_95pct",
+          "lex_late_98pct",
+          "lex_late_9999pct",
+          "mid_KOBJECT_RDESC",
+          "mid_JECT_R",
+          "mid_ordCra",
+          "mid_lock",
+          "medium_syscall",
+          "medium_dispatch",
+          "medium_wql"
+        ]
+      },
+      "sparse": {
+        "query_count": 17,
+        "outcome_counts": {
+          "budget_exhausted": 17
+        },
+        "queries_with_missed_oracle_top_k": [
+          "lex_boundary_outside_4097",
+          "lex_mid_25pct",
+          "lex_mid_50pct",
+          "lex_mid_55pct",
+          "lex_late_75pct",
+          "lex_late_95pct",
+          "lex_late_98pct",
+          "lex_late_9999pct",
+          "mid_KOBJECT_RDESC",
+          "mid_JECT_R",
+          "mid_ordCra",
+          "end_EPROCLIM"
+        ],
+        "partial_empty_queries": [
+          "lex_boundary_outside_4097",
+          "lex_mid_25pct",
+          "lex_mid_50pct",
+          "lex_mid_55pct",
+          "lex_late_75pct",
+          "lex_late_95pct",
+          "lex_late_98pct",
+          "lex_late_9999pct",
+          "mid_KOBJECT_RDESC",
+          "mid_JECT_R",
+          "mid_ordCra"
+        ]
+      },
+      "whole_name": {
+        "query_count": 12,
+        "outcome_counts": {
+          "budget_exhausted": 12
+        },
+        "queries_with_missed_oracle_top_k": [
+          "lex_boundary_outside_4097",
+          "lex_mid_25pct",
+          "lex_mid_50pct",
+          "lex_mid_55pct",
+          "lex_late_75pct",
+          "lex_late_95pct",
+          "lex_late_98pct",
+          "lex_late_9999pct"
+        ],
+        "partial_empty_queries": [
+          "lex_boundary_outside_4097",
+          "lex_mid_25pct",
+          "lex_mid_50pct",
+          "lex_mid_55pct",
+          "lex_late_75pct",
+          "lex_late_95pct",
+          "lex_late_98pct",
+          "lex_late_9999pct"
+        ]
+      },
+      "budget_boundary": {
+        "query_count": 2,
+        "outcome_counts": {
+          "budget_exhausted": 2
+        },
+        "queries_with_missed_oracle_top_k": [
+          "lex_boundary_outside_4097"
+        ],
+        "partial_empty_queries": [
+          "lex_boundary_outside_4097"
+        ]
+      },
+      "medium_frequency": {
+        "query_count": 5,
+        "outcome_counts": {
+          "budget_exhausted": 5
+        },
+        "queries_with_missed_oracle_top_k": [
+          "anchor_key_len",
+          "medium_syscall",
+          "medium_dispatch",
+          "medium_wql"
+        ],
+        "partial_empty_queries": [
+          "anchor_key_len",
+          "medium_syscall",
+          "medium_dispatch",
+          "medium_wql"
+        ]
+      },
+      "lex_mid": {
+        "query_count": 2,
+        "outcome_counts": {
+          "budget_exhausted": 2
+        },
+        "queries_with_missed_oracle_top_k": [
+          "lex_mid_50pct",
+          "lex_mid_55pct"
+        ],
+        "partial_empty_queries": [
+          "lex_mid_50pct",
+          "lex_mid_55pct"
+        ]
+      },
+      "lex_late": {
+        "query_count": 5,
+        "outcome_counts": {
+          "budget_exhausted": 5
+        },
+        "queries_with_missed_oracle_top_k": [
+          "lex_late_75pct",
+          "lex_late_95pct",
+          "lex_late_98pct",
+          "lex_late_9999pct",
+          "mid_ordCra"
+        ],
+        "partial_empty_queries": [
+          "lex_late_75pct",
+          "lex_late_95pct",
+          "lex_late_98pct",
+          "lex_late_9999pct",
+          "mid_ordCra"
+        ]
+      },
+      "k_saturated_within_budget": {
+        "query_count": 4,
+        "outcome_counts": {
+          "truncated": 4
+        },
+        "queries_with_missed_oracle_top_k": [],
+        "partial_empty_queries": []
+      },
+      "budget_partial_full_k": {
+        "query_count": 1,
+        "outcome_counts": {
+          "budget_exhausted": 1
+        },
+        "queries_with_missed_oracle_top_k": [],
+        "partial_empty_queries": []
+      }
+    }
+  },
+  "queries": [
+    {
+      "id": "no_hit_ascii_1",
+      "query": "zzz_no_such_symbol_9f3a1c",
+      "tags": [
+        "no_hit"
+      ],
+      "source": "fixed no-hit token",
+      "oracle": {
+        "total_matches": 0,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": null,
+        "top_k": [],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 7.4179
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 0,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "no_hit_ascii_2",
+      "query": "qzxv_never_identifier_111",
+      "tags": [
+        "no_hit"
+      ],
+      "source": "fixed no-hit token",
+      "oracle": {
+        "total_matches": 0,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": null,
+        "top_k": [],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 4.7078
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 0,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "no_hit_ascii_3",
+      "query": "__OPENXREF_NO_HIT_7B2D__",
+      "tags": [
+        "no_hit"
+      ],
+      "source": "fixed no-hit token",
+      "oracle": {
+        "total_matches": 0,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": null,
+        "top_k": [],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.4774
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 0,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "no_hit_unicode_1",
+      "query": "不存在的符号查询_111",
+      "tags": [
+        "no_hit"
+      ],
+      "source": "fixed Unicode no-hit token",
+      "oracle": {
+        "total_matches": 0,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": null,
+        "top_k": [],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.2575
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 0,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "high_thread",
+      "query": "thread",
+      "tags": [
+        "high_frequency",
+        "lex_early",
+        "middle_match",
+        "end_match",
+        "within_budget"
+      ],
+      "source": "fixed high-frequency identifier fragment",
+      "oracle": {
+        "total_matches": 6150,
+        "matches_within_scan_budget": 6,
+        "first_match_ordinal": 361,
+        "top_k": [
+          {
+            "symbol_id": 19406,
+            "name": "AIO_WQ_aio_thread_create",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19411,
+            "name": "AIO_WQ_aio_thread_create_failed",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19409,
+            "name": "AIO_WQ_aio_thread_park",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19407,
+            "name": "AIO_WQ_aio_thread_terminate",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19412,
+            "name": "AIO_WQ_aio_thread_wakeup",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19403,
+            "name": "AIO_worker_thread",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 401370,
+            "name": "Showstackafterthread",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 126136,
+            "name": "TRACE_bsdthread_set_qos_self",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126111,
+            "name": "TRACE_wq_pthread_exit",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126113,
+            "name": "TRACE_wq_runthread",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126124,
+            "name": "TRACE_wq_select_threadreq",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126115,
+            "name": "TRACE_wq_thread_block",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126123,
+            "name": "TRACE_wq_thread_create",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126121,
+            "name": "TRACE_wq_thread_create_failed",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126132,
+            "name": "TRACE_wq_thread_logical_run",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126135,
+            "name": "TRACE_wq_thread_request_fulfill",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126133,
+            "name": "TRACE_wq_thread_request_initiate",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126134,
+            "name": "TRACE_wq_thread_request_modify",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126122,
+            "name": "TRACE_wq_thread_terminate",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126128,
+            "name": "TRACE_wq_wqops_reqthreads",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 1466,
+          "prefix": 1739,
+          "suffix": 881,
+          "middle": 2064
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_create",
+            "scheme": "l1",
+            "symbol_id": 19406
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_create_failed",
+            "scheme": "l1",
+            "symbol_id": 19411
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_park",
+            "scheme": "l1",
+            "symbol_id": 19409
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_terminate",
+            "scheme": "l1",
+            "symbol_id": 19407
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_wakeup",
+            "scheme": "l1",
+            "symbol_id": 19412
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_worker_thread",
+            "scheme": "l1",
+            "symbol_id": 19403
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 6,
+          "matches_seen": 6,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.396
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 14,
+        "missed_oracle_top_k_symbol_ids": [
+          401370,
+          126136,
+          126111,
+          126113,
+          126124,
+          126115,
+          126123,
+          126121,
+          126132,
+          126135,
+          126133,
+          126134,
+          126122,
+          126128
+        ],
+        "missed_oracle_total_matches": 6144,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "high_read",
+      "query": "read",
+      "tags": [
+        "high_frequency",
+        "lex_early",
+        "middle_match",
+        "end_match",
+        "within_budget"
+      ],
+      "source": "fixed high-frequency identifier fragment",
+      "oracle": {
+        "total_matches": 7547,
+        "matches_within_scan_budget": 8,
+        "first_match_ordinal": 361,
+        "top_k": [
+          {
+            "symbol_id": 19406,
+            "name": "AIO_WQ_aio_thread_create",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19411,
+            "name": "AIO_WQ_aio_thread_create_failed",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19409,
+            "name": "AIO_WQ_aio_thread_park",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19407,
+            "name": "AIO_WQ_aio_thread_terminate",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19412,
+            "name": "AIO_WQ_aio_thread_wakeup",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19385,
+            "name": "AIO_read",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19403,
+            "name": "AIO_worker_thread",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 395940,
+            "name": "AddKextByThread",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 401101,
+            "name": "CallChainThreadInfo",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 240385,
+            "name": "DebuggerPatchupThreadState",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 400962,
+            "name": "DumpCrashedThreadsQueue",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 400957,
+            "name": "DumpThreadTerminateQueue",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 401254,
+            "name": "FormatThreadLedgerSummary",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 400781,
+            "name": "GetBSDThread",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 404145,
+            "name": "GetLLDBThreadForKernelThread",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 400777,
+            "name": "GetMachThread",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 404156,
+            "name": "GetThreadBackTrace",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 400879,
+            "name": "GetThreadGroupSummary",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 401249,
+            "name": "GetThreadLedgers",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 400795,
+            "name": "GetThreadName",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 9,
+          "prefix": 296,
+          "suffix": 2666,
+          "middle": 4576
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_create",
+            "scheme": "l1",
+            "symbol_id": 19406
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_create_failed",
+            "scheme": "l1",
+            "symbol_id": 19411
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_park",
+            "scheme": "l1",
+            "symbol_id": 19409
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_terminate",
+            "scheme": "l1",
+            "symbol_id": 19407
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_wakeup",
+            "scheme": "l1",
+            "symbol_id": 19412
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_read",
+            "scheme": "l1",
+            "symbol_id": 19385
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_worker_thread",
+            "scheme": "l1",
+            "symbol_id": 19403
+          },
+          {
+            "container": null,
+            "kind": "function",
+            "lang": "python",
+            "name": "AddKextByThread",
+            "scheme": "l1",
+            "symbol_id": 395940
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 8,
+          "matches_seen": 8,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3619
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 12,
+        "missed_oracle_top_k_symbol_ids": [
+          401101,
+          240385,
+          400962,
+          400957,
+          401254,
+          400781,
+          404145,
+          400777,
+          404156,
+          400879,
+          401249,
+          400795
+        ],
+        "missed_oracle_total_matches": 7539,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "high_err",
+      "query": "err",
+      "tags": [
+        "high_frequency",
+        "lex_early",
+        "middle_match",
+        "end_match",
+        "within_budget"
+      ],
+      "source": "fixed high-frequency identifier fragment",
+      "oracle": {
+        "total_matches": 7082,
+        "matches_within_scan_budget": 4,
+        "first_match_ordinal": 379,
+        "top_k": [
+          {
+            "symbol_id": 19388,
+            "name": "AIO_error",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19390,
+            "name": "AIO_error_activeq",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19389,
+            "name": "AIO_error_val",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19391,
+            "name": "AIO_error_workq",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 207985,
+            "name": "DeviceOverrideEnabled",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c++",
+            "container": "IOServicePM"
+          },
+          {
+            "symbol_id": 382693,
+            "name": "F_GETPATH_errno",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 187897,
+            "name": "GenericInterruptController",
+            "scheme": "l1",
+            "kind": "class",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 210926,
+            "name": "GetInterruptType_Impl",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": "IOInterruptDispatchSource"
+          },
+          {
+            "symbol_id": 210962,
+            "name": "GetLastInterrupt_Impl",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": "IOInterruptDispatchSource"
+          },
+          {
+            "symbol_id": 393842,
+            "name": "GetRegistryEntryInterruptProperties",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 260821,
+            "name": "HPETInterrupt",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 188434,
+            "name": "IOCPUInterruptController",
+            "scheme": "l1",
+            "kind": "class",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 197519,
+            "name": "IODTFindInterruptParent",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 197552,
+            "name": "IODTGetInterruptOptions",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 197526,
+            "name": "IODTInterruptControllerName",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 197579,
+            "name": "IODTMapInterrupts",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 197441,
+            "name": "IODTMapInterruptsSharing",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 197537,
+            "name": "IODTMapOneInterrupt",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 188155,
+            "name": "IOExclaveInterruptUpcallArgs",
+            "scheme": "l1",
+            "kind": "struct",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 187979,
+            "name": "IOExclaveInterruptUpcallHandler",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 1080,
+          "prefix": 3642,
+          "suffix": 217,
+          "middle": 2143
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_error",
+            "scheme": "l1",
+            "symbol_id": 19388
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_error_activeq",
+            "scheme": "l1",
+            "symbol_id": 19390
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_error_val",
+            "scheme": "l1",
+            "symbol_id": 19389
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_error_workq",
+            "scheme": "l1",
+            "symbol_id": 19391
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 4,
+          "matches_seen": 4,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.4027
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 16,
+        "missed_oracle_top_k_symbol_ids": [
+          207985,
+          382693,
+          187897,
+          210926,
+          210962,
+          393842,
+          260821,
+          188434,
+          197519,
+          197552,
+          197526,
+          197579,
+          197441,
+          197537,
+          188155,
+          187979
+        ],
+        "missed_oracle_total_matches": 7078,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "high_underscore_t",
+      "query": "_t",
+      "tags": [
+        "high_frequency",
+        "lex_early",
+        "middle_match",
+        "end_match",
+        "within_budget"
+      ],
+      "source": "fixed high-frequency identifier fragment",
+      "oracle": {
+        "total_matches": 24593,
+        "matches_within_scan_budget": 9,
+        "first_match_ordinal": 361,
+        "top_k": [
+          {
+            "symbol_id": 19406,
+            "name": "AIO_WQ_aio_thread_create",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19411,
+            "name": "AIO_WQ_aio_thread_create_failed",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19409,
+            "name": "AIO_WQ_aio_thread_park",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19407,
+            "name": "AIO_WQ_aio_thread_terminate",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19412,
+            "name": "AIO_WQ_aio_thread_wakeup",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19403,
+            "name": "AIO_worker_thread",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 224105,
+            "name": "AbsoluteTime_to_scalar",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 224299,
+            "name": "AppleTEXTHash_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 50898,
+            "name": "BC_throttle",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "throttle_info_set_initial_window"
+          },
+          {
+            "symbol_id": 2120,
+            "name": "CEAccelerationElement_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2113,
+            "name": "CEError_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2085,
+            "name": "CEPrepareOptions_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2014,
+            "name": "CEQueryContext_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2075,
+            "name": "CEQueryOperation_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2082,
+            "name": "CEQuery_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2012,
+            "name": "CERuntime_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2211,
+            "name": "CESerializedElement_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2309,
+            "name": "CT_size_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2306,
+            "name": "CT_uint32_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2308,
+            "name": "CT_uint64_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 2,
+          "prefix": 126,
+          "suffix": 5115,
+          "middle": 19350
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_create",
+            "scheme": "l1",
+            "symbol_id": 19406
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_create_failed",
+            "scheme": "l1",
+            "symbol_id": 19411
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_park",
+            "scheme": "l1",
+            "symbol_id": 19409
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_terminate",
+            "scheme": "l1",
+            "symbol_id": 19407
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_WQ_aio_thread_wakeup",
+            "scheme": "l1",
+            "symbol_id": 19412
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_worker_thread",
+            "scheme": "l1",
+            "symbol_id": 19403
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AbsoluteTime_to_scalar",
+            "scheme": "l1",
+            "symbol_id": 224105
+          },
+          {
+            "container": null,
+            "kind": "type_alias",
+            "lang": "c",
+            "name": "AppleTEXTHash_t",
+            "scheme": "l1",
+            "symbol_id": 224299
+          },
+          {
+            "container": "throttle_info_set_initial_window",
+            "kind": "variable",
+            "lang": "c",
+            "name": "BC_throttle",
+            "scheme": "l1",
+            "symbol_id": 50898
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 9,
+          "matches_seen": 9,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3547
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 11,
+        "missed_oracle_top_k_symbol_ids": [
+          2120,
+          2113,
+          2085,
+          2014,
+          2075,
+          2082,
+          2012,
+          2211,
+          2309,
+          2306,
+          2308
+        ],
+        "missed_oracle_total_matches": 24584,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "high_buf",
+      "query": "buf",
+      "tags": [
+        "high_frequency",
+        "lex_early",
+        "middle_match",
+        "end_match",
+        "outside_budget"
+      ],
+      "source": "fixed high-frequency identifier fragment whose first oracle match is at row 7900",
+      "oracle": {
+        "total_matches": 6074,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 7900,
+        "top_k": [
+          {
+            "symbol_id": 399742,
+            "name": "CalcMbufInList",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 399753,
+            "name": "CalcMbufInSB",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397373,
+            "name": "DecodeMbufData",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397366,
+            "name": "DumpMbufData",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397514,
+            "name": "GetMbufBuf2Mca",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397548,
+            "name": "GetMbufFlags",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397542,
+            "name": "GetMbufFlagsAsString",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397574,
+            "name": "GetMbufMcaCtype",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397500,
+            "name": "GetMbufMcaPtr",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397566,
+            "name": "GetMbufPktCrumbs",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397560,
+            "name": "GetMbufPktCrumbsAsString",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397508,
+            "name": "GetMbufSlab",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397636,
+            "name": "GetMbufTraceLeak",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397553,
+            "name": "GetMbufType",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397518,
+            "name": "GetMbufWalkAllSlabs",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 397588,
+            "name": "GetMbufWalkZone",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "python",
+            "container": null
+          },
+          {
+            "symbol_id": 208547,
+            "name": "IORecordProgressBackbuffer",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 255164,
+            "name": "IORecordProgressBackbuffer",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 159975,
+            "name": "MH_databuf",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "mbuf"
+          },
+          {
+            "symbol_id": 159976,
+            "name": "M_databuf",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "mbuf"
+          }
+        ],
+        "position_classes": {
+          "whole": 788,
+          "prefix": 1588,
+          "suffix": 1519,
+          "middle": 2179
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3254
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 20,
+        "missed_oracle_top_k_symbol_ids": [
+          399742,
+          399753,
+          397373,
+          397366,
+          397514,
+          397548,
+          397542,
+          397574,
+          397500,
+          397566,
+          397560,
+          397508,
+          397636,
+          397553,
+          397518,
+          397588,
+          208547,
+          255164,
+          159975,
+          159976
+        ],
+        "missed_oracle_total_matches": 6074,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_early_0005pct",
+      "query": "ACTLR_EL1_USAT_MASK",
+      "tags": [
+        "sparse",
+        "lex_early",
+        "whole_name",
+        "within_budget"
+      ],
+      "source": "full symbol name at 0.05% sorted-row anchor 200",
+      "oracle": {
+        "total_matches": 1,
+        "matches_within_scan_budget": 1,
+        "first_match_ordinal": 200,
+        "top_k": [
+          {
+            "symbol_id": 249460,
+            "name": "ACTLR_EL1_USAT_MASK",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 1,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACTLR_EL1_USAT_MASK",
+            "scheme": "l1",
+            "symbol_id": 249460
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 1,
+          "matches_seen": 1,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.2511
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 0,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_early_01pct",
+      "query": "AIO_write",
+      "tags": [
+        "sparse",
+        "lex_early",
+        "whole_name",
+        "within_budget"
+      ],
+      "source": "full symbol name at 0.1% sorted-row anchor 400",
+      "oracle": {
+        "total_matches": 1,
+        "matches_within_scan_budget": 1,
+        "first_match_ordinal": 400,
+        "top_k": [
+          {
+            "symbol_id": 19386,
+            "name": "AIO_write",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 1,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_write",
+            "scheme": "l1",
+            "symbol_id": 19386
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 1,
+          "matches_seen": 1,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3847
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 0,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_early_1pct",
+      "query": "BSM_ERRNO_EPROCLIM",
+      "tags": [
+        "sparse",
+        "lex_early",
+        "whole_name",
+        "within_budget"
+      ],
+      "source": "full symbol name at 1% sorted-row anchor 3991",
+      "oracle": {
+        "total_matches": 1,
+        "matches_within_scan_budget": 1,
+        "first_match_ordinal": 3991,
+        "top_k": [
+          {
+            "symbol_id": 8585,
+            "name": "BSM_ERRNO_EPROCLIM",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 1,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPROCLIM",
+            "scheme": "l1",
+            "symbol_id": 8585
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 1,
+          "matches_seen": 1,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3135
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 0,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_boundary_inside_4096",
+      "query": "BSM_F_SETLK_REMOTE",
+      "tags": [
+        "sparse",
+        "lex_early",
+        "whole_name",
+        "within_budget",
+        "budget_boundary"
+      ],
+      "source": "full symbol name at sorted-row anchor 4096 (last row inside scan budget)",
+      "oracle": {
+        "total_matches": 1,
+        "matches_within_scan_budget": 1,
+        "first_match_ordinal": 4096,
+        "top_k": [
+          {
+            "symbol_id": 8658,
+            "name": "BSM_F_SETLK_REMOTE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 1,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_F_SETLK_REMOTE",
+            "scheme": "l1",
+            "symbol_id": 8658
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 1,
+          "matches_seen": 1,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3074
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 0,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_boundary_outside_4097",
+      "query": "BSM_F_SETOWN",
+      "tags": [
+        "sparse",
+        "lex_early",
+        "whole_name",
+        "outside_budget",
+        "budget_boundary"
+      ],
+      "source": "full symbol name at sorted-row anchor 4097 (first row outside scan budget)",
+      "oracle": {
+        "total_matches": 1,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 4097,
+        "top_k": [
+          {
+            "symbol_id": 8640,
+            "name": "BSM_F_SETOWN",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 1,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.355
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 1,
+        "missed_oracle_top_k_symbol_ids": [
+          8640
+        ],
+        "missed_oracle_total_matches": 1,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_mid_25pct",
+      "query": "coal_list",
+      "tags": [
+        "sparse",
+        "lex_early",
+        "whole_name",
+        "outside_budget"
+      ],
+      "source": "full symbol name at 25% sorted-row anchor ~99755 (first oracle match row 99753)",
+      "oracle": {
+        "total_matches": 4,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 99753,
+        "top_k": [
+          {
+            "symbol_id": 150708,
+            "name": "coal_list",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 150729,
+            "name": "coal_list",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "coalitions_get_list"
+          },
+          {
+            "symbol_id": 278251,
+            "name": "coal_list",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 278730,
+            "name": "coal_list",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "coalitions_get_list"
+          }
+        ],
+        "position_classes": {
+          "whole": 4,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.6726
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 4,
+        "missed_oracle_top_k_symbol_ids": [
+          150708,
+          150729,
+          278251,
+          278730
+        ],
+        "missed_oracle_total_matches": 4,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "anchor_key_len",
+      "query": "key_len",
+      "tags": [
+        "medium_frequency",
+        "lex_early",
+        "middle_match",
+        "end_match",
+        "outside_budget"
+      ],
+      "source": "full symbol name at 50% sorted-row anchor 199510; short substring first matches earlier at row 71094",
+      "oracle": {
+        "total_matches": 71,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 71094,
+        "top_k": [
+          {
+            "symbol_id": 227342,
+            "name": "anchor_public_key_length",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 130481,
+            "name": "cha_key_len",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "channel_attr"
+          },
+          {
+            "symbol_id": 235758,
+            "name": "cha_key_len",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "os_channel_info2attr"
+          },
+          {
+            "symbol_id": 130407,
+            "name": "ci_key_len",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "ch_init"
+          },
+          {
+            "symbol_id": 151429,
+            "name": "cpx_key_len",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "fcpx"
+          },
+          {
+            "symbol_id": 151484,
+            "name": "cpx_key_len",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 178943,
+            "name": "cpx_key_len",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "cpx"
+          },
+          {
+            "symbol_id": 178996,
+            "name": "cpx_key_len",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 151428,
+            "name": "cpx_max_key_len",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "fcpx"
+          },
+          {
+            "symbol_id": 178942,
+            "name": "cpx_max_key_len",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "cpx"
+          },
+          {
+            "symbol_id": 178994,
+            "name": "cpx_max_key_len",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 151485,
+            "name": "cpx_set_key_len",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 178998,
+            "name": "cpx_set_key_len",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 282155,
+            "name": "i_key_len",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 151439,
+            "name": "iv_key_len",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 4428,
+            "name": "key_len",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 4510,
+            "name": "key_len",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 4800,
+            "name": "key_len",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "ccmode_cbc"
+          },
+          {
+            "symbol_id": 4814,
+            "name": "key_len",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "ccmode_cfb"
+          },
+          {
+            "symbol_id": 4828,
+            "name": "key_len",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "ccmode_cfb8"
+          }
+        ],
+        "position_classes": {
+          "whole": 47,
+          "prefix": 2,
+          "suffix": 20,
+          "middle": 2
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.5354
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 20,
+        "missed_oracle_top_k_symbol_ids": [
+          227342,
+          130481,
+          235758,
+          130407,
+          151429,
+          151484,
+          178943,
+          178996,
+          151428,
+          178942,
+          178994,
+          151485,
+          178998,
+          282155,
+          151439,
+          4428,
+          4510,
+          4800,
+          4814,
+          4828
+        ],
+        "missed_oracle_total_matches": 71,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_mid_50pct",
+      "query": "key_larval_lifetime",
+      "tags": [
+        "sparse",
+        "lex_mid",
+        "whole_name",
+        "outside_budget"
+      ],
+      "source": "full symbol name at 50% sorted-row anchor 199492",
+      "oracle": {
+        "total_matches": 1,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 199492,
+        "top_k": [
+          {
+            "symbol_id": 119252,
+            "name": "key_larval_lifetime",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 1,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.4123
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 1,
+        "missed_oracle_top_k_symbol_ids": [
+          119252
+        ],
+        "missed_oracle_total_matches": 1,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_mid_55pct",
+      "query": "mach_syscall_name_table",
+      "tags": [
+        "sparse",
+        "lex_mid",
+        "whole_name",
+        "outside_budget"
+      ],
+      "source": "full symbol name at 55% sorted-row anchor ~219458",
+      "oracle": {
+        "total_matches": 4,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 219458,
+        "top_k": [
+          {
+            "symbol_id": 14387,
+            "name": "mach_syscall_name_table",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 258712,
+            "name": "mach_syscall_name_table",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 301554,
+            "name": "mach_syscall_name_table",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 301572,
+            "name": "mach_syscall_name_table",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 4,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3867
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 4,
+        "missed_oracle_top_k_symbol_ids": [
+          14387,
+          258712,
+          301554,
+          301572
+        ],
+        "missed_oracle_total_matches": 4,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_late_75pct",
+      "query": "recordCrash",
+      "tags": [
+        "sparse",
+        "lex_late",
+        "whole_name",
+        "outside_budget"
+      ],
+      "source": "full symbol name at 75% sorted-row anchor 299264",
+      "oracle": {
+        "total_matches": 1,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 299264,
+        "top_k": [
+          {
+            "symbol_id": 218275,
+            "name": "recordCrash",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": "OSDextStatistics"
+          }
+        ],
+        "position_classes": {
+          "whole": 1,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3863
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 1,
+        "missed_oracle_top_k_symbol_ids": [
+          218275
+        ],
+        "missed_oracle_total_matches": 1,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_late_95pct",
+      "query": "uuidsz",
+      "tags": [
+        "sparse",
+        "lex_late",
+        "whole_name",
+        "outside_budget"
+      ],
+      "source": "full symbol name at 95% sorted-row anchor 379068",
+      "oracle": {
+        "total_matches": 3,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 379068,
+        "top_k": [
+          {
+            "symbol_id": 17221,
+            "name": "uuidsz",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "getuuidfromheader_safe"
+          },
+          {
+            "symbol_id": 17254,
+            "name": "uuidsz",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "authenticate_bootkc_uuid"
+          },
+          {
+            "symbol_id": 17264,
+            "name": "uuidsz",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "authenticate_libkern_uuid"
+          }
+        ],
+        "position_classes": {
+          "whole": 3,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3442
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 3,
+        "missed_oracle_top_k_symbol_ids": [
+          17221,
+          17254,
+          17264
+        ],
+        "missed_oracle_total_matches": 3,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_late_98pct",
+      "query": "vp_zerocopy",
+      "tags": [
+        "sparse",
+        "lex_late",
+        "whole_name",
+        "outside_budget"
+      ],
+      "source": "full symbol name at 98% sorted-row anchor 391038",
+      "oracle": {
+        "total_matches": 1,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 391038,
+        "top_k": [
+          {
+            "symbol_id": 141466,
+            "name": "vp_zerocopy",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 1,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3278
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 1,
+        "missed_oracle_top_k_symbol_ids": [
+          141466
+        ],
+        "missed_oracle_total_matches": 1,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "lex_late_9999pct",
+      "query": "~safe_allocation",
+      "tags": [
+        "sparse",
+        "lex_late",
+        "whole_name",
+        "outside_budget"
+      ],
+      "source": "full symbol name at 99.99% sorted-row anchor 399017",
+      "oracle": {
+        "total_matches": 2,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 399017,
+        "top_k": [
+          {
+            "symbol_id": 187839,
+            "name": "~safe_allocation",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": "safe_allocation"
+          },
+          {
+            "symbol_id": 227114,
+            "name": "~safe_allocation",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": "safe_allocation"
+          }
+        ],
+        "position_classes": {
+          "whole": 2,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3516
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 2,
+        "missed_oracle_top_k_symbol_ids": [
+          187839,
+          227114
+        ],
+        "missed_oracle_total_matches": 2,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "mid_KOBJECT_RDESC",
+      "query": "KOBJECT_RDESC",
+      "tags": [
+        "sparse",
+        "lex_early",
+        "middle_match",
+        "outside_budget"
+      ],
+      "source": "strict interior fragment of IPC_KOBJECT_RDESC_MAX",
+      "oracle": {
+        "total_matches": 1,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 19951,
+        "top_k": [
+          {
+            "symbol_id": 270011,
+            "name": "IPC_KOBJECT_RDESC_MAX",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 1
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.2979
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 1,
+        "missed_oracle_top_k_symbol_ids": [
+          270011
+        ],
+        "missed_oracle_total_matches": 1,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "mid_RNO_EP",
+      "query": "RNO_EP",
+      "tags": [
+        "sparse",
+        "lex_early",
+        "middle_match",
+        "within_budget"
+      ],
+      "source": "strict interior slice of BSM_ERRNO_EPROCLIM (first match row 3987)",
+      "oracle": {
+        "total_matches": 12,
+        "matches_within_scan_budget": 12,
+        "first_match_ordinal": 3987,
+        "top_k": [
+          {
+            "symbol_id": 8463,
+            "name": "BSM_ERRNO_EPERM",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8563,
+            "name": "BSM_ERRNO_EPFNOSUPPORT",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8494,
+            "name": "BSM_ERRNO_EPIPE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8605,
+            "name": "BSM_ERRNO_EPOLICY",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8585,
+            "name": "BSM_ERRNO_EPROCLIM",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8590,
+            "name": "BSM_ERRNO_EPROCUNAVAIL",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8589,
+            "name": "BSM_ERRNO_EPROGMISMATCH",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8588,
+            "name": "BSM_ERRNO_EPROGUNAVAIL",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8533,
+            "name": "BSM_ERRNO_EPROTO",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8560,
+            "name": "BSM_ERRNO_EPROTONOSUPPORT",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8558,
+            "name": "BSM_ERRNO_EPROTOTYPE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 8599,
+            "name": "BSM_ERRNO_EPWROFF",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 12
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPERM",
+            "scheme": "l1",
+            "symbol_id": 8463
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPFNOSUPPORT",
+            "scheme": "l1",
+            "symbol_id": 8563
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPIPE",
+            "scheme": "l1",
+            "symbol_id": 8494
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPOLICY",
+            "scheme": "l1",
+            "symbol_id": 8605
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPROCLIM",
+            "scheme": "l1",
+            "symbol_id": 8585
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPROCUNAVAIL",
+            "scheme": "l1",
+            "symbol_id": 8590
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPROGMISMATCH",
+            "scheme": "l1",
+            "symbol_id": 8589
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPROGUNAVAIL",
+            "scheme": "l1",
+            "symbol_id": 8588
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPROTO",
+            "scheme": "l1",
+            "symbol_id": 8533
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPROTONOSUPPORT",
+            "scheme": "l1",
+            "symbol_id": 8560
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPROTOTYPE",
+            "scheme": "l1",
+            "symbol_id": 8558
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPWROFF",
+            "scheme": "l1",
+            "symbol_id": 8599
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 12,
+          "matches_seen": 12,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.5502
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 0,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "mid_JECT_R",
+      "query": "JECT_R",
+      "tags": [
+        "sparse",
+        "lex_early",
+        "middle_match",
+        "outside_budget"
+      ],
+      "source": "strict interior slice of IPC_KOBJECT_RDESC_MAX",
+      "oracle": {
+        "total_matches": 11,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 8690,
+        "top_k": [
+          {
+            "symbol_id": 157055,
+            "name": "DBG_VM_PURGEABLE_OBJECT_REMOVE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 270011,
+            "name": "IPC_KOBJECT_RDESC_MAX",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 318815,
+            "name": "MEMORY_OBJECT_RELEASE_NO_OP",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 318814,
+            "name": "MEMORY_OBJECT_RESPECT_CACHE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 318745,
+            "name": "MEMORY_OBJECT_RETURN_ALL",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 318746,
+            "name": "MEMORY_OBJECT_RETURN_ANYTHING",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 318744,
+            "name": "MEMORY_OBJECT_RETURN_DIRTY",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 318743,
+            "name": "MEMORY_OBJECT_RETURN_NONE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 229723,
+            "name": "OS_OBJECT_RETURNS_RETAINED",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 230283,
+            "name": "OS_OBJECT_RETURNS_RETAINED",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 336760,
+            "name": "VM_OBJECT_REUSE_PAGE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": "vm_object_reuse_pages"
+          }
+        ],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 11
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3866
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 11,
+        "missed_oracle_top_k_symbol_ids": [
+          157055,
+          270011,
+          318815,
+          318814,
+          318745,
+          318746,
+          318744,
+          318743,
+          229723,
+          230283,
+          336760
+        ],
+        "missed_oracle_total_matches": 11,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "mid_ordCra",
+      "query": "ordCra",
+      "tags": [
+        "sparse",
+        "lex_late",
+        "middle_match",
+        "outside_budget"
+      ],
+      "source": "strict interior slice of recordCrash",
+      "oracle": {
+        "total_matches": 1,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 299264,
+        "top_k": [
+          {
+            "symbol_id": 218275,
+            "name": "recordCrash",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c++",
+            "container": "OSDextStatistics"
+          }
+        ],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 0,
+          "suffix": 0,
+          "middle": 1
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3863
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 1,
+        "missed_oracle_top_k_symbol_ids": [
+          218275
+        ],
+        "missed_oracle_total_matches": 1,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "mid_lock",
+      "query": "_lock",
+      "tags": [
+        "high_frequency",
+        "lex_early",
+        "middle_match",
+        "end_match",
+        "outside_budget"
+      ],
+      "source": "fixed common fragment with middle and suffix matches",
+      "oracle": {
+        "total_matches": 2078,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 32036,
+        "top_k": [
+          {
+            "symbol_id": 26287,
+            "name": "OSMalloc_tag_spin_lock",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 346612,
+            "name": "PE_lockdown_iokit",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 347304,
+            "name": "PE_lockdown_iokit",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 348915,
+            "name": "PE_lockdown_iokit",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 237324,
+            "name": "UNDReply_lock",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 277222,
+            "name": "__btlib_lock",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 277266,
+            "name": "__btlib_rehash_and_lock",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 277232,
+            "name": "__btlib_remove_deferred_locked",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 277293,
+            "name": "__btlib_remove_locked",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 277374,
+            "name": "__btlog_lock",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 291982,
+            "name": "__hw_lock_unlock_unowned_panic",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 290584,
+            "name": "__lck_mtx_lock_is_sleepable_panic",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 291348,
+            "name": "__lck_rw_lock_count_dec_panic",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 131232,
+            "name": "__lock_bucket",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 131235,
+            "name": "__lock_bucket_with_backoff",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 230445,
+            "name": "__os_ref_retain_locked",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 300042,
+            "name": "__smr_worker_drain_lock",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 299852,
+            "name": "__smrw_lock",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 332601,
+            "name": "__vmlp_lock_event",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 126830,
+            "name": "_audit_rlck_lock",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 20,
+          "prefix": 2,
+          "suffix": 494,
+          "middle": 1562
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3695
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 20,
+        "missed_oracle_top_k_symbol_ids": [
+          26287,
+          346612,
+          347304,
+          348915,
+          237324,
+          277222,
+          277266,
+          277232,
+          277293,
+          277374,
+          291982,
+          290584,
+          291348,
+          131232,
+          131235,
+          230445,
+          300042,
+          299852,
+          332601,
+          126830
+        ],
+        "missed_oracle_total_matches": 2078,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "end_EPROCLIM",
+      "query": "EPROCLIM",
+      "tags": [
+        "sparse",
+        "lex_early",
+        "end_match",
+        "within_budget"
+      ],
+      "source": "suffix of BSM_ERRNO_EPROCLIM",
+      "oracle": {
+        "total_matches": 2,
+        "matches_within_scan_budget": 1,
+        "first_match_ordinal": 3991,
+        "top_k": [
+          {
+            "symbol_id": 8585,
+            "name": "BSM_ERRNO_EPROCLIM",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 153959,
+            "name": "EPROCLIM",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 1,
+          "prefix": 0,
+          "suffix": 1,
+          "middle": 0
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSM_ERRNO_EPROCLIM",
+            "scheme": "l1",
+            "symbol_id": 8585
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 1,
+          "matches_seen": 1,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3289
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 1,
+        "missed_oracle_top_k_symbol_ids": [
+          153959
+        ],
+        "missed_oracle_total_matches": 1,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "medium_syscall",
+      "query": "syscall",
+      "tags": [
+        "medium_frequency",
+        "lex_early",
+        "middle_match",
+        "end_match",
+        "outside_budget"
+      ],
+      "source": "fixed medium-frequency fragment with mixed position classes",
+      "oracle": {
+        "total_matches": 233,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 55472,
+        "top_k": [
+          {
+            "symbol_id": 234475,
+            "name": "__debug_syscall_reject_config",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 351940,
+            "name": "__mac_syscall",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 352238,
+            "name": "__mac_syscall",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 31890,
+            "name": "__posix_sem_syscall_return",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 32082,
+            "name": "__posix_sem_syscall_return",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 233040,
+            "name": "__syscall_logger",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 233511,
+            "name": "__syscall_logger",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 21963,
+            "name": "_syscall_rejection_add",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 21941,
+            "name": "_syscall_rejection_apply_mask",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 21969,
+            "name": "_sysctl_debug_syscall_rejection_masks",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 9972,
+            "name": "arm_clear_syscall_error",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 10068,
+            "name": "arm_clear_syscall_error",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 10025,
+            "name": "arm_clear_u32_syscall_error",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 10066,
+            "name": "arm_clear_u64_syscall_error",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 245036,
+            "name": "arm_get_mach_syscall_args",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 9958,
+            "name": "arm_get_syscall_args",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 10029,
+            "name": "arm_get_syscall_args",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 9968,
+            "name": "arm_get_syscall_number",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 10046,
+            "name": "arm_get_syscall_number",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 9961,
+            "name": "arm_get_u32_syscall_args",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 40,
+          "suffix": 61,
+          "middle": 132
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3603
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 20,
+        "missed_oracle_top_k_symbol_ids": [
+          234475,
+          351940,
+          352238,
+          31890,
+          32082,
+          233040,
+          233511,
+          21963,
+          21941,
+          21969,
+          9972,
+          10068,
+          10025,
+          10066,
+          245036,
+          9958,
+          10029,
+          9968,
+          10046,
+          9961
+        ],
+        "missed_oracle_total_matches": 233,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "medium_dispatch",
+      "query": "dispatch",
+      "tags": [
+        "medium_frequency",
+        "lex_early",
+        "middle_match",
+        "end_match",
+        "outside_budget"
+      ],
+      "source": "fixed medium-frequency fragment with mixed position classes",
+      "oracle": {
+        "total_matches": 181,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 44884,
+        "top_k": [
+          {
+            "symbol_id": 126119,
+            "name": "TRACE_wq_override_dispatch",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 225858,
+            "name": "_OS_ADD_METAMETHODS_dispatch",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c++",
+            "container": "OSMetaClass"
+          },
+          {
+            "symbol_id": 225861,
+            "name": "_OS_ADD_METHODS_dispatch",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c++",
+            "container": "OSMetaClass"
+          },
+          {
+            "symbol_id": 300012,
+            "name": "__smr_call_dispatch",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 165118,
+            "name": "__unused_was_proc_get_dispatchqueue_serialno_offset",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "pthread_callbacks_s"
+          },
+          {
+            "symbol_id": 165119,
+            "name": "__unused_was_proc_set_dispatchqueue_serialno_offset",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "pthread_callbacks_s"
+          },
+          {
+            "symbol_id": 242270,
+            "name": "_pmap_image4_dispatch",
+            "scheme": "l1",
+            "kind": "struct",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 304945,
+            "name": "_telemetry_sample_dispatch_serialno",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 125605,
+            "name": "bsdthread_dispatch_apply_attr",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 239226,
+            "name": "cache_dispatch_t",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 54741,
+            "name": "cfil_dispatch_attach_event",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 54691,
+            "name": "cfil_dispatch_attach_event_sign",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 54765,
+            "name": "cfil_dispatch_closed_event",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 54716,
+            "name": "cfil_dispatch_closed_event_sign",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 54802,
+            "name": "cfil_dispatch_data_event",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 54709,
+            "name": "cfil_dispatch_data_event_sign",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 54753,
+            "name": "cfil_dispatch_disconnect_event",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 55251,
+            "name": "cfil_dispatch_stats_event_locked",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 26444,
+            "name": "convert_internal_pressure_level_to_dispatch_level",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 28309,
+            "name": "convert_internal_pressure_level_to_dispatch_level",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 17,
+          "prefix": 47,
+          "suffix": 44,
+          "middle": 73
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3569
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 20,
+        "missed_oracle_top_k_symbol_ids": [
+          126119,
+          225858,
+          225861,
+          300012,
+          165118,
+          165119,
+          242270,
+          304945,
+          125605,
+          239226,
+          54741,
+          54691,
+          54765,
+          54716,
+          54802,
+          54709,
+          54753,
+          55251,
+          26444,
+          28309
+        ],
+        "missed_oracle_total_matches": 181,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "medium_wql",
+      "query": "wql",
+      "tags": [
+        "medium_frequency",
+        "lex_early",
+        "middle_match",
+        "end_match",
+        "outside_budget"
+      ],
+      "source": "fixed medium-frequency fragment with mixed position classes",
+      "oracle": {
+        "total_matches": 72,
+        "matches_within_scan_budget": 0,
+        "first_match_ordinal": 60730,
+        "top_k": [
+          {
+            "symbol_id": 309821,
+            "name": "__wql_list_foreach",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 309790,
+            "name": "__wql_padding",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "waitq_link_hdr"
+          },
+          {
+            "symbol_id": 309791,
+            "name": "__wql_padding",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "waitq_sellink"
+          },
+          {
+            "symbol_id": 172700,
+            "name": "a_wql",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "vnop_select_args"
+          },
+          {
+            "symbol_id": 175175,
+            "name": "a_wql",
+            "scheme": "l1",
+            "kind": "field",
+            "lang": "c",
+            "container": "vnop_select_args"
+          },
+          {
+            "symbol_id": 9803,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 9840,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "cnselect"
+          },
+          {
+            "symbol_id": 14634,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 14670,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "cnselect"
+          },
+          {
+            "symbol_id": 16519,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "random_select"
+          },
+          {
+            "symbol_id": 22620,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "fo_select"
+          },
+          {
+            "symbol_id": 22625,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "fo_no_select"
+          },
+          {
+            "symbol_id": 23437,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "kqueue_select"
+          },
+          {
+            "symbol_id": 39147,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "logselect"
+          },
+          {
+            "symbol_id": 39152,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "oslogselect"
+          },
+          {
+            "symbol_id": 39417,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "log_stream_si_record"
+          },
+          {
+            "symbol_id": 39487,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "oslog_streamselect"
+          },
+          {
+            "symbol_id": 40715,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 40887,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "pipe_select"
+          },
+          {
+            "symbol_id": 41143,
+            "name": "wql",
+            "scheme": "l1",
+            "kind": "variable",
+            "lang": "c",
+            "container": "soo_select"
+          }
+        ],
+        "position_classes": {
+          "whole": 44,
+          "prefix": 23,
+          "suffix": 2,
+          "middle": 3
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 0,
+          "matches_seen": 0,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.3802
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 20,
+        "missed_oracle_top_k_symbol_ids": [
+          309821,
+          309790,
+          309791,
+          172700,
+          175175,
+          9803,
+          9840,
+          14634,
+          14670,
+          16519,
+          22620,
+          22625,
+          23437,
+          39147,
+          39152,
+          39417,
+          39487,
+          40715,
+          40887,
+          41143
+        ],
+        "missed_oracle_total_matches": 72,
+        "partial_empty": true,
+        "partial_empty_with_oracle_matches": true,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "dense_early_SET",
+      "query": "SET",
+      "tags": [
+        "high_frequency",
+        "lex_early",
+        "within_budget",
+        "k_saturated_within_budget"
+      ],
+      "source": "fixed common fragment with 266 oracle matches in first 4096 rows",
+      "oracle": {
+        "total_matches": 1314,
+        "matches_within_scan_budget": 266,
+        "first_match_ordinal": 21,
+        "top_k": [
+          {
+            "symbol_id": 159530,
+            "name": "ABS_SET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 246043,
+            "name": "ACC_CPMU_S3_2_C15_C0_0_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 246044,
+            "name": "ACC_CPMU_S3_2_C15_C9_0_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 249471,
+            "name": "ACNTHV_CTL_EL2_EN_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3068,
+            "name": "ACPI_ASF0_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3069,
+            "name": "ACPI_ASF1_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3070,
+            "name": "ACPI_ASF2_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3071,
+            "name": "ACPI_ASF3_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3072,
+            "name": "ACPI_ASF4_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3073,
+            "name": "ACPI_BOOT_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3075,
+            "name": "ACPI_CPEP0_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3074,
+            "name": "ACPI_CPEP_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3076,
+            "name": "ACPI_DBGP_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3077,
+            "name": "ACPI_ECDT_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2769,
+            "name": "ACPI_FACS_FLAG_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2763,
+            "name": "ACPI_FACS_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2768,
+            "name": "ACPI_FADT_FLAG_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2764,
+            "name": "ACPI_FADT_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2744,
+            "name": "ACPI_FLAG_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2765,
+            "name": "ACPI_GAS_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 6,
+          "prefix": 41,
+          "suffix": 458,
+          "middle": 809
+        }
+      },
+      "actual": {
+        "outcome": "truncated",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ABS_SET",
+            "scheme": "l1",
+            "symbol_id": 159530
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_CPMU_S3_2_C15_C0_0_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 246043
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_CPMU_S3_2_C15_C9_0_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 246044
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACNTHV_CTL_EL2_EN_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 249471
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_ASF0_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3068
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_ASF1_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3069
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_ASF2_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3070
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_ASF3_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3071
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_ASF4_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3072
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_BOOT_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3073
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_CPEP0_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3075
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_CPEP_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3074
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_DBGP_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3076
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_ECDT_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3077
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_FACS_FLAG_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 2769
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_FACS_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 2763
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_FADT_FLAG_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 2768
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_FADT_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 2764
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_FLAG_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 2744
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_GAS_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 2765
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 20,
+          "matches_seen": 21,
+          "scan_budget": 4096,
+          "scanned_rows": 104,
+          "sqlite_vm_steps": 1046
+        },
+        "elapsed_ms": 0.1318
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 1294,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "dense_early_MAX",
+      "query": "MAX",
+      "tags": [
+        "high_frequency",
+        "lex_early",
+        "within_budget",
+        "k_saturated_within_budget"
+      ],
+      "source": "fixed common fragment with 106 oracle matches in first 4096 rows",
+      "oracle": {
+        "total_matches": 1844,
+        "matches_within_scan_budget": 106,
+        "first_match_ordinal": 26,
+        "top_k": [
+          {
+            "symbol_id": 171295,
+            "name": "ACCESSX_MAX_DESCRIPTORS",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 183522,
+            "name": "ACCESSX_MAX_DESCR_ON_STACK",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": "access_extended"
+          },
+          {
+            "symbol_id": 171296,
+            "name": "ACCESSX_MAX_TABLESIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 313278,
+            "name": "ACTION_MAX",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 280032,
+            "name": "ADDITIONAL_PANIC_DATA_BUFFER_MAX_LEN",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 173907,
+            "name": "AD_XATTR_MAXSIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 187575,
+            "name": "AES_CBC_CTX_MAX_SIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 227391,
+            "name": "AES_CBC_CTX_MAX_SIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 227448,
+            "name": "AES_XTS_CTX_MAX_SIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 167077,
+            "name": "AF_MAX",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 109438,
+            "name": "AH_MAXSUMSIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 149691,
+            "name": "AIO_LISTIO_MAX",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 356065,
+            "name": "AIO_LIST_MAX",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 32893,
+            "name": "AIO_MAX_REQUESTS",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 188253,
+            "name": "AKS_MAX_KEY_SIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 51131,
+            "name": "ALTQT_MAX",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 321213,
+            "name": "ANON_MAX_PAGES",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 383189,
+            "name": "ANON_MAX_PAGES",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 321214,
+            "name": "ANON_MAX_SIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 383190,
+            "name": "ANON_MAX_SIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 8,
+          "prefix": 415,
+          "suffix": 542,
+          "middle": 879
+        }
+      },
+      "actual": {
+        "outcome": "truncated",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACCESSX_MAX_DESCRIPTORS",
+            "scheme": "l1",
+            "symbol_id": 171295
+          },
+          {
+            "container": "access_extended",
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACCESSX_MAX_DESCR_ON_STACK",
+            "scheme": "l1",
+            "symbol_id": 183522
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACCESSX_MAX_TABLESIZE",
+            "scheme": "l1",
+            "symbol_id": 171296
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACTION_MAX",
+            "scheme": "l1",
+            "symbol_id": 313278
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ADDITIONAL_PANIC_DATA_BUFFER_MAX_LEN",
+            "scheme": "l1",
+            "symbol_id": 280032
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AD_XATTR_MAXSIZE",
+            "scheme": "l1",
+            "symbol_id": 173907
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AES_CBC_CTX_MAX_SIZE",
+            "scheme": "l1",
+            "symbol_id": 187575
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AES_CBC_CTX_MAX_SIZE",
+            "scheme": "l1",
+            "symbol_id": 227391
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AES_XTS_CTX_MAX_SIZE",
+            "scheme": "l1",
+            "symbol_id": 227448
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AF_MAX",
+            "scheme": "l1",
+            "symbol_id": 167077
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AH_MAXSUMSIZE",
+            "scheme": "l1",
+            "symbol_id": 109438
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_LISTIO_MAX",
+            "scheme": "l1",
+            "symbol_id": 149691
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_LIST_MAX",
+            "scheme": "l1",
+            "symbol_id": 356065
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AIO_MAX_REQUESTS",
+            "scheme": "l1",
+            "symbol_id": 32893
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AKS_MAX_KEY_SIZE",
+            "scheme": "l1",
+            "symbol_id": 188253
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ALTQT_MAX",
+            "scheme": "l1",
+            "symbol_id": 51131
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ANON_MAX_PAGES",
+            "scheme": "l1",
+            "symbol_id": 321213
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ANON_MAX_PAGES",
+            "scheme": "l1",
+            "symbol_id": 383189
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ANON_MAX_SIZE",
+            "scheme": "l1",
+            "symbol_id": 321214
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ANON_MAX_SIZE",
+            "scheme": "l1",
+            "symbol_id": 383190
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 20,
+          "matches_seen": 21,
+          "scan_budget": 4096,
+          "scanned_rows": 497,
+          "sqlite_vm_steps": 4976
+        },
+        "elapsed_ms": 0.4762
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 1824,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "dense_early_underscore_S",
+      "query": "_S",
+      "tags": [
+        "high_frequency",
+        "lex_early",
+        "within_budget",
+        "k_saturated_within_budget"
+      ],
+      "source": "fixed common fragment with 848 oracle matches in first 4096 rows",
+      "oracle": {
+        "total_matches": 9969,
+        "matches_within_scan_budget": 848,
+        "first_match_ordinal": 16,
+        "top_k": [
+          {
+            "symbol_id": 224522,
+            "name": "ABSOLUTETIME_SCALAR_TYPE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 379025,
+            "name": "ABSOLUTE_MIN_SYSTEM_TIME_DIFF",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 159530,
+            "name": "ABS_SET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 362997,
+            "name": "ABUSE_SECS",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 183522,
+            "name": "ACCESSX_MAX_DESCR_ON_STACK",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": "access_extended"
+          },
+          {
+            "symbol_id": 19340,
+            "name": "ACCT_SUBSYS_LOCK",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 19341,
+            "name": "ACCT_SUBSYS_UNLOCK",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 246043,
+            "name": "ACC_CPMU_S3_2_C15_C0_0_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 246044,
+            "name": "ACC_CPMU_S3_2_C15_C9_0_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 266511,
+            "name": "ACC_TYPE_SYSTEM",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2623,
+            "name": "ACPI_RSDP_REV0_SIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 3092,
+            "name": "ACPI_SBST_OFFSET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2771,
+            "name": "ACPI_SIG_ASF",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2772,
+            "name": "ACPI_SIG_BOOT",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2773,
+            "name": "ACPI_SIG_CPEP",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2774,
+            "name": "ACPI_SIG_DBGP",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2775,
+            "name": "ACPI_SIG_ECDT",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2776,
+            "name": "ACPI_SIG_HPET",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2777,
+            "name": "ACPI_SIG_MADT",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2778,
+            "name": "ACPI_SIG_MCFG",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 436,
+          "suffix": 11,
+          "middle": 9522
+        }
+      },
+      "actual": {
+        "outcome": "truncated",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ABSOLUTETIME_SCALAR_TYPE",
+            "scheme": "l1",
+            "symbol_id": 224522
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ABSOLUTE_MIN_SYSTEM_TIME_DIFF",
+            "scheme": "l1",
+            "symbol_id": 379025
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ABS_SET",
+            "scheme": "l1",
+            "symbol_id": 159530
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ABUSE_SECS",
+            "scheme": "l1",
+            "symbol_id": 362997
+          },
+          {
+            "container": "access_extended",
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACCESSX_MAX_DESCR_ON_STACK",
+            "scheme": "l1",
+            "symbol_id": 183522
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACCT_SUBSYS_LOCK",
+            "scheme": "l1",
+            "symbol_id": 19340
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACCT_SUBSYS_UNLOCK",
+            "scheme": "l1",
+            "symbol_id": 19341
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_CPMU_S3_2_C15_C0_0_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 246043
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_CPMU_S3_2_C15_C9_0_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 246044
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_TYPE_SYSTEM",
+            "scheme": "l1",
+            "symbol_id": 266511
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_RSDP_REV0_SIZE",
+            "scheme": "l1",
+            "symbol_id": 2623
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_SBST_OFFSET",
+            "scheme": "l1",
+            "symbol_id": 3092
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_SIG_ASF",
+            "scheme": "l1",
+            "symbol_id": 2771
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_SIG_BOOT",
+            "scheme": "l1",
+            "symbol_id": 2772
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_SIG_CPEP",
+            "scheme": "l1",
+            "symbol_id": 2773
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_SIG_DBGP",
+            "scheme": "l1",
+            "symbol_id": 2774
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_SIG_ECDT",
+            "scheme": "l1",
+            "symbol_id": 2775
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_SIG_HPET",
+            "scheme": "l1",
+            "symbol_id": 2776
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_SIG_MADT",
+            "scheme": "l1",
+            "symbol_id": 2777
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_SIG_MCFG",
+            "scheme": "l1",
+            "symbol_id": 2778
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 20,
+          "matches_seen": 21,
+          "scan_budget": 4096,
+          "scanned_rows": 148,
+          "sqlite_vm_steps": 1486
+        },
+        "elapsed_ms": 0.1223
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 9949,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "dense_early_underscore_T",
+      "query": "_T",
+      "tags": [
+        "high_frequency",
+        "lex_early",
+        "within_budget",
+        "k_saturated_within_budget"
+      ],
+      "source": "fixed common fragment with 355 oracle matches in first 4096 rows",
+      "oracle": {
+        "total_matches": 5780,
+        "matches_within_scan_budget": 355,
+        "first_match_ordinal": 16,
+        "top_k": [
+          {
+            "symbol_id": 224522,
+            "name": "ABSOLUTETIME_SCALAR_TYPE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 379025,
+            "name": "ABSOLUTE_MIN_SYSTEM_TIME_DIFF",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 379024,
+            "name": "ABSOLUTE_MIN_USER_TIME_DIFF",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 171296,
+            "name": "ACCESSX_MAX_TABLESIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 355256,
+            "name": "ACCESS_MODE_TO_VNODE_MASK",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 107358,
+            "name": "ACC_IAJ_HIGH_THRESH",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 266514,
+            "name": "ACC_TASK_GATE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 266518,
+            "name": "ACC_TRAP_GATE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 266515,
+            "name": "ACC_TSS",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 266519,
+            "name": "ACC_TSS_BUSY",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 266510,
+            "name": "ACC_TYPE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 266511,
+            "name": "ACC_TYPE_SYSTEM",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 266520,
+            "name": "ACC_TYPE_USER",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 208164,
+            "name": "ACK_TIMER_PERIOD",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 2784,
+            "name": "ACPI_SIG_TCPA",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2754,
+            "name": "ACPI_TABLE_ALL",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2789,
+            "name": "ACPI_TABLE_ASF",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2837,
+            "name": "ACPI_TABLE_BOOT",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2841,
+            "name": "ACPI_TABLE_CPEP",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 2851,
+            "name": "ACPI_TABLE_DBGP",
+            "scheme": "l1",
+            "kind": "type_alias",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 39,
+          "suffix": 116,
+          "middle": 5625
+        }
+      },
+      "actual": {
+        "outcome": "truncated",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ABSOLUTETIME_SCALAR_TYPE",
+            "scheme": "l1",
+            "symbol_id": 224522
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ABSOLUTE_MIN_SYSTEM_TIME_DIFF",
+            "scheme": "l1",
+            "symbol_id": 379025
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ABSOLUTE_MIN_USER_TIME_DIFF",
+            "scheme": "l1",
+            "symbol_id": 379024
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACCESSX_MAX_TABLESIZE",
+            "scheme": "l1",
+            "symbol_id": 171296
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACCESS_MODE_TO_VNODE_MASK",
+            "scheme": "l1",
+            "symbol_id": 355256
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_IAJ_HIGH_THRESH",
+            "scheme": "l1",
+            "symbol_id": 107358
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_TASK_GATE",
+            "scheme": "l1",
+            "symbol_id": 266514
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_TRAP_GATE",
+            "scheme": "l1",
+            "symbol_id": 266518
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_TSS",
+            "scheme": "l1",
+            "symbol_id": 266515
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_TSS_BUSY",
+            "scheme": "l1",
+            "symbol_id": 266519
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_TYPE",
+            "scheme": "l1",
+            "symbol_id": 266510
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_TYPE_SYSTEM",
+            "scheme": "l1",
+            "symbol_id": 266511
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACC_TYPE_USER",
+            "scheme": "l1",
+            "symbol_id": 266520
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c++",
+            "name": "ACK_TIMER_PERIOD",
+            "scheme": "l1",
+            "symbol_id": 208164
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_SIG_TCPA",
+            "scheme": "l1",
+            "symbol_id": 2784
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_TABLE_ALL",
+            "scheme": "l1",
+            "symbol_id": 2754
+          },
+          {
+            "container": null,
+            "kind": "type_alias",
+            "lang": "c",
+            "name": "ACPI_TABLE_ASF",
+            "scheme": "l1",
+            "symbol_id": 2789
+          },
+          {
+            "container": null,
+            "kind": "type_alias",
+            "lang": "c",
+            "name": "ACPI_TABLE_BOOT",
+            "scheme": "l1",
+            "symbol_id": 2837
+          },
+          {
+            "container": null,
+            "kind": "type_alias",
+            "lang": "c",
+            "name": "ACPI_TABLE_CPEP",
+            "scheme": "l1",
+            "symbol_id": 2841
+          },
+          {
+            "container": null,
+            "kind": "type_alias",
+            "lang": "c",
+            "name": "ACPI_TABLE_DBGP",
+            "scheme": "l1",
+            "symbol_id": 2851
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 20,
+          "matches_seen": 21,
+          "scan_budget": 4096,
+          "scanned_rows": 168,
+          "sqlite_vm_steps": 1686
+        },
+        "elapsed_ms": 0.1196
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 5760,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    },
+    {
+      "id": "partial_k_PAGE",
+      "query": "PAGE",
+      "tags": [
+        "medium_frequency",
+        "lex_early",
+        "within_budget",
+        "budget_partial_full_k"
+      ],
+      "source": "fixed fragment with exactly K=20 oracle matches in first 4096 rows and 21st after budget",
+      "oracle": {
+        "total_matches": 765,
+        "matches_within_scan_budget": 20,
+        "first_match_ordinal": 186,
+        "top_k": [
+          {
+            "symbol_id": 265870,
+            "name": "ACPI_WAKE_PAGED_ENTRY",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 260952,
+            "name": "ALLOCPAGES",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 321213,
+            "name": "ANON_MAX_PAGES",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 383189,
+            "name": "ANON_MAX_PAGES",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 158184,
+            "name": "APPLE_PROTECT_PAGER_MAX_TRIAGE_STRINGS",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 327865,
+            "name": "APPLE_PROTECT_PAGER_NULL",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 244763,
+            "name": "ARM64_PAGE_GUARDED",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 244762,
+            "name": "ARM64_PAGE_UNGUARDED",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 253896,
+            "name": "ARM64_TLB_RANGE_MAX_PAGES",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 253895,
+            "name": "ARM64_TLB_RANGE_MIN_PAGES",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c++",
+            "container": null
+          },
+          {
+            "symbol_id": 315187,
+            "name": "ARM_PAGEIN_STATE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 315269,
+            "name": "ARM_PAGEIN_STATE_COUNT",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 249086,
+            "name": "ARM_PTE_BOOT_PAGE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 249085,
+            "name": "ARM_PTE_BOOT_PAGE_BASE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 249044,
+            "name": "ARM_PTE_PAGE_MASK",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 249045,
+            "name": "ARM_PTE_PAGE_SHIFT",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 9291,
+            "name": "AUE_O_GETPAGESIZE",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 367258,
+            "name": "AUTH_COMMPAGE_PFZ_BASE_PTR",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 45250,
+            "name": "BCLPAGEIDX",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          },
+          {
+            "symbol_id": 163890,
+            "name": "BSD_PAGEABLE_SIZE_PER_EXEC",
+            "scheme": "l1",
+            "kind": "macro",
+            "lang": "c",
+            "container": null
+          }
+        ],
+        "position_classes": {
+          "whole": 0,
+          "prefix": 67,
+          "suffix": 43,
+          "middle": 655
+        }
+      },
+      "actual": {
+        "outcome": "budget_exhausted",
+        "limit": 20,
+        "top_k": [
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ACPI_WAKE_PAGED_ENTRY",
+            "scheme": "l1",
+            "symbol_id": 265870
+          },
+          {
+            "container": null,
+            "kind": "function",
+            "lang": "c",
+            "name": "ALLOCPAGES",
+            "scheme": "l1",
+            "symbol_id": 260952
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ANON_MAX_PAGES",
+            "scheme": "l1",
+            "symbol_id": 321213
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ANON_MAX_PAGES",
+            "scheme": "l1",
+            "symbol_id": 383189
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "APPLE_PROTECT_PAGER_MAX_TRIAGE_STRINGS",
+            "scheme": "l1",
+            "symbol_id": 158184
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "APPLE_PROTECT_PAGER_NULL",
+            "scheme": "l1",
+            "symbol_id": 327865
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ARM64_PAGE_GUARDED",
+            "scheme": "l1",
+            "symbol_id": 244763
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ARM64_PAGE_UNGUARDED",
+            "scheme": "l1",
+            "symbol_id": 244762
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c++",
+            "name": "ARM64_TLB_RANGE_MAX_PAGES",
+            "scheme": "l1",
+            "symbol_id": 253896
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c++",
+            "name": "ARM64_TLB_RANGE_MIN_PAGES",
+            "scheme": "l1",
+            "symbol_id": 253895
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ARM_PAGEIN_STATE",
+            "scheme": "l1",
+            "symbol_id": 315187
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ARM_PAGEIN_STATE_COUNT",
+            "scheme": "l1",
+            "symbol_id": 315269
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ARM_PTE_BOOT_PAGE",
+            "scheme": "l1",
+            "symbol_id": 249086
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ARM_PTE_BOOT_PAGE_BASE",
+            "scheme": "l1",
+            "symbol_id": 249085
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ARM_PTE_PAGE_MASK",
+            "scheme": "l1",
+            "symbol_id": 249044
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "ARM_PTE_PAGE_SHIFT",
+            "scheme": "l1",
+            "symbol_id": 249045
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AUE_O_GETPAGESIZE",
+            "scheme": "l1",
+            "symbol_id": 9291
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "AUTH_COMMPAGE_PFZ_BASE_PTR",
+            "scheme": "l1",
+            "symbol_id": 367258
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BCLPAGEIDX",
+            "scheme": "l1",
+            "symbol_id": 45250
+          },
+          {
+            "container": null,
+            "kind": "macro",
+            "lang": "c",
+            "name": "BSD_PAGEABLE_SIZE_PER_EXEC",
+            "scheme": "l1",
+            "symbol_id": 163890
+          }
+        ],
+        "work": {
+          "algorithm": "sqlite_symbols_name_index_substring_cursor",
+          "cursor_probes": 1,
+          "entries_returned": 20,
+          "matches_seen": 20,
+          "scan_budget": 4096,
+          "scanned_rows": 4096,
+          "sqlite_vm_steps": 40966
+        },
+        "elapsed_ms": 3.2176
+      },
+      "comparison": {
+        "consistent": true,
+        "issues": [],
+        "entries_match_oracle_prefix": true,
+        "missed_oracle_top_k_count": 0,
+        "missed_oracle_top_k_symbol_ids": [],
+        "missed_oracle_total_matches": 745,
+        "partial_empty": false,
+        "partial_empty_with_oracle_matches": false,
+        "tag_issues": []
+      }
+    }
+  ],
+  "elapsed_total_s": 178.7805
+}

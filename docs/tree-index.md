@@ -587,7 +587,10 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
   输入建议（后续 #109 仅新增独立显式 opt-in、loopback-only、默认关闭的只读
   HTTP `GET /api/v1/symbols/name-substring` 薄转发该库查询，不改本库实现或
   语义；并顺手把 `Searcher::symbol_name_substring_top_k` rustdoc 里遗留的
-  “bounded keyset cursor” 措辞修正为单条有界流式游标描述）。
+  “bounded keyset cursor” 措辞修正为单条有界流式游标描述）。固定 XNU
+  399,018 符号索引上的 4,096 行预算离线覆盖率基线（#111，36 个固定查询、
+  独立全量 oracle 对拍与合成负对照）见
+  `docs/symbol-substring-recall-baseline.md`，不改本库实现/预算。
 
 ## 固定快照单身份位置定位（#104）
 
