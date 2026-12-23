@@ -16,7 +16,7 @@ use serde_json::Value;
 use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::store::Store;
 use xref_index::symbol_trigram_offline::{
-    OfflineTrigramError, OfflineTrigramIndex, OFFLINE_SIDECAR_FORMAT_VERSION,
+    OfflineTrigramError, OfflineTrigramIndex, OfflineTrigramOutcome, OFFLINE_SIDECAR_FORMAT_VERSION,
 };
 
 fn run_git(root: &Path, args: &[&str]) {
@@ -346,4 +346,112 @@ fn sidecar_roundtrip_cross_root_same_generation_mismatch_and_errors_preserve_inp
     );
     assert_eq!(tree_entries(&index_a_dir), tree_a_before);
     assert_eq!(tree_entries(&index_b_dir), tree_b_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_literal_backslash_index_root_does_not_alias_nested_root_with_same_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let roots = temp.path().join("roots");
+    // A has a literal backslash in one Unix path component; replacing that
+    // byte with '/' would alias the ordinary nested B root.
+    let a_root = roots.join("a\\b");
+    let b_root = roots.join("a").join("b");
+    let a_source = a_root.join("src");
+    let b_source = b_root.join("src");
+    fs::create_dir_all(&a_source).unwrap();
+    fs::create_dir_all(&b_source).unwrap();
+    fs::write(
+        a_source.join("a.c"),
+        "int backslash_root_symbol(void) { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        b_source.join("b.c"),
+        "int nested_root_symbol(void) { return 2; }\n",
+    )
+    .unwrap();
+    let a_index = a_root.join("index");
+    let b_index = b_root.join("index");
+    build_index(&IndexOptions::new(&a_source, &a_index)).unwrap();
+    let gen_a = fs::read_to_string(a_index.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    build_index(&IndexOptions::new(&b_source, &b_index)).unwrap();
+    let gen_b = fs::read_to_string(b_index.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    force_generation_name(&b_index, &gen_b, &gen_a);
+
+    let a_db = fs::canonicalize(
+        a_index
+            .join("generations")
+            .join(&gen_a)
+            .join("index.sqlite"),
+    )
+    .unwrap();
+    let b_db = fs::canonicalize(
+        b_index
+            .join("generations")
+            .join(&gen_a)
+            .join("index.sqlite"),
+    )
+    .unwrap();
+    assert!(a_db.to_string_lossy().contains('\\'));
+    assert!(!b_db.to_string_lossy().contains('\\'));
+    assert_ne!(a_db, b_db);
+    let tree_a_before = tree_entries(&a_index);
+    let tree_b_before = tree_entries(&b_index);
+
+    let memory_a = OfflineTrigramIndex::open_generation(&a_index, &gen_a).unwrap();
+    let memory_b = OfflineTrigramIndex::open_generation(&b_index, &gen_a).unwrap();
+    assert_eq!(memory_a.binding().database_path, a_db.display().to_string());
+    assert_eq!(memory_b.binding().database_path, b_db.display().to_string());
+
+    let a_own = memory_a.query(&gen_a, "backslash_root_symbol").unwrap();
+    assert_eq!(a_own.outcome, OfflineTrigramOutcome::Complete);
+    assert_eq!(a_own.entries.len(), 1);
+    assert_eq!(a_own.entries[0].name, "backslash_root_symbol");
+    let a_other = memory_a.query(&gen_a, "nested_root_symbol").unwrap();
+    assert_eq!(a_other.outcome, OfflineTrigramOutcome::Complete);
+    assert!(a_other.entries.is_empty());
+    let b_own = memory_b.query(&gen_a, "nested_root_symbol").unwrap();
+    assert_eq!(b_own.outcome, OfflineTrigramOutcome::Complete);
+    assert_eq!(b_own.entries.len(), 1);
+    assert_eq!(b_own.entries[0].name, "nested_root_symbol");
+    let b_other = memory_b.query(&gen_a, "backslash_root_symbol").unwrap();
+    assert_eq!(b_other.outcome, OfflineTrigramOutcome::Complete);
+    assert!(b_other.entries.is_empty());
+
+    let sidecar_path = temp.path().join("outside/sidecar.bin");
+    let report = memory_a.write_sidecar_file(&sidecar_path).unwrap();
+    assert_eq!(
+        report.bytes_written,
+        fs::metadata(&sidecar_path).unwrap().len()
+    );
+    let opened =
+        OfflineTrigramIndex::open_sidecar_generation(&a_index, &gen_a, &sidecar_path).unwrap();
+    assert_eq!(opened.binding().database_path, a_db.display().to_string());
+    assert_eq!(opened.stats(), memory_a.stats());
+    assert_eq!(
+        opened.query(&gen_a, "backslash_root_symbol").unwrap(),
+        a_own
+    );
+    let opened_other = opened.query(&gen_a, "nested_root_symbol").unwrap();
+    assert_eq!(opened_other.outcome, OfflineTrigramOutcome::Complete);
+    assert!(opened_other.entries.is_empty());
+
+    // A's sidecar bound to A's literal-backslash path must still be rejected
+    // by the ordinary nested B root even though the generation name matches.
+    match OfflineTrigramIndex::open_sidecar_generation(&b_index, &gen_a, &sidecar_path) {
+        Err(OfflineTrigramError::SidecarDatabasePathMismatch { sidecar, loaded }) => {
+            assert_eq!(sidecar, a_db.display().to_string());
+            assert_eq!(loaded, b_db.display().to_string());
+        }
+        other => panic!("A literal-backslash sidecar + B nested root must be rejected: {other:?}"),
+    }
+    assert_eq!(tree_entries(&a_index), tree_a_before);
+    assert_eq!(tree_entries(&b_index), tree_b_before);
 }

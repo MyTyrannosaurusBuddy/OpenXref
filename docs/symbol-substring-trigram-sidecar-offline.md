@@ -50,6 +50,13 @@ schema/`INDEX_FORMAT`、generation/发布/GC、服务/API/Web、默认搜索或 
   后，用 `mode=ro&immutable=1` 只读打开 SQLite，避免普通 WAL 只读连接创建或
   更新索引树里的 `index.sqlite-shm/-wal`；harness 的独立 oracle 读取也使用
   immutable 只读连接。输入索引树、快照文件和 sidecar 均不修改。
+- **路径别名防护（复审修复）**：SQLite URI 按平台构造——Unix 保留字面反斜杠
+  并 percent-encode 为 `%5C`（绝不把普通文件名里的反斜杠替换成 `/` 去别名到
+  另一嵌套目录），Windows 才按平台把分隔符转 `/`；连接建立后用
+  `PRAGMA database_list` 取实际打开的 main 数据库文件，canonicalize 后必须
+  等于绑定 canonical 路径，否则 typed `OpenedDatabaseMismatch` 拒绝。复审只改
+  这条路径处理并加测试，未改查询/索引/测量样本；XNU 测量归档仍来自干净
+  `b24bf87` 二进制，未重跑成本测量。
 - 探针二进制：实现提交 `b24bf87dc7ce350e5eeda3bec7ed01c86e948496` 干净构建
   （`dirty=false`，version 0.1.0，index_format 22，静态 musl Linux x86_64，
   3,273,896 bytes，SHA-256
@@ -196,7 +203,10 @@ oracle 验证全部一致（`validation.all_consistent=true`）。
 
 ## 测试与负控（本地 WSL Linux）
 
-- `cargo test --locked -p xref-index --lib symbol_trigram_offline` → **8 passed**：
+- `cargo test --locked -p xref-index --lib symbol_trigram_offline` → **9 passed**：
+  - `unix_immutable_uri_preserves_literal_backslash_as_path_byte`：
+    Unix 路径含空格/字面反斜杠时 URI 产生 `%20`/`%5C`，不把反斜杠变成目录
+    分隔符；
   - `sidecar_roundtrip_matches_memory_state_order_work_and_deterministic_bytes`：
     合成同名多 ID、Unicode NFC/NFD、字面 `+%_*`、假候选 `abcde`、K+1
     truncated、600 稠密假候选导致 partial 空 entries、`<3` unsupported；写两次
@@ -209,11 +219,18 @@ oracle 验证全部一致（`validation.all_consistent=true`）。
   - #113 原有 6 项（10k/100k 稠密计数、预算边界、候选上限、Unicode/字面、输出
     边界等）继续通过。
 - `cargo test --locked -p xref-index --test symbol_substring_trigram_sidecar` →
-  **1 passed**：两个真实索引目录被强制使用**同名 generation** 但不同 root/符号
-  表；A/B sidecar 互相错配均 typed `SidecarDatabasePathMismatch`；同根正向往返
-  查询与独立 oracle/#113 内存一致；缺失/截断/错版本/错校验和拒绝；输出到
-  `CURRENT`/索引内/既有 sidecar 拒绝；索引 `CURRENT`/sqlite 字节与整个索引树
-  文件路径/大小前后一致；#108 行为保留。
+  **2 passed**（Linux；Windows 仅运行非 Unix 路径用例）：
+  - `sidecar_roundtrip_cross_root_same_generation_mismatch_and_errors_preserve_inputs`：
+    两个真实索引目录被强制使用**同名 generation** 但不同 root/符号表；A/B
+    sidecar 互相错配均 typed `SidecarDatabasePathMismatch`；同根正向往返查询与
+    独立 oracle/#113 内存一致；缺失/截断/错版本/错校验和拒绝；输出到
+    `CURRENT`/索引内/既有 sidecar 拒绝；索引 `CURRENT`/sqlite 字节与整个索引树
+    文件路径/大小前后一致；#108 行为保留。
+  - `unix_literal_backslash_index_root_does_not_alias_nested_root_with_same_generation`：
+    Unix 真实索引对照——索引根含字面反斜杠（如 `a\b`）与普通嵌套目录
+    （如 `a/b`）同时建索引并强制同名 generation，符号不同；独立打开/查询和
+    A sidecar 写出+重开都只返回 A 的符号、不返回 B 的符号，A sidecar 对 B
+    同名根仍 typed `SidecarDatabasePathMismatch`，两个索引树条目前后不变。
 - `cargo test --locked -p xref-index --test symbol_substring_trigram` → **1 passed**；
   `cargo test --locked -p xref-index --test symbol_name_substring` → **3 passed**。
 - `python3 tools/test_bench_symbol_substring_trigram_sidecar.py -v` → **3 passed**：

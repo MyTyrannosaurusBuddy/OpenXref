@@ -79,6 +79,10 @@ pub enum OfflineTrigramError {
     /// Read-only SQLite symbol-table error.
     #[error("offline trigram symbol table storage error: {message}")]
     Storage { message: String },
+    /// The SQLite connection actually opened a different database path than
+    /// the canonical path bound by the snapshot identity.
+    #[error("opened SQLite database path {opened:?} does not match bound path {expected:?}")]
+    OpenedDatabaseMismatch { expected: String, opened: String },
     /// The report output path already exists; probe output never overwrites.
     #[error("report output path {path:?} already exists; refusing to overwrite existing file")]
     OutputPathAlreadyExists { path: String },
@@ -749,12 +753,19 @@ fn immutable_sqlite_uri(database_path: &Path) -> Result<String, OfflineTrigramEr
                 database_path.display()
             ),
         })?;
-    let normalized = text.replace('\\', "/");
-    let encoded = percent_encode_sqlite_uri_path(&normalized);
     if cfg!(windows) {
+        // On Windows backslash is a path separator; convert to URI '/' and
+        // use the standard file:///C:/... form.
+        let normalized = text.replace('\\', "/");
+        let encoded = percent_encode_sqlite_uri_path(&normalized);
         let trimmed = encoded.trim_start_matches('/');
         Ok(format!("file:///{}?mode=ro&immutable=1", trimmed))
     } else {
+        // On Unix backslash is an ordinary filename byte and must stay part
+        // of the same path component: percent-encode it literally (%5C), never
+        // treat it as a directory separator (which could alias another index
+        // root that has the corresponding nested directory).
+        let encoded = percent_encode_sqlite_uri_path(text);
         let path = if encoded.starts_with('/') {
             encoded
         } else {
@@ -875,6 +886,30 @@ fn load_bound_symbols(
         .map_err(|error| OfflineTrigramError::Storage {
             message: format!("set immutable read-only query_only: {error}"),
         })?;
+    // Verify the connection actually opened the expected canonical database
+    // file, not a path-alias target from URI parsing.
+    let opened_file: Option<String> = connection
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name='main'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| OfflineTrigramError::Storage {
+            message: format!("read pragma database_list: {error}"),
+        })?;
+    let opened_file = opened_file.unwrap_or_default();
+    let opened_canonical = if opened_file.is_empty() {
+        None
+    } else {
+        fs::canonicalize(&opened_file).ok()
+    };
+    if opened_canonical.as_deref() != Some(database_path.as_path()) {
+        return Err(OfflineTrigramError::OpenedDatabaseMismatch {
+            expected: database_path.display().to_string(),
+            opened: opened_file,
+        });
+    }
     let meta_generation: Option<String> = connection
         .query_row("SELECT value FROM meta WHERE key='generation'", [], |row| {
             row.get(0)
@@ -2186,6 +2221,16 @@ mod tests {
             ));
             assert_eq!(fs::read(&current).unwrap(), current_before);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_immutable_uri_preserves_literal_backslash_as_path_byte() {
+        let uri =
+            immutable_sqlite_uri(Path::new("/tmp/root with space/a\\b/index.sqlite")).unwrap();
+        assert!(uri.starts_with("file:/tmp/root%20with%20space/a%5Cb/index.sqlite"));
+        assert!(uri.ends_with("?mode=ro&immutable=1"));
+        assert!(!uri.contains("/a/b/"));
     }
 
     #[test]
