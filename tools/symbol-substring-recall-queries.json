@@ -1,0 +1,281 @@
+{
+  "schema_version": 1,
+  "kind": "openxref-symbol-substring-recall-queries",
+  "corpus": {
+    "repository": "apple-oss-distributions/xnu",
+    "clone_url": "https://github.com/apple-oss-distributions/xnu.git",
+    "commit": "f6217f891ac0bb64f3d375211650a4c1ff8ca1ea",
+    "revision_subject": "xnu-12377.1.9",
+    "tracked_files": 5698,
+    "total_bytes": 81118870,
+    "digest_sha256": "2cff3857b1315618e4b3860e0875e4fba8901a452a943ecd55182c30189b472a"
+  },
+  "k": 20,
+  "selection_rule": {
+    "version": 1,
+    "frozen_before_108_results": true,
+    "oracle_only_source": true,
+    "summary": "Fixed 31 literal queries selected from the pinned XNU symbol table distribution and crafted no-hit tokens before running any #108 substring result; no query is removed, replaced or cherry-picked after seeing #108 outcomes.",
+    "sorted_row_order": "UTF-8 symbol name bytes ascending, then symbol_id ascending; 1-based ordinal over all symbols in the pinned generation.",
+    "tag_definitions": {
+      "no_hit": "Independent oracle has zero literal substring matches in the pinned symbol table.",
+      "high_frequency": "Independent oracle has at least 1000 matching symbol rows.",
+      "medium_frequency": "Independent oracle has 21..999 matching symbol rows.",
+      "sparse": "Independent oracle has 1..20 matching symbol rows.",
+      "middle_match": "At least one oracle match starts strictly after byte 0 and ends before the end of the name (strict interior match).",
+      "end_match": "At least one oracle match ends at the final byte of the name (suffix match, including whole-name matches only when a longer name also ends with it).",
+      "whole_name": "Query is the full name of the fixed sorted-row anchor symbol.",
+      "lex_early": "First oracle match ordinal is in the first lexicographic third (1..floor(N/3)).",
+      "lex_mid": "First oracle match ordinal is in the middle lexicographic third (floor(N/3)+1..floor(2N/3)).",
+      "lex_late": "First oracle match ordinal is in the last lexicographic third (floor(2N/3)+1..N).",
+      "within_budget": "First oracle match ordinal is <= 4096 (inside the #108 single-cursor scan budget).",
+      "outside_budget": "First oracle match ordinal is > 4096 (outside the #108 single-cursor scan budget).",
+      "budget_boundary": "First oracle match ordinal is exactly 4096 or 4097, straddling the fixed 4096-row scan budget.",
+      "k_saturated_within_budget": "At least K+1=21 oracle matches occur within the first 4096 sorted rows, so the accepted #108 K+1 lookahead should saturate as truncated before the scan budget.",
+      "budget_partial_full_k": "Exactly K=20 oracle matches occur within the first 4096 sorted rows and no 21st match occurs before the budget, so the expected state is budget_exhausted with 20 entries (not complete/truncated despite full-K count)."
+    },
+    "fixed_construction": [
+      "no_hit_*: four fixed tokens (three ASCII, one Unicode) verified absent by the independent oracle; retained as no-hit controls.",
+      "high_*: fixed identifier fragments _lock, err, read, thread, buf, _t; oracle frequencies are >1000; buf intentionally has its first match at row 7900 (outside 4096) while thread/read/err/_t first match at rows 361/361/379/361 (inside 4096).",
+      "lex_*/boundary: full symbol names at fixed sorted-row anchors 200 (0.05%), 400 (0.1%), 3991 (1%), 4096 and 4097 (budget boundary), 99755 (25% anchor coal_list), 199492 (50% anchor key_larval_lifetime), 219458 (55% anchor mach_syscall_name_table), 299264 (75% anchor recordCrash), 379068 (95% anchor uuidsz), 391038 (98% anchor vp_zerocopy), 399017 (99.99% anchor ~safe_allocation); key_len is the full name at anchor row 199510 and intentionally documents that a short substring can first match earlier (row 71094) than its anchor because of suffix/prefix overlap.",
+      "mid_*/end_*: literal fragments taken from fixed anchor names or fixed identifier endings: KOBJECT_RDESC (interior of IPC_KOBJECT_RDESC_MAX), RNO_EP (interior slice of BSM_ERRNO_EPROCLIM), JECT_R (interior slice of IPC_KOBJECT_RDESC_MAX), ordCra (interior slice of recordCrash), _lock (fixed common fragment with middle+suffix matches), EPROCLIM (suffix of BSM_ERRNO_EPROCLIM).",
+      "medium_*: fixed fragments syscall, dispatch, wql with oracle total matches 233, 181, 72 and mixed middle/suffix matches.",
+      "dense_early_*: fixed uppercase/common fragments SET, MAX, _S, _T whose oracle table has at least K+1=21 matches inside the first 4096 rows (verified from the oracle symbol table), to cover the saturated truncated state; partial_k_PAGE has exactly K=20 oracle matches inside the first 4096 rows and a 21st after the budget, to cover budget_exhausted with a full-K result.",
+      "All 36 queries are frozen as a single set; selection used only the independent symbol table oracle/distribution, never #108 returned entries or outcome."
+    ]
+  },
+  "required_coverage_tags": [
+    "no_hit",
+    "high_frequency",
+    "medium_frequency",
+    "sparse",
+    "middle_match",
+    "end_match",
+    "lex_early",
+    "lex_mid",
+    "lex_late",
+    "within_budget",
+    "outside_budget",
+    "budget_boundary",
+    "k_saturated_within_budget",
+    "budget_partial_full_k"
+  ],
+  "queries": [
+    {
+      "id": "no_hit_ascii_1",
+      "query": "zzz_no_such_symbol_9f3a1c",
+      "tags": ["no_hit"],
+      "source": "fixed no-hit token"
+    },
+    {
+      "id": "no_hit_ascii_2",
+      "query": "qzxv_never_identifier_111",
+      "tags": ["no_hit"],
+      "source": "fixed no-hit token"
+    },
+    {
+      "id": "no_hit_ascii_3",
+      "query": "__OPENXREF_NO_HIT_7B2D__",
+      "tags": ["no_hit"],
+      "source": "fixed no-hit token"
+    },
+    {
+      "id": "no_hit_unicode_1",
+      "query": "不存在的符号查询_111",
+      "tags": ["no_hit"],
+      "source": "fixed Unicode no-hit token"
+    },
+    {
+      "id": "high_thread",
+      "query": "thread",
+      "tags": ["high_frequency", "lex_early", "middle_match", "end_match", "within_budget"],
+      "source": "fixed high-frequency identifier fragment"
+    },
+    {
+      "id": "high_read",
+      "query": "read",
+      "tags": ["high_frequency", "lex_early", "middle_match", "end_match", "within_budget"],
+      "source": "fixed high-frequency identifier fragment"
+    },
+    {
+      "id": "high_err",
+      "query": "err",
+      "tags": ["high_frequency", "lex_early", "middle_match", "end_match", "within_budget"],
+      "source": "fixed high-frequency identifier fragment"
+    },
+    {
+      "id": "high_underscore_t",
+      "query": "_t",
+      "tags": ["high_frequency", "lex_early", "middle_match", "end_match", "within_budget"],
+      "source": "fixed high-frequency identifier fragment"
+    },
+    {
+      "id": "high_buf",
+      "query": "buf",
+      "tags": ["high_frequency", "lex_early", "middle_match", "end_match", "outside_budget"],
+      "source": "fixed high-frequency identifier fragment whose first oracle match is at row 7900"
+    },
+    {
+      "id": "lex_early_0005pct",
+      "query": "ACTLR_EL1_USAT_MASK",
+      "tags": ["sparse", "lex_early", "whole_name", "within_budget"],
+      "source": "full symbol name at 0.05% sorted-row anchor 200"
+    },
+    {
+      "id": "lex_early_01pct",
+      "query": "AIO_write",
+      "tags": ["sparse", "lex_early", "whole_name", "within_budget"],
+      "source": "full symbol name at 0.1% sorted-row anchor 400"
+    },
+    {
+      "id": "lex_early_1pct",
+      "query": "BSM_ERRNO_EPROCLIM",
+      "tags": ["sparse", "lex_early", "whole_name", "within_budget"],
+      "source": "full symbol name at 1% sorted-row anchor 3991"
+    },
+    {
+      "id": "lex_boundary_inside_4096",
+      "query": "BSM_F_SETLK_REMOTE",
+      "tags": ["sparse", "lex_early", "whole_name", "within_budget", "budget_boundary"],
+      "source": "full symbol name at sorted-row anchor 4096 (last row inside scan budget)"
+    },
+    {
+      "id": "lex_boundary_outside_4097",
+      "query": "BSM_F_SETOWN",
+      "tags": ["sparse", "lex_early", "whole_name", "outside_budget", "budget_boundary"],
+      "source": "full symbol name at sorted-row anchor 4097 (first row outside scan budget)"
+    },
+    {
+      "id": "lex_mid_25pct",
+      "query": "coal_list",
+      "tags": ["sparse", "lex_early", "whole_name", "outside_budget"],
+      "source": "full symbol name at 25% sorted-row anchor ~99755 (first oracle match row 99753)"
+    },
+    {
+      "id": "anchor_key_len",
+      "query": "key_len",
+      "tags": ["medium_frequency", "lex_early", "middle_match", "end_match", "outside_budget"],
+      "source": "full symbol name at 50% sorted-row anchor 199510; short substring first matches earlier at row 71094"
+    },
+    {
+      "id": "lex_mid_50pct",
+      "query": "key_larval_lifetime",
+      "tags": ["sparse", "lex_mid", "whole_name", "outside_budget"],
+      "source": "full symbol name at 50% sorted-row anchor 199492"
+    },
+    {
+      "id": "lex_mid_55pct",
+      "query": "mach_syscall_name_table",
+      "tags": ["sparse", "lex_mid", "whole_name", "outside_budget"],
+      "source": "full symbol name at 55% sorted-row anchor ~219458"
+    },
+    {
+      "id": "lex_late_75pct",
+      "query": "recordCrash",
+      "tags": ["sparse", "lex_late", "whole_name", "outside_budget"],
+      "source": "full symbol name at 75% sorted-row anchor 299264"
+    },
+    {
+      "id": "lex_late_95pct",
+      "query": "uuidsz",
+      "tags": ["sparse", "lex_late", "whole_name", "outside_budget"],
+      "source": "full symbol name at 95% sorted-row anchor 379068"
+    },
+    {
+      "id": "lex_late_98pct",
+      "query": "vp_zerocopy",
+      "tags": ["sparse", "lex_late", "whole_name", "outside_budget"],
+      "source": "full symbol name at 98% sorted-row anchor 391038"
+    },
+    {
+      "id": "lex_late_9999pct",
+      "query": "~safe_allocation",
+      "tags": ["sparse", "lex_late", "whole_name", "outside_budget"],
+      "source": "full symbol name at 99.99% sorted-row anchor 399017"
+    },
+    {
+      "id": "mid_KOBJECT_RDESC",
+      "query": "KOBJECT_RDESC",
+      "tags": ["sparse", "lex_early", "middle_match", "outside_budget"],
+      "source": "strict interior fragment of IPC_KOBJECT_RDESC_MAX"
+    },
+    {
+      "id": "mid_RNO_EP",
+      "query": "RNO_EP",
+      "tags": ["sparse", "lex_early", "middle_match", "within_budget"],
+      "source": "strict interior slice of BSM_ERRNO_EPROCLIM (first match row 3987)"
+    },
+    {
+      "id": "mid_JECT_R",
+      "query": "JECT_R",
+      "tags": ["sparse", "lex_early", "middle_match", "outside_budget"],
+      "source": "strict interior slice of IPC_KOBJECT_RDESC_MAX"
+    },
+    {
+      "id": "mid_ordCra",
+      "query": "ordCra",
+      "tags": ["sparse", "lex_late", "middle_match", "outside_budget"],
+      "source": "strict interior slice of recordCrash"
+    },
+    {
+      "id": "mid_lock",
+      "query": "_lock",
+      "tags": ["high_frequency", "lex_early", "middle_match", "end_match", "outside_budget"],
+      "source": "fixed common fragment with middle and suffix matches"
+    },
+    {
+      "id": "end_EPROCLIM",
+      "query": "EPROCLIM",
+      "tags": ["sparse", "lex_early", "end_match", "within_budget"],
+      "source": "suffix of BSM_ERRNO_EPROCLIM"
+    },
+    {
+      "id": "medium_syscall",
+      "query": "syscall",
+      "tags": ["medium_frequency", "lex_early", "middle_match", "end_match", "outside_budget"],
+      "source": "fixed medium-frequency fragment with mixed position classes"
+    },
+    {
+      "id": "medium_dispatch",
+      "query": "dispatch",
+      "tags": ["medium_frequency", "lex_early", "middle_match", "end_match", "outside_budget"],
+      "source": "fixed medium-frequency fragment with mixed position classes"
+    },
+    {
+      "id": "medium_wql",
+      "query": "wql",
+      "tags": ["medium_frequency", "lex_early", "middle_match", "end_match", "outside_budget"],
+      "source": "fixed medium-frequency fragment with mixed position classes"
+    },
+    {
+      "id": "dense_early_SET",
+      "query": "SET",
+      "tags": ["high_frequency", "lex_early", "within_budget", "k_saturated_within_budget"],
+      "source": "fixed common fragment with 266 oracle matches in first 4096 rows"
+    },
+    {
+      "id": "dense_early_MAX",
+      "query": "MAX",
+      "tags": ["high_frequency", "lex_early", "within_budget", "k_saturated_within_budget"],
+      "source": "fixed common fragment with 106 oracle matches in first 4096 rows"
+    },
+    {
+      "id": "dense_early_underscore_S",
+      "query": "_S",
+      "tags": ["high_frequency", "lex_early", "within_budget", "k_saturated_within_budget"],
+      "source": "fixed common fragment with 848 oracle matches in first 4096 rows"
+    },
+    {
+      "id": "dense_early_underscore_T",
+      "query": "_T",
+      "tags": ["high_frequency", "lex_early", "within_budget", "k_saturated_within_budget"],
+      "source": "fixed common fragment with 355 oracle matches in first 4096 rows"
+    },
+    {
+      "id": "partial_k_PAGE",
+      "query": "PAGE",
+      "tags": ["medium_frequency", "lex_early", "within_budget", "budget_partial_full_k"],
+      "source": "fixed fragment with exactly K=20 oracle matches in first 4096 rows and 21st after budget"
+    }
+  ]
+}

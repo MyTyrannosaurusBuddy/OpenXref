@@ -123,6 +123,9 @@ jobs:
       - name: XNU reading baseline harness tests
         shell: bash
         run: python3 tools/test_bench_xnu_baseline.py -v
+      - name: Symbol substring recall baseline harness negative controls
+        shell: bash
+        run: python3 tools/test_bench_symbol_substring_recall.py -v
       - name: Release gate unit tests
         shell: bash
         run: |
