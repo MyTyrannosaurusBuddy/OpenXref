@@ -302,7 +302,7 @@ impl IndexDiagnostics {
             },
             "walker_pre_excluded": {
                 "counted": self.walker_pre_excluded_counted,
-                "rules": "hidden/gitignored paths and directories .git/.repo/out/node_modules/target/.gradle/.idea/.vscode are filtered during discovery and are not in discovered_files or skip buckets",
+                "rules": "hidden/gitignored paths and directories .git/.repo/out/node_modules/target/.gradle/.idea/.vscode are filtered during discovery and are not in discovered_files or skip buckets; with --mount, unselected/unowned mount subtrees are pruned before directory entry and are likewise not in discovered_files or skip buckets",
             },
             "counts_consistent": self.captured_files + self.skipped_files_total == self.discovered_files
                 && self.skipped_files_total == total_skip
@@ -537,7 +537,12 @@ pub(crate) fn capture_tree(opts: &IndexOptions) -> Result<CapturedTree> {
     //    is selected; unselected/unowned files are excluded before parent
     //    consistency, diagnostics and capture, never counted as skips/errors.
     let t_discover = Instant::now();
-    let discovered_all = discover_files(&root)?;
+    let discovered_all = discover_files(
+        &root,
+        selected_mount_set
+            .as_ref()
+            .map(|selected| (projects, selected)),
+    )?;
     mark!("discover", t_discover);
     let discovered: Vec<PathBuf> = match &selected_mount_set {
         Some(selected) => discovered_all
@@ -2817,10 +2822,54 @@ fn pack_range<'a>(pack: Option<&'a Mmap>, inp: &FileInput) -> &'a [u8] {
     &pack[start..end]
 }
 
+/// With an explicit `.repo` mount subset, decide before descending whether a
+/// directory is in scope. The complete manifest map still drives ownership:
+/// keep selected mounts, necessary ancestors leading to selected mounts, and
+/// ordinary subdirectories owned by selected mounts. Unselected nested mounts
+/// are pruned unless a selected descendant requires passing through them.
+/// File-level ownership filtering is retained after the walk.
+fn mount_scope_allows_dir(
+    root: &Path,
+    dir: &Path,
+    projects: &HashMap<String, String>,
+    selected_mounts: &HashSet<String>,
+) -> bool {
+    let Some(rel) = xref_core::path::normalize_path(root, dir) else {
+        // Let the walker fail/validate unusual path entries normally.
+        return true;
+    };
+    if rel.is_empty() {
+        return true;
+    }
+    if selected_mounts.iter().any(|mount| {
+        mount == &rel
+            || mount
+                .strip_prefix(&rel)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }) {
+        // Selected mount itself or a necessary ancestor path (possibly an
+        // unselected mount that contains a selected descendant mount).
+        return true;
+    }
+    crate::repo::project_entry_for(projects, &rel)
+        .is_some_and(|(mount, _)| selected_mounts.contains(mount))
+}
+
 /// Walk the tree honoring .gitignore and skipping heavy/generated directories.
 /// Returns every regular file yielded by the walker; size/language filtering
 /// happens during capture so each reason can be reported with its own count.
-fn discover_files(root: &Path) -> Result<Vec<PathBuf>> {
+/// With an explicit mount subset, directory entries are pruned before entering
+/// so unselected/unowned trees are neither enumerated nor allowed to block the
+/// selected scope with unrelated permission errors; necessary ancestors and
+/// selected ranges still fail closed on real walk errors.
+fn discover_files(
+    root: &Path,
+    mount_scope: Option<(&HashMap<String, String>, &HashSet<String>)>,
+) -> Result<Vec<PathBuf>> {
+    // WalkBuilder's filter_entry requires an owned/'static closure; keep the
+    // complete manifest ownership map and sorted selected set for pruning.
+    let root_owned = root.to_path_buf();
+    let owned_scope = mount_scope.map(|(projects, selected)| (projects.clone(), selected.clone()));
     let mut wb = WalkBuilder::new(root);
     wb.hidden(true)
         .parents(false)
@@ -2829,10 +2878,10 @@ fn discover_files(root: &Path) -> Result<Vec<PathBuf>> {
         .git_exclude(true)
         .require_git(false)
         .threads(1);
-    wb.filter_entry(|e| {
+    wb.filter_entry(move |e| {
         if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             let name = e.file_name().to_string_lossy();
-            !matches!(
+            if matches!(
                 name.as_ref(),
                 ".git"
                     | ".repo"
@@ -2842,10 +2891,14 @@ fn discover_files(root: &Path) -> Result<Vec<PathBuf>> {
                     | ".gradle"
                     | ".idea"
                     | ".vscode"
-            )
-        } else {
-            true
+            ) {
+                return false;
+            }
+            if let Some((projects, selected_mounts)) = &owned_scope {
+                return mount_scope_allows_dir(&root_owned, e.path(), projects, selected_mounts);
+            }
         }
+        true
     });
     let mut out = Vec::new();
     for entry in wb.build() {

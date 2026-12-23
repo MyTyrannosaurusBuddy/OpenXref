@@ -933,6 +933,213 @@ fn cli_selected_dirty_and_unknown_mounts_report_explicit_identity() {
     );
 }
 
+#[cfg(unix)]
+struct RestoreDirMode {
+    path: std::path::PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreDirMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[cfg(unix)]
+fn deny_dir_read(path: &Path) -> Option<RestoreDirMode> {
+    use std::os::unix::fs::PermissionsExt;
+    let original = fs::metadata(path).ok()?.permissions().mode() & 0o777;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).ok()?;
+    let guard = RestoreDirMode {
+        path: path.to_path_buf(),
+        mode: original,
+    };
+    match fs::read_dir(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Some(guard),
+        _ => {
+            // Running as root or on a filesystem where chmod 000 does not deny
+            // reads: restore and let the caller explicitly skip.
+            drop(guard);
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_unselected_permission_denied_does_not_block_selected_subset() {
+    let fx = fixture();
+    let binary = env!("CARGO_BIN_EXE_xref");
+
+    // Same selection no-op and fresh sibling-only build while the unselected
+    // mount-a tree is unreadable.
+    let index_sib = fx.tmp.path().join("index-sib");
+    let (ok, stderr, report) = run_index(binary, &fx.root, &index_sib, &["--mount", "mount-a2"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(report["noop"], false);
+    assert_eq!(report["files"], 1);
+    let gen_before = current(&index_sib);
+
+    let Some(denied_a) = deny_dir_read(&fx.root.join("mount-a")) else {
+        eprintln!(
+            "skipping unselected permission test: chmod 000 did not deny reads (running as root?)"
+        );
+        return;
+    };
+    let (ok, stderr, noop_report) =
+        run_index(binary, &fx.root, &index_sib, &["--mount", "mount-a2"]);
+    assert!(
+        ok,
+        "same selection with unreadable unselected mount must no-op: {stderr}"
+    );
+    assert_eq!(noop_report["noop"], true, "{noop_report}");
+    assert_eq!(noop_report["generation"], gen_before.as_str());
+    assert_eq!(current(&index_sib), gen_before);
+
+    let index_sib2 = fx.tmp.path().join("index-sib2");
+    let (ok, stderr, report) = run_index(binary, &fx.root, &index_sib2, &["--mount", "mount-a2"]);
+    assert!(
+        ok,
+        "unreadable unselected mount must not block selected sibling: {stderr}"
+    );
+    assert_eq!(report["files"], 1, "{report}");
+    assert_eq!(
+        report["selection"]["selected_mounts"],
+        serde_json::json!(["mount-a2"])
+    );
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(
+            index_sib2
+                .join("generations")
+                .join(current(&index_sib2))
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest["workspace_repositories"]["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|repo| repo["mount"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["mount-a2"]
+    );
+
+    // No-selector full indexing must still fail closed on the real permission error.
+    let index_full = fx.tmp.path().join("index-full-denied");
+    let (ok, stderr, _) = run_index(binary, &fx.root, &index_full, &[]);
+    assert!(
+        !ok,
+        "full discovery must still fail on an unreadable directory"
+    );
+    assert!(
+        stderr.to_lowercase().contains("permission")
+            || stderr.to_lowercase().contains("denied")
+            || stderr.to_lowercase().contains("walk"),
+        "unexpected full-walk error: {stderr}"
+    );
+    drop(denied_a);
+
+    // Parent selected: unreadable unselected nested mount-a/tools is pruned.
+    let Some(denied_tools) = deny_dir_read(&fx.root.join("mount-a/tools")) else {
+        eprintln!("skipping nested permission test: chmod 000 did not deny reads");
+        return;
+    };
+    let index_parent = fx.tmp.path().join("index-parent-denied");
+    let (ok, stderr, report) = run_index(binary, &fx.root, &index_parent, &["--mount", "mount-a"]);
+    assert!(
+        ok,
+        "unreadable unselected nested mount must be pruned: {stderr}"
+    );
+    assert_eq!(report["files"], 1, "{report}");
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(
+            index_parent
+                .join("generations")
+                .join(current(&index_parent))
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest["workspace_repositories"]["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|repo| repo["mount"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["mount-a"]
+    );
+    drop(denied_tools);
+
+    // Positive necessary-ancestor/child-only selection with the parent readable.
+    let index_tools = fx.tmp.path().join("index-tools-ok");
+    let (ok, stderr, report) = run_index(
+        binary,
+        &fx.root,
+        &index_tools,
+        &["--mount", "mount-a/tools"],
+    );
+    assert!(ok, "{stderr}");
+    assert_eq!(report["files"], 1);
+    assert_eq!(
+        report["selection"]["selected_mounts"],
+        serde_json::json!(["mount-a/tools"])
+    );
+
+    // Necessary ancestor unreadable must fail closed for child-only selection.
+    let Some(denied_parent) = deny_dir_read(&fx.root.join("mount-a")) else {
+        eprintln!("skipping necessary-ancestor permission test: chmod 000 did not deny reads");
+        return;
+    };
+    let index_child_fail = fx.tmp.path().join("index-child-parent-denied");
+    let (ok, stderr, _) = run_index(
+        binary,
+        &fx.root,
+        &index_child_fail,
+        &["--mount", "mount-a/tools"],
+    );
+    assert!(
+        !ok,
+        "unreadable necessary ancestor must fail closed, not silently skip"
+    );
+    assert!(
+        stderr.to_lowercase().contains("permission")
+            || stderr.to_lowercase().contains("denied")
+            || stderr.to_lowercase().contains("walk"),
+        "unexpected ancestor-walk error: {stderr}"
+    );
+    drop(denied_parent);
+
+    // Both parent and child selected succeed while an unselected sibling is denied.
+    let Some(denied_b) = deny_dir_read(&fx.root.join("mount-b")) else {
+        eprintln!("skipping sibling permission test: chmod 000 did not deny reads");
+        return;
+    };
+    let index_both = fx.tmp.path().join("index-both-sibling-denied");
+    let (ok, stderr, report) = run_index(
+        binary,
+        &fx.root,
+        &index_both,
+        &["--mount", "mount-a", "--mount", "mount-a/tools"],
+    );
+    assert!(
+        ok,
+        "unreadable unselected sibling must not block parent+child: {stderr}"
+    );
+    assert_eq!(report["files"], 2, "{report}");
+    assert_eq!(
+        report["selection"]["selected_mounts"],
+        serde_json::json!(["mount-a", "mount-a/tools"])
+    );
+    drop(denied_b);
+}
+
 #[test]
 fn cli_invalid_empty_unknown_and_ambiguous_selection_fails_closed_and_no_selector_is_unchanged() {
     let fx = fixture();

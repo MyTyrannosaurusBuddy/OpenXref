@@ -155,14 +155,21 @@ xref index <WORKSPACE> -o <INDEX> --mount a --mount a/tools --json
   staging generation 创建前报错，CURRENT/旧 generation 不变，绝不静默退回
   全量或按 project name 选中全部同名 mount。无 manifest/单仓 checkout 使用
   `--mount` 同样明确拒绝，不伪装多仓。省略 `--mount` 完全保持既有全量行为。
-- **所有权先于过滤（最长段边界）**：先基于**完整** manifest mount map 对每个
-  discovery 文件计算最长段边界 owner（`path == mount` 或 `mount/` 前缀），再仅
-  保留 owner 属于所选集合的文件；未选 mount 与不属于任何 mount 的文件在
-  parent 一致性、诊断分母、捕获/跳过统计与索引内容之前被排除，不计入
-  `discovered_files`/`skipped_files`/错误。选中 `a` 不会吞掉嵌套项目
-  `a/tools` 或同前缀 sibling `a2`；child-only 选 `a/tools` 只含该嵌套 mount；
-  同时选 `a` 与 `a/tools` 时两文件分别归属各自最长 owner，不重复计数。
-  同名 project 按 mount 区分，不按名称聚合。
+- **所有权先于过滤（最长段边界）与进入前 discovery 剪枝**：先基于**完整**
+  manifest mount map 在 `WalkBuilder` 的 `filter_entry` 进入目录前剪枝——只保留
+  所选 mount、其必要祖先路径（例：选 `a/tools` 必经未选的祖先 `a`，但 `a`
+  的普通旁支目录不进入）以及归属所选 mount 的普通子目录；不进入未选 nested
+  mount（除非其下还有明确选择的子 mount 作为必要祖先）。文件级仍按完整
+  manifest 计算最长段边界 owner（`path == mount` 或 `mount/` 前缀）再过滤，
+  仅保留 owner 属于所选集合的文件；未选 mount、无主文件与未选子树在 parent
+  一致性、诊断分母、捕获/跳过统计与索引内容之前被排除，不计入
+  `discovered_files`/`skipped_files`/错误。因此未选且无所选后代的仓即使目录
+  `chmod 000` 也不阻止所选子集索引/同选集 no-op（也不枚举其文件）；所选范围
+  或必经祖先真实不可读仍按现有 walk 错误 fail closed（不吞 Permission denied），
+  无 selector 全量语义保持不变。选中 `a` 不会吞掉嵌套项目 `a/tools` 或同前缀
+  sibling `a2`；child-only 选 `a/tools` 只含该嵌套 mount；同时选 `a` 与
+  `a/tools` 时两文件分别归属各自最长 owner，不重复计数。同名 project 按 mount
+  区分，不按名称聚合。
 - **捕获与身份**：只观测/捕获所选 mount；`workspace_repositories.repositories[]`
   只列所选 mount（按 mount 排序），每个条目沿用真实 Git HEAD/dirty/unknown 与
   HEAD tree blob 逐文件对拍口径；未选 mount 不进入可读文件、树、搜索、符号/refs
@@ -199,11 +206,16 @@ xref index <WORKSPACE> -o <INDEX> --mount a --mount a/tools --json
     dirty/unknown 所选身份；选择集合变化发布/旧代不可变/同选集 no-op/未选变化
     no-op；空/重复/未知/project-name/非法路径/单仓伪多仓 fail closed 与 CURRENT
     不变。
-  - `crates/xref-cli/tests/manifest_subset.rs` **6 passed**：真实 CLI `xref index`
+  - `crates/xref-cli/tests/manifest_subset.rs` **7 passed**（Unix 含真实
+    `chmod 000` 权限对照；运行在 root/不可制造权限拒绝时明确 skip 而非假称
+    通过）：真实 CLI `xref index`
     + 真实 TCP `xref serve` + `/workspace`/`/tree`/`/file`/`/file/symbols`/
     `/search`：标准 stub include、按 mount 选两仓（含两个同名 project mount 的
     `/workspace` 独立 name/mount/commit/文件/搜索）、同名 project/同相对文件不同
     commit、未选不可读/搜不到；parent-only/child-only 与 `./mount-a//` 规范化；
+    Unix 权限对照：未选 sibling/parent 目录 `chmod 000` 时选 a2 新索引/同选集
+    no-op/parent+child 成功且不进入未选子树，无 selector 全量仍失败，child-only
+    的必经祖先不可读仍 fail closed；
     selection 变化/无操作/旧 pinned server 冻结/错 pin 409；dirty/unknown 身份；
     非法/歧义/空选择失败且不发布、无 selector 全量回归。
   - 复现：`cargo test -p xref-index --test workspace_mount_subset`、
@@ -303,7 +315,7 @@ xref index <WORKSPACE> -o <INDEX> --mount a --mount a/tools --json
   unknown 且 `commit=null`；额外覆盖同字节换 HEAD 后新 generation pinned
   workspace 为 B、旧进程/回滚旧 generation 为 A，以及 legacy 原地补全发布。
 - `crates/xref-index/tests/workspace_mount_subset.rs` 5 项与
-  `crates/xref-cli/tests/manifest_subset.rs` 6 项（真实 CLI/TCP）：覆盖上述
+  `crates/xref-cli/tests/manifest_subset.rs` 7 项（真实 CLI/TCP，含 Unix 权限）：覆盖上述
   `--mount` 规范化/最长段边界归属/嵌套与同前缀 sibling/同名 project/集合变化与
   no-op/旧代不可变/未选零泄漏/符号与搜索隔离/dirty+unknown/fail-closed 负控。
 - 手工复现命令（在任意本地 Git 仓库或非 Git 目录）：
