@@ -1,9 +1,27 @@
 //! AOSP `repo` manifest support: map tree paths to their git project.
 //!
 //! `.repo/manifest.xml` is a small XML file that may `<include>` other
-//! manifests (paths relative to the including file). Projects map a
-//! subdirectory to a named repository; `<project name="X">` without `path`
-//! lives at `X`.
+//! manifests. Projects map a subdirectory to a named repository;
+//! `<project name="X">` without `path` lives at `X`.
+//!
+//! Supported include layouts (deterministic, fail-closed):
+//! - Legacy relative layout: includes resolve relative to the including
+//!   file's directory (for example `.repo/sub/common.xml` includes
+//!   `again.xml` at `.repo/sub/again.xml`).
+//! - Standard repo root stub layout: when `.repo/manifests` exists as a real
+//!   directory inside `.repo`, it is the manifest root. A root stub
+//!   `.repo/manifest.xml` containing `<include name="default.xml"/>` therefore
+//!   resolves `.repo/manifests/default.xml`; nested includes can resolve either
+//!   relative to the including file or relative to the manifest root.
+//! - For every include the including file's directory and the manifest root
+//!   are both checked. If only one candidate exists it is used. If both exist
+//!   and canonicalize to the same file it is used once. If both exist as
+//!   different files the include is rejected as ambiguous instead of silently
+//!   preferring one. If neither exists it is a missing-include error.
+//! - Include names must be safe relative paths (no absolute path, `..`,
+//!   backslash, colon or NUL). Root manifest, `.repo/manifests` and every
+//!   include target must canonicalize inside the `.repo` directory; symlinks
+//!   escaping that root are rejected.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,6 +33,15 @@ use quick_xml::Reader;
 /// Maximum include nesting.
 const MAX_DEPTH: usize = 16;
 const MAX_LOCAL_REVISION_BYTES: usize = 1024;
+
+/// Canonical manifest resolution roots for one checkout.
+struct ManifestRoots {
+    /// Canonical `.repo` directory; every manifest file must stay inside it.
+    repo_root: PathBuf,
+    /// Canonical `.repo/manifests` when present; otherwise includes only use
+    /// the including file's directory (legacy relative layout).
+    manifest_root: Option<PathBuf>,
+}
 
 /// `.repo` project mapping plus the one supported local-manifest override:
 /// `<extend-project name="..." revision="..."/>` for a single existing project.
@@ -37,18 +64,126 @@ pub fn load_projects(root: &Path) -> Result<HashMap<String, String>> {
 /// `<project revision=...>` attributes remain ignored as identity declarations;
 /// only the documented local-manifest override form is recorded separately.
 pub fn load_workspace_projects(root: &Path) -> Result<WorkspaceProjects> {
-    let manifest = root.join(".repo").join("manifest.xml");
+    let repo_dir = root.join(".repo");
+    let manifest = repo_dir.join("manifest.xml");
     if !manifest.is_file() {
         return Ok(WorkspaceProjects::default());
     }
+    let repo_root = repo_dir
+        .canonicalize()
+        .with_context(|| format!("resolve manifest root {}", repo_dir.display()))?;
+    let manifest_root = resolve_manifest_root(&repo_root)?;
+    let manifest_canon = manifest
+        .canonicalize()
+        .with_context(|| format!("resolve manifest {}", manifest.display()))?;
+    anyhow::ensure!(
+        manifest_canon.starts_with(&repo_root),
+        "root manifest escapes .repo manifest root"
+    );
+    anyhow::ensure!(
+        manifest_canon.is_file(),
+        "root manifest is not a regular file"
+    );
+    let roots = ManifestRoots {
+        repo_root,
+        manifest_root,
+    };
     let mut projects = HashMap::new();
     let mut visited = HashSet::new();
-    parse_manifest(&manifest, 0, &mut visited, &mut projects)?;
+    parse_manifest(&manifest_canon, 0, &mut visited, &mut projects, &roots)?;
     let revision_overrides = parse_local_manifests(root, &projects)?;
     Ok(WorkspaceProjects {
         projects,
         revision_overrides,
     })
+}
+
+fn resolve_manifest_root(repo_root: &Path) -> Result<Option<PathBuf>> {
+    let dir = repo_root.join("manifests");
+    match dir.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("inspect manifest root {}", dir.display()))
+        }
+        Ok(_) => {
+            let canon = dir
+                .canonicalize()
+                .with_context(|| format!("resolve manifest root {}", dir.display()))?;
+            anyhow::ensure!(
+                canon.starts_with(repo_root),
+                "manifest root escapes .repo manifest root"
+            );
+            anyhow::ensure!(canon.is_dir(), "manifest root is not a directory");
+            Ok(Some(canon))
+        }
+    }
+}
+
+/// Normalize an include name as a safe relative path under the manifest root.
+fn clean_include_name(name: &str) -> Result<String> {
+    anyhow::ensure!(!name.is_empty(), "empty manifest include path");
+    anyhow::ensure!(
+        !name.starts_with('/'),
+        "absolute manifest include path is not allowed: {name}"
+    );
+    anyhow::ensure!(
+        !name.contains('\\') && !name.contains(':') && !name.contains('\0'),
+        "unsupported characters in manifest include path: {name}"
+    );
+    let mut parts = Vec::new();
+    for part in name.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => anyhow::bail!("manifest include path escapes manifest root: {name}"),
+            other => parts.push(other),
+        }
+    }
+    anyhow::ensure!(!parts.is_empty(), "empty manifest include path");
+    Ok(parts.join("/"))
+}
+
+fn resolve_include(name: &str, including_file: &Path, roots: &ManifestRoots) -> Result<PathBuf> {
+    let clean = clean_include_name(name)?;
+    let including_dir = including_file.parent().unwrap_or(Path::new("."));
+    let mut candidates = vec![including_dir.join(&clean)];
+    if let Some(manifest_root) = &roots.manifest_root {
+        let from_root = manifest_root.join(&clean);
+        if from_root != candidates[0] {
+            candidates.push(from_root);
+        }
+    }
+    let mut resolved: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        match candidate.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect manifest include {}", candidate.display()))
+            }
+            Ok(_) => {}
+        }
+        let canon = candidate
+            .canonicalize()
+            .with_context(|| format!("resolve manifest include {}", candidate.display()))?;
+        anyhow::ensure!(
+            canon.starts_with(&roots.repo_root),
+            "manifest include escapes .repo manifest root: {name}"
+        );
+        anyhow::ensure!(
+            canon.is_file(),
+            "manifest include is not a regular file: {name}"
+        );
+        if !resolved.iter().any(|existing| existing == &canon) {
+            resolved.push(canon);
+        }
+    }
+    match resolved.len() {
+        0 => anyhow::bail!("manifest include not found: {name}"),
+        1 => Ok(resolved.remove(0)),
+        _ => anyhow::bail!(
+            "ambiguous manifest include {name}: exists both relative to the including file and under the manifest root"
+        ),
+    }
 }
 
 fn parse_local_manifests(
@@ -260,6 +395,7 @@ fn parse_manifest(
     depth: usize,
     visited: &mut HashSet<PathBuf>,
     out: &mut HashMap<String, String>,
+    roots: &ManifestRoots,
 ) -> Result<()> {
     anyhow::ensure!(depth < MAX_DEPTH, "manifest include depth exceeded");
     let canon = path
@@ -273,15 +409,14 @@ fn parse_manifest(
         .with_context(|| format!("read manifest {}", canon.display()))?;
     let mut reader = Reader::from_str(&text);
     reader.config_mut().trim_text(true);
-    let base = canon.parent().unwrap_or(Path::new(".")).to_path_buf();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.name().as_ref() {
                 "include" => {
                     let name = attr(&e, "name")?;
-                    let include_path = base.join(name);
-                    parse_manifest(&include_path, depth + 1, visited, out)?;
+                    let include_path = resolve_include(&name, &canon, roots)?;
+                    parse_manifest(&include_path, depth + 1, visited, out, roots)?;
                 }
                 "project" => {
                     let name = match attr(&e, "name") {
@@ -597,5 +732,304 @@ mod tests {
     fn missing_manifest_is_empty() {
         let dir = tempfile::tempdir().unwrap();
         assert!(load_projects(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_standard_stub_manifest_root_nested_and_coexisting_legacy_include() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".repo/manifest.xml",
+            r#"<manifest>
+                 <include name="default.xml"/>
+                 <include name="legacy/extra.xml"/>
+               </manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/manifests/default.xml",
+            r#"<manifest>
+                 <include name="sub/common.xml"/>
+                 <project name="shared/project" path="mount-one"/>
+                 <project name="shared/project" path="mount-two"/>
+               </manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/manifests/sub/common.xml",
+            r#"<manifest>
+                 <include name="again.xml"/>
+                 <include name="root-extra.xml"/>
+                 <project name="platform/nested" path="nested"/>
+               </manifest>"#,
+        );
+        // Relative to the including file (sub/again.xml).
+        write(
+            dir.path(),
+            ".repo/manifests/sub/again.xml",
+            r#"<manifest><project name="platform/sub-again" path="sub-again"/></manifest>"#,
+        );
+        // Relative to the manifest root (.repo/manifests/root-extra.xml).
+        write(
+            dir.path(),
+            ".repo/manifests/root-extra.xml",
+            r#"<manifest><project name="platform/root-extra" path="root-extra"/></manifest>"#,
+        );
+        // Legacy relative include coexisting with the standard manifest root.
+        write(
+            dir.path(),
+            ".repo/legacy/extra.xml",
+            r#"<manifest><project name="platform/legacy" path="legacy-mount"/></manifest>"#,
+        );
+
+        let projects = load_projects(dir.path()).unwrap();
+        assert_eq!(projects.len(), 6);
+        assert_eq!(projects["mount-one"], "shared/project");
+        assert_eq!(projects["mount-two"], "shared/project");
+        assert_eq!(projects["nested"], "platform/nested");
+        assert_eq!(projects["sub-again"], "platform/sub-again");
+        assert_eq!(projects["root-extra"], "platform/root-extra");
+        assert_eq!(projects["legacy-mount"], "platform/legacy");
+        assert_eq!(
+            project_entry_for(&projects, "mount-one/src/same.c"),
+            Some(("mount-one", "shared/project"))
+        );
+        assert_eq!(
+            project_entry_for(&projects, "mount-two/src/same.c"),
+            Some(("mount-two", "shared/project"))
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_include_when_both_manifest_layouts_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".repo/manifest.xml",
+            r#"<manifest><include name="conflict.xml"/></manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/conflict.xml",
+            r#"<manifest><project name="legacy/project" path="legacy-mount"/></manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/manifests/conflict.xml",
+            r#"<manifest><project name="standard/project" path="standard-mount"/></manifest>"#,
+        );
+        let error =
+            load_workspace_projects(dir.path()).expect_err("ambiguous include must fail closed");
+        assert!(
+            error.to_string().contains("ambiguous manifest include"),
+            "unexpected error: {error:#}"
+        );
+        assert!(load_projects(dir.path()).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_absolute_escaping_and_unsupported_include_names() {
+        for name in [
+            "missing.xml",
+            "/tmp/outside.xml",
+            "../outside.xml",
+            "sub/../../outside.xml",
+            "sub\\common.xml",
+            "C:/outside.xml",
+            "./",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write(
+                dir.path(),
+                "outside.xml",
+                r#"<manifest><project name="outside/project" path="outside-mount"/></manifest>"#,
+            );
+            write(
+                dir.path(),
+                ".repo/manifest.xml",
+                &format!(r#"<manifest><include name="{name}"/></manifest>"#),
+            );
+            write(
+                dir.path(),
+                ".repo/manifests/default.xml",
+                r#"<manifest><project name="standard/project" path="standard-mount"/></manifest>"#,
+            );
+            write(
+                dir.path(),
+                ".repo/sub/common.xml",
+                r#"<manifest><project name="inside/project" path="inside-mount"/></manifest>"#,
+            );
+            assert!(
+                load_workspace_projects(dir.path()).is_err(),
+                "include name {name:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn include_depth_limit_is_enforced_in_standard_manifest_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".repo/manifest.xml",
+            r#"<manifest><include name="m0.xml"/></manifest>"#,
+        );
+        // root depth 0 -> m0 depth 1 -> ... -> m14 depth 15 (allowed).
+        for level in 0..14 {
+            write(
+                dir.path(),
+                &format!(".repo/manifests/m{level}.xml"),
+                &format!(
+                    r#"<manifest><include name="m{}.xml"/></manifest>"#,
+                    level + 1
+                ),
+            );
+        }
+        write(
+            dir.path(),
+            ".repo/manifests/m14.xml",
+            r#"<manifest><project name="platform/deep-ok" path="deep-ok"/></manifest>"#,
+        );
+        let projects = load_projects(dir.path()).unwrap();
+        assert_eq!(projects["deep-ok"], "platform/deep-ok");
+
+        write(
+            dir.path(),
+            ".repo/manifests/m14.xml",
+            r#"<manifest><include name="m15.xml"/></manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/manifests/m15.xml",
+            r#"<manifest><project name="platform/too-deep" path="too-deep"/></manifest>"#,
+        );
+        let error = load_projects(dir.path()).expect_err("include depth 16 must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("manifest include depth exceeded"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escapes_are_rejected_and_same_file_alias_is_allowed() {
+        use std::os::unix::fs::symlink;
+
+        // Include symlink pointing outside .repo.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "outside.xml",
+            r#"<manifest><project name="outside/project" path="outside-mount"/></manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/manifest.xml",
+            r#"<manifest><include name="link.xml"/></manifest>"#,
+        );
+        symlink(
+            dir.path().join("outside.xml"),
+            dir.path().join(".repo/link.xml"),
+        )
+        .unwrap();
+        let error = load_projects(dir.path()).expect_err("escaping include symlink must fail");
+        assert!(
+            error.to_string().contains("escapes .repo manifest root"),
+            "unexpected error: {error:#}"
+        );
+
+        // Standard manifest file symlink pointing outside .repo.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "outside.xml",
+            r#"<manifest><project name="outside/project" path="outside-mount"/></manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/manifest.xml",
+            r#"<manifest><include name="default.xml"/></manifest>"#,
+        );
+        std::fs::create_dir_all(dir.path().join(".repo/manifests")).unwrap();
+        symlink(
+            dir.path().join("outside.xml"),
+            dir.path().join(".repo/manifests/default.xml"),
+        )
+        .unwrap();
+        assert!(load_projects(dir.path()).is_err());
+
+        // .repo/manifests directory symlink pointing outside .repo.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "outside/default.xml",
+            r#"<manifest><project name="outside/project" path="outside-mount"/></manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/manifest.xml",
+            r#"<manifest><include name="default.xml"/></manifest>"#,
+        );
+        symlink(
+            dir.path().join("outside"),
+            dir.path().join(".repo/manifests"),
+        )
+        .unwrap();
+        assert!(load_projects(dir.path()).is_err());
+
+        // Root manifest symlink pointing outside .repo.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "outside.xml",
+            r#"<manifest><project name="outside/project" path="outside-mount"/></manifest>"#,
+        );
+        std::fs::create_dir_all(dir.path().join(".repo")).unwrap();
+        symlink(
+            dir.path().join("outside.xml"),
+            dir.path().join(".repo/manifest.xml"),
+        )
+        .unwrap();
+        assert!(load_projects(dir.path()).is_err());
+
+        // Same canonical target via two layouts is not ambiguous: use it once.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".repo/manifest.xml",
+            r#"<manifest><include name="conflict.xml"/></manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/manifests/conflict.xml",
+            r#"<manifest><project name="shared/alias" path="alias-mount"/></manifest>"#,
+        );
+        symlink(
+            dir.path().join(".repo/manifests/conflict.xml"),
+            dir.path().join(".repo/conflict.xml"),
+        )
+        .unwrap();
+        let projects = load_projects(dir.path()).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects["alias-mount"], "shared/alias");
+
+        // Root manifest symlink into .repo/manifests (standard repo layout) is
+        // allowed when its canonical target stays inside .repo.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".repo/manifests/default.xml",
+            r#"<manifest><project name="standard/project" path="standard-mount"/></manifest>"#,
+        );
+        symlink(
+            dir.path().join(".repo/manifests/default.xml"),
+            dir.path().join(".repo/manifest.xml"),
+        )
+        .unwrap();
+        let projects = load_projects(dir.path()).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects["standard-mount"], "standard/project");
     }
 }

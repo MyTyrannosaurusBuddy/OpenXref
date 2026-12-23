@@ -195,8 +195,12 @@ provenance**：
 local_manifests/*.xml` 中单一受支持形式 `<extend-project name="..." revision="..."/>`
 对单个已存在且名称唯一项目声明的 revision override（独立记录于
 `revision_override`，不冒充实际 commit；主 manifest 声明仍不入身份/不泄漏）。
-AOSP 全量多仓、完整 repo manifest 方言、`remove-project`/`<project>`/`include`
-local override、远端同步、repo filter、嵌套 worktree 和历史导航仍不在本切片。
+标准 repo root manifest stub 与 include 根解析（#126：标准
+`.repo/manifests/` 布局、旧相对 include 布局、多级 include、显式歧义/
+symlink 逃逸拒绝）已支持；AOSP 全量多仓、完整 repo manifest 方言（groups/
+remote/default revision/`remove-project` 等）、`remove-project`/`<project>`/
+`include` local override、manifest 子集选择、远端同步、repo filter、嵌套
+worktree 和历史导航仍不在本切片。
 请求可带
 `snapshot_id`；不匹配返回 `409 snapshot_mismatch`，与其它快照 API 一致。更详细的
 抓取与证明规则见 `docs/source-provenance.md`。

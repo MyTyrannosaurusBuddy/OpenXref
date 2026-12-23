@@ -19,9 +19,12 @@
   声明只作为 `revision_override` 元数据分别呈现；实际 `source_revision.commit`
   / `observed_head` / HTTP `revision` 始终来自真实 mount HEAD。非法/不支持
   形式 fail closed（构建报错，不发布/不改旧快照）。
-- 暂不覆盖：AOSP 全量多仓/嵌套 worktree、完整 repo manifest/local manifest 方言
-  （`remove-project`/`project`/`include` 等 local override、path override）、
-  远端同步、repo filter、历史导航、完整多仓库分布式模型。
+- 标准 repo root manifest stub 与 include 根解析由 #126 支持（见下节）；仍不覆盖：
+  AOSP 全量多仓/嵌套 worktree、完整 repo manifest/local manifest 方言
+  （主 manifest 的 `remove-project`/`extend-project`、local override 的
+  `remove-project`/`project`/`include`/path override、groups/remote/default
+  revision 选择等）、远端同步、repo filter、manifest 子集选择、历史导航、完整
+  多仓库分布式模型。
 
 ## 多仓 `.repo` mount 的版本化元数据（#33 新切片）
 
@@ -90,6 +93,36 @@
   `workspace_repositories` 区块：仅修改 local override 声明也会发布新
   generation（复用内容 facts），旧 generation manifest 与已加载/回滚快照保持
   原值，相同声明重跑仍 no-op。
+
+## 标准 repo manifest stub 与 include 根解析（#126）
+
+`crates/xref-index/src/repo.rs` 支持以下确定性的 manifest 布局（仅合成 fixture
+测试；不读取真实源码/坐标）：
+
+- **旧相对 include 布局**：`.repo/manifest.xml` 及 include 以 including file 的
+  父目录为基准（如 `.repo/sub/common.xml` 的 `again.xml` 解析为
+  `.repo/sub/again.xml`）。
+- **标准 repo stub 布局**：当 `.repo/manifests` 是 `.repo` 内真实目录时，它是
+  manifest root。顶层 `.repo/manifest.xml` 可为
+  `<manifest><include name="default.xml"/></manifest>` stub，解析到
+  `.repo/manifests/default.xml`；多级嵌套 include 既可相对 including file 父
+  目录，也可相对 manifest root 解析（如 `.repo/manifests/sub/nested.xml` 的
+  `root-extra.xml` 解析到 `.repo/manifests/root-extra.xml`）。根 manifest 为
+  `.repo/manifests` 内文件的 symlink 且 canonical 仍在 `.repo` 内时同样支持。
+- **每 include 的明确规则**：同时计算候选 A（including file 父目录）与候选 B
+  （manifest root，若存在）；只有 A/B 之一存在时使用它；两者 canonical 为同一
+  文件时使用一次；两者都存在且为不同文件时显式报错 `ambiguous manifest
+  include`（不按先后隐式取一个）；都不存在时报 `manifest include not found`。
+- **安全边界**：include name 必须是安全相对路径（拒绝空路径、绝对路径、`..`、
+  反斜杠、冒号、NUL）；根 manifest、`.repo/manifests` 目录与每个 include 目标
+  canonical 后必须位于 `.repo` 真实根内，symlink 引出 `.repo` 一律报错；保留
+  `MAX_DEPTH=16`、`visited` 循环检测与缺失 include 报错，不静默加载错误文件。
+- **身份不变**：项目仍按 mount 映射与排序；同名 project 按 mount 区分不合并；
+  `source_revision` 仍只以各 mount 实际 HEAD/dirty/unknown 与捕获文件 blob
+  对拍为准，不用 manifest 声明 revision 冒充 commit；旧 generation 不可变。
+- **仍未支持**：主 manifest `<remove-project>`/`<extend-project>`、groups/
+  remote/default revision 选择、include URL/子集选择、local manifest 其他元素
+  形式、AOSP 全量多仓/嵌套 worktree、repo filter、历史导航（后续子票）。
 
 ## 捕获与 no-op 判定
 
@@ -194,7 +227,8 @@ curl -s 'http://127.0.0.1:7891/api/v1/workspace?snapshot_id=<generation>'
 
 ## 未验证
 
-- 未做 AOSP 多仓/repo manifest revision、嵌套 worktree/mount、repo filter、
-  历史/分支导航（明确不在本切片）。
+- 未做 AOSP 全量多仓/嵌套 worktree、repo manifest 完整方言（groups/remote/
+  default revision/remove-project 等）、manifest 项目子集选择、repo filter、
+  历史/分支导航（明确不在本切片）；#126 已支持标准 stub 与 include 根解析。
 - 未改 v1 `search`/`file`/`xref/spans` 契约（#42 范围）。
 - 未验证 filters/clean-smudge 定制配置下的精确 commit（按上节保守降级）。

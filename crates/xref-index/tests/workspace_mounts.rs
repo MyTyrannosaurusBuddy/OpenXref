@@ -493,3 +493,188 @@ fn unverifiable_and_non_git_mounts_are_explicit_unknown_without_absolute_paths()
         "missing-mount"
     );
 }
+
+#[test]
+fn standard_stub_manifest_root_two_real_git_mounts_same_name_same_file_and_unknowns() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        ".repo/manifest.xml",
+        r#"<manifest><include name="default.xml"/></manifest>"#,
+    );
+    write(
+        root.path(),
+        ".repo/manifests/default.xml",
+        r#"<manifest>
+             <include name="sub/nested.xml"/>
+             <project name="shared/project" path="mount-one" revision="declared/one"/>
+             <project name="shared/project" path="mount-two" revision="declared/two"/>
+             <project name="plain/project" path="plain-mount"/>
+             <project name="missing/project" path="missing-mount"/>
+           </manifest>"#,
+    );
+    write(
+        root.path(),
+        ".repo/manifests/sub/nested.xml",
+        r#"<manifest><include name="root-extra.xml"/></manifest>"#,
+    );
+    write(
+        root.path(),
+        ".repo/manifests/root-extra.xml",
+        r#"<manifest><project name="extra/project" path="extra-mount"/></manifest>"#,
+    );
+    write(
+        root.path(),
+        "extra-mount/extra.c",
+        "int extra_fn(void) { return 9; }\n",
+    );
+    write(
+        root.path(),
+        "plain-mount/a.c",
+        "int plain_fn(void) { return 0; }\n",
+    );
+    let remote_one = "https://example.invalid/private-one.git";
+    let remote_two = "https://example.invalid/private-two.git";
+    let mount_one = root.path().join("mount-one");
+    let mount_two = root.path().join("mount-two");
+    let commit_one = init_mount(
+        &mount_one,
+        "actual-one",
+        "int same_fn(void) { return 1; }\n",
+        remote_one,
+    );
+    let commit_two = init_mount(
+        &mount_two,
+        "actual-two",
+        "int same_fn(void) { return 2; }\n",
+        remote_two,
+    );
+    assert_ne!(commit_one, commit_two);
+
+    let report_a = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let (gen_a, manifest_a) = manifest_for(idx.path());
+    assert_eq!(report_a.generation, gen_a);
+    let repositories = manifest_a["workspace_repositories"]["repositories"]
+        .as_array()
+        .unwrap();
+    let mounts: Vec<&str> = repositories
+        .iter()
+        .map(|entry| entry["mount"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        mounts,
+        vec![
+            "extra-mount",
+            "missing-mount",
+            "mount-one",
+            "mount-two",
+            "plain-mount"
+        ]
+    );
+    assert_eq!(repositories.len(), 5);
+    let one = repository_by_mount(&manifest_a, "mount-one");
+    assert_eq!(one["name"], "shared/project");
+    assert_eq!(one["files"], 1);
+    assert_eq!(one["source_revision"]["status"], "clean");
+    assert_eq!(one["source_revision"]["commit"], commit_one.as_str());
+    assert_eq!(one["source_revision"]["observed_head"], commit_one.as_str());
+    let two = repository_by_mount(&manifest_a, "mount-two");
+    assert_eq!(two["name"], "shared/project");
+    assert_eq!(two["files"], 1);
+    assert_eq!(two["source_revision"]["status"], "clean");
+    assert_eq!(two["source_revision"]["commit"], commit_two.as_str());
+    assert_eq!(two["source_revision"]["observed_head"], commit_two.as_str());
+    assert_ne!(
+        one["source_revision"]["capture"]["source_fingerprint"],
+        two["source_revision"]["capture"]["source_fingerprint"]
+    );
+    let extra = repository_by_mount(&manifest_a, "extra-mount");
+    assert_eq!(extra["name"], "extra/project");
+    assert_eq!(extra["files"], 1);
+    assert_eq!(extra["source_revision"]["kind"], "directory");
+    assert_eq!(extra["source_revision"]["status"], "unknown");
+    assert!(extra["source_revision"]["commit"].is_null());
+    let plain = repository_by_mount(&manifest_a, "plain-mount");
+    assert_eq!(plain["name"], "plain/project");
+    assert_eq!(plain["files"], 1);
+    assert_eq!(plain["source_revision"]["kind"], "directory");
+    assert_eq!(plain["source_revision"]["status"], "unknown");
+    assert!(plain["source_revision"]["commit"].is_null());
+    let missing = repository_by_mount(&manifest_a, "missing-mount");
+    assert_eq!(missing["files"], 0);
+    assert_eq!(missing["source_revision"]["kind"], "unknown");
+    assert_eq!(missing["source_revision"]["status"], "unknown");
+    assert!(missing["source_revision"]["commit"].is_null());
+    assert!(missing["source_revision"]["observed_head"].is_null());
+
+    let block_text = serde_json::to_string(&manifest_a["workspace_repositories"]).unwrap();
+    for forbidden in [
+        root.path().to_str().unwrap(),
+        remote_one,
+        remote_two,
+        "declared/one",
+        "declared/two",
+    ] {
+        assert!(
+            !block_text.contains(forbidden),
+            "workspace_repositories leaked {forbidden:?}: {block_text}"
+        );
+    }
+
+    let old_reader = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(
+        old_reader.workspace_repositories_metadata().unwrap()["repositories"][2]["source_revision"]
+            ["commit"],
+        commit_one.as_str()
+    );
+
+    // Update mount-one content/HEAD: B publishes new commit for mount-one while
+    // mount-two stays at its commit; old A generation/reader do not drift.
+    write(
+        &mount_one,
+        "src/same.c",
+        "int same_fn(void) { return 10; }\n",
+    );
+    git(&mount_one, &["add", "src/same.c"]);
+    git(&mount_one, &["commit", "-q", "-m", "mount-one update"]);
+    let commit_one_b = git(&mount_one, &["rev-parse", "HEAD"]);
+    assert_ne!(commit_one, commit_one_b);
+    let report_b = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(!report_b.noop);
+    let (gen_b, manifest_b) = manifest_for(idx.path());
+    assert_ne!(gen_a, gen_b);
+    let one_b = repository_by_mount(&manifest_b, "mount-one");
+    assert_eq!(one_b["source_revision"]["status"], "clean");
+    assert_eq!(one_b["source_revision"]["commit"], commit_one_b.as_str());
+    assert_eq!(
+        repository_by_mount(&manifest_b, "mount-two")["source_revision"]["commit"],
+        commit_two.as_str()
+    );
+    let old_on_disk: Value = serde_json::from_slice(
+        &fs::read(
+            idx.path()
+                .join("generations")
+                .join(&gen_a)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        repository_by_mount(&old_on_disk, "mount-one")["source_revision"]["commit"],
+        commit_one.as_str()
+    );
+    assert_eq!(
+        repository_by_mount(&old_on_disk, "mount-two")["source_revision"]["commit"],
+        commit_two.as_str()
+    );
+    assert_eq!(
+        old_reader.workspace_repositories_metadata().unwrap()["repositories"][2]["source_revision"]
+            ["commit"],
+        commit_one.as_str()
+    );
+    let noop = build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    assert!(noop.noop);
+    assert_eq!(noop.generation, gen_b);
+}
