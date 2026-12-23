@@ -132,6 +132,9 @@ jobs:
       - name: Symbol substring trigram Rust probe harness negative controls
         shell: bash
         run: python3 tools/test_bench_symbol_substring_trigram_rust.py -v
+      - name: Symbol substring trigram sidecar harness negative controls
+        shell: bash
+        run: python3 tools/test_bench_symbol_substring_trigram_sidecar.py -v
       - name: Release gate unit tests
         shell: bash
         run: |
