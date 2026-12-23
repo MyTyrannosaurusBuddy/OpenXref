@@ -293,6 +293,16 @@ basename 前缀查询 #90 的 `/api/v1/files/basename-prefix` 也列入 `endpoin
 （4096 行之后未知，`budget_exhausted` 为部分结果，`missing_qualification_metadata`
 不是无匹配；现有索引只有 `idx_symbols_name(name)`、没有 `(name, container)`
 复合索引，不是全库/复合索引限定名搜索）。既有字段保持不变。详见 §8.10。
+固定快照递归后代目录 Top-K #123 的 `/api/v1/tree/descendants` 也列入
+`endpoints`；`features.tree_descendant_top_k` 如实反映本进程是否经
+`--tree-descendants` 显式 opt-in（默认 `false`，路由返回
+`409 tree_descendant_unavailable`）；`limits` 增加
+`tree_descendant_limit_default=20`、`tree_descendant_limit_max=100`、
+`tree_descendant_max_bytes=4096`；顶层 `tree_descendant` 对象给出
+`enabled`、`loopback_only=true`、`query_work_note` 与 `limitation`，如实说明
+查询为一次有界下界二分 + 至多 K+1 次路径检查，二分探测可能触及无关路径、
+顺扫可能多检查一次不匹配边界，预处理（`dir_paths_sorted`）只在快照构建时
+做一次、不在每次 HTTP 请求重复。既有字段保持不变。详见 §8.12。
 固定快照单目录历史 #93 的 `/api/v1/directory/history` 也列入 `endpoints`，
 独立 `features.directory_history=true`，`limits` 增加
 `directory_history_commit_scan_default=256`、
@@ -3764,3 +3774,101 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     构建检查）通过；`cd web && npm run test:ui` 全量通过；
     `XREF_BIN=... npx playwright test -c playwright.real.config.ts
     symbol-qualified-real.e2e.ts` 通过。
+
+## 8.12 `GET /api/v1/tree/descendants`（#123 固定快照递归后代目录 Top-K，显式 opt-in）
+
+独立只读路由 `GET /api/v1/tree/descendants`（与旧 `/api/v1/tree` 无冲突），
+薄转发到已验收的 #120
+`Searcher::directory_descendant_top_k(snapshot_id, directory, Some(limit))`
+**一次**，直接复用快照共享的 `PathDirectoryIndex.dir_paths_sorted`；不在
+HTTP 层另建目录索引、重新扫描、collect 子树或排序。不改旧 `/api/v1/tree`
+`depth=1` 或旧递归 HTTP、不新增 Web/续页/cursor/total/跨项目/复杂谓词，也不改
+正式 schema/`INDEX_FORMAT`。
+
+**显式启用与 loopback 边界**：
+
+- 默认关闭：未启用时路由仍注册，但 `GET` 返回 typed
+  `409 tree_descendant_unavailable`（`retryable=false`，错误码已加入
+  `docs/api/schemas/error.schema.json`），无 `entries`/`work`/`directory`/
+  `truncated`。
+- `xref serve --tree-descendants` 显式启用；启用时 `serve()` 在打开任何 index
+  pool/router **之前**校验 `--bind` 必须是 loopback，否则启动立即失败（stderr
+  含 `loopback`），即使索引路径不存在也先报 loopback 错误。程序化嵌入可用
+  `xref_server::router_with_workers_and_tree_descendants(..., true)`；旧 router
+  构造函数保持默认关闭。
+
+**请求**：严格只接受 `snapshot_id`、`directory`、可选 `limit` 三个参数。
+
+- **严格三参数白名单与一次编码**：key 与 value 各 percent-decode 一次 + 有效
+  UTF-8 校验，只判定不写回，不二次解码；未知参数（含 `path`/`prefix`/`offset`/
+  `cursor`/`depth` 及编码 key）、重复 decoded key（含编码变体）、畸形 `%`、
+  非法/截断 UTF-8 一律 typed `400 bad_request`。
+- **目录输入与别名**：`directory` 经一次 URL/form 解码后原样交给 #120 的共享
+  `clean_rel_path` 规范化；`""`/`/`/`.`/`./` 均为根，首尾斜杠、重复分隔符
+  （`a//b`）、`.`/`..`（`a/x/../b`、`a/b/../b`）与反斜杠解析为同一 canonical
+  directory，同目录别名返回同一结果集。逃出根的 `..`、NUL、超过 4096 UTF-8
+  字节为 `400 bad_request`；4096 字节边界合法。
+- **`limit`**：严格十进制整数，默认 20，范围 `1..=100`，不 clamp；`0`、`101`、
+  空、非数字、`+1`/`%2B1`、小数、负数、重复参数均 `400 bad_request`。
+- **pin 优先**：`snapshot_id` 必填且非空（缺失/空为 `400 bad_request`）；与
+  当前已加载快照不一致（含旧/其他代 pin）为 typed `409 snapshot_mismatch`，
+  由 `check_snapshot` 在 `limit`/`directory` 校验与库查询之前判定；错 pin 同时
+  带非法输入仍为 409；绝不切 CURRENT、读工作树或回落。
+- **错误映射**：库 `InvalidLimit`/`InvalidDirectory` → `400 bad_request`；
+  `SnapshotMismatch` → `409 snapshot_mismatch`。
+- **HEAD**：显式 `HEAD` handler 返回 `405 Method Not Allowed` +
+  `Allow: GET`、空 body，不提取 query、不执行数据库查询、零副作用；随后 GET
+  结果不变（禁用状态下同样 405 而非穿透 GET）。
+
+**返回（200）**：精确 6 个顶层字段：`snapshot_id`、`directory`（实际规范目录，
+`""` 为根）、`limit`、`entries[]`、`truncated` 与 `work`：
+
+- `entries[]` 每项只含 `{ "path": <canonical descendant directory path> }`，
+  不含查询目录自身或任何文件；按 canonical path UTF-8 字节升序；路径段边界
+  匹配（`a/b` 只匹配 `a/b/...`，不混入 `a/bc`/`a/b2`/`a/b!x`）。
+- `truncated`：仅在观察到第 K+1 个匹配后代目录时为 true；恰好 K 或空结果为
+  false；K+1 只证明还有更多，不返回或推断总数；无续页/cursor。
+- `work` 原样透出 #120 计数（不在 HTTP 层重新计数）：
+  `algorithm`、`binary_search_probes`、`sequential_paths_checked`、
+  `paths_accessed`（= 两者之和）、`entries_returned`。**口径**：查询是
+  **一次有界下界二分 + 至多 K+1 次顺序路径检查**；二分探测可能触及无关路径，
+  顺扫可能多检查一次不匹配边界；预处理 `dir_paths_sorted` 只在快照构建时做
+  一次，不计入查询 work，也不因 HTTP 请求重复。
+
+**Capabilities**：`endpoints` 包含 `/api/v1/tree/descendants`；
+`features.tree_descendant_top_k` 与顶层 `tree_descendant.enabled` 如实区分
+禁用/启用；`limits` 增加 `tree_descendant_limit_default=20`、
+`tree_descendant_limit_max=100`、`tree_descendant_max_bytes=4096`；顶层
+`tree_descendant` 声明 `loopback_only=true`、`query_work_note` 与
+`limitation`（"一次有界下界二分 + 至多 K+1 次路径检查"、探测可能触及无关路径、
+边界检查可能多读一条不匹配路径、预处理仅快照构建一次、不是全量统计/续页）。
+既有 `tree_direct_children_pagination`、`tree_page_size_max` 等字段保持不变。
+
+**测试与复现**：
+
+- `crates/xref-server/tests/tree_descendants.rs` **2 passed**：默认关闭
+  typed 409/HEAD 405/capabilities 文案与 limits/旧 tree depth=1 可用；
+  enabled 与 #120 库 page 逐项对拍（directory/entries/truncated/work）、别名同页、
+  段边界、根/叶/缺失/文件路径、K=1/20/21/100、错 pin 优先 409、缺失/非法/重复/
+  一次编码校验 400、HEAD 405 零副作用、旧 depth=1/递归 HTTP 回归、CURRENT/
+  generations 不变。
+- `crates/xref-server/src/lib.rs` 单测 `tree_descendants_error_mapping_splits_400_and_409`
+  **1 passed**。
+- `crates/xref-cli/tests/tree_descendants_serve.rs` **2 passed（真实 TCP）**：
+  `--tree-descendants` 非 loopback 在 pool/router 前失败且缺索引也先报
+  loopback；默认关闭 capabilities/typed 409/HEAD/旧 tree 可用；启用后真实监听
+  HTTP 与 #120 库 oracle 及独立 `git ls-tree -r --name-only -z <commit>` 祖先
+  目录 oracle 逐项对拍：真实 Git A/B 移动/删除/新增目录（`a/b/d` 删除、
+  `a/bc` 删除、`a/b/e`/`a/b/f/g`/`new dir/新 目录` 新增）、兄弟同前缀、根/叶/
+  缺失/文件路径、Unicode/空格、全部别名、K=1/20/21/100 与 K+1、work
+  `paths_accessed=probes+sequential` 且 `sequential<=K+1`、错/缺 pin 409/400、
+  重复/非法参数 400、HEAD 405、dirty 不可见、A/B 隔离、CURRENT/generations
+  不变、旧 tree depth=1/递归路由不变。
+- 10k/100k 查询访问量沿用 #120 库级实测（`descendant_directory_10k_100k_...`
+  10k probes=12/sequential=21/paths=33，100k probes=16/sequential=21/paths=37；
+  仅二分探测随目录数增长，HTTP 适配层仅透传同一 work，不重新扫描/排序/建索引）。
+- 复现：
+  - `cargo test -p xref-server --test tree_descendants -- --nocapture`
+  - `cargo test -p xref-server --lib tree_descendants_error_mapping -- --nocapture`
+  - `cargo test -p xref-cli --test tree_descendants_serve -- --nocapture`
+  - `cargo test -p xref-index --lib tree_index::tests::descendant_directory -- --nocapture`

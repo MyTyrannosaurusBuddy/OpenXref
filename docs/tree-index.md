@@ -843,8 +843,9 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
   （预处理 O(D log D)，新统计字段
   `DirectoryIndexStats::directory_paths_sorted_estimated_heap_bytes` 计入
   `estimated_heap_bytes`）；查询只做一次针对 `dir/<segment-boundary>` 前缀的
-  下界二分 + 最多 K+1 个顺序路径检查，不遍历/不 collect 请求子树、不排序、
-  不触碰无关目录/文件；work 字段 `binary_search_probes`、
+  下界二分 + 最多 K+1 个顺序路径检查，不遍历/不 collect 请求子树、不查询时
+  排序；二分探测可能触及无关路径，顺扫最多 K+1 次路径检查（可能多检查一次
+  不匹配边界）；work 字段 `binary_search_probes`、
   `sequential_paths_checked`、`paths_accessed = probes + sequential`、
   `entries_returned` 只计查询期实际路径访问，不含预处理构建成本。旧
   `tree_with_work`/`tree_page` 的 depth=1/递归行为未改。

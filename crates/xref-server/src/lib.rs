@@ -48,12 +48,14 @@ use xref_index::history::{
 };
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, BasenamePrefixQueryError,
-    QueryError, SearchDeadlineExceeded, Searcher, SearcherPool, SymbolLocationQueryError,
-    SymbolLocationResolution, SymbolPrefixQueryError, SymbolQualifiedOutcome,
-    SymbolQualifiedQueryError, SymbolSubstringOutcome, SymbolSubstringQueryError, TreeEntry,
-    TreePageCursor, DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
+    DirectoryDescendantQueryError, QueryError, SearchDeadlineExceeded, Searcher, SearcherPool,
+    SymbolLocationQueryError, SymbolLocationResolution, SymbolPrefixQueryError,
+    SymbolQualifiedOutcome, SymbolQualifiedQueryError, SymbolSubstringOutcome,
+    SymbolSubstringQueryError, TreeEntry, TreePageCursor, DEFAULT_AST_PLANNER_BUDGET,
+    DEFAULT_BASENAME_LIMIT, DEFAULT_DIRECTORY_DESCENDANT_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
     DEFAULT_SYMBOL_PREFIX_LIMIT, DEFAULT_SYMBOL_QUALIFIED_LIMIT, DEFAULT_SYMBOL_SUBSTRING_LIMIT,
-    MAX_BASENAME_LIMIT, MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_QUALIFIED_BYTES,
+    MAX_BASENAME_LIMIT, MAX_DIRECTORY_DESCENDANT_LIMIT, MAX_DIRECTORY_DESCENDANT_PATH_BYTES,
+    MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_QUALIFIED_BYTES,
     MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS, MAX_SYMBOL_SUBSTRING_BYTES,
     MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
 };
@@ -99,6 +101,10 @@ pub const SYMBOL_NAME_SUBSTRING_ENDPOINT: &str = "/api/v1/symbols/name-substring
 /// Top-K (#119). Registered always; disabled by default with typed
 /// `symbol_name_qualified_unavailable` and `features.symbol_name_qualified_top_k=false`.
 pub const SYMBOL_NAME_QUALIFIED_ENDPOINT: &str = "/api/v1/symbols/name-qualified";
+/// Independent loopback-opt-in HTTP route for #120 recursive descendant
+/// directory Top-K (#123). Registered always; disabled by default with typed
+/// `tree_descendant_unavailable` and `features.tree_descendant_top_k=false`.
+pub const TREE_DESCENDANT_ENDPOINT: &str = "/api/v1/tree/descendants";
 /// Cooperative full-text search execution deadline (from worker start, not
 /// admission queue wait). Queue waiting remains governed by queue_timeout.
 const DEFAULT_SEARCH_EXECUTION_DEADLINE_MS: u64 = 5_000;
@@ -471,6 +477,10 @@ pub struct AppState {
     /// `GET /api/v1/symbols/name-qualified`. `false` keeps the route disabled
     /// with typed `symbol_name_qualified_unavailable`.
     symbol_name_qualified: bool,
+    /// Explicit operator opt-in for the loopback-only #120 descendant route
+    /// `GET /api/v1/tree/descendants`. `false` keeps the route disabled with
+    /// typed `tree_descendant_unavailable`.
+    tree_descendants: bool,
     readiness_cache: Mutex<Option<ReadinessCache>>,
 }
 
@@ -505,6 +515,7 @@ impl AppState {
             None,
             false,
             false,
+            false,
         )
     }
 
@@ -529,6 +540,7 @@ impl AppState {
             None,
             false,
             false,
+            false,
         )
     }
 
@@ -547,6 +559,7 @@ impl AppState {
         directory_history_pages: Option<Arc<directory_history_pages::DirectoryHistoryPageStore>>,
         symbol_name_substring: bool,
         symbol_name_qualified: bool,
+        tree_descendants: bool,
     ) -> Arc<Self> {
         let queue_timeout = queue_timeout.unwrap_or_else(|| {
             let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
@@ -575,6 +588,7 @@ impl AppState {
             directory_history_pages,
             symbol_name_substring,
             symbol_name_qualified,
+            tree_descendants,
             readiness_cache: Mutex::new(None),
         })
     }
@@ -873,6 +887,12 @@ pub struct ServerOptions {
     /// requires a loopback bind address and refuses non-loopback startup
     /// before opening any index pool/router.
     pub symbol_name_qualified: bool,
+    /// Explicit operator opt-in for the loopback-only #120 route
+    /// `GET /api/v1/tree/descendants`. `false` keeps the route disabled with
+    /// typed `tree_descendant_unavailable`; when enabled, `serve()` requires
+    /// a loopback bind address and refuses non-loopback startup before
+    /// opening any index pool/router.
+    pub tree_descendants: bool,
     /// Exact origins allowed for cross-origin requests. Empty = CORS off.
     pub cors_origins: Vec<String>,
 }
@@ -941,6 +961,7 @@ pub fn router_with_workers_and_file_diff_pair(
         None,
         false,
         false,
+        false,
     )
 }
 
@@ -969,6 +990,7 @@ pub fn router_with_workers_and_file_history_pages(
         None,
         file_history_pages,
         None,
+        false,
         false,
         false,
     )
@@ -1002,6 +1024,7 @@ pub fn router_with_workers_and_directory_history_pages(
         directory_history_pages,
         false,
         false,
+        false,
     )
 }
 
@@ -1030,6 +1053,7 @@ pub fn router_with_workers_and_paged_histories(
         None,
         file_history_pages,
         directory_history_pages,
+        false,
         false,
         false,
     )
@@ -1063,6 +1087,7 @@ pub fn router_with_workers_and_symbol_name_substring(
         None,
         symbol_name_substring,
         false,
+        false,
     )
 }
 
@@ -1094,6 +1119,38 @@ pub fn router_with_workers_and_symbol_name_qualified(
         None,
         false,
         symbol_name_qualified,
+        false,
+    )
+}
+
+/// Build the axum app with explicit opt-in for the loopback-only #120
+/// recursive descendant-directory route (`GET /api/v1/tree/descendants`).
+/// This is the programmatic-equivalent explicit opt-in to `--tree-descendants`;
+/// `false` keeps the route disabled with typed `tree_descendant_unavailable`.
+/// Callers embedding the router on a network listener are responsible for
+/// applying the same loopback-only access boundary as `serve()`.
+pub fn router_with_workers_and_tree_descendants(
+    pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    history_repo_root: Option<PathBuf>,
+    tree_descendants: bool,
+) -> Router {
+    router_with_workers_settings(
+        pool,
+        static_dir,
+        workers,
+        cors_origins,
+        history_repo_root,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        tree_descendants,
     )
 }
 
@@ -1120,6 +1177,7 @@ pub fn router_with_workers_and_limits(
         None,
         false,
         false,
+        false,
     )
 }
 
@@ -1143,6 +1201,7 @@ pub fn router_with_workers_and_ast_budget(
         None,
         None,
         None,
+        false,
         false,
         false,
     )
@@ -1192,6 +1251,7 @@ fn router_with_workers_settings(
     directory_history_pages: Option<DirectoryHistoryPagesOptions>,
     symbol_name_substring: bool,
     symbol_name_qualified: bool,
+    tree_descendants: bool,
 ) -> Router {
     let workers = effective_workers(workers, pool.workers());
     let file_diff_pair = old_diff_pool.map(|old| file_diff_pair_from_pools(&pool, old));
@@ -1224,6 +1284,7 @@ fn router_with_workers_settings(
         directory_history_pages,
         symbol_name_substring,
         symbol_name_qualified,
+        tree_descendants,
     );
     let v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
@@ -1248,6 +1309,10 @@ fn router_with_workers_settings(
         .route("/api/v1/file/diff", get(v1_file_diff))
         .route("/api/v1/file/symbols", get(v1_file_symbols))
         .route("/api/v1/tree", get(v1_tree))
+        .route(
+            TREE_DESCENDANT_ENDPOINT,
+            get(v1_tree_descendants).head(v1_tree_descendants_head_not_allowed),
+        )
         .route("/api/v1/include", get(v1_include))
         .route("/api/v1/xref/spans", get(v1_xref_spans))
         .route("/api/v1/xref", get(v1_xref))
@@ -1331,6 +1396,11 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
             "--symbol-name-qualified enables the loopback-only qualified symbol endpoint and requires a loopback --bind address; got {addr}"
         );
     }
+    if opts.tree_descendants && !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "--tree-descendants enables the loopback-only descendant directory endpoint and requires a loopback --bind address; got {addr}"
+        );
+    }
     if opts.file_history_pages && !addr.ip().is_loopback() {
         anyhow::bail!(
             "--file-history-pages enables the loopback-only paged history endpoint and requires a loopback --bind address; got {addr}"
@@ -1401,6 +1471,7 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
             .then(DirectoryHistoryPagesOptions::default),
         opts.symbol_name_substring,
         opts.symbol_name_qualified,
+        opts.tree_descendants,
     );
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
@@ -3851,6 +3922,160 @@ fn v1_tree_in(searcher: &Searcher, p: V1Tree) -> Result<Json<Value>, ApiError> {
         "entries": entries,
         "complete": next_cursor.is_none(),
         "next_cursor": next_cursor,
+    })))
+}
+
+/// `HEAD /api/v1/tree/descendants` is explicitly rejected with `405` and
+/// `Allow: GET`, with zero query extraction, database work or side effects.
+async fn v1_tree_descendants_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+#[derive(Deserialize)]
+struct V1TreeDescendants {
+    snapshot_id: Option<String>,
+    directory: Option<String>,
+    limit: Option<String>,
+}
+
+/// Strict query whitelist and encoding check for
+/// `GET /api/v1/tree/descendants`: only `snapshot_id`, `directory` and
+/// `limit` are accepted; keys and values must each decode once as valid UTF-8
+/// with valid percent escapes. Validation never writes the decoded value
+/// back, so the generic extractor's single decoding remains untouched.
+fn validate_tree_descendants_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "snapshot_id" | "directory" | "limit") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/tree/descendants; only snapshot_id, directory and limit are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/tree/descendants"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict decimal `limit` for the descendant directory endpoint: default 20,
+/// accepted range 1..=100, never clamped.
+fn parse_tree_descendants_limit(raw: Option<&str>) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_DIRECTORY_DESCENDANT_LIMIT);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_DIRECTORY_DESCENDANT_LIMIT}"
+        )));
+    }
+    let limit: usize = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_DIRECTORY_DESCENDANT_LIMIT}"
+        ))
+    })?;
+    if !(1..=MAX_DIRECTORY_DESCENDANT_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit {limit} must be between 1 and {MAX_DIRECTORY_DESCENDANT_LIMIT}; values are not clamped"
+        )));
+    }
+    Ok(limit)
+}
+
+fn tree_descendants_api_error(error: DirectoryDescendantQueryError) -> ApiError {
+    match error {
+        DirectoryDescendantQueryError::InvalidLimit { .. }
+        | DirectoryDescendantQueryError::InvalidDirectory { .. } => {
+            ApiError::bad_request(error.to_string())
+        }
+        DirectoryDescendantQueryError::SnapshotMismatch { .. } => {
+            ApiError::conflict(error.to_string())
+        }
+    }
+}
+
+async fn v1_tree_descendants(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1TreeDescendants>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_tree_descendants_query_parameters(raw.as_deref())?;
+    if !st.tree_descendants {
+        return Err(ApiError::tree_descendant_unavailable(
+            "GET /api/v1/tree/descendants is not enabled on this server; start xref serve with --tree-descendants on a loopback bind address to enable the loopback-only bounded recursive descendant directory endpoint"
+                .to_string(),
+        ));
+    }
+    run(&st, move |s| v1_tree_descendants_in(s, p)).await
+}
+
+/// Read-only recursive descendant-directory Top-K endpoint over the
+/// already-loaded immutable snapshot (#123). The adapter only calls the pinned
+/// #120 library query `Searcher::directory_descendant_top_k` once on the
+/// snapshot-shared `PathDirectoryIndex` (no extra index build, scan or sort)
+/// and surfaces canonical directory, identity order, `truncated` and query
+/// work counters verbatim. Binary-search probes and a possible non-matching
+/// boundary check may touch unrelated paths; work reports the actual bounded
+/// access counts.
+fn v1_tree_descendants_in(
+    searcher: &Searcher,
+    p: V1TreeDescendants,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/tree/descendants and must be non-empty"
+                .to_string(),
+        ));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let limit = parse_tree_descendants_limit(p.limit.as_deref())?;
+    let directory = p.directory.as_deref().unwrap_or("");
+    let page = searcher
+        .directory_descendant_top_k(snapshot_id, directory, Some(limit))
+        .map_err(tree_descendants_api_error)?;
+    let entries: Vec<Value> = page
+        .entries
+        .iter()
+        .map(|entry| json!({ "path": &entry.path }))
+        .collect();
+    Ok(Json(json!({
+        "snapshot_id": &page.snapshot_id,
+        "directory": &page.directory,
+        "limit": page.limit,
+        "entries": entries,
+        "truncated": page.truncated,
+        "work": {
+            "algorithm": page.work.algorithm,
+            "binary_search_probes": page.work.binary_search_probes,
+            "sequential_paths_checked": page.work.sequential_paths_checked,
+            "paths_accessed": page.work.paths_accessed,
+            "entries_returned": page.work.entries_returned,
+        },
     })))
 }
 
@@ -6603,6 +6828,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/file/diff",
             "/api/v1/file/symbols",
             "/api/v1/tree",
+            TREE_DESCENDANT_ENDPOINT,
             "/api/v1/include",
             "/api/v1/xref",
             "/api/v1/xref/spans",
@@ -6679,6 +6905,9 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "basename_prefix_limit_max": MAX_BASENAME_LIMIT,
             "spans_max": MAX_SPANS,
             "tree_page_size_max": MAX_TREE_PAGE_SIZE,
+            "tree_descendant_limit_default": DEFAULT_DIRECTORY_DESCENDANT_LIMIT,
+            "tree_descendant_limit_max": MAX_DIRECTORY_DESCENDANT_LIMIT,
+            "tree_descendant_max_bytes": MAX_DIRECTORY_DESCENDANT_PATH_BYTES,
             "context_items_max": MAX_CONTEXT_ITEMS,
             "context_request_bytes_max": MAX_CONTEXT_REQUEST_BYTES,
             "context_response_bytes_max": MAX_CONTEXT_RESPONSE_BYTES,
@@ -6712,6 +6941,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "file_blame": true,
             "file_diff": st.file_diff_pair.is_some(),
             "tree_direct_children_pagination": true,
+            "tree_descendant_top_k": st.tree_descendants,
             "refs_keyset_cursor": true,
             "context_batch": true,
             "cors": st.cors_enabled,
@@ -6731,6 +6961,12 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "outcome_after_budget_exhausted": "unknown",
             "missing_qualification_metadata_is_not_no_match": true,
             "limitation": "Bounded exact stored container+name scan of at most 4096 same-name symbol rows per query over idx_symbols_name; matches after 4096 rows are unknown and outcome budget_exhausted is partial (never complete/no-match); outcome missing_qualification_metadata is not a no-match and no name-only fallback is performed; existing indexes have no (name, container) composite index, so this is not a full-index or composite-index qualified search.",
+        },
+        "tree_descendant": {
+            "enabled": st.tree_descendants,
+            "loopback_only": true,
+            "query_work_note": "One bounded lower-bound binary search over the snapshot-shared sorted directory path list plus at most K+1 sequential path checks; binary-search probes and a possible one non-matching boundary check may touch unrelated paths; preprocessing (dir_paths_sorted) is built once per snapshot and is not repeated per HTTP request.",
+            "limitation": "Returns canonical descendant directories only (excludes self and files), sorted by canonical path UTF-8 bytes; truncated only proves more exist (K+1 lookahead), not a total. Query work is one bounded binary search plus at most K+1 sequential path checks; probes may inspect unrelated paths and a boundary check may read one non-matching path; work reports actual query-time accesses. No pagination/cursor/total; old /api/v1/tree depth=1/recursive behavior unchanged.",
         },
         "languages": xref_index::language_capabilities(),
     });
@@ -7415,6 +7651,13 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             code: "symbol_name_qualified_unavailable",
+            message,
+        }
+    }
+    fn tree_descendant_unavailable(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "tree_descendant_unavailable",
             message,
         }
     }
@@ -9157,6 +9400,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         )
     }
 
@@ -9768,6 +10012,30 @@ mod tests {
             symbol_name_qualified_outcome_str(SymbolQualifiedOutcome::MissingQualificationMetadata),
             "missing_qualification_metadata"
         );
+    }
+
+    #[tokio::test]
+    async fn tree_descendants_error_mapping_splits_400_and_409() {
+        let invalid_limit =
+            tree_descendants_api_error(DirectoryDescendantQueryError::InvalidLimit {
+                limit: 0,
+                max: 100,
+            });
+        assert_eq!(invalid_limit.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_limit.code, "bad_request");
+        let invalid_dir =
+            tree_descendants_api_error(DirectoryDescendantQueryError::InvalidDirectory {
+                message: "bad".to_string(),
+            });
+        assert_eq!(invalid_dir.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_dir.code, "bad_request");
+        let mismatch =
+            tree_descendants_api_error(DirectoryDescendantQueryError::SnapshotMismatch {
+                requested: "pin-A".to_string(),
+                loaded: "pin-B".to_string(),
+            });
+        assert_eq!(mismatch.status, StatusCode::CONFLICT);
+        assert_eq!(mismatch.code, "snapshot_mismatch");
     }
 
     #[tokio::test]

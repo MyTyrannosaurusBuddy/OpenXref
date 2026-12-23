@@ -185,6 +185,10 @@ enum Cmd {
         /// route GET /api/v1/symbols/name-qualified; requires a loopback --bind address.
         #[arg(long = "symbol-name-qualified")]
         symbol_name_qualified: bool,
+        /// Explicitly enable the loopback-only recursive descendant directory
+        /// route GET /api/v1/tree/descendants; requires a loopback --bind address.
+        #[arg(long = "tree-descendants")]
+        tree_descendants: bool,
         /// Directory with the built web UI (index.html).
         #[arg(long)]
         static_dir: Option<PathBuf>,
@@ -610,6 +614,7 @@ fn main() -> Result<()> {
             directory_history_pages,
             symbol_name_substring,
             symbol_name_qualified,
+            tree_descendants,
             static_dir,
             cors_origin,
         } => {
@@ -633,6 +638,7 @@ fn main() -> Result<()> {
                 directory_history_pages,
                 symbol_name_substring,
                 symbol_name_qualified,
+                tree_descendants,
                 cors_origins: cors_origin,
             })?;
         }
