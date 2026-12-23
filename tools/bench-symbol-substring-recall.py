@@ -968,7 +968,7 @@ def main():
         manifest["index"] = {
             "build": index_build,
             "artifact": identity,
-            "snapshot_read_only_mode": "read-only SQLite URI + pinned Searcher::open_generation",
+            "snapshot_read_only_mode": "immutable read-only SQLite (mode=ro&immutable=1) via the offline #108 reader running the exact accepted query implementation; no WAL/SHM creation, never CURRENT",
         }
         result["identity"] = {
             "tool": binary_info,

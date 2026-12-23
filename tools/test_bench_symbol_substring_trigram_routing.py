@@ -134,6 +134,23 @@ class RoutingHarnessContractTest(unittest.TestCase):
             module.EXPECTED_COMBINED_ORDER_SHA256,
         )
 
+    def test_generation_sqlite_side_files_detects_only_sqlite_auxiliary_files(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            generation_dir = Path(tmp) / "generations" / "gen-test"
+            generation_dir.mkdir(parents=True)
+            db_path = generation_dir / "index.sqlite"
+            db_path.write_bytes(b"x")
+            (generation_dir / "manifest.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(module.generation_sqlite_side_files(db_path), [])
+            (generation_dir / "index.sqlite-wal").write_bytes(b"")
+            (generation_dir / "index.sqlite-shm").write_bytes(b"")
+            self.assertEqual(
+                module.generation_sqlite_side_files(db_path),
+                ["index.sqlite-shm", "index.sqlite-wal"],
+            )
+
     def test_router_probe_top_level_accepts_valid_and_rejects_identity_budget_mismatches(self):
         report = {
             "schema_version": 1,

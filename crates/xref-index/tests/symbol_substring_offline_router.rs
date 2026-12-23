@@ -17,7 +17,8 @@ use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::Searcher;
 use xref_index::store::Store;
 use xref_index::symbol_substring_offline_router::{
-    OfflineSubstringBackend, OfflineSubstringRouteError, OfflineSubstringRouter,
+    OfflineBaseline108Reader, OfflineSubstringBackend, OfflineSubstringRouteError,
+    OfflineSubstringRouter,
 };
 use xref_index::symbol_trigram_offline::OfflineTrigramIndex;
 
@@ -349,4 +350,145 @@ fn router_boundaries_identity_exclusive_routing_and_no_cross_calls_on_two_real_g
         }
     }
     assert_eq!(router_a.backend_call_counts(), counts_a);
+}
+
+fn generation_sqlite_side_files(index: &Path, generation: &str) -> Vec<String> {
+    let generation_dir = index.join("generations").join(generation);
+    let mut names: Vec<String> = fs::read_dir(&generation_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| {
+            name == "index.sqlite-wal"
+                || name == "index.sqlite-shm"
+                || name == "index.sqlite-journal"
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn build_small_generation(repo: &Path, index: &Path) -> String {
+    init_git_repo(repo);
+    let generation = build_generation(repo, index, "int alpha_git_symbol(void) { return 1; }\n");
+    let db = index
+        .join("generations")
+        .join(&generation)
+        .join("index.sqlite");
+    insert_symbols(&db, &generation_symbols(80_000, "alpha_unique_long"));
+    for side in [
+        "index.sqlite-wal",
+        "index.sqlite-shm",
+        "index.sqlite-journal",
+    ] {
+        let _ = fs::remove_file(index.join("generations").join(&generation).join(side));
+    }
+    assert!(
+        generation_sqlite_side_files(index, &generation).is_empty(),
+        "fixture generation must have no pre-existing SQLite side files"
+    );
+    generation
+}
+
+#[test]
+fn router_and_baseline_reader_keep_writable_generation_free_of_wal_or_shm_while_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let index = temp.path().join("index");
+    let generation = build_small_generation(&repo, &index);
+
+    let router = OfflineSubstringRouter::open_generation(&index, &generation).unwrap();
+    assert!(generation_sqlite_side_files(&index, &generation).is_empty());
+    let short = router.query(&generation, "ab").unwrap();
+    assert_eq!(short.backend, OfflineSubstringBackend::Baseline108Short);
+    assert_eq!(short.outcome_str(), "truncated");
+    let long = router.query(&generation, "dup").unwrap();
+    assert_eq!(long.backend, OfflineSubstringBackend::Prototype113Long);
+    assert_eq!(long.entries().len(), 2);
+    // Neither connection wrote WAL/SHM while the router stayed alive.
+    assert!(generation_sqlite_side_files(&index, &generation).is_empty());
+
+    let reader = OfflineBaseline108Reader::open_generation(&index, &generation).unwrap();
+    let reader_page = reader
+        .symbol_name_substring_top_k(&generation, "match_long", Some(20))
+        .unwrap();
+    assert_eq!(reader_page.entries.len(), 20);
+    assert_eq!(
+        reader_page.outcome,
+        xref_index::symbol_substring::SymbolSubstringOutcome::Truncated
+    );
+    assert!(generation_sqlite_side_files(&index, &generation).is_empty());
+    drop(reader);
+    drop(router);
+    assert!(generation_sqlite_side_files(&index, &generation).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn router_both_branches_work_on_readonly_generation_without_wal_shm_and_match_original() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let index = temp.path().join("index");
+    let generation = build_small_generation(&repo, &index);
+    let generation_dir = index.join("generations").join(&generation);
+
+    // Capture expected original #108 and #113 pages while the tree is still
+    // writable; drop both handles and remove any transient side files so the
+    // read-only acceptance fixture has no pre-existing WAL/SHM.
+    let expected_short = {
+        let direct_108 = Searcher::open_generation(Path::new(""), &index, &generation).unwrap();
+        direct_108
+            .symbol_name_substring_top_k(&generation, "ab", Some(20))
+            .unwrap()
+    };
+    let expected_long = {
+        let direct_113 = OfflineTrigramIndex::open_generation(&index, &generation).unwrap();
+        direct_113.query(&generation, "dup").unwrap()
+    };
+    for side in ["index.sqlite-wal", "index.sqlite-shm"] {
+        let _ = fs::remove_file(generation_dir.join(side));
+    }
+    assert!(generation_sqlite_side_files(&index, &generation).is_empty());
+
+    let original_mode = fs::metadata(&generation_dir).unwrap().permissions().mode() & 0o7777;
+    let _restore = RestoreMode {
+        path: generation_dir.clone(),
+        mode: original_mode,
+    };
+    fs::set_permissions(&generation_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(
+        fs::write(generation_dir.join("write-probe"), b"x").is_err(),
+        "generation directory must actually be read-only"
+    );
+
+    let router = OfflineSubstringRouter::open_generation(&index, &generation).unwrap();
+    let short = router.query(&generation, "ab").unwrap();
+    assert_eq!(short.backend, OfflineSubstringBackend::Baseline108Short);
+    assert_eq!(short.baseline_108.as_ref().unwrap(), &expected_short);
+    let long = router.query(&generation, "dup").unwrap();
+    assert_eq!(long.backend, OfflineSubstringBackend::Prototype113Long);
+    assert_eq!(long.prototype_113.as_ref().unwrap(), &expected_long);
+    assert!(generation_sqlite_side_files(&index, &generation).is_empty());
+
+    // The #108 comparison probe reader also opens/queries the read-only tree
+    // through the same immutable connection and matches the original page.
+    let reader = OfflineBaseline108Reader::open_generation(&index, &generation).unwrap();
+    assert_eq!(
+        reader
+            .symbol_name_substring_top_k(&generation, "ab", Some(20))
+            .unwrap(),
+        expected_short
+    );
+    assert!(generation_sqlite_side_files(&index, &generation).is_empty());
 }

@@ -5,7 +5,12 @@
 //! default budget. One bound snapshot instance owns two existing backends:
 //!
 //! - UTF-8 byte length < 3 (and otherwise valid query): existing #108 bounded
-//!   SQLite cursor path [`crate::search::Searcher::symbol_name_substring_top_k`];
+//!   SQLite cursor query implementation
+//!   [`query_symbol_name_substring_top_k`] on a truly non-writing immutable
+//!   read-only connection ([`OfflineBaseline108Reader`], exact same query
+//!   contract/validation/order/work as
+//!   [`crate::search::Searcher::symbol_name_substring_top_k`]; production
+//!   Searcher/Store opening path unchanged);
 //! - UTF-8 byte length >= 3: existing #113 offline in-memory trigram prototype
 //!   [`crate::symbol_trigram_offline::OfflineTrigramIndex`].
 //!
@@ -22,15 +27,15 @@ use std::time::Instant;
 
 use thiserror::Error;
 
-use crate::search::Searcher;
 use crate::symbol_substring::{
-    SymbolSubstringEntry, SymbolSubstringOutcome, SymbolSubstringQueryError,
-    SymbolSubstringTopKPage, MAX_SYMBOL_SUBSTRING_BYTES,
+    query_symbol_name_substring_top_k, SymbolSubstringEntry, SymbolSubstringOutcome,
+    SymbolSubstringQueryError, SymbolSubstringTopKPage, DEFAULT_SYMBOL_SUBSTRING_LIMIT,
+    MAX_SYMBOL_SUBSTRING_BYTES,
 };
 use crate::symbol_trigram_offline::{
-    OfflineTrigramBinding, OfflineTrigramBuildMeasurements, OfflineTrigramError,
-    OfflineTrigramIndex, OfflineTrigramIndexStats, OfflineTrigramLogicalMemory,
-    OfflineTrigramQueryPage,
+    open_immutable_generation_snapshot, OfflineTrigramBinding, OfflineTrigramBuildMeasurements,
+    OfflineTrigramError, OfflineTrigramIndex, OfflineTrigramIndexStats,
+    OfflineTrigramLogicalMemory, OfflineTrigramQueryPage,
 };
 
 /// UTF-8 byte threshold: queries strictly shorter route to #108, otherwise
@@ -203,11 +208,79 @@ fn elapsed_ns(nanos: u128) -> u64 {
     u64::try_from(nanos).unwrap_or(u64::MAX)
 }
 
+/// Offline #108 baseline reader over one explicit fixed published generation.
+///
+/// It runs the exact #108 bounded cursor query implementation
+/// [`query_symbol_name_substring_top_k`] on a truly non-writing immutable
+/// read-only SQLite connection (`mode=ro&immutable=1`), so offline
+/// router/probe runs never create `index.sqlite-wal`/`index.sqlite-shm` or
+/// lock the index tree, and never fall back to CURRENT. This is validation-only
+/// tooling: the production `Searcher`/`Store` opening path, query budget and
+/// schema are unchanged.
+pub struct OfflineBaseline108Reader {
+    snapshot_id: String,
+    database_path: String,
+    conn: rusqlite::Connection,
+}
+
+impl OfflineBaseline108Reader {
+    pub fn open_generation(
+        index_dir: &Path,
+        generation: &str,
+    ) -> Result<Self, OfflineTrigramError> {
+        let snapshot = open_immutable_generation_snapshot(index_dir, generation)?;
+        Ok(Self {
+            snapshot_id: generation.to_string(),
+            database_path: snapshot.database_path.display().to_string(),
+            conn: snapshot.connection,
+        })
+    }
+
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+
+    pub fn database_path(&self) -> &str {
+        &self.database_path
+    }
+
+    /// Same query contract, validation order, ordering and work counters as
+    /// `Searcher::symbol_name_substring_top_k`: explicit pin first, then limit
+    /// and literal substring validation, bounded single-cursor scan.
+    pub fn symbol_name_substring_top_k(
+        &self,
+        snapshot_id: &str,
+        substring: &str,
+        limit: Option<usize>,
+    ) -> Result<SymbolSubstringTopKPage, SymbolSubstringQueryError> {
+        if snapshot_id != self.snapshot_id {
+            return Err(SymbolSubstringQueryError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id.clone(),
+            });
+        }
+        let limit = limit.unwrap_or(DEFAULT_SYMBOL_SUBSTRING_LIMIT);
+        let (entries, outcome, work) =
+            query_symbol_name_substring_top_k(&self.conn, substring, limit)?;
+        Ok(SymbolSubstringTopKPage {
+            snapshot_id: self.snapshot_id.clone(),
+            substring: substring.to_string(),
+            limit,
+            entries,
+            outcome,
+            work,
+        })
+    }
+}
+
 /// Offline snapshot-bound two-backend router (validation-only entry).
 pub struct OfflineSubstringRouter {
     snapshot_id: String,
     database_path: String,
-    baseline: Searcher,
+    /// #108 uses the exact same low-level query function on a truly
+    /// non-writing immutable read-only SQLite connection, never the normal
+    /// WAL-capable production Searcher/Store connection.
+    baseline: OfflineBaseline108Reader,
     prototype: OfflineTrigramIndex,
     init_measurements: OfflineRouterInitMeasurements,
     short_calls: Cell<usize>,
@@ -227,7 +300,7 @@ impl OfflineSubstringRouter {
 
         let baseline_started = Instant::now();
         let baseline =
-            Searcher::open_generation(Path::new(""), index_dir, generation).map_err(|error| {
+            OfflineBaseline108Reader::open_generation(index_dir, generation).map_err(|error| {
                 OfflineSubstringRouteError::BaselineOpen {
                     index_dir: index_dir.display().to_string(),
                     generation: generation.to_string(),
@@ -269,7 +342,7 @@ impl OfflineSubstringRouter {
                 prototype: prototype_snapshot,
             });
         }
-        let baseline_db = baseline.store().database_path().to_path_buf();
+        let baseline_db = Path::new(baseline.database_path()).to_path_buf();
         let prototype_db = Path::new(&prototype.binding().database_path).to_path_buf();
         let baseline_canonical = fs::canonicalize(&baseline_db).unwrap_or(baseline_db);
         let prototype_canonical = fs::canonicalize(&prototype_db).unwrap_or(prototype_db);
@@ -348,10 +421,6 @@ impl OfflineSubstringRouter {
 
     pub fn prototype(&self) -> &OfflineTrigramIndex {
         &self.prototype
-    }
-
-    pub fn baseline(&self) -> &Searcher {
-        &self.baseline
     }
 
     /// Route one literal query exclusively by UTF-8 byte length:

@@ -3,12 +3,13 @@
 //! This module is deliberately **not** wired into the production searcher,
 //! server, API, Web UI or index format. It provides a narrow, explicitly
 //! snapshot-bound in-memory index used by the offline probe example and tests:
-//! symbols are loaded read-only from one pinned generation through the
-//! existing validated [`crate::search::Searcher::open_generation`] path, and
-//! the resulting index keeps the generation, canonical database path and a
-//! deterministic symbol-table fingerprint as its bound identity. No external
-//! symbol table can be injected and queries cannot ask it to read another
-//! snapshot.
+//! symbols are loaded read-only from one pinned published generation through
+//! an immutable SQLite connection (`mode=ro&immutable=1`, validated
+//! manifest/meta/format/relationship-schema/canonical path, no WAL/SHM
+//! creation, no CURRENT lookup), and the resulting index keeps the generation,
+//! canonical database path and a deterministic symbol-table fingerprint as its
+//! bound identity. No external symbol table can be injected and queries cannot
+//! ask it to read another snapshot.
 //!
 //! Query semantics mirror the #112 Python prototype:
 //! - UTF-8 3-byte grams generate candidates only; the original name is
@@ -785,12 +786,21 @@ fn immutable_sqlite_uri(database_path: &Path) -> Result<String, OfflineTrigramEr
     }
 }
 
-fn load_bound_symbols(
+pub(crate) struct OfflineImmutableSnapshot {
+    pub(crate) connection: rusqlite::Connection,
+    pub(crate) database_path: PathBuf,
+    pub(crate) index_root: PathBuf,
+}
+
+/// Open one explicit fixed published generation through a truly read-only
+/// immutable SQLite connection (`mode=ro&immutable=1`): no WAL/SHM creation,
+/// no locks/writes in the index tree, no CURRENT lookup. Manifest/meta/format/
+/// canonical-path/relationship-schema and actual-opened-path checks mirror
+/// the bound offline index identity path.
+pub(crate) fn open_immutable_generation_snapshot(
     index_dir: &Path,
     generation: &str,
-) -> Result<LoadedBoundSymbols, OfflineTrigramError> {
-    let (rss_before_kb, vm_hwm_before_kb) = read_process_memory_kb();
-    let open_started = Instant::now();
+) -> Result<OfflineImmutableSnapshot, OfflineTrigramError> {
     validate_generation_id(generation)
         .map_err(|error| bound_open_error(index_dir, generation, format!("{error:#}")))?;
     let index_root = fs::canonicalize(index_dir).map_err(|error| {
@@ -969,6 +979,23 @@ fn load_bound_symbols(
             message: format!("verify relationship schema: {error:#}"),
         }
     })?;
+    Ok(OfflineImmutableSnapshot {
+        connection,
+        database_path,
+        index_root,
+    })
+}
+
+fn load_bound_symbols(
+    index_dir: &Path,
+    generation: &str,
+) -> Result<LoadedBoundSymbols, OfflineTrigramError> {
+    let (rss_before_kb, vm_hwm_before_kb) = read_process_memory_kb();
+    let open_started = Instant::now();
+    let snapshot = open_immutable_generation_snapshot(index_dir, generation)?;
+    let database_path = snapshot.database_path;
+    let index_root = snapshot.index_root;
+    let connection = snapshot.connection;
     let open_searcher_ns = elapsed_ns(open_started.elapsed().as_nanos());
     let (rss_after_open_kb, _) = read_process_memory_kb();
 

@@ -1,13 +1,17 @@
 //! Offline probe for the accepted #108 literal symbol-name substring query.
 //!
 //! This example is benchmark tooling, not a product endpoint: it opens an
-//! already-built immutable generation read-only through the pinned
-//! `Searcher::open_generation`, runs each fixed literal query from a JSON file
-//! against `Searcher::symbol_name_substring_top_k(snapshot, query, Some(K))`,
-//! and serializes the library's exact entries/order/outcome/work counters.
-//! It never changes CURRENT, the production scan budget, the server or any
-//! persisted schema. The independent full-scan oracle lives in the Python
-//! harness (`tools/bench-symbol-substring-recall.py`).
+//! already-built published generation through the offline #108 reader, which
+//! runs the exact same bounded cursor query implementation on a truly
+//! non-writing immutable read-only SQLite connection (`mode=ro&immutable=1`),
+//! so it never creates `index.sqlite-wal`/`-shm` or locks the index tree and
+//! never reads CURRENT. It runs each fixed literal query from a JSON file,
+//! uses the same validation/order/outcome/work contract as
+//! `Searcher::symbol_name_substring_top_k(snapshot, query, Some(K))`, and
+//! serializes those exact entries/order/outcome/work counters. It never
+//! changes CURRENT, the production scan budget, the server or any persisted
+//! schema. The independent full-scan oracle lives in the Python harness
+//! (`tools/bench-symbol-substring-recall.py`).
 //!
 //! Build and run:
 //!   cargo build --release -p xref-index --example symbol_substring_probe
@@ -23,7 +27,8 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 
-use xref_index::{build_info, Searcher, SymbolSubstringOutcome};
+use xref_index::symbol_substring_offline_router::OfflineBaseline108Reader;
+use xref_index::{build_info, SymbolSubstringOutcome};
 
 fn parse_args() -> Result<(PathBuf, String, PathBuf, usize, Option<PathBuf>)> {
     let mut index: Option<PathBuf> = None;
@@ -107,17 +112,18 @@ fn main() -> Result<()> {
     let (index_dir, snapshot, query_path, limit, out) = parse_args()?;
     let queries = load_queries(&query_path)?;
 
-    // Explicit retained-generation reader; opens SQLite read-only and validates
-    // that the store database belongs to this pinned snapshot. Never reads
-    // CURRENT or modifies the index.
-    let searcher =
-        Searcher::open_generation(Path::new(""), &index_dir, &snapshot).with_context(|| {
+    // Explicit published-generation reader on a truly non-writing immutable
+    // read-only SQLite connection; validates the manifest/meta/format/schema
+    // and canonical database path belong to this pinned snapshot. Never reads
+    // CURRENT, creates WAL/SHM or modifies the index tree.
+    let baseline =
+        OfflineBaseline108Reader::open_generation(&index_dir, &snapshot).with_context(|| {
             format!(
                 "open pinned generation {snapshot} in {}",
                 index_dir.display()
             )
         })?;
-    let loaded_snapshot = searcher.snapshot_id().to_string();
+    let loaded_snapshot = baseline.snapshot_id().to_string();
     if loaded_snapshot != snapshot {
         bail!("loaded snapshot {loaded_snapshot} does not match pinned {snapshot}");
     }
@@ -125,7 +131,7 @@ fn main() -> Result<()> {
     let mut results = Vec::with_capacity(queries.len());
     for (id, query) in &queries {
         let started = Instant::now();
-        let page = searcher
+        let page = baseline
             .symbol_name_substring_top_k(&snapshot, query, Some(limit))
             .with_context(|| format!("query {id:?} ({query:?}) failed"))?;
         let elapsed_ns = started.elapsed().as_nanos();

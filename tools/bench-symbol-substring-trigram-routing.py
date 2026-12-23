@@ -54,9 +54,26 @@ LIMITATIONS = [
     "Offline validation-only entry: no production search/HTTP/Web/schema/index format/release/default budget or persistent sidecar change.",
     "Short-route #108 results preserve their original complete/truncated/budget_exhausted semantics (including partial/budget-exhausted empty); they are not relabeled as #113 complete/truncated/partial.",
     "Long-route #113 results preserve complete/truncated/partial/unsupported and partial_reason exactly; partial results are not retried on #108 and no result merging occurs.",
-    "Process RSS/initialization/query latency are single-process observations; #108 probe has no standalone RSS field, so baseline open cost/RSS is captured inside the router init breakdown.",
+    "Process RSS/initialization/query latency are single-process observations; #108 probe has no standalone RSS field, so baseline open cost/RSS is captured inside the router init breakdown; the #108 baseline probe runs the accepted query implementation on the same non-writing immutable read-only snapshot connection as the router short path.",
     "No SLO/pass threshold uses speed; persistent sidecar/persistence lifecycle is not advanced by this ticket.",
 ]
+
+
+SQLITE_SIDE_FILE_NAMES = (
+    "index.sqlite-wal",
+    "index.sqlite-shm",
+    "index.sqlite-journal",
+)
+
+
+def generation_sqlite_side_files(db_path):
+    """Return SQLite auxiliary files present in one generation directory."""
+    generation_dir = Path(db_path).parent
+    return sorted(
+        entry.name
+        for entry in generation_dir.iterdir()
+        if entry.name in SQLITE_SIDE_FILE_NAMES
+    )
 
 
 def validate_router_probe_top_level(
@@ -613,6 +630,7 @@ def main():
                 )
             )
         snapshot_before = TRIGRAM.snapshot_fingerprint(identity)
+        side_files_before = generation_sqlite_side_files(identity["db_path"])
         public_identity = {
             key: value
             for key, value in identity.items()
@@ -623,7 +641,7 @@ def main():
         manifest["corpus"] = corpus_info
         manifest["index"] = {
             "artifact": public_identity,
-            "snapshot_read_only_mode": "independent oracle/router prototype use immutable read-only SQLite; #108 baseline probe uses its accepted read-only Searcher path; reports/probes write only outside index tree",
+            "snapshot_read_only_mode": "independent oracle, router prototype and #108/#113 offline probes use immutable read-only SQLite (mode=ro&immutable=1, no WAL/SHM creation, never CURRENT); #108 probe runs the exact accepted query implementation on that connection; reports/probes write only outside index tree",
         }
         manifest["query_sets"] = {
             "baseline_111": {
@@ -977,10 +995,24 @@ def main():
 
         snapshot_after = TRIGRAM.snapshot_fingerprint(identity)
         snapshot_unchanged = snapshot_before == snapshot_after
+        side_files_after = generation_sqlite_side_files(identity["db_path"])
+        side_files_unchanged = side_files_before == side_files_after
         manifest["index"]["snapshot_read_only_verified"] = snapshot_unchanged
+        manifest["index"]["sqlite_side_files_before"] = side_files_before
+        manifest["index"]["sqlite_side_files_after"] = side_files_after
+        manifest["index"]["sqlite_side_files_unchanged"] = side_files_unchanged
         result["identity"]["index"]["snapshot_read_only_verified"] = snapshot_unchanged
+        result["identity"]["index"]["sqlite_side_files_before"] = side_files_before
+        result["identity"]["index"]["sqlite_side_files_after"] = side_files_after
+        result["identity"]["index"]["sqlite_side_files_unchanged"] = side_files_unchanged
         if not snapshot_unchanged:
             raise RuntimeError("XNU index snapshot fingerprints changed during routing run")
+        if not side_files_unchanged:
+            raise RuntimeError(
+                "XNU generation SQLite side files changed during routing run: before={!r} after={!r}".format(
+                    side_files_before, side_files_after
+                )
+            )
 
         baseline_probe_meta = {
             "command": baseline_cmd,
