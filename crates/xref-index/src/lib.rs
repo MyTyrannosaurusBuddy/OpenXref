@@ -13,6 +13,7 @@ mod source;
 pub mod store;
 pub mod symbol_location;
 pub mod symbol_prefix;
+pub mod symbol_qualified;
 pub mod symbol_substring;
 pub mod symbol_substring_offline_router;
 pub mod symbol_trigram_offline;
@@ -35,6 +36,11 @@ pub use symbol_location::{
 pub use symbol_prefix::{
     SymbolPrefixEntry, SymbolPrefixQueryError, SymbolPrefixTopKPage, SymbolPrefixTopKWork,
     DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_BYTES, MAX_SYMBOL_PREFIX_LIMIT,
+};
+pub use symbol_qualified::{
+    SymbolQualifiedEntry, SymbolQualifiedOutcome, SymbolQualifiedQueryError,
+    SymbolQualifiedTopKPage, SymbolQualifiedTopKWork, DEFAULT_SYMBOL_QUALIFIED_LIMIT,
+    MAX_SYMBOL_QUALIFIED_BYTES, MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS,
 };
 pub use symbol_substring::{
     SymbolSubstringEntry, SymbolSubstringOutcome, SymbolSubstringQueryError,

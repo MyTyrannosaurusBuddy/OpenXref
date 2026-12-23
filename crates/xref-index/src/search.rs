@@ -29,6 +29,11 @@ pub use crate::symbol_prefix::{
     SymbolPrefixEntry, SymbolPrefixQueryError, SymbolPrefixTopKPage, SymbolPrefixTopKWork,
     DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_BYTES, MAX_SYMBOL_PREFIX_LIMIT,
 };
+pub use crate::symbol_qualified::{
+    SymbolQualifiedEntry, SymbolQualifiedOutcome, SymbolQualifiedQueryError,
+    SymbolQualifiedTopKPage, SymbolQualifiedTopKWork, DEFAULT_SYMBOL_QUALIFIED_LIMIT,
+    MAX_SYMBOL_QUALIFIED_BYTES, MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS,
+};
 pub use crate::symbol_substring::{
     SymbolSubstringEntry, SymbolSubstringOutcome, SymbolSubstringQueryError,
     SymbolSubstringTopKPage, SymbolSubstringTopKWork, DEFAULT_SYMBOL_SUBSTRING_LIMIT,
@@ -1701,6 +1706,69 @@ impl Searcher {
         Ok(SymbolSubstringTopKPage {
             snapshot_id: self.snapshot_id().to_string(),
             substring: substring.to_string(),
+            limit,
+            entries,
+            outcome,
+            work,
+        })
+    }
+
+    /// Bounded fixed-snapshot qualified symbol exact Top-K query (#118).
+    ///
+    /// `snapshot_id` is a required explicit pin and must equal this loaded
+    /// searcher's snapshot; a mismatch returns typed
+    /// [`SymbolQualifiedQueryError::SnapshotMismatch`] before validating other
+    /// inputs and never switches to CURRENT or consults the worktree.
+    /// `container` and `name` are two independent literal inputs: no `::`/`.`.
+    /// text splitting, classification guessing, trimming, case folding or
+    /// Unicode normalization is performed, and an empty/missing container is
+    /// rejected (never a name-only full-repository fallback). Only rows whose
+    /// stored `container` and `name` both equal the inputs are returned; rows
+    /// whose stored container metadata is NULL/empty are never matched or
+    /// guessed, and are reported explicitly (outcome
+    /// [`SymbolQualifiedOutcome::MissingQualificationMetadata`] when no exact
+    /// match exists, or `work.unqualified_container_rows` when matches do).
+    /// Results are ordered by stable `symbols.id` ascending and equal-name/
+    /// equal-container identities are never merged.
+    ///
+    /// The query streams one bounded ordered cursor over the existing
+    /// `idx_symbols_name` equality lookup for the exact name, filters by exact
+    /// stored container, and hard-caps inspected same-name rows at
+    /// [`MAX_SYMBOL_QUALIFIED_SCAN_ROWS`]; unrelated names are never scanned.
+    /// The explicit outcome distinguishes
+    /// [`Complete`](SymbolQualifiedOutcome::Complete),
+    /// [`Truncated`](SymbolQualifiedOutcome::Truncated) (K+1th match observed),
+    /// [`BudgetExhausted`](SymbolQualifiedOutcome::BudgetExhausted) (fixed
+    /// scan budget reached first; unknown whether more matches exist) and
+    /// [`MissingQualificationMetadata`](SymbolQualifiedOutcome::MissingQualificationMetadata).
+    /// `limit` defaults to [`DEFAULT_SYMBOL_QUALIFIED_LIMIT`] and must be
+    /// `1..=MAX_SYMBOL_QUALIFIED_LIMIT`; invalid input is a typed error and is
+    /// never clamped. Only identity fields are returned; no location is
+    /// fabricated or used to filter candidates.
+    pub fn symbol_name_qualified_top_k(
+        &self,
+        snapshot_id: &str,
+        container: &str,
+        name: &str,
+        limit: Option<usize>,
+    ) -> std::result::Result<SymbolQualifiedTopKPage, SymbolQualifiedQueryError> {
+        if snapshot_id != self.snapshot_id() {
+            return Err(SymbolQualifiedQueryError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id().to_string(),
+            });
+        }
+        let limit = limit.unwrap_or(DEFAULT_SYMBOL_QUALIFIED_LIMIT);
+        let (entries, outcome, work) = crate::symbol_qualified::query_symbol_name_qualified_top_k(
+            self.store.conn(),
+            container,
+            name,
+            limit,
+        )?;
+        Ok(SymbolQualifiedTopKPage {
+            snapshot_id: self.snapshot_id().to_string(),
+            container: container.to_string(),
+            name: name.to_string(),
             limit,
             entries,
             outcome,

@@ -769,6 +769,58 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
   多定义展开、无批量位置查询、无位置来源 origin 合并/选择参数、无持久化 schema/
   INDEX_FORMAT 变更、无 release 延迟/SLO 承诺。
 
+## 固定快照 qualified symbol 全限定精确 Top-K（#118）
+
+- **仅 library**：新增 `crates/xref-index/src/symbol_qualified.rs`，公开入口
+  `Searcher::symbol_name_qualified_top_k(snapshot_id, container, name, limit)`；
+  低层 `pub(crate) query_symbol_name_qualified_top_k` 仅 crate 内可见（模块 doc
+  含 compile_fail doctest），不新增/改生产 HTTP/Web/CLI、前缀、位置、跨项目
+  或 schema/`INDEX_FORMAT`。
+- **两个独立入参**：`container` 必填且与符号名分离；不做 `::`/`.` 文本拆分、
+  不猜分类、不 trim/大小写折叠/Unicode 归一化；空/含 NUL/>4096 bytes container
+  返回 typed `InvalidContainer`，绝不回退全仓/仅按 name 查询；name 空/NUL/>4096
+  返回 typed `InvalidSymbolName`；limit 默认 20、上限 100、不 clamp；错 pin 在
+  limit/container/name 校验前 typed `SnapshotMismatch`，不回退 CURRENT。
+- **精确匹配与缺失元数据**：仅匹配 `symbols.name` 与 `symbols.container` 都
+  原样相等的行（保留同名/同容器不同 symbol_id，排序为 `symbol_id ASC`，K+1
+  lookahead 判 `Truncated`；恰好 K 为 `Complete`）。`container IS NULL` 或空串的
+  行从不匹配/猜成 unqualified 回退；若无精确匹配但同名组出现这类行，显式返回
+  `SymbolQualifiedOutcome::MissingQualificationMetadata`（entries 空、work
+  `unqualified_container_rows > 0`），不当成静默无匹配；若同时有精确匹配，仍
+  返回匹配并在 work 报告跳过的 `unqualified_container_rows`。未支持/不填充
+  container 的语种/来源行因此有明确行为而不是 silent no-match。
+- **有界读取（现有索引，无 schema/format 变更）**：当前仅有
+  `idx_symbols_name(name)`，没有 `(name, container)` 复合索引；查询使用
+  `SEARCH symbols USING INDEX idx_symbols_name (name=?)` 等值查找 + 单个有序
+  流式 cursor（`ORDER BY name ASC, id ASC`，无临时 B-tree），在应用层按精确
+  container 过滤，最多读取 `MAX_SYMBOL_QUALIFIED_SCAN_ROWS = 4096` 个同名行，
+  无关 name 完全不访问。work 记录 `scan_budget/scanned_rows/matches_seen/
+  unqualified_container_rows/entries_returned/cursor_probes/sqlite_vm_steps`。
+  同名高重复组超过 4096 行时返回显式 `BudgetExhausted`（partial，不得当
+  complete/no-match）；若未来要求任意大同名组下严格 K+1 有界，需要正式 schema/
+  format 增加复合索引（如 `(name, container)`/`(container, name)`），本票未改。
+- **真实 Git 语料与独立 oracle**：`crates/xref-index/tests/symbol_qualified.rs`
+  通过现有 pipeline 索引两代真实 Git Python 仓库（tree-sitter 实际填充
+  `Outer.run`/`Other.run`、`Café.método`/`Cafe.método`、21 个 `Over.tick` 不同
+  symbol_id、顶层 `free_symbol` container NULL 等元数据，未手工注入 container）；
+  oracle 直接枚举快照 SQLite `SELECT id,name,scheme,kind,lang,container FROM
+  symbols` 按已存元数据独立过滤/排序，对 A/B 两代逐项对拍 entries/顺序/outcome/
+  work，覆盖相同 basename 不同容器、同容器多身份、K/K+1、大小写/Café Unicode
+  原样、缺限定显式 outcome、空容器/非法输入、错 pin、CURRENT 推进 B 后旧 A
+  searcher 仍隔离返回 A、B 正确返回 B、retained A 可显式打开。
+- **规模/实际访问计数**：`cargo test --locked -p xref-index --lib symbol_qualified
+  -- --nocapture` 6 passed（另有 compile_fail doctest 1 passed）：
+  - 10,000 与 100,000 个无关符号下（各加 2,048 个同名异容器 `hot` 行 + 1 个
+    `TargetContainer` 精确目标），实际 `scanned_rows=2049`、
+    `matches_seen=1`、`sqlite_vm_steps=22551`，两者完全相同，证明只访问同名
+    索引区间、不访问无关符号；同测试记录高重复组实际扫描行数而非仅结果数。
+  - 4,200 个同名异容器行 + 末端目标触发显式 `BudgetExhausted`：
+    `scanned_rows=4096`、`matches_seen=0`、空 entries（不伪造 complete）。
+  - `EXPLAIN QUERY PLAN` 断言 `SEARCH symbols USING INDEX idx_symbols_name
+    (name=?)`，无 `SCAN symbols`/`TEMP B-TREE`。
+- **明确未覆盖**：无前缀/autocomplete、位置跳转/多定义、HTTP/Web/CLI、跨项目；
+  不改正式 schema/format；不把本结果外推到 AOSP/全量服务 SLO。
+
 ## 对拍与隔离测试
 
 `crates/xref-index/tests/tree_index.rs`（14 项集成测试，含 #38 基础/分页 7 项、#60 2 项、#74 1 项、#86 2 项、#89 2 项；低层 #86/#89 合成 10k/100k 计数测试在 `src/tree_index.rs` 模块单测）：
