@@ -227,12 +227,19 @@ interface MockOptions {
   filePathPrefixGate?: Promise<void> | ((url: URL) => Promise<void>)
   /** Symbol-name prefix mode (#106) is gated on both #103 and #105 features. */
   symbolNamePrefixCapability?: boolean
+  /** Symbol-name substring mode (#110) is gated on both #109 and #105 features. */
+  symbolNameSubstringCapability?: boolean
   symbolLocationCapability?: boolean
   symbolNamePrefix?:
     | { status?: number; json: Record<string, unknown> }
     | ((url: URL) => { status?: number; json: Record<string, unknown> })
   symbolNamePrefixDelayMs?: number | ((url: URL) => number)
   symbolNamePrefixGate?: Promise<void> | ((url: URL) => Promise<void>)
+  symbolNameSubstring?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  symbolNameSubstringDelayMs?: number | ((url: URL) => number)
+  symbolNameSubstringGate?: Promise<void> | ((url: URL) => Promise<void>)
   symbolLocation?:
     | { status?: number; json: Record<string, unknown> }
     | ((url: URL) => { status?: number; json: Record<string, unknown> })
@@ -460,6 +467,41 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           limit: 20,
           entries: [],
           truncated: false,
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/symbols/name-substring') {
+      const delayMs =
+        typeof options.symbolNameSubstringDelayMs === 'function'
+          ? options.symbolNameSubstringDelayMs(url)
+          : options.symbolNameSubstringDelayMs ?? 0
+      await delay(delayMs)
+      if (options.symbolNameSubstringGate) {
+        const gate =
+          typeof options.symbolNameSubstringGate === 'function'
+            ? options.symbolNameSubstringGate(url)
+            : options.symbolNameSubstringGate
+        await gate
+      }
+      const custom =
+        typeof options.symbolNameSubstring === 'function'
+          ? options.symbolNameSubstring(url)
+          : options.symbolNameSubstring
+      if (custom) {
+        await route.fulfill({
+          status: custom.status ?? 200,
+          json: custom.json,
+        })
+        return
+      }
+      await route.fulfill({
+        json: {
+          snapshot_id: snapshotNow,
+          substring: url.searchParams.get('substring') ?? '',
+          limit: 20,
+          entries: [],
+          outcome: 'complete',
         },
       })
       return
@@ -797,6 +839,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             ...(options.symbolNamePrefixCapability === true
               ? ['/api/v1/symbols/name-prefix']
               : []),
+            ...(options.symbolNameSubstringCapability === true
+              ? ['/api/v1/symbols/name-substring']
+              : []),
             ...(options.symbolLocationCapability === true
               ? ['/api/v1/symbols/location']
               : []),
@@ -821,6 +866,8 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               options.fileBasenamePrefixCapability === true,
             symbol_name_prefix_top_k:
               options.symbolNamePrefixCapability === true,
+            symbol_name_substring_top_k:
+              options.symbolNameSubstringCapability === true,
             symbol_location_by_id: options.symbolLocationCapability === true,
           },
           ...(diffPair ? { file_diff_pair: diffPair } : {}),
@@ -8405,6 +8452,16 @@ function symbolNamePrefixResponse(
   limit = 20,
 ) {
   return { snapshot_id, prefix, limit, entries, truncated }
+}
+
+function symbolNameSubstringResponse(
+  snapshot_id: string,
+  substring: string,
+  entries: ReturnType<typeof symbolEntry>[],
+  outcome: 'complete' | 'truncated' | 'budget_exhausted' = 'complete',
+  limit = 20,
+) {
+  return { snapshot_id, substring, limit, entries, outcome }
 }
 
 function symbolLocationLocated(
@@ -20385,4 +20442,1188 @@ test('late symbol location finally does not clear a newer request busy state on 
   expect(url.searchParams.get('path')).toBe('src/defs.c')
   expect(url.searchParams.get('line')).toBe('1')
   expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+for (const missingFeature of [
+  'symbol_name_substring_top_k',
+  'symbol_location_by_id',
+] as const) {
+  test(`symbol substring mode is gated on both capabilities and deep links send zero requests when ${missingFeature} is missing`, async ({
+    page,
+  }) => {
+    await installMocks(page, {
+      symbolNameSubstringCapability:
+        missingFeature !== 'symbol_name_substring_top_k',
+      symbolLocationCapability: missingFeature !== 'symbol_location_by_id',
+      symbolNameSubstring: (url) => ({
+        json: symbolNameSubstringResponse(
+          url.searchParams.get('snapshot_id') ?? '',
+          url.searchParams.get('substring') ?? '',
+          [symbolEntry(1, 'dup')],
+        ),
+      }),
+      symbolLocation: (url) => ({
+        json: symbolLocationLocated(
+          url.searchParams.get('snapshot_id') ?? '',
+          1,
+          symbolEntry(1, 'dup'),
+          { path: 'src/defs.c', role: 'definition', line: 1 },
+        ),
+      }),
+    })
+    const forbidden: string[] = []
+    page.on('request', (request) => {
+      const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+      if (
+        pathname === '/api/v1/symbols/name-substring' ||
+        pathname === '/api/v1/symbols/name-prefix' ||
+        pathname === '/api/v1/symbols/location' ||
+        pathname === '/api/v1/symbols' ||
+        pathname === '/api/v1/search' ||
+        pathname === '/api/v1/files' ||
+        pathname === '/api/v1/files/basename' ||
+        pathname === '/api/v1/files/basename-prefix' ||
+        pathname === '/api/v1/files/prefix'
+      ) {
+        forbidden.push(pathname)
+      }
+    })
+    await page.goto('./?q=dup&mode=symbol-substring')
+    const unavailable = page.locator('.symbol-substring-unavailable')
+    await expect(unavailable).toBeVisible()
+    await expect(unavailable).toContainText(
+      'Symbol substring search is unavailable on this server.',
+    )
+    await expect(unavailable).toContainText('features.symbol_name_substring_top_k')
+    await expect(unavailable).toContainText('features.symbol_location_by_id')
+    await expect(unavailable).toContainText('no fallback')
+    await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+    await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+    await expect(page.locator('.symbol-substring-error')).toHaveCount(0)
+    await expect(page.locator('#search')).toHaveValue('dup')
+    await expect(page.locator('#search-mode')).toHaveValue('symbol-substring')
+    expect(
+      await page.locator('#search-mode-symbol-substring').evaluate(
+        (el: HTMLOptionElement) => ({
+          disabled: el.disabled,
+          hidden: el.hidden,
+          text: el.textContent,
+        }),
+      ),
+    ).toEqual({ disabled: true, hidden: true, text: 'Symbol substring' })
+    await page.waitForTimeout(150)
+    expect(forbidden).toEqual([])
+    expect(new URL(page.url()).searchParams.get('mode')).toBe('symbol-substring')
+    expect(new URL(page.url()).searchParams.get('q')).toBe('dup')
+
+    // Existing modes are not downgraded or replaced; Full still works.
+    await page.selectOption('#search-mode', 'full')
+    await page.locator('#search').fill('panic')
+    await page.locator('#search').press('Enter')
+    await expect(page.locator('.hit').first()).toBeVisible()
+    expect(new URL(page.url()).searchParams.get('mode')).toBeNull()
+    expect(
+      forbidden.every(
+        (pathname) =>
+          pathname === '/api/v1/search' || pathname === '/api/v1/files',
+      ),
+    ).toBe(true)
+  })
+}
+
+test('symbol substring is explicit-only, encodes once literally, and renders complete/empty/truncated/budget states distinctly', async ({
+  page,
+}) => {
+  const entries = [
+    symbolEntry(101, 'dup', { kind: 'function', lang: 'c', scheme: 'l1' }),
+    symbolEntry(102, 'dup', {
+      kind: 'variable',
+      lang: 'c',
+      scheme: 'l1',
+      container: 'Outer',
+    }),
+    symbolEntry(103, 'dup', {
+      kind: 'external',
+      lang: '',
+      scheme: 'scip',
+      container: null,
+    }),
+  ]
+  const requests: URL[] = []
+  const rawRequests: string[] = []
+  const fallbackRequests: string[] = []
+  let locationCalls = 0
+  await installMocks(page, {
+    symbolNameSubstringCapability: true,
+    symbolLocationCapability: true,
+    symbolNameSubstring: (url) => {
+      requests.push(url)
+      const substring = url.searchParams.get('substring') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (substring === 'dup') {
+        return {
+          json: symbolNameSubstringResponse(snapshot, substring, entries, 'complete'),
+        }
+      }
+      if (substring === 'many') {
+        return {
+          json: symbolNameSubstringResponse(
+            snapshot,
+            substring,
+            entries.slice(0, 2),
+            'truncated',
+          ),
+        }
+      }
+      if (substring === 'budget-hits') {
+        return {
+          json: symbolNameSubstringResponse(
+            snapshot,
+            substring,
+            entries,
+            'budget_exhausted',
+          ),
+        }
+      }
+      if (substring === 'budget-empty') {
+        return {
+          json: symbolNameSubstringResponse(
+            snapshot,
+            substring,
+            [],
+            'budget_exhausted',
+          ),
+        }
+      }
+      return {
+        json: symbolNameSubstringResponse(snapshot, substring, [], 'complete'),
+      }
+    },
+    symbolLocation: () => {
+      locationCalls += 1
+      return {
+        status: 500,
+        json: { error: 'unexpected symbol location selection', code: 'internal' },
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const raw = request.url()
+    const url = new URL(raw)
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/symbols/name-substring') rawRequests.push(raw)
+    if (
+      pathname === '/api/v1/symbols' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/symbols/name-prefix' ||
+      pathname === '/api/v1/files/basename' ||
+      pathname === '/api/v1/files/basename-prefix' ||
+      pathname === '/api/v1/files/prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  const option = page.locator('#search-mode-symbol-substring')
+  expect(
+    await option.evaluate((el: HTMLOptionElement) => ({
+      disabled: el.disabled,
+      hidden: el.hidden,
+      text: el.textContent,
+    })),
+  ).toEqual({ disabled: false, hidden: false, text: 'Symbol substring' })
+  await page.selectOption('#search-mode', 'symbol-substring')
+  const input = page.locator('#search')
+
+  // Explicit-only: empty input and ordinary typing issue zero requests; no
+  // symbol-prefix suggestions are scheduled in this mode.
+  await input.fill('')
+  await input.press('Enter')
+  await input.fill('dup')
+  await page.waitForTimeout(350)
+  expect(requests).toHaveLength(0)
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(3)
+  await expect(page.locator('.symbol-substring-hit .ln')).toHaveText([
+    'function',
+    'variable',
+    'external',
+  ])
+  await expect(page.locator('.symbol-substring-hit .tx')).toHaveText([
+    'dup · lang c · l1 · container —',
+    'dup · lang c · l1 · container Outer',
+    'dup · lang — · scip · container —',
+  ])
+  expect(
+    await page
+      .locator('.symbol-substring-hit')
+      .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-symbol-id'))),
+  ).toEqual(['101', '102', '103'])
+  await expect(page.locator('.meta')).toContainText('Symbol substring · 3 symbols')
+  await expect(page.locator('.meta')).toContainText(SNAPSHOT)
+  await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-truncated')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-budget')).toHaveCount(0)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  expect(requests).toHaveLength(1)
+  const sent = requests[0]
+  expect([...sent.searchParams.keys()].sort()).toEqual([
+    'snapshot_id',
+    'substring',
+  ])
+  expect(sent.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(sent.searchParams.get('substring')).toBe('dup')
+  expect(sent.searchParams.has('limit')).toBe(false)
+  expect(sent.searchParams.get('offset')).toBeNull()
+  expect(sent.searchParams.get('cursor')).toBeNull()
+  expect(rawRequests[0]).toContain('substring=dup')
+  expect(rawRequests[0]).not.toContain('limit=')
+  let url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('dup')
+  expect(url.searchParams.get('mode')).toBe('symbol-substring')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationCalls).toBe(0)
+
+  // Literal substring: no trim, case folding or Unicode normalization; encoded
+  // exactly once and echoed unchanged.
+  for (const literal of ['  A b%_*+ café中文  ', 'cafe\u0301', 'café', 'a+b']) {
+    await input.fill(literal)
+    await input.press('Enter')
+    await expect(page.locator('.symbol-substring-empty')).toBeVisible()
+    expect(requests.at(-1)!.searchParams.get('substring')).toBe(literal)
+    expect(requests.at(-1)!.searchParams.has('limit')).toBe(false)
+    expect(rawRequests.at(-1)).toContain(
+      `substring=${encodeURIComponent(literal)}`,
+    )
+    await expect(input).toHaveValue(literal)
+    expect(new URL(page.url()).searchParams.get('q')).toBe(literal)
+    await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+    await expect(page.locator('.symbol-substring-truncated')).toHaveCount(0)
+    await expect(page.locator('.symbol-substring-budget')).toHaveCount(0)
+  }
+
+  // Only complete + empty renders the no-match state.
+  await input.fill('no-match')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-empty')).toContainText(
+    'No symbols match this name substring.',
+  )
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-budget')).toHaveCount(0)
+
+  // truncated: known more matches, no pagination.
+  await input.fill('many')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(2)
+  await expect(page.locator('.symbol-substring-truncated')).toBeVisible()
+  await expect(page.locator('.symbol-substring-truncated')).toContainText(
+    'Truncated: showing the first 20 symbol name matches',
+  )
+  await expect(page.locator('.symbol-substring-truncated')).toContainText(
+    'More symbols match this name substring',
+  )
+  await expect(page.locator('.symbol-substring-truncated')).toContainText(
+    'no Load more',
+  )
+  await expect(page.locator('.meta')).toContainText('truncated at 20')
+  await expect(page.locator('.symbol-substring-budget')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+
+  // budget_exhausted with entries: keep partial results and warn, never
+  // present as complete or offer a fake Load more.
+  await input.fill('budget-hits')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(3)
+  const budgetHits = page.locator('.symbol-substring-budget')
+  await expect(budgetHits).toBeVisible()
+  await expect(budgetHits).toContainText('Scan budget exhausted')
+  await expect(budgetHits).toContainText('more matches may still exist')
+  await expect(budgetHits).toContainText('partial result')
+  await expect(budgetHits).toContainText('no automatic rescan')
+  await expect(budgetHits).toContainText('no Load more')
+  await expect(budgetHits).toContainText('does not claim full-index coverage')
+  await expect(page.locator('.meta')).toContainText('scan budget exhausted')
+  await expect(page.locator('.symbol-substring-truncated')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+
+  // budget_exhausted with zero entries: must NOT be shown as "no match".
+  await input.fill('budget-empty')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-budget')).toBeVisible()
+  await expect(page.locator('.symbol-substring-budget')).toContainText(
+    'more matches may still exist',
+  )
+  await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-truncated')).toHaveCount(0)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-error')).toHaveCount(0)
+  expect(locationCalls).toBe(0)
+  expect(fallbackRequests).toEqual([])
+})
+
+test('symbol substring reports 400, 409, 503, 500 and invalid outcome distinctly from no-match without fallback', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  const fallbackRequests: string[] = []
+  let locationCalls = 0
+  await installMocks(page, {
+    symbolNameSubstringCapability: true,
+    symbolLocationCapability: true,
+    symbolNameSubstring: (url) => {
+      requests.push(url)
+      const substring = url.searchParams.get('substring') ?? ''
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      if (substring === 'conflict') {
+        return {
+          status: 409,
+          json: { error: 'snapshot mismatch', code: 'snapshot_mismatch' },
+        }
+      }
+      if (substring === 'bad') {
+        return {
+          status: 400,
+          json: { error: 'empty symbol name substring', code: 'bad_request' },
+        }
+      }
+      if (substring === 'busy') {
+        return {
+          status: 503,
+          json: { error: 'admission queue busy', code: 'busy' },
+        }
+      }
+      if (substring === 'fail') {
+        return {
+          status: 500,
+          json: { error: 'internal substring failure', code: 'internal' },
+        }
+      }
+      if (substring === 'late-pin') {
+        return {
+          json: symbolNameSubstringResponse(
+            'other-snapshot',
+            substring,
+            [symbolEntry(901, 'late_candidate')],
+          ),
+        }
+      }
+      if (substring === 'bad-outcome') {
+        return {
+          json: {
+            snapshot_id: snapshot,
+            substring,
+            limit: 20,
+            entries: [],
+            outcome: 'mystery',
+          },
+        }
+      }
+      return {
+        json: symbolNameSubstringResponse(snapshot, substring, [], 'complete'),
+      }
+    },
+    symbolLocation: () => {
+      locationCalls += 1
+      return {
+        status: 500,
+        json: { error: 'unexpected location call', code: 'internal' },
+      }
+    },
+  })
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/symbols' ||
+      pathname === '/api/v1/search' ||
+      pathname === '/api/v1/files' ||
+      pathname === '/api/v1/symbols/name-prefix'
+    ) {
+      fallbackRequests.push(pathname)
+    }
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-substring')
+  const input = page.locator('#search')
+  const error = page.locator('.symbol-substring-error')
+
+  await input.fill('conflict')
+  await input.press('Enter')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText('Snapshot mismatch (409 snapshot_mismatch)')
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-budget')).toHaveCount(0)
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+  await expect(page.locator('#stats button')).toHaveText('Reload')
+  let url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('conflict')
+  expect(url.searchParams.get('mode')).toBe('symbol-substring')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await input.fill('bad')
+  await input.press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '400')
+  await expect(error).toHaveAttribute('data-error-code', 'bad_request')
+  await expect(error).toContainText('Invalid symbol name substring (400 bad_request)')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+
+  await input.fill('busy')
+  await input.press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '503')
+  await expect(error).toHaveAttribute('data-error-code', 'busy')
+  await expect(error).toContainText('503 busy')
+  await expect(error).toContainText('temporarily unavailable')
+  await expect(error).toContainText('not a no-match result')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-budget')).toHaveCount(0)
+
+  await input.fill('fail')
+  await input.press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(error).toHaveAttribute('data-error-code', 'internal')
+  await expect(error).toContainText('Symbol substring search failed (500 internal)')
+  await expect(error).toContainText('internal substring failure')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+
+  await input.fill('late-pin')
+  await input.press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+
+  await input.fill('bad-outcome')
+  await input.press('Enter')
+  await expect(error).toHaveAttribute('data-http-status', '502')
+  await expect(error).toHaveAttribute('data-error-code', 'symbol_substring_invalid')
+  await expect(error).toContainText('Symbol substring search failed (502 symbol_substring_invalid)')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-empty')).toHaveCount(0)
+  await expect(page.locator('.symbol-substring-budget')).toHaveCount(0)
+
+  expect(locationCalls).toBe(0)
+  expect(fallbackRequests).toEqual([])
+  for (const request of requests) {
+    expect([...request.searchParams.keys()].sort()).toEqual([
+      'snapshot_id',
+      'substring',
+    ])
+    expect(request.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  }
+})
+
+test('symbol substring selection uses candidate pin/id, raw role, and preserves candidates on no_readable and retryable failures', async ({
+  page,
+}) => {
+  const entries = [
+    symbolEntry(201, 'shared_name', { kind: 'function', lang: 'c' }),
+    symbolEntry(202, 'shared_name', { kind: 'function', lang: 'c' }),
+    symbolEntry(203, 'shared_name', { kind: 'function', lang: 'c' }),
+    symbolEntry(204, 'shared_name', { kind: 'function', lang: 'c' }),
+    symbolEntry(205, 'shared_name', { kind: 'function', lang: 'c' }),
+  ]
+  const locationRequests: URL[] = []
+  const fileRequests: URL[] = []
+  let location205Attempts = 0
+  await installMocks(page, {
+    symbolNameSubstringCapability: true,
+    symbolLocationCapability: true,
+    symbolNameSubstring: (url) => ({
+      json: symbolNameSubstringResponse(
+        url.searchParams.get('snapshot_id') ?? '',
+        url.searchParams.get('substring') ?? '',
+        entries,
+      ),
+    }),
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 201) {
+        return {
+          json: symbolLocationLocated(snapshot, 201, entries[0], {
+            path: 'include/api.h',
+            role: 'declaration',
+            line: 2,
+          }),
+        }
+      }
+      if (id === 202) {
+        return {
+          json: symbolLocationLocated(snapshot, 202, entries[1], {
+            path: 'src/defs.c',
+            role: 'definition',
+            line: 2,
+          }),
+        }
+      }
+      if (id === 203) {
+        return {
+          json: {
+            snapshot_id: snapshot,
+            symbol_id: 203,
+            name: entries[2].name,
+            scheme: entries[2].scheme,
+            kind: entries[2].kind,
+            lang: entries[2].lang,
+            container: entries[2].container,
+            status: 'no_readable_location',
+          },
+        }
+      }
+      if (id === 204) {
+        return {
+          json: symbolLocationLocated(snapshot, 204, entries[3], {
+            path: 'src/include.c',
+            role: 'definition',
+            line: 2,
+          }),
+        }
+      }
+      location205Attempts += 1
+      if (location205Attempts === 1) {
+        return {
+          status: 500,
+          json: { error: 'temporary location failure', code: 'internal' },
+        }
+      }
+      return {
+        json: symbolLocationLocated(snapshot, 205, entries[4], {
+          path: 'src/defs.c',
+          role: 'definition',
+          line: 2,
+        }),
+      }
+    },
+  })
+  let includeAttempts = 0
+  await page.route('**/api/v1/file**', async (route) => {
+    const url = new URL(route.request().url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/file' &&
+      url.searchParams.get('path') === 'src/include.c'
+    ) {
+      includeAttempts += 1
+      if (includeAttempts === 1) {
+        await route.fulfill({
+          status: 503,
+          json: { error: 'temporary file read failure', code: 'unavailable' },
+        })
+        return
+      }
+    }
+    await route.fallback()
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/file') fileRequests.push(url)
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-substring')
+  const input = page.locator('#search')
+  await input.fill('shared')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(5)
+  expect(locationRequests).toHaveLength(0)
+
+  // First same-name identity opens its own declaration path/line/raw role with
+  // exactly the candidate's original snapshot_id + symbol_id.
+  await page.locator('.symbol-substring-hit[data-symbol-id="201"]').click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('include/api.h')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('declaration')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-snapshot-id',
+    SNAPSHOT,
+  )
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-id',
+    '201',
+  )
+  expect(locationRequests).toHaveLength(1)
+  expect([...locationRequests[0].searchParams.keys()].sort()).toEqual([
+    'snapshot_id',
+    'symbol_id',
+  ])
+  expect(locationRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationRequests[0].searchParams.get('symbol_id')).toBe('201')
+  expect(fileRequests[0].searchParams.get('path')).toBe('include/api.h')
+  expect(fileRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  let url = new URL(page.url())
+  expect(url.searchParams.get('path')).toBe('include/api.h')
+  expect(url.searchParams.get('line')).toBe('2')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Back restores candidates; the second same-name ID opens its own path.
+  await page.goBack()
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(5)
+  await page.locator('.symbol-substring-hit[data-symbol-id="202"]').click()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('definition')
+  expect(locationRequests.at(-1)!.searchParams.get('symbol_id')).toBe('202')
+  await page.goBack()
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(5)
+
+  // Known identity with no readable location keeps candidates and search URL.
+  const searchUrl = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  await page.locator('.symbol-substring-hit[data-symbol-id="203"]').click()
+  const noReadable = page.locator('.symbol-location-no-readable')
+  await expect(noReadable).toBeVisible()
+  await expect(noReadable).toHaveAttribute('data-location-status', 'no_readable_location')
+  await expect(noReadable).toHaveAttribute('data-symbol-id', '203')
+  await expect(noReadable).toContainText('The candidate list is preserved')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(5)
+  await expect(page.locator('#editor')).toBeHidden()
+  expect(page.url()).toBe(searchUrl)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+
+  // Location 500 keeps candidates and retries successfully on re-selection.
+  await page.locator('.symbol-substring-hit[data-symbol-id="205"]').click()
+  const failed = page.locator('.symbol-location-error.symbol-location-failed')
+  await expect(failed).toBeVisible()
+  await expect(failed).toHaveAttribute('data-failure-stage', 'location')
+  await expect(failed).toHaveAttribute('data-http-status', '500')
+  await expect(failed).toContainText('temporary location failure')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(5)
+  await expect(page.locator('#editor')).toBeHidden()
+  expect(location205Attempts).toBe(1)
+  await page.locator('.symbol-substring-hit[data-symbol-id="205"]').click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-symbol-id',
+    '205',
+  )
+  expect(location205Attempts).toBe(2)
+  await page.goBack()
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(5)
+
+  // File 503 keeps candidates/search URL and retry succeeds.
+  const beforeFileFailure = page.url()
+  await page.locator('.symbol-substring-hit[data-symbol-id="204"]').click()
+  const fileError = page.locator(
+    '.symbol-location-error.symbol-location-file-error',
+  )
+  await expect(fileError).toBeVisible()
+  await expect(fileError).toHaveAttribute('data-failure-stage', 'file')
+  await expect(fileError).toHaveAttribute('data-http-status', '503')
+  await expect(fileError).toContainText('Symbol file open failed (503 unavailable)')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(5)
+  await expect(page.locator('#editor')).toBeHidden()
+  expect(page.url()).toBe(beforeFileFailure)
+  expect(includeAttempts).toBe(1)
+  await page.locator('.symbol-substring-hit[data-symbol-id="204"]').click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-snapshot-id',
+    SNAPSHOT,
+  )
+  expect(includeAttempts).toBe(2)
+  expect(
+    locationRequests.every(
+      (request) => request.searchParams.get('snapshot_id') === SNAPSHOT,
+    ),
+  ).toBe(true)
+})
+
+test('symbol substring pinned search records requestPin, restores Back/Forward and rejects unavailable old pins without requests', async ({
+  page,
+}) => {
+  const substringRequests: URL[] = []
+  const locationRequests: URL[] = []
+  await installMocks(page, {
+    symbolNameSubstringCapability: true,
+    symbolLocationCapability: true,
+    symbolNameSubstring: (url) => {
+      substringRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const substring = url.searchParams.get('substring') ?? ''
+      return {
+        json: symbolNameSubstringResponse(snapshot, substring, [
+          symbolEntry(701, 'p/candidate'),
+        ]),
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      return {
+        json: symbolLocationLocated(
+          snapshot,
+          701,
+          symbolEntry(701, 'p/candidate'),
+          { path: 'src/defs.c', role: 'definition', line: 2 },
+        ),
+      }
+    },
+  })
+  await page.goto(`./?q=old&mode=symbol-substring&snapshot_id=${OLD_SNAPSHOT}`)
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    `Pinned snapshot ${OLD_SNAPSHOT} is unavailable`,
+  )
+  await expect(page.locator('.snapshot-unavailable')).toContainText(
+    'No fallback to the current snapshot',
+  )
+  await expect(page.locator('.symbol-substring-unavailable')).toHaveCount(0)
+  await page.waitForTimeout(150)
+  expect(substringRequests).toHaveLength(0)
+  expect(locationRequests).toHaveLength(0)
+  expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(OLD_SNAPSHOT)
+
+  await page.goto('./')
+  await expect(page.locator('#stats')).toContainText('2 files')
+  await page.selectOption('#search-mode', 'symbol-substring')
+  await page.locator('#search').fill('dup')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(1)
+  let url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('dup')
+  expect(url.searchParams.get('mode')).toBe('symbol-substring')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(substringRequests).toHaveLength(1)
+  expect(substringRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.locator('.symbol-substring-hit').click()
+  await expect(page.locator('#filebar')).toContainText('src/defs.c')
+  await expect(page.locator('#symbol-location-context')).toHaveAttribute(
+    'data-snapshot-id',
+    SNAPSHOT,
+  )
+  expect(locationRequests).toHaveLength(1)
+  expect(locationRequests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.goBack()
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(1)
+  await expect(page.locator('#search')).toHaveValue('dup')
+  await expect(page.locator('#search-mode')).toHaveValue('symbol-substring')
+  url = new URL(page.url())
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // History-restored old pinned snapshot: unavailable, Enter rejected with
+  // zero requests, Forward recovers and a fresh submit uses the loaded pin.
+  await page.evaluate((oldPinnedUrl) => {
+    const currentPath = location.pathname + location.search
+    history.pushState({}, '', oldPinnedUrl)
+    history.pushState({}, '', currentPath)
+  }, `./?q=old&mode=symbol-substring&snapshot_id=${OLD_SNAPSHOT}`)
+  await page.goBack()
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+  await expect(page.locator('#search')).toHaveValue('old')
+  await expect(page.locator('#search-mode')).toHaveValue('symbol-substring')
+  const requestsBeforeEnter = substringRequests.length
+  const locationBeforeEnter = locationRequests.length
+  const urlBeforeEnter = page.url()
+  const historyBeforeEnter = await page.evaluate(() => history.length)
+  await page.locator('#search').focus()
+  await page.locator('#search').press('Enter')
+  await page.waitForTimeout(150)
+  expect(substringRequests).toHaveLength(requestsBeforeEnter)
+  expect(locationRequests).toHaveLength(locationBeforeEnter)
+  expect(page.url()).toBe(urlBeforeEnter)
+  expect(await page.evaluate(() => history.length)).toBe(historyBeforeEnter)
+  await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+
+  await page.goForward()
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(1)
+  await page.selectOption('#search-mode', 'symbol-substring')
+  await page.locator('#search').fill('fresh')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.symbol-substring-hit .tx')).toContainText(
+    'p/candidate',
+  )
+  expect(substringRequests.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('fresh')
+  expect(url.searchParams.get('mode')).toBe('symbol-substring')
+  expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(locationRequests).toHaveLength(locationBeforeEnter)
+})
+
+test('symbol substring first page, location and file races drop stale responses and empty-draft mode switches cancel pending work', async ({
+  page,
+}) => {
+  interface Gate {
+    promise: Promise<void>
+    release: () => void
+    started: Promise<void>
+    markStarted: () => void
+  }
+  const makeGate = (): Gate => {
+    let release!: () => void
+    let markStarted!: () => void
+    const promise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    return { promise, release, started, markStarted }
+  }
+  const substringGates = new Map<string, Gate>()
+  const locationGates = new Map<string, Gate>()
+  const entries = [
+    symbolEntry(801, 'race_a'),
+    symbolEntry(802, 'race_b'),
+  ]
+  const substringRequests: URL[] = []
+  const locationRequests: URL[] = []
+  const fileRequests: URL[] = []
+  let holdFileDefs = true
+  let releaseFile!: () => void
+  let markFileStarted!: () => void
+  const fileGate = new Promise<void>((resolve) => {
+    releaseFile = resolve
+  })
+  const fileStarted = new Promise<void>((resolve) => {
+    markFileStarted = resolve
+  })
+  await installMocks(page, {
+    symbolNameSubstringCapability: true,
+    symbolLocationCapability: true,
+    symbolNameSubstringGate: async (url) => {
+      const gate = substringGates.get(url.searchParams.get('substring') ?? '')
+      if (gate) {
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    symbolNameSubstring: (url) => {
+      substringRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const substring = url.searchParams.get('substring') ?? ''
+      if (substring === 'race') {
+        return {
+          json: symbolNameSubstringResponse(snapshot, substring, entries),
+        }
+      }
+      if (substring === 'other') {
+        return {
+          json: symbolNameSubstringResponse(snapshot, substring, [], 'complete'),
+        }
+      }
+      return {
+        json: symbolNameSubstringResponse(snapshot, substring, [], 'complete'),
+      }
+    },
+    symbolLocationGate: async (url) => {
+      const gate = locationGates.get(url.searchParams.get('symbol_id') ?? '')
+      if (gate) {
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    symbolLocation: (url) => {
+      locationRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const id = Number(url.searchParams.get('symbol_id'))
+      if (id === 801) {
+        return {
+          json: symbolLocationLocated(snapshot, 801, entries[0], {
+            path: 'src/defs.c',
+            role: 'declaration',
+            line: 1,
+          }),
+        }
+      }
+      return {
+        json: symbolLocationLocated(snapshot, 802, entries[1], {
+          path: 'src/include.c',
+          role: 'definition',
+          line: 2,
+        }),
+      }
+    },
+  })
+  await page.route('**/api/v1/file**', async (route) => {
+    const url = new URL(route.request().url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (
+      pathname === '/api/v1/file' &&
+      url.searchParams.get('path') === 'src/defs.c' &&
+      holdFileDefs
+    ) {
+      holdFileDefs = false
+      markFileStarted()
+      await fileGate
+      await route.fallback()
+      return
+    }
+    await route.fallback()
+  })
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const pathname = url.pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/file') fileRequests.push(url)
+  })
+  await openApp(page)
+  await page.selectOption('#search-mode', 'symbol-substring')
+  const input = page.locator('#search')
+
+  // 1) Old candidate response cannot overwrite a newer query.
+  let gate = makeGate()
+  substringGates.set('slow-q', gate)
+  await input.fill('slow-q')
+  await input.press('Enter')
+  await gate.started
+  substringGates.delete('slow-q')
+  await input.fill('race')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(2)
+  gate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(2)
+  await expect(page.locator('.symbol-substring-hit .tx')).toHaveText([
+    'race_a · lang c · l1 · container —',
+    'race_b · lang c · l1 · container —',
+  ])
+  expect(new URL(page.url()).searchParams.get('q')).toBe('race')
+
+  // 2) Empty-draft mode switch cancels a pending first page, shows explicit
+  // inactive prompt, and the late response cannot revive or trigger location.
+  gate = makeGate()
+  substringGates.set('slow-cancel', gate)
+  await input.fill('slow-cancel')
+  await input.press('Enter')
+  await gate.started
+  substringGates.delete('slow-cancel')
+  await expect(page.locator('.loading')).toContainText('Searching…')
+  const submittedUrl = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  await input.fill('')
+  await page.selectOption('#search-mode', 'full')
+  const inactive = page.locator('.symbol-substring-inactive')
+  await expect(inactive).toBeVisible()
+  await expect(inactive).toContainText(
+    'Symbol substring search is no longer active',
+  )
+  await expect(inactive).toContainText('Submit a new Symbol substring search')
+  await page.selectOption('#search-mode', 'symbol-substring')
+  await expect(inactive).toBeVisible()
+  gate.release()
+  await page.waitForTimeout(150)
+  await expect(inactive).toBeVisible()
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+  await expect(page.locator('.loading')).toHaveCount(0)
+  expect(locationRequests).toHaveLength(0)
+  expect(page.url()).toBe(submittedUrl)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+
+  // Fresh explicit submit revives.
+  await input.fill('race')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(2)
+
+  // 2b) Back during a pending first page restores the previous pinned entry and
+  // drops the late response without reviving rows or location requests.
+  gate = makeGate()
+  substringGates.set('slow-back', gate)
+  await input.fill('slow-back')
+  await input.press('Enter')
+  await gate.started
+  substringGates.delete('slow-back')
+  await page.goBack()
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(2)
+  expect(new URL(page.url()).searchParams.get('q')).toBe('race')
+  gate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(2)
+  expect(new URL(page.url()).searchParams.get('q')).toBe('race')
+  expect(locationRequests).toHaveLength(0)
+
+  // 3) Slower location A cannot overwrite the opened B and does not rewrite
+  // URL/history while pending.
+  const gateA = makeGate()
+  locationGates.set('801', gateA)
+  const raceUrl = page.url()
+  const raceHistory = await page.evaluate(() => history.length)
+  await page.locator('.symbol-substring-hit[data-symbol-id="801"]').click()
+  await gateA.started
+  locationGates.delete('801')
+  expect(page.url()).toBe(raceUrl)
+  expect(await page.evaluate(() => history.length)).toBe(raceHistory)
+  await page.locator('.symbol-substring-hit[data-symbol-id="802"]').click()
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('definition')
+  const filesAfterB = fileRequests.length
+  gateA.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('#filebar')).toContainText('src/include.c')
+  await expect(page.locator('#editor')).toBeVisible()
+  await expect(
+    page.locator('#symbol-location-context .symbol-location-role'),
+  ).toHaveText('definition')
+  expect(fileRequests).toHaveLength(filesAfterB)
+  expect(new URL(page.url()).searchParams.get('path')).toBe('src/include.c')
+
+  // 4) A deferred file request for the old query must not commit after a newer
+  // search replaces the candidate view.
+  await page.goBack()
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(2)
+  await page.locator('.symbol-substring-hit[data-symbol-id="801"]').click()
+  await fileStarted
+  await expect(page.locator('.symbol-location-loading')).toContainText(
+    'Locating race_a',
+  )
+  await input.fill('other')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-empty')).toBeVisible()
+  await expect(page.locator('#editor')).toBeHidden()
+  releaseFile()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.symbol-substring-empty')).toBeVisible()
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(0)
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('.symbol-location-message')).toHaveCount(0)
+  expect(new URL(page.url()).searchParams.get('q')).toBe('other')
+  expect(new URL(page.url()).searchParams.get('mode')).toBe('symbol-substring')
+
+  // 5) A location response arriving after switching mode cannot replace the
+  // newer mode's results, open a file, or leave a location message.
+  await input.fill('race')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(2)
+  const gateStale = makeGate()
+  locationGates.set('801', gateStale)
+  await page.locator('.symbol-substring-hit[data-symbol-id="801"]').click()
+  await gateStale.started
+  locationGates.delete('801')
+  await page.selectOption('#search-mode', 'full')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  const fullUrl = page.url()
+  const fileCountBeforeSwitch = fileRequests.length
+  gateStale.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('.symbol-location-message')).toHaveCount(0)
+  expect(fileRequests).toHaveLength(fileCountBeforeSwitch)
+  expect(page.url()).toBe(fullUrl)
+  expect(new URL(page.url()).searchParams.get('mode')).toBeNull()
+})
+
+test('symbol substring mode leaves symbol prefix explicit search and suggestions unchanged', async ({
+  page,
+}) => {
+  const prefixRequests: URL[] = []
+  const substringRequests: URL[] = []
+  await installMocks(page, {
+    symbolNamePrefixCapability: true,
+    symbolNameSubstringCapability: true,
+    symbolLocationCapability: true,
+    symbolNamePrefix: (url) => {
+      prefixRequests.push(url)
+      const snapshot = url.searchParams.get('snapshot_id') ?? ''
+      const prefix = url.searchParams.get('prefix') ?? ''
+      if (url.searchParams.get('limit') === '8') {
+        return {
+          json: symbolNamePrefixResponse(
+            snapshot,
+            prefix,
+            [symbolEntry(3001, 'prefix_suggestion')],
+            false,
+            8,
+          ),
+        }
+      }
+      return {
+        json: symbolNamePrefixResponse(
+          snapshot,
+          prefix,
+          [symbolEntry(3002, 'prefix_explicit')],
+        ),
+      }
+    },
+    symbolNameSubstring: (url) => {
+      substringRequests.push(url)
+      return {
+        json: symbolNameSubstringResponse(
+          url.searchParams.get('snapshot_id') ?? '',
+          url.searchParams.get('substring') ?? '',
+          [symbolEntry(3003, 'substring_hit')],
+        ),
+      }
+    },
+    symbolLocation: (url) => ({
+      json: symbolLocationLocated(
+        url.searchParams.get('snapshot_id') ?? '',
+        Number(url.searchParams.get('symbol_id')),
+        symbolEntry(
+          Number(url.searchParams.get('symbol_id')),
+          'unused',
+        ),
+        { path: 'src/defs.c', role: 'definition', line: 1 },
+      ),
+    }),
+  })
+  await openApp(page)
+  const input = page.locator('#search')
+
+  // #106 explicit prefix search and #107 suggestions still work.
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await input.focus()
+  await input.fill('prefix')
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(1)
+  expect(
+    prefixRequests.some((request) => request.searchParams.get('limit') === '8'),
+  ).toBe(true)
+  await input.press('Escape')
+  await input.fill('prefix')
+  await input.press('Enter')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(1)
+  const explicit = prefixRequests.at(-1)!
+  expect([...explicit.searchParams.keys()].sort()).toEqual([
+    'prefix',
+    'snapshot_id',
+  ])
+  expect(substringRequests).toHaveLength(0)
+
+  // Typing in symbol-substring schedules neither suggestions nor requests.
+  await input.fill('')
+  await page.selectOption('#search-mode', 'symbol-substring')
+  await input.fill('sub')
+  await page.waitForTimeout(350)
+  expect(substringRequests).toHaveLength(0)
+  await expect(page.locator('#symbol-prefix-suggestions')).toBeHidden()
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(0)
+  await input.press('Enter')
+  await expect(page.locator('.symbol-substring-hit')).toHaveCount(1)
+  expect(substringRequests).toHaveLength(1)
+  expect([...substringRequests[0].searchParams.keys()].sort()).toEqual([
+    'snapshot_id',
+    'substring',
+  ])
+
+  // Switching back to symbol-prefix still runs the explicit prefix path and
+  // prefix suggestions still debounce on input.
+  await input.fill('')
+  await page.selectOption('#search-mode', 'symbol-prefix')
+  await input.focus()
+  await input.fill('again')
+  await expect(page.locator('.symbol-prefix-suggestion')).toHaveCount(1)
+  expect(substringRequests).toHaveLength(1)
 })

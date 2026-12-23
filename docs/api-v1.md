@@ -3204,6 +3204,95 @@ qualified、模糊、跨项目或新索引/schema/`INDEX_FORMAT` 变更。
   - `cargo test -p xref-index --test symbol_name_substring -- --nocapture`
   - `cargo test -p xref-index --doc`
 
+## 8.9 Web 显式「Symbol substring」模式与选中定位（#110）
+
+纯 Web 路径（`web/src/main.ts` / `index.html`），复用 #109
+`GET /api/v1/symbols/name-substring` 候选、#105
+`GET /api/v1/symbols/location` 单身份定位以及 #106 的结果区/延迟文件打开
+/raw role 链路；不改 #109/#105 后端、#103 前缀模式、#107 前缀建议、旧
+Full/File path/Exact/Filename prefix/Path prefix 模式或 URL 协议，不做逐键
+请求、输入建议、模糊、续页、新后端、跨项目或默认搜索变更。
+
+- **能力门禁**：同时要求 `features.symbol_name_substring_top_k === true`
+  （#109 opt-in，默认关闭）与 `features.symbol_location_by_id === true`
+  （#105，用于选中项定位）。任一缺失/为 false 时 `#search-mode-symbol-substring`
+  （option `value="symbol-substring"`，标签 `Symbol substring`）禁用且隐藏；
+  深链接 `?q=...&mode=symbol-substring` 显示显式
+  `.symbol-substring-unavailable`（含两个 feature 名与 no-fallback 说明，
+  绝不渲染成无命中），对 #109/#105/#103/#107 建议、旧 symbols/search/files
+  均零请求，也不替换/降级其它模式。
+- **仅显式提交**：只在输入框 Enter 或显式模式提交时请求一次
+  `GET /api/v1/symbols/name-substring?snapshot_id=<requestPin>&substring=<literal>`，
+  **不带 `limit`/offset/cursor/budget**（使用服务端默认 K=20 与 #109 三态）。
+  `substring` 经 `encodeURIComponent` 原样编码一次：不 trim、不折叠大小写、
+  不做 Unicode 归一化（NFC/NFD 保持不同），空格/CJK/`+%_*` 均为普通字符；
+  空输入不发请求；输入过程中不调度 #107 建议也不发任何候选请求（区别于
+  #107）。始终使用已解析的显式 pin；显式提交把捕获的 `requestPin` 写入历史
+  `?q=...&mode=symbol-substring&snapshot_id=...`；刷新/Back/Forward 到旧 pin
+  时走既有 pinned-unavailable 提示，Enter 零请求且不改写 URL/history。
+- **结果与三态**：`.symbol-substring-hit` 原生 button 严格按服务端顺序渲染
+  （同名不同 `symbol_id` 单列不合并，`.ln` kind、`.tx`
+  `name · lang · scheme · container`、data-symbol-id/snapshot-id/name/scheme/
+  kind/lang/container）；无 `limit` 查询框，无 `.search-more`/分页。
+  `.meta` 为 `Symbol substring · N symbols` 并在
+  `truncated`/`budget_exhausted` 时带对应状态与 pin。
+  - `outcome="complete"` 且 entries 非空：正常结果，无提示条；
+  - `outcome="complete"` 且 entries 为空：**唯一**的“无匹配”状态，显示
+    `.symbol-substring-empty`（`No symbols match this name substring.`）；
+  - `outcome="truncated"`：显示 `.symbol-substring-truncated`，明确
+    “已知还有匹配”/`showing the first <limit>`、无 Load more/分页；
+  - `outcome="budget_exhausted"`：无论 entries 是否为空都显示
+    `.symbol-substring-budget`（`role=status`），明确“扫描预算用完，仍可能有
+    匹配”、这是 partial result、无自动重扫、无 Load more/分页、不宣称大库
+    全量；已返回的 entries 保留渲染。**空 entries 的 `budget_exhausted` 不显示
+    `.symbol-substring-empty`，不渲染成“无匹配”/404/complete**。
+- **错误区分**：候选请求失败统一显示 `.symbol-substring-error`（
+  `data-http-status`/`data-error-code`），与无命中严格分开：400 为
+  `Invalid symbol name substring (...)`；409（HTTP 409 或响应 snapshot 不符）
+  为 `Snapshot mismatch (...)` + 不回落当前快照提示并沿用标准 Reload；503
+  为 `Symbol substring search temporarily unavailable (503 ...)` 明确
+  “不是无命中，可稍后重试”；500/其它为通用失败；非法/未知 `outcome` 以 502
+  `symbol_substring_invalid` 失败而不显示空结果。任何失败都不回落旧
+  `/api/v1/symbols`、#103 前缀或全文/文件搜索。
+- **选中定位**：点击或键盘 Enter 明确选择某条 `.symbol-substring-hit` 后，只发
+  一次 `GET /api/v1/symbols/location?snapshot_id=<该项 pin>&symbol_id=<该项 id>`
+  （同 in-flight 选择去重；pending 期间不写 URL/history、不递增
+  `searchRequestSeq`/`viewEpoch`/`detailEpoch`、不查询未选候选）；响应身份/
+  pin 必须匹配候选（否则 502 `symbol_location_mismatch`/`symbol_location_invalid`）。
+  `located` 复用 #106 的固定 pin `openFile`（`deferViewCommit`/
+  `isStillCurrent`）打开返回路径与 1-based 行并在 `#symbol-location-context`
+  保留 raw role（`declaration` 不改写）；`no_readable_location` 显示
+  `.symbol-location-no-readable`；定位或文件失败（含文件 503）显示
+  `.symbol-location-error`/`.symbol-location-file-error`，保留全部候选、搜索
+  URL/history 与 pin，重新选择同一项可重试；绝不悄悄切 CURRENT、改同名匹配
+  或替换为旧搜索。
+- **竞态保护**：候选首屏有独立 `symbolSubstringFirstPage` 身份（requestId/
+  epoch/query/pin/placeholder）参与 `isStale()` 并随 viewEpoch/searchMode/
+  query/pin 校验；切换模式/Back/新查询后过期响应不会覆盖界面；空草稿切换
+  模式会取消 pending 首屏并把 `Searching…` 替换为
+  `.symbol-substring-inactive`（明确需要重新显式提交），切回空草稿不会复活
+  迟到响应。定位请求复用独立 `symbolLocationRequestSeq`/请求实例清理；延迟
+  定位/文件响应在模式切换、Back、新查询或另一候选成功打开后均被丢弃，不
+  覆盖当前界面/不抢焦点/不改 URL/history；文件名/目录/文件打开等其它路径
+  失效逻辑与 #106 共用，不影响其它模式在途请求。
+- **回归**：`xref-nav.spec.ts` 新增 8 项 hermetic（能力双门禁/旧 pin 零请求、
+  仅显式提交/一次编码/三态与预算空非无匹配、400/409/503/500/非法 outcome、
+  同名选中定位/raw role/no_readable/定位与文件 503 重试、pinned history
+  Back/Forward/旧 pin、首屏/定位/文件/Back 受控延迟与空草稿 inactive、原
+  #106 显式前缀与 #107 建议回归）；`symbol-substring-real.e2e.ts` 3 项真实
+  Git A/B/C + 实际 TCP `xref serve --snapshot --symbol-name-substring` +
+  Chromium：三态共享完全相同的 4 个候选身份（A complete 4、B truncated 20
+  前 4 相同、C budget_exhausted 4）且 C 上 `late_secret` 空 entries 的
+  `budget_exhausted` 用无扫描预算的 #103 前缀路由证明目标符号真实存在；
+  同名两 ID 真实跳转/回退、声明 raw role、字面特殊字符/空格/Unicode
+  NFC/NFD 一次编码、A/B rename/remove/add 隔离/脏工作树/跨 pin 409/旧 pin
+  深链接零请求；默认未启用服务能力关闭/深链接零请求/前缀与建议回归、受控
+  延迟的首屏取消/定位/文件过期丢弃与真实文件 503 重试。复现：
+  `cd web && npm run test:ui`（新增 8 项通过）、
+  `cd web && npm run build && XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts symbol-substring-real.e2e.ts`
+  （3 passed）、以及既有 `symbol-prefix-real.e2e.ts` /
+  `symbol-prefix-suggestions-real.e2e.ts` 回归。
+
 ## 9. `GET /api/v1/refs`
 
 请求：`symbol_id`、`limit`（默认 **100**，服务端上限 1000）、`offset?`、

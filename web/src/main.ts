@@ -90,8 +90,8 @@ interface FilePathPrefixResponse {
   truncated: boolean
   complete: boolean
 }
-/** One #103 fixed-snapshot symbol-name prefix Top-K candidate. */
-interface SymbolNamePrefixEntry {
+/** Candidate identity shared by #103 prefix and #109 substring responses. */
+interface SymbolCandidateIdentity {
   symbol_id: number
   name: string
   scheme: string
@@ -99,14 +99,33 @@ interface SymbolNamePrefixEntry {
   lang: string
   container: string | null
 }
+/** Minimal response shape needed by the shared #105 selection/location path. */
+interface SymbolCandidateResponse {
+  snapshot_id: string
+}
+/** One #103 fixed-snapshot symbol-name prefix Top-K candidate. */
+type SymbolNamePrefixEntry = SymbolCandidateIdentity
 /** One #103 response; entries keep API order and same-name identities are not
  * merged. No total, cursor or work fields are used. */
-interface SymbolNamePrefixResponse {
+interface SymbolNamePrefixResponse extends SymbolCandidateResponse {
   snapshot_id: string
   prefix: string
   limit: number
   entries: SymbolNamePrefixEntry[]
   truncated: boolean
+}
+/** Explicit three-state outcome of the bounded #109 substring query. */
+type SymbolSubstringOutcome = 'complete' | 'truncated' | 'budget_exhausted'
+/** One #109 fixed-snapshot literal symbol-name substring candidate. */
+type SymbolNameSubstringEntry = SymbolCandidateIdentity
+/** One #109 response; entries keep API order and same-name identities are not
+ * merged. No total, cursor or work fields are used. */
+interface SymbolNameSubstringResponse extends SymbolCandidateResponse {
+  snapshot_id: string
+  substring: string
+  limit: number
+  entries: SymbolNameSubstringEntry[]
+  outcome: SymbolSubstringOutcome
 }
 /** One #105 location coordinate; byte offsets are 0-based UTF-8 half-open,
  * while line/col are stored 1-based line / 1-based byte-column values. */
@@ -446,6 +465,8 @@ interface CapabilitiesResponse {
     file_basename_prefix_top_k?: boolean
     /** #103 symbol-name prefix candidates. */
     symbol_name_prefix_top_k?: boolean
+    /** #109 bounded literal symbol-name substring candidates. */
+    symbol_name_substring_top_k?: boolean
     /** #105 single-identity location lookup. */
     symbol_location_by_id?: boolean
   }
@@ -695,7 +716,8 @@ function normalizeSearchMode(value: string | null | undefined): SearchMode {
     value === 'path-prefix' ||
     value === 'basename' ||
     value === 'basename-prefix' ||
-    value === 'symbol-prefix'
+    value === 'symbol-prefix' ||
+    value === 'symbol-substring'
     ? value
     : 'full'
 }
@@ -841,6 +863,9 @@ const searchModeBasenamePrefixEl = document.getElementById(
 ) as HTMLOptionElement | null
 const searchModeSymbolPrefixEl = document.getElementById(
   'search-mode-symbol-prefix',
+) as HTMLOptionElement | null
+const searchModeSymbolSubstringEl = document.getElementById(
+  'search-mode-symbol-substring',
 ) as HTMLOptionElement | null
 let searchMode: SearchMode = 'full'
 /** Set when an Enter keydown consumed a selected suggestion so repeated
@@ -1036,9 +1061,16 @@ let filePathPrefixCapability = false
 /** Symbol-name prefix mode (#106) requires both #103 candidates and #105
  * single-identity location lookup; neither feature degrades to another mode. */
 let symbolNamePrefixCapability = false
+/** Symbol-substring mode (#110) requires both #109 substring candidates
+ * (default disabled) and #105 single-identity location lookup for selecting a
+ * candidate; missing capabilities never render as an empty result. */
+let symbolNameSubstringCapability = false
 let symbolLocationCapability = false
 function symbolNamePrefixModeAvailable(): boolean {
   return symbolNamePrefixCapability && symbolLocationCapability
+}
+function symbolNameSubstringModeAvailable(): boolean {
+  return symbolNameSubstringCapability && symbolLocationCapability
 }
 /** Independent ownership for selecting one candidate and fetching its #105
  * location. Candidate search responses use the existing search sequencing;
@@ -1061,6 +1093,14 @@ interface SymbolPrefixCandidateView {
   snapshotId: string
 }
 let activeSymbolPrefixCandidates: SymbolPrefixCandidateView | null = null
+interface SymbolSubstringCandidateView {
+  response: SymbolNameSubstringResponse
+  searchSeq: number
+  epoch: number
+  detail: number
+  snapshotId: string
+}
+let activeSymbolSubstringCandidates: SymbolSubstringCandidateView | null = null
 let activeSymbolLocationContext: SymbolLocationContext | null = null
 interface SymbolPrefixFirstPageRequest {
   requestId: number
@@ -1070,6 +1110,14 @@ interface SymbolPrefixFirstPageRequest {
   placeholder: HTMLDivElement
 }
 let activeSymbolPrefixFirstPage: SymbolPrefixFirstPageRequest | null = null
+interface SymbolSubstringFirstPageRequest {
+  requestId: number
+  epoch: number
+  query: string
+  pin: string
+  placeholder: HTMLDivElement
+}
+let activeSymbolSubstringFirstPage: SymbolSubstringFirstPageRequest | null = null
 /** Independent ownership for the stateful #84 paged history session. It is
  * deliberately separate from fileHistoryToken: closing and reopening the
  * same path gets a fresh identity and can never reuse/continue an old
@@ -1184,6 +1232,7 @@ async function loadDirectoryPaginationCapability() {
   fileBasenamePrefixCapability = false
   filePathPrefixCapability = false
   symbolNamePrefixCapability = false
+  symbolNameSubstringCapability = false
   symbolLocationCapability = false
   fileBlameCapability = null
   fileDiffCapability = null
@@ -1202,6 +1251,8 @@ async function loadDirectoryPaginationCapability() {
       Array.isArray(caps.endpoints) &&
       caps.endpoints.includes('/api/v1/files/prefix')
     symbolNamePrefixCapability = caps.features?.symbol_name_prefix_top_k === true
+    symbolNameSubstringCapability =
+      caps.features?.symbol_name_substring_top_k === true
     symbolLocationCapability = caps.features?.symbol_location_by_id === true
     fileBlameCapability = caps.features?.file_blame === true
     fileDiffCapability = caps.features?.file_diff === true
@@ -1228,6 +1279,7 @@ async function loadDirectoryPaginationCapability() {
       fileBasenamePrefixCapability = false
       filePathPrefixCapability = false
       symbolNamePrefixCapability = false
+      symbolNameSubstringCapability = false
       symbolLocationCapability = false
       fileBlameCapability = false
       fileDiffCapability = false
@@ -1245,6 +1297,7 @@ async function loadDirectoryPaginationCapability() {
     fileBasenamePrefixCapability = false
     filePathPrefixCapability = false
     symbolNamePrefixCapability = false
+    symbolNameSubstringCapability = false
     symbolLocationCapability = false
     fileDiffCapability = false
     fileDiffPair = null
@@ -1276,6 +1329,11 @@ function syncBasenameModeOptions() {
     const available = symbolNamePrefixModeAvailable()
     searchModeSymbolPrefixEl.disabled = !available
     searchModeSymbolPrefixEl.hidden = !available
+  }
+  if (searchModeSymbolSubstringEl) {
+    const available = symbolNameSubstringModeAvailable()
+    searchModeSymbolSubstringEl.disabled = !available
+    searchModeSymbolSubstringEl.hidden = !available
   }
 }
 /** Absolute source line (0-based) of the first line in the editor. */
@@ -1519,6 +1577,7 @@ type SearchMode =
   | 'basename'
   | 'basename-prefix'
   | 'symbol-prefix'
+  | 'symbol-substring'
 type FileBasenameMode = 'basename' | 'basename-prefix'
 
 function isFileBasenameMode(mode: SearchMode): mode is FileBasenameMode {
@@ -1533,7 +1592,8 @@ function isLiteralSearchMode(mode: SearchMode): boolean {
   return (
     isFileBasenameMode(mode) ||
     isPathPrefixMode(mode) ||
-    mode === 'symbol-prefix'
+    mode === 'symbol-prefix' ||
+    mode === 'symbol-substring'
   )
 }
 
@@ -1642,6 +1702,34 @@ function showSymbolPrefixModeUnavailable() {
   resultsEl.appendChild(box)
 }
 
+function showSymbolSubstringModeUnavailable() {
+  currentPath = null
+  clearXref()
+  clearSpanDecorations()
+  show('results')
+  resultsEl.replaceChildren()
+  const box = el(
+    'div',
+    'basename-unavailable symbol-substring-unavailable',
+  )
+  box.setAttribute('role', 'alert')
+  box.appendChild(
+    el(
+      'div',
+      'error',
+      'Symbol substring search is unavailable on this server.',
+    ),
+  )
+  box.appendChild(
+    el(
+      'div',
+      'basename-unavailable-note symbol-substring-unavailable-note',
+      'The server does not advertise both features.symbol_name_substring_top_k (enabled via --symbol-name-substring) and features.symbol_location_by_id; no fallback to full-text, symbol name prefix, or file-path search was performed.',
+    ),
+  )
+  resultsEl.appendChild(box)
+}
+
 function renderSymbolPrefixModeError(error: unknown, pin: string) {
   const status =
     error instanceof SnapshotError
@@ -1667,6 +1755,37 @@ function renderSymbolPrefixModeError(error: unknown, pin: string) {
       `No fallback to the current snapshot was performed (requested pin ${pin}).`
   } else {
     box.textContent = `Symbol name prefix search failed (${status || 'network'} ${code}): ${message}`
+  }
+  resultsEl.replaceChildren(box)
+}
+
+function renderSymbolSubstringModeError(error: unknown, pin: string) {
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const message = error instanceof Error ? error.message : String(error)
+  const box = el('div', 'symbol-substring-error error')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  if (status === 400) {
+    box.textContent = `Invalid symbol name substring (400 ${code}): ${message}`
+  } else if (status === 409) {
+    box.textContent =
+      `Snapshot mismatch (409 ${code}): ${message}. ` +
+      `No fallback to the current snapshot was performed (requested pin ${pin}).`
+  } else if (status === 503) {
+    box.textContent = `Symbol substring search temporarily unavailable (503 ${code}): ${message}. Retry after a short wait; this is not a no-match result.`
+  } else {
+    box.textContent = `Symbol substring search failed (${status || 'network'} ${code}): ${message}`
   }
   resultsEl.replaceChildren(box)
 }
@@ -1809,6 +1928,10 @@ async function runSearch(
     showSymbolPrefixModeUnavailable()
     return
   }
+  if (mode === 'symbol-substring' && !symbolNameSubstringModeAvailable()) {
+    showSymbolSubstringModeUnavailable()
+    return
+  }
   const loadingPlaceholder = el('div', 'loading', 'Searching…')
   resultsEl.replaceChildren(loadingPlaceholder)
   // Path prefix first-page cancellation is independent of the rendered
@@ -1841,6 +1964,19 @@ async function runSearch(
         }
       : null
   if (symbolPrefixFirstPage) activeSymbolPrefixFirstPage = symbolPrefixFirstPage
+  const symbolSubstringFirstPage =
+    mode === 'symbol-substring'
+      ? {
+          requestId,
+          epoch,
+          query,
+          pin: requestPin,
+          placeholder: loadingPlaceholder,
+        }
+      : null
+  if (symbolSubstringFirstPage) {
+    activeSymbolSubstringFirstPage = symbolSubstringFirstPage
+  }
   const isStale = () =>
     epoch !== viewEpoch ||
     requestId !== searchRequestSeq ||
@@ -1850,7 +1986,9 @@ async function runSearch(
     (pathPrefixFirstPage !== null &&
       activePathPrefixFirstPage !== pathPrefixFirstPage) ||
     (symbolPrefixFirstPage !== null &&
-      activeSymbolPrefixFirstPage !== symbolPrefixFirstPage)
+      activeSymbolPrefixFirstPage !== symbolPrefixFirstPage) ||
+    (symbolSubstringFirstPage !== null &&
+      activeSymbolSubstringFirstPage !== symbolSubstringFirstPage)
   try {
     const res = await fetchSearchPage(mode, query, 0, requestPin)
     if (isStale()) return
@@ -1865,6 +2003,11 @@ async function runSearch(
     }
     if (mode === 'symbol-prefix') {
       renderSymbolPrefixModeError(e, requestPin)
+      if (isSnapshotError(e)) showSnapshotError(e)
+      return
+    }
+    if (mode === 'symbol-substring') {
+      renderSymbolSubstringModeError(e, requestPin)
       if (isSnapshotError(e)) showSnapshotError(e)
       return
     }
@@ -1891,6 +2034,12 @@ async function runSearch(
     ) {
       activeSymbolPrefixFirstPage = null
     }
+    if (
+      symbolSubstringFirstPage !== null &&
+      activeSymbolSubstringFirstPage === symbolSubstringFirstPage
+    ) {
+      activeSymbolSubstringFirstPage = null
+    }
   }
 }
 
@@ -1904,6 +2053,7 @@ type SearchPage =
   | { kind: 'basename'; res: FileBasenameResponse }
   | { kind: 'basename-prefix'; res: FileBasenamePrefixResponse }
   | { kind: 'symbol-prefix'; res: SymbolNamePrefixResponse }
+  | { kind: 'symbol-substring'; res: SymbolNameSubstringResponse }
 
 let searchQuery = ''
 let searchOffset = 0
@@ -2638,6 +2788,27 @@ async function fetchSearchPage(
     )
     return { kind: 'symbol-prefix', res }
   }
+  if (mode === 'symbol-substring') {
+    if (!requestPin) throw new SnapshotError('snapshot not initialized')
+    // Exactly the two #109 explicit-submit parameters: snapshot_id + literal
+    // once-encoded substring, using the server default K (no limit/offset/etc.).
+    const res = await api<SymbolNameSubstringResponse>(
+      `/api/v1/symbols/name-substring?snapshot_id=${qs(requestPin)}&substring=${qs(query)}`,
+      { expectedSnapshot: requestPin },
+    )
+    if (
+      res.outcome !== 'complete' &&
+      res.outcome !== 'truncated' &&
+      res.outcome !== 'budget_exhausted'
+    ) {
+      throw new ApiError(
+        'symbol substring response has an unsupported outcome',
+        502,
+        'symbol_substring_invalid',
+      )
+    }
+    return { kind: 'symbol-substring', res }
+  }
   const pin = requestPin ? `&snapshot_id=${qs(requestPin)}` : ''
   if (mode === 'defs' || mode === 'symbol') {
     const role = mode === 'defs' ? '&role=definition' : ''
@@ -2678,7 +2849,8 @@ async function loadMoreSearch() {
   if (
     isFileBasenameMode(mode) ||
     isPathPrefixMode(mode) ||
-    mode === 'symbol-prefix'
+    mode === 'symbol-prefix' ||
+    mode === 'symbol-substring'
   ) {
     return
   }
@@ -2817,6 +2989,13 @@ function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
     resultFocusIndex = 0
     resultsEl.replaceChildren()
     renderSymbolPrefixResults(page.res)
+    return
+  }
+  if (page.kind === 'symbol-substring') {
+    if (append) return
+    resultFocusIndex = 0
+    resultsEl.replaceChildren()
+    renderSymbolSubstringResults(page.res)
     return
   }
   const cursor = searchPageCursor(page)
@@ -3153,9 +3332,27 @@ function cancelPendingSymbolPrefixFirstPage() {
   pending.placeholder.replaceWith(inactive)
 }
 
-/** Invalidate any in-flight symbol-prefix first-page/location lookup and
- * clear the transient location message without touching other modes'
- * committed views/requests, URL/history, stats or view/search/detail epochs. */
+/** Cancel a symbol-substring first-page request still showing its Searching…
+ * placeholder when leaving the mode (including empty-draft switches that do
+ * not call runSearch). A fresh explicit submit is required to revive it. */
+function cancelPendingSymbolSubstringFirstPage() {
+  const pending = activeSymbolSubstringFirstPage
+  if (!pending) return
+  activeSymbolSubstringFirstPage = null
+  if (pending.placeholder.parentElement !== resultsEl) return
+  const inactive = el(
+    'div',
+    'path-prefix-inactive symbol-substring-inactive',
+    'This Symbol substring search is no longer active. Submit a new Symbol substring search to continue.',
+  )
+  inactive.setAttribute('role', 'status')
+  pending.placeholder.replaceWith(inactive)
+}
+
+/** Invalidate any in-flight symbol-prefix/substring first-page or location
+ * lookup and clear the transient location message without touching other
+ * modes' committed views/requests, URL/history, stats or view/search/detail
+ * epochs. */
 function cleanupSymbolLocationRequest(
   request: NonNullable<typeof activeSymbolLocationRequest>,
 ) {
@@ -3172,8 +3369,10 @@ function invalidateSymbolPrefixLocation() {
     activeSymbolLocationRequest = null
   }
   cancelPendingSymbolPrefixFirstPage()
+  cancelPendingSymbolSubstringFirstPage()
   symbolLocationRequestSeq += 1
   activeSymbolPrefixCandidates = null
+  activeSymbolSubstringCandidates = null
   clearSymbolLocationMessage()
 }
 
@@ -3240,9 +3439,85 @@ function renderSymbolPrefixResults(res: SymbolNamePrefixResponse) {
   }
 }
 
+function renderSymbolSubstringResults(res: SymbolNameSubstringResponse) {
+  searchShown = res.entries.length
+  activeSymbolSubstringCandidates = {
+    response: res,
+    searchSeq: searchRequestSeq,
+    epoch: viewEpoch,
+    detail: detailEpoch,
+    snapshotId,
+  }
+  const outcomeSuffix =
+    res.outcome === 'truncated'
+      ? ` · truncated at ${res.limit}`
+      : res.outcome === 'budget_exhausted'
+        ? ' · scan budget exhausted'
+        : ''
+  searchMeta(
+    `Symbol substring · ${res.entries.length} symbols${outcomeSuffix} · ${res.snapshot_id}`,
+    false,
+  )
+  for (const entry of res.entries) {
+    const row = el('button', 'hit symbol-substring-hit')
+    row.type = 'button'
+    row.dataset.symbolId = String(entry.symbol_id)
+    row.dataset.snapshotId = res.snapshot_id
+    row.dataset.name = entry.name
+    row.dataset.scheme = entry.scheme
+    row.dataset.kind = entry.kind
+    row.dataset.lang = entry.lang
+    row.dataset.container = entry.container ?? ''
+    row.append(
+      el('span', 'ln', entry.kind),
+      el(
+        'span',
+        'tx',
+        `${entry.name} · lang ${entry.lang || '—'} · ${entry.scheme} · container ${entry.container ?? '—'}`,
+      ),
+    )
+    registerResultRow(
+      row,
+      `Locate ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${entry.symbol_id}) in snapshot ${res.snapshot_id}`,
+      (intent) =>
+        selectSymbolSubstringCandidate(entry, res, row, intent),
+    )
+    resultsEl.appendChild(row)
+  }
+  if (res.outcome === 'truncated') {
+    const notice = el(
+      'div',
+      'basename-truncated symbol-substring-truncated',
+      `Truncated: showing the first ${res.limit} symbol name matches. More symbols match this name substring; this mode has no Load more or pagination.`,
+    )
+    notice.setAttribute('role', 'status')
+    resultsEl.appendChild(notice)
+  } else if (res.outcome === 'budget_exhausted') {
+    // Explicit partial state: even with zero entries this is NOT "no such
+    // symbol". Keep any entries already shown and make no false completeness
+    // or pagination promise.
+    const notice = el(
+      'div',
+      'basename-truncated symbol-substring-budget',
+      'Scan budget exhausted: more matches may still exist. This is a partial result, not a no-match answer; no automatic rescan, no Load more, and no pagination was performed, and this mode does not claim full-index coverage.',
+    )
+    notice.setAttribute('role', 'status')
+    resultsEl.appendChild(notice)
+  } else if (res.entries.length === 0) {
+    // Only `complete` with zero entries is a genuine no-match answer.
+    resultsEl.appendChild(
+      el(
+        'div',
+        'loading symbol-substring-empty',
+        'No symbols match this name substring.',
+      ),
+    )
+  }
+}
+
 function renderSymbolLocationNoReadable(
-  entry: SymbolNamePrefixEntry,
-  res: SymbolNamePrefixResponse,
+  entry: SymbolCandidateIdentity,
+  res: SymbolCandidateResponse,
   symbolId: number,
   target: HTMLElement = resultsEl,
 ) {
@@ -3267,8 +3542,8 @@ function renderSymbolLocationNoReadable(
 
 function renderSymbolLocationError(
   error: unknown,
-  entry: SymbolNamePrefixEntry,
-  res: SymbolNamePrefixResponse,
+  entry: SymbolCandidateIdentity,
+  res: SymbolCandidateResponse,
   symbolId: number,
   stage: 'location' | 'file' = 'location',
   target: HTMLElement = resultsEl,
@@ -3384,9 +3659,64 @@ async function selectSymbolPrefixCandidate(
   )
 }
 
+async function selectSymbolSubstringCandidate(
+  entry: SymbolNameSubstringEntry,
+  res: SymbolNameSubstringResponse,
+  row: HTMLButtonElement,
+  intent: KeyboardOpenIntent | null,
+) {
+  const pin = res.snapshot_id
+  const source = activeSymbolSubstringCandidates
+  if (!source || source.response !== res) return
+  if (
+    !row.isConnected ||
+    !resultsEl.contains(row) ||
+    resultsEl.hidden ||
+    !isCurrentResultRow(row)
+  ) {
+    return
+  }
+  const epoch = viewEpoch
+  const detail = detailEpoch
+  const searchSeq = searchRequestSeq
+  if (
+    searchMode !== 'symbol-substring' ||
+    searchQuery !== res.substring ||
+    snapshotId !== pin ||
+    !viewPinnedSnapshotMatchesLoaded() ||
+    source.epoch !== epoch ||
+    source.detail !== detail ||
+    source.searchSeq !== searchSeq ||
+    source.snapshotId !== pin
+  ) {
+    return
+  }
+  await runSymbolLocationSelection(
+    entry,
+    res,
+    row,
+    intent,
+    'results',
+    () =>
+      activeSymbolSubstringCandidates === source &&
+      source.response === res &&
+      epoch === viewEpoch &&
+      detail === detailEpoch &&
+      searchSeq === searchRequestSeq &&
+      searchMode === 'symbol-substring' &&
+      searchQuery === res.substring &&
+      snapshotId === pin &&
+      viewPinnedSnapshotMatchesLoaded() &&
+      !resultsEl.hidden &&
+      isCurrentResultRow(row) &&
+      row.dataset.resultBatch === String(resultBatch),
+    resultsEl,
+  )
+}
+
 async function runSymbolLocationSelection(
-  entry: SymbolNamePrefixEntry,
-  res: SymbolNamePrefixResponse,
+  entry: SymbolCandidateIdentity,
+  res: SymbolCandidateResponse,
   row: HTMLButtonElement,
   intent: KeyboardOpenIntent | null,
   sourceKind: 'results' | 'suggestion',
