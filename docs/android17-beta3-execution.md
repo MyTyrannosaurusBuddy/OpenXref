@@ -157,15 +157,18 @@ nearest-rank；成功/忙/部分/错误分开统计且不混入 success。
 refs/search；错/缺 pin、缺字段、错误结构计 `error` 不得 success）。`refs` 的
 `evidence_complete=false` 或 `origins_truncated=true` 计 `partial`，而正常分页
 `complete=false`+`next_cursor` 且 `evidence_complete=true` 仍计 `success`；
-`search` 的 `complete=false`/`truncated=true` 计 `partial`；`busy`/`partial`
-不混入 success，任一非 success 使 `status=failed` 且退出非零。所有必测阶段
-（light_alone/heavy_alone/mixed_light/mixed_heavy/recovery）必须有正样本、正并发
-且 `planned_requests == accounted_requests`，否则直接拒绝/失败。
+`complete=false` 且无已识别 partial 证据时必须携带非空字符串 `next_cursor`，否则
+计 `invalid_payload`；`search` 的 `complete=false`/`truncated=true` 计 `partial`；
+`busy`/`partial` 不混入 success，任一非 success 使 `status=failed` 且退出非零。
+所有必测阶段（light_alone/heavy_alone/mixed_light/mixed_heavy/recovery）必须有
+正样本、正并发且 `planned_requests == accounted_requests`，否则直接拒绝/失败。
 `--out` 原始报告仅限授权私有环境（标记 `private-authorized-environment-only`）；
 `--public-out` 以默认拒绝白名单只构造显式列出字段（`public-safe`），不输出
 config/label/路径/请求/响应/异常字符串/`health_after` 原始 JSON；公开汇总
 归档于 `docs/data/aosp-frozen-api-public-summary.json`（仓库公开文件只含白名单
-字段）。配置校验/传输错误消息不回声原始路径、pin、label 或异常文本。
+字段）。配置校验/传输错误消息不回声原始路径、pin、label 或异常文本；两个输出
+路径的 mkdir/write 均捕获 OSError，仅向 stderr 输出固定 `report_write_failed`
+并返回非零（不打印异常文本或路径）。
 
 轻操作固定为 4 个端点（路径定位 `/api/v1/tree`、源码窗口 `/api/v1/file`、点位
 `/api/v1/xref`、首屏 `/api/v1/refs`，均带固定 `snapshot_id`）；重搜索固定为一个
@@ -250,9 +253,8 @@ python3 tools/bench-frozen-api.py \
   200 复核相同身份/内容）；完整 HTTPS 证书链校验未在部署主机完成，不能视为完整
   HTTPS/TLS 链校验已通过；
 - 未编译 AOSP、未导入真实 Soong SCIP、未做 OpenGrok 对照、不承诺 SLO（票面外）；
-- **公开 git 历史说明**：提交 `3bac07e908fb1ab684a7b4400b6c895acf275fdd` 曾包含
-  manifest revision 标识符（分支名），`e336a4b6a2a0c761c017ab66db715b48ffa261d1`
-  已在当前树脱敏，当前树与最新提交干净；是否处理公开 git 历史由 owner 单独决定，
-  不自行改写历史、不在公开位置扩散该标识符；
+- **公开 git 历史说明**：早期公开提交曾包含一个 manifest revision 标识符（分支名），
+  后续提交已在当前树脱敏；当前树与最新提交干净；是否处理公开 git 历史由 owner
+  单独决定，本票不改写历史、不在公开位置指向或扩散该标识符；
 - 真实部署域名/主机/路径/精确私有 revision/查询配置/原始证据只保留在用户授权的
   非公开环境，公仓与 CI 不包含这些坐标或源码内容。

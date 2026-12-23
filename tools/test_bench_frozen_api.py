@@ -101,6 +101,13 @@ class MockHandler(BaseHTTPRequestHandler):
             }
             if origins_truncated:
                 payload["origins_truncated"] = True
+            cursor_mode = cfg.get("refs_cursor_mode")
+            if cursor_mode == "missing":
+                payload.pop("next_cursor", None)
+            elif cursor_mode == "null":
+                payload["next_cursor"] = None
+            elif cursor_mode == "empty":
+                payload["next_cursor"] = ""
             self._send(200, payload)
             return
         if parsed.path == "/api/v1/search":
@@ -281,6 +288,19 @@ class BenchFrozenApiTests(unittest.TestCase):
         partial_budget = dict(good_refs, evidence_budget_reached=True)
         self.assertEqual(module.classify_response(200, partial_budget, "refs", PIN, 7)[0], "partial")
         self.assertEqual(module.classify_response(200, good_refs, "refs", PIN, 7)[0], "success")
+        # complete=false without recognized partial evidence requires a
+        # non-empty string cursor; missing/null/empty are invalid payloads.
+        for cursor_case in ("missing", "null", "empty"):
+            bad_refs = dict(good_refs)
+            if cursor_case == "missing":
+                bad_refs.pop("next_cursor")
+            elif cursor_case == "null":
+                bad_refs["next_cursor"] = None
+            else:
+                bad_refs["next_cursor"] = ""
+            outcome, error_code, _ = module.classify_response(200, bad_refs, "refs", PIN, 7)
+            self.assertEqual(outcome, "error", cursor_case)
+            self.assertEqual(error_code, "invalid_payload", cursor_case)
 
         # xref/search partial flags are partial, not success.
         self.assertEqual(
@@ -548,6 +568,9 @@ class BenchFrozenApiTests(unittest.TestCase):
         for case, server_cfg, light_kinds, expected_code, expected_key in [
             ("refs_partial", {"refs_evidence_complete": False}, ("refs",), "refs_evidence_partial", "partial"),
             ("refs_origins_partial", {"refs_origins_truncated": True}, ("refs",), "refs_evidence_partial", "partial"),
+            ("refs_cursor_missing", {"refs_cursor_mode": "missing"}, ("refs",), "invalid_payload", "error"),
+            ("refs_cursor_null", {"refs_cursor_mode": "null"}, ("refs",), "invalid_payload", "error"),
+            ("refs_cursor_empty", {"refs_cursor_mode": "empty"}, ("refs",), "invalid_payload", "error"),
             ("wrong_pin", {"wrong_tree_pin": True}, ("tree",), "pin_mismatch", "error"),
         ]:
             server = start_server(**server_cfg)
@@ -663,6 +686,51 @@ class BenchFrozenApiTests(unittest.TestCase):
                 self.assertNotIn(sentinel, result.stderr)
                 self.assertFalse(out.exists())
                 self.assertFalse(public_out.exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_output_write_failure_is_sanitized_report_write_failed(self):
+        server = start_server()
+        try:
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            with tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                config = write_config(directory)
+                for blocked in ("raw", "public"):
+                    sentinel = f"SentinelOutBlock{blocked.capitalize()}99"
+                    blocker = directory / sentinel
+                    blocker.write_text("not a directory", encoding="utf-8")
+                    raw_out = directory / "ok-raw.json"
+                    public_out = directory / "ok-public.json"
+                    if raw_out.exists():
+                        raw_out.unlink()
+                    if public_out.exists():
+                        public_out.unlink()
+                    command = [
+                        sys.executable,
+                        str(TOOL_PATH),
+                        "--base-url",
+                        base,
+                        "--config",
+                        str(config),
+                        "--out",
+                        str(blocker / "raw.json") if blocked == "raw" else str(raw_out),
+                        "--public-out",
+                        str(blocker / "public.json") if blocked == "public" else str(public_out),
+                    ] + SMALL_ARGS
+                    result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(result.returncode, 0, blocked)
+                    self.assertEqual(result.stderr.strip(), "report_write_failed", blocked)
+                    self.assertEqual(result.stdout, "", blocked)
+                    self.assertNotIn(sentinel, result.stdout)
+                    self.assertNotIn(sentinel, result.stderr)
+                    if blocked == "raw":
+                        self.assertFalse(raw_out.exists())
+                        self.assertFalse(public_out.exists())
+                    else:
+                        self.assertTrue(raw_out.exists())
+                        self.assertFalse(public_out.exists())
         finally:
             server.shutdown()
             server.server_close()

@@ -274,6 +274,10 @@ def classify_response(
         )
         if partial:
             return "partial", None, "refs_evidence_partial"
+        if payload.get("complete") is False:
+            cursor = payload.get("next_cursor")
+            if not isinstance(cursor, str) or not cursor:
+                return "error", "invalid_payload", None
         return "success", None, None
     if kind == "search":
         hits = payload.get("hits")
@@ -606,6 +610,18 @@ def build_public_summary(raw: dict) -> dict:
     }
 
 
+def write_report(path: Path, payload: dict) -> bool:
+    """Write a report; never expose exception text or paths to stderr/stdout."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        return True
+    except OSError:
+        return False
+
+
 def _positive_int(text: str) -> int:
     try:
         value = int(text)
@@ -850,14 +866,12 @@ def main() -> int:
         "health_after": health_after,
     }
     public_summary = build_public_summary(raw_summary)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(
-        json.dumps(raw_summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    args.public_out.parent.mkdir(parents=True, exist_ok=True)
-    args.public_out.write_text(
-        json.dumps(public_summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    if not write_report(args.out, raw_summary):
+        print("report_write_failed", file=sys.stderr)
+        return 1
+    if not write_report(args.public_out, public_summary):
+        print("report_write_failed", file=sys.stderr)
+        return 1
     print(json.dumps(public_summary, indent=2, sort_keys=True))
     return 0 if passed else 1
 
