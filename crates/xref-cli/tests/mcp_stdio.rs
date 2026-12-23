@@ -9,7 +9,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -66,6 +67,92 @@ fn http_get(port: u16, path: &str) -> io::Result<(u16, Value)> {
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let header_end = find_subsequence(&raw, b"\r\n\r\n").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP response headers")
+    })?;
+    let headers = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid headers"))?;
+    let status = headers
+        .split("\r\n")
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid status line"))?;
+    let mut chunked = false;
+    let mut content_length = None;
+    for line in headers.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            } else if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let mut body = raw[header_end + 4..].to_vec();
+    if chunked {
+        body = decode_chunked(&body)?;
+    } else if let Some(length) = content_length {
+        if body.len() < length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated HTTP body",
+            ));
+        }
+        body.truncate(length);
+    }
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    Ok((status, value))
+}
+
+fn http_post_with_declared_length(
+    port: u16,
+    path: &str,
+    declared_length: usize,
+) -> io::Result<(u16, Value)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(20)))?;
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let header_end = find_subsequence(&raw, b"\r\n\r\n").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP response headers")
+    })?;
+    let headers = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid headers"))?;
+    let status = headers
+        .split("\r\n")
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid status line"))?;
+    let value: Value = serde_json::from_slice(&raw[header_end + 4..])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    Ok((status, value))
+}
+
+fn http_post(port: u16, path: &str, body: &Value) -> io::Result<(u16, Value)> {
+    let body_bytes = serde_json::to_vec(body).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(20)))?;
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    stream.write_all(&body_bytes)?;
     stream.flush()?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
@@ -395,12 +482,16 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
         .as_str()
         .unwrap()
         .contains("openxref_relationships"));
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("openxref_context"));
     client.notify("notifications/initialized", json!({}));
     assert_eq!(client.request("ping", json!({}))["result"], json!({}));
 
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4, "only the four read-only tools are exposed");
+    assert_eq!(tools.len(), 5, "only the five read-only tools are exposed");
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -409,6 +500,7 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
     assert!(names.contains(&"openxref_xref"));
     assert!(names.contains(&"openxref_refs"));
     assert!(names.contains(&"openxref_relationships"));
+    assert!(names.contains(&"openxref_context"));
     assert!(!names
         .iter()
         .any(|name| *name == "search" || *name == "graph"));
@@ -771,7 +863,7 @@ fn mcp_stdio_refs_pages_errors_cursor_ownership_and_generation_parity() {
     client.notify("notifications/initialized", json!({}));
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let refs_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_refs")
@@ -1335,6 +1427,7 @@ fn init_relationship_client(binary: &str, port: u16, client_name: &str) -> McpCl
     assert!(instructions.contains("openxref_xref"));
     assert!(instructions.contains("openxref_refs"));
     assert!(instructions.contains("openxref_relationships"));
+    assert!(instructions.contains("openxref_context"));
     client.notify("notifications/initialized", json!({}));
     client
 }
@@ -1474,7 +1567,7 @@ fn mcp_stdio_relationships_one_hop_parity_flags_origins_limits_and_errors() {
     let mut client = init_relationship_client(binary, port_a, "mcp-relationships-a");
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_relationships")
@@ -1793,4 +1886,969 @@ fn mcp_stdio_relationships_missing_origin_index_is_typed_409() {
     assert!(!stdout_lines.is_empty());
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     server.stop();
+}
+
+fn check_context_parity(client: &mut McpClient, port: u16, args: Value) -> Value {
+    let result = client.call_tool("openxref_context", args.clone());
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let structured = &result["result"]["structuredContent"];
+    let (status, direct) = http_post(port, "/api/v1/context", &args).unwrap();
+    assert_eq!(status, 200, "{direct}");
+    assert_eq!(
+        structured["response"], direct,
+        "MCP context response must equal one direct POST /context"
+    );
+    assert_eq!(structured["snapshot_id"], direct["snapshot_id"]);
+    assert_eq!(
+        structured["provenance"],
+        json!({
+            "endpoint": "/api/v1/context",
+            "snapshot_id": direct["snapshot_id"],
+        })
+    );
+    assert_eq!(structured["requested"]["items"], args["items"]);
+    assert_eq!(structured["limits"]["complete"], direct["complete"]);
+    assert_eq!(
+        structured["limits"]["partial_reason"],
+        direct["partial_reason"]
+    );
+    assert_eq!(structured["limits"]["limit_status"], direct["limit_status"]);
+    assert_eq!(
+        structured["limits"]["response_bytes"],
+        direct["response_bytes"]
+    );
+    for key in [
+        "items_requested",
+        "items_processed",
+        "successful_items",
+        "failed_items",
+        "skipped_items",
+        "file_bytes_read",
+    ] {
+        assert_eq!(
+            structured["limits"][key], direct["work"][key],
+            "limits.{key} must mirror context work.{key}"
+        );
+    }
+    assert_eq!(structured["limits"]["budget"], direct["work"]["budget"]);
+    assert_eq!(result["result"]["content"][0]["type"], "text");
+    let text = result["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap(),
+        *structured,
+        "decoded MCP text JSON must equal structuredContent"
+    );
+    structured.clone()
+}
+
+fn check_context_error_parity(
+    client: &mut McpClient,
+    port: u16,
+    args: Value,
+    expected_status: u16,
+) -> Value {
+    let result = client.call_tool("openxref_context", args.clone());
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let (status, direct) = http_post(port, "/api/v1/context", &args).unwrap();
+    assert_eq!(status, expected_status, "{direct}");
+    let structured = &result["result"]["structuredContent"];
+    assert_eq!(structured, &direct, "MCP/HTTP batch error parity");
+    assert!(structured.get("response").is_none(), "{structured}");
+    assert_eq!(structured["retryable"], false, "{structured}");
+    assert_eq!(
+        result["result"]["_meta"]["http_status"], expected_status as u64,
+        "{result}"
+    );
+    if direct["code"] == "snapshot_mismatch" {
+        assert!(result["result"]["_meta"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("re-pin"));
+    }
+    structured.clone()
+}
+
+fn build_dense_context_index(root: &Path, idx: &Path) -> i64 {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{
+        Document, Index, Metadata, Occurrence, PositionEncoding, Relationship, SymbolInformation,
+    };
+
+    write_file(root, "demo.c", "int src(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root, idx)).unwrap();
+    let source = format!("cxx . demo/ Source_{}#", "s".repeat(2500));
+    let target_prefix = format!("cxx . demo/ Target_{}_", "t".repeat(2500));
+    let relationships: Vec<Relationship> = (0..105)
+        .map(|index| Relationship {
+            symbol: format!("{target_prefix}{index:03}"),
+            is_reference: true,
+            ..Default::default()
+        })
+        .collect();
+    let doc = Document {
+        relative_path: "demo.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences: vec![Occurrence {
+            range: vec![0, 0, 0, 7],
+            symbol: source.clone(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        symbols: vec![SymbolInformation {
+            symbol: source,
+            relationships,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.join("dense-context.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    import_scip(&ScipImportOptions {
+        index_dir: idx.to_path_buf(),
+        scip_path,
+        origin: "A".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+    let searcher = xref_index::search::Searcher::open(root, idx).unwrap();
+    let rows = searcher.store().scip_relationships(Some("A")).unwrap();
+    rows.first()
+        .expect("dense relationship row")
+        .source_symbol_id
+}
+
+#[derive(Clone, Debug)]
+struct MockRequest {
+    method: String,
+    target: String,
+    headers: String,
+    body: Vec<u8>,
+}
+
+struct MockBackend {
+    port: u16,
+    requests: Arc<Mutex<Vec<MockRequest>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockBackend {
+    fn start<F>(responder: F) -> Self
+    where
+        F: Fn(&MockRequest) -> Vec<u8> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_requests = Arc::clone(&requests);
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if let Some(request) = read_mock_request(&mut stream) {
+                            thread_requests.lock().unwrap().push(request.clone());
+                            let response = responder(&request);
+                            let _ = stream.write_all(&response);
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn requests(&self) -> Vec<MockRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockBackend {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn read_mock_request(stream: &mut TcpStream) -> Option<MockRequest> {
+    // Accepted sockets may inherit the listener's nonblocking state on some
+    // platforms (notably Windows); force blocking I/O for one request.
+    stream.set_nonblocking(false).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut buf).ok()?;
+        if read == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&buf[..read]);
+        if let Some(pos) = find_subsequence(&raw, b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let request_line = headers.split("\r\n").next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let mut content_length = 0usize;
+    for line in headers.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().ok()?;
+            }
+        }
+    }
+    let body_start = header_end + 4;
+    while raw.len() < body_start + content_length {
+        let read = stream.read(&mut buf).ok()?;
+        if read == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&buf[..read]);
+    }
+    Some(MockRequest {
+        method,
+        target,
+        headers,
+        body: raw[body_start..body_start + content_length].to_vec(),
+    })
+}
+
+fn mock_json_response(status: u16, reason: &str, body: &Value) -> Vec<u8> {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let mut response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(&bytes);
+    response
+}
+
+fn mock_context_response(snapshot: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "snapshot_id": snapshot,
+        "complete": true,
+        "partial_reason": null,
+        "limit_status": {"hit": false, "kind": null, "limit": null, "used": null},
+        "response_bytes": 512,
+        "work": {
+            "items_requested": 2,
+            "items_processed": 2,
+            "successful_items": 1,
+            "failed_items": 1,
+            "skipped_items": 0,
+            "file_items_ok": 1,
+            "xref_items_ok": 0,
+            "refs_items_ok": 0,
+            "relationships_items_ok": 0,
+            "file_bytes_read": 12,
+            "budget": {
+                "items": 16,
+                "request_bytes": 262144,
+                "response_bytes": 2097152,
+                "work_file_bytes": 8388608,
+                "deadline_ms": 5000
+            }
+        },
+        "items": [
+            {
+                "index": 0,
+                "kind": "file",
+                "ok": true,
+                "data": {"snapshot_id": snapshot, "path": "src/中文 空格.c", "lines": ["int x;"]}
+            },
+            {
+                "index": 1,
+                "kind": "relationships",
+                "ok": false,
+                "error": {"error": "bad request", "code": "bad_request", "retryable": false}
+            }
+        ]
+    })
+}
+
+#[test]
+fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let idx_a = tmp.path().join("index-a");
+    let idx_b = tmp.path().join("index-b");
+    let scip_dir = tmp.path().join("scip");
+    init_relationship_git(&corpus);
+    let unicode_path = "src/中文 空格.c";
+    write_file(
+        &corpus,
+        "demo.c",
+        "int src(void) { return 0; }\nint use_src(void) { return src(); }\n",
+    );
+    write_file(
+        &corpus,
+        unicode_path,
+        "int unicode_file(void) { return 42; }\n",
+    );
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation A"]);
+    build_index(&IndexOptions::new(&corpus, &idx_a)).unwrap();
+    import_relationship_scip(&corpus, &scip_dir, &idx_a, "A");
+    import_relationship_scip(&corpus, &scip_dir, &idx_a, "B");
+    write_file(
+        &corpus,
+        "demo.c",
+        "int src(void) { return 1; }\nint use_src(void) { return src(); }\n",
+    );
+    write_file(
+        &corpus,
+        unicode_path,
+        "int unicode_file(void) { return 43; }\n",
+    );
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation B"]);
+    build_index(&IndexOptions::new(&corpus, &idx_b)).unwrap();
+    import_relationship_scip(&corpus, &scip_dir, &idx_b, "A");
+    import_relationship_scip(&corpus, &scip_dir, &idx_b, "B");
+
+    let (snap_a_expected, source_a, target_a, local_a, _local_b) =
+        relationship_ids(&corpus, &idx_a);
+    let (snap_b_expected, source_b, target_b, _local_b_a, _local_b_b) =
+        relationship_ids(&corpus, &idx_b);
+    assert_ne!(snap_a_expected, snap_b_expected);
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port_a = free_port();
+    let mut server_a = start_server(binary, &corpus, &idx_a, port_a);
+    let snap_a = stats_snapshot(port_a);
+    assert_eq!(snap_a, snap_a_expected);
+    let port_b = free_port();
+    let mut server_b = start_server(binary, &corpus, &idx_b, port_b);
+    let snap_b = stats_snapshot(port_b);
+    assert_eq!(snap_b, snap_b_expected);
+
+    let mut client_a = init_relationship_client(binary, port_a, "mcp-context-a");
+    let listed = client_a.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    let context_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_context")
+        .expect("openxref_context tool definition");
+    assert_eq!(
+        context_tool["inputSchema"]["required"],
+        json!(["snapshot_id", "items"])
+    );
+    assert_eq!(context_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        context_tool["inputSchema"]["properties"]["items"]["minItems"],
+        1
+    );
+    assert_eq!(
+        context_tool["inputSchema"]["properties"]["items"]["maxItems"],
+        16
+    );
+    let branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(branches.len(), 4);
+    let kinds: Vec<&str> = branches
+        .iter()
+        .map(|branch| {
+            branch["properties"]["kind"]["const"]
+                .as_str()
+                .expect("item kind const")
+        })
+        .collect();
+    assert_eq!(kinds, vec!["file", "xref", "refs", "relationships"]);
+    for branch in branches {
+        assert_eq!(branch["type"], "object");
+        assert_eq!(branch["additionalProperties"], false);
+        assert!(branch["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "kind"));
+    }
+    let relationships_branch = branches
+        .iter()
+        .find(|branch| branch["properties"]["kind"]["const"] == "relationships")
+        .unwrap();
+    assert_eq!(
+        relationships_branch["properties"]["direction"]["enum"],
+        json!(["incoming", "outgoing"])
+    );
+    assert_eq!(relationships_branch["properties"]["limit"]["maximum"], 100);
+    let description = context_tool["description"].as_str().unwrap();
+    for needle in [
+        "1..=16 items",
+        "256 KiB",
+        "2 MiB",
+        "8 MiB",
+        "5000 ms",
+        "limit <= 100",
+        "POST /api/v1/context",
+        "never switches",
+    ] {
+        assert!(description.contains(needle), "{needle}: {description}");
+    }
+    assert_eq!(context_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(context_tool["annotations"]["destructiveHint"], false);
+    assert_eq!(context_tool["annotations"]["idempotentHint"], true);
+    assert_eq!(context_tool["annotations"]["openWorldHint"], false);
+
+    let items_a = vec![
+        json!({"kind": "file", "path": unicode_path, "start_line": 0, "end_line": 2}),
+        json!({"kind": "xref", "path": unicode_path, "line": 0, "character": 4}),
+        json!({"kind": "refs", "symbol_id": source_a, "limit": 20}),
+        json!({"kind": "relationships", "symbol_id": source_a, "direction": "outgoing", "origin": "A", "limit": 2}),
+        json!({"kind": "relationships", "symbol_id": source_a, "direction": "outgoing", "origin": "B", "limit": 2}),
+        json!({"kind": "relationships", "symbol_id": source_a, "direction": "outgoing"}),
+        json!({"kind": "relationships", "symbol_id": target_a, "direction": "incoming"}),
+        json!({"kind": "relationships", "symbol_id": local_a, "direction": "incoming", "origin": "B"}),
+        json!({"kind": "file", "path": "../outside.c"}),
+        json!({"kind": "relationships", "symbol_id": 999_999_999i64, "direction": "outgoing"}),
+        json!({"kind": "relationships", "symbol_id": source_a, "direction": "sideways"}),
+        json!({"kind": "relationships", "symbol_id": source_a, "direction": "outgoing", "limit": 0}),
+        json!({"kind": "relationships", "symbol_id": source_a, "direction": "outgoing", "limit": 101}),
+        json!({"kind": "relationships", "symbol_id": source_a, "direction": "outgoing", "origin": "A", "limit": 1}),
+        json!({"kind": "file", "path": "demo.c", "start_line": 0, "end_line": 2}),
+        json!({"kind": "xref", "path": "demo.c", "line": 0, "character": 4, "origin": "A"}),
+    ];
+    assert_eq!(items_a.len(), 16);
+    let args_a = json!({"snapshot_id": snap_a, "items": items_a});
+    let batch_a = check_context_parity(&mut client_a, port_a, args_a.clone());
+    let direct_items = batch_a["response"]["items"].as_array().unwrap();
+    assert_eq!(direct_items.len(), 16);
+    for index in [0, 1, 2, 3, 4, 5, 6, 7, 13, 14, 15] {
+        assert_eq!(direct_items[index]["ok"], true, "{}", direct_items[index]);
+    }
+    for (index, code) in [
+        (8usize, "not_found"),
+        (9, "not_found"),
+        (10, "bad_request"),
+        (11, "bad_request"),
+        (12, "bad_request"),
+    ] {
+        let item = &direct_items[index];
+        assert_eq!(item["ok"], false, "{item}");
+        assert!(item.get("data").is_none(), "{item}");
+        assert_eq!(item["error"]["code"], code, "{item}");
+        assert_eq!(item["error"]["retryable"], false, "{item}");
+    }
+    assert_eq!(direct_items[0]["data"]["path"], unicode_path);
+    assert_eq!(
+        direct_items[0]["data"]["lines"][0],
+        "int unicode_file(void) { return 42; }"
+    );
+    assert_eq!(batch_a["response"]["work"]["items_requested"], 16);
+    assert_eq!(batch_a["response"]["work"]["successful_items"], 11);
+    assert_eq!(batch_a["response"]["work"]["failed_items"], 5);
+    assert_eq!(batch_a["response"]["work"]["skipped_items"], 0);
+    assert!(
+        batch_a["response"]["work"]["file_bytes_read"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let repeat = client_a.call_tool("openxref_context", args_a.clone());
+    assert_eq!(
+        repeat["result"]["structuredContent"]["response"],
+        batch_a["response"]
+    );
+
+    let wrong_a = check_context_error_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_b, "items": [{"kind": "file", "path": "demo.c"}]}),
+        409,
+    );
+    assert_eq!(wrong_a["code"], "snapshot_mismatch");
+    let missing_item = check_context_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "items": [{"kind": "file", "path": "missing.c"}]}),
+    );
+    assert_eq!(
+        missing_item["response"]["items"][0]["error"]["code"],
+        "not_found"
+    );
+    let (stdout_a, stderr_a) = client_a.finish();
+    assert!(!stdout_a.is_empty());
+    assert!(stderr_a.is_empty(), "unexpected stderr: {stderr_a}");
+
+    let mut client_b = init_relationship_client(binary, port_b, "mcp-context-b");
+    let args_b = json!({
+        "snapshot_id": snap_b,
+        "items": [
+            {"kind": "file", "path": unicode_path, "start_line": 0, "end_line": 2},
+            {"kind": "xref", "path": "demo.c", "line": 0, "character": 4},
+            {"kind": "refs", "symbol_id": source_b, "limit": 20},
+            {"kind": "relationships", "symbol_id": source_b, "direction": "outgoing", "origin": "A", "limit": 2},
+            {"kind": "relationships", "symbol_id": target_b, "direction": "incoming", "origin": "B"}
+        ]
+    });
+    let batch_b = check_context_parity(&mut client_b, port_b, args_b);
+    assert_eq!(
+        batch_b["response"]["items"][0]["data"]["lines"][0],
+        "int unicode_file(void) { return 43; }"
+    );
+    assert_ne!(
+        batch_b["response"]["items"][0]["data"]["lines"],
+        batch_a["response"]["items"][0]["data"]["lines"]
+    );
+    let old_pin_b = check_context_error_parity(
+        &mut client_b,
+        port_b,
+        json!({"snapshot_id": snap_a, "items": [{"kind": "file", "path": "demo.c"}]}),
+        409,
+    );
+    assert_eq!(old_pin_b["code"], "snapshot_mismatch");
+    let (stdout_b, stderr_b) = client_b.finish();
+    assert!(!stdout_b.is_empty());
+    assert!(stderr_b.is_empty(), "unexpected stderr: {stderr_b}");
+    server_a.stop();
+    server_b.stop();
+}
+
+#[test]
+fn mcp_stdio_context_batch_dense_budget_and_source_work_limits_stay_structured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let index = tmp.path().join("index");
+    let source_id = build_dense_context_index(&corpus, &index);
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port = free_port();
+    let mut server = start_server(binary, &corpus, &index, port);
+    let snapshot = stats_snapshot(port);
+    let mut client = init_relationship_client(binary, port, "mcp-context-dense");
+    let dense_args = json!({
+        "snapshot_id": snapshot,
+        "items": (0..5)
+            .map(|_| json!({
+                "kind": "relationships",
+                "symbol_id": source_id,
+                "direction": "outgoing",
+                "origin": "A",
+                "limit": 100
+            }))
+            .collect::<Vec<_>>()
+    });
+    let dense = check_context_parity(&mut client, port, dense_args);
+    let response = &dense["response"];
+    assert_eq!(response["complete"], false, "{response}");
+    assert_eq!(response["limit_status"]["hit"], true);
+    assert_eq!(response["limit_status"]["kind"], "response_bytes");
+    assert_eq!(response["limit_status"]["limit"], 2 * 1024 * 1024);
+    assert!(response["response_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024);
+    let items = response["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    let successes = items.iter().filter(|item| item["ok"] == true).count();
+    assert!(successes >= 1, "{response}");
+    let limited = items
+        .iter()
+        .find(|item| item["ok"] == false && item["error"]["code"] == "batch_limit_exceeded")
+        .expect("typed response_bytes batch limit item");
+    assert!(limited.get("data").is_none(), "{limited}");
+    assert_eq!(limited["error"]["limit"]["kind"], "response_bytes");
+    assert_eq!(limited["error"]["limit"]["limit"], 2 * 1024 * 1024);
+    assert_eq!(response["work"]["successful_items"], successes as u64);
+    assert!(response["work"]["failed_items"].as_u64().unwrap() >= 1);
+    assert!(response["work"]["skipped_items"].as_u64().unwrap() >= 1);
+    assert_eq!(dense["limits"]["complete"], false);
+    assert_eq!(dense["limits"]["limit_status"], response["limit_status"]);
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    server.stop();
+
+    let work_tmp = tempfile::tempdir().unwrap();
+    let work_corpus = work_tmp.path().join("corpus");
+    let work_index = work_tmp.path().join("index");
+    let big_comment = format!("/*{}*/", "x".repeat(600 * 1024));
+    let content = format!(
+        "{big_comment}\nint target(void) {{ return 0; }}\nint use1(void) {{ return target(); }}\nint use2(void) {{ return target(); }}\n"
+    );
+    write_file(&work_corpus, "big.c", &content);
+    build_index(&IndexOptions::new(&work_corpus, &work_index)).unwrap();
+    let work_port = free_port();
+    let mut work_server = start_server(binary, &work_corpus, &work_index, work_port);
+    let work_snapshot = stats_snapshot(work_port);
+    let (status, syms) = http_get(
+        work_port,
+        &format!("/api/v1/symbols?name=target&role=definition&snapshot_id={work_snapshot}"),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{syms}");
+    let target_id = syms["symbols"][0]["symbol_id"].as_i64().unwrap();
+    let mut work_client = init_relationship_client(binary, work_port, "mcp-context-work");
+    let work_items: Vec<Value> = (0..16)
+        .map(|_| json!({"kind": "refs", "symbol_id": target_id, "limit": 100}))
+        .collect();
+    let work_batch = check_context_parity(
+        &mut work_client,
+        work_port,
+        json!({"snapshot_id": work_snapshot, "items": work_items}),
+    );
+    let work_response = &work_batch["response"];
+    assert_eq!(work_response["complete"], false, "{work_response}");
+    assert_eq!(work_response["limit_status"]["hit"], true);
+    assert_eq!(work_response["limit_status"]["kind"], "request_work_bytes");
+    assert_eq!(work_response["limit_status"]["limit"], 8 * 1024 * 1024);
+    let used = work_response["work"]["file_bytes_read"].as_u64().unwrap();
+    assert!(used <= 8 * 1024 * 1024, "{used}");
+    assert!(
+        used > 7 * 1024 * 1024,
+        "refs source reads must charge shared work: {used}"
+    );
+    let listed = work_response["items"].as_array().unwrap();
+    assert_eq!(listed.len(), 16);
+    let first_limit = listed
+        .iter()
+        .position(|item| item["ok"] == false)
+        .expect("typed work-budget item");
+    assert!(first_limit > 0, "{work_response}");
+    for item in &listed[first_limit..] {
+        assert_eq!(item["error"]["code"], "batch_limit_exceeded", "{item}");
+        assert_eq!(
+            item["error"]["limit"]["kind"], "request_work_bytes",
+            "{item}"
+        );
+        assert!(item.get("data").is_none(), "{item}");
+    }
+    let (stdout_work, stderr_work) = work_client.finish();
+    assert!(!stdout_work.is_empty());
+    assert!(stderr_work.is_empty(), "unexpected stderr: {stderr_work}");
+    work_server.stop();
+}
+
+#[test]
+fn mcp_stdio_context_batch_item_request_limits_local_schema_and_old_origin_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let index = tmp.path().join("index");
+    let scip_dir = tmp.path().join("scip");
+    init_relationship_git(&corpus);
+    write_file(&corpus, "demo.c", "int src(void) { return 0; }\n");
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation A"]);
+    build_index(&IndexOptions::new(&corpus, &index)).unwrap();
+    import_relationship_scip(&corpus, &scip_dir, &index, "A");
+    import_relationship_scip(&corpus, &scip_dir, &index, "B");
+    let (snapshot_expected, source_id, target_id, _local_a, _local_b) =
+        relationship_ids(&corpus, &index);
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port = free_port();
+    let mut server = start_server(binary, &corpus, &index, port);
+    let snapshot = stats_snapshot(port);
+    assert_eq!(snapshot, snapshot_expected);
+    let mut client = init_relationship_client(binary, port, "mcp-context-limits");
+
+    let empty = check_context_error_parity(
+        &mut client,
+        port,
+        json!({"snapshot_id": snapshot, "items": []}),
+        400,
+    );
+    assert_eq!(empty["code"], "bad_request");
+    let too_many_items: Vec<Value> = (0..17)
+        .map(|_| json!({"kind": "file", "path": "demo.c"}))
+        .collect();
+    let too_many = check_context_error_parity(
+        &mut client,
+        port,
+        json!({"snapshot_id": snapshot, "items": too_many_items}),
+        400,
+    );
+    assert_eq!(too_many["code"], "bad_request");
+    assert!(too_many["error"].as_str().unwrap().contains("16"));
+
+    let oversized_path = "x".repeat(260 * 1024);
+    let oversized_args = json!({
+        "snapshot_id": snapshot,
+        "items": [{"kind": "file", "path": oversized_path}]
+    });
+    assert!(serde_json::to_vec(&oversized_args).unwrap().len() > 256 * 1024);
+    let oversized = client.call_tool("openxref_context", oversized_args);
+    assert_eq!(oversized["result"]["isError"], true, "{oversized}");
+    assert_eq!(
+        oversized["result"]["structuredContent"],
+        json!({
+            "error": "context request body exceeds 262144 bytes; no items were read",
+            "code": "request_too_large",
+            "retryable": false
+        })
+    );
+    assert_eq!(oversized["result"]["_meta"]["http_status"], 413);
+    // The real TCP server has the same typed 413 contract before reading items
+    // (headers-only oversized declaration avoids a client early-close race).
+    let (direct_oversized_status, direct_oversized) =
+        http_post_with_declared_length(port, "/api/v1/context", 256 * 1024 + 1).unwrap();
+    assert_eq!(direct_oversized_status, 413, "{direct_oversized}");
+    assert_eq!(direct_oversized, oversized["result"]["structuredContent"]);
+
+    for args in [
+        json!({"items": [{"kind": "file", "path": "demo.c"}]}),
+        json!({"snapshot_id": " ", "items": [{"kind": "file", "path": "demo.c"}]}),
+        json!({"snapshot_id": snapshot}),
+        json!({"snapshot_id": snapshot, "items": [{"kind": "file", "path": "demo.c"}], "extra": true}),
+        json!({"snapshot_id": snapshot, "items": [{"kind": "search", "q": "x"}]}),
+        json!({"snapshot_id": snapshot, "items": [{"kind": "file", "path": "demo.c", "extra": true}]}),
+        json!({"snapshot_id": snapshot, "items": [{"kind": "xref", "path": "demo.c", "line": 0}]}),
+        json!({"snapshot_id": snapshot, "items": [{"kind": "refs", "symbol_id": source_id, "offset": 0}]}),
+        json!({"snapshot_id": snapshot, "items": [{"kind": "file", "path": "demo.c", "start_line": "0"}]}),
+    ] {
+        let result = client.call_tool("openxref_context", args);
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        let error = &result["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{result}");
+        assert_eq!(error["retryable"], false, "{result}");
+        assert!(error.get("response").is_none(), "{result}");
+        assert_eq!(result["result"]["_meta"]["http_status"], 400, "{result}");
+    }
+
+    server.stop();
+    let db_path = index
+        .join("generations")
+        .join(&snapshot_expected)
+        .join("index.sqlite");
+    {
+        let store = xref_index::Store::open_rw(&db_path).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "DROP INDEX idx_relationships_source_origin;
+                 DROP INDEX idx_relationships_target_origin;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+    }
+    let mut server = start_server(binary, &corpus, &index, port);
+    assert_eq!(stats_snapshot(port), snapshot);
+    let old_args = json!({
+        "snapshot_id": snapshot,
+        "items": [
+            {"kind": "relationships", "symbol_id": source_id, "direction": "outgoing", "origin": "A"},
+            {"kind": "relationships", "symbol_id": target_id, "direction": "incoming", "origin": "A"},
+            {"kind": "relationships", "symbol_id": source_id, "direction": "outgoing"},
+            {"kind": "file", "path": "demo.c", "start_line": 0, "end_line": 1}
+        ]
+    });
+    let old = check_context_parity(&mut client, port, old_args);
+    let old_items = old["response"]["items"].as_array().unwrap();
+    assert_eq!(old_items.len(), 4);
+    for (index, expected_idx) in [
+        (0usize, "idx_relationships_source_origin"),
+        (1, "idx_relationships_target_origin"),
+    ] {
+        let item = &old_items[index];
+        assert_eq!(item["ok"], false, "{item}");
+        assert_eq!(item["error"]["code"], "relationship_origin_index_missing");
+        assert_eq!(item["error"]["retryable"], false);
+        assert!(item.get("data").is_none(), "{item}");
+        let message = item["error"]["error"].as_str().unwrap();
+        assert!(message.contains(expected_idx), "{message}");
+        assert!(message.contains("fresh index"), "{message}");
+        assert!(message.contains("re-import SCIP"), "{message}");
+    }
+    assert_eq!(old_items[2]["ok"], true, "{}", old_items[2]);
+    assert!(!old_items[2]["data"]["edges"].as_array().unwrap().is_empty());
+    assert_eq!(old_items[3]["ok"], true, "{}", old_items[3]);
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    server.stop();
+}
+
+#[test]
+fn mcp_stdio_context_batch_is_single_post_with_typed_schema_and_no_retry() {
+    let mock = MockBackend::start(|request| {
+        let body = serde_json::from_slice::<Value>(&request.body).unwrap();
+        let snapshot = body["snapshot_id"].as_str().unwrap();
+        mock_json_response(200, "OK", &mock_context_response(snapshot))
+    });
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let args = json!({
+        "snapshot_id": "mock-pin",
+        "items": [
+            {"kind": "file", "path": "src/中文 空格.c", "start_line": 0, "end_line": 2},
+            {"kind": "relationships", "symbol_id": 42, "direction": "empty", "origin": "A & 空格"}
+        ]
+    });
+    let mut client = McpClient::start(binary, &mock.url());
+    client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-context-mock", "version": "1.0"}
+        }),
+    );
+    client.notify("notifications/initialized", json!({}));
+    let result = client.call_tool("openxref_context", args.clone());
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let structured = &result["result"]["structuredContent"];
+    let expected_response = mock_context_response("mock-pin");
+    assert_eq!(structured["response"], expected_response);
+    assert_eq!(structured["requested"]["items"], args["items"]);
+    assert_eq!(structured["provenance"]["endpoint"], "/api/v1/context");
+    assert_eq!(structured["provenance"]["snapshot_id"], "mock-pin");
+    assert_eq!(structured["limits"]["complete"], true);
+    assert_eq!(
+        structured["limits"]["limit_status"],
+        expected_response["limit_status"]
+    );
+    assert_eq!(structured["limits"]["file_bytes_read"], 12);
+    let text = result["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *structured);
+    thread::sleep(Duration::from_millis(100));
+    let recorded = mock.requests();
+    assert_eq!(recorded.len(), 1, "one batch call must be one POST only");
+    let request = &recorded[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, "/api/v1/context");
+    assert!(request
+        .headers
+        .to_ascii_lowercase()
+        .contains("content-type: application/json"));
+    let body_text = std::str::from_utf8(&request.body).unwrap();
+    assert!(body_text.contains("src/中文 空格.c"), "{body_text}");
+    assert!(body_text.contains("A & 空格"), "{body_text}");
+    let content_length = request
+        .headers
+        .split("\r\n")
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .expect("Content-Length header");
+    assert_eq!(content_length, request.body.len());
+    let sent: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(
+        sent,
+        json!({"snapshot_id": "mock-pin", "items": args["items"]})
+    );
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    drop(mock);
+
+    let deny = MockBackend::start(|_| {
+        mock_json_response(
+            409,
+            "Conflict",
+            &json!({
+                "error": "snapshot mismatch: mock-pin is not loaded",
+                "code": "snapshot_mismatch",
+                "retryable": false
+            }),
+        )
+    });
+    let mut client = McpClient::start(binary, &deny.url());
+    client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-context-deny", "version": "1.0"}
+        }),
+    );
+    client.notify("notifications/initialized", json!({}));
+    let failed = client.call_tool(
+        "openxref_context",
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "file", "path": "a.c"}]}),
+    );
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    assert_eq!(
+        failed["result"]["structuredContent"],
+        json!({
+            "error": "snapshot mismatch: mock-pin is not loaded",
+            "code": "snapshot_mismatch",
+            "retryable": false
+        })
+    );
+    assert_eq!(failed["result"]["_meta"]["http_status"], 409);
+    assert!(failed["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+    thread::sleep(Duration::from_millis(100));
+    let recorded = deny.requests();
+    assert_eq!(recorded.len(), 1, "non-200 batch error must not retry");
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].target, "/api/v1/context");
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    drop(deny);
+
+    let huge = MockBackend::start(|_| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            2 * 1024 * 1024 + 1
+        )
+        .into_bytes()
+    });
+    let mut client = McpClient::start(binary, &huge.url());
+    client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-context-huge", "version": "1.0"}
+        }),
+    );
+    client.notify("notifications/initialized", json!({}));
+    let oversized = client.call_tool(
+        "openxref_context",
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "file", "path": "a.c"}]}),
+    );
+    assert_eq!(oversized["result"]["isError"], true, "{oversized}");
+    let error = &oversized["result"]["structuredContent"];
+    assert_eq!(error["code"], "response_too_large", "{oversized}");
+    assert_eq!(error["retryable"], false, "{oversized}");
+    assert!(error["error"].as_str().unwrap().contains("2097152"));
+    assert_eq!(oversized["result"]["_meta"]["http_status"], 413);
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    drop(huge);
 }

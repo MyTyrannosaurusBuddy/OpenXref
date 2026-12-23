@@ -715,6 +715,7 @@ class McpClient:
             "openxref_xref",
             "openxref_refs",
             "openxref_relationships",
+            "openxref_context",
         }
         if names != expected_tools:
             raise WorkflowError(
