@@ -486,12 +486,16 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
         .as_str()
         .unwrap()
         .contains("openxref_context"));
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("openxref_search"));
     client.notify("notifications/initialized", json!({}));
     assert_eq!(client.request("ping", json!({}))["result"], json!({}));
 
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5, "only the five read-only tools are exposed");
+    assert_eq!(tools.len(), 6, "only the six read-only tools are exposed");
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -501,6 +505,7 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
     assert!(names.contains(&"openxref_refs"));
     assert!(names.contains(&"openxref_relationships"));
     assert!(names.contains(&"openxref_context"));
+    assert!(names.contains(&"openxref_search"));
     assert!(!names
         .iter()
         .any(|name| *name == "search" || *name == "graph"));
@@ -681,7 +686,7 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
     );
     let unknown_tool = client.request(
         "tools/call",
-        json!({"name": "openxref_search", "arguments": {}}),
+        json!({"name": "openxref_search_ast", "arguments": {}}),
     );
     assert_eq!(unknown_tool["error"]["code"], -32602);
     assert!(unknown_tool.get("result").is_none());
@@ -863,7 +868,7 @@ fn mcp_stdio_refs_pages_errors_cursor_ownership_and_generation_parity() {
     client.notify("notifications/initialized", json!({}));
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     let refs_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_refs")
@@ -1428,6 +1433,7 @@ fn init_relationship_client(binary: &str, port: u16, client_name: &str) -> McpCl
     assert!(instructions.contains("openxref_refs"));
     assert!(instructions.contains("openxref_relationships"));
     assert!(instructions.contains("openxref_context"));
+    assert!(instructions.contains("openxref_search"));
     client.notify("notifications/initialized", json!({}));
     client
 }
@@ -1567,7 +1573,7 @@ fn mcp_stdio_relationships_one_hop_parity_flags_origins_limits_and_errors() {
     let mut client = init_relationship_client(binary, port_a, "mcp-relationships-a");
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_relationships")
@@ -2264,7 +2270,7 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
     let mut client_a = init_relationship_client(binary, port_a, "mcp-context-a");
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     let context_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_context")
@@ -2851,4 +2857,713 @@ fn mcp_stdio_context_batch_is_single_post_with_typed_schema_and_no_retry() {
     assert!(!stdout.is_empty());
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     drop(huge);
+}
+
+fn encode_search_component(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn direct_search_path(args: &Value) -> String {
+    let mut pairs = vec![
+        (
+            "snapshot_id",
+            args["snapshot_id"].as_str().unwrap_or_default().to_string(),
+        ),
+        ("q", args["q"].as_str().unwrap_or_default().to_string()),
+    ];
+    if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
+        pairs.push(("limit", limit.to_string()));
+    }
+    if let Some(offset) = args.get("offset").and_then(Value::as_u64) {
+        pairs.push(("offset", offset.to_string()));
+    }
+    format!(
+        "/api/v1/search?{}",
+        pairs
+            .iter()
+            .map(|(key, value)| format!("{key}={}", encode_search_component(value)))
+            .collect::<Vec<_>>()
+            .join("&")
+    )
+}
+
+fn check_search_parity(client: &mut McpClient, port: u16, args: Value) -> Value {
+    let result = client.call_tool("openxref_search", args.clone());
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let structured = &result["result"]["structuredContent"];
+    let (status, direct) = http_get(port, &direct_search_path(&args)).unwrap();
+    assert_eq!(status, 200, "{direct}");
+    assert_eq!(
+        structured["response"], direct,
+        "MCP search response must equal one direct GET /api/v1/search"
+    );
+    assert_eq!(structured["snapshot_id"], direct["snapshot_id"]);
+    assert_eq!(
+        structured["provenance"],
+        json!({
+            "endpoint": "/api/v1/search",
+            "snapshot_id": direct["snapshot_id"],
+        })
+    );
+    assert_eq!(
+        structured["requested"],
+        json!({
+            "q": args["q"],
+            "limit": args.get("limit").cloned().unwrap_or(Value::Null),
+            "offset": args.get("offset").cloned().unwrap_or(Value::Null),
+        })
+    );
+    assert_eq!(structured["limits"]["complete"], direct["complete"]);
+    assert_eq!(structured["limits"]["truncated"], direct["truncated"]);
+    assert_eq!(structured["limits"]["next_offset"], direct["next_offset"]);
+    assert_eq!(
+        structured["limits"]["returned_hits"],
+        direct["hits"].as_array().unwrap().len()
+    );
+    assert_eq!(
+        structured["limits"]["candidate_files"],
+        direct["candidate_files"]
+    );
+    assert_eq!(
+        structured["limits"]["scanned_files"],
+        direct["scanned_files"]
+    );
+    assert_eq!(structured["limits"]["full_scan"], direct["full_scan"]);
+    let text = result["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *structured);
+    structured.clone()
+}
+
+fn check_search_error_parity(
+    client: &mut McpClient,
+    port: u16,
+    args: Value,
+    expected_status: u16,
+) -> Value {
+    let result = client.call_tool("openxref_search", args.clone());
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let (status, direct) = http_get(port, &direct_search_path(&args)).unwrap();
+    assert_eq!(status, expected_status, "{direct}");
+    let structured = &result["result"]["structuredContent"];
+    assert_eq!(structured, &direct, "MCP/HTTP search error parity");
+    assert!(structured.get("response").is_none(), "{structured}");
+    assert_eq!(
+        result["result"]["_meta"]["http_status"], expected_status as u64,
+        "{result}"
+    );
+    if direct["code"] == "snapshot_mismatch" {
+        assert!(result["result"]["_meta"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("re-pin"));
+    }
+    structured.clone()
+}
+
+#[test]
+fn mcp_stdio_search_parity_ab_git_dirty_paging_encoding_filters_and_truncation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let idx_a = tmp.path().join("index-a");
+    let idx_b = tmp.path().join("index-b");
+    init_relationship_git(&corpus);
+    write_file(
+        &corpus,
+        "src/a.c",
+        "int needle_alpha(void) { return 1; } // A+B literal\n\
+         // NEEDLE line 2 phrase\n",
+    );
+    write_file(
+        &corpus,
+        "src/中文 space+%&.c",
+        "int unicode_token(void) { return 0; } /* 中文 😀 A+B A B A%2BB & */\n",
+    );
+    write_file(
+        &corpus,
+        "src/page.txt",
+        "pagetoken one\npagetoken two\npagetoken three\n",
+    );
+    write_file(
+        &corpus,
+        "src/zz_page.txt",
+        "pagetoken four\npagetoken five\n",
+    );
+    write_file(
+        &corpus,
+        "src/same.c",
+        "int same_a(void) { return 0; } // GEN_A_MARKER shared_token\n",
+    );
+    write_file(
+        &corpus,
+        "src/dense.txt",
+        &(0..501).map(|_| "densehit\n").collect::<String>(),
+    );
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation A"]);
+    build_index(&IndexOptions::new(&corpus, &idx_a)).unwrap();
+    write_file(
+        &corpus,
+        "src/same.c",
+        "int same_b(void) { return 1; } // GEN_B_MARKER shared_token\n",
+    );
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation B"]);
+    build_index(&IndexOptions::new(&corpus, &idx_b)).unwrap();
+    // Live worktree is dirty after both snapshots were built; neither fixed
+    // server may leak it and old retained A remains readable through server A.
+    write_file(
+        &corpus,
+        "src/same.c",
+        "int dirty(void) { return 2; } // DIRTY_LIVE_MARKER shared_token\n",
+    );
+
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port_a = free_port();
+    let mut server_a = start_server(binary, &corpus, &idx_a, port_a);
+    let snap_a = stats_snapshot(port_a);
+    let port_b = free_port();
+    let mut server_b = start_server(binary, &corpus, &idx_b, port_b);
+    let snap_b = stats_snapshot(port_b);
+    assert_ne!(snap_a, snap_b);
+    let mut client_a = init_relationship_client(binary, port_a, "mcp-search-a");
+    let listed = client_a.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+    let search_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_search")
+        .expect("openxref_search tool definition");
+    assert_eq!(
+        search_tool["inputSchema"]["required"],
+        json!(["snapshot_id", "q"])
+    );
+    assert_eq!(search_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["snapshot_id"]["minLength"],
+        1
+    );
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["q"]["type"],
+        "string"
+    );
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["limit"]["minimum"],
+        1
+    );
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["limit"]["maximum"],
+        200
+    );
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["limit"]["default"],
+        100
+    );
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["offset"]["minimum"],
+        0
+    );
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["offset"]["maximum"],
+        10_000
+    );
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["offset"]["default"],
+        0
+    );
+    let search_description = search_tool["description"].as_str().unwrap();
+    for needle in [
+        "GET /api/v1/search",
+        "1..=200",
+        "0..=10000",
+        "no trim",
+        "encoded once",
+        "auto-paginates",
+        "retries",
+        "switches generations",
+    ] {
+        assert!(
+            search_description.contains(needle),
+            "{needle}: {search_description}"
+        );
+    }
+    assert_eq!(search_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(search_tool["annotations"]["destructiveHint"], false);
+    assert_eq!(search_tool["annotations"]["idempotentHint"], true);
+    assert_eq!(search_tool["annotations"]["openWorldHint"], false);
+
+    // Literal/space/+/%/&/Unicode/emoji, phrase, regex and lang/path/case
+    // filters are forwarded as raw query text and match direct HTTP exactly.
+    let query_cases = [
+        "A+B",
+        "A B",
+        "A%2BB",
+        "中文 😀",
+        "&",
+        "\"NEEDLE line 2\"",
+        "/needle_alpha\\(void\\)/",
+        "case:yes NEEDLE lang:c path:src/",
+        "file:中文 lang:c 中文",
+    ];
+    for q in query_cases {
+        let args = json!({
+            "snapshot_id": snap_a,
+            "q": q,
+            "limit": 50,
+            "offset": 0
+        });
+        let structured = check_search_parity(&mut client_a, port_a, args);
+        assert_eq!(structured["requested"]["q"], q);
+        assert!(
+            !structured["response"]["hits"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "query {q:?} must hit fixture: {structured}"
+        );
+    }
+
+    // Defaults omit limit/offset and use the HTTP defaults; explicit offset
+    // paging uses only returned next_offset and merges to HTTP full order.
+    let default_args = json!({"snapshot_id": snap_a, "q": "pagetoken"});
+    let default_response = check_search_parity(&mut client_a, port_a, default_args);
+    assert_eq!(default_response["requested"]["limit"], Value::Null);
+    assert_eq!(default_response["requested"]["offset"], Value::Null);
+    let all_hits = default_response["response"]["hits"].clone();
+    assert_eq!(all_hits.as_array().unwrap().len(), 5);
+    let mut merged = Vec::new();
+    let mut offset: Option<u64> = Some(0);
+    let mut pages = 0usize;
+    while let Some(current_offset) = offset {
+        let page = check_search_parity(
+            &mut client_a,
+            port_a,
+            json!({
+                "snapshot_id": snap_a,
+                "q": "pagetoken",
+                "limit": 2,
+                "offset": current_offset
+            }),
+        );
+        let hits = page["response"]["hits"].as_array().unwrap();
+        assert!(hits.len() <= 2, "{page}");
+        merged.extend(hits.iter().cloned());
+        offset = page["response"]["next_offset"].as_u64();
+        pages += 1;
+        assert!(pages <= 10);
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(Value::Array(merged), all_hits);
+    let last_page = check_search_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "q": "pagetoken", "limit": 2, "offset": 4}),
+    );
+    assert_eq!(last_page["response"]["complete"], true);
+    assert_eq!(last_page["response"]["next_offset"], Value::Null);
+
+    // Dense single-file retained-hit cap: partial page and empty incomplete
+    // tail are distinct from a genuinely complete empty result.
+    let dense_first = check_search_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "q": "densehit", "limit": 100, "offset": 0}),
+    );
+    assert_eq!(
+        dense_first["response"]["hits"].as_array().unwrap().len(),
+        100
+    );
+    assert_eq!(dense_first["response"]["truncated"], true);
+    assert_eq!(dense_first["response"]["complete"], false);
+    assert_eq!(dense_first["response"]["next_offset"], 100);
+    let dense_tail = check_search_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "q": "densehit", "limit": 100, "offset": 400}),
+    );
+    assert_eq!(
+        dense_tail["response"]["hits"].as_array().unwrap().len(),
+        100
+    );
+    assert_eq!(dense_tail["response"]["truncated"], true);
+    assert_eq!(dense_tail["response"]["complete"], false);
+    assert_eq!(dense_tail["response"]["next_offset"], Value::Null);
+    let dense_empty_incomplete = check_search_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "q": "densehit", "limit": 100, "offset": 500}),
+    );
+    assert_eq!(dense_empty_incomplete["response"]["hits"], json!([]));
+    assert_eq!(dense_empty_incomplete["response"]["truncated"], true);
+    assert_eq!(dense_empty_incomplete["response"]["complete"], false);
+    assert_eq!(
+        dense_empty_incomplete["response"]["next_offset"],
+        Value::Null
+    );
+    let zero = check_search_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "q": "zzzz_no_such_token_9f3a"}),
+    );
+    assert_eq!(zero["response"]["hits"], json!([]));
+    assert_eq!(zero["response"]["complete"], true);
+    assert_eq!(zero["response"]["truncated"], false);
+    assert_eq!(zero["response"]["next_offset"], Value::Null);
+    assert_eq!(zero["limits"]["complete"], true);
+    assert_eq!(zero["limits"]["returned_hits"], 0);
+
+    // Explicitly invalid offset reaches the real HTTP typed error; invalid
+    // limit is rejected locally before any backend call.
+    let bad_offset = check_search_error_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "q": "needle", "offset": 10_001}),
+        400,
+    );
+    assert_eq!(bad_offset["code"], "bad_request");
+    for bad_limit in [0usize, 201] {
+        let result = client_a.call_tool(
+            "openxref_search",
+            json!({"snapshot_id": snap_a, "q": "needle", "limit": bad_limit}),
+        );
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        let error = &result["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{result}");
+        assert_eq!(error["retryable"], false, "{result}");
+        assert!(error.get("response").is_none(), "{result}");
+        assert_eq!(result["result"]["_meta"]["http_status"], 400, "{result}");
+    }
+    let same_a = check_search_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "q": "shared_token"}),
+    );
+    let hit_text_a = same_a["response"]["hits"][0]["text"].as_str().unwrap();
+    assert!(hit_text_a.contains("GEN_A_MARKER"), "{same_a}");
+    assert!(!hit_text_a.contains("GEN_B_MARKER"), "{same_a}");
+    assert!(!hit_text_a.contains("DIRTY_LIVE_MARKER"), "{same_a}");
+    let dirty_a = check_search_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "q": "DIRTY_LIVE_MARKER"}),
+    );
+    assert_eq!(dirty_a["response"]["hits"], json!([]));
+    let (stdout_a, stderr_a) = client_a.finish();
+    assert!(!stdout_a.is_empty());
+    assert!(stderr_a.is_empty(), "unexpected stderr: {stderr_a}");
+
+    // Generation B has different content at the same relative path, while
+    // dirty worktree content is invisible on both A and B servers.
+    let mut client_b = init_relationship_client(binary, port_b, "mcp-search-b");
+    let same_b = check_search_parity(
+        &mut client_b,
+        port_b,
+        json!({"snapshot_id": snap_b, "q": "shared_token"}),
+    );
+    let hit_text = same_b["response"]["hits"][0]["text"].as_str().unwrap();
+    assert!(hit_text.contains("GEN_B_MARKER"), "{same_b}");
+    assert!(!hit_text.contains("GEN_A_MARKER"), "{same_b}");
+    assert!(!hit_text.contains("DIRTY_LIVE_MARKER"), "{same_b}");
+    let a_only_b = check_search_parity(
+        &mut client_b,
+        port_b,
+        json!({"snapshot_id": snap_b, "q": "GEN_A_MARKER"}),
+    );
+    assert_eq!(a_only_b["response"]["hits"], json!([]));
+    assert_eq!(a_only_b["response"]["complete"], true);
+    let dirty_b = check_search_parity(
+        &mut client_b,
+        port_b,
+        json!({"snapshot_id": snap_b, "q": "DIRTY_LIVE_MARKER"}),
+    );
+    assert_eq!(dirty_b["response"]["hits"], json!([]));
+    let old_pin_b = check_search_error_parity(
+        &mut client_b,
+        port_b,
+        json!({"snapshot_id": snap_a, "q": "needle"}),
+        409,
+    );
+    assert_eq!(old_pin_b["code"], "snapshot_mismatch");
+    let wrong_pin_b = check_search_error_parity(
+        &mut client_b,
+        port_b,
+        json!({"snapshot_id": snap_a, "q": "pagedtoken"}),
+        409,
+    );
+    assert_eq!(wrong_pin_b["code"], "snapshot_mismatch");
+    let (stdout_b, stderr_b) = client_b.finish();
+    assert!(!stdout_b.is_empty());
+    assert!(stderr_b.is_empty(), "unexpected stderr: {stderr_b}");
+    server_a.stop();
+    server_b.stop();
+}
+
+fn mock_search_response(snapshot: &str) -> Value {
+    json!({
+        "snapshot_id": snapshot,
+        "hits": [
+            {
+                "path": "src/a.c",
+                "kind": "match",
+                "text": "A+B %2BB & 中文 😀",
+                "start_byte": 4,
+                "end_byte": 7,
+                "start_line": 0,
+                "start_character": 4,
+                "end_line": 0,
+                "end_character": 7,
+                "highlight_start": 4,
+                "highlight_end": 7
+            }
+        ],
+        "next_offset": null,
+        "complete": true,
+        "truncated": false,
+        "candidate_files": 1,
+        "scanned_files": 1,
+        "full_scan": false
+    })
+}
+
+#[test]
+fn mcp_stdio_search_single_get_encoding_schema_local_validation_and_typed_errors() {
+    let mock = MockBackend::start(|request| {
+        let target = &request.target;
+        if target.contains("q=deadline") {
+            return mock_json_response(
+                504,
+                "Gateway Timeout",
+                &json!({
+                    "error": "search deadline exceeded during evaluation",
+                    "code": "search_deadline_exceeded",
+                    "retryable": false
+                }),
+            );
+        }
+        if target.contains("q=busy") {
+            return mock_json_response(
+                503,
+                "Service Unavailable",
+                &json!({
+                    "error": "query queue exceeded 10000 ms",
+                    "code": "busy",
+                    "retryable": true
+                }),
+            );
+        }
+        if target.contains("q=huge") {
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                32 * 1024 * 1024 + 1
+            )
+            .into_bytes();
+        }
+        if target.contains("q=wrongpin") {
+            return mock_json_response(200, "OK", &mock_search_response("other-pin"));
+        }
+        mock_json_response(200, "OK", &mock_search_response("mock-pin"))
+    });
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let mut client = McpClient::start(binary, &mock.url());
+    client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-search-mock", "version": "1.0"}
+        }),
+    );
+    client.notify("notifications/initialized", json!({}));
+
+    let special_q = "A+B %2BB & 中文 😀";
+    let args = json!({
+        "snapshot_id": "mock-pin",
+        "q": special_q,
+        "limit": 7,
+        "offset": 3
+    });
+    let result = client.call_tool("openxref_search", args.clone());
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let structured = &result["result"]["structuredContent"];
+    let expected_response = mock_search_response("mock-pin");
+    assert_eq!(structured["response"], expected_response);
+    assert_eq!(
+        structured["requested"],
+        json!({"q": special_q, "limit": 7, "offset": 3})
+    );
+    assert_eq!(structured["provenance"]["endpoint"], "/api/v1/search");
+    assert_eq!(structured["provenance"]["snapshot_id"], "mock-pin");
+    assert_eq!(structured["limits"]["complete"], true);
+    assert_eq!(structured["limits"]["returned_hits"], 1);
+    assert_eq!(structured["limits"]["next_offset"], Value::Null);
+    assert_eq!(structured["limits"]["candidate_files"], 1);
+    assert_eq!(structured["limits"]["scanned_files"], 1);
+    assert_eq!(structured["limits"]["full_scan"], false);
+    let text = result["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *structured);
+    thread::sleep(Duration::from_millis(100));
+    let recorded = mock.requests();
+    assert_eq!(recorded.len(), 1, "one call must be one GET only");
+    let request = &recorded[0];
+    assert_eq!(request.method, "GET");
+    assert_eq!(
+        request.target,
+        format!(
+            "/api/v1/search?snapshot_id=mock-pin&q={}&limit=7&offset=3",
+            encode_search_component(special_q)
+        )
+    );
+    assert!(request
+        .target
+        .contains("q=A%2BB%20%252BB%20%26%20%E4%B8%AD%E6%96%87%20%F0%9F%98%80"));
+    assert!(!request.target.contains("q=A+B"));
+
+    // Missing optional limit/offset stay absent so HTTP defaults apply; the
+    // wrapper reports null requested values and full response parity.
+    let default_result = client.call_tool(
+        "openxref_search",
+        json!({"snapshot_id": "mock-pin", "q": "A B"}),
+    );
+    assert_eq!(
+        default_result["result"]["isError"], false,
+        "{default_result}"
+    );
+    let default_structured = &default_result["result"]["structuredContent"];
+    assert_eq!(
+        default_structured["requested"],
+        json!({"q": "A B", "limit": null, "offset": null})
+    );
+    thread::sleep(Duration::from_millis(100));
+    let recorded = mock.requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].target,
+        "/api/v1/search?snapshot_id=mock-pin&q=A%20B"
+    );
+
+    // Local schema/range validation never sends a backend request.
+    for invalid in [
+        json!({"q": "needle"}),
+        json!({"snapshot_id": " ", "q": "needle"}),
+        json!({"snapshot_id": "mock-pin"}),
+        json!({"snapshot_id": "mock-pin", "q": "needle", "extra": true}),
+        json!({"snapshot_id": "mock-pin", "q": "needle", "limit": 0}),
+        json!({"snapshot_id": "mock-pin", "q": "needle", "limit": 201}),
+        json!({"snapshot_id": "mock-pin", "q": "needle", "limit": -1}),
+        json!({"snapshot_id": "mock-pin", "q": "needle", "offset": -1}),
+        json!({"snapshot_id": "mock-pin", "q": "needle", "limit": "1"}),
+        json!({"snapshot_id": null, "q": "needle"}),
+    ] {
+        let result = client.call_tool("openxref_search", invalid.clone());
+        assert_eq!(result["result"]["isError"], true, "{invalid}: {result}");
+        let error = &result["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{invalid}: {result}");
+        assert_eq!(error["retryable"], false, "{invalid}: {result}");
+        assert!(error.get("response").is_none(), "{invalid}: {result}");
+        assert_eq!(
+            result["result"]["_meta"]["http_status"], 400,
+            "{invalid}: {result}"
+        );
+    }
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        mock.requests().len(),
+        2,
+        "invalid local arguments must not touch the backend"
+    );
+
+    // Real HTTP typed 504 deadline and 503 busy are single-request errors,
+    // never fake empty success and never retried by the adapter.
+    let deadline = client.call_tool(
+        "openxref_search",
+        json!({"snapshot_id": "mock-pin", "q": "deadline"}),
+    );
+    assert_eq!(deadline["result"]["isError"], true, "{deadline}");
+    assert_eq!(
+        deadline["result"]["structuredContent"],
+        json!({
+            "error": "search deadline exceeded during evaluation",
+            "code": "search_deadline_exceeded",
+            "retryable": false
+        })
+    );
+    assert!(deadline["result"]["structuredContent"]
+        .get("response")
+        .is_none());
+    assert_eq!(deadline["result"]["_meta"]["http_status"], 504);
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(mock.requests().len(), 3, "504 deadline must not retry");
+
+    let busy = client.call_tool(
+        "openxref_search",
+        json!({"snapshot_id": "mock-pin", "q": "busy"}),
+    );
+    assert_eq!(busy["result"]["isError"], true, "{busy}");
+    assert_eq!(
+        busy["result"]["structuredContent"],
+        json!({
+            "error": "query queue exceeded 10000 ms",
+            "code": "busy",
+            "retryable": true
+        })
+    );
+    assert!(busy["result"]["structuredContent"]
+        .get("response")
+        .is_none());
+    assert_eq!(busy["result"]["_meta"]["http_status"], 503);
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(mock.requests().len(), 4, "503 busy must not retry");
+
+    // Existing GET transport 32 MiB cap stays bounded/deterministic.
+    let huge = client.call_tool(
+        "openxref_search",
+        json!({"snapshot_id": "mock-pin", "q": "huge"}),
+    );
+    assert_eq!(huge["result"]["isError"], true, "{huge}");
+    let huge_error = &huge["result"]["structuredContent"];
+    assert_eq!(huge_error["code"], "response_too_large", "{huge}");
+    assert_eq!(huge_error["retryable"], false, "{huge}");
+    assert!(huge_error["error"].as_str().unwrap().contains("33554432"));
+    assert_eq!(huge["result"]["_meta"]["http_status"], 413);
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        mock.requests().len(),
+        5,
+        "oversized response must not retry"
+    );
+
+    // 200 response with a different snapshot_id is a typed snapshot mismatch
+    // and is never accepted as success or followed by CURRENT fallback.
+    let wrong_pin = client.call_tool(
+        "openxref_search",
+        json!({"snapshot_id": "mock-pin", "q": "wrongpin"}),
+    );
+    assert_eq!(wrong_pin["result"]["isError"], true, "{wrong_pin}");
+    let error = &wrong_pin["result"]["structuredContent"];
+    assert_eq!(error["code"], "snapshot_mismatch", "{wrong_pin}");
+    assert_eq!(error["retryable"], false, "{wrong_pin}");
+    assert!(error["error"].as_str().unwrap().contains("mock-pin"));
+    assert!(error.get("response").is_none(), "{wrong_pin}");
+    assert_eq!(wrong_pin["result"]["_meta"]["http_status"], 409);
+    assert!(wrong_pin["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(mock.requests().len(), 6, "wrong 200 pin must not retry");
+
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    drop(mock);
 }
