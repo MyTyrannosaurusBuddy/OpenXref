@@ -8,7 +8,7 @@
     "Offline validation-only entry: no production search/HTTP/Web/schema/index format/release/default budget or persistent sidecar change.",
     "Short-route #108 results preserve their original complete/truncated/budget_exhausted semantics (including partial/budget-exhausted empty); they are not relabeled as #113 complete/truncated/partial.",
     "Long-route #113 results preserve complete/truncated/partial/unsupported and partial_reason exactly; partial results are not retried on #108 and no result merging occurs.",
-    "Process RSS/initialization/query latency are single-process observations; #108 probe has no standalone RSS field, so baseline open cost/RSS is captured inside the router init breakdown.",
+    "Process RSS/initialization/query latency are single-process observations; #108 probe has no standalone RSS field, so baseline open cost/RSS is captured inside the router init breakdown; the #108 baseline probe runs the accepted query implementation on the same non-writing immutable read-only snapshot connection as the router short path.",
     "No SLO/pass threshold uses speed; persistent sidecar/persistence lifecycle is not advanced by this ticket."
   ],
   "environment": {
@@ -20,12 +20,12 @@
     "cpu_count": 256,
     "ram_total_kb": 528179952,
     "load_average_start": [
-      12.74,
-      12.71,
-      12.77
+      12.4,
+      12.01,
+      12.03
     ],
-    "disk_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final3",
-    "disk_free_bytes": 2736906391552,
+    "disk_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/run",
+    "disk_free_bytes": 2733948497920,
     "disk_total_bytes": 22822030147584,
     "python": "3.8.10",
     "os_page_cache_dropped": false,
@@ -44,7 +44,7 @@
   },
   "index": {
     "artifact": {
-      "index_dir": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final2/index",
+      "index_dir": "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/index-fixed-xnu-f6217f8-ro",
       "generation": "gen-1797987372992",
       "format": 22,
       "extractor_version": 43,
@@ -64,8 +64,11 @@
       },
       "actual_symbols": 399018
     },
-    "snapshot_read_only_mode": "independent oracle/router prototype use immutable read-only SQLite; #108 baseline probe uses its accepted read-only Searcher path; reports/probes write only outside index tree",
-    "snapshot_read_only_verified": true
+    "snapshot_read_only_mode": "independent oracle, router prototype and #108/#113 offline probes use immutable read-only SQLite (mode=ro&immutable=1, no WAL/SHM creation, never CURRENT); #108 probe runs the exact accepted query implementation on that connection; reports/probes write only outside index tree",
+    "snapshot_read_only_verified": true,
+    "sqlite_side_files_before": [],
+    "sqlite_side_files_after": [],
+    "sqlite_side_files_unchanged": true
   },
   "query_sets": {
     "baseline_111": {
@@ -219,25 +222,25 @@
   "probes": {
     "baseline_108_probe": {
       "command": [
-        "/home/wangxiaojian3/openxref-bench/symbol_substring_probe",
+        "/home/wangxiaojian3/openxref-bench/symbol_substring_probe_1bcb85d",
         "--index",
-        "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final2/index",
+        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/index-fixed-xnu-f6217f8-ro",
         "--snapshot",
         "gen-1797987372992",
         "--queries",
-        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final3/probe-queries.json",
+        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/run/probe-queries.json",
         "--limit",
         "20",
         "--out",
-        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final3/baseline-108-probe.json"
+        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/run/baseline-108-probe.json"
       ],
       "exit": 0,
-      "wall_s": 0.2274,
+      "wall_s": 0.1838,
       "output_relative_path": "baseline-108-probe.json",
-      "output_sha256": "332015602b331ee092aaab69c72ef7f20851ebd9d167f9153657e85a2ce5a9a5",
-      "binary_sha256": "cfea59aa978abf0422e57db460e58d5d05f9bb4d28e9d400b6593c4d33236467",
+      "output_sha256": "40bf162b231a11657078daa871441696f8feb628a5d47dc23b647024c33f0c4b",
+      "binary_sha256": "fcb3099eb9783fdfbc0aaeb1283536a357a67d4cbfe9f3f30aec5c5625c18074",
       "tool": {
-        "commit": "a13c963244efcc12550b04e00b0bab25244bf505",
+        "commit": "1bcb85d705569fa20f2ab00448d00496b283bb93",
         "dirty": "false",
         "index_format": 22,
         "version": "0.1.0"
@@ -249,25 +252,25 @@
     },
     "prototype_113_probe": {
       "command": [
-        "/home/wangxiaojian3/openxref-bench/symbol_substring_trigram_probe",
+        "/home/wangxiaojian3/openxref-bench/symbol_substring_trigram_probe_1bcb85d",
         "--index",
-        "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final2/index",
+        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/index-fixed-xnu-f6217f8-ro",
         "--snapshot",
         "gen-1797987372992",
         "--queries",
-        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final3/probe-queries.json",
+        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/run/probe-queries.json",
         "--repeats",
         "100",
         "--out",
-        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final3/prototype-113-probe.json"
+        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/run/prototype-113-probe.json"
       ],
       "exit": 0,
-      "wall_s": 0.7892,
+      "wall_s": 0.8136,
       "output_relative_path": "prototype-113-probe.json",
-      "output_sha256": "29db493efeaf53bb02f50fda33108092bb8a74713aed44a9b38b8ebe1d5c4d56",
-      "binary_sha256": "0afaa813218c3359c09018521b99a8694c39fbb909dfb3e2699b936a52d31392",
+      "output_sha256": "f256f694b940f1683aa9836bf3f2f7c5292b8ca244e436ee1c051a95e8cc070e",
+      "binary_sha256": "495203b8dfd8fd43caafe0bed1420a2ce2c440192d997e29355007cc188210ce",
       "tool": {
-        "commit": "a13c963244efcc12550b04e00b0bab25244bf505",
+        "commit": "1bcb85d705569fa20f2ab00448d00496b283bb93",
         "dirty": "false",
         "index_format": 22,
         "source": "crates/xref-index/examples/symbol_substring_trigram_probe.rs",
@@ -275,7 +278,7 @@
       },
       "snapshot_id": "gen-1797987372992",
       "binding": {
-        "database_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final2/index/generations/gen-1797987372992/index.sqlite",
+        "database_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/index-fixed-xnu-f6217f8-ro/generations/gen-1797987372992/index.sqlite",
         "read_only": true,
         "snapshot_id": "gen-1797987372992",
         "symbol_count": 399018,
@@ -291,10 +294,10 @@
       "repeats": 100,
       "query_count": 52,
       "build": {
-        "build_postings_ns": 106354444,
-        "load_symbols_ns": 204808600,
+        "build_postings_ns": 118562440,
+        "load_symbols_ns": 202052694,
         "logical_memory": {
-          "binding_text_bytes": 281,
+          "binding_text_bytes": 303,
           "hashmap_bucket_estimate_bytes": 1892352,
           "hashmap_capacity_entries": 57344,
           "measurement": "Structural estimate only: string/ordinal payload lengths + struct sizes + HashMap bucket estimate; excludes allocator metadata/slack and SQLite buffers; not process RSS",
@@ -305,16 +308,16 @@
           "symbol_struct_bytes": 51074304,
           "symbol_text_payload_bytes": 13233898,
           "symbols_vec_struct_bytes": 24,
-          "total_estimated_bytes": 81834820
+          "total_estimated_bytes": 81834842
         },
-        "open_searcher_ns": 758703,
-        "rss_after_index_build_kb": 116432,
-        "rss_after_open_kb": 2688,
-        "rss_after_sort_kb": 91496,
-        "rss_after_store_drop_kb": 91496,
-        "rss_after_symbols_load_kb": 93716,
-        "rss_before_kb": 944,
-        "sort_symbols_ns": 153461949,
+        "open_searcher_ns": 759465,
+        "rss_after_index_build_kb": 116436,
+        "rss_after_open_kb": 2684,
+        "rss_after_sort_kb": 91468,
+        "rss_after_store_drop_kb": 91468,
+        "rss_after_symbols_load_kb": 93704,
+        "rss_before_kb": 940,
+        "sort_symbols_ns": 159377143,
         "stats": {
           "distinct_grams": 32723,
           "duplicate_occurrences_removed_within_symbol": 41687,
@@ -327,21 +330,21 @@
           "symbols_skipped_short_than_3_bytes": 29955,
           "symbols_total": 399018
         },
-        "symbol_table_fingerprint_ns": 178797090,
-        "total_build_ns": 647165438,
-        "vm_hwm_after_index_build_kb": 116660,
-        "vm_hwm_before_kb": 1204
+        "symbol_table_fingerprint_ns": 183960310,
+        "total_build_ns": 667668690,
+        "vm_hwm_after_index_build_kb": 116664,
+        "vm_hwm_before_kb": 1200
       },
       "memory_process": {
         "measurement": "Linux /proc/self/status VmRSS/VmHWM in this Rust probe process; includes binary, runtime, allocator and SQLite/open history; separate from logical_memory below",
-        "peak_rss_kb": 117196,
+        "peak_rss_kb": 117200,
         "peak_rss_source": "VmHWM",
-        "rss_after_build_kb": 116432,
-        "rss_after_queries_kb": 117196,
-        "rss_before_open_kb": 944,
-        "vm_hwm_after_build_kb": 116660,
-        "vm_hwm_after_queries_kb": 117196,
-        "vm_hwm_before_open_kb": 1204
+        "rss_after_build_kb": 116436,
+        "rss_after_queries_kb": 117200,
+        "rss_before_open_kb": 940,
+        "vm_hwm_after_build_kb": 116664,
+        "vm_hwm_after_queries_kb": 117200,
+        "vm_hwm_before_open_kb": 1200
       },
       "environment": {
         "arch": "x86_64",
@@ -349,9 +352,9 @@
         "cpu_model": "AMD EPYC 7763 64-Core Processor",
         "kernel_release": "5.4.0-148-generic",
         "load_average_start": [
-          12.78,
-          12.72,
-          12.78
+          12.31,
+          12.01,
+          12.02
         ],
         "os": "linux",
         "os_page_cache_dropped": false,
@@ -362,25 +365,25 @@
     },
     "router_probe": {
       "command": [
-        "/home/wangxiaojian3/openxref-bench/symbol_substring_offline_router_probe",
+        "/home/wangxiaojian3/openxref-bench/symbol_substring_offline_router_probe_1bcb85d",
         "--index",
-        "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final2/index",
+        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/index-fixed-xnu-f6217f8-ro",
         "--snapshot",
         "gen-1797987372992",
         "--queries",
-        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final3/probe-queries.json",
+        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/run/probe-queries.json",
         "--repeats",
         "100",
         "--out",
-        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final3/router-probe.json"
+        "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/run/router-probe.json"
       ],
       "exit": 0,
-      "wall_s": 2.2235,
+      "wall_s": 2.1694,
       "output_relative_path": "router-probe.json",
-      "output_sha256": "b0626375afef2ef20f6f7558db6a2bf18236f477d891c2b3d61ac3aee49ad0e7",
-      "binary_sha256": "536443ec7d9a66a5159dd0e9c45f32b1670ed2d2d1701747bf1943e1bee4968c",
+      "output_sha256": "66c889a1a970ddceb4c921fb00a0e4ddf11e227c3650d3bf94624028c41ec3ca",
+      "binary_sha256": "f342c9426df1825c626df11402d7ec27edaf1d430a775594e5c5168b23819561",
       "tool": {
-        "commit": "a13c963244efcc12550b04e00b0bab25244bf505",
+        "commit": "1bcb85d705569fa20f2ab00448d00496b283bb93",
         "dirty": "false",
         "index_format": 22,
         "source": "crates/xref-index/examples/symbol_substring_offline_router_probe.rs",
@@ -389,7 +392,7 @@
       "snapshot_id": "gen-1797987372992",
       "binding": {
         "baseline_snapshot_id": "gen-1797987372992",
-        "database_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final2/index/generations/gen-1797987372992/index.sqlite",
+        "database_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-routing-115-final4/index-fixed-xnu-f6217f8-ro/generations/gen-1797987372992/index.sqlite",
         "prototype_snapshot_id": "gen-1797987372992",
         "read_only": true,
         "snapshot_id": "gen-1797987372992",
@@ -406,14 +409,14 @@
       "repeats": 100,
       "query_count": 52,
       "init": {
-        "open_baseline_108_ns": 47420267,
-        "open_prototype_113_ns": 661184767,
-        "outer_init_wall_ns": 708775893,
+        "open_baseline_108_ns": 810129,
+        "open_prototype_113_ns": 671847954,
+        "outer_init_wall_ns": 672808814,
         "prototype_build": {
-          "build_postings_ns": 110523382,
-          "load_symbols_ns": 205960006,
+          "build_postings_ns": 131815319,
+          "load_symbols_ns": 204970499,
           "logical_memory": {
-            "binding_text_bytes": 281,
+            "binding_text_bytes": 303,
             "hashmap_bucket_estimate_bytes": 1892352,
             "hashmap_capacity_entries": 57344,
             "postings_gram_key_bytes": 98169,
@@ -423,10 +426,10 @@
             "symbol_struct_bytes": 51074304,
             "symbol_text_payload_bytes": 13233898,
             "symbols_vec_struct_bytes": 24,
-            "total_estimated_bytes": 81834820
+            "total_estimated_bytes": 81834842
           },
-          "open_searcher_ns": 617260,
-          "sort_symbols_ns": 159772797,
+          "open_searcher_ns": 335174,
+          "sort_symbols_ns": 153958770,
           "stats": {
             "distinct_grams": 32723,
             "duplicate_occurrences_removed_within_symbol": 41687,
@@ -439,27 +442,27 @@
             "symbols_skipped_short_than_3_bytes": 29955,
             "symbols_total": 399018
           },
-          "symbol_table_fingerprint_ns": 181415919,
-          "total_build_ns": 661183024
+          "symbol_table_fingerprint_ns": 177483954,
+          "total_build_ns": 671845771
         },
-        "rss_after_baseline_kb": 18216,
-        "rss_after_prototype_kb": 131952,
-        "rss_before_kb": 1012,
-        "total_init_ns": 708773318,
-        "vm_hwm_after_baseline_kb": 19332,
-        "vm_hwm_after_prototype_kb": 132184,
-        "vm_hwm_before_kb": 1268
+        "rss_after_baseline_kb": 2708,
+        "rss_after_prototype_kb": 116680,
+        "rss_before_kb": 964,
+        "total_init_ns": 672806300,
+        "vm_hwm_after_baseline_kb": 2716,
+        "vm_hwm_after_prototype_kb": 116892,
+        "vm_hwm_before_kb": 1224
       },
       "memory_process": {
         "measurement": "Linux /proc/self/status VmRSS/VmHWM in this Rust routing probe process; includes both backends, binary, runtime, allocator and open history; separate from logical_memory",
-        "peak_rss_kb": 135052,
+        "peak_rss_kb": 119760,
         "peak_rss_source": "VmHWM",
-        "rss_after_init_kb": 131952,
-        "rss_after_queries_kb": 135052,
-        "rss_before_open_kb": 1008,
-        "vm_hwm_after_init_kb": 132184,
-        "vm_hwm_after_queries_kb": 135052,
-        "vm_hwm_before_open_kb": 1268
+        "rss_after_init_kb": 116680,
+        "rss_after_queries_kb": 119760,
+        "rss_before_open_kb": 964,
+        "vm_hwm_after_init_kb": 116892,
+        "vm_hwm_after_queries_kb": 119760,
+        "vm_hwm_before_open_kb": 1224
       },
       "environment": {
         "arch": "x86_64",
@@ -467,9 +470,9 @@
         "cpu_model": "AMD EPYC 7763 64-Core Processor",
         "kernel_release": "5.4.0-148-generic",
         "load_average_start": [
-          12.78,
-          12.72,
-          12.78
+          12.31,
+          12.01,
+          12.02
         ],
         "os": "linux",
         "os_page_cache_dropped": false,
@@ -496,8 +499,8 @@
     "measurement_note": "single-process observations only; no SLO or must-be-faster threshold; route Top-K 410/471 is measured output, not a pre-set threshold"
   },
   "status": "success",
-  "created_unix": 1797999104,
-  "elapsed_wall_s": 17.92,
+  "created_unix": 1798001589,
+  "elapsed_wall_s": 19.1555,
   "metric_definitions": {
     "routing": "Per query by UTF-8 byte length: valid <3-byte queries -> #108 bounded short backend only; >=3-byte queries -> #113 long prototype backend only; invalid/pin-mismatch queries rejected before any backend; no merge/retry/fallback.",
     "identity": "Each routed result carries snapshot_id; router binds both backends to the same explicit generation and canonical database path + #113 symbol-table blake3 fingerprint; wrong pin typed rejected before backend selection.",
