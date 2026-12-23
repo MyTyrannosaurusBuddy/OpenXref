@@ -1,0 +1,33 @@
+{
+  "snapshot_label": "fixed-pin-A",
+  "health_path": "/api/v1/health",
+  "light": [
+    {
+      "label": "path-locate-01",
+      "kind": "tree",
+      "path": "/api/v1/tree?path=<REL_DIR_01>&depth=1&snapshot_id=<SNAPSHOT_ID>"
+    },
+    {
+      "label": "source-window-01",
+      "kind": "file",
+      "path": "/api/v1/file?path=<REL_FILE_01>&start_line=0&end_line=20&snapshot_id=<SNAPSHOT_ID>"
+    },
+    {
+      "label": "xref-point-01",
+      "kind": "xref",
+      "path": "/api/v1/xref?path=<REL_FILE_01>&line=<LINE_0>&character=<UTF16_COL_0>&snapshot_id=<SNAPSHOT_ID>"
+    },
+    {
+      "label": "refs-lookup-01",
+      "kind": "refs",
+      "path": "/api/v1/refs?symbol_id=<SYMBOL_ID>&limit=20&snapshot_id=<SNAPSHOT_ID>"
+    }
+  ],
+  "heavy": [
+    {
+      "label": "search-heavy-01",
+      "kind": "search",
+      "path": "/api/v1/search?q=<FROZEN_QUERY_ONCE_ENCODED>&limit=50&snapshot_id=<SNAPSHOT_ID>"
+    }
+  ]
+}
