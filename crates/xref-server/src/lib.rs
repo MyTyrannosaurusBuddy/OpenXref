@@ -5076,22 +5076,91 @@ fn v1_context_in_with_deadline(
             Err(SourceReadError::Point(error)) => {
                 let error = point_xref_api_error(error);
                 let item_value = context_error_item(index, kind, &error);
-                used_items = used_items.saturating_add(json_size(&item_value));
-                failed_items += 1;
-                results.push(item_value);
+                let item_size = json_size(&item_value);
+                if used_items
+                    .saturating_add(item_size)
+                    .saturating_add(CONTEXT_ENVELOPE_RESERVE_BYTES)
+                    > MAX_CONTEXT_RESPONSE_BYTES
+                {
+                    limit_hit = true;
+                    limit_kind = Some("response_bytes");
+                    limit_limit = MAX_CONTEXT_RESPONSE_BYTES as u64;
+                    limit_used = used_items as u64;
+                    let item_value = context_limit_item(
+                        index,
+                        kind,
+                        "cumulative output byte budget would be exceeded by this item",
+                        "response_bytes",
+                        MAX_CONTEXT_RESPONSE_BYTES as u64,
+                        used_items as u64,
+                    );
+                    used_items = used_items.saturating_add(json_size(&item_value));
+                    failed_items += 1;
+                    results.push(item_value);
+                } else {
+                    used_items = used_items.saturating_add(item_size);
+                    failed_items += 1;
+                    results.push(item_value);
+                }
             }
             Err(SourceReadError::Api(error)) => {
                 let item_value = context_error_item(index, kind, &error);
-                used_items = used_items.saturating_add(json_size(&item_value));
-                failed_items += 1;
-                results.push(item_value);
+                let item_size = json_size(&item_value);
+                if used_items
+                    .saturating_add(item_size)
+                    .saturating_add(CONTEXT_ENVELOPE_RESERVE_BYTES)
+                    > MAX_CONTEXT_RESPONSE_BYTES
+                {
+                    limit_hit = true;
+                    limit_kind = Some("response_bytes");
+                    limit_limit = MAX_CONTEXT_RESPONSE_BYTES as u64;
+                    limit_used = used_items as u64;
+                    let item_value = context_limit_item(
+                        index,
+                        kind,
+                        "cumulative output byte budget would be exceeded by this item",
+                        "response_bytes",
+                        MAX_CONTEXT_RESPONSE_BYTES as u64,
+                        used_items as u64,
+                    );
+                    used_items = used_items.saturating_add(json_size(&item_value));
+                    failed_items += 1;
+                    results.push(item_value);
+                } else {
+                    used_items = used_items.saturating_add(item_size);
+                    failed_items += 1;
+                    results.push(item_value);
+                }
             }
             Err(SourceReadError::TooLarge(message)) => {
                 let error = ApiError::too_large(message);
                 let item_value = context_error_item(index, kind, &error);
-                used_items = used_items.saturating_add(json_size(&item_value));
-                failed_items += 1;
-                results.push(item_value);
+                let item_size = json_size(&item_value);
+                if used_items
+                    .saturating_add(item_size)
+                    .saturating_add(CONTEXT_ENVELOPE_RESERVE_BYTES)
+                    > MAX_CONTEXT_RESPONSE_BYTES
+                {
+                    limit_hit = true;
+                    limit_kind = Some("response_bytes");
+                    limit_limit = MAX_CONTEXT_RESPONSE_BYTES as u64;
+                    limit_used = used_items as u64;
+                    let item_value = context_limit_item(
+                        index,
+                        kind,
+                        "cumulative output byte budget would be exceeded by this item",
+                        "response_bytes",
+                        MAX_CONTEXT_RESPONSE_BYTES as u64,
+                        used_items as u64,
+                    );
+                    used_items = used_items.saturating_add(json_size(&item_value));
+                    failed_items += 1;
+                    results.push(item_value);
+                } else {
+                    used_items = used_items.saturating_add(item_size);
+                    failed_items += 1;
+                    results.push(item_value);
+                }
             }
         }
     }
@@ -6794,9 +6863,12 @@ fn parse_relationship_direction(raw: &str) -> Result<RelationshipDirection, ApiE
     match raw {
         "incoming" => Ok(RelationshipDirection::Incoming),
         "outgoing" => Ok(RelationshipDirection::Outgoing),
-        other => Err(ApiError::bad_request(format!(
-            "direction must be incoming or outgoing, got {other:?}"
-        ))),
+        _ => Err(ApiError::bad_request(
+            // Never echo unbounded request input into an item error: a huge
+            // invalid value would otherwise serialize near/over the batch
+            // response byte budget and turn a valid batch into HTTP 500.
+            "direction must be incoming or outgoing".to_string(),
+        )),
     }
 }
 

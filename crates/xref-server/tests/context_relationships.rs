@@ -845,3 +845,95 @@ async fn context_relationships_dense_results_share_response_budget_and_never_byp
     assert!(batch["work"]["failed_items"].as_u64().unwrap() >= 1);
     assert!(batch["work"]["skipped_items"].as_u64().unwrap() >= 1);
 }
+
+#[tokio::test]
+async fn context_relationships_long_invalid_direction_stays_item_local_under_near_budget_batch() {
+    let (_root, app, snapshot, source_id) = build_dense_fixture();
+    let mut items = vec![
+        json!({"kind": "relationships", "symbol_id": source_id, "direction": "outgoing", "origin": "A", "limit": 100}),
+        json!({"kind": "relationships", "symbol_id": source_id, "direction": "outgoing", "origin": "A", "limit": 100}),
+        json!({"kind": "relationships", "symbol_id": source_id, "direction": "outgoing", "origin": "A", "limit": 100}),
+        json!({"kind": "relationships", "symbol_id": source_id, "direction": "outgoing", "origin": "A", "limit": 68}),
+    ];
+    let huge_direction = "x".repeat(245_000);
+    items.push(json!({
+        "kind": "relationships",
+        "symbol_id": source_id,
+        "direction": huge_direction,
+    }));
+    items.push(json!({
+        "kind": "relationships",
+        "symbol_id": source_id,
+        "direction": "outgoing",
+        "origin": "A",
+        "limit": 1,
+    }));
+    let request = json!({"snapshot_id": snapshot, "items": items});
+    let request_bytes = serde_json::to_vec(&request).unwrap().len();
+    assert!(
+        request_bytes <= 256 * 1024,
+        "request must remain under the 256 KiB request cap: {request_bytes}"
+    );
+    let (status, batch) = post_json(&app, "/api/v1/context", &request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "near-budget batch with huge invalid direction must not become 500: {batch}"
+    );
+    assert!(
+        batch["response_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024,
+        "{}",
+        batch["response_bytes"]
+    );
+    let out = batch["items"].as_array().unwrap();
+    assert_eq!(out.len(), 6);
+    for (item, expected_edges) in out[..4].iter().zip([100usize, 100, 100, 68]) {
+        assert_eq!(
+            item["ok"], true,
+            "successful evidence must be preserved: {item}"
+        );
+        assert_eq!(item["data"]["truncated"], true);
+        assert_eq!(
+            item["data"]["edges"].as_array().unwrap().len(),
+            expected_edges
+        );
+    }
+    let invalid = &out[4];
+    assert_eq!(invalid["kind"], "relationships");
+    assert_eq!(invalid["ok"], false, "{invalid}");
+    assert!(invalid.get("data").is_none());
+    assert_eq!(invalid["error"]["code"], "bad_request", "{invalid}");
+    assert_eq!(invalid["error"]["retryable"], false);
+    let message = invalid["error"]["error"].as_str().unwrap();
+    assert!(message.contains("incoming or outgoing"), "{message}");
+    assert!(
+        message.len() < 256,
+        "invalid direction message must be bounded, got {} bytes",
+        message.len()
+    );
+    assert!(!message.contains("xxxx"), "must not echo attacker input");
+    // The legal sibling is either admitted or settled by the typed cumulative
+    // response budget; it is never HTTP 500 or a missing item.
+    let sibling = &out[5];
+    if sibling["ok"] == true {
+        assert_eq!(sibling["data"]["limit"], 1);
+        assert_eq!(sibling["data"]["edges"].as_array().unwrap().len(), 1);
+        assert_eq!(batch["complete"], true);
+        assert_eq!(batch["limit_status"]["hit"], false);
+    } else {
+        assert_eq!(
+            sibling["error"]["code"], "batch_limit_exceeded",
+            "{sibling}"
+        );
+        assert!(sibling.get("data").is_none());
+        assert_eq!(sibling["error"]["limit"]["kind"], "response_bytes");
+        assert_eq!(batch["complete"], false);
+        assert_eq!(batch["limit_status"]["kind"], "response_bytes");
+    }
+    assert_eq!(
+        batch["work"]["successful_items"].as_u64().unwrap()
+            + batch["work"]["failed_items"].as_u64().unwrap()
+            + batch["work"]["skipped_items"].as_u64().unwrap(),
+        6
+    );
+}
