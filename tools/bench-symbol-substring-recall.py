@@ -52,14 +52,14 @@ WORK_ALGORITHM = "sqlite_symbols_name_index_substring_cursor"
 BOUNDARY = (
     "Fixed public XNU corpus at commit f6217f891ac0bb64f3d375211650a4c1ff8ca1ea "
     "(L1 tree-sitter heuristic index, no SCIP/semantic origin). Results are an "
-    "offline single-process recall observation over one fixed 31-query sample at "
+    "offline single-process recall observation over one fixed 36-query sample at "
     "fixed K=20 and the unchanged #108 4096-row scan budget; they are not an "
     "AOSP/OpenGrok extrapolation, not an accuracy/SLO claim, and not evidence "
     "that large-index substring queries are exhaustive."
 )
 LIMITATIONS = [
     "One fixed public corpus (XNU at the pinned commit); no AOSP, private corpus or other-repository extrapolation.",
-    "One fixed, pre-declared 31-query sample (not a random sample or query population estimate).",
+    "One fixed, pre-declared 36-query sample (not a random sample or query population estimate).",
     "L1 heuristic index only; symbol rows include parser-derived identities, not semantic truth.",
     "K=20 and the production 4096-row scan budget were not modified; no full oracle was wired into any service.",
     "Index was built fresh from the clean pinned checkout for measurement; no production index or service was touched.",
@@ -341,6 +341,7 @@ def oracle_for_query(symbols, query, k=FIXED_K):
     query_bytes = query.encode("utf-8")
     total_matches = 0
     matches_within_budget = 0
+    k_plus_1_match_ordinal = None
     first_match_ordinal = None
     top_k = []
     position_classes = {"whole": 0, "prefix": 0, "suffix": 0, "middle": 0}
@@ -350,6 +351,8 @@ def oracle_for_query(symbols, query, k=FIXED_K):
         if start < 0:
             continue
         total_matches += 1
+        if total_matches == k + 1:
+            k_plus_1_match_ordinal = ordinal
         if ordinal <= SCAN_BUDGET:
             matches_within_budget += 1
         if first_match_ordinal is None:
@@ -368,8 +371,10 @@ def oracle_for_query(symbols, query, k=FIXED_K):
         if len(top_k) < k:
             top_k.append(public_identity(entry))
     return {
+        "total_symbols": len(symbols),
         "total_matches": total_matches,
         "matches_within_scan_budget": matches_within_budget,
+        "k_plus_1_match_ordinal": k_plus_1_match_ordinal,
         "first_match_ordinal": first_match_ordinal,
         "top_k": top_k,
         "position_classes": position_classes,
@@ -409,11 +414,73 @@ def validate_declared_tags(query_item, oracle, symbol_count, k=FIXED_K):
     return issues
 
 
+def identity_key(entry):
+    return (
+        int(entry["symbol_id"]),
+        entry["name"],
+        entry["scheme"],
+        entry["kind"],
+        entry["lang"],
+        entry["container"],
+    )
+
+
+def expected_query_result(oracle, k=FIXED_K):
+    """Derive the exact expected #108 answer independently from oracle facts.
+
+    Inputs are the full sorted symbol row count (`total_symbols`), total
+    matches, matches inside the first 4096 rows (`matches_within_scan_budget`),
+    the ordinal of the (K+1)-th match (`k_plus_1_match_ordinal`) and the first K
+    matches (`top_k`). No actual result is consulted.
+    """
+    total_symbols = oracle.get("total_symbols")
+    if not isinstance(total_symbols, int) or total_symbols < 0:
+        raise ValueError("oracle.total_symbols is missing or invalid")
+    total_matches = oracle["total_matches"]
+    top_k = oracle["top_k"]
+    k_plus_1 = oracle.get("k_plus_1_match_ordinal")
+    matches_within_budget = oracle["matches_within_scan_budget"]
+    if k_plus_1 is not None and k_plus_1 <= SCAN_BUDGET and k_plus_1 <= total_symbols:
+        return {
+            "outcome": "truncated",
+            "entries": [public_identity(entry) for entry in top_k[:k]],
+            "scanned_rows": k_plus_1,
+            "matches_seen": k + 1,
+            "reason": "K+1-th oracle match at ordinal {} <= {} triggers immediate truncated stop".format(
+                k_plus_1, SCAN_BUDGET
+            ),
+        }
+    if total_symbols < SCAN_BUDGET:
+        return {
+            "outcome": "complete",
+            "entries": [public_identity(entry) for entry in top_k[:total_matches]],
+            "scanned_rows": total_symbols,
+            "matches_seen": total_matches,
+            "reason": "cursor exhausted after {} rows (< {}) without a K+1 match".format(
+                total_symbols, SCAN_BUDGET
+            ),
+        }
+    expected_count = min(k, matches_within_budget)
+    return {
+        "outcome": "budget_exhausted",
+        "entries": [public_identity(entry) for entry in top_k[:expected_count]],
+        "scanned_rows": SCAN_BUDGET,
+        "matches_seen": expected_count,
+        "reason": "budget {} reached before a K+1 match; expected min(K={}, matches_within_budget={}) = {} entries".format(
+            SCAN_BUDGET, k, matches_within_budget, expected_count
+        ),
+    }
+
+
 def validate_query_result(actual, oracle, k=FIXED_K):
     issues = []
     outcome = actual.get("outcome")
     entries = actual.get("entries")
     work = actual.get("work") or {}
+    if actual.get("limit") != k:
+        issues.append("actual limit {!r} != fixed K {}".format(actual.get("limit"), k))
+    if outcome not in VALID_OUTCOMES:
+        issues.append("unsupported outcome {!r}".format(outcome))
     if not isinstance(entries, list):
         issues.append("actual entries is not a list")
         entries = []
@@ -426,22 +493,52 @@ def validate_query_result(actual, oracle, k=FIXED_K):
             clean_entries.append(public_identity(entry))
         except (KeyError, TypeError, ValueError):
             issues.append("actual entries[{}] is missing identity fields".format(index))
-    if actual.get("limit") != k:
-        issues.append("actual limit {!r} != fixed K {}".format(actual.get("limit"), k))
-    if outcome not in VALID_OUTCOMES:
-        issues.append("unsupported outcome {!r}".format(outcome))
     if len(clean_entries) > k:
         issues.append("actual returned {} entries > K {}".format(len(clean_entries), k))
+
+    expected = expected_query_result(oracle, k)
+    expected_entries = expected["entries"]
+    expected_ids = [entry["symbol_id"] for entry in expected_entries]
+    actual_ids = [entry["symbol_id"] for entry in clean_entries]
     top_k = oracle["top_k"]
-    prefix_expected = top_k[: len(clean_entries)]
-    prefix_matches = clean_entries == prefix_expected
-    if not prefix_matches:
+    expected_identity_keys = [identity_key(entry) for entry in expected_entries]
+    actual_identity_keys = [identity_key(entry) for entry in clean_entries]
+    actual_identity_set = set(actual_identity_keys)
+    in_scope_missed_entries = [
+        entry
+        for entry in expected_entries
+        if identity_key(entry) not in actual_identity_set
+    ]
+
+    if outcome != expected["outcome"]:
         issues.append(
-            "actual entries/order do not equal the oracle Top-K prefix (actual_id={!r}, oracle_prefix_id={!r})".format(
-                [entry["symbol_id"] for entry in clean_entries],
-                [entry["symbol_id"] for entry in prefix_expected],
+            "outcome {!r} != independently expected {!r} ({})".format(
+                outcome, expected["outcome"], expected["reason"]
             )
         )
+    if clean_entries != expected_entries:
+        if (
+            len(clean_entries) < len(expected_entries)
+            and clean_entries == expected_entries[: len(clean_entries)]
+        ):
+            issues.append(
+                "in-budget recall miss: expected {} entries from the first {} rows but actual returned {} (expected_ids={!r}, actual_ids={!r})".format(
+                    len(expected_entries),
+                    SCAN_BUDGET,
+                    len(clean_entries),
+                    expected_ids,
+                    actual_ids,
+                )
+            )
+        else:
+            issues.append(
+                "entries/order mismatch: expected_ids={!r} expected_entries={!r}, actual_ids={!r} actual_entries={!r}".format(
+                    expected_ids,
+                    expected_entries,
+                    actual_ids,
+                    clean_entries,
+                )
+            )
     if len(clean_entries) > len(top_k):
         issues.append("actual returned more entries than oracle Top-K count")
     if oracle["total_matches"] < len(clean_entries):
@@ -465,55 +562,54 @@ def validate_query_result(actual, oracle, k=FIXED_K):
             )
         )
     if not isinstance(scanned_rows, int) or scanned_rows < 0 or scanned_rows > SCAN_BUDGET:
-        issues.append("work.scanned_rows {!r} outside 0..4096".format(scanned_rows))
+        issues.append("work.scanned_rows {!r} outside 0..{}".format(scanned_rows, SCAN_BUDGET))
     if not isinstance(work.get("sqlite_vm_steps"), int) or work.get("sqlite_vm_steps") < 0:
         issues.append("work.sqlite_vm_steps missing or negative")
-
-    if outcome == "complete":
-        if oracle["total_matches"] != len(clean_entries):
-            issues.append(
-                "complete outcome misses {} oracle matches (entries={}, oracle_total={})".format(
-                    oracle["total_matches"] - len(clean_entries),
-                    len(clean_entries),
-                    oracle["total_matches"],
-                )
+    if scanned_rows != expected["scanned_rows"]:
+        issues.append(
+            "work.scanned_rows {!r} != expected {} ({})".format(
+                scanned_rows, expected["scanned_rows"], expected["reason"]
             )
-        if matches_seen != len(clean_entries):
-            issues.append("complete matches_seen {!r} != entries {}".format(matches_seen, len(clean_entries)))
-        if isinstance(scanned_rows, int) and scanned_rows >= SCAN_BUDGET:
-            issues.append("complete outcome cannot have scanned_rows {} >= {}", scanned_rows, SCAN_BUDGET)
-    elif outcome == "truncated":
-        if len(clean_entries) != k:
-            issues.append("truncated outcome must return K={} entries, got {}".format(k, len(clean_entries)))
-        if matches_seen != k + 1:
-            issues.append("truncated matches_seen {!r} != K+1 {}".format(matches_seen, k + 1))
-        if oracle["total_matches"] < k + 1:
-            issues.append(
-                "truncated outcome requires oracle total >= {}, got {}".format(
-                    k + 1, oracle["total_matches"]
-                )
+        )
+    if matches_seen != expected["matches_seen"]:
+        issues.append(
+            "work.matches_seen {!r} != expected {} ({})".format(
+                matches_seen, expected["matches_seen"], expected["reason"]
             )
-    elif outcome == "budget_exhausted":
-        if scanned_rows != SCAN_BUDGET:
-            issues.append("budget_exhausted scanned_rows {!r} != {}".format(scanned_rows, SCAN_BUDGET))
-        if matches_seen != len(clean_entries):
-            issues.append("budget_exhausted matches_seen {!r} != entries {}".format(matches_seen, len(clean_entries)))
+        )
 
-    actual_ids = [entry["symbol_id"] for entry in clean_entries]
-    actual_id_set = set(actual_ids)
     missed_symbol_ids = [
-        entry["symbol_id"] for entry in top_k if entry["symbol_id"] not in actual_id_set
+        entry["symbol_id"]
+        for entry in top_k
+        if identity_key(entry) not in actual_identity_set
     ]
-    missed_count = len(top_k) - len(actual_id_set.intersection(entry["symbol_id"] for entry in top_k))
-    missed_total = max(0, oracle["total_matches"] - len(clean_entries))
+    missed_count = len(
+        [
+            entry
+            for entry in top_k
+            if identity_key(entry) in actual_identity_set
+        ]
+    )
+    missed_count = len(top_k) - missed_count
     partial_empty = outcome == "budget_exhausted" and len(clean_entries) == 0
     return {
         "consistent": len(issues) == 0,
         "issues": issues,
-        "entries_match_oracle_prefix": prefix_matches,
+        "expected_outcome": expected["outcome"],
+        "expected_entries_count": len(expected_entries),
+        "expected_scanned_rows": expected["scanned_rows"],
+        "expected_matches_seen": expected["matches_seen"],
+        "expected_reason": expected["reason"],
+        "entries_match_expected": clean_entries == expected_entries,
+        "entries_match_oracle_prefix": clean_entries == top_k[: len(clean_entries)],
+        "budget_in_scope_missed_count": len(in_scope_missed_entries),
+        "budget_in_scope_missed_symbol_ids": [
+            entry["symbol_id"] for entry in in_scope_missed_entries
+        ],
         "missed_oracle_top_k_count": missed_count,
         "missed_oracle_top_k_symbol_ids": missed_symbol_ids,
-        "missed_oracle_total_matches": missed_total,
+        "oracle_matches_beyond_k_page": max(0, oracle["total_matches"] - len(clean_entries)),
+        "oracle_matches_beyond_top_k": max(0, oracle["total_matches"] - len(top_k)),
         "partial_empty": partial_empty,
         "partial_empty_with_oracle_matches": partial_empty
         and oracle["total_matches"] > 0,
@@ -563,6 +659,7 @@ def summarize_results(per_query):
                     "query_count": 0,
                     "outcome_counts": {},
                     "queries_with_missed_oracle_top_k": [],
+                    "queries_with_budget_in_scope_misses": [],
                     "partial_empty_queries": [],
                 },
             )
@@ -571,6 +668,8 @@ def summarize_results(per_query):
             bucket["outcome_counts"][outcome] = bucket["outcome_counts"].get(outcome, 0) + 1
             if item["comparison"]["missed_oracle_top_k_count"] > 0:
                 bucket["queries_with_missed_oracle_top_k"].append(item["id"])
+            if item["comparison"]["budget_in_scope_missed_count"] > 0:
+                bucket["queries_with_budget_in_scope_misses"].append(item["id"])
             if item["comparison"]["partial_empty"]:
                 bucket["partial_empty_queries"].append(item["id"])
     fraction = None
@@ -613,8 +712,19 @@ def summarize_results(per_query):
         "missed_oracle_top_k_total": sum(
             item["comparison"]["missed_oracle_top_k_count"] for item in per_query
         ),
-        "missed_oracle_total_matches_total": sum(
-            item["comparison"]["missed_oracle_total_matches"] for item in per_query
+        "queries_with_budget_in_scope_misses": [
+            item["id"]
+            for item in per_query
+            if item["comparison"]["budget_in_scope_missed_count"] > 0
+        ],
+        "budget_in_scope_missed_total": sum(
+            item["comparison"]["budget_in_scope_missed_count"] for item in per_query
+        ),
+        "oracle_matches_beyond_k_page_total": sum(
+            item["comparison"]["oracle_matches_beyond_k_page"] for item in per_query
+        ),
+        "oracle_matches_beyond_top_k_total": sum(
+            item["comparison"]["oracle_matches_beyond_top_k"] for item in per_query
         ),
         "oracle_total_matches_sum": sum(
             item["oracle"]["total_matches"] for item in per_query
@@ -959,13 +1069,17 @@ def main():
         metric_definitions = {
             "first_match_ordinal": "1-based ordinal of the first oracle match in the full UTF-8 name bytes + symbol_id sorted symbol list; null when total_matches is 0.",
             "matches_within_scan_budget": "Number of oracle matches whose ordinal is <= 4096 (the fixed #108 scan budget); used to distinguish K+1 saturation inside the budget from matches outside it.",
+            "k_plus_1_match_ordinal": "1-based ordinal of the (K+1)-th oracle match if it exists; independently determines whether #108 must stop as truncated inside the 4096-row budget.",
             "oracle_top_k": "First K=20 oracle matches in exact UTF-8 bytes name + symbol_id order.",
             "actual_top_k": "Exact #108 entries (identity fields and order) returned by Searcher::symbol_name_substring_top_k(..., Some(20)).",
-            "missed_oracle_top_k_count": "Number of oracle Top-K identities absent from actual_top_k; includes the empty result of budget_exhausted when oracle matches exist outside the 4096-row budget. Never treats budget_exhausted as no-match.",
-            "missed_oracle_total_matches": "max(0, oracle_total_matches - len(actual_top_k)) for the fixed query (matches not returned anywhere in the K-limited page).",
+            "expected_outcome_and_entries": "Independently derived from oracle total_symbols, matches_within_scan_budget, k_plus_1_match_ordinal and top_k: truncated when K+1 match ordinal <= 4096 (entries=Top-K, scanned_rows=that ordinal, matches_seen=K+1); complete when total_symbols < 4096 and no K+1 match before exhaustion (entries=all matches, scanned_rows=total_symbols); otherwise budget_exhausted (entries=Top-K[:min(K, matches_within_scan_budget)], scanned_rows=4096, matches_seen=that count).",
+            "budget_in_scope_missed_count": "Number of independently expected entries from the first 4096 rows that are absent from actual_top_k. For a consistent #108 result this MUST be 0; >0 means an in-budget recall bug, not a budget limitation. Empty entries are valid only when matches_within_scan_budget == 0.",
+            "missed_oracle_top_k_count": "Number of oracle Top-K identities absent from actual_top_k. On this large-index baseline these are mostly budget-cutoff misses outside the 4096 rows (Top-K identities that the bounded scan could not reach); it is distinct from budget_in_scope_missed_count and never treats budget_exhausted as no-match.",
+            "oracle_matches_beyond_k_page": "max(0, oracle_total_matches - len(actual_top_k)): all matches not present in the K-limited page; includes matches outside Top-K that were never eligible for the page.",
+            "oracle_matches_beyond_top_k": "max(0, oracle_total_matches - len(oracle_top_k)): matches beyond the first K oracle matches by definition; these are Top-K-outside matches, not budget recall misses.",
             "partial_empty_results": "Queries whose actual outcome is budget_exhausted and actual_top_k is empty.",
-            "partial_empty_real_match_fraction": "partial_empty_with_oracle_matches / partial_empty_results; null when partial_empty_results is 0.",
-            "scanned_rows": "#108 work.scanned_rows actually read from the single bounded ordered cursor (max 4096).",
+            "partial_empty_real_match_fraction": "partial_empty_with_oracle_matches / partial_empty_results; for consistent results these are empty pages with zero matches in the first 4096 rows but real matches beyond the budget; null when partial_empty_results is 0.",
+            "scanned_rows": "#108 work.scanned_rows actually read from the single bounded ordered cursor (max 4096); must equal the independently expected scanned count (K+1 ordinal for truncated, total_symbols for complete, 4096 for budget_exhausted).",
             "sqlite_vm_steps": "#108 work.sqlite_vm_steps measured SQLite VmStep count for the one cursor statement.",
             "timing": "elapsed_ms from the probe's library call and wall times are observations only; no SLO or pass/fail threshold uses timing.",
         }

@@ -15,7 +15,7 @@
     "version": 1,
     "frozen_before_108_results": true,
     "oracle_only_source": true,
-    "summary": "Fixed 31 literal queries selected from the pinned XNU symbol table distribution and crafted no-hit tokens before running any #108 substring result; no query is removed, replaced or cherry-picked after seeing #108 outcomes.",
+    "summary": "Fixed 36 literal queries selected from the pinned XNU symbol table distribution and crafted no-hit tokens before running any #108 substring result; no query is removed, replaced or cherry-picked after seeing #108 outcomes.",
     "sorted_row_order": "UTF-8 symbol name bytes ascending, then symbol_id ascending; 1-based ordinal over all symbols in the pinned generation.",
     "tag_definitions": {
       "no_hit": "Independent oracle has zero literal substring matches in the pinned symbol table.",
