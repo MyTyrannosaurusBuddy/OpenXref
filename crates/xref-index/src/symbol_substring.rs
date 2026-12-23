@@ -237,7 +237,6 @@ pub(crate) fn query_symbol_name_substring_top_k(
     let mut stmt = conn
         .prepare(SYMBOL_SUBSTRING_SCAN_SQL)
         .map_err(storage_error)?;
-    let sqlite_vm_steps;
     {
         let mut rows = stmt
             .query(params![MAX_SYMBOL_SUBSTRING_SCAN_ROWS as i64])
@@ -278,7 +277,7 @@ pub(crate) fn query_symbol_name_substring_top_k(
             }
         }
     }
-    sqlite_vm_steps = stmt.get_status(StatementStatus::VmStep).max(0) as usize;
+    let sqlite_vm_steps = stmt.get_status(StatementStatus::VmStep).max(0) as usize;
 
     let outcome = if truncated {
         SymbolSubstringOutcome::Truncated

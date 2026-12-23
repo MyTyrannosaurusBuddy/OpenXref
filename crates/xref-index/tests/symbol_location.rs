@@ -1019,7 +1019,7 @@ fn symbol_location_two_real_git_generations_oracle_priority_bad_rows_and_pins() 
         panic!("ctrl_p2_coords must fall back to declaration");
     };
     assert_eq!(p2_coords_loc.role, "declaration");
-    assert_eq!(p2_coords_loc.location_id > 0, true);
+    assert!(p2_coords_loc.location_id > 0);
     assert_eq!(
         (p2_coords_loc.line, p2_coords_loc.col),
         (2, 10),

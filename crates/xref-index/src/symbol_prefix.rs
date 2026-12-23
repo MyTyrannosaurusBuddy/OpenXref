@@ -255,7 +255,17 @@ mod tests {
     use super::*;
     use crate::store::Store;
 
-    fn build_store(rows: &[(i64, &str, &str, &str, &str, &str, Option<&str>)]) -> Store {
+    type SymbolPrefixRow<'a> = (
+        i64,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+    );
+
+    fn build_store(rows: &[SymbolPrefixRow<'_>]) -> Store {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.keep().join("symbol-prefix-test.sqlite");
         let store = Store::create(&path).unwrap();

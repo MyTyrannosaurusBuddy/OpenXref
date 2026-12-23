@@ -336,8 +336,8 @@ fn validate_candidate(
     // display cache against a per-file line-start index (built once per file
     // and reused across candidate rows); contradictory coordinates make this
     // row invalid instead of returning a misleading jump target.
-    if !line_indexes.contains_key(&row.file_id) {
-        line_indexes.insert(row.file_id, build_line_starts(bytes));
+    if let std::collections::hash_map::Entry::Vacant(entry) = line_indexes.entry(row.file_id) {
+        entry.insert(build_line_starts(bytes));
         *line_indexes_built += 1;
         *line_index_bytes_scanned = line_index_bytes_scanned.saturating_add(bytes.len());
     }
@@ -428,10 +428,7 @@ pub(crate) fn query_symbol_location_by_id(
         let mut rows = location_stmt
             .query(params![symbol_id, requested_limit])
             .map_err(storage_error)?;
-        loop {
-            let Some(row) = rows.next().map_err(storage_error)? else {
-                break;
-            };
+        while let Some(row) = rows.next().map_err(storage_error)? {
             if location_rows_accessed == MAX_SYMBOL_LOCATION_ROWS {
                 location_limit_exceeded = true;
                 break;
@@ -698,7 +695,7 @@ mod tests {
             assert_eq!(identity.snapshot_id, pin);
             assert_eq!(identity.symbol_id, target_id);
             assert_eq!(identity.name, "mass_target");
-            assert_eq!(location.location_id > 0, true);
+            assert!(location.location_id > 0);
             assert_eq!(location.path, "seed.c");
             assert_eq!(location.role, "definition");
             assert_eq!(
