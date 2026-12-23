@@ -3601,8 +3601,15 @@ context/自动预取/批量 snippet/通用缓存/关系边跳转/定义预览；
   HTML-like 文本），引用开始行加 `.xref-ref-preview-start` 与
   `reference start` 标识；不编造列或位置。成功结果最多显示 8 KiB UTF-8
   源文本（`MAX_REF_PREVIEW_BYTES=8192`，按 Unicode code point 安全截断，不拆
-  UTF-8 字符），超限显示 `.xref-ref-preview-truncated` 明确标记仅为部分显示且
-  该上限不是网络响应字节上限；不声称全文。
+  UTF-8 字符）。显示预算**先保留引用开始行**（引用行自身超长时也保留真实行号
+  与 marker，仅显示部分源文本并加 `.xref-ref-preview-line-partial` /
+  `line truncated` 标记），剩余预算按距引用行由近及远分配上下文（引用前/后
+  邻近行），最终总按真实行号升序排列；因此引用前超长行不会把引用行挤出显示。
+  部分行带 `.xref-ref-preview-line-partial` 与
+  `.xref-ref-preview-line-partial-marker`；未显示的上下文行带
+  `.xref-ref-preview-omitted` 列出真实行号；`.xref-ref-preview-truncated`
+  明确标记仅为部分显示且该上限不是网络响应字节上限；`meta` 的
+  `displayed lines ...` 只声称实际渲染出的行号范围（压缩 ranges），不声称全文。
 - **响应校验与错误**：200 响应校验 `snapshot_id`、`path`、`start_line`/
   `end_line`/`lines` 形状与长度；200 错 pin 按 `SnapshotError(409,
   'snapshot_mismatch')` 处理，明确 no fallback 与请求 pin；窗口不含引用开始行
@@ -3625,18 +3632,21 @@ context/自动预取/批量 snippet/通用缓存/关系边跳转/定义预览；
   深分页和 #64/#129/#101/#122 行为；关闭历史等替换右侧详情的面板后，重新显式
   打开 point xref 的 Preview 仍可用。
 - **测试与复现**：
-  - `web/tests/xref-nav.spec.ts` 6 项 hermetic（全量 `npm run test:ui`
-    **272 passed**）：显式按键 5 行窗口、纯文本/空白/行号/开始行标记/
-    occurrence/一次编码/URL-history-编辑器不变；首行窗口/CRLF/8 KiB UTF-8
-    安全截断与部分显示标记；错 pin 200、404/400/500/超界位置错误区分与同 row
+  - `web/tests/xref-nav.spec.ts` 7 项 hermetic（全量 `npm run test:ui`
+    **273 passed**）：显式按键 5 行窗口（普通 5 行不截断）、纯文本/空白/行号/
+    开始行标记/occurrence/一次编码/URL-history-编辑器不变；首行窗口/CRLF/
+    8 KiB UTF-8 安全截断；引用行自身超长保留行号+marker+部分文本与 omitted；
+    引用前超长行不得挤掉引用行（保留邻近上下文、超长行局部标记、omitted 明确
+    列出）与引用后超长行；错 pin 200、404/400/500/超界位置错误区分与同 row
     重试；row A→B、同 row 重复、Close 回焦、Load more、关系面板、Back/Forward
     的 pending ownership；文件历史与 blame 面板替换下旧响应不复活及重新打开；
     符号切换/原 ref 导航旧响应丢弃且 Preview 仍可用。
   - `web/tests/xref-ref-preview-real.e2e.ts` 3 项真实 Git A/B + dirty 工作树 +
     实际 TCP `xref serve --snapshot` + Chromium（`playwright.real.config.ts`）：
-    固定 A pin 的首行/EOF 末行/CRLF+空格/CJK/emoji/HTML-like 文本/超长行显示
-    截断与 HTTP oracle 和 `git show` blob 逐项对拍；路径含空格、`+`、`%`、
-    CJK 仅编码一次；>200 refs 的 Load more 保持原始行序并预览第二页；原
+    固定 A pin 的首行/EOF 末行/CRLF+空格/CJK/emoji/HTML-like 文本/超长行在引用
+    前、引用行自身与引用后三种截断，均与 HTTP oracle 和 `git show` blob 逐项
+    对拍并核对真实行号/marker/局部/omitted/meta/8 KiB 上限；路径含空格、`+`、
+    `%`、CJK 仅编码一次；>200 refs 的 Load more 保持原始行序并预览第二页；原
     `.xref-ref` 点击仍导航；B pin 与 dirty/CURRENT 隔离；200 错代、真实
     TCP 409 错 pin、真实 TCP 404（路径改写）、500 和超界窗口均明确报错并同
     pin/row 重试成功；旧 pin URL 零请求；真实 pending 跨 row/同 row/Close

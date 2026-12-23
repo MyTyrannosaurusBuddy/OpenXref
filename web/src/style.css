@@ -2143,7 +2143,19 @@ body.xref-resizing {
   font-family: var(--sans, inherit);
 }
 
-.xref-ref-preview-truncated {
+.xref-ref-preview-line-partial {
+  background: #fffdf0;
+}
+
+.xref-ref-preview-line-partial-marker {
+  flex: 0 0 auto;
+  color: #9a6700;
+  font-size: 10px;
+  font-family: var(--sans, inherit);
+}
+
+.xref-ref-preview-truncated,
+.xref-ref-preview-omitted {
   color: #9a6700;
   background: #fff8c5;
   border: 1px solid #d4a72c;

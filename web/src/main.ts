@@ -9204,17 +9204,48 @@ function renderRefPreviewError(
   panel.appendChild(body)
 }
 
+function truncateRefPreviewUtf8(
+  encoder: TextEncoder,
+  text: string,
+  maxBytes: number,
+): { text: string; bytes: number; truncated: boolean } {
+  let out = ''
+  let bytes = 0
+  for (const ch of text) {
+    const size = encoder.encode(ch).length
+    if (bytes + size > maxBytes) {
+      return { text: out, bytes, truncated: true }
+    }
+    out += ch
+    bytes += size
+  }
+  return { text: out, bytes, truncated: false }
+}
+
+function formatRefPreviewLineRanges(numbers: number[]): string {
+  if (numbers.length === 0) return 'none'
+  const ranges: string[] = []
+  let start = numbers[0]
+  let previous = numbers[0]
+  for (let index = 1; index < numbers.length; index += 1) {
+    const value = numbers[index]
+    if (value === previous + 1) {
+      previous = value
+      continue
+    }
+    ranges.push(start === previous ? String(start) : `${start}–${previous}`)
+    start = value
+    previous = value
+  }
+  ranges.push(start === previous ? String(start) : `${start}–${previous}`)
+  return ranges.join(', ')
+}
+
 function renderRefPreview(
   panel: HTMLElement,
   res: FileResponse,
   state: RefPreviewState,
 ) {
-  const meta = panel.querySelector<HTMLElement>('.xref-ref-preview-meta')
-  if (meta) {
-    meta.textContent =
-      `Pinned snapshot ${res.snapshot_id} · ${res.path} · reference start line ${state.line0 + 1}` +
-      ` · displayed lines ${res.start_line + 1}–${res.start_line + res.lines.length}`
-  }
   const containsRefLine =
     state.line0 >= res.start_line &&
     state.line0 < res.start_line + res.lines.length
@@ -9223,51 +9254,134 @@ function renderRefPreview(
     return
   }
   const encoder = new TextEncoder()
+  const lineBytes = (text: string) => encoder.encode(text).length
+  interface RenderedRefPreviewLine {
+    lineNo: number
+    text: string
+    refStart: boolean
+    partial: boolean
+  }
+  const renderedByLine = new Map<number, RenderedRefPreviewLine>()
+  const omitted: number[] = []
+  const refText = res.lines[state.line0 - res.start_line]
   let usedBytes = 0
-  let truncated = false
-  const lines: Array<{ lineNo: number; text: string; refStart: boolean }> = []
-  for (let index = 0; index < res.lines.length; index += 1) {
-    const sourceLine = res.lines[index]
-    let displayed = ''
-    for (const ch of sourceLine) {
-      const size = encoder.encode(ch).length
-      if (usedBytes + size > MAX_REF_PREVIEW_BYTES) {
-        truncated = true
-        break
-      }
-      displayed += ch
-      usedBytes += size
-    }
-    const lineNo = res.start_line + index
-    lines.push({
-      lineNo,
-      text: displayed,
-      refStart: lineNo === state.line0,
+  let refPartial = false
+  if (lineBytes(refText) > MAX_REF_PREVIEW_BYTES) {
+    // Reserve the display budget for the reference start line first so an
+    // overlong context line (before or after) can never hide the selected
+    // reference itself.
+    const cut = truncateRefPreviewUtf8(
+      encoder,
+      refText,
+      MAX_REF_PREVIEW_BYTES,
+    )
+    usedBytes = cut.bytes
+    refPartial = true
+    renderedByLine.set(state.line0, {
+      lineNo: state.line0,
+      text: cut.text,
+      refStart: true,
+      partial: true,
     })
-    if (truncated) break
-    if (index < res.lines.length - 1) {
-      if (usedBytes + 1 > MAX_REF_PREVIEW_BYTES) {
-        truncated = true
-        break
-      }
-      usedBytes += 1
+  } else {
+    usedBytes = lineBytes(refText)
+    renderedByLine.set(state.line0, {
+      lineNo: state.line0,
+      text: refText,
+      refStart: true,
+      partial: false,
+    })
+  }
+  if (refPartial) {
+    for (
+      let lineNo = res.start_line;
+      lineNo < res.start_line + res.lines.length;
+      lineNo += 1
+    ) {
+      if (lineNo !== state.line0) omitted.push(lineNo)
     }
+  } else {
+    // Spend the remaining budget on nearby context (closest before/after
+    // first), then render every retained line in ascending real line order.
+    const contextOrder: number[] = []
+    for (let distance = 1; distance <= 2; distance += 1) {
+      const before = state.line0 - distance
+      const after = state.line0 + distance
+      if (before >= res.start_line) contextOrder.push(before)
+      if (after >= res.start_line && after < res.start_line + res.lines.length) {
+        contextOrder.push(after)
+      }
+    }
+    for (
+      let lineNo = res.start_line;
+      lineNo < res.start_line + res.lines.length;
+      lineNo += 1
+    ) {
+      if (lineNo !== state.line0 && !contextOrder.includes(lineNo)) {
+        contextOrder.push(lineNo)
+      }
+    }
+    for (const lineNo of contextOrder) {
+      const sourceLine = res.lines[lineNo - res.start_line]
+      // One newline byte joins each additional displayed line to the result.
+      const available = MAX_REF_PREVIEW_BYTES - usedBytes - 1
+      if (available <= 0) {
+        omitted.push(lineNo)
+        continue
+      }
+      const fullBytes = lineBytes(sourceLine)
+      if (fullBytes <= available) {
+        renderedByLine.set(lineNo, {
+          lineNo,
+          text: sourceLine,
+          refStart: false,
+          partial: false,
+        })
+        usedBytes += 1 + fullBytes
+      } else {
+        const cut = truncateRefPreviewUtf8(encoder, sourceLine, available)
+        if (cut.bytes === 0) {
+          omitted.push(lineNo)
+          continue
+        }
+        renderedByLine.set(lineNo, {
+          lineNo,
+          text: cut.text,
+          refStart: false,
+          partial: true,
+        })
+        usedBytes += 1 + cut.bytes
+      }
+    }
+  }
+  omitted.sort((left, right) => left - right)
+  const lines = [...renderedByLine.values()].sort(
+    (left, right) => left.lineNo - right.lineNo,
+  )
+  const truncated = lines.some((line) => line.partial) || omitted.length > 0
+  const meta = panel.querySelector<HTMLElement>('.xref-ref-preview-meta')
+  if (meta) {
+    meta.textContent =
+      `Pinned snapshot ${res.snapshot_id} · ${res.path} · reference start line ${state.line0 + 1}` +
+      ` · displayed lines ${formatRefPreviewLineRanges(
+        lines.map((line) => line.lineNo + 1),
+      )}`
   }
   const body = el('div', 'xref-ref-preview-result')
   body.dataset.snapshotId = res.snapshot_id
   body.dataset.path = res.path
   body.dataset.referenceLine = String(state.line0)
   body.dataset.occurrenceKey = state.occurrenceKey
+  body.dataset.truncated = String(truncated)
   const linesEl = el('div', 'xref-ref-preview-lines')
   for (const line of lines) {
-    const row = el(
-      'div',
-      line.refStart
-        ? 'xref-ref-preview-line xref-ref-preview-start'
-        : 'xref-ref-preview-line',
-    )
+    const classes = ['xref-ref-preview-line']
+    if (line.refStart) classes.push('xref-ref-preview-start')
+    if (line.partial) classes.push('xref-ref-preview-line-partial')
+    const row = el('div', classes.join(' '))
     row.dataset.lineNumber = String(line.lineNo + 1)
     row.dataset.referenceStart = String(line.refStart)
+    row.dataset.partial = String(line.partial)
     const no = el(
       'span',
       'xref-ref-preview-line-no',
@@ -9282,6 +9396,15 @@ function renderRefPreview(
         el('span', 'xref-ref-preview-marker', 'reference start'),
       )
     }
+    if (line.partial) {
+      row.appendChild(
+        el(
+          'span',
+          'xref-ref-preview-line-partial-marker',
+          'line truncated',
+        ),
+      )
+    }
     linesEl.appendChild(row)
   }
   body.appendChild(linesEl)
@@ -9293,6 +9416,15 @@ function renderRefPreview(
     )
     notice.setAttribute('role', 'status')
     body.appendChild(notice)
+  }
+  if (omitted.length > 0) {
+    const omittedNotice = el(
+      'div',
+      'xref-ref-preview-omitted',
+      `Omitted context lines: ${omitted.map((lineNo) => lineNo + 1).join(', ')} (not displayed within the ${MAX_REF_PREVIEW_BYTES}-byte preview budget).`,
+    )
+    omittedNotice.setAttribute('role', 'status')
+    body.appendChild(omittedNotice)
   }
   panel.appendChild(body)
 }

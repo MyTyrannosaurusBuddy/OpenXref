@@ -237,6 +237,17 @@ function genFiles(label: 'A' | 'B'): Record<string, string> {
     `// ${'😀'.repeat(emojiCount)} LONG_${label}_END\n` +
     `// after long ${label}\n` +
     `int after_long(void) { return 0; }\n`
+  files['src/long_before.c'] =
+    `// ${'😀'.repeat(emojiCount)} BEFORE_${label}_END\n` +
+    `// before line 2 ${label}\n` +
+    `int long_before_use(void) { return target_fn(${baseArg + 5}); }\n` +
+    `// after ref line 4 ${label}\n` +
+    `// after ref line 5 ${label}\n`
+  files['src/long_ref.c'] =
+    `// before ref line 1 ${label}\n` +
+    `int long_ref_use(void) { return target_fn(${baseArg + 6}); } // ${'😀'.repeat(emojiCount)} REF_${label}_END\n` +
+    `// after ref line 3 ${label}\n` +
+    `// after ref line 4 ${label}\n`
   const many: string[] = []
   for (let i = 0; i < 205; i += 1) {
     many.push(
@@ -542,11 +553,11 @@ test.beforeAll(async () => {
   symbolB = await directSymbolId(serverB, genB, 'src/defs.c', 1, 5)
   const fullA = await directRefs(serverA, genA, symbolA, 1000, 0)
   expect(fullA.complete).toBe(true)
-  expect(fullA.references).toHaveLength(209)
+  expect(fullA.references).toHaveLength(211)
   refsA = fullA.references
   const fullB = await directRefs(serverB, genB, symbolB, 1000, 0)
   expect(fullB.complete).toBe(true)
-  expect(fullB.references).toHaveLength(209)
+  expect(fullB.references).toHaveLength(211)
   refsB = fullB.references
 })
 
@@ -575,12 +586,17 @@ test('real-server fixed-pin reference preview matches HTTP oracle and Git blob a
   const last = mustFindRef(refsA, 'src/last.c', 2)
   const crlf = mustFindRef(refsA, weirdPath, 2)
   const long = mustFindRef(refsA, 'src/long.c', 0)
-  const manyLast = refsA[208]
+  const longBefore = mustFindRef(refsA, 'src/long_before.c', 2)
+  const longRef = mustFindRef(refsA, 'src/long_ref.c', 1)
+  const manyLastIndex = refsA.length - 1
+  const manyLast = refsA[manyLastIndex]
   expect(manyLast.path).toBe('z_many.c')
   expect(first.index).toBeLessThan(200)
   expect(last.index).toBeLessThan(200)
   expect(crlf.index).toBeLessThan(200)
   expect(long.index).toBeLessThan(200)
+  expect(longBefore.index).toBeLessThan(200)
+  expect(longRef.index).toBeLessThan(200)
 
   await openPointXref(page, serverA!, genA)
   await expect(page.locator('.xref-ref-row')).toHaveCount(200)
@@ -718,12 +734,134 @@ test('real-server fixed-pin reference preview matches HTTP oracle and Git blob a
     /xref-ref-preview-start/,
   )
   await expect(longPanel).not.toContainText('after long A')
+  await expect(longPanel.locator('.xref-ref-preview-line-partial')).toHaveCount(1)
+  await expect(longPanel.locator('.xref-ref-preview-omitted')).toContainText('3')
+  await assertEditorUntouched()
+
+  // A >8 KiB line BEFORE the reference must not hide the reference line:
+  // reserve the reference line, keep nearest context, show the long line as
+  // an explicit partial display, and mark omitted context explicitly.
+  await page.locator('.xref-ref-preview-open').nth(longBefore.index).click()
+  const oracleLongBefore = await directWindowOracle(
+    serverA!,
+    genA,
+    commitA,
+    repo,
+    'src/long_before.c',
+    2,
+  )
+  expect(oracleLongBefore.lines).toHaveLength(5)
+  expect(oracleLongBefore.lines[0]).toContain('BEFORE_A_END')
+  await expect.poll(() => previews.length).toBe(5)
+  assertSinglePreviewRequest(
+    previews[4],
+    genA,
+    'src/long_before.c',
+    0,
+    5,
+  )
+  const longBeforePanel = page.locator('.xref-ref-preview-panel')
+  const displayedLongBefore = await longBeforePanel
+    .locator('.xref-ref-preview-line-text')
+    .evaluateAll((els) => els.map((el) => el.textContent ?? ''))
+  expect(displayedLongBefore).toHaveLength(4)
+  expect(oracleLongBefore.lines[0].startsWith(displayedLongBefore[0])).toBe(
+    true,
+  )
+  expect(displayedLongBefore[0].length).toBeLessThan(
+    oracleLongBefore.lines[0].length,
+  )
+  expect(displayedLongBefore[0]).toMatch(/^\/\/ (?:😀)+$/u)
+  expect(displayedLongBefore[1]).toBe(oracleLongBefore.lines[1])
+  expect(displayedLongBefore[2]).toBe(oracleLongBefore.lines[2])
+  expect(displayedLongBefore[3]).toBe(oracleLongBefore.lines[3])
+  expect(displayedLongBefore.join('\n')).not.toContain('\uFFFD')
+  expect(
+    Buffer.byteLength(displayedLongBefore.join('\n'), 'utf8'),
+  ).toBeLessThanOrEqual(8 * 1024)
+  const longBeforeRows = longBeforePanel.locator('.xref-ref-preview-line')
+  await expect(longBeforeRows).toHaveCount(4)
+  expect(
+    await longBeforePanel
+      .locator('.xref-ref-preview-line-no')
+      .allTextContents(),
+  ).toEqual(['1', '2', '3', '4'])
+  await expect(longBeforeRows.nth(0)).toHaveClass(
+    /xref-ref-preview-line-partial/,
+  )
+  await expect(
+    longBeforeRows.nth(0).locator('.xref-ref-preview-line-partial-marker'),
+  ).toContainText('line truncated')
+  const longBeforeRefRow = longBeforePanel.locator('.xref-ref-preview-start')
+  await expect(longBeforeRefRow).toHaveCount(1)
+  await expect(longBeforeRefRow).toHaveAttribute('data-line-number', '3')
+  await expect(longBeforeRefRow).toContainText(oracleLongBefore.lines[2])
+  await expect(longBeforeRefRow).toContainText('reference start')
+  await expect(
+    longBeforePanel.locator('.xref-ref-preview-truncated'),
+  ).toBeVisible()
+  await expect(
+    longBeforePanel.locator('.xref-ref-preview-omitted'),
+  ).toContainText('5')
+  await expect(longBeforePanel).not.toContainText(oracleLongBefore.lines[4])
+  await expect(
+    longBeforePanel.locator('.xref-ref-preview-meta'),
+  ).toContainText('displayed lines 1–4')
+  await assertEditorUntouched()
+
+  // An overlong reference line itself keeps its real line number and marker,
+  // displays a codepoint-safe partial prefix, and explicitly marks all
+  // omitted context lines.
+  await page.locator('.xref-ref-preview-open').nth(longRef.index).click()
+  const oracleLongRef = await directWindowOracle(
+    serverA!,
+    genA,
+    commitA,
+    repo,
+    'src/long_ref.c',
+    1,
+  )
+  expect(oracleLongRef.lines).toHaveLength(4)
+  expect(oracleLongRef.lines[1]).toContain('REF_A_END')
+  await expect.poll(() => previews.length).toBe(6)
+  assertSinglePreviewRequest(previews[5], genA, 'src/long_ref.c', 0, 4)
+  const longRefPanel = page.locator('.xref-ref-preview-panel')
+  const displayedLongRef = await longRefPanel
+    .locator('.xref-ref-preview-line-text')
+    .evaluateAll((els) => els.map((el) => el.textContent ?? ''))
+  expect(displayedLongRef).toHaveLength(1)
+  expect(oracleLongRef.lines[1].startsWith(displayedLongRef[0])).toBe(true)
+  expect(displayedLongRef[0].length).toBeLessThan(oracleLongRef.lines[1].length)
+  expect(displayedLongRef[0]).not.toContain('\uFFFD')
+  expect(Buffer.byteLength(displayedLongRef[0], 'utf8')).toBeLessThanOrEqual(
+    8 * 1024,
+  )
+  const longRefRow = longRefPanel.locator('.xref-ref-preview-line')
+  await expect(longRefRow).toHaveCount(1)
+  await expect(longRefRow).toHaveAttribute('data-line-number', '2')
+  await expect(longRefRow).toHaveClass(/xref-ref-preview-start/)
+  await expect(longRefRow).toHaveClass(/xref-ref-preview-line-partial/)
+  await expect(
+    longRefRow.locator('.xref-ref-preview-line-partial-marker'),
+  ).toContainText('line truncated')
+  await expect(
+    longRefPanel.locator('.xref-ref-preview-truncated'),
+  ).toBeVisible()
+  await expect(longRefPanel.locator('.xref-ref-preview-omitted')).toContainText(
+    '1, 3, 4',
+  )
+  await expect(longRefPanel).not.toContainText(oracleLongRef.lines[0])
+  await expect(longRefPanel).not.toContainText(oracleLongRef.lines[2])
+  await expect(longRefPanel).not.toContainText(oracleLongRef.lines[3])
+  await expect(
+    longRefPanel.locator('.xref-ref-preview-meta'),
+  ).toContainText('displayed lines 2')
   await assertEditorUntouched()
 
   // Explicit Load more keeps all original rows/order and invalidates the open
   // preview; a page-2 row previews from the same fixed pin afterwards.
   await page.locator('.xref-refs-more').click()
-  await expect(page.locator('.xref-ref-row')).toHaveCount(209)
+  await expect(page.locator('.xref-ref-row')).toHaveCount(211)
   await expect(page.locator('.xref-refs-more')).toHaveCount(0)
   await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
   const renderedLocations = await page
@@ -737,8 +875,8 @@ test('real-server fixed-pin reference preview matches HTTP oracle and Git blob a
   )
   await assertEditorUntouched()
 
-  await assertPreviewButton(page, manyLast, 208)
-  await page.locator('.xref-ref-preview-open').nth(208).click()
+  await assertPreviewButton(page, manyLast, manyLastIndex)
+  await page.locator('.xref-ref-preview-open').nth(manyLastIndex).click()
   const oracleMany = await directWindowOracle(
     serverA!,
     genA,
@@ -747,9 +885,9 @@ test('real-server fixed-pin reference preview matches HTTP oracle and Git blob a
     manyLast.path,
     manyLast.start_line,
   )
-  await expect.poll(() => previews.length).toBe(5)
+  await expect.poll(() => previews.length).toBe(7)
   assertSinglePreviewRequest(
-    previews[4],
+    previews[6],
     genA,
     manyLast.path,
     Math.max(0, manyLast.start_line - 2),
@@ -1238,7 +1376,7 @@ test('real-server reference preview pending ownership drops across rows, same-ro
   await gateMore.started
   await expect(page.locator('.xref-ref-preview-loading')).toBeVisible()
   await page.locator('.xref-refs-more').click()
-  await expect(page.locator('.xref-ref-row')).toHaveCount(209)
+  await expect(page.locator('.xref-ref-row')).toHaveCount(211)
   await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
   gateMore.release()
   await page.waitForTimeout(200)

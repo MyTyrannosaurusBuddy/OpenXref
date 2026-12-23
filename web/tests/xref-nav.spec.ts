@@ -24247,6 +24247,12 @@ test('reference preview is explicit, exact pinned 5-line window, raw text, line 
   )
   await expect(page.locator('.xref-ref-preview-meta')).toContainText(SNAPSHOT)
   await expect(page.locator('.xref-ref-preview-meta')).toContainText(weirdPath)
+  await expect(page.locator('.xref-ref-preview-meta')).toContainText(
+    'displayed lines 2–6',
+  )
+  await expect(page.locator('.xref-ref-preview-truncated')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-preview-omitted')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-preview-line-partial')).toHaveCount(0)
   for (let i = 0; i < previewLines.length; i += 1) {
     const line = page.locator('.xref-ref-preview-line').nth(i)
     await expect(line.locator('.xref-ref-preview-line-no')).toHaveText(
@@ -24396,8 +24402,9 @@ test('reference preview handles first-line window, CRLF whitespace and safe 8KiB
     .textContent()
   expect(crlfText).toBe('  line2\r')
 
-  // 8 KiB UTF-8 display cap truncates on codepoint boundaries, marks partial
-  // display and never claims the whole line/text.
+  // 8 KiB UTF-8 display cap reserves the reference start line first even when
+  // the reference line itself is overlong; context is explicitly omitted and
+  // the rendered source text truncates safely on codepoint boundaries.
   await page.locator('.xref-ref-preview-open').nth(2).click()
   await expect.poll(() => calls.length).toBe(3)
   expect(calls[2].searchParams.get('path')).toBe('src/long.c')
@@ -24410,24 +24417,189 @@ test('reference preview handles first-line window, CRLF whitespace and safe 8KiB
   await expect(page.locator('.xref-ref-preview-truncated')).toContainText(
     'not full text',
   )
+  await expect(page.locator('.xref-ref-preview-omitted')).toBeVisible()
+  await expect(page.locator('.xref-ref-preview-omitted')).toContainText(
+    '2, 3, 5, 6',
+  )
+  const longLine = `  ${'😀'.repeat(2200)}`
   const allText = await page
     .locator('.xref-ref-preview-line-text')
     .allTextContents()
+  expect(allText).toHaveLength(1)
+  expect(longLine.startsWith(allText[0])).toBe(true)
+  expect(allText[0].length).toBeLessThan(longLine.length)
   const joined = allText.join('\n')
   expect(new TextEncoder().encode(joined).length).toBeLessThanOrEqual(
     8 * 1024,
   )
   expect(joined).not.toContain('\uFFFD')
-  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(3)
-  await expect(
-    page.locator('.xref-ref-preview-line').nth(2),
-  ).toHaveClass(/xref-ref-preview-start/)
-  const lineNumbers = await page
-    .locator('.xref-ref-preview-line-no')
-    .allTextContents()
-  expect(lineNumbers).toEqual(['2', '3', '4'])
+  await expect(page.locator('.xref-ref-preview-line')).toHaveCount(1)
+  const longRow = page.locator('.xref-ref-preview-line').nth(0)
+  await expect(longRow).toHaveClass(/xref-ref-preview-start/)
+  await expect(longRow).toHaveClass(/xref-ref-preview-line-partial/)
+  await expect(longRow).toHaveAttribute('data-line-number', '4')
+  await expect(longRow.locator('.xref-ref-preview-line-no')).toHaveText('4')
+  await expect(longRow.locator('.xref-ref-preview-line-partial-marker')).toContainText(
+    'line truncated',
+  )
+  await expect(page.locator('.xref-ref-preview-meta')).toContainText(
+    'displayed lines 4',
+  )
+  await expect(page.locator('.xref-ref-preview-panel')).not.toContainText(
+    'short line 1',
+  )
   await expect(page.locator('.xref-ref-preview-panel')).not.toContainText(
     'line after cutoff 4',
+  )
+})
+
+test('reference preview reserves the reference line before long context lines before or after it', async ({
+  page,
+}) => {
+  const calls: URL[] = []
+  const hugeBefore = '😀'.repeat(2200)
+  const hugeAfter = 'B'.repeat(9000)
+  const refs = {
+    snapshot_id: SNAPSHOT,
+    references: [
+      refPreviewRow({
+        path: 'src/before.c',
+        start_line: 2,
+        start_character: 0,
+        end_line: 2,
+        end_character: 4,
+      }),
+      refPreviewRow({
+        path: 'src/after.c',
+        start_line: 0,
+        start_character: 0,
+        end_line: 0,
+        end_character: 3,
+      }),
+    ],
+    next_offset: null,
+    complete: true,
+  }
+  await installMocks(page, {
+    refs,
+    fileWindow: (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      const start = Number(url.searchParams.get('start_line'))
+      const end = Number(url.searchParams.get('end_line'))
+      if (path === 'src/before.c' && start === 0 && end === 5) {
+        calls.push(url)
+        return {
+          json: refPreviewResponse(SNAPSHOT, path, 0, [
+            hugeBefore,
+            'line 2 before',
+            'line 3 reference',
+            'line 4 after',
+            'line 5 omitted',
+          ]),
+        }
+      }
+      if (path === 'src/after.c' && start === 0 && end === 3) {
+        calls.push(url)
+        return {
+          json: refPreviewResponse(SNAPSHOT, path, 0, [
+            'line 1 reference',
+            hugeAfter,
+            'line 3 omitted',
+          ]),
+        }
+      }
+      return null
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+
+  // A >8 KiB line before the reference must not consume the reference row's
+  // display budget: the reference marker/real line number remain present,
+  // nearest context is kept where it fits, the huge line is explicitly
+  // partial, and omitted context is marked.
+  await page.locator('.xref-ref-preview-open').nth(0).click()
+  await expect.poll(() => calls.length).toBe(1)
+  expect(calls[0].searchParams.get('path')).toBe('src/before.c')
+  expect(calls[0].searchParams.get('start_line')).toBe('0')
+  expect(calls[0].searchParams.get('end_line')).toBe('5')
+  const beforePanel = page.locator('.xref-ref-preview-panel')
+  await expect(beforePanel.locator('.xref-ref-preview-line')).toHaveCount(4)
+  const beforeNumbers = await beforePanel
+    .locator('.xref-ref-preview-line-no')
+    .allTextContents()
+  expect(beforeNumbers).toEqual(['1', '2', '3', '4'])
+  const beforeTexts = await beforePanel
+    .locator('.xref-ref-preview-line-text')
+    .allTextContents()
+  expect(beforeTexts).toHaveLength(4)
+  expect(hugeBefore.startsWith(beforeTexts[0])).toBe(true)
+  expect(beforeTexts[0].length).toBeLessThan(hugeBefore.length)
+  expect(beforeTexts[0]).not.toContain('\uFFFD')
+  expect(beforeTexts[1]).toBe('line 2 before')
+  expect(beforeTexts[2]).toBe('line 3 reference')
+  expect(beforeTexts[3]).toBe('line 4 after')
+  expect(new TextEncoder().encode(beforeTexts.join('\n')).length).toBeLessThanOrEqual(
+    8 * 1024,
+  )
+  const beforeRows = beforePanel.locator('.xref-ref-preview-line')
+  await expect(beforeRows.nth(0)).toHaveClass(/xref-ref-preview-line-partial/)
+  await expect(
+    beforeRows.nth(0).locator('.xref-ref-preview-line-partial-marker'),
+  ).toContainText('line truncated')
+  const beforeRefRow = beforePanel.locator('.xref-ref-preview-start')
+  await expect(beforeRefRow).toHaveCount(1)
+  await expect(beforeRefRow).toHaveAttribute('data-line-number', '3')
+  await expect(beforeRefRow).toContainText('line 3 reference')
+  await expect(beforeRefRow).toContainText('reference start')
+  await expect(beforePanel.locator('.xref-ref-preview-truncated')).toContainText(
+    '8192',
+  )
+  await expect(beforePanel.locator('.xref-ref-preview-omitted')).toContainText(
+    '5',
+  )
+  await expect(beforePanel).not.toContainText('line 5 omitted')
+  await expect(beforePanel.locator('.xref-ref-preview-meta')).toContainText(
+    'displayed lines 1–4',
+  )
+
+  // A >8 KiB line after the reference keeps the reference row and shows the
+  // following line only as an explicit partial display; later lines are
+  // explicitly omitted.
+  await page.locator('.xref-ref-preview-open').nth(1).click()
+  await expect.poll(() => calls.length).toBe(2)
+  expect(calls[1].searchParams.get('path')).toBe('src/after.c')
+  expect(calls[1].searchParams.get('start_line')).toBe('0')
+  expect(calls[1].searchParams.get('end_line')).toBe('3')
+  const afterPanel = page.locator('.xref-ref-preview-panel')
+  await expect(afterPanel.locator('.xref-ref-preview-line')).toHaveCount(2)
+  const afterNumbers = await afterPanel
+    .locator('.xref-ref-preview-line-no')
+    .allTextContents()
+  expect(afterNumbers).toEqual(['1', '2'])
+  const afterTexts = await afterPanel
+    .locator('.xref-ref-preview-line-text')
+    .allTextContents()
+  expect(afterTexts[0]).toBe('line 1 reference')
+  expect(hugeAfter.startsWith(afterTexts[1])).toBe(true)
+  expect(afterTexts[1].length).toBeLessThan(hugeAfter.length)
+  expect(new TextEncoder().encode(afterTexts.join('\n')).length).toBeLessThanOrEqual(
+    8 * 1024,
+  )
+  const afterRows = afterPanel.locator('.xref-ref-preview-line')
+  await expect(afterRows.nth(0)).toHaveClass(/xref-ref-preview-start/)
+  await expect(afterRows.nth(1)).toHaveClass(/xref-ref-preview-line-partial/)
+  await expect(
+    afterRows.nth(1).locator('.xref-ref-preview-line-partial-marker'),
+  ).toContainText('line truncated')
+  await expect(afterPanel.locator('.xref-ref-preview-truncated')).toBeVisible()
+  await expect(afterPanel.locator('.xref-ref-preview-omitted')).toContainText(
+    '3',
+  )
+  await expect(afterPanel).not.toContainText('line 3 omitted')
+  await expect(afterPanel.locator('.xref-ref-preview-meta')).toContainText(
+    'displayed lines 1–2',
   )
 })
 
