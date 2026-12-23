@@ -81,18 +81,28 @@ RAYON_NUM_THREADS=32 XREF_TIMING=1 <XREF_BIN> index <REPO_SOURCE> -o <INDEX_DIR>
 - **结论边界**：以上证明的是“三个独立单仓快照内，路径/符号内容与各自 repo/
   revision 身份绑定正确”；**不能**证明单一快照内多个 repo 的同名路径/符号归属。
 
-**#33 最小契约缺口（记录，不在本票修改）**：
+**#33 可执行的最小契约（记录，不在本票修改；作为后续 #33 子票的直接输入）**：
 
-- 真实 `<AOSP_TREE>/.repo/manifest.xml` 为 `<include name="default.xml"/>`
-  stub；实际文件在 `.repo/manifests/default.xml`，`.repo/default.xml` 不存在。
-  当前 #33 manifest 解析以包括文件父目录为 include 基准，整树顶层索引在
-  manifest 加载阶段失败，无法产出按 mount 的 `workspace_repositories`。
-- 单仓根没有 `.repo` 映射，`/api/v1/workspace` 按契约返回 `repositories=[]`，
-  仅根 `source_revision`；当前没有“从 manifest 选定项目子集作为单个多仓快照”
-  的能力。
-- 未在本票修改 `repo.rs`/schema/parser 或伪造 `.repo` manifest；未把多仓拼成
-  单仓。后续若需全树/多仓统一快照，建议 #33 子票补齐：repo stub/include 基准
-  （`.repo/manifests`）解析与 manifest 项目子集选择。
+1. **repo 根 manifest 的 `<include name=...>` 解析基准**：repo 约定下
+   `.repo/manifest.xml` 中的 include 相对 manifest 目录解析；真实
+   `<AOSP_TREE>/.repo/manifest.xml` 为 `<include name="default.xml"/>` stub，
+   实际文件存在 `.repo/manifests/default.xml`，`.repo/default.xml` 不存在；当前
+   `parse_manifest` 以包括文件父目录（`.repo/`）为基准，整树顶层索引在 manifest
+   加载阶段失败，无法产出按 mount 的 `workspace_repositories`。
+   **最小验收输入**：以顶层 `<AOSP_TREE>` 为 root 的索引能解析默认 manifest
+   include 链并产出按 mount 排序/区分同名项目的 `workspace_repositories`
+   （缺文件/缺 Git/无法验证的 mount 仍显式 unknown，不读 live Git）；本轮不要求
+   全树索引必须完成，但不能在 manifest 加载阶段整体失败。
+2. **按 manifest 选取项目子集作为单个多仓 workspace 快照的能力**：当前单仓根
+   没有 `.repo` 映射，`/api/v1/workspace` 按契约返回 `repositories=[]` 仅根
+   `source_revision`，没有“从 manifest 项目列表选定子集”的入口。
+   **最小验收输入**：提供参数/配置选择 manifest 中若干项目（真实子集清单留授权
+   环境，占位符/参数接收）并从同一快照产出按 mount 的 `workspace_repositories`；
+   同一快照内 2+ 个 repo 各自 clean revision 可验证、同名相对路径/符号绑定到
+   各自 repo/revision（含移动/新增/删除、同名 project 跨 mount 区分），缺/错
+   pin 不回落 CURRENT；单仓根 `repositories=[]` 语义保持不变。
+3. 未在本票修改 `repo.rs`/schema/parser 或伪造 `.repo` manifest；未把多仓拼成
+   单仓冒充。
 
 ## 5. `<DEPLOY_URL>` 部署验收
 
@@ -208,8 +218,12 @@ python3 tools/bench-frozen-api.py \
 **未完成/明确限制**：
 
 - 未索引/部署 `<AOSP_TREE>` 全树，也未完成全量多仓统一快照；
-- 单快照多仓同名路径/符号归属因 §4 的 #33 最小契约缺口未证明，且本票按要求未改
-  manifest/schema/解析器/产品功能，不拼接多仓冒充；
+- 单快照多仓同名路径/符号归属因 §4 的 #33 可执行最小契约未满足而未证明，且本票
+  按要求未改 manifest/schema/解析器/产品功能，不拼接多仓冒充；
+- **部署主机 TLS 环境限制**：部署主机 CA 信任库缺内网 TLS 颁发链，HTTPS 200 与
+  内容核验使用 `curl -k`/未校验 SSL context 完成（另有直连 Tomcat loopback HTTP
+  200 复核相同身份/内容）；完整 HTTPS 证书链校验未在部署主机完成，不能视为完整
+  HTTPS/TLS 链校验已通过；
 - 未编译 AOSP、未导入真实 Soong SCIP、未做 OpenGrok 对照、不承诺 SLO（票面外）；
 - 真实部署域名/主机/路径/精确私有 revision/查询配置/原始证据只保留在用户授权的
   非公开环境，公仓与 CI 不包含这些坐标或源码内容。
