@@ -22954,3 +22954,424 @@ test('recursive descendant pending responses are dropped on Back/Forward and act
     'src/stale-forward',
   ])
 })
+
+test('recursive descendant and directory history swap pending first pages in both directions without stuck sessions or late revival', async ({
+  page,
+}) => {
+  const historyGate = makeTreeDescendantGate()
+  const descendantGate = makeTreeDescendantGate()
+  let historyFirstPageRequests = 0
+  let historyFirstPageResponses = 0
+  let descendantRequests = 0
+  const historyRequests: URL[] = []
+  const descendantRequestsLog: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const p = url.pathname.replace(/^\/openxref/, '')
+    if (p === '/api/v1/directory/history/pages') historyRequests.push(url)
+    if (p === '/api/v1/tree/descendants') descendantRequestsLog.push(url)
+  })
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    treeDescendantCapability: true,
+    directoryHistoryPagesGate: async (url) => {
+      if (!url.searchParams.has('page_token')) {
+        historyFirstPageRequests += 1
+        if (historyFirstPageRequests === 1) {
+          historyGate.markStarted()
+          await historyGate.promise
+        }
+      }
+    },
+    directoryHistoryPages: (url) => {
+      const path = url.searchParams.get('path') ?? 'src'
+      if (!url.searchParams.has('page_token')) {
+        historyFirstPageResponses += 1
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            path,
+            [
+              directoryHistoryEntry(
+                historyFirstPageResponses === 1
+                  ? 'stale-first-page'
+                  : `fresh-first-page-${historyFirstPageResponses}`,
+                historyFirstPageResponses === 1
+                  ? 'STALE PENDING FIRST PAGE'
+                  : `FRESH FIRST PAGE ${historyFirstPageResponses}`,
+              ),
+            ],
+            { complete: true, range_exhausted: true, next_page_token: null },
+          ),
+        }
+      }
+      return {
+        json: directoryHistoryPageResponse(SNAPSHOT, path, [], {
+          complete: true,
+          range_exhausted: true,
+          next_page_token: null,
+        }),
+      }
+    },
+    treeDescendantGate: async () => {
+      descendantRequests += 1
+      if (descendantRequests === 2) {
+        descendantGate.markStarted()
+        await descendantGate.promise
+      }
+    },
+    treeDescendant: (url) => {
+      const directory = url.searchParams.get('directory') ?? ''
+      return {
+        json: treeDescendantResponse(
+          SNAPSHOT,
+          directory,
+          [`${directory || 'root'}/descendant-${descendantRequests}`],
+          false,
+          20,
+        ),
+      }
+    },
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+
+  // Pending directory-history first page -> descendant replaces it; the old
+  // response is dropped and a fresh explicit history click requests a new page.
+  await page.locator('.directory-history-open').click()
+  await historyGate.started
+  await expect(page.locator('.directory-history-loading')).toBeVisible()
+  expect(historyFirstPageRequests).toBe(1)
+  await page.locator('.tree-descendant-open').click()
+  await expect(page.locator('.tree-descendant-entry')).toHaveText([
+    'src/descendant-1',
+  ])
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  historyGate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.tree-descendant-panel')).toBeVisible()
+  await expect(page.locator('.tree-descendant-entry')).toHaveText([
+    'src/descendant-1',
+  ])
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('STALE PENDING FIRST PAGE')
+  expect(historyFirstPageRequests).toBe(1)
+
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-panel')).toBeVisible()
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'FRESH FIRST PAGE 2',
+  )
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  expect(historyFirstPageRequests).toBe(2)
+  await page.locator('.directory-history-close').click()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+
+  // Pending descendant -> history replaces it; the stale descendant response
+  // is dropped and a later explicit descendant click still works.
+  await page.locator('.tree-descendant-open').click()
+  await descendantGate.started
+  await expect(page.locator('.tree-descendant-loading')).toBeVisible()
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-panel')).toBeVisible()
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'FRESH FIRST PAGE 3',
+  )
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  descendantGate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.directory-history-panel')).toBeVisible()
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'FRESH FIRST PAGE 3',
+  )
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(0)
+  expect(historyFirstPageRequests).toBe(3)
+
+  await page.locator('.tree-descendant-open').click()
+  await expect(page.locator('.tree-descendant-panel')).toBeVisible()
+  await expect(page.locator('.tree-descendant-entry')).toHaveText([
+    'src/descendant-3',
+  ])
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  expect(historyFirstPageRequests).toBe(3)
+  expect(descendantRequests).toBe(3)
+  expect(historyRequests).toHaveLength(3)
+  expect(
+    historyRequests.every(
+      (request) =>
+        [...request.searchParams.keys()].sort().join(',') === 'path,snapshot_id' &&
+        request.searchParams.get('path') === 'src' &&
+        request.searchParams.get('snapshot_id') === SNAPSHOT,
+    ),
+  ).toBe(true)
+  expect(descendantRequestsLog).toHaveLength(3)
+  expect(
+    descendantRequestsLog.every(
+      (request) =>
+        [...request.searchParams.keys()].sort().join(',') === 'directory,snapshot_id' &&
+        request.searchParams.get('directory') === 'src' &&
+        request.searchParams.get('snapshot_id') === SNAPSHOT,
+    ),
+  ).toBe(true)
+})
+
+test('recursive descendant swap with pending directory history load more does not leave inFlight stuck', async ({
+  page,
+}) => {
+  const loadMoreGate = makeTreeDescendantGate()
+  let firstPageRequests = 0
+  let firstPageResponses = 0
+  const historyPageRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/directory/history/pages') {
+      historyPageRequests.push(url)
+    }
+  })
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    treeDescendantCapability: true,
+    directoryHistoryPagesGate: async (url) => {
+      if (url.searchParams.get('page_token') === 'tok-slow') {
+        loadMoreGate.markStarted()
+        await loadMoreGate.promise
+      }
+    },
+    directoryHistoryPages: (url) => {
+      const path = url.searchParams.get('path') ?? 'src'
+      const token = url.searchParams.get('page_token')
+      if (token === 'tok-slow') {
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            path,
+            [directoryHistoryEntry('stale-more', 'STALE LOAD MORE')],
+            { complete: true, range_exhausted: true, next_page_token: null },
+          ),
+        }
+      }
+      if (token !== null) {
+        return {
+          status: 400,
+          json: { error: 'unexpected page token', code: 'invalid_page_token' },
+        }
+      }
+      firstPageRequests += 1
+      firstPageResponses += 1
+      if (firstPageResponses === 1) {
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            path,
+            [directoryHistoryEntry('first-page', 'FIRST PAGE ONE')],
+            {
+              has_next: true,
+              complete: false,
+              range_exhausted: false,
+              next_page_token: 'tok-slow',
+              commits_scanned: 1,
+              output_bytes: 100,
+            },
+          ),
+        }
+      }
+      return {
+        json: directoryHistoryPageResponse(
+          SNAPSHOT,
+          path,
+          [directoryHistoryEntry('fresh-page', 'FRESH PAGE AFTER SWAP')],
+          { complete: true, range_exhausted: true, next_page_token: null },
+        ),
+      }
+    },
+    treeDescendant: (url) => {
+      const directory = url.searchParams.get('directory') ?? ''
+      return {
+        json: treeDescendantResponse(
+          SNAPSHOT,
+          directory,
+          ['src/descendant-load-more-swap'],
+          false,
+          20,
+        ),
+      }
+    },
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'FIRST PAGE ONE',
+  )
+  await page.locator('.directory-history-more').click()
+  await loadMoreGate.started
+  await expect(page.locator('.directory-history-more')).toHaveAttribute(
+    'aria-busy',
+    'true',
+  )
+  expect(historyPageRequests).toHaveLength(2)
+
+  await page.locator('.tree-descendant-open').click()
+  await expect(page.locator('.tree-descendant-panel')).toBeVisible()
+  await expect(page.locator('.tree-descendant-entry')).toHaveText([
+    'src/descendant-load-more-swap',
+  ])
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  loadMoreGate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.tree-descendant-panel')).toBeVisible()
+  await expect(page.locator('.tree-descendant-entry')).toHaveText([
+    'src/descendant-load-more-swap',
+  ])
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('STALE LOAD MORE')
+
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-panel')).toBeVisible()
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'FRESH PAGE AFTER SWAP',
+  )
+  await expect(page.locator('.directory-history-more')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  expect(firstPageRequests).toBe(2)
+  expect(historyPageRequests).toHaveLength(3)
+  expect(historyPageRequests.map((url) => url.searchParams.get('page_token'))).toEqual([
+    null,
+    'tok-slow',
+    null,
+  ])
+})
+
+test('recursive descendant swap with pending directory history restart does not leave restarting stuck', async ({
+  page,
+}) => {
+  const restartGate = makeTreeDescendantGate()
+  let firstPageGates = 0
+  let firstPageResponses = 0
+  const historyPageRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.replace(/^\/openxref/, '') === '/api/v1/directory/history/pages') {
+      historyPageRequests.push(url)
+    }
+  })
+  await installMocks(page, {
+    directoryHistoryPagesCapability: true,
+    treeDescendantCapability: true,
+    directoryHistoryPagesGate: async (url) => {
+      if (!url.searchParams.has('page_token')) {
+        firstPageGates += 1
+        if (firstPageGates === 2) {
+          restartGate.markStarted()
+          await restartGate.promise
+        }
+      }
+    },
+    directoryHistoryPages: (url) => {
+      const path = url.searchParams.get('path') ?? 'src'
+      const token = url.searchParams.get('page_token')
+      if (token === 'tok-fail') {
+        return {
+          status: 500,
+          json: { error: 'page load failed', code: 'internal' },
+        }
+      }
+      if (token !== null) {
+        return {
+          status: 400,
+          json: { error: 'unexpected page token', code: 'invalid_page_token' },
+        }
+      }
+      firstPageResponses += 1
+      if (firstPageResponses === 1) {
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            path,
+            [directoryHistoryEntry('restart-base', 'RESTART BASELINE')],
+            {
+              has_next: true,
+              complete: false,
+              range_exhausted: false,
+              next_page_token: 'tok-fail',
+              commits_scanned: 1,
+              output_bytes: 100,
+            },
+          ),
+        }
+      }
+      if (firstPageResponses === 2) {
+        return {
+          json: directoryHistoryPageResponse(
+            SNAPSHOT,
+            path,
+            [directoryHistoryEntry('stale-restart', 'STALE RESTART ROWS')],
+            { complete: true, range_exhausted: true, next_page_token: null },
+          ),
+        }
+      }
+      return {
+        json: directoryHistoryPageResponse(
+          SNAPSHOT,
+          path,
+          [directoryHistoryEntry('fresh-restart', 'FRESH AFTER RESTART SWAP')],
+          { complete: true, range_exhausted: true, next_page_token: null },
+        ),
+      }
+    },
+    treeDescendant: (url) => {
+      const directory = url.searchParams.get('directory') ?? ''
+      return {
+        json: treeDescendantResponse(
+          SNAPSHOT,
+          directory,
+          ['src/descendant-restart-swap'],
+          false,
+          20,
+        ),
+      }
+    },
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'RESTART BASELINE',
+  )
+  await page.locator('.directory-history-more').click()
+  await expect(page.locator('.directory-history-page-error')).toBeVisible()
+  await expect(page.locator('.directory-history-reload')).toBeVisible()
+
+  await page.locator('.directory-history-reload').click()
+  await restartGate.started
+  await expect(page.locator('.directory-history-reloading')).toBeVisible()
+  await page.locator('.tree-descendant-open').click()
+  await expect(page.locator('.tree-descendant-panel')).toBeVisible()
+  await expect(page.locator('.tree-descendant-entry')).toHaveText([
+    'src/descendant-restart-swap',
+  ])
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  restartGate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.tree-descendant-panel')).toBeVisible()
+  await expect(page.locator('.directory-history-panel')).toHaveCount(0)
+  await expect(page.locator('.directory-history-entry')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('STALE RESTART ROWS')
+
+  await page.locator('.directory-history-open').click()
+  await expect(page.locator('.directory-history-panel')).toBeVisible()
+  await expect(page.locator('.directory-history-entry')).toContainText(
+    'FRESH AFTER RESTART SWAP',
+  )
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  expect(firstPageGates).toBe(3)
+  expect(historyPageRequests.map((url) => url.searchParams.get('page_token'))).toEqual([
+    null,
+    'tok-fail',
+    null,
+    null,
+  ])
+})

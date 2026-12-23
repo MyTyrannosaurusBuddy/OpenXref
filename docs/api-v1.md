@@ -3976,17 +3976,27 @@ HTTP 层另建目录索引、重新扫描、collect 子树或排序。不改旧 
   关闭或 pin 变化后迟到成功/错误一律丢弃，不复活旧面板、不产生死按钮；
   `clearXref()`/`applyUrlState()` 主动失效面板；面板开关不改变
   `viewEpoch`/`searchRequestSeq`/`detailEpoch` 既有语义。
+- **与 #101 目录历史面板的右侧面板互斥**：打开 descendant 面板会同时使
+  `directoryHistoryPanel`/`activeDirectoryHistoryPageSession` 及 token 失效
+  （并清理其 `inFlight`/`restarting`），打开目录历史会反向失效 descendant
+  token/panel；被丢弃的目录历史首屏、Load more 或 Reload/Restart 响应在早退时
+  显式清理 inFlight/restarting，面板替换后再次显式点击 Directory history 会
+  发起全新首屏请求且可用，不因旧响应永久卡住防重；已打开且仍连接的当前面板
+  加载中防重与 idle 复用（#101）语义保持不变，旧请求不复活。
 
 **Web 测试与复现**：
 
-- `web/tests/xref-nav.spec.ts` 新增 5 项 hermetic（当前全量 `npm run test:ui`
-  **254 passed**）：capability 关闭/缺失零请求、
+- `web/tests/xref-nav.spec.ts` 新增 8 项 hermetic（当前全量 `npm run test:ui`
+  **257 passed**）：capability 关闭/缺失零请求、
   根目录/浏览/焦点/切目录后仍无请求且明确 `.tree-descendant-unavailable`；
   capability 开启后的根/深层/空结果/精确 K 与 K+1、Unicode/空格/字面 `+%_`、
   请求参数恰为 `snapshot_id`+`directory`、不写 URL/历史、重复显式请求与点击
   打开固定 pin 目录；错 pin 响应（409 无回落）、HTTP 500、重试同 pin；
   pending 时切目录/Close 回焦/重新打开不复活；pending 时 Back/Forward 不复活
-  且动作仍可用。
+  且动作仍可用；与 #101 目录历史右侧面板双向互换（pending 首屏双向、pending
+  Load more、pending Reload/Restart 被 descendant 替换后旧响应不复活/清理
+  inFlight/restarting、再次显式 Directory history 有全新请求且可用，同时保留
+  已连接当前面板的加载中防重与 idle 复用）。
 - `web/tests/tree-descendant-real.e2e.ts` 3 项真实 Git A/B + 实际 TCP
   `xref serve --tree-descendants`（及默认关闭 server）+ Chromium：独立
   `git ls-tree -r --name-only -z <commit>` 祖先目录 oracle 逐项对拍根/深层/

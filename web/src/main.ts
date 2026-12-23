@@ -5603,6 +5603,29 @@ function invalidateTreeDescendantPanel() {
   }
 }
 
+/** A discarded directory-history page response must release its in-flight
+ * flags even when the panel was already detached/replaced. Keeping a local
+ * session state clean prevents unrelated right-panel swaps from leaving a
+ * permanent inFlight/restarting guard. */
+function clearStaleDirectoryHistoryPageSession(
+  session: DirectoryHistoryPageSession,
+) {
+  session.inFlight = false
+  session.restarting = false
+}
+
+/** A right-panel replacement supersedes an open/pending directory-history
+ * panel without touching viewEpoch/detailEpoch or search state. */
+function dismissDirectoryHistoryPanel() {
+  if (!directoryHistoryPanel && !activeDirectoryHistoryPageSession) return
+  directoryHistoryToken += 1
+  directoryHistoryPanel = null
+  directoryHistoryPageToken += 1
+  const active = activeDirectoryHistoryPageSession
+  activeDirectoryHistoryPageSession = null
+  if (active) clearStaleDirectoryHistoryPageSession(active)
+}
+
 function clearXref() {
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
@@ -6036,6 +6059,10 @@ async function openTreeDescendants(
   ) {
     return
   }
+  // Replacing the right panel supersedes any open/pending directory-history
+  // panel and its page session so a discarded history response can never
+  // revive rows or leave inFlight/restarting stuck.
+  dismissDirectoryHistoryPanel()
   const snapshot = snapshotId
   const epoch = viewEpoch
   const detail = detailEpoch
@@ -6365,8 +6392,17 @@ async function openDirectoryHistory(
   const snapshot = snapshotId
   if (!directoryPath || !snapshot || directoryHistoryCapability !== true) return
   if (currentPath !== null) return
+  // Opening directory history supersedes any open/pending descendant panel,
+  // dropping its token/panel state and stale late responses.
+  invalidateTreeDescendantPanel()
   const epoch = viewEpoch
   const detail = detailEpoch
+  const activeLoadingSession = activeDirectoryHistoryPageSession
+  const activeLoading =
+    activeLoadingSession !== null &&
+    activeLoadingSession.panel.isConnected &&
+    activeLoadingSession.panelToken === directoryHistoryPanel?.token &&
+    (activeLoadingSession.inFlight || activeLoadingSession.restarting)
   if (
     directoryHistoryPanel &&
     directoryHistoryPanel.path === directoryPath &&
@@ -6377,8 +6413,7 @@ async function openDirectoryHistory(
     (xrefEl.querySelector(
       '.directory-history-panel .directory-history-loading',
     ) ||
-      activeDirectoryHistoryPageSession?.inFlight ||
-      activeDirectoryHistoryPageSession?.restarting)
+      activeLoading)
   ) {
     return
   }
@@ -6425,7 +6460,9 @@ async function openDirectoryHistory(
     directoryHistoryToken += 1
     directoryHistoryPanel = null
     directoryHistoryPageToken += 1
+    const active = activeDirectoryHistoryPageSession
     activeDirectoryHistoryPageSession = null
+    if (active) clearStaleDirectoryHistoryPageSession(active)
     xrefEl.replaceChildren(
       el('div', 'xref-empty', 'Cross references appear here.'),
     )
@@ -6929,6 +6966,7 @@ async function restartPagedDirectoryHistory(
       !isDirectoryHistoryPageSessionCurrent(session) ||
       session.identity !== identity
     ) {
+      clearStaleDirectoryHistoryPageSession(session)
       return
     }
     validateDirectoryHistoryPageResponse(res, session.path, session.snapshot)
@@ -6962,6 +7000,7 @@ async function restartPagedDirectoryHistory(
       !isDirectoryHistoryPageSessionCurrent(session) ||
       session.identity !== identity
     ) {
+      clearStaleDirectoryHistoryPageSession(session)
       return
     }
     renderPagedDirectoryHistoryError(session, e)
@@ -7001,6 +7040,7 @@ async function loadMoreDirectoryHistory(
       session.identity !== identity ||
       session.nextToken !== token
     ) {
+      clearStaleDirectoryHistoryPageSession(session)
       return
     }
     validateDirectoryHistoryPageResponse(res, session.path, session.snapshot)
@@ -7015,6 +7055,7 @@ async function loadMoreDirectoryHistory(
       !isDirectoryHistoryPageSessionCurrent(session) ||
       session.identity !== identity
     ) {
+      clearStaleDirectoryHistoryPageSession(session)
       return
     }
     renderPagedDirectoryHistoryError(session, e)
@@ -7060,7 +7101,10 @@ async function openPagedDirectoryHistory(
       `/api/v1/directory/history/pages?snapshot_id=${qs(snapshot)}&path=${qs(path)}`,
       { requireSnapshot: false, path },
     )
-    if (!isDirectoryHistoryPageSessionCurrent(session)) return
+    if (!isDirectoryHistoryPageSessionCurrent(session)) {
+      clearStaleDirectoryHistoryPageSession(session)
+      return
+    }
     validateDirectoryHistoryPageResponse(res, path, snapshot)
     loading.remove()
     session.inFlight = false
@@ -7071,7 +7115,10 @@ async function openPagedDirectoryHistory(
     appendPagedDirectoryHistoryEntries(session, res.entries)
     updatePagedDirectoryHistoryView(session, res)
   } catch (e) {
-    if (!isDirectoryHistoryPageSessionCurrent(session)) return
+    if (!isDirectoryHistoryPageSessionCurrent(session)) {
+      clearStaleDirectoryHistoryPageSession(session)
+      return
+    }
     loading.remove()
     session.inFlight = false
     activeDirectoryHistoryPageSession = null
