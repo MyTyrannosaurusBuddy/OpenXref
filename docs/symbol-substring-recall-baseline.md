@@ -74,9 +74,9 @@
 - 4 个固定 `no_hit_*` token（3 ASCII + 1 Unicode），由独立 oracle 验证为 0
   命中。
 - 10 个 `high_frequency`（`thread`/`read`/`err`/`_t`/`buf`/`_S`/`_T`/`SET`/
-  `MAX`/`_lock`）：oracle 命中 ≥1000；其中 `thread/read/err/_t/buf` 首命中在
+  `MAX`/`_lock`）：oracle 命中 ≥1000；其中 `thread/read/err/_t` 首命中在
   budget 内但前 4096 行命中稀疏，`_S/_T/SET/MAX` 在预算内出现 ≥K+1 个命中，
-  `buf` 首命中在第 7900 行（预算外）。
+  `buf` 首命中在第 7900 行（预算外；预算内命中数为 0）。
 - 5 个 `medium_frequency`（`key_len`/`syscall`/`dispatch`/`wql`/`PAGE`），
   4 个 `sparse` 等 lexicographic 锚点完整名称（`ACTLR_EL1_USAT_MASK` 第200行、
   `AIO_write` 第400行、`BSM_ERRNO_EPROCLIM` 第3991行、`BSM_F_SETLK_REMOTE`

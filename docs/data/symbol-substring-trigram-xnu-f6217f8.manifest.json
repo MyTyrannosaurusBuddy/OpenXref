@@ -1,0 +1,318 @@
+{
+  "schema_version": 1,
+  "kind": "openxref-symbol-substring-trigram-manifest",
+  "tool": "tools/bench-symbol-substring-trigram.py",
+  "boundary": "Offline Python prototype and measurement over one fixed public XNU snapshot (commit f6217f891ac0bb64f3d375211650a4c1ff8ca1ea, L1 heuristic index). It evaluates an independent UTF-8 3-byte trigram candidate index and bounded query prototype without changing production schema, index format, runtime, API, Web or default budget. Results are not an AOSP extrapolation, not a production performance/SLO claim, and not a full-index coverage promise.",
+  "limitations": [
+    "Single fixed public XNU snapshot and fixed 36 baseline + 16 holdout query sample; no AOSP/private corpus extrapolation.",
+    "Python offline prototype, not production Rust: build time, query latency and process peak RSS include Python/interpreter overhead and are observations only.",
+    "Sidecar format is prototype-only varint delta postings; it is not written into the production index schema or served by the product.",
+    "Queries shorter than 3 UTF-8 bytes are explicitly unsupported and are not counted as no-match.",
+    "Partial under the prototype postings/candidate budgets is a partial result, never a no-match/completeness claim.",
+    "No SLO/pass threshold uses timing; oracle is offline validation only, never wired into a service."
+  ],
+  "environment": {
+    "platform": "Linux-5.4.0-148-generic-x86_64-with-glibc2.29",
+    "system": "Linux",
+    "machine": "x86_64",
+    "kernel": "5.4.0-148-generic",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "cpu_count": 256,
+    "ram_total_kb": 528179952,
+    "load_average_start": [
+      12.04,
+      11.97,
+      12.12
+    ],
+    "disk_path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-final",
+    "disk_free_bytes": 2745699131392,
+    "disk_total_bytes": 22822030147584,
+    "python": "3.8.10",
+    "os_page_cache_dropped": false,
+    "timing_note": "Python prototype single-process wall/library-call observations; no cache drop, no SLO/pass threshold"
+  },
+  "corpus": {
+    "repository": "apple-oss-distributions/xnu",
+    "clone_url": "https://github.com/apple-oss-distributions/xnu.git",
+    "commit": "f6217f891ac0bb64f3d375211650a4c1ff8ca1ea",
+    "revision_subject": "xnu-12377.1.9",
+    "clean": true,
+    "tracked_files": 5698,
+    "total_bytes": 81118870,
+    "digest_algorithm": "sha256 over sorted git-ls-files paths: path_utf8 + NUL + sha256(file_bytes)_hex + LF",
+    "digest_sha256": "2cff3857b1315618e4b3860e0875e4fba8901a452a943ecd55182c30189b472a"
+  },
+  "query_sets": {
+    "baseline_111": {
+      "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-queries.json",
+      "sha256": "97900604147c24f26aa1c9ffb346602695626350cd4a90988499bff0d7a3c0a0",
+      "query_count": 36,
+      "selection_rule": {
+        "version": 1,
+        "frozen_before_108_results": true,
+        "oracle_only_source": true,
+        "summary": "Fixed 36 literal queries selected from the pinned XNU symbol table distribution and crafted no-hit tokens before running any #108 substring result; no query is removed, replaced or cherry-picked after seeing #108 outcomes.",
+        "sorted_row_order": "UTF-8 symbol name bytes ascending, then symbol_id ascending; 1-based ordinal over all symbols in the pinned generation.",
+        "tag_definitions": {
+          "no_hit": "Independent oracle has zero literal substring matches in the pinned symbol table.",
+          "high_frequency": "Independent oracle has at least 1000 matching symbol rows.",
+          "medium_frequency": "Independent oracle has 21..999 matching symbol rows.",
+          "sparse": "Independent oracle has 1..20 matching symbol rows.",
+          "middle_match": "At least one oracle match starts strictly after byte 0 and ends before the end of the name (strict interior match).",
+          "end_match": "At least one oracle match ends at the final byte of the name (suffix match, including whole-name matches only when a longer name also ends with it).",
+          "whole_name": "Query is the full name of the fixed sorted-row anchor symbol.",
+          "lex_early": "First oracle match ordinal is in the first lexicographic third (1..floor(N/3)).",
+          "lex_mid": "First oracle match ordinal is in the middle lexicographic third (floor(N/3)+1..floor(2N/3)).",
+          "lex_late": "First oracle match ordinal is in the last lexicographic third (floor(2N/3)+1..N).",
+          "within_budget": "First oracle match ordinal is <= 4096 (inside the #108 single-cursor scan budget).",
+          "outside_budget": "First oracle match ordinal is > 4096 (outside the #108 single-cursor scan budget).",
+          "budget_boundary": "First oracle match ordinal is exactly 4096 or 4097, straddling the fixed 4096-row scan budget.",
+          "k_saturated_within_budget": "At least K+1=21 oracle matches occur within the first 4096 sorted rows, so the accepted #108 K+1 lookahead should saturate as truncated before the scan budget.",
+          "budget_partial_full_k": "Exactly K=20 oracle matches occur within the first 4096 sorted rows and no 21st match occurs before the budget, so the expected state is budget_exhausted with 20 entries (not complete/truncated despite full-K count)."
+        },
+        "fixed_construction": [
+          "no_hit_*: four fixed tokens (three ASCII, one Unicode) verified absent by the independent oracle; retained as no-hit controls.",
+          "high_*: fixed identifier fragments _lock, err, read, thread, buf, _t; oracle frequencies are >1000; buf intentionally has its first match at row 7900 (outside 4096) while thread/read/err/_t first match at rows 361/361/379/361 (inside 4096).",
+          "lex_*/boundary: full symbol names at fixed sorted-row anchors 200 (0.05%), 400 (0.1%), 3991 (1%), 4096 and 4097 (budget boundary), 99755 (25% anchor coal_list), 199492 (50% anchor key_larval_lifetime), 219458 (55% anchor mach_syscall_name_table), 299264 (75% anchor recordCrash), 379068 (95% anchor uuidsz), 391038 (98% anchor vp_zerocopy), 399017 (99.99% anchor ~safe_allocation); key_len is the full name at anchor row 199510 and intentionally documents that a short substring can first match earlier (row 71094) than its anchor because of suffix/prefix overlap.",
+          "mid_*/end_*: literal fragments taken from fixed anchor names or fixed identifier endings: KOBJECT_RDESC (interior of IPC_KOBJECT_RDESC_MAX), RNO_EP (interior slice of BSM_ERRNO_EPROCLIM), JECT_R (interior slice of IPC_KOBJECT_RDESC_MAX), ordCra (interior slice of recordCrash), _lock (fixed common fragment with middle+suffix matches), EPROCLIM (suffix of BSM_ERRNO_EPROCLIM).",
+          "medium_*: fixed fragments syscall, dispatch, wql with oracle total matches 233, 181, 72 and mixed middle/suffix matches.",
+          "dense_early_*: fixed uppercase/common fragments SET, MAX, _S, _T whose oracle table has at least K+1=21 matches inside the first 4096 rows (verified from the oracle symbol table), to cover the saturated truncated state; partial_k_PAGE has exactly K=20 oracle matches inside the first 4096 rows and a 21st after the budget, to cover budget_exhausted with a full-K result.",
+          "All 36 queries are frozen as a single set; selection used only the independent symbol table oracle/distribution, never #108 returned entries or outcome."
+        ]
+      },
+      "tag_counts": {
+        "no_hit": 4,
+        "high_frequency": 10,
+        "lex_early": 25,
+        "middle_match": 14,
+        "end_match": 11,
+        "within_budget": 15,
+        "outside_budget": 17,
+        "sparse": 17,
+        "whole_name": 12,
+        "budget_boundary": 2,
+        "medium_frequency": 5,
+        "lex_mid": 2,
+        "lex_late": 5,
+        "k_saturated_within_budget": 4,
+        "budget_partial_full_k": 1
+      }
+    },
+    "holdout": {
+      "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-holdout-queries.json",
+      "sha256": "a2deba44752cd518ba4bdd143cb87423cebe57bd558b9ae078dac44750b644eb",
+      "query_count": 16,
+      "selection_rule": {
+        "version": 1,
+        "frozen_before_prototype_results": true,
+        "oracle_only_source": true,
+        "summary": "16 independent holdout queries frozen from the pinned XNU symbol table oracle facts and fixed boundary/literal cases before running the trigram prototype; baseline #111 36 queries and order are retained unchanged and no holdout case is removed or replaced after seeing results.",
+        "fixed_construction": [
+          "short_*: fixed 2-byte UTF-8/ASCII literals ('ab', 'é', '_x') that the prototype must classify unsupported (<3 UTF-8 bytes), distinct from no-match; 'ab' and '_x' deliberately have oracle matches and are still unsupported.",
+          "boundary_*: fixed 3-byte UTF-8 literal '中' (supported lower byte boundary, zero oracle matches) to contrast with 2-byte 'é'.",
+          "literal_*: fixed literals exposing ordinary characters: 'operator+' (+), 'void*' (* in parser-derived symbol text), 'a_b' (_, oracle matches), 'a%b' (% literal, no wildcard, zero oracle matches).",
+          "nfc/nfd: 'café' (precomposed UTF-8) and 'cafe\\u0301' (decomposed combining sequence), distinct byte strings; no Unicode normalization.",
+          "false_candidate/no_hit: fixed 'abcde' and 'holdout_absent_qzxv_trigram' literals verified absent by the oracle; exact recheck/negative-gram paths must never be treated as unsupported.",
+          "sparse/high: oracle-frequency-calibrated fixed names 'proc_lock' (10 matches), 'task_create' (6 matches, first match row 353115), 'error' (4089 matches), 'result' (1726 matches); no cherry-pick removal after prototype results."
+        ]
+      },
+      "tag_counts": {
+        "short_unsupported": 3,
+        "utf8_3byte_boundary": 1,
+        "literal_plus": 1,
+        "literal_star": 1,
+        "literal_underscore": 1,
+        "literal_percent": 1,
+        "no_hit": 3,
+        "nfc": 1,
+        "nfd": 1,
+        "false_candidate": 1,
+        "sparse": 2,
+        "late_first_match": 1,
+        "high_frequency": 2
+      }
+    },
+    "combined_order": {
+      "query_count": 52,
+      "ids": [
+        "no_hit_ascii_1",
+        "no_hit_ascii_2",
+        "no_hit_ascii_3",
+        "no_hit_unicode_1",
+        "high_thread",
+        "high_read",
+        "high_err",
+        "high_underscore_t",
+        "high_buf",
+        "lex_early_0005pct",
+        "lex_early_01pct",
+        "lex_early_1pct",
+        "lex_boundary_inside_4096",
+        "lex_boundary_outside_4097",
+        "lex_mid_25pct",
+        "anchor_key_len",
+        "lex_mid_50pct",
+        "lex_mid_55pct",
+        "lex_late_75pct",
+        "lex_late_95pct",
+        "lex_late_98pct",
+        "lex_late_9999pct",
+        "mid_KOBJECT_RDESC",
+        "mid_RNO_EP",
+        "mid_JECT_R",
+        "mid_ordCra",
+        "mid_lock",
+        "end_EPROCLIM",
+        "medium_syscall",
+        "medium_dispatch",
+        "medium_wql",
+        "dense_early_SET",
+        "dense_early_MAX",
+        "dense_early_underscore_S",
+        "dense_early_underscore_T",
+        "partial_k_PAGE",
+        "holdout_short_ab",
+        "holdout_short_e_acute",
+        "holdout_short_underscore_x",
+        "holdout_boundary_zhong",
+        "holdout_literal_plus_operator",
+        "holdout_literal_star_void",
+        "holdout_literal_underscore",
+        "holdout_literal_percent_no_hit",
+        "holdout_nfc",
+        "holdout_nfd",
+        "holdout_false_candidate_abcde",
+        "holdout_sparse_proc_lock",
+        "holdout_sparse_task_create",
+        "holdout_high_error",
+        "holdout_high_result",
+        "holdout_no_hit_absent_gram"
+      ],
+      "order_sha256": "239d17ad6a75996ddb2f27f203bcd3019c750887bcfe06f64bc465089d24fe3e"
+    }
+  },
+  "index": {
+    "artifact": {
+      "index_dir": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final2/index",
+      "generation": "gen-1797987372992",
+      "format": 22,
+      "extractor_version": 43,
+      "builder": {
+        "commit": "1900462043f5174bc66df99b4eeabf70ac87a557",
+        "dirty": "false",
+        "index_format": 22,
+        "version": "0.1.0"
+      },
+      "manifest_sha256": "90155df7006f586f6d5e50e0db57770d15c4cc06067cecb1a6519cb7bd2c33a0",
+      "sqlite_sha256": "8e9577543e12641544a352acbaf7328ba14eb331ca0ff7e9531b5bcd41cbef3a",
+      "sqlite_bytes": 909811712,
+      "sqlite_counts": {
+        "files": 5683,
+        "symbols": 399018,
+        "refs": 2215111
+      },
+      "actual_symbols": 399018
+    },
+    "snapshot_read_only_mode": "read-only SQLite URI + read-only snapshot inspection; sidecar written only under --out",
+    "snapshot_read_only_verified": true
+  },
+  "baseline_108_probe": {
+    "command": [
+      "/home/wangxiaojian3/openxref/bin/symbol_substring_probe-111-final",
+      "--index",
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-111-final2/index",
+      "--snapshot",
+      "gen-1797987372992",
+      "--queries",
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-final/probe-queries.json",
+      "--limit",
+      "20",
+      "--out",
+      "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-final/probe-108.json"
+    ],
+    "exit": 0,
+    "wall_s": 0.2263,
+    "output_sha256": "e2b532a4962b79b2d85835862327c16943cd5e2d262a94087a8bb47b9e5ee237",
+    "tool": {
+      "commit": "1900462043f5174bc66df99b4eeabf70ac87a557",
+      "dirty": "false",
+      "index_format": 22,
+      "version": "0.1.0"
+    },
+    "snapshot_id": "gen-1797987372992",
+    "limit": 20,
+    "query_count": 52
+  },
+  "prototype": {
+    "algorithm": "UTF-8 overlapping 3-byte grams; postings by sorted ordinal; repeated grams within one symbol deduped",
+    "k": 20,
+    "max_postings_entries_accessed": 4096,
+    "max_candidate_rows_accessed": 4096,
+    "query_order": "name UTF-8 bytes ascending, then symbol_id ascending",
+    "exact_recheck": "original name UTF-8 bytes literal containment; case-sensitive; no trim/casefold/Unicode normalization; +%_* ordinary",
+    "short_query_policy": "queries shorter than 3 UTF-8 bytes are explicitly unsupported, never no-match",
+    "bounded_query": "query never materializes all postings or scans all names; driver postings streamed entry-by-entry with postings/candidate budgets, other grams checked by binary-search membership, exact check only for intersection candidates; over-budget returns explicit partial, not complete/no-result",
+    "implementation": "tools/bench-symbol-substring-trigram.py",
+    "stats": {
+      "symbols_total": 399018,
+      "symbols_skipped_short_than_3_bytes": 29955,
+      "symbols_indexed_with_trigrams": 369063,
+      "raw_trigram_occurrences": 3729285,
+      "duplicate_occurrences_removed_within_symbol": 41687,
+      "distinct_grams": 32723,
+      "postings_entries": 3687598,
+      "min_postings_length": 1,
+      "max_postings_length": 12570,
+      "mean_postings_length": 112.6913
+    },
+    "timing": {
+      "snapshot_read_wall_s": 1.2975,
+      "index_build_wall_s": 1.8288,
+      "sidecar_serialize_wall_s": 0.6359,
+      "prototype_queries_wall_s": 0.0039,
+      "probe_108_wall_s": 0.2263,
+      "oracle_validation_wall_s": 10.7048,
+      "total_wall_s": 16.9397
+    },
+    "memory": {
+      "measurement": "Linux /proc/self/status VmRSS/VmHWM in this Python prototype process; includes interpreter and loaded snapshot symbols; peak_final may include offline oracle validation",
+      "rss_after_symbols_kb": 356852,
+      "rss_after_index_build_kb": 389852,
+      "rss_after_sidecar_serialize_kb": 391044,
+      "rss_after_prototype_queries_kb": 391044,
+      "peak_rss_after_prototype_queries_kb": 391044,
+      "peak_rss_final_kb": 391044,
+      "peak_rss_source": "VmHWM"
+    },
+    "sidecar": {
+      "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-trigram-111-final/trigram-index.bin",
+      "relative_path": "trigram-index.bin",
+      "format": "prototype-only magic OXTRIG1 + sorted 3-byte grams + varint posting count + delta-varint ordinal postings",
+      "bytes": 4576552,
+      "sha256": "d53387a40d4f78294af4c41cb7abb7a18534268c107089e39cb84b36ec98ad27",
+      "bytes_per_symbol": 11.4695,
+      "ratio_to_snapshot_sqlite_bytes": 0.00503
+    }
+  },
+  "archived_111_cross_check": {
+    "path": "/home/wangxiaojian3/openxref-bench/symbol-substring-recall-xnu-f6217f8.results.json",
+    "sha256": "f8c626aaac65593d8140272f8d5027ab76f5b7aa3c0b0f3eddb0721657e21785",
+    "compared_baseline_queries": 36,
+    "all_match": true,
+    "mismatches": []
+  },
+  "metric_definitions": {
+    "unsupported": "Query UTF-8 byte length <3; no postings/candidates accessed; not a no-match result.",
+    "partial": "Prototype postings/candidate budget reached before K+1 match or driver exhaustion; entries are exact-match prefix from sorted order; never complete/no-match.",
+    "postings_entries_accessed": "Driver postings entries read from the candidate index (separate from exact matches).",
+    "gram_membership_checks": "Binary-search membership checks of other distinct query grams in driver candidates.",
+    "candidate_rows_accessed": "Candidate rows surviving all-gram membership whose original name bytes were exact-rechecked (separate from postings and matches).",
+    "exact_matches_seen": "Exact literal original-name matches observed (includes K+1 lookahead for truncated).",
+    "recovered_top_k": "Number of oracle Top-K identities present in returned entries; baseline_108_recovered_top_k_total vs prototype_recovered_top_k_total; recovered_from_baseline_miss_total counts #111 baseline-missed Top-K identities now returned by prototype.",
+    "prototype_partial_empty": "Prototype outcome partial with zero entries; still explicit partial, never no-match.",
+    "latency": "Per-query Python prototype call elapsed_ms and #108 probe library elapsed_ms; observations only, no SLO threshold."
+  },
+  "status": "success",
+  "created_unix": 1797988825,
+  "elapsed_wall_s": 16.9397
+}

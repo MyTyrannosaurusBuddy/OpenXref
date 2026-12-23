@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "kind": "openxref-symbol-substring-trigram-holdout-queries",
+  "corpus": {
+    "repository": "apple-oss-distributions/xnu",
+    "clone_url": "https://github.com/apple-oss-distributions/xnu.git",
+    "commit": "f6217f891ac0bb64f3d375211650a4c1ff8ca1ea",
+    "revision_subject": "xnu-12377.1.9",
+    "tracked_files": 5698,
+    "total_bytes": 81118870,
+    "digest_sha256": "2cff3857b1315618e4b3860e0875e4fba8901a452a943ecd55182c30189b472a"
+  },
+  "k": 20,
+  "selection_rule": {
+    "version": 1,
+    "frozen_before_prototype_results": true,
+    "oracle_only_source": true,
+    "summary": "16 independent holdout queries frozen from the pinned XNU symbol table oracle facts and fixed boundary/literal cases before running the trigram prototype; baseline #111 36 queries and order are retained unchanged and no holdout case is removed or replaced after seeing results.",
+    "fixed_construction": [
+      "short_*: fixed 2-byte UTF-8/ASCII literals ('ab', 'é', '_x') that the prototype must classify unsupported (<3 UTF-8 bytes), distinct from no-match; 'ab' and '_x' deliberately have oracle matches and are still unsupported.",
+      "boundary_*: fixed 3-byte UTF-8 literal '中' (supported lower byte boundary, zero oracle matches) to contrast with 2-byte 'é'.",
+      "literal_*: fixed literals exposing ordinary characters: 'operator+' (+), 'void*' (* in parser-derived symbol text), 'a_b' (_, oracle matches), 'a%b' (% literal, no wildcard, zero oracle matches).",
+      "nfc/nfd: 'café' (precomposed UTF-8) and 'cafe\\u0301' (decomposed combining sequence), distinct byte strings; no Unicode normalization.",
+      "false_candidate/no_hit: fixed 'abcde' and 'holdout_absent_qzxv_trigram' literals verified absent by the oracle; exact recheck/negative-gram paths must never be treated as unsupported.",
+      "sparse/high: oracle-frequency-calibrated fixed names 'proc_lock' (10 matches), 'task_create' (6 matches, first match row 353115), 'error' (4089 matches), 'result' (1726 matches); no cherry-pick removal after prototype results."
+    ]
+  },
+  "required_coverage_tags": [
+    "short_unsupported",
+    "utf8_3byte_boundary",
+    "literal_plus",
+    "literal_star",
+    "literal_underscore",
+    "literal_percent",
+    "false_candidate",
+    "nfc",
+    "nfd",
+    "no_hit",
+    "sparse",
+    "high_frequency",
+    "late_first_match"
+  ],
+  "queries": [
+    {
+      "id": "holdout_short_ab",
+      "query": "ab",
+      "tags": ["short_unsupported"],
+      "source": "fixed 2-byte query with oracle matches; prototype must mark unsupported, not empty no-match"
+    },
+    {
+      "id": "holdout_short_e_acute",
+      "query": "é",
+      "tags": ["short_unsupported"],
+      "source": "fixed 2-byte UTF-8 query (oracle zero matches); still unsupported by byte length"
+    },
+    {
+      "id": "holdout_short_underscore_x",
+      "query": "_x",
+      "tags": ["short_unsupported"],
+      "source": "fixed 2-byte query with 839 oracle matches; prototype must mark unsupported"
+    },
+    {
+      "id": "holdout_boundary_zhong",
+      "query": "中",
+      "tags": ["utf8_3byte_boundary"],
+      "source": "fixed 3-byte UTF-8 query at supported lower boundary; oracle zero matches"
+    },
+    {
+      "id": "holdout_literal_plus_operator",
+      "query": "operator+",
+      "tags": ["literal_plus"],
+      "source": "literal '+' in parser-derived symbol names"
+    },
+    {
+      "id": "holdout_literal_star_void",
+      "query": "void*",
+      "tags": ["literal_star"],
+      "source": "literal '*' in parser-derived symbol names"
+    },
+    {
+      "id": "holdout_literal_underscore",
+      "query": "a_b",
+      "tags": ["literal_underscore"],
+      "source": "literal underscore substring with oracle matches"
+    },
+    {
+      "id": "holdout_literal_percent_no_hit",
+      "query": "a%b",
+      "tags": ["literal_percent", "no_hit"],
+      "source": "literal percent query with zero oracle matches; must not act as wildcard"
+    },
+    {
+      "id": "holdout_nfc",
+      "query": "café",
+      "tags": ["nfc"],
+      "source": "NFC precomposed UTF-8 literal"
+    },
+    {
+      "id": "holdout_nfd",
+      "query": "cafe\u0301",
+      "tags": ["nfd"],
+      "source": "NFD decomposed UTF-8 literal; byte-distinct from NFC"
+    },
+    {
+      "id": "holdout_false_candidate_abcde",
+      "query": "abcde",
+      "tags": ["no_hit", "false_candidate"],
+      "source": "fixed literal absent by oracle; candidate/gram intersection must exact-recheck"
+    },
+    {
+      "id": "holdout_sparse_proc_lock",
+      "query": "proc_lock",
+      "tags": ["sparse"],
+      "source": "fixed sparse oracle query (10 matches, first row 61127)"
+    },
+    {
+      "id": "holdout_sparse_task_create",
+      "query": "task_create",
+      "tags": ["sparse", "late_first_match"],
+      "source": "fixed sparse oracle query (6 matches, first row 353115)"
+    },
+    {
+      "id": "holdout_high_error",
+      "query": "error",
+      "tags": ["high_frequency"],
+      "source": "fixed high-frequency oracle query (4089 matches)"
+    },
+    {
+      "id": "holdout_high_result",
+      "query": "result",
+      "tags": ["high_frequency"],
+      "source": "fixed high-frequency oracle query (1726 matches)"
+    },
+    {
+      "id": "holdout_no_hit_absent_gram",
+      "query": "holdout_absent_qzxv_trigram",
+      "tags": ["no_hit"],
+      "source": "fixed no-hit literal containing an absent trigram; must complete empty with zero candidates"
+    }
+  ]
+}
