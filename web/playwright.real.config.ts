@@ -18,6 +18,7 @@ export default defineConfig({
     '**/symbol-qualified-real.e2e.ts',
     '**/directory-history-real.e2e.ts',
     '**/directory-history-pages-real.e2e.ts',
+    '**/tree-descendant-real.e2e.ts',
   ],
   timeout: 120_000,
   expect: { timeout: 15_000 },

@@ -3912,3 +3912,94 @@ HTTP 层另建目录索引、重新扫描、collect 子树或排序。不改旧 
   - `cargo test -p xref-server --lib tree_descendants_error_mapping -- --nocapture`
   - `cargo test -p xref-cli --test tree_descendants_serve -- --nocapture`
   - `cargo test -p xref-index --lib tree_index::tests::descendant_directory -- --nocapture`
+
+## 8.13 Web 显式递归子目录 Top-K 入口（#124）
+
+**范围（Web-only）**：在已加载目录视图的 `.dir-actions` 区域（紧随 #94
+`Directory history` 入口）增加显式 `Find descendant directories` 按钮
+`.tree-descendant-open`，只有
+`capabilities.features.tree_descendant_top_k === true` 时可用；复用 #123
+`GET /api/v1/tree/descendants`，不新增后端/路由/schema/CLI 或查询语义，不改旧
+`/api/v1/tree` `depth=1`/直接子项分页/目录历史，#122 全限定符号输入/候选/模式
+保持不变。不会自动请求、自动建议或增加续页/文件搜索。Capabilities 在既有
+`loadDirectoryPaginationCapability()` 流程中读取 `tree_descendant_top_k`，默认
+`false`，capabilities 失败/重试/未知状态时重置 `false`。
+
+**显式动作与能力门禁**：
+
+- 已加载目录（含根目录 `dir=`/`/`；缺省 `directory` 等同根）都会渲染动作：
+  capability 为 `true` 时渲染并可用 `.tree-descendant-open`（带
+  `title`/`aria-label`，不自动聚焦、不自动触发、不写 URL/历史）；capability
+  缺失或 `false` 时渲染 `.tree-descendant-unavailable`（`role=status`，说明
+  `features.tree_descendant_top_k` 未提供且 no fallback），不发任何
+  `/api/v1/tree/descendants` 请求，也不显示 `.tree-descendant-empty` 或伪装成
+  “无后代目录”。
+- 目录身份与 #94 相同：`directoryHistoryPath(path)` 仅去掉首尾 `/`（根为
+  `''`，`/`、`//src//` 等斜杠别名归一，保留空格/中文/字面 `%+`）；地址栏原始
+  `dir` 拼写不改。点击动作时才捕获当前固定 `snapshotId` 与目录，请求恰为
+  `GET /api/v1/tree/descendants?snapshot_id=<pin>&directory=<canonical>`（两个
+  参数均 `encodeURIComponent` 一次；根目录发送 `directory=`），不发送
+  `limit`（使用 #123 默认 20）、cursor/offset/depth/path 等参数。请求使用
+  `api(..., { requireSnapshot: false })`（pin 已显式在 URL/响应校验中），响应
+  必须满足 `snapshot_id` 等于捕获 pin、`directory` 等于请求规范目录、
+  `entries[]` 每项为非空字符串 `path`、`limit` 为有限数字、`truncated` 为
+  boolean；pin 不符按 `SnapshotError(409, 'snapshot_mismatch')` 呈现，绝不回落
+  CURRENT；服务端 typed 409（`api()` 统一映射为 `SnapshotError`）以及 404/500
+  均显式错误。
+
+**面板与交互**：
+
+- 面板插入右侧 `#xref` 区域（`.tree-descendant-panel`，`role=region`），目录
+  列表仍留在 results 区域，错误绝不清空目录行。标题/元信息显示固定 pin、规范
+  directory 与 Top-K limit；loading 文案 `.tree-descendant-loading`；成功按 API
+  原序用 `.tree-descendant-list` > button `.tree-descendant-entry`（`textContent`
+  普通文本、`data-path`/`data-snapshot-id`/`aria-label`）展示 canonical path，
+  不本地重排/合并/截断。
+- `truncated=true` 显示 `.tree-descendant-truncated`（`role=status`，仅说明已知
+  还有更多、展示前 `limit` 条，不推断总数、不提供 Load more/分页/自动续页）；
+  `entries.length===0 && !truncated` 才显示 `.tree-descendant-empty`；K 恰好
+  等于匹配数时 `truncated=false` 且无截断提示。
+- 错误面板 `.tree-descendant-error`（`role=alert`，`data-error-code`/
+  `data-http-status`）区分 409 `snapshot_mismatch`
+  （`.tree-descendant-snapshot-mismatch`，明确 “No fallback to the current
+  snapshot was performed” 与请求 pin）、typed/HTTP 错误（含 `tree_descendant_unavailable`）
+  与响应校验失败；失败后显示显式 `.tree-descendant-retry`，重试使用同一固定
+  pin 与目录发起全新请求，不缓存旧失败、不自动重试/回落。
+- 点击 `.tree-descendant-entry` 前校验当前 token/epoch/detail/pin/目录/面板仍在
+  文档且未进入文件视图，通过后调用既有 `showDirectory(item.path, true)` 打开该
+  pin 的规范目录（push history、更新 URL `dir`）；点击不会改写 URL/历史栈。
+  `.tree-descendant-close` 在当前 token 匹配时丢弃任何 in-flight 结果、清空
+  xref 并在入口仍连接时回焦 `.tree-descendant-open`；重复显式点击动作递增
+  `treeDescendantToken` 并替换为新面板。独立 `treeDescendantToken` +
+  `treeDescendantPanel` 捕获 `viewEpoch`/`detailEpoch`/directory/snapshot 与
+  `currentPath === null`/`panel.isConnected`：切目录、打开文件、Back/Forward、
+  关闭或 pin 变化后迟到成功/错误一律丢弃，不复活旧面板、不产生死按钮；
+  `clearXref()`/`applyUrlState()` 主动失效面板；面板开关不改变
+  `viewEpoch`/`searchRequestSeq`/`detailEpoch` 既有语义。
+
+**Web 测试与复现**：
+
+- `web/tests/xref-nav.spec.ts` 新增 5 项 hermetic（当前全量 `npm run test:ui`
+  **254 passed**）：capability 关闭/缺失零请求、
+  根目录/浏览/焦点/切目录后仍无请求且明确 `.tree-descendant-unavailable`；
+  capability 开启后的根/深层/空结果/精确 K 与 K+1、Unicode/空格/字面 `+%_`、
+  请求参数恰为 `snapshot_id`+`directory`、不写 URL/历史、重复显式请求与点击
+  打开固定 pin 目录；错 pin 响应（409 无回落）、HTTP 500、重试同 pin；
+  pending 时切目录/Close 回焦/重新打开不复活；pending 时 Back/Forward 不复活
+  且动作仍可用。
+- `web/tests/tree-descendant-real.e2e.ts` 3 项真实 Git A/B + 实际 TCP
+  `xref serve --tree-descendants`（及默认关闭 server）+ Chromium：独立
+  `git ls-tree -r --name-only -z <commit>` 祖先目录 oracle 逐项对拍根/深层/
+  同前缀兄弟/空结果/精确 K=20 与 K+1/Unicode/空格/字面 `+%_`，两代
+  rename/move/add/delete/dirty（`git mv` 目录改名、移动/删除/新增目录、未跟踪
+  dirty 不混入）；点击后代目录身份经 URL `dir` 与同 pin `/api/v1/tree` 校验；
+  默认关闭 server capabilities `tree_descendant_top_k=false`、零 UI 请求、typed
+  409 与明确 unavailable；真实 TCP 错 pin 409 + UI 409 错 pin 反馈 + 200 错
+  snapshot 响应反馈（明确 no fallback）+ 旧 pin URL 零请求且不回落 CURRENT；
+  500 重试、pending 切目录/Close/Back/Forward 不复活且无死按钮。
+- 构建与回归：`cd web && npm run test:build-base` 校验 `/`、`/openxref/` 与
+  嵌套 `/openxref/xnu/` 三种部署 base 构建；`npm run test:ui` 全量 hermetic
+  回归（含旧 depth=1 目录分页/目录历史/#122 交互）；真实 e2e 在
+  `playwright.real.config.ts` 中，`npm run build` 后以
+  `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts tree-descendant-real.e2e.ts`
+  复现。

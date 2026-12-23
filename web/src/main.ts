@@ -240,6 +240,18 @@ interface DirectoryHistoryResponse {
   rename_boundary_note: string
   incomplete_reasons: string[]
 }
+/** One bounded recursive descendant-directory Top-K response (#123/#124). */
+interface TreeDescendantEntry {
+  path: string
+}
+interface TreeDescendantResponse {
+  snapshot_id: string
+  directory: string
+  limit: number
+  entries: TreeDescendantEntry[]
+  truncated: boolean
+  work?: Record<string, unknown>
+}
 /** One page from the opt-in #96 /api/v1/directory/history/pages adapter. */
 interface DirectoryHistoryPageResponse extends DirectoryHistoryResponse {
   page_size: number
@@ -473,6 +485,7 @@ interface CapabilitiesResponse {
   limits?: { tree_page_size_max?: number }
   features?: {
     tree_direct_children_pagination?: boolean
+    tree_descendant_top_k?: boolean
     file_history?: boolean
     file_history_pages?: boolean
     directory_history?: boolean
@@ -1057,6 +1070,17 @@ let directoryHistoryPanel: {
   detail: number
 } | null = null
 let directoryHistoryPagesCapability = false
+/** Independent #124 recursive descendant-directory panel capability/request
+ * ownership. Does not reuse or change viewEpoch/searchRequestSeq/detailEpoch. */
+let treeDescendantCapability = false
+let treeDescendantToken = 0
+let treeDescendantPanel: {
+  token: number
+  directory: string
+  snapshot: string
+  epoch: number
+  detail: number
+} | null = null
 /** Independent ownership for the stateful #96 paged directory-history
  * session. Closing/reopening/leaving the panel gets a fresh identity and can
  * never reuse/continue an old page_token or accept its late success/error. */
@@ -1280,6 +1304,7 @@ async function loadDirectoryPaginationCapability() {
   fileHistoryPagesCapability = null
   directoryHistoryCapability = false
   directoryHistoryPagesCapability = false
+  treeDescendantCapability = false
   fileBasenameCapability = false
   fileBasenamePrefixCapability = false
   filePathPrefixCapability = false
@@ -1298,6 +1323,8 @@ async function loadDirectoryPaginationCapability() {
     directoryHistoryCapability = caps.features?.directory_history === true
     directoryHistoryPagesCapability =
       caps.features?.directory_history_pages === true
+    treeDescendantCapability =
+      caps.features?.tree_descendant_top_k === true
     fileBasenameCapability = caps.features?.file_basename_top_k === true
     fileBasenamePrefixCapability = caps.features?.file_basename_prefix_top_k === true
     filePathPrefixCapability =
@@ -1330,6 +1357,7 @@ async function loadDirectoryPaginationCapability() {
       fileHistoryPagesCapability = false
       directoryHistoryCapability = false
       directoryHistoryPagesCapability = false
+      treeDescendantCapability = false
       fileBasenameCapability = false
       fileBasenamePrefixCapability = false
       filePathPrefixCapability = false
@@ -1349,6 +1377,7 @@ async function loadDirectoryPaginationCapability() {
     fileHistoryPagesCapability = false
     directoryHistoryCapability = false
     directoryHistoryPagesCapability = false
+    treeDescendantCapability = false
     fileBasenameCapability = false
     fileBasenamePrefixCapability = false
     filePathPrefixCapability = false
@@ -4740,6 +4769,7 @@ async function showDirectory(path: string, record = true) {
     resultsEl.replaceChildren()
     resultsEl.appendChild(directoryBar(path))
     appendDirectoryHistoryEntry(path, epoch, resultsEl)
+    appendTreeDescendantEntry(path, epoch, resultsEl)
     if (!paginate) {
       const note = el(
         'div',
@@ -5564,11 +5594,21 @@ function scrollToAbsolute(line0: number, smooth = false) {
 // Cross references
 // ---------------------------------------------------------------------------
 
+function invalidateTreeDescendantPanel() {
+  treeDescendantToken += 1
+  treeDescendantPanel = null
+  if (xrefEl.querySelector('.tree-descendant-panel')) {
+    xrefEl.replaceChildren(el('div', 'xref-empty', 'Cross references appear here.'))
+    xrefEl.scrollTop = 0
+  }
+}
+
 function clearXref() {
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
   invalidateSymbolPrefixSuggestions()
   invalidateSymbolPrefixLocation()
+  invalidateTreeDescendantPanel()
   fileHistoryToken += 1
   fileHistoryPanel = null
   fileHistoryPageToken += 1
@@ -5803,6 +5843,264 @@ function appendDirectoryHistoryEntry(
   }
   actions.appendChild(open)
   container.appendChild(actions)
+}
+
+function appendTreeDescendantEntry(
+  path: string,
+  epoch: number,
+  container: HTMLElement,
+) {
+  const actions =
+    container.querySelector<HTMLElement>(':scope > .dir-actions') ??
+    (() => {
+      const created = el('div', 'dir-actions')
+      container.appendChild(created)
+      return created
+    })()
+  if (treeDescendantCapability !== true) {
+    const unavailable = el(
+      'div',
+      'tree-descendant-unavailable',
+      'Recursive descendant directory search is unavailable on this server: features.tree_descendant_top_k is not advertised; no fallback was performed.',
+    )
+    unavailable.setAttribute('role', 'status')
+    actions.appendChild(unavailable)
+    return
+  }
+  const directoryPath = directoryHistoryPath(path)
+  const open = el(
+    'button',
+    'file-link tree-descendant-open',
+    'Find descendant directories',
+  )
+  open.type = 'button'
+  open.title =
+    'Show Top-K descendant directories for this directory at the pinned snapshot'
+  open.setAttribute(
+    'aria-label',
+    `Find descendant directories under ${directoryPath || 'root'}`,
+  )
+  open.onclick = () => {
+    if (epoch !== viewEpoch || currentPath !== null || !snapshotId) return
+    void openTreeDescendants(directoryPath, open)
+  }
+  actions.appendChild(open)
+}
+
+function validateTreeDescendantsResponse(
+  res: TreeDescendantResponse,
+  directory: string,
+  snapshot: string,
+) {
+  if (!res || typeof res !== 'object') {
+    throw new Error('descendant directory response is not an object')
+  }
+  if (res.snapshot_id !== snapshot) {
+    throw new SnapshotError(
+      `descendant directory response snapshot_id ${String(res.snapshot_id)} does not match pinned snapshot ${snapshot}`,
+      409,
+      'snapshot_mismatch',
+    )
+  }
+  if (res.directory !== directory) {
+    throw new Error(
+      `descendant directory response directory ${String(res.directory)} does not match requested directory ${directory || '(root)'}`,
+    )
+  }
+  if (!Array.isArray(res.entries)) {
+    throw new Error('descendant directory response has no entries array')
+  }
+  if (
+    typeof res.truncated !== 'boolean' ||
+    typeof res.limit !== 'number' ||
+    !Number.isFinite(res.limit)
+  ) {
+    throw new Error(
+      'descendant directory response has invalid truncated/limit fields',
+    )
+  }
+  for (const entry of res.entries) {
+    if (!entry || typeof entry.path !== 'string' || entry.path.length === 0) {
+      throw new Error('descendant directory response has an invalid entry')
+    }
+  }
+}
+
+function renderTreeDescendants(
+  panel: HTMLElement,
+  res: TreeDescendantResponse,
+  isCurrent: () => boolean,
+) {
+  const meta = panel.querySelector<HTMLElement>('.tree-descendant-meta')
+  if (meta) {
+    meta.textContent = `Pinned snapshot ${res.snapshot_id} · directory ${res.directory || '/'} · Top-K limit ${res.limit}`
+  }
+  const body = el('div', 'tree-descendant-body')
+  if (res.entries.length === 0 && !res.truncated) {
+    body.appendChild(
+      el('div', 'loading tree-descendant-empty', 'No descendant directories.'),
+    )
+  } else {
+    const list = el('div', 'tree-descendant-list')
+    for (const item of res.entries) {
+      const row = el('button', 'tree-descendant-entry')
+      row.type = 'button'
+      row.textContent = item.path
+      row.dataset.path = item.path
+      row.dataset.snapshotId = res.snapshot_id
+      row.setAttribute(
+        'aria-label',
+        `Open descendant directory ${item.path} in snapshot ${res.snapshot_id}`,
+      )
+      row.onclick = () => {
+        if (!isCurrent()) return
+        void showDirectory(item.path, true)
+      }
+      list.appendChild(row)
+    }
+    body.appendChild(list)
+    if (res.truncated) {
+      const notice = el(
+        'div',
+        'basename-truncated tree-descendant-truncated',
+        `Truncated: showing the first ${res.limit} descendant directories. More descendant directories exist; this view has no Load more or pagination and does not infer a total.`,
+      )
+      notice.setAttribute('role', 'status')
+      body.appendChild(notice)
+    }
+  }
+  panel.appendChild(body)
+}
+
+function renderTreeDescendantError(
+  panel: HTMLElement,
+  error: unknown,
+  snapshot: string,
+  directoryPath: string,
+  entry: HTMLButtonElement,
+) {
+  let code = 'request_failed'
+  let status: number | null = null
+  let title = 'Descendant directories request failed'
+  let message = String(error)
+  if (error instanceof SnapshotError) {
+    code = error.code || 'snapshot_mismatch'
+    status = error.status
+    title = code === 'snapshot_mismatch' ? 'Snapshot mismatch' : 'Descendant directories request rejected'
+    message = error.message
+    if (code === 'snapshot_mismatch') {
+      message = `${message}. No fallback to the current snapshot was performed (requested pin ${snapshot}).`
+    }
+  } else if (error instanceof ApiError) {
+    code = error.code || `http_${error.status}`
+    status = error.status
+    title =
+      error.status >= 500
+        ? 'Descendant directories request failed'
+        : 'Descendant directories request rejected'
+    message = `HTTP ${error.status}: ${error.message}`
+  }
+  const body = el('div', 'tree-descendant-body')
+  const box = el(
+    'div',
+    code === 'snapshot_mismatch'
+      ? 'tree-descendant-error tree-descendant-snapshot-mismatch'
+      : status === 404
+        ? 'tree-descendant-error tree-descendant-unavailable'
+        : 'tree-descendant-error',
+    `${title} (${code}): ${message}`,
+  )
+  box.dataset.errorCode = code
+  if (status !== null) box.dataset.httpStatus = String(status)
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  const retry = el('button', 'file-link tree-descendant-retry', 'Retry')
+  retry.type = 'button'
+  retry.onclick = () => {
+    if (!entry.isConnected) return
+    void openTreeDescendants(directoryPath, entry)
+  }
+  body.appendChild(retry)
+  panel.appendChild(body)
+}
+
+async function openTreeDescendants(
+  directoryPath: string,
+  entry: HTMLButtonElement,
+) {
+  if (
+    treeDescendantCapability !== true ||
+    !snapshotId ||
+    currentPath !== null ||
+    directoryPath !== directoryHistoryPath(directoryPath)
+  ) {
+    return
+  }
+  const snapshot = snapshotId
+  const epoch = viewEpoch
+  const detail = detailEpoch
+  const token = ++treeDescendantToken
+  treeDescendantPanel = { token, directory: directoryPath, snapshot, epoch, detail }
+  const panel = el('div', 'tree-descendant-panel')
+  panel.dataset.directory = directoryPath
+  panel.dataset.snapshotId = snapshot
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', 'Descendant directories')
+  const close = () => {
+    if (treeDescendantPanel?.token !== token) return
+    treeDescendantToken += 1
+    treeDescendantPanel = null
+    xrefEl.replaceChildren(
+      el('div', 'xref-empty', 'Cross references appear here.'),
+    )
+    xrefEl.scrollTop = 0
+    if (epoch === viewEpoch && entry.isConnected) entry.focus()
+  }
+  const head = el('div', 'tree-descendant-head')
+  head.appendChild(el('div', 'tree-descendant-title', 'Descendant directories'))
+  const closeButton = el('button', 'tree-descendant-close', 'Close')
+  closeButton.type = 'button'
+  closeButton.setAttribute('aria-label', 'Close descendant directories panel')
+  closeButton.onclick = close
+  head.appendChild(closeButton)
+  panel.appendChild(head)
+  panel.appendChild(
+    el(
+      'div',
+      'tree-descendant-meta',
+      `Pinned snapshot ${snapshot} · directory ${directoryPath || '/'}`,
+    ),
+  )
+  const loading = el(
+    'div',
+    'loading tree-descendant-loading',
+    'Loading descendant directories…',
+  )
+  panel.appendChild(loading)
+  xrefEl.replaceChildren(panel)
+  xrefEl.scrollTop = 0
+  const isCurrent = () =>
+    treeDescendantToken === token &&
+    treeDescendantPanel?.token === token &&
+    epoch === viewEpoch &&
+    detail === detailEpoch &&
+    snapshotId === snapshot &&
+    currentPath === null &&
+    panel.isConnected
+  try {
+    const url = `/api/v1/tree/descendants?snapshot_id=${qs(snapshot)}&directory=${qs(directoryPath)}`
+    const res = await api<TreeDescendantResponse>(url, {
+      requireSnapshot: false,
+    })
+    if (!isCurrent()) return
+    validateTreeDescendantsResponse(res, directoryPath, snapshot)
+    loading.remove()
+    renderTreeDescendants(panel, res, isCurrent)
+  } catch (e) {
+    if (!isCurrent()) return
+    loading.remove()
+    renderTreeDescendantError(panel, e, snapshot, directoryPath, entry)
+  }
 }
 
 function validateDirectoryHistoryResponse(
@@ -8781,6 +9079,7 @@ async function applyUrlState(
   ++detailEpoch
   invalidatePathPrefixSearch()
   invalidateSymbolPrefixLocation()
+  invalidateTreeDescendantPanel()
   const mode = normalizeSearchMode(state.mode)
   const q = searchQueryForMode(state.q ?? '', mode)
   searchInput.value = q

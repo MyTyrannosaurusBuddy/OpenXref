@@ -508,6 +508,114 @@ header {
   margin: 4px 0 8px;
 }
 
+.tree-descendant-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tree-descendant-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tree-descendant-title {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.tree-descendant-close,
+.tree-descendant-retry {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  border-radius: 3px;
+  padding: 1px 7px;
+  cursor: pointer;
+}
+
+.tree-descendant-close:hover,
+.tree-descendant-retry:hover {
+  background: var(--hover);
+}
+
+.tree-descendant-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tree-descendant-meta,
+.tree-descendant-empty {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.tree-descendant-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tree-descendant-entry {
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.tree-descendant-entry:hover {
+  background: var(--hover);
+}
+
+.tree-descendant-truncated {
+  color: #9a6700;
+  background: #fff8c5;
+  border: 1px solid #d4a72c;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.tree-descendant-unavailable,
+.tree-descendant-snapshot-mismatch,
+.tree-descendant-error {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.tree-descendant-unavailable {
+  color: #9a6700;
+  background: #fff8c5;
+  border-color: #d4a72c;
+}
+
+.tree-descendant-snapshot-mismatch,
+.tree-descendant-error {
+  color: var(--error);
+  background: #ffebe9;
+  border-color: #ff8182;
+}
+
 .directory-history-panel {
   display: flex;
   flex-direction: column;

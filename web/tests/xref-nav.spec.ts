@@ -183,6 +183,13 @@ interface MockOptions {
   directoryHistoryPagesGate?:
     | Promise<void>
     | ((url: URL) => Promise<void>)
+  /** Independent #124 recursive descendant directory capability/response. */
+  treeDescendantCapability?: boolean
+  treeDescendant?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  treeDescendantDelayMs?: number | ((url: URL) => number)
+  treeDescendantGate?: Promise<void> | ((url: URL) => Promise<void>)
   /** Optional opt-in #84 paged history response/error per request. */
   fileHistoryPagesCapability?: boolean
   fileHistoryPages?:
@@ -890,6 +897,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             ...(options.symbolLocationCapability === true
               ? ['/api/v1/symbols/location']
               : []),
+            ...(options.treeDescendantCapability === true
+              ? ['/api/v1/tree/descendants']
+              : []),
           ],
           limits: { tree_page_size_max: 500 },
           features: {
@@ -900,6 +910,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               : { directory_history: true }),
             ...(options.directoryHistoryPagesCapability === true
               ? { directory_history_pages: true }
+              : {}),
+            ...(options.treeDescendantCapability === true
+              ? { tree_descendant_top_k: true }
               : {}),
             ...(options.fileHistoryPagesCapability === true
               ? { file_history_pages: true }
@@ -1000,6 +1013,41 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           rename_boundary_note:
             'directory history is for this literal repo-relative directory path only; directory renames are not followed',
           incomplete_reasons: [],
+        },
+      })
+      return
+    }
+    if (p === '/api/v1/tree/descendants') {
+      const delayMs =
+        typeof options.treeDescendantDelayMs === 'function'
+          ? options.treeDescendantDelayMs(url)
+          : options.treeDescendantDelayMs ?? 0
+      await delay(delayMs)
+      if (options.treeDescendantGate) {
+        const gate =
+          typeof options.treeDescendantGate === 'function'
+            ? options.treeDescendantGate(url)
+            : options.treeDescendantGate
+        await gate
+      }
+      const custom =
+        typeof options.treeDescendant === 'function'
+          ? options.treeDescendant(url)
+          : options.treeDescendant
+      if (custom) {
+        await route.fulfill({
+          status: custom.status ?? 200,
+          json: custom.json,
+        })
+        return
+      }
+      await route.fulfill({
+        json: {
+          snapshot_id: snapshotNow,
+          directory: url.searchParams.get('directory') ?? '',
+          limit: 20,
+          entries: [],
+          truncated: false,
         },
       })
       return
@@ -9247,6 +9295,29 @@ test('filename prefix mode preserves nested deployment base and API base', async
   ])
   expect(requests[0].searchParams.get('prefix')).toBe('dup')
 })
+
+function treeDescendantResponse(
+  snapshot_id: string,
+  directory: string,
+  entries: string[],
+  truncated = false,
+  limit = 20,
+) {
+  return {
+    snapshot_id,
+    directory,
+    limit,
+    entries: entries.map((path) => ({ path })),
+    truncated,
+    work: {
+      algorithm: 'sorted_directory_paths_prefix_binary_search',
+      binary_search_probes: 1,
+      sequential_paths_checked: entries.length,
+      paths_accessed: entries.length + 1,
+      entries_returned: entries.length,
+    },
+  }
+}
 
 function directoryHistoryResponse(
   snapshot_id: string,
@@ -22508,4 +22579,378 @@ test('empty-draft mode switch clears rendered qualified rows and resubmit recove
   expect(fallbackRequests.every((pathname) => pathname === '/api/v1/search')).toBe(
     true,
   )
+})
+
+function makeTreeDescendantGate() {
+  let release!: () => void
+  let markStarted!: () => void
+  const promise = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve
+  })
+  return { promise, started, release, markStarted }
+}
+
+test('recursive descendant directory action is capability gated with zero requests and explicit unavailable state', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (
+      url.pathname.replace(/^\/openxref/, '') === '/api/v1/tree/descendants'
+    ) {
+      requests.push(url)
+    }
+  })
+  await installMocks(page)
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.tree-descendant-open')).toHaveCount(0)
+  const unavailable = page.locator('.tree-descendant-unavailable')
+  await expect(unavailable).toBeVisible()
+  await expect(unavailable).toContainText('features.tree_descendant_top_k')
+  await expect(unavailable).toContainText('no fallback')
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-empty')).toHaveCount(0)
+  await page.locator('#search').focus()
+  await page.waitForTimeout(120)
+  expect(requests).toHaveLength(0)
+
+  await page.goto('./?dir=')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await expect(page.locator('.tree-descendant-open')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-unavailable')).toBeVisible()
+  await page.locator('.dir-row', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.tree-descendant-open')).toHaveCount(0)
+  expect(requests).toHaveLength(0)
+})
+
+test('recursive descendant directories are explicit with root/deep requests, truncation/empty states and pinned directory open', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (
+      url.pathname.replace(/^\/openxref/, '') === '/api/v1/tree/descendants'
+    ) {
+      requests.push(url)
+    }
+  })
+  await installMocks(page, {
+    treeDescendantCapability: true,
+    treeDescendant: (url) => {
+      const directory = url.searchParams.get('directory') ?? ''
+      if (directory === '') {
+        return {
+          json: treeDescendantResponse(
+            SNAPSHOT,
+            '',
+            ['src', 'src/nested', '中文 空格+%_'],
+            true,
+            3,
+          ),
+        }
+      }
+      if (directory === 'src') {
+        return {
+          json: treeDescendantResponse(
+            SNAPSHOT,
+            'src',
+            ['src/nested', 'src/中文 空格+%_'],
+            false,
+            20,
+          ),
+        }
+      }
+      if (directory === 'src/nested') {
+        return {
+          json: treeDescendantResponse(SNAPSHOT, 'src/nested', [], false, 20),
+        }
+      }
+      return {
+        json: treeDescendantResponse(SNAPSHOT, directory, [], false, 20),
+      }
+    },
+  })
+  await page.goto('./?dir=')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  const open = page.locator('.tree-descendant-open')
+  await expect(open).toBeVisible()
+  await expect(open).toBeEnabled()
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  expect(requests).toHaveLength(0)
+
+  await page.locator('#search').focus()
+  await page.waitForTimeout(100)
+  expect(requests).toHaveLength(0)
+
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  await open.click()
+  await expect(page.locator('.tree-descendant-panel')).toBeVisible()
+  await expect(page.locator('.tree-descendant-entry')).toHaveText([
+    'src',
+    'src/nested',
+    '中文 空格+%_',
+  ])
+  const truncated = page.locator('.tree-descendant-truncated')
+  await expect(truncated).toBeVisible()
+  await expect(truncated).toContainText('first 3 descendant directories')
+  await expect(truncated).toContainText('no Load more or pagination')
+  await expect(truncated).toContainText('does not infer a total')
+  await expect(page.locator('.tree-descendant-empty')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-meta')).toContainText(SNAPSHOT)
+  await expect(page.locator('.tree-descendant-meta')).toContainText('directory /')
+  expect(requests).toHaveLength(1)
+  expect([...requests[0].searchParams.keys()].sort()).toEqual([
+    'directory',
+    'snapshot_id',
+  ])
+  expect(requests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requests[0].searchParams.get('directory')).toBe('')
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+
+  // Repeated explicit request uses the same pinned directory and stays live.
+  await open.click()
+  await expect.poll(() => requests.length).toBe(2)
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(3)
+
+  await page.locator('.tree-descendant-entry[data-path="src/nested"]').click()
+  await expect(page.locator('.dir-row')).toHaveCount(1)
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src/nested')
+  await expect(page.locator('.tree-descendant-open')).toBeVisible()
+  await expect(page.locator('.tree-descendant-open')).toBeEnabled()
+
+  requests.length = 0
+  await page.locator('.tree-descendant-open').click()
+  await expect(page.locator('.tree-descendant-empty')).toBeVisible()
+  await expect(page.locator('.tree-descendant-empty')).toContainText(
+    'No descendant directories.',
+  )
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-truncated')).toHaveCount(0)
+  expect(requests).toHaveLength(1)
+  expect(requests[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requests[0].searchParams.get('directory')).toBe('src/nested')
+  await expect(page.locator('.dir-row')).toHaveCount(1)
+})
+
+test('recursive descendant errors show explicit wrong pin and 500 feedback and retry with the same pin', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  let mode: 'wrong-pin' | 'server-error' | 'ok' = 'wrong-pin'
+  await installMocks(page, {
+    treeDescendantCapability: true,
+    treeDescendant: (url) => {
+      requests.push(url)
+      const directory = url.searchParams.get('directory') ?? ''
+      if (mode === 'wrong-pin') {
+        return {
+          json: treeDescendantResponse(
+            OLD_SNAPSHOT,
+            directory,
+            ['src/stale'],
+            false,
+          ),
+        }
+      }
+      if (mode === 'server-error') {
+        return { status: 500, json: { error: 'boom', code: 'internal' } }
+      }
+      return {
+        json: treeDescendantResponse(
+          SNAPSHOT,
+          directory,
+          ['src/nested'],
+          false,
+        ),
+      }
+    },
+  })
+  await page.goto('./?dir=src')
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  const urlBefore = page.url()
+  await page.locator('.tree-descendant-open').click()
+  const error = page.locator('.tree-descendant-error')
+  await expect(error).toBeVisible()
+  await expect(error).toHaveClass(/tree-descendant-snapshot-mismatch/)
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toContainText('Snapshot mismatch')
+  await expect(error).toContainText('No fallback to the current snapshot was performed')
+  await expect(error).toContainText(SNAPSHOT)
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-empty')).toHaveCount(0)
+  expect(page.url()).toBe(urlBefore)
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+
+  mode = 'server-error'
+  await page.locator('.tree-descendant-retry').click()
+  await expect(error).toContainText('HTTP 500')
+  await expect(error).toHaveAttribute('data-error-code', 'internal')
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(0)
+
+  mode = 'ok'
+  await page.locator('.tree-descendant-retry').click()
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(1)
+  await expect(page.locator('.tree-descendant-entry')).toHaveText(['src/nested'])
+  await expect(page.locator('.tree-descendant-error')).toHaveCount(0)
+  expect(requests).toHaveLength(3)
+  expect(
+    requests.every(
+      (request) =>
+        request.searchParams.get('snapshot_id') === SNAPSHOT &&
+        request.searchParams.get('directory') === 'src',
+    ),
+  ).toBe(true)
+})
+
+test('recursive descendant pending responses are dropped on directory switch and panel close without dead buttons', async ({
+  page,
+}) => {
+  const rootGate = makeTreeDescendantGate()
+  const srcGate = makeTreeDescendantGate()
+  let gateSrcOnce = true
+  await installMocks(page, {
+    treeDescendantCapability: true,
+    treeDescendantGate: async (url) => {
+      const directory = url.searchParams.get('directory') ?? ''
+      if (directory === '') {
+        rootGate.markStarted()
+        await rootGate.promise
+      }
+      if (directory === 'src' && gateSrcOnce) {
+        gateSrcOnce = false
+        srcGate.markStarted()
+        await srcGate.promise
+      }
+    },
+    treeDescendant: (url) => {
+      const directory = url.searchParams.get('directory') ?? ''
+      return {
+        json: treeDescendantResponse(
+          SNAPSHOT,
+          directory,
+          directory === '' ? ['src/stale-root'] : ['src/stale'],
+          false,
+        ),
+      }
+    },
+  })
+  await page.goto('./?dir=')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await page.locator('.tree-descendant-open').click()
+  await rootGate.started
+  await expect(page.locator('.tree-descendant-loading')).toBeVisible()
+  await page.locator('.dir-row', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  rootGate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-open')).toBeVisible()
+  await expect(page.locator('.tree-descendant-open')).toBeEnabled()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+
+  const urlBeforeClose = page.url()
+  const historyBeforeClose = await page.evaluate(() => history.length)
+  await page.locator('.tree-descendant-open').click()
+  await srcGate.started
+  await expect(page.locator('.tree-descendant-loading')).toBeVisible()
+  await page.locator('.tree-descendant-close').click()
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-open')).toBeFocused()
+  await expect(page.locator('.tree-descendant-open')).toBeEnabled()
+  expect(page.url()).toBe(urlBeforeClose)
+  expect(await page.evaluate(() => history.length)).toBe(historyBeforeClose)
+  srcGate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(0)
+  await expect(page.locator('#editor')).toBeHidden()
+  await expect(page.locator('.tree-descendant-open')).toBeEnabled()
+
+  // A fresh explicit request after close still works (no dead button/state).
+  await page.locator('.tree-descendant-open').click()
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(1)
+  await expect(page.locator('.tree-descendant-entry')).toHaveText(['src/stale'])
+})
+
+test('recursive descendant pending responses are dropped on Back/Forward and action remains usable', async ({
+  page,
+}) => {
+  const gates = [makeTreeDescendantGate(), makeTreeDescendantGate()]
+  let gateIndex = 0
+  await installMocks(page, {
+    treeDescendantCapability: true,
+    treeDescendantGate: async () => {
+      const gate = gates[gateIndex]
+      gateIndex += 1
+      if (gate) {
+        gate.markStarted()
+        await gate.promise
+      }
+    },
+    treeDescendant: (url) => {
+      const directory = url.searchParams.get('directory') ?? ''
+      return {
+        json: treeDescendantResponse(
+          SNAPSHOT,
+          directory,
+          directory === '' ? ['src/stale-back'] : ['src/stale-forward'],
+          false,
+        ),
+      }
+    },
+  })
+  await page.goto('./?dir=')
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  await page.locator('.dir-row', { hasText: 'src' }).click()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+
+  await page.locator('.tree-descendant-open').click()
+  await gates[0].started
+  await expect(page.locator('.tree-descendant-loading')).toBeVisible()
+  await page.goBack()
+  await expect(page.locator('.dir-row')).toHaveCount(2)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('')
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  gates[0].release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-open')).toBeVisible()
+  await expect(page.locator('.tree-descendant-open')).toBeEnabled()
+
+  await page.locator('.tree-descendant-open').click()
+  await gates[1].started
+  await expect(page.locator('.tree-descendant-loading')).toBeVisible()
+  await page.goForward()
+  await expect(page.locator('.dir-row')).toHaveCount(6)
+  expect(new URL(page.url()).searchParams.get('dir')).toBe('src')
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  gates[1].release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.tree-descendant-panel')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(0)
+  await expect(page.locator('.tree-descendant-open')).toBeVisible()
+  await expect(page.locator('.tree-descendant-open')).toBeEnabled()
+  await page.locator('.tree-descendant-open').click()
+  await expect(page.locator('.tree-descendant-entry')).toHaveCount(1)
+  await expect(page.locator('.tree-descendant-entry')).toHaveText([
+    'src/stale-forward',
+  ])
 })
