@@ -113,6 +113,9 @@
   （manifest root，若存在）；只有 A/B 之一存在时使用它；两者 canonical 为同一
   文件时使用一次；两者都存在且为不同文件时显式报错 `ambiguous manifest
   include`（不按先后隐式取一个）；都不存在时报 `manifest include not found`。
+  该歧义 fail-closed 是对旧行为（两候选路径同时存在时无显式规则）的有意收紧；
+  已核对旧相对 include、#58 local override、普通 manifest 及既有验收 fixture
+  均不存在这种冲突布局。
 - **安全边界**：include name 必须是安全相对路径（拒绝空路径、绝对路径、`..`、
   反斜杠、冒号、NUL）；根 manifest、`.repo/manifests` 目录与每个 include 目标
   canonical 后必须位于 `.repo` 真实根内，symlink 引出 `.repo` 一律报错；保留

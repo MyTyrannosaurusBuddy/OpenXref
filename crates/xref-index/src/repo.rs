@@ -1031,5 +1031,27 @@ mod tests {
         let projects = load_projects(dir.path()).unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects["standard-mount"], "standard/project");
+
+        // .repo/manifests itself may be a symlink to a real directory inside
+        // .repo; the canonical manifest root stays within the authorized root.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".repo/manifest.xml",
+            r#"<manifest><include name="default.xml"/></manifest>"#,
+        );
+        write(
+            dir.path(),
+            ".repo/real-manifests/default.xml",
+            r#"<manifest><project name="symlink/project" path="symlink-mount"/></manifest>"#,
+        );
+        symlink(
+            dir.path().join(".repo/real-manifests"),
+            dir.path().join(".repo/manifests"),
+        )
+        .unwrap();
+        let projects = load_projects(dir.path()).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects["symlink-mount"], "symlink/project");
     }
 }
