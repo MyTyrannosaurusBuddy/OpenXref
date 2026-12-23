@@ -41,10 +41,12 @@ pub use crate::symbol_substring::{
 };
 pub use crate::tree_index::{
     BasenameEntry, BasenamePrefixQueryError, BasenamePrefixTopKPage, BasenamePrefixTopKWork,
-    BasenameTopKPage, BasenameTopKWork, DirectoryIndexStats, PathDirectoryIndex, PathPrefixEntry,
-    PathPrefixPage, PathPrefixWork, TreeEntry, TreePageCursor, TreeQueryWork,
-    DEFAULT_BASENAME_LIMIT, DEFAULT_PATH_PREFIX_LIMIT, MAX_BASENAME_BYTES, MAX_BASENAME_LIMIT,
-    MAX_PATH_PREFIX_LIMIT,
+    BasenameTopKPage, BasenameTopKWork, DirectoryDescendantEntry, DirectoryDescendantQueryError,
+    DirectoryDescendantTopKPage, DirectoryDescendantTopKWork, DirectoryIndexStats,
+    PathDirectoryIndex, PathPrefixEntry, PathPrefixPage, PathPrefixWork, TreeEntry, TreePageCursor,
+    TreeQueryWork, DEFAULT_BASENAME_LIMIT, DEFAULT_DIRECTORY_DESCENDANT_LIMIT,
+    DEFAULT_PATH_PREFIX_LIMIT, MAX_BASENAME_BYTES, MAX_BASENAME_LIMIT,
+    MAX_DIRECTORY_DESCENDANT_LIMIT, MAX_DIRECTORY_DESCENDANT_PATH_BYTES, MAX_PATH_PREFIX_LIMIT,
 };
 use thiserror::Error;
 
@@ -1483,6 +1485,57 @@ impl Searcher {
         self.snapshot
             .tree_index
             .query_page(prefix, limit, after, &self.snapshot.files)
+    }
+
+    /// Bounded recursive descendant-directory Top-K over the immutable
+    /// snapshot directory index (#120).
+    ///
+    /// `snapshot_id` is a required explicit pin and must equal this loaded
+    /// searcher's snapshot; a mismatch returns typed
+    /// [`DirectoryDescendantQueryError::SnapshotMismatch`] and never falls
+    /// back to CURRENT. `directory` is normalized with the shared canonical
+    /// relative-path rules (`""`/`.`/leading/trailing/duplicate separators
+    /// and `.`/`..` resolve to the same canonical directory; escaping `..` or
+    /// NUL/>4096 bytes is a typed `InvalidDirectory`). Only descendant
+    /// directories are returned: the queried directory itself and all files
+    /// are excluded, and `"a/b"` matches `"a/b/..."` but never `"a/bc/..."`
+    /// (segment-boundary prefix). Entries are canonical normalized paths
+    /// ordered by UTF-8 bytes ascending; a single `K + 1` lookahead proves
+    /// `truncated` (never a total count). `limit` defaults to
+    /// [`DEFAULT_DIRECTORY_DESCENDANT_LIMIT`] and must be
+    /// `1..=MAX_DIRECTORY_DESCENDANT_LIMIT`; invalid input is never clamped.
+    /// Query work is one lower-bound binary search plus at most K+1
+    /// sequential path checks over the snapshot-shared sorted directory list;
+    /// the one-time build of that list is preprocessing accounted separately
+    /// in [`DirectoryIndexStats`], not query work. `work.paths_accessed` is
+    /// the actual query-time directory-path access count (unrelated paths
+    /// are not touched). Old `tree`/`tree_page`/path-prefix behavior is
+    /// unchanged.
+    pub fn directory_descendant_top_k(
+        &self,
+        snapshot_id: &str,
+        directory: &str,
+        limit: Option<usize>,
+    ) -> std::result::Result<DirectoryDescendantTopKPage, DirectoryDescendantQueryError> {
+        if snapshot_id != self.snapshot_id() {
+            return Err(DirectoryDescendantQueryError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id().to_string(),
+            });
+        }
+        let limit = limit.unwrap_or(DEFAULT_DIRECTORY_DESCENDANT_LIMIT);
+        let (canonical, entries, truncated, work) = self
+            .snapshot
+            .tree_index
+            .query_descendant_directories_top_k(directory, limit)?;
+        Ok(DirectoryDescendantTopKPage {
+            snapshot_id: self.snapshot_id().to_string(),
+            directory: canonical,
+            limit,
+            entries,
+            truncated,
+            work,
+        })
     }
 
     /// Build-time memory/count summary of the shared directory index.

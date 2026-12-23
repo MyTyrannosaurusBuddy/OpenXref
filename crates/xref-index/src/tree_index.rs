@@ -59,17 +59,79 @@ pub struct DirectoryIndexStats {
     /// used by the prefix query: Vec<String> capacity estimate plus cloned key
     /// string capacities. In-memory estimate only, not RSS.
     pub basename_sorted_keys_estimated_heap_bytes: usize,
+    /// Estimated heap capacity of the snapshot-shared sorted directory-path
+    /// list used by the #120 descendant-directory Top-K query. Part of
+    /// `estimated_heap_bytes`; in-memory estimate only, not RSS.
+    pub directory_paths_sorted_estimated_heap_bytes: usize,
 }
 
 /// Default and hard cap for bounded path-prefix Quick Open Top-K.
 pub const DEFAULT_PATH_PREFIX_LIMIT: usize = 20;
 pub const MAX_PATH_PREFIX_LIMIT: usize = 100;
 
+/// Default and hard cap for bounded recursive descendant-directory Top-K.
+pub const DEFAULT_DIRECTORY_DESCENDANT_LIMIT: usize = 20;
+pub const MAX_DIRECTORY_DESCENDANT_LIMIT: usize = 100;
+/// Maximum accepted input UTF-8 byte length for a descendant-directory query.
+pub const MAX_DIRECTORY_DESCENDANT_PATH_BYTES: usize = 4096;
+
 /// Default and hard cap for bounded exact-basename Top-K (#86).
 pub const DEFAULT_BASENAME_LIMIT: usize = 20;
 pub const MAX_BASENAME_LIMIT: usize = 100;
 /// Maximum accepted UTF-8 byte length for an exact basename query.
 pub const MAX_BASENAME_BYTES: usize = 4096;
+
+/// One descendant directory returned by bounded recursive Top-K (#120).
+/// `path` is a canonical normalized workspace directory path (no leading or
+/// trailing slash; excluding the queried directory itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryDescendantEntry {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirectoryDescendantTopKWork {
+    pub algorithm: &'static str,
+    /// Directory-path lower-bound binary-search probes over the immutable
+    /// sorted directory list (query-time work only, excludes snapshot build).
+    pub binary_search_probes: usize,
+    /// Candidate directory paths checked sequentially after the lower bound
+    /// (at most `limit + 1`, including one truncation lookahead).
+    pub sequential_paths_checked: usize,
+    /// Total query-time directory path accesses: binary-search probes plus
+    /// sequential candidate checks. Build/preprocessing is accounted
+    /// separately and is never included in this counter.
+    pub paths_accessed: usize,
+    pub entries_returned: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryDescendantTopKPage {
+    /// Actual loaded snapshot id that answered the query.
+    pub snapshot_id: String,
+    /// Canonical normalized queried directory ("" for the snapshot root).
+    pub directory: String,
+    pub limit: usize,
+    /// Descendant directories ordered by canonical path UTF-8 bytes ascending;
+    /// excludes the queried directory itself and all files.
+    pub entries: Vec<DirectoryDescendantEntry>,
+    /// True when at least one additional descendant directory exists beyond K
+    /// (decided by the K+1 lookahead); false for an exact-K or empty result.
+    pub truncated: bool,
+    pub work: DirectoryDescendantTopKWork,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DirectoryDescendantQueryError {
+    #[error(
+        "directory descendant query snapshot pin {requested:?} does not match loaded snapshot {loaded:?}"
+    )]
+    SnapshotMismatch { requested: String, loaded: String },
+    #[error("directory descendant limit {limit} must be between 1 and {max}")]
+    InvalidLimit { limit: usize, max: usize },
+    #[error("invalid descendant directory: {message}")]
+    InvalidDirectory { message: String },
+}
 
 /// One file entry returned by bounded path-prefix Top-K. Ranking is exact
 /// normalized workspace path ascending (case-sensitive UTF-8/Unicode order).
@@ -251,6 +313,16 @@ struct DirChildren {
 ///     let _ = index.query_basename_prefix_top_k("a", 20, files);
 /// }
 /// ```
+///
+/// The descendant-directory helper is also crate-internal; external callers
+/// must use the pinned `Searcher::directory_descendant_top_k` entry:
+///
+/// ```compile_fail
+/// use xref_index::tree_index::PathDirectoryIndex;
+/// fn descendants(index: &PathDirectoryIndex) {
+///     let _ = index.query_descendant_directories_top_k("a/b", 20);
+/// }
+/// ```
 #[derive(Debug, Default)]
 pub struct PathDirectoryIndex {
     /// Key is the normalized directory path ("" is the workspace root).
@@ -270,6 +342,11 @@ pub struct PathDirectoryIndex {
     /// rows have been considered. Only key strings are cloned; file paths are
     /// reused from `files` and buckets are reused from `basename_order`.
     basename_sorted_keys: Vec<String>,
+    /// All non-empty canonical directory paths sorted in UTF-8 byte order
+    /// (#120). Built once per immutable snapshot; descendant-directory Top-K
+    /// binary-searches the segment-boundary prefix range and reads at most
+    /// K+1 paths without traversing or sorting the requested subtree.
+    dir_paths_sorted: Vec<String>,
     stats: DirectoryIndexStats,
 }
 
@@ -381,11 +458,24 @@ impl PathDirectoryIndex {
         }
         estimated_heap_bytes +=
             basename_estimated_heap_bytes + basename_sorted_keys_estimated_heap_bytes;
+        let mut dir_paths_sorted: Vec<String> = children
+            .keys()
+            .filter(|path| !path.is_empty())
+            .cloned()
+            .collect();
+        dir_paths_sorted.sort();
+        let mut directory_paths_sorted_estimated_heap_bytes =
+            dir_paths_sorted.capacity() * std::mem::size_of::<String>();
+        for path in &dir_paths_sorted {
+            directory_paths_sorted_estimated_heap_bytes += path.capacity();
+        }
+        estimated_heap_bytes += directory_paths_sorted_estimated_heap_bytes;
         Self {
             children,
             path_order,
             basename_order,
             basename_sorted_keys,
+            dir_paths_sorted,
             stats: DirectoryIndexStats {
                 directory_nodes,
                 child_dir_links,
@@ -395,6 +485,7 @@ impl PathDirectoryIndex {
                 basename_file_links,
                 basename_estimated_heap_bytes,
                 basename_sorted_keys_estimated_heap_bytes,
+                directory_paths_sorted_estimated_heap_bytes,
             },
         }
     }
@@ -847,12 +938,107 @@ impl PathDirectoryIndex {
         work.entries_returned = entries.len();
         (entries, has_more, work)
     }
+
+    /// Bounded recursive descendant-directory Top-K (#120).
+    ///
+    /// The returned directory is normalized with the shared canonical
+    /// relative-path rules (empty/`.`/leading/trailing/duplicate slashes and
+    /// `..` resolve to the same canonical directory; escaping `..` is
+    /// rejected). Matching is segment-boundary descendant-only: prefix
+    /// `"a/b"` matches `"a/b/..."` and never `"a/bc/..."`, the queried
+    /// directory itself or files. Entries are ordered by canonical path UTF-8
+    /// bytes ascending; K+1 lookahead only proves `truncated`.
+    ///
+    /// Query work is one lower-bound binary search over `dir_paths_sorted`
+    /// plus at most `limit + 1` sequential path checks; it never traverses or
+    /// sorts the requested subtree. The sorted directory list is built once
+    /// per immutable snapshot; its preprocessing cost is not counted in query
+    /// work.
+    ///
+    /// Crate-internal helper; external callers must use the pinned
+    /// `Searcher::directory_descendant_top_k` entry.
+    pub(crate) fn query_descendant_directories_top_k(
+        &self,
+        directory: &str,
+        limit: usize,
+    ) -> Result<
+        (
+            String,
+            Vec<DirectoryDescendantEntry>,
+            bool,
+            DirectoryDescendantTopKWork,
+        ),
+        DirectoryDescendantQueryError,
+    > {
+        if !(1..=MAX_DIRECTORY_DESCENDANT_LIMIT).contains(&limit) {
+            return Err(DirectoryDescendantQueryError::InvalidLimit {
+                limit,
+                max: MAX_DIRECTORY_DESCENDANT_LIMIT,
+            });
+        }
+        if directory.len() > MAX_DIRECTORY_DESCENDANT_PATH_BYTES {
+            return Err(DirectoryDescendantQueryError::InvalidDirectory {
+                message: format!(
+                    "directory path exceeds {MAX_DIRECTORY_DESCENDANT_PATH_BYTES} bytes"
+                ),
+            });
+        }
+        if directory.contains('\0') {
+            return Err(DirectoryDescendantQueryError::InvalidDirectory {
+                message: "directory path must not contain NUL".to_string(),
+            });
+        }
+        let canonical = xref_core::path::clean_rel_path(directory).ok_or_else(|| {
+            DirectoryDescendantQueryError::InvalidDirectory {
+                message: "directory path must not escape the snapshot root".to_string(),
+            }
+        })?;
+        let range_prefix = if canonical.is_empty() {
+            String::new()
+        } else {
+            format!("{canonical}/")
+        };
+        let mut work = DirectoryDescendantTopKWork {
+            algorithm: "sorted_directory_paths_prefix_binary_search",
+            ..Default::default()
+        };
+        let mut lo = 0usize;
+        let mut hi = self.dir_paths_sorted.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            work.binary_search_probes += 1;
+            if self.dir_paths_sorted[mid].as_str() < range_prefix.as_str() {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut entries = Vec::with_capacity(limit);
+        let mut truncated = false;
+        let mut index = lo;
+        while index < self.dir_paths_sorted.len() {
+            work.sequential_paths_checked += 1;
+            let path = &self.dir_paths_sorted[index];
+            if !path.starts_with(range_prefix.as_str()) {
+                break;
+            }
+            if entries.len() == limit {
+                truncated = true;
+                break;
+            }
+            entries.push(DirectoryDescendantEntry { path: path.clone() });
+            index += 1;
+        }
+        work.paths_accessed = work.binary_search_probes + work.sequential_paths_checked;
+        work.entries_returned = entries.len();
+        Ok((canonical, entries, truncated, work))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::{BTreeSet, HashSet};
     use std::time::Instant;
 
     fn dummy_meta(id: i64, path: String) -> FileMeta {
@@ -1747,5 +1933,372 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(truncated);
         assert_eq!(work.candidate_entries_accessed, 2);
+    }
+
+    fn descendant_paths_oracle(
+        files: &HashMap<i64, FileMeta>,
+        directory: &str,
+        limit: usize,
+    ) -> (String, Vec<DirectoryDescendantEntry>, bool) {
+        let canonical = xref_core::path::clean_rel_path(directory).unwrap();
+        let range = if canonical.is_empty() {
+            String::new()
+        } else {
+            format!("{canonical}/")
+        };
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        for meta in files.values() {
+            let parts: Vec<&str> = meta.path.split('/').collect();
+            for end in 1..parts.len() {
+                dirs.insert(parts[..end].join("/"));
+            }
+        }
+        let mut matches: Vec<DirectoryDescendantEntry> = dirs
+            .into_iter()
+            .filter(|path| path.starts_with(&range))
+            .map(|path| DirectoryDescendantEntry { path })
+            .collect();
+        matches.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        let truncated = matches.len() > limit;
+        matches.truncate(limit);
+        (canonical, matches, truncated)
+    }
+
+    #[test]
+    fn descendant_directory_aliases_segment_boundary_k_plus_one_missing_and_errors() {
+        let paths = [
+            "root.c",
+            "a/b/c/file.c",
+            "a/b/d/file.c",
+            "a/b!x/file.c",
+            "a/b2/file.c",
+            "a/bc/file.c",
+            "space dir/sub dir/file.c",
+            "中文 目录/子 目录/文件.c",
+            "deep/one/two/three/four.c",
+        ];
+        let files: HashMap<i64, FileMeta> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let id = index as i64 + 1;
+                (id, prefix_test_meta(id, (*path).to_string()))
+            })
+            .collect();
+        let index = PathDirectoryIndex::from_files(&files);
+        assert!(index.stats().directory_paths_sorted_estimated_heap_bytes > 0);
+        assert!(
+            index.stats().estimated_heap_bytes
+                >= index.stats().directory_paths_sorted_estimated_heap_bytes
+        );
+
+        // Same canonical directory under many alias spellings gives identical
+        // results; segment boundary excludes a/bc, a/b2 and a/b!x.
+        let (canonical, expected_ab, truncated_ab) = descendant_paths_oracle(&files, "a/b", 20);
+        assert_eq!(canonical, "a/b");
+        assert_eq!(
+            expected_ab
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a/b/c", "a/b/d"]
+        );
+        assert!(!truncated_ab);
+        for alias in [
+            "a/b", "/a/b/", "a/b/", "a//b", "a/./b", "a/x/../b", "a/b/../b", "a\\b",
+        ] {
+            let (dir, entries, truncated, work) =
+                index.query_descendant_directories_top_k(alias, 20).unwrap();
+            assert_eq!(dir, "a/b", "alias {alias:?}");
+            assert_eq!(entries, expected_ab, "alias {alias:?}");
+            assert!(!truncated, "alias {alias:?}");
+            assert_eq!(work.entries_returned, entries.len());
+            assert_eq!(
+                work.paths_accessed,
+                work.binary_search_probes + work.sequential_paths_checked
+            );
+        }
+        // Root aliases: "" / "/" / "." / "./" are identical and return all
+        // non-root directories, never files or root itself.
+        let (_, expected_root, truncated_root) = descendant_paths_oracle(&files, "", 100);
+        assert!(!truncated_root);
+        assert!(expected_root.iter().all(|entry| !entry.path.contains(".c")));
+        for alias in ["", "/", "///", ".", "./", ".//"] {
+            let (dir, entries, truncated, _) = index
+                .query_descendant_directories_top_k(alias, 100)
+                .unwrap();
+            assert_eq!(dir, "", "root alias {alias:?}");
+            assert_eq!(entries, expected_root, "root alias {alias:?}");
+            assert!(!truncated, "root alias {alias:?}");
+        }
+
+        // Full canonical path byte ordering including names with characters
+        // before/after '/' and deeply nested directories.
+        for (directory, limit) in [
+            ("a", 1usize),
+            ("a", 3),
+            ("a", 6),
+            ("a", 7),
+            ("space dir", 20),
+            ("中文 目录", 20),
+            ("deep/one", 20),
+            ("deep", 3),
+            ("deep", 4),
+        ] {
+            let (canonical, expected, truncated) =
+                descendant_paths_oracle(&files, directory, limit);
+            let (dir, entries, actual_truncated, work) = index
+                .query_descendant_directories_top_k(directory, limit)
+                .unwrap();
+            assert_eq!(dir, canonical, "{directory:?}/{limit}");
+            assert_eq!(entries, expected, "{directory:?}/{limit}");
+            assert_eq!(actual_truncated, truncated, "{directory:?}/{limit}");
+            assert!(
+                work.sequential_paths_checked <= limit + 1,
+                "{directory:?}/{limit}: {:?}",
+                work
+            );
+            assert_eq!(
+                work.paths_accessed,
+                work.binary_search_probes + work.sequential_paths_checked
+            );
+            assert_eq!(work.entries_returned, entries.len());
+        }
+        let (_, a_sorted, _) = descendant_paths_oracle(&files, "a", 100);
+        assert_eq!(
+            a_sorted
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a/b", "a/b!x", "a/b/c", "a/b/d", "a/b2", "a/bc"]
+        );
+
+        // Leaf directory, missing path and file path are complete empty (no
+        // fabricated matches); non-root self is excluded.
+        for directory in ["a/b/c", "missing/dir", "root.c", "a/b/c/file.c"] {
+            let (canonical, entries, truncated, work) = index
+                .query_descendant_directories_top_k(directory, 20)
+                .unwrap();
+            assert_eq!(canonical, directory, "{directory:?}");
+            assert!(entries.is_empty(), "{directory:?}");
+            assert!(!truncated, "{directory:?}");
+            assert_eq!(work.entries_returned, 0);
+            assert_eq!(
+                work.paths_accessed,
+                work.binary_search_probes + work.sequential_paths_checked
+            );
+        }
+
+        // Validation: limit 1..=100 no clamp; escaping .., NUL and overlong are
+        // typed InvalidDirectory; limit precedes directory validation.
+        for limit in [0usize, MAX_DIRECTORY_DESCENDANT_LIMIT + 1] {
+            match index.query_descendant_directories_top_k("a/b", limit) {
+                Err(DirectoryDescendantQueryError::InvalidLimit { limit: got, max }) => {
+                    assert_eq!(got, limit);
+                    assert_eq!(max, MAX_DIRECTORY_DESCENDANT_LIMIT);
+                }
+                other => panic!("expected InvalidLimit for {limit}, got {other:?}"),
+            }
+        }
+        for bad in ["..", "../a", "a/../../b"] {
+            assert!(
+                matches!(
+                    index.query_descendant_directories_top_k(bad, 20),
+                    Err(DirectoryDescendantQueryError::InvalidDirectory { .. })
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(
+            index.query_descendant_directories_top_k("a\0b", 20),
+            Err(DirectoryDescendantQueryError::InvalidDirectory { .. })
+        ));
+        assert!(matches!(
+            index.query_descendant_directories_top_k(
+                &"x".repeat(MAX_DIRECTORY_DESCENDANT_PATH_BYTES + 1),
+                20,
+            ),
+            Err(DirectoryDescendantQueryError::InvalidDirectory { .. })
+        ));
+        assert!(matches!(
+            index.query_descendant_directories_top_k("..", 0),
+            Err(DirectoryDescendantQueryError::InvalidLimit { .. })
+        ));
+        let boundary = index
+            .query_descendant_directories_top_k(
+                &"x".repeat(MAX_DIRECTORY_DESCENDANT_PATH_BYTES),
+                MAX_DIRECTORY_DESCENDANT_LIMIT,
+            )
+            .unwrap();
+        assert!(boundary.1.is_empty());
+        assert!(!boundary.2);
+    }
+
+    #[test]
+    fn descendant_directory_10k_100k_deep_wide_work_and_preprocessing_are_reported() {
+        #[derive(Debug)]
+        struct Built {
+            files: HashMap<i64, FileMeta>,
+            index: PathDirectoryIndex,
+            build_ms: f64,
+        }
+        fn build_corpus(total_files: usize) -> Built {
+            let mut paths: Vec<String> = Vec::new();
+            // Fixed target subtree: 21 direct children plus a 16-level chain.
+            for index in 0..21 {
+                paths.push(format!("target/d{index:02}/f.c"));
+            }
+            let mut deep = String::from("target/deep");
+            for level in 0..16 {
+                deep.push_str(&format!("/l{level}"));
+            }
+            deep.push_str("/f.c");
+            paths.push(deep);
+            // Same-prefix siblings must never leak into target results.
+            paths.extend([
+                "target2/f.c".to_string(),
+                "target-other/f.c".to_string(),
+                "targetx/f.c".to_string(),
+            ]);
+            // Many files under one directory (directory-poor, file-heavy).
+            let wide_files = total_files / 2;
+            for index in 0..wide_files {
+                paths.push(format!("wide/f{index:06}.c"));
+            }
+            // Many unrelated directories (repeated prefixes, unique dirs).
+            let remaining = total_files - paths.len();
+            for index in 0..remaining {
+                paths.push(format!("noise/p{index:06}/n.c"));
+            }
+            assert_eq!(paths.len(), total_files);
+            let mut files = HashMap::with_capacity(total_files);
+            for (position, path) in paths.into_iter().enumerate() {
+                let id = position as i64 + 1;
+                files.insert(id, prefix_test_meta(id, path));
+            }
+            let started = Instant::now();
+            let index = PathDirectoryIndex::from_files(&files);
+            let build_ms = started.elapsed().as_secs_f64() * 1000.0;
+            Built {
+                files,
+                index,
+                build_ms,
+            }
+        }
+
+        let ten = build_corpus(10_000);
+        let hundred = build_corpus(100_000);
+        let ten_stats = ten.index.stats();
+        let hundred_stats = hundred.index.stats();
+        assert!(hundred_stats.directory_nodes > ten_stats.directory_nodes);
+        assert!(
+            hundred_stats.directory_paths_sorted_estimated_heap_bytes
+                > ten_stats.directory_paths_sorted_estimated_heap_bytes
+        );
+        assert!(
+            ten_stats.estimated_heap_bytes >= ten_stats.directory_paths_sorted_estimated_heap_bytes
+        );
+
+        let (ten_canonical, ten_entries, ten_truncated, ten_work) = ten
+            .index
+            .query_descendant_directories_top_k("target", 20)
+            .unwrap();
+        let (hundred_canonical, hundred_entries, hundred_truncated, hundred_work) = hundred
+            .index
+            .query_descendant_directories_top_k("target", 20)
+            .unwrap();
+        let (_, expected, expected_truncated) = descendant_paths_oracle(&ten.files, "target", 20);
+        assert_eq!(ten_canonical, "target");
+        assert_eq!(hundred_canonical, "target");
+        assert_eq!(ten_entries, expected);
+        assert_eq!(hundred_entries, expected);
+        assert!(ten_truncated && expected_truncated);
+        assert_eq!(hundred_truncated, expected_truncated);
+        assert_eq!(ten_entries.len(), 20);
+        assert_eq!(
+            ten_entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            (0..20)
+                .map(|index| format!("target/d{index:02}"))
+                .collect::<Vec<_>>()
+        );
+        for (label, work, directory_nodes) in [
+            ("10k", ten_work, ten_stats.directory_nodes),
+            ("100k", hundred_work, hundred_stats.directory_nodes),
+        ] {
+            assert_eq!(
+                work.algorithm,
+                "sorted_directory_paths_prefix_binary_search"
+            );
+            assert_eq!(work.sequential_paths_checked, 21, "{label}");
+            assert!(work.sequential_paths_checked <= 21, "{label}");
+            assert_eq!(
+                work.paths_accessed,
+                work.binary_search_probes + work.sequential_paths_checked,
+                "{label}"
+            );
+            let max_probes = directory_nodes.ilog2() as usize + 1;
+            assert!(
+                work.binary_search_probes <= max_probes,
+                "{label}: probes {} > bound {max_probes}",
+                work.binary_search_probes
+            );
+            assert_eq!(work.entries_returned, 20, "{label}");
+        }
+        assert_eq!(
+            ten_work.sequential_paths_checked,
+            hundred_work.sequential_paths_checked
+        );
+        assert!(
+            hundred_work.binary_search_probes >= ten_work.binary_search_probes
+                && hundred_work.binary_search_probes - ten_work.binary_search_probes <= 4
+        );
+
+        // Deep query returns complete descendants and visits at most K+1 paths.
+        let (_, deep_entries, deep_truncated, deep_work) = hundred
+            .index
+            .query_descendant_directories_top_k("target/deep", 20)
+            .unwrap();
+        assert_eq!(deep_entries.len(), 16);
+        assert!(!deep_truncated);
+        assert_eq!(deep_work.entries_returned, 16);
+        assert!(deep_work.sequential_paths_checked <= 21);
+        assert!(deep_entries[0].path == "target/deep/l0");
+        assert!(
+            deep_entries[15].path
+                == "target/deep/l0/l1/l2/l3/l4/l5/l6/l7/l8/l9/l10/l11/l12/l13/l14/l15"
+        );
+
+        // Wide/many-file directory itself has no descendant directories: its
+        // many files never expand query access.
+        let (_, wide_entries, wide_truncated, wide_work) = hundred
+            .index
+            .query_descendant_directories_top_k("wide", 20)
+            .unwrap();
+        assert!(wide_entries.is_empty());
+        assert!(!wide_truncated);
+        assert_eq!(wide_work.paths_accessed, wide_work.binary_search_probes);
+
+        eprintln!(
+            "directory descendant 10k/100k diagnostic: 10k files={} nodes={} sorted_heap={} build_ms={:.3} entries={} probes={} sequential={} paths_accessed={} | 100k files={} nodes={} sorted_heap={} build_ms={:.3} entries={} probes={} sequential={} paths_accessed={}",
+            ten.files.len(),
+            ten_stats.directory_nodes,
+            ten_stats.directory_paths_sorted_estimated_heap_bytes,
+            ten.build_ms,
+            ten_entries.len(),
+            ten_work.binary_search_probes,
+            ten_work.sequential_paths_checked,
+            ten_work.paths_accessed,
+            hundred.files.len(),
+            hundred_stats.directory_nodes,
+            hundred_stats.directory_paths_sorted_estimated_heap_bytes,
+            hundred.build_ms,
+            hundred_entries.len(),
+            hundred_work.binary_search_probes,
+            hundred_work.sequential_paths_checked,
+            hundred_work.paths_accessed,
+        );
     }
 }

@@ -821,6 +821,58 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
 - **明确未覆盖**：无前缀/autocomplete、位置跳转/多定义、HTTP/Web/CLI、跨项目；
   不改正式 schema/format；不把本结果外推到 AOSP/全量服务 SLO。
 
+## 固定快照递归后代目录 Top-K（#120）
+
+- **仅 library**：新增 `Searcher::directory_descendant_top_k(snapshot_id, directory, limit)`；
+  低层 `PathDirectoryIndex::query_descendant_directories_top_k` 保持
+  `pub(crate)` 且有 compile_fail doctest；不改旧 `depth=1`/旧递归 HTTP、
+  HTTP/UI/CLI、分页/光标/复杂谓词或正式 schema/`INDEX_FORMAT`。
+- **输入与别名**：`directory` 使用共享规范相对路径规则
+  `xref_core::path::clean_rel_path` 规范化：空串/`/`/`.`/`./` 均为根；
+  首尾斜杠、重复分隔符（`a//b`）、`.`/`..`（如 `a/x/../b`）及反斜杠写法
+  解析到同一规范目录并返回同一结果集；逃出根的 `..`（如 `..`、`a/../../b`）、
+  NUL、超过 4096 UTF-8 字节返回 typed `InvalidDirectory`；limit 默认 20、
+  上限 100、不 clamp（`InvalidLimit`）；错 pin 最先 typed `SnapshotMismatch`，
+  不回退 CURRENT。
+- **精确后代语义与排序**：只返回规范后代目录，不含查询目录自身与任何文件；
+  以路径段边界匹配（`a/b` 只匹配 `a/b/...`，绝不混入 `a/bc`、`a/b2`、
+  `a/b!x`）；按规范路径 UTF-8 字节升序稳定排序；K+1 lookahead 只证明
+  `truncated`，不推断总数；缺路径、叶目录、文件路径返回 complete empty。
+- **有界性（预处理与查询分开）**：`PathDirectoryIndex::from_files` 在快照加载时
+  从已有 `children` 目录键一次性构建排序的 `dir_paths_sorted: Vec<String>`
+  （预处理 O(D log D)，新统计字段
+  `DirectoryIndexStats::directory_paths_sorted_estimated_heap_bytes` 计入
+  `estimated_heap_bytes`）；查询只做一次针对 `dir/<segment-boundary>` 前缀的
+  下界二分 + 最多 K+1 个顺序路径检查，不遍历/不 collect 请求子树、不排序、
+  不触碰无关目录/文件；work 字段 `binary_search_probes`、
+  `sequential_paths_checked`、`paths_accessed = probes + sequential`、
+  `entries_returned` 只计查询期实际路径访问，不含预处理构建成本。旧
+  `tree_with_work`/`tree_page` 的 depth=1/递归行为未改。
+- **真实 Git 两代与独立 oracle**：
+  `crates/xref-index/tests/directory_descendant.rs` 索引真实 Git 仓库两代，
+  oracle 直接由 `git ls-tree -r --name-only -z <commit>` 枚举每个 tracked 文件
+  的所有祖先目录、独立过滤/排序/K+1，与库结果逐项对拍：A/B 移动/删除/新增
+  （`a/b/d` -> `a/b/e`、删 `a/bc`、加 `a/b/f/g`、新目录/Unicode/空格）、兄弟
+  同前缀不混入、根/叶/缺失/文件路径、K=1/20/21 边界、别名同页、错 pin typed
+  拒绝、CURRENT 推进 B 后旧 A 隔离返回 A、dirty 工作树不可见、retained A 可
+  显式打开且请求不改 CURRENT/generation；旧 `tree("a/b", 1)` 直接子项不变。
+- **10k/100k 深宽实测**（`cargo test --locked -p xref-index --lib
+  tree_index::tests::descendant_directory -- --nocapture`，单次 WSL debug 观察，
+  非 SLO；50k 文件在单个 `wide/` 目录下，其余约 5 万独立目录 + 固定 target
+  子树）：
+  - 10,000 files：directory nodes 5,020，sorted-dir heap 262,150 B，预处理
+    `from_files` 110.408 ms；查询 `target` limit 20：entries 20、truncated、
+    binary_search_probes 12、sequential_paths_checked 21、paths_accessed 33；
+  - 100,000 files：directory nodes 50,020，sorted-dir heap 2,223,406 B，预处理
+    `from_files` 1429.880 ms；查询 `target` limit 20：entries 20、truncated、
+    binary_search_probes 16、sequential_paths_checked 21、paths_accessed 37；
+  - 查询顺序访问数不随无关文件/目录数线性增长（100k 仅 +4 次二分探测），
+    最坏 `sequential_paths_checked <= K+1`；`wide/` 大量文件不产生目录访问；
+    deep 查询 `target/deep` 返回 16 个完整后代并 `sequential<=21`。实际
+    debug 构建/查询耗时仅作预处理与查询成本分离记录，不是生产性能承诺。
+- **明确未覆盖**：无 HTTP/UI/CLI、无续页/cursor/total、无跨项目/谓词过滤、
+  不改旧递归 HTTP/depth=1 行为、不改正式 schema/format。
+
 ## 对拍与隔离测试
 
 `crates/xref-index/tests/tree_index.rs`（14 项集成测试，含 #38 基础/分页 7 项、#60 2 项、#74 1 项、#86 2 项、#89 2 项；低层 #86/#89 合成 10k/100k 计数测试在 `src/tree_index.rs` 模块单测）：
