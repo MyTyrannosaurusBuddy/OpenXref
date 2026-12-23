@@ -14,6 +14,7 @@ pub mod store;
 pub mod symbol_location;
 pub mod symbol_prefix;
 pub mod symbol_substring;
+pub mod symbol_substring_offline_router;
 pub mod symbol_trigram_offline;
 pub mod tree_index;
 

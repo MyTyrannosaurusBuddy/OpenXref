@@ -135,6 +135,9 @@ jobs:
       - name: Symbol substring trigram sidecar harness negative controls
         shell: bash
         run: python3 tools/test_bench_symbol_substring_trigram_sidecar.py -v
+      - name: Symbol substring offline short/long routing harness negative controls
+        shell: bash
+        run: python3 tools/test_bench_symbol_substring_trigram_routing.py -v
       - name: Release gate unit tests
         shell: bash
         run: |
