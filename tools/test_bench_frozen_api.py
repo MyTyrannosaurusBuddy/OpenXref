@@ -295,6 +295,10 @@ class BenchFrozenApiTests(unittest.TestCase):
             module.classify_response(200, dict(good_search, complete=True, truncated=True), "search", PIN)[0],
             "partial",
         )
+        self.assertEqual(
+            module.classify_response(200, dict(good_search, hits=[1]), "search", PIN)[0],
+            "error",
+        )
         # busy / error codes.
         self.assertEqual(module.classify_response(503, {"code": "busy"}, "search", PIN)[0], "busy")
         self.assertEqual(module.classify_response(200, {"code": "busy"}, "search", PIN)[0], "busy")

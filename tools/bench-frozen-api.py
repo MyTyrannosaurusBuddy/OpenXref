@@ -276,8 +276,10 @@ def classify_response(
             return "partial", None, "refs_evidence_partial"
         return "success", None, None
     if kind == "search":
+        hits = payload.get("hits")
         if not (
-            isinstance(payload.get("hits"), list)
+            isinstance(hits, list)
+            and all(isinstance(hit, dict) for hit in hits)
             and isinstance(payload.get("complete"), bool)
             and isinstance(payload.get("truncated"), bool)
         ):
