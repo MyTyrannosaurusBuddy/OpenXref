@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import http.client
 import http.server
 import importlib.metadata
@@ -12,6 +14,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -191,6 +194,9 @@ class LockAndErrorTest(unittest.TestCase):
             "jsonschema",
             "starlette",
             "uvicorn",
+            "cryptography",
+            "cffi",
+            "pycparser",
         ):
             self.assertIn(required, names)
         self.assertEqual(len(names), len(entries))
@@ -203,8 +209,48 @@ class LockAndErrorTest(unittest.TestCase):
         self.assertEqual(sdk["version"], "1.27.0")
         self.assertEqual(sdk["expected_version"], "1.27.0")
         self.assertIn("mcp", sdk["module_file"].replace("\\", "/"))
-        self.assertEqual(len(sdk["locked_dependencies"]), len(M.parse_requirements_lock(REQUIREMENTS)))
+        applicable = [
+            entry
+            for entry in M.parse_requirements_lock(REQUIREMENTS)
+            if M.lock_marker_applies(entry[2])
+        ]
+        self.assertEqual(len(sdk["locked_dependencies"]), len(applicable))
         self.assertNotIn("MISSING", sdk["locked_dependencies"].values())
+        for name in ("cryptography", "cffi", "pycparser"):
+            self.assertIn(name, sdk["locked_dependencies"])
+
+    def test_missing_or_wrong_transitive_dependency_is_typed_failure(self) -> None:
+        if importlib.util.find_spec("mcp") is None:
+            self.skipTest("official mcp SDK not installed")
+        real_version = importlib.metadata.version
+
+        def missing(name: str) -> str:
+            if name.lower() == "cryptography":
+                raise importlib.metadata.PackageNotFoundError(name)
+            return real_version(name)
+
+        with mock.patch.object(M.importlib.metadata, "version", side_effect=missing):
+            with self.assertRaises(M.InteropError) as missing_err:
+                M.check_sdk_dependency()
+            self.assertEqual(missing_err.exception.code, "sdk_dependency_mismatch")
+            mismatches = missing_err.exception.details["mismatches"]
+            self.assertTrue(
+                any(item["name"].lower() == "cryptography" and item["installed"] is None for item in mismatches)
+            )
+
+        def wrong(name: str) -> str:
+            if name.lower() == "cffi":
+                return "0.0.0-wrong"
+            return real_version(name)
+
+        with mock.patch.object(M.importlib.metadata, "version", side_effect=wrong):
+            with self.assertRaises(M.InteropError) as wrong_err:
+                M.check_sdk_dependency()
+            self.assertEqual(wrong_err.exception.code, "sdk_dependency_mismatch")
+            mismatches = wrong_err.exception.details["mismatches"]
+            self.assertTrue(
+                any(item["name"].lower() == "cffi" and item["installed"] == "0.0.0-wrong" for item in mismatches)
+            )
 
     def test_missing_or_wrong_sdk_is_typed_failure(self) -> None:
         with mock.patch.object(
@@ -243,6 +289,38 @@ class LockAndErrorTest(unittest.TestCase):
             M.check_error_envelope(
                 {**call, "structured": {**envelope, "response": {"x": 1}}}, 409
             )
+
+    def test_run_deadline_bounds_sync_command_and_rejects_subsequent_stage(self) -> None:
+        deadline = M.RunDeadline(0.25)
+        started = time.monotonic()
+        with self.assertRaises(M.InteropError) as err:
+            M.run_checked(
+                [sys.executable, "-c", "import time; time.sleep(2)"],
+                5,
+                deadline=deadline,
+            )
+        elapsed = time.monotonic() - started
+        self.assertEqual(err.exception.code, "overall_timeout")
+        self.assertLess(elapsed, 1.5)
+        self.assertTrue(deadline.expired())
+        with self.assertRaises(M.InteropError) as after:
+            M.run_checked([sys.executable, "-c", "print('must-not-run')"], 5, deadline=deadline)
+        self.assertEqual(after.exception.code, "overall_timeout")
+
+    def test_expired_deadline_stops_before_sdk_or_fixture_setup(self) -> None:
+        args = argparse.Namespace(binary=None, timeout=5.0, overall_timeout=0.05)
+        report = M.build_report_preamble(args)
+        deadline = M.RunDeadline(0.01)
+        time.sleep(0.03)
+        with mock.patch.object(
+            M, "check_sdk_dependency", side_effect=AssertionError("sdk check must not run")
+        ), mock.patch.object(
+            M.tempfile, "mkdtemp", side_effect=AssertionError("temp fixture must not be created")
+        ):
+            with self.assertRaises(M.InteropError) as err:
+                asyncio.run(M.verify_interop(args, report, deadline))
+        self.assertEqual(err.exception.code, "overall_timeout")
+        self.assertIsNone(M._ACTIVE_DEADLINE)
 
     def test_invalid_argument_fails_nonzero_with_pure_json_stdout(self) -> None:
         result = subprocess.run(
@@ -401,8 +479,27 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)
         self.assertTrue(report["cleanup"]["sdk_children_closed"])
+        self.assertIs(report["cleanup_ok"], True)
+        self.assertIn("cleanup_timeout_s", report["cleanup"])
+        self.assertIn("cleanup_ms", report["cleanup"])
         self.assertEqual(report["proxy_requests"]["a_count"], 14)
         self.assertEqual(report["proxy_requests"]["b_count"], 7)
+
+    def test_cleanup_failure_is_not_reported_as_success(self) -> None:
+        binary = str(Path(os.environ["XREF_BIN"]).resolve())
+        args = argparse.Namespace(binary=binary, timeout=60.0, overall_timeout=180.0)
+        report = M.build_report_preamble(args)
+        real_remove = M.remove_tree_with_retry
+        with mock.patch.object(M, "remove_tree_with_retry", return_value=False):
+            with self.assertRaises(M.InteropError) as err:
+                asyncio.run(M.run_async(args, report))
+        self.assertEqual(err.exception.code, "cleanup_failed")
+        self.assertIs(report.get("cleanup_ok"), False)
+        self.assertIs(report["cleanup"]["temp_dir_removed"], False)
+        self.assertIn("temp_dir_not_removed", report["cleanup"]["cleanup_errors"])
+        temp_root = report["cleanup"].get("temp_root")
+        if temp_root:
+            self.assertTrue(real_remove(Path(temp_root), attempts=30))
 
     def test_missing_binary_returns_nonzero_structured_error(self) -> None:
         result = subprocess.run(

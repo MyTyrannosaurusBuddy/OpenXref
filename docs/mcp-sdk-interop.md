@@ -8,7 +8,8 @@
 ## 固定依赖
 
 - 依赖锁文件：`tools/mcp-sdk-requirements.txt`（`mcp==1.27.0` 及安装时全部传递
-  依赖精确版本；`pywin32` 仅 Windows 启用）。
+  依赖精确版本，含 `pyjwt[crypto]` 带入的 `cryptography==51.0.1`、
+  `cffi==2.1.1`、`pycparser==3.12`；`pywin32` 仅 Windows 启用）。
 - 可复现安装：
   ```pwsh
   python -m pip install -r tools/mcp-sdk-requirements.txt
@@ -25,10 +26,14 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
 ```
 
 脚本仅向 stdout 输出一个 JSON 报告（`schema=openxref-mcp-sdk-interop-v1`）；
-通过退出码 0，任何失败退出码非 0 且带 `error.code/message`；具备单操作超时、
-整体超时、SDK 子进程/`xref serve`/代理清理和临时目录移除（报告记录实际清理
-状态）。只访问合成临时 fixture 与 loopback，不调用付费模型、外部服务、私有
-代码或用户开发端。
+通过退出码 0，任何失败退出码非 0 且带 `error.code/message`。整体 deadline 会
+传递剩余预算到每个同步子进程/HTTP 调用和 SDK await，并在每个同步阶段前后
+拒绝后续阶段，超时不会继续推进 fixture、server 或后续检查；清理使用独立有界
+预算（`cleanup_timeout_s`、单独记录 `cleanup_ms`）且只在工作流 deadline 之外
+执行。SDK 子进程关闭、`xref serve` 停止、代理停止和临时目录移除均记录实际
+结果；任一清理失败或无错误地失败时以 typed `cleanup_failed`（或原错误）非零
+退出，不会报告 `ok=true`。只访问合成临时 fixture 与 loopback，不调用付费模型、
+外部服务、私有代码或用户开发端。
 
 ## 覆盖内容
 

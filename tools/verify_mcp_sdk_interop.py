@@ -67,6 +67,8 @@ PROMPT_MARKER_BASENAME = "must_not_be_created_by_prompt_data.txt"
 SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_OVERALL_TIMEOUT = 240.0
+CLEANUP_TIMEOUT = 15.0
+_ACTIVE_DEADLINE: "RunDeadline | None" = None
 
 
 class InteropError(Exception):
@@ -90,6 +92,42 @@ def check(condition: Any, code: str, message: str, details: Any = None) -> None:
         raise InteropError(code, message, details)
 
 
+class RunDeadline:
+    """Monotonic overall workflow deadline with explicit remaining-budget checks."""
+
+    def __init__(self, timeout: float):
+        self.timeout = float(timeout)
+        self.started = time.monotonic()
+        self.deadline = self.started + self.timeout
+
+    def expired(self) -> bool:
+        return time.monotonic() >= self.deadline
+
+    def remaining(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise InteropError(
+                "overall_timeout",
+                f"verification exceeded overall timeout {self.timeout}s",
+            )
+        return remaining
+
+    def check(self, stage: str = "") -> None:
+        if self.expired():
+            raise InteropError(
+                "overall_timeout",
+                f"verification exceeded overall timeout {self.timeout}s"
+                + (f" before {stage}" if stage else ""),
+            )
+
+    def budget(self, requested: float) -> float:
+        return min(float(requested), self.remaining())
+
+
+def effective_deadline(deadline: "RunDeadline | None" = None) -> "RunDeadline | None":
+    return deadline if deadline is not None else _ACTIVE_DEADLINE
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -108,19 +146,20 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def remove_tree_with_retry(root: Path, attempts: int = 10) -> None:
-    """Remove our own temp directory; retry briefly on Windows handle release."""
+def remove_tree_with_retry(root: Path, attempts: int = 10) -> bool:
+    """Remove our own temp directory; return True only when it is actually gone."""
     for _ in range(attempts):
         if not root.exists():
-            return
+            return True
         try:
             shutil.rmtree(root)
-            return
+            return not root.exists()
         except OSError:
             for path in root.rglob("*"):
                 with contextlib.suppress(OSError):
                     os.chmod(path, 0o700)
             time.sleep(0.15)
+    return not root.exists()
 
 
 def terminate_process(proc: subprocess.Popen) -> None:
@@ -137,7 +176,16 @@ def terminate_process(proc: subprocess.Popen) -> None:
             pass
 
 
-def run_checked(command: list[str], timeout: float, cwd: Path | None = None) -> subprocess.CompletedProcess:
+def run_checked(
+    command: list[str],
+    timeout: float,
+    cwd: Path | None = None,
+    deadline: "RunDeadline | None" = None,
+) -> subprocess.CompletedProcess:
+    deadline = effective_deadline(deadline)
+    if deadline is not None:
+        deadline.check("command start")
+    effective_timeout = deadline.budget(timeout) if deadline is not None else timeout
     try:
         result = subprocess.run(
             command,
@@ -146,17 +194,25 @@ def run_checked(command: list[str], timeout: float, cwd: Path | None = None) -> 
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            timeout=effective_timeout,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
+        if deadline is not None and deadline.expired():
+            raise InteropError(
+                "overall_timeout",
+                f"verification exceeded overall timeout {deadline.timeout}s",
+                {"stdout": _as_text(exc.stdout)[-2000:], "stderr": _as_text(exc.stderr)[-2000:]},
+            ) from exc
         raise InteropError(
             "timeout",
-            f"command timed out after {timeout}s: {' '.join(command)}",
+            f"command timed out after {effective_timeout}s: {' '.join(command)}",
             {"stdout": _as_text(exc.stdout)[-2000:], "stderr": _as_text(exc.stderr)[-2000:]},
         ) from exc
     except OSError as exc:
         raise InteropError("command_failed", f"cannot start {' '.join(command)}: {exc}") from exc
+    if deadline is not None:
+        deadline.check("command completion")
     return result
 
 
@@ -172,8 +228,10 @@ def resolve_binary(value: str | None) -> Path:
     return binary
 
 
-def binary_metadata(binary: Path, timeout: float) -> dict[str, Any]:
-    result = run_checked([str(binary), "build-info"], timeout)
+def binary_metadata(binary: Path, timeout: float, deadline: "RunDeadline | None" = None) -> dict[str, Any]:
+    result = run_checked([str(binary), "build-info"], timeout, deadline=deadline)
+    if deadline is not None:
+        deadline.check("binary metadata completion")
     check(
         result.returncode == 0,
         "binary_failed",
@@ -599,17 +657,39 @@ def validate_ref_sequence(expected: list[dict[str, Any]], actual: list[dict[str,
 # Process / HTTP / proxy
 
 
+def _http_timeout(timeout: float) -> float:
+    deadline = effective_deadline()
+    if deadline is None:
+        return timeout
+    deadline.check("HTTP request")
+    return deadline.budget(timeout)
+
+
+def _http_finished() -> None:
+    deadline = effective_deadline()
+    if deadline is not None:
+        deadline.check("HTTP completion")
+
+
 def http_get_json(url: str, timeout: float) -> tuple[int, Any]:
+    effective_timeout = _http_timeout(timeout)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(url, timeout=timeout) as response:
+        with opener.open(url, timeout=effective_timeout) as response:
             status = response.status
             raw = response.read()
     except urllib.error.HTTPError as exc:
         status = exc.code
         raw = exc.read()
     except Exception as exc:
+        deadline = effective_deadline()
+        if deadline is not None and deadline.expired():
+            raise InteropError(
+                "overall_timeout",
+                f"verification exceeded overall timeout {deadline.timeout}s",
+            ) from exc
         raise InteropError("http_failed", f"HTTP GET failed for {url}: {exc}") from exc
+    _http_finished()
     try:
         body = json.loads(raw.decode("utf-8"))
     except Exception as exc:
@@ -622,6 +702,7 @@ def http_get_json(url: str, timeout: float) -> tuple[int, Any]:
 
 
 def http_post_json(url: str, body: Any, timeout: float) -> tuple[int, Any]:
+    effective_timeout = _http_timeout(timeout)
     data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -631,14 +712,21 @@ def http_post_json(url: str, body: Any, timeout: float) -> tuple[int, Any]:
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=timeout) as response:
+        with opener.open(request, timeout=effective_timeout) as response:
             status = response.status
             raw = response.read()
     except urllib.error.HTTPError as exc:
         status = exc.code
         raw = exc.read()
     except Exception as exc:
+        deadline = effective_deadline()
+        if deadline is not None and deadline.expired():
+            raise InteropError(
+                "overall_timeout",
+                f"verification exceeded overall timeout {deadline.timeout}s",
+            ) from exc
         raise InteropError("http_failed", f"HTTP POST failed for {url}: {exc}") from exc
+    _http_finished()
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except Exception as exc:
@@ -670,10 +758,15 @@ class RealServer:
         self._stdout = open(self.stdout_path, "wb")
         self._stderr = open(self.stderr_path, "wb")
         self.proc: subprocess.Popen | None = None
+        self.stop_errors: list[str] = []
+        self.stopped_ok = False
         start = time.monotonic()
-        deadline = start + timeout
+        local_deadline = start + timeout
         last_error = ""
         try:
+            active = effective_deadline()
+            if active is not None:
+                active.check("server spawn")
             try:
                 self.proc = subprocess.Popen(
                     [
@@ -696,7 +789,9 @@ class RealServer:
                 raise InteropError("command_failed", f"cannot start xref serve: {exc}") from exc
             while True:
                 now = time.monotonic()
-                if now >= deadline:
+                if active is not None:
+                    active.check("server ready")
+                if now >= local_deadline:
                     raise InteropError(
                         "server_timeout",
                         f"xref serve {label} did not become ready within {timeout}s",
@@ -708,18 +803,27 @@ class RealServer:
                         f"xref serve {label} exited before healthy with {self.proc.returncode}",
                         self.logs(),
                     )
+                wait_budget = max(0.1, min(2.0, local_deadline - now))
+                if active is not None:
+                    wait_budget = min(wait_budget, active.remaining())
                 try:
                     status, body = http_get_json(
-                        f"{self.url}/api/v1/health", min(2.0, max(0.1, deadline - now))
+                        f"{self.url}/api/v1/health", wait_budget
                     )
                 except InteropError as exc:
+                    if exc.code == "overall_timeout":
+                        raise
                     last_error = exc.message
                 else:
                     if status == 200 and isinstance(body, dict) and body.get("ready") is True:
+                        if active is not None:
+                            active.check("server ready")
                         self.health = body
                         return
                     last_error = f"status={status} body={body!r}"
-                remaining = deadline - time.monotonic()
+                remaining = local_deadline - time.monotonic()
+                if active is not None:
+                    remaining = min(remaining, active.remaining())
                 if remaining <= 0:
                     continue
                 time.sleep(min(0.03, remaining))
@@ -740,14 +844,23 @@ class RealServer:
         return {"stdout": tail(self.stdout_path), "stderr": tail(self.stderr_path)}
 
     def stop(self) -> None:
+        errors: list[str] = []
         if self.proc is not None:
-            terminate_process(self.proc)
-            self.proc = None
+            try:
+                terminate_process(self.proc)
+            except Exception as exc:
+                errors.append(f"terminate:{type(exc).__name__}")
+            if self.proc.poll() is None:
+                errors.append("process_still_running")
+            else:
+                self.proc = None
         for handle in (self._stdout, self._stderr):
             try:
                 handle.close()
-            except OSError:
-                pass
+            except OSError as exc:
+                errors.append(f"close:{type(exc).__name__}")
+        self.stop_errors = errors
+        self.stopped_ok = not errors and self.proc is None
 
 
 class RecordingProxy:
@@ -761,6 +874,8 @@ class RecordingProxy:
         self.timeout = timeout
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
+        self.stop_errors: list[str] = []
+        self.stopped_ok = False
         proxy = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -829,11 +944,23 @@ class RecordingProxy:
             return list(self.requests)
 
     def stop(self) -> None:
-        with contextlib.suppress(Exception):
+        errors: list[str] = []
+        try:
             self.httpd.shutdown()
-        with contextlib.suppress(Exception):
+        except Exception as exc:
+            errors.append(f"shutdown:{type(exc).__name__}")
+        try:
             self.httpd.server_close()
-        self.thread.join(timeout=5)
+        except Exception as exc:
+            errors.append(f"server_close:{type(exc).__name__}")
+        try:
+            self.thread.join(timeout=5)
+        except Exception as exc:
+            errors.append(f"join:{type(exc).__name__}")
+        if self.thread.is_alive():
+            errors.append("thread_alive")
+        self.stop_errors = errors
+        self.stopped_ok = not errors and not self.thread.is_alive()
 
 
 # ---------------------------------------------------------------------------
@@ -873,6 +1000,7 @@ class SdkClient:
         log_dir: Path,
         label: str,
         workdir: Path,
+        deadline: "RunDeadline | None" = None,
     ):
         self.mcp = mcp_module
         self.binary = binary
@@ -882,17 +1010,24 @@ class SdkClient:
         self.label = label
         self.log_dir = log_dir
         self.workdir = workdir
+        self.deadline = deadline
         self.request_count = 0
         self.session: Any = None
         self.init_result: Any = None
         self._stack: contextlib.AsyncExitStack | None = None
         self._errlog_path = log_dir / f"{label}.sdk.stderr.log"
         self._errlog = None
+        self.cleanup_errors: list[str] = []
+        self.cleanup_ok = False
+        self.cleanup_ms = 0.0
 
     async def __aenter__(self) -> "SdkClient":
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
+        active = effective_deadline(self.deadline)
+        if active is not None:
+            active.check("SDK spawn")
         self._errlog = open(self._errlog_path, "w+", encoding="utf-8")
         stack = contextlib.AsyncExitStack()
         self._stack = stack
@@ -906,29 +1041,39 @@ class SdkClient:
                 stdio_client(params, errlog=self._errlog)
             )
             self.session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
-            self.init_result = await asyncio.wait_for(
-                self.session.initialize(), timeout=self.timeout
+            init_timeout = (
+                active.budget(self.timeout) if active is not None else self.timeout
             )
+            self.init_result = await asyncio.wait_for(
+                self.session.initialize(), timeout=init_timeout
+            )
+            if active is not None:
+                active.check("SDK initialize completion")
         except BaseException:
             await self.aclose()
             raise
         return self
 
     async def aclose(self) -> None:
+        started = time.monotonic()
         stack = self._stack
-        self._stack = None
         self.session = None
         if stack is not None:
             try:
-                await asyncio.wait_for(stack.aclose(), timeout=min(15.0, self.timeout))
-            except Exception:
-                # Best-effort cleanup; process termination errors are surfaced
-                # only when the main flow succeeded elsewhere.
-                pass
+                await asyncio.wait_for(stack.aclose(), timeout=CLEANUP_TIMEOUT)
+            except BaseException as exc:
+                self.cleanup_errors.append(
+                    f"stack_close:{type(exc).__name__}"
+                )
+            self._stack = None
         if self._errlog is not None:
-            with contextlib.suppress(OSError):
+            try:
                 self._errlog.close()
+            except OSError as exc:
+                self.cleanup_errors.append(f"errlog_close:{type(exc).__name__}")
             self._errlog = None
+        self.cleanup_ms += (time.monotonic() - started) * 1000.0
+        self.cleanup_ok = not self.cleanup_errors
 
     def stderr_tail(self) -> str:
         try:
@@ -936,21 +1081,57 @@ class SdkClient:
         except OSError:
             return ""
 
+    async def list_tools_raw(self) -> list[Any]:
+        active = effective_deadline(self.deadline)
+        if active is not None:
+            active.check("tools/list start")
+        timeout = active.budget(self.timeout) if active is not None else self.timeout
+        try:
+            listed = await asyncio.wait_for(self.session.list_tools(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            if active is not None and active.expired():
+                raise InteropError(
+                    "overall_timeout",
+                    f"verification exceeded overall timeout {active.timeout}s",
+                ) from exc
+            raise InteropError("timeout", f"tools/list timed out after {timeout}s") from exc
+        except Exception as exc:
+            raise InteropError(
+                "sdk_call_failed",
+                f"SDK tools/list failed: {type(exc).__name__}: {exc}",
+            ) from exc
+        if active is not None:
+            active.check("tools/list completion")
+        return list(listed.tools)
+
     async def call_raw(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         before = len(self.proxy.snapshot())
         self.request_count += 1
+        active = effective_deadline(self.deadline)
+        if active is not None:
+            active.check(f"call_tool {name} start")
+        call_timeout = active.budget(self.timeout) if active is not None else self.timeout
         try:
             result = await asyncio.wait_for(
-                self.session.call_tool(name, arguments), timeout=self.timeout
+                self.session.call_tool(name, arguments), timeout=call_timeout
             )
         except InteropError:
             raise
+        except asyncio.TimeoutError as exc:
+            if active is not None and active.expired():
+                raise InteropError(
+                    "overall_timeout",
+                    f"verification exceeded overall timeout {active.timeout}s",
+                ) from exc
+            raise InteropError("timeout", f"call_tool {name} timed out after {call_timeout}s") from exc
         except Exception as exc:
             raise InteropError(
                 "sdk_call_failed",
                 f"SDK call_tool {name} failed: {type(exc).__name__}: {exc}",
                 {"stderr": self.stderr_tail()},
             ) from exc
+        if active is not None:
+            active.check(f"call_tool {name} completion")
         requests = self.proxy.snapshot()[before:]
         call_result = self.mcp.types.CallToolResult
         check(
@@ -1163,24 +1344,39 @@ def parity_with_direct(
 # Workflow checks
 
 
-async def verify_interop(args: argparse.Namespace, report: dict[str, Any]) -> None:
-    sdk = check_sdk_dependency()
-    report["sdk"] = sdk
-    binary = resolve_binary(args.binary)
-    report["binary"] = binary_metadata(binary, args.timeout)
-    report["environment"] = {
-        "platform": platform.platform(),
-        "system": platform.system(),
-        "machine": platform.machine(),
-        "python": sys.version.split()[0],
-        "python_executable": sys.executable,
-        "cpu_count": os.cpu_count(),
-    }
-    temp_root = Path(tempfile.mkdtemp(prefix="openxref-mcp-sdk-interop-"))
+async def verify_interop(
+    args: argparse.Namespace, report: dict[str, Any], deadline: "RunDeadline | None" = None
+) -> None:
+    global _ACTIVE_DEADLINE
+    if deadline is None:
+        deadline = RunDeadline(args.overall_timeout)
+    previous_deadline = _ACTIVE_DEADLINE
+    _ACTIVE_DEADLINE = deadline
     servers: list[RealServer] = []
     proxies: list[RecordingProxy] = []
     clients: list[SdkClient] = []
+    temp_root: Path | None = None
     try:
+        deadline.check("start")
+        deadline.check("sdk dependency")
+        sdk = check_sdk_dependency()
+        deadline.check("sdk dependency completion")
+        report["sdk"] = sdk
+        binary = resolve_binary(args.binary)
+        deadline.check("binary resolution completion")
+        report["binary"] = binary_metadata(binary, args.timeout, deadline=deadline)
+        deadline.check("before fixture setup")
+        report["environment"] = {
+            "platform": platform.platform(),
+            "system": platform.system(),
+            "machine": platform.machine(),
+            "python": sys.version.split()[0],
+            "python_executable": sys.executable,
+            "cpu_count": os.cpu_count(),
+        }
+        deadline.check("before temp dir creation")
+        temp_root = Path(tempfile.mkdtemp(prefix="openxref-mcp-sdk-interop-"))
+        deadline.check("after temp dir creation")
         repo = temp_root / "repo"
         index_a = temp_root / "index-a"
         index_b = temp_root / "index-b"
@@ -1191,12 +1387,15 @@ async def verify_interop(args: argparse.Namespace, report: dict[str, Any]) -> No
         marker_posix = marker.as_posix()
         files_a = build_fixture_files("A", marker_posix)
         files_b = build_fixture_files("B", marker_posix)
+        deadline.check("fixture files built")
 
         init_git(repo, args.timeout)
+        deadline.check("git init")
         write_fixture_tree(repo, files_a)
         git(repo, ["add", "-A"], args.timeout)
         git(repo, ["commit", "-q", "-m", "generation A"], args.timeout)
         commit_a = git(repo, ["rev-parse", "HEAD"], args.timeout)
+        deadline.check("generation A committed")
         result = run_checked([str(binary), "index", str(repo), "-o", str(index_a)], args.timeout)
         check(
             result.returncode == 0,
@@ -1204,12 +1403,14 @@ async def verify_interop(args: argparse.Namespace, report: dict[str, Any]) -> No
             f"xref index A failed with exit {result.returncode}",
             {"stderr": _as_text(result.stderr)[-2000:]},
         )
+        deadline.check("index A built")
 
         scip_dir.mkdir(parents=True, exist_ok=True)
         scip_a_path = scip_dir / "relationships-A.scip"
         scip_b_path = scip_dir / "relationships-B.scip"
         scip_a_path.write_bytes(build_scip_index(repo, files_a, "A"))
         scip_b_path.write_bytes(build_scip_index(repo, files_a, "B"))
+        deadline.check("SCIP fixtures built")
 
         def import_scip(index: Path, scip_path: Path, origin: str) -> None:
             res = run_checked(
@@ -1233,6 +1434,7 @@ async def verify_interop(args: argparse.Namespace, report: dict[str, Any]) -> No
 
         import_scip(index_a, scip_a_path, "A")
         import_scip(index_a, scip_b_path, "B")
+        deadline.check("SCIP A imported")
 
         write_fixture_tree(repo, files_b)
         git(repo, ["add", "-A"], args.timeout)
@@ -1248,6 +1450,7 @@ async def verify_interop(args: argparse.Namespace, report: dict[str, Any]) -> No
         )
         import_scip(index_b, scip_a_path, "A")
         import_scip(index_b, scip_b_path, "B")
+        deadline.check("fixture indexes ready")
 
         expected_refs = expected_refs_from_sources(files_a)
         definition = locate_in_line(files_a, TARGET_PATH, TARGET_DEFINITION_LINE, TARGET_SYMBOL)
@@ -1263,14 +1466,17 @@ async def verify_interop(args: argparse.Namespace, report: dict[str, Any]) -> No
             "git_commit_b": commit_b,
         }
 
+        deadline.check("before server creation")
         server_a = RealServer(binary, index_a, repo, args.timeout, log_dir, "a")
         servers.append(server_a)
         server_b = RealServer(binary, index_b, repo, args.timeout, log_dir, "b")
         servers.append(server_b)
+        deadline.check("servers ready")
         proxy_a = RecordingProxy(server_a.url, args.timeout)
         proxies.append(proxy_a)
         proxy_b = RecordingProxy(server_b.url, args.timeout)
         proxies.append(proxy_b)
+        deadline.check("proxies ready")
 
         health_a = server_a.health or {}
         health_b = server_b.health or {}
@@ -1280,16 +1486,21 @@ async def verify_interop(args: argparse.Namespace, report: dict[str, Any]) -> No
         }
         import mcp as mcp_module
 
+        deadline.check("before SDK client A")
         client_a = SdkClient(
-            mcp_module, binary, proxy_a.url, proxy_a, args.timeout, log_dir, "a", temp_root
+            mcp_module, binary, proxy_a.url, proxy_a, args.timeout, log_dir, "a", temp_root,
+            deadline=deadline,
         )
         clients.append(client_a)
         await client_a.__aenter__()
+        deadline.check("after SDK client A initialize")
         client_b = SdkClient(
-            mcp_module, binary, proxy_b.url, proxy_b, args.timeout, log_dir, "b", temp_root
+            mcp_module, binary, proxy_b.url, proxy_b, args.timeout, log_dir, "b", temp_root,
+            deadline=deadline,
         )
         clients.append(client_b)
         await client_b.__aenter__()
+        deadline.check("after SDK client B initialize")
 
         # 1. Protocol negotiation via official SDK initialize.
         init_a = client_a.init_result
@@ -1337,10 +1548,9 @@ async def verify_interop(args: argparse.Namespace, report: dict[str, Any]) -> No
         }
 
         # 2. tools/list via official SDK; verify exact seven tools/schema/annotations.
-        listed_a = await asyncio.wait_for(client_a.session.list_tools(), timeout=args.timeout)
-        listed_b = await asyncio.wait_for(client_b.session.list_tools(), timeout=args.timeout)
-        tools_a = list(listed_a.tools)
-        tools_b = list(listed_b.tools)
+        tools_a = await client_a.list_tools_raw()
+        tools_b = await client_b.list_tools_raw()
+        deadline.check("tools/list completion")
         names_a = [t.name for t in tools_a]
         names_b = [t.name for t in tools_b]
         check(
@@ -1351,7 +1561,7 @@ async def verify_interop(args: argparse.Namespace, report: dict[str, Any]) -> No
             f"unexpected tools/list names: {names_a} / {names_b}",
         )
         check(
-            isinstance(listed_a.tools[0], mcp_module.types.Tool),
+            isinstance(tools_a[0], mcp_module.types.Tool),
             "sdk_protocol_failed",
             "list_tools did not return official mcp.types.Tool objects",
         )
@@ -2370,27 +2580,66 @@ async def verify_interop(args: argparse.Namespace, report: dict[str, Any]) -> No
             "server_or_transport_changed": False,
             "sdk_only": "official mcp==1.27.0 ClientSession/stdio_client",
         }
-        report["cleanup"] = {
-            "sdk_children_closed": True,
-            "servers_stopped": True,
-            "proxies_stopped": True,
-        }
+        deadline.check("workflow checks complete")
     finally:
+        _ACTIVE_DEADLINE = None
+        cleanup_started = time.monotonic()
+        cleanup_errors: list[str] = []
         for client in reversed(clients):
-            await client.aclose()
+            try:
+                await client.aclose()
+            except BaseException as exc:
+                client.cleanup_ok = False
+                client.cleanup_errors.append(f"aclose:{type(exc).__name__}")
+            cleanup_errors.extend(client.cleanup_errors)
         for proxy in proxies:
-            proxy.stop()
+            try:
+                proxy.stop()
+            except BaseException as exc:
+                proxy.stopped_ok = False
+                proxy.stop_errors.append(f"stop:{type(exc).__name__}")
+            cleanup_errors.extend(proxy.stop_errors)
         for server in servers:
-            server.stop()
-        remove_tree_with_retry(temp_root)
-        report["cleanup"]["sdk_children_closed"] = all(
-            client._stack is None for client in clients
+            try:
+                server.stop()
+            except BaseException as exc:
+                server.stopped_ok = False
+                server.stop_errors.append(f"stop:{type(exc).__name__}")
+            cleanup_errors.extend(server.stop_errors)
+        removed = True
+        if temp_root is not None:
+            try:
+                removed = remove_tree_with_retry(temp_root)
+            except BaseException as exc:
+                cleanup_errors.append(f"temp_remove:{type(exc).__name__}")
+                removed = False
+        if not removed:
+            cleanup_errors.append("temp_dir_not_removed")
+        cleanup_ms = round((time.monotonic() - cleanup_started) * 1000.0, 3)
+        sdk_closed = all(client.cleanup_ok for client in clients)
+        servers_stopped = all(server.stopped_ok for server in servers)
+        proxies_stopped = all(proxy.stopped_ok for proxy in proxies)
+        temp_removed = bool(temp_root is None or not temp_root.exists())
+        report["cleanup"] = {
+            "sdk_children_closed": sdk_closed,
+            "servers_stopped": servers_stopped,
+            "proxies_stopped": proxies_stopped,
+            "temp_dir_removed": temp_removed,
+            "cleanup_errors": cleanup_errors,
+            "cleanup_timeout_s": CLEANUP_TIMEOUT,
+            "cleanup_ms": cleanup_ms,
+        }
+        if temp_root is not None:
+            report["cleanup"]["temp_root"] = str(temp_root)
+        report["cleanup_ok"] = bool(
+            sdk_closed
+            and servers_stopped
+            and proxies_stopped
+            and temp_removed
+            and not cleanup_errors
         )
-        report["cleanup"]["servers_stopped"] = all(server.proc is None for server in servers)
-        report["cleanup"]["proxies_stopped"] = all(not proxy.thread.is_alive() for proxy in proxies)
-        report["cleanup"]["temp_dir_removed"] = not temp_root.exists()
-        report["cleanup"]["temp_root"] = str(temp_root)
-        report["temp_root_removed"] = not temp_root.exists()
+        report["temp_root_removed"] = temp_removed
+        _ACTIVE_DEADLINE = previous_deadline
 
 
 def build_report_preamble(args: argparse.Namespace) -> dict[str, Any]:
@@ -2426,7 +2675,22 @@ def validate_args(args: argparse.Namespace) -> None:
 
 
 async def run_async(args: argparse.Namespace, report: dict[str, Any]) -> None:
-    await asyncio.wait_for(verify_interop(args, report), timeout=args.overall_timeout)
+    deadline = RunDeadline(args.overall_timeout)
+    report["cleanup_policy"] = {
+        "overall_timeout_s": args.overall_timeout,
+        "cleanup_timeout_s": CLEANUP_TIMEOUT,
+        "cleanup_outside_workflow_deadline": True,
+    }
+    await asyncio.wait_for(
+        verify_interop(args, report, deadline),
+        timeout=args.overall_timeout + CLEANUP_TIMEOUT + 5.0,
+    )
+    if not report.get("cleanup_ok"):
+        raise InteropError(
+            "cleanup_failed",
+            "owned resource cleanup did not complete successfully",
+            {"cleanup": report.get("cleanup")},
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
