@@ -3736,6 +3736,105 @@ external/unknown/ambiguous 未选 target 不渲染 Preview、不发请求、不�
   - 三种部署 base：`cd web && npm run test:build-base`；真实 e2e：`npm run build`
     后 `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts xref-definition-preview-real.e2e.ts`。
 
+## 9.5 Web 固定快照引用显式 origin 筛选（#136）
+
+**范围（Web-only）**：在现有明确选中的 symbol 的 references 面板增加显式
+origin 选择与 Apply 动作，把筛选交给既有 `GET /api/v1/refs` 服务端分页，
+不对已加载的 200 条做本地假筛选；不新增 backend/schema/MCP、kind/path/
+confidence 筛选、跨项目或语义推断。原默认合并视图、初始请求和初始入口保持
+不变，不自动预取任何 origin。
+
+- **已知 origin 元数据**：bootstrap 读取同 pin 的 `GET /api/v1/stats` 时
+  捕获 `coverage.by_origin[].origin`（忽略非字符串/空串，按精确字符串去重），
+  并与 stats 的 `snapshot_id` 绑定；选项还包含服务端既有基线 origin `l1`。
+  只在当前固定 snapshot 的捕获匹配时使用该元数据；无 coverage 元数据时仅
+  展示 Default 与基线 `l1`，不读取 live/CURRENT、不猜测 unknown producer，
+  也不把后端 unknown origin 的 L1 fallback 冒充为该 origin。界面明确显示
+  “stats coverage + baseline l1、不声称覆盖所有 producer”的说明。选项文本
+  以 `textContent` 渲染，value 为精确 origin 字符串（Default 为空值）。
+  选择下拉选项只是待应用状态，不发请求也不改变当前筛选标签。
+- **显式 Apply 与请求**：只有显式点击 `.xref-refs-origin-apply` 才切换筛选；
+  目标 origin 必须在该固定快照的已知选项内，否则本地 typed `unknown_origin`
+  错误，零请求、保持当前筛选且不回落默认。Apply 后立即清空旧列表/旧
+  Load more/旧 preview，重置 offset/cursor/cursorMode/consumedCursors/
+  seenOccurrences/shown/计数，随后发送一次
+  `GET /api/v1/refs?symbol_id=<id>&limit=200&offset=0[&origin=<origin>]&snapshot_id=<pin>`；
+  `origin`/`snapshot_id` 各 `encodeURIComponent` 一次（含空格、`+`、`%`、
+  Unicode 的 origin 原样保留），不发送 cursor；Default 不带 `origin`。
+  动作不写 URL/history、不移动主编辑器、不影响文件内容。续页只带捕获的
+  同一 pin+symbol+origin 与上一页 `next_cursor`（或兼容旧 `next_offset`），
+  不串用旧 origin 的 cursor/offset；切回 Default 重新请求独立默认首屏，不复用
+  缓存或旧筛选状态。`GET /api/v1/refs` 的响应契约/服务端 origin 绑定的
+  cursor 校验（跨 origin 400、错 pin 409、旧 format-22 origin postings
+  fallback）沿用 §9，不改后端。
+- **展示与状态**：`.xref-refs-filter` 内提供
+  `.xref-refs-origin-select`、`.xref-refs-origin-apply`、
+  `.xref-refs-origin-note` 与 `role=status` 的
+  `.xref-refs-filter-current`；`.xref-refs` 及当前标签以
+  `data-filter-mode="default|origin"`、`data-filter-origin` 和
+  `data-symbol-id`/`data-snapshot-id` 标明身份。旧 origin 结果不会在新
+  origin 标签下出现。行顺序、occurrence 去重、`.xref-ref` 点击/跳转、
+  `.xref-ref-preview-open` 预览和 `.xref-relationships-panel` 关系面板保持；
+  局部 `evidence_partial`/`origins_truncated`/`untargeted_origins_truncated`
+  继续用 `.xref-ref-partial` 标明，页面级
+  `evidence_budget_reached`/`evidence_complete=false`/非空 `partial_reason`
+  用 `.xref-refs-partial-note` 标为 Partial evidence（只是当前页/当前证据
+  结论，不冒充完整结果）。`complete=false` 时提供
+  `.xref-refs-more`（`aria-disabled`/`aria-busy` 防止重复点击，保留可聚焦）
+  或 limit 说明；`complete=true` 且无可见引用时，显式 origin 显示
+  `.xref-refs-empty` 完整空结果（明确 no fallback to the default view），
+  不完整空页显示 `.xref-refs-partial-empty`，与默认既有空结果文案区分。
+  Continue 校验沿用既有 cursor 循环/缺 cursor/offset 不前进/重复 occurrence
+  拒绝且不追加、不自动重试。
+- **错误、ownership 与焦点**：`.xref-refs-error`（`role=alert`，
+  `data-http-status`/`data-error-code`/`data-error-kind`/`data-filter-*`）
+  区分 400 `bad_request`（`References request rejected`）、409 snapshot
+  mismatch（`Snapshot mismatch`，仍同时触发全局限定 reload 提示但不改当前
+  origin/不回落）、503 `busy`（`References service busy`，仅手动重试，不自动
+  退避重试）、500 `server_error`（`Loading references failed`）及网络/格式
+  错误。`.xref-refs-retry` 用完全相同的捕获请求（symbol/pin/origin/offset/
+  cursor）重发；不偷偷改回 Default，也不留下旧结果却标新 origin。独立
+  per-panel generation/active view 捕获 symbol/pin/viewEpoch/detailEpoch/
+  box connected：加载中切 A→B→Default、任意中途切换、旧 200 或旧错误迟到
+  （包括已取得的真实 HTTP 200/409 延迟交付）均不覆盖新列表/标题/标签、不
+  复活旧 Load more/preview、不留死按钮；切 symbol/文件、原 ref 导航、
+  Back/Forward 同样丢弃旧响应。Apply 后焦点留在仍连接的 Apply；Retry 清掉
+  错误前把焦点交接给仍连接的 Apply；Load more 在旧入口仍聚焦时成功交接给
+  重建的 Load more 或终端 Apply，焦点已移到别处时不偷焦点；切换 origin 时
+  若旧 preview 内有焦点则回焦 Apply。
+- **测试与复现**：
+  - `web/tests/xref-nav.spec.ts` 新增 9 项 hermetic（当前全量
+    `npm run test:ui` **292 passed**）：同 pin stats coverage + baseline l1
+    去重选项/默认请求不变/无预取/选择不请求/Apply 单次精确一次编码含空格
+    `+%` Unicode origin/URL-history-编辑器不变；无 coverage 元数据仅
+    Default+l1、篡改 unknown origin 零请求无 L1 fallback、基线 l1 可用；
+    400/409/503/500 区分与同捕获请求重试、不回落/不自动重试、完整空 origin
+    结果；A/B 切换重置 cursor/offset/seenOccurrence/计数、相同不透明 cursor
+    可跨 origin 重用、续页同 pin+symbol+origin、切回 Default 独立首屏；
+    incomplete empty vs 完整空、页面级 partial note 与行 partial；explicit
+    origin 重复 occurrence 拒绝；A/B/Default 延迟 200/错误、旧 Load more/
+    preview 不复活且关系面板保留；聚焦 Apply/Retry/Load more 交接与移动焦点
+    不被偷；pending 响应在 symbol 切换与重访后丢弃。
+  - `web/tests/xref-refs-origin-real.e2e.ts` 4 项真实 Git A/B + dirty 工作树 +
+    两 origin 真实 SCIP（含空格/`+`/`%`/Unicode origin、同 symbol 差异引用、
+    3 处双 origin 重叠 occurrence、>200 首页+continuation、512 target 行
+    evidence budget 真实 partial）＋真实 TCP `xref serve --snapshot` +
+    Chromium（`playwright.real.config.ts`）：固定 gen A 下 default 与 stats
+    coverage+基线 l1 的每个已知 origin 逐页对比真实 HTTP `/api/v1/refs` 全部
+    rows/顺序/0-based UTF-16 范围/occurrence key/证据 origins/partial marker/
+    partial note，验证默认 223、origin A 211、origin B 18、l1 223 及重叠/差异
+    引用、origin 精确一次编码、续页固定 pin/symbol/origin、切回 Default 独立
+    首屏、原 ref 点击与原预览保持且不读 dirty worktree；gen B 固定 pin/dirty
+    隔离、真实 409 wrong pin、真实 400 跨 origin cursor 拒绝（同 origin
+    cursor 200 正控）、旧 pin 零请求，以及去掉
+    `ref_origin_occurrence_keys` table/marker 的旧 format-22 索引对真实 HTTP/UI
+    默认与显式 origin 逐字段等价；真实 HTTP 200/409 已取得再延迟交付下
+    A→B→Default、旧 Load more/preview 不覆盖/不复活；真实 409 后同捕获
+    request 重试成功、Load more、再次切换、切文件、切 symbol、Back/Forward 与
+    焦点交接。
+  - 三种部署 base：`cd web && npm run test:build-base`；真实 e2e：`npm run build`
+    后 `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts xref-refs-origin-real.e2e.ts`。
+
 ## 10. `GET /api/v1/tree`
 
 旧请求：`path?`（目录前缀）、`depth?`（默认 1，上限 3）、`snapshot_id?`。

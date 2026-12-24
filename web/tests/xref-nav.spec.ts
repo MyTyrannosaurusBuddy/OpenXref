@@ -147,13 +147,39 @@ const defaultRefs = {
   complete: true,
 }
 
+function refAt(
+  path: string,
+  line: number,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    ...defaultRefs.references[0],
+    path,
+    start_line: line,
+    start_character: 0,
+    end_line: line,
+    end_character: 4,
+    ...overrides,
+  }
+}
+
 interface MockOptions {
   spans?: typeof defaultSpans | ((url: URL) => typeof defaultSpans)
   xref?: typeof defaultXref | ((url: URL) => typeof defaultXref)
   refs?: RefsFixture | ((url: URL) => RefsFixture)
+  refsRaw?:
+    | ((
+        url: URL,
+      ) =>
+        | Promise<{ status?: number; json: Record<string, unknown> } | null>
+        | { status?: number; json: Record<string, unknown> }
+        | null)
   refsFailures?: number
   refsFailOnOffset?: number
   refsFailureControl?: { enabled: boolean; remaining: number }
+  /** Same-pin stats coverage metadata exposed to the loaded snapshot. `null`
+   * omits coverage entirely; `undefined` keeps the legacy empty list. */
+  statsCoverage?: { origin: string; state: string; count: number }[] | null
   fileSymbols?:
     | { symbols: Array<Record<string, unknown>>; truncated: boolean }
     | ((url: URL) => { symbols: Array<Record<string, unknown>>; truncated: boolean })
@@ -292,6 +318,14 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       if (ms > 0) await new Promise((resolve) => setTimeout(resolve, ms))
     }
     if (p === '/api/v1/stats') {
+      const statsCoverage =
+        options.statsCoverage === null
+          ? undefined
+          : {
+              by_origin: options.statsCoverage ?? [],
+              uncovered_snapshot_files: 2,
+              skipped_scip_documents: 0,
+            }
       await route.fulfill({
         json: {
           snapshot_id: snapshotNow,
@@ -300,7 +334,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
           symbols: 3,
           refs: 2,
           indexed_files: 2,
-          coverage: { by_origin: [], uncovered_snapshot_files: 2, skipped_scip_documents: 0 },
+          ...(statsCoverage ? { coverage: statsCoverage } : {}),
         },
       })
       return
@@ -1205,6 +1239,13 @@ async function installMocks(page: Page, options: MockOptions = {}) {
     }
     if (p === '/api/v1/refs') {
       const offset = Number(url.searchParams.get('offset') ?? '0')
+      if (options.refsRaw) {
+        const raw = await options.refsRaw(url)
+        if (raw) {
+          await route.fulfill({ status: raw.status ?? 200, json: raw.json })
+          return
+        }
+      }
       const control = options.refsFailureControl
       if (control?.enabled && control.remaining > 0) {
         control.remaining -= 1
@@ -1580,6 +1621,1201 @@ test('a non-advancing refs cursor is rejected without appending', async ({ page 
   await expect(page.locator('.xref-ref')).toHaveCount(200)
   await expect(page.locator('.xref-refs-retry')).toHaveCount(0)
   await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+})
+
+test('references origin filter uses known fixed-snapshot origins and explicit Apply sends one encoded first page without side effects', async ({
+  page,
+}) => {
+  const refsRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/refs')) refsRequests.push(url)
+  })
+  const weird = 'ctx 空格+%中文'
+  await installMocks(page, {
+    statsCoverage: [
+      { origin: 'A', state: 'covered', count: 2 },
+      { origin: 'A', state: 'uncovered', count: 1 },
+      { origin: 'B', state: 'covered', count: 1 },
+      { origin: weird, state: 'covered', count: 2 },
+      { origin: 'l1', state: 'covered', count: 1 },
+    ],
+    refs: (url) => {
+      if (url.searchParams.get('origin') === weird) {
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [refAt('src/weird.c', 1)],
+          next_offset: null,
+          next_cursor: null,
+          complete: true,
+        }
+      }
+      return defaultRefs
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await page.waitForTimeout(120)
+  // Opening the hit file resolves the symbol, then clicking the selected span
+  // navigates to its definition and loads refs for the same pinned symbol.
+  expect(refsRequests).toHaveLength(2)
+  const initial = refsRequests[refsRequests.length - 1]
+  expect(initial.searchParams.get('symbol_id')).toBe('1')
+  expect(initial.searchParams.get('limit')).toBe('200')
+  expect(initial.searchParams.get('offset')).toBe('0')
+  expect(initial.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(initial.searchParams.get('origin')).toBeNull()
+  expect(initial.searchParams.get('cursor')).toBeNull()
+  const optionValues = await page
+    .locator('.xref-refs-origin-select option')
+    .evaluateAll((options) =>
+      options.map((option) => (option as HTMLOptionElement).value),
+    )
+  expect(optionValues).toEqual(['', 'A', 'B', weird, 'l1'])
+  expect(
+    await page.locator('.xref-refs-origin-select option').nth(3).textContent(),
+  ).toContain(weird)
+  expect(
+    await page.locator('.xref-refs-origin-select option').nth(4).textContent(),
+  ).toContain('baseline L1')
+  await expect(page.locator('.xref-refs-origin-note')).toContainText(
+    'stats coverage plus baseline l1',
+  )
+  await expect(page.locator('.xref-refs-origin-note')).toContainText(
+    'not a complete producer inventory',
+  )
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'Default merged view (all origins)',
+  )
+  await expect(page.locator('.xref-refs')).toHaveAttribute(
+    'data-filter-mode',
+    'default',
+  )
+  expect(
+    await page.locator('.xref-refs').getAttribute('data-filter-origin'),
+  ).toBeNull()
+
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  const filebarBefore = (await page.locator('#filebar').textContent()) ?? ''
+  const editorBefore = (await page.locator('.cm-content').textContent()) ?? ''
+
+  // Selecting an option is pending selection only: no request and no label
+  // change until the explicit Apply action.
+  await page.locator('.xref-refs-origin-select').selectOption(weird)
+  await page.waitForTimeout(120)
+  expect(refsRequests).toHaveLength(2)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'Default merged view (all origins)',
+  )
+
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row .xref-ref-loc')).toHaveText(
+    'src/weird.c:2:1',
+  )
+  expect(refsRequests).toHaveLength(3)
+  const filtered = refsRequests[2]
+  expect(filtered.searchParams.get('symbol_id')).toBe('1')
+  expect(filtered.searchParams.get('limit')).toBe('200')
+  expect(filtered.searchParams.get('offset')).toBe('0')
+  expect(filtered.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(filtered.searchParams.get('origin')).toBe(weird)
+  expect(filtered.searchParams.get('cursor')).toBeNull()
+  expect(filtered.search).toContain(`origin=${encodeURIComponent(weird)}`)
+  expect(filtered.search.split('origin=').length - 1).toBe(1)
+  const doubleEncoded = encodeURIComponent(encodeURIComponent(weird))
+  if (doubleEncoded !== encodeURIComponent(weird)) {
+    expect(filtered.search).not.toContain(`origin=${doubleEncoded}`)
+  }
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    `origin ${weird}`,
+  )
+  await expect(page.locator('.xref-refs-filter-current')).toHaveAttribute(
+    'data-filter-origin',
+    weird,
+  )
+  await expect(page.locator('.xref-refs')).toHaveAttribute(
+    'data-filter-mode',
+    'origin',
+  )
+  await expect(page.locator('.xref-refs')).toHaveAttribute(
+    'data-filter-origin',
+    weird,
+  )
+  await expect(page.locator('.xref-refs-origin-select')).toHaveValue(weird)
+  await expect(page.locator('.xref-refs-origin-apply')).toBeFocused()
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+  expect(await page.locator('#filebar').textContent()).toBe(filebarBefore)
+  expect(await page.locator('.cm-content').textContent()).toBe(editorBefore)
+})
+
+test('references origin filter shows only known options without metadata and rejects an unknown origin without a request or L1 fallback', async ({
+  page,
+}) => {
+  const refsRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/refs')) refsRequests.push(url)
+  })
+  await installMocks(page, { statsCoverage: null })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  const values = await page
+    .locator('.xref-refs-origin-select option')
+    .evaluateAll((options) =>
+      options.map((option) => (option as HTMLOptionElement).value),
+    )
+  expect(values).toEqual(['', 'l1'])
+  await expect(page.locator('.xref-refs-origin-note')).toContainText(
+    'baseline l1 only',
+  )
+  await expect(page.locator('.xref-refs-origin-note')).toContainText(
+    'not a complete producer inventory',
+  )
+  const countBefore = refsRequests.length
+  await page.locator('.xref-refs-origin-select').evaluate((element) => {
+    const select = element as HTMLSelectElement
+    const option = document.createElement('option')
+    option.value = 'unknown-producer'
+    option.textContent = 'unknown-producer'
+    select.appendChild(option)
+    select.value = 'unknown-producer'
+  })
+  await page.locator('.xref-refs-origin-apply').click()
+  const error = page.locator('.xref-refs .xref-refs-error')
+  await expect(error).toContainText('not a known origin')
+  await expect(error).toHaveAttribute('data-error-code', 'unknown_origin')
+  await expect(error).toHaveAttribute('data-error-kind', 'unknown_origin')
+  await expect(error).toContainText('no request was sent')
+  expect(refsRequests).toHaveLength(countBefore)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'Default merged view (all origins)',
+  )
+  await expect(page.locator('.xref-refs')).toHaveAttribute(
+    'data-filter-mode',
+    'default',
+  )
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-partial')).toHaveCount(0)
+
+  // The baseline l1 origin is a real known option and is sent literally once.
+  await page.locator('.xref-refs-origin-select').selectOption('l1')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-refs .xref-refs-error')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin l1',
+  )
+  expect(refsRequests).toHaveLength(countBefore + 1)
+  const l1Request = refsRequests[refsRequests.length - 1]
+  expect(l1Request.searchParams.get('origin')).toBe('l1')
+  expect(l1Request.searchParams.get('offset')).toBe('0')
+  expect(l1Request.searchParams.get('limit')).toBe('200')
+  expect(l1Request.searchParams.get('symbol_id')).toBe('1')
+  expect(l1Request.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+})
+
+test('references origin filter errors distinguish 400/409/503/500, retry the same captured request, and show a complete empty origin result', async ({
+  page,
+}) => {
+  const attempts: Array<{ status?: number; json: Record<string, unknown> }> = [
+    { status: 400, json: { error: 'bad origin filter', code: 'bad_request' } },
+    {
+      status: 409,
+      json: { error: 'snapshot mismatch for origin filter', code: 'snapshot_mismatch' },
+    },
+    { status: 503, json: { error: 'queue busy', code: 'busy' } },
+    { status: 500, json: { error: 'store down', code: 'internal' } },
+    {
+      status: 200,
+      json: {
+        snapshot_id: SNAPSHOT,
+        references: [],
+        next_offset: null,
+        next_cursor: null,
+        complete: true,
+      },
+    },
+  ]
+  let originAAttempt = 0
+  const originAUrls: string[] = []
+  const allRefsRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/refs')) allRefsRequests.push(url)
+  })
+  await installMocks(page, {
+    statsCoverage: [{ origin: 'A', state: 'covered', count: 1 }],
+    refsRaw: (url) => {
+      if (url.searchParams.get('origin') !== 'A') return null
+      originAUrls.push(url.toString())
+      const response = attempts[Math.min(originAAttempt, attempts.length - 1)]
+      originAAttempt += 1
+      return response
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  const filebarBefore = (await page.locator('#filebar').textContent()) ?? ''
+  const editorBefore = (await page.locator('.cm-content').textContent()) ?? ''
+
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  const error = page.locator('.xref-refs .xref-refs-error')
+  await expect(error).toHaveAttribute('data-http-status', '400')
+  await expect(error).toHaveAttribute('data-error-code', 'bad_request')
+  await expect(error).toHaveAttribute('data-error-kind', 'bad_request')
+  await expect(error).toContainText('HTTP 400')
+  await expect(error).toContainText('No fallback to the default view')
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin A',
+  )
+  await expect(page.locator('.xref-refs')).toHaveAttribute(
+    'data-filter-mode',
+    'origin',
+  )
+  await expect(page.locator('.xref-ref-row')).toHaveCount(0)
+  await expect(page.locator('.xref-refs .loading')).toHaveCount(0)
+  expect(originAUrls).toHaveLength(1)
+  const captured = originAUrls[0]
+  const clickRetry = async () => {
+    const retry = page.locator('.xref-refs-retry')
+    await retry.focus()
+    await expect(retry).toBeFocused()
+    await retry.click()
+  }
+
+  await clickRetry()
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'snapshot_mismatch')
+  await expect(error).toHaveAttribute('data-error-kind', 'snapshot_mismatch')
+  await expect(error).toContainText('Snapshot mismatch (409 snapshot_mismatch)')
+  await expect(error).toContainText('No fallback to the current snapshot')
+  await expect(page.locator('#stats')).toContainText('snapshot changed')
+  expect(originAUrls).toHaveLength(2)
+  expect(originAUrls[1]).toBe(captured)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin A',
+  )
+  await expect(page.locator('.xref-refs-origin-apply')).toBeFocused()
+
+  await clickRetry()
+  await expect(error).toHaveAttribute('data-http-status', '503')
+  await expect(error).toHaveAttribute('data-error-code', 'busy')
+  await expect(error).toHaveAttribute('data-error-kind', 'busy')
+  await expect(error).toContainText('References service busy (HTTP 503 busy)')
+  await expect(error).toContainText('Retry the same captured filter request')
+  expect(originAUrls).toHaveLength(3)
+  expect(originAUrls[2]).toBe(captured)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin A',
+  )
+
+  await clickRetry()
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(error).toHaveAttribute('data-error-code', 'internal')
+  await expect(error).toHaveAttribute('data-error-kind', 'server_error')
+  await expect(error).toContainText('Loading references failed (HTTP 500 internal)')
+  expect(originAUrls).toHaveLength(4)
+  expect(originAUrls[3]).toBe(captured)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin A',
+  )
+
+  await clickRetry()
+  await expect(page.locator('.xref-refs .xref-refs-error')).toHaveCount(0)
+  const empty = page.locator('.xref-refs-empty')
+  await expect(empty).toBeVisible()
+  await expect(empty).toContainText('origin A')
+  await expect(empty).toContainText('complete empty result')
+  await expect(empty).toContainText('no fallback to the default view')
+  await expect(page.locator('.xref-refs-partial-empty')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-row')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin A',
+  )
+  await expect(page.locator('.xref-refs-origin-apply')).toBeFocused()
+  expect(originAUrls).toHaveLength(5)
+  expect(originAUrls[4]).toBe(captured)
+  const capturedUrl = new URL(captured)
+  expect(capturedUrl.searchParams.get('origin')).toBe('A')
+  expect(capturedUrl.searchParams.get('offset')).toBe('0')
+  expect(capturedUrl.searchParams.get('limit')).toBe('200')
+  expect(capturedUrl.searchParams.get('symbol_id')).toBe('1')
+  expect(capturedUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(capturedUrl.searchParams.get('cursor')).toBeNull()
+  expect(allRefsRequests.filter((url) => url.searchParams.get('origin') === null)).toHaveLength(2)
+  expect(allRefsRequests.filter((url) => url.searchParams.get('origin') === 'A')).toHaveLength(5)
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+  expect(await page.locator('#filebar').textContent()).toBe(filebarBefore)
+  expect(await page.locator('.cm-content').textContent()).toBe(editorBefore)
+})
+
+test('references origin switching resets cursor/offset/seen/count and continuation keeps the same pin, symbol and origin', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/refs')) requests.push(url)
+  })
+  const sharedCursor = 'shared-c1'
+  await installMocks(page, {
+    statsCoverage: [
+      { origin: 'A', state: 'covered', count: 2 },
+      { origin: 'B', state: 'covered', count: 2 },
+    ],
+    refs: (url) => {
+      const origin = url.searchParams.get('origin')
+      const cursor = url.searchParams.get('cursor')
+      if (origin === 'A') {
+        if (cursor === sharedCursor) {
+          return {
+            snapshot_id: SNAPSHOT,
+            references: [
+              refAt('src/a_p2_0.c', 0),
+              refAt('src/a_p2_1.c', 1),
+            ],
+            next_offset: null,
+            next_cursor: null,
+            complete: true,
+          }
+        }
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [
+            refAt('shared.c', 0),
+            ...Array.from({ length: 199 }, (_, i) =>
+              refAt(`src/a_p1_${i + 1}.c`, i + 1),
+            ),
+          ],
+          next_offset: null,
+          next_cursor: sharedCursor,
+          complete: false,
+        }
+      }
+      if (origin === 'B') {
+        if (cursor === sharedCursor) {
+          return {
+            snapshot_id: SNAPSHOT,
+            references: [refAt('src/b_p2.c', 0)],
+            next_offset: null,
+            next_cursor: null,
+            complete: true,
+          }
+        }
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [refAt('shared.c', 0), refAt('src/b_p1.c', 1)],
+          next_offset: null,
+          next_cursor: sharedCursor,
+          complete: false,
+        }
+      }
+      return defaultRefs
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  const filebarBefore = (await page.locator('#filebar').textContent()) ?? ''
+  const editorBefore = (await page.locator('.cm-content').textContent()) ?? ''
+  const defaultFirst = requests[0].toString()
+
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(200)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(200+)')
+  await expect(page.locator('.xref-refs-more')).toHaveAttribute(
+    'data-filter-origin',
+    'A',
+  )
+  await expect(page.locator('.xref-ref-loc').first()).toHaveText('shared.c:1:1')
+  await expect(page.locator('.xref-ref-loc').last()).toHaveText(
+    'src/a_p1_199.c:200:1',
+  )
+  const aFirst = requests[requests.length - 1]
+  expect(aFirst.searchParams.get('origin')).toBe('A')
+  expect(aFirst.searchParams.get('offset')).toBe('0')
+  expect(aFirst.searchParams.get('cursor')).toBeNull()
+  expect(aFirst.searchParams.get('limit')).toBe('200')
+  expect(aFirst.searchParams.get('symbol_id')).toBe('1')
+  expect(aFirst.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(202)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(202)')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-loc').last()).toHaveText(
+    'src/a_p2_1.c:2:1',
+  )
+  const aSecond = requests[requests.length - 1]
+  expect(aSecond.searchParams.get('origin')).toBe('A')
+  expect(aSecond.searchParams.get('cursor')).toBe(sharedCursor)
+  expect(aSecond.searchParams.get('offset')).toBeNull()
+  expect(aSecond.searchParams.get('limit')).toBe('200')
+  expect(aSecond.searchParams.get('symbol_id')).toBe('1')
+  expect(aSecond.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Switch to B: fresh first page (offset=0, no old cursor), fresh seen set
+  // allows the same occurrence and the same opaque cursor value, and old A
+  // rows/count are replaced rather than appended.
+  await page.locator('.xref-refs-origin-select').selectOption('B')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(2+)')
+  await expect(page.locator('.xref-ref-loc').first()).toHaveText('shared.c:1:1')
+  await expect(page.locator('.xref-ref-loc').last()).toHaveText('src/b_p1.c:2:1')
+  await expect(page.locator('.xref-ref-loc', { hasText: 'src/a_' })).toHaveCount(0)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin B',
+  )
+  await expect(page.locator('.xref-refs-more')).toHaveAttribute(
+    'data-filter-origin',
+    'B',
+  )
+  const bFirst = requests[requests.length - 1]
+  expect(bFirst.searchParams.get('origin')).toBe('B')
+  expect(bFirst.searchParams.get('offset')).toBe('0')
+  expect(bFirst.searchParams.get('cursor')).toBeNull()
+  expect(bFirst.searchParams.get('limit')).toBe('200')
+  expect(bFirst.searchParams.get('symbol_id')).toBe('1')
+  expect(bFirst.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(3)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(3)')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-loc').last()).toHaveText(
+    'src/b_p2.c:1:1',
+  )
+  const bSecond = requests[requests.length - 1]
+  expect(bSecond.searchParams.get('origin')).toBe('B')
+  expect(bSecond.searchParams.get('cursor')).toBe(sharedCursor)
+  expect(bSecond.searchParams.get('offset')).toBeNull()
+  expect(bSecond.searchParams.get('limit')).toBe('200')
+  expect(bSecond.searchParams.get('symbol_id')).toBe('1')
+  expect(bSecond.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Switching back to Default fetches a fresh independent first page (no
+  // local filtering/cache) and replaces the B list.
+  await page.locator('.xref-refs-origin-select').selectOption('')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(1)')
+  await expect(page.locator('.xref-ref-loc').first()).toHaveText(
+    'src/systemcalls.c:4:5',
+  )
+  await expect(page.locator('.xref-ref-loc', { hasText: 'src/b_' })).toHaveCount(0)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'Default merged view (all origins)',
+  )
+  await expect(page.locator('.xref-refs')).toHaveAttribute(
+    'data-filter-mode',
+    'default',
+  )
+  const defaultSecond = requests[requests.length - 1]
+  expect(defaultSecond.toString()).toBe(defaultFirst)
+  expect(defaultSecond.searchParams.get('origin')).toBeNull()
+  expect(defaultSecond.searchParams.get('offset')).toBe('0')
+  expect(defaultSecond.searchParams.get('cursor')).toBeNull()
+  expect(requests.filter((url) => url.searchParams.get('origin') === 'A')).toHaveLength(2)
+  expect(requests.filter((url) => url.searchParams.get('origin') === 'B')).toHaveLength(2)
+  expect(requests.filter((url) => url.searchParams.get('origin') === null)).toHaveLength(3)
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+  expect(await page.locator('#filebar').textContent()).toBe(filebarBefore)
+  expect(await page.locator('.cm-content').textContent()).toBe(editorBefore)
+})
+
+test('references origin filter distinguishes incomplete empty and partial evidence from a complete empty result', async ({
+  page,
+}) => {
+  let originACall = 0
+  await installMocks(page, {
+    statsCoverage: [{ origin: 'A', state: 'covered', count: 1 }],
+    refsRaw: (url) => {
+      if (url.searchParams.get('origin') !== 'A') return null
+      originACall += 1
+      if (url.searchParams.get('cursor') === null) {
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            references: [],
+            next_offset: null,
+            next_cursor: 'A-P1',
+            complete: false,
+            evidence_budget_reached: true,
+            evidence_complete: false,
+            partial_reason: 'evidence budget reached before first occurrence',
+          },
+        }
+      }
+      return {
+        status: 200,
+        json: {
+          snapshot_id: SNAPSHOT,
+          references: [
+            refAt('src/partial.c', 0, {
+              evidence_partial: true,
+              partial_reason:
+                'response item byte budget reached; evidence is a bounded prefix',
+            }),
+          ],
+          next_offset: null,
+          next_cursor: null,
+          complete: true,
+          evidence_budget_reached: false,
+          evidence_complete: false,
+          partial_reason: 'item evidence truncated',
+        },
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  const incompleteEmpty = page.locator('.xref-refs-partial-empty')
+  await expect(incompleteEmpty).toBeVisible()
+  await expect(incompleteEmpty).toContainText('origin A')
+  await expect(incompleteEmpty).toContainText(
+    'incomplete, not a complete empty result',
+  )
+  await expect(page.locator('.xref-refs-empty')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-partial-note')).toContainText(
+    'Partial evidence for origin A',
+  )
+  await expect(page.locator('.xref-refs-partial-note')).toContainText(
+    'evidence budget reached before first occurrence',
+  )
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(0+)')
+  await expect(page.locator('.xref-refs-more')).toBeVisible()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(0)
+
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-partial')).toContainText(
+    'byte budget reached',
+  )
+  await expect(page.locator('.xref-refs-partial-note')).toContainText(
+    'Partial evidence for origin A',
+  )
+  await expect(page.locator('.xref-refs-partial-note')).toContainText(
+    'item evidence truncated',
+  )
+  await expect(page.locator('.xref-refs-partial-empty')).toHaveCount(0)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(1)')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  expect(originACall).toBe(2)
+})
+
+test('references origin continuation rejects a repeated occurrence without appending or retrying', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/refs')) requests.push(url)
+  })
+  await installMocks(page, {
+    statsCoverage: [{ origin: 'A', state: 'covered', count: 1 }],
+    refs: (url) => {
+      if (url.searchParams.get('origin') === 'A') {
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [refAt('src/dup.c', 0)],
+          next_offset: null,
+          next_cursor:
+            url.searchParams.get('cursor') === null ? 'D1' : 'D2',
+          complete: false,
+        }
+      }
+      return defaultRefs
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(1+)')
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-refs .error')).toContainText(
+    'repeated an occurrence',
+  )
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(1+)')
+  await expect(page.locator('.xref-refs-retry')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin A',
+  )
+  expect(requests.filter((url) => url.searchParams.get('origin') === 'A')).toHaveLength(2)
+  expect(requests.some((url) => url.searchParams.get('cursor') === 'D2')).toBe(false)
+})
+
+test('references origin filter drops late success/error after A→B→Default switches, Load more and preview while preserving relationships and focus', async ({
+  page,
+}) => {
+  const refsRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/refs')) refsRequests.push(url)
+  })
+  const gateA = makeTreeDescendantGate()
+  const gateB = makeTreeDescendantGate()
+  const gateAError = makeTreeDescendantGate()
+  const gateALoadMore = makeTreeDescendantGate()
+  const gatePreview = makeTreeDescendantGate()
+  let aCalls = 0
+  let bCalls = 0
+  let defaultCalls = 0
+  await installMocks(page, {
+    statsCoverage: [
+      { origin: 'A', state: 'covered', count: 1 },
+      { origin: 'B', state: 'covered', count: 1 },
+    ],
+    relationshipsCapability: true,
+    relationships: (url) => ({
+      json: relationshipsResponse(
+        Number(url.searchParams.get('symbol_id')),
+        url.searchParams.get('direction') ?? 'outgoing',
+        [relationshipEdge({ target_symbol: 'cxx . demo/ Kept#' })],
+      ),
+    }),
+    fileWindowGate: async (url) => {
+      if (url.searchParams.get('path') === 'src/b_late.c') {
+        gatePreview.markStarted()
+        await gatePreview.promise
+      }
+    },
+    fileWindow: (url) => {
+      if (url.searchParams.get('path') === 'src/b_late.c') {
+        const start = Number(url.searchParams.get('start_line') ?? '0')
+        return {
+          json: refPreviewResponse(
+            SNAPSHOT,
+            'src/b_late.c',
+            start,
+            ['STALE PREVIEW SHOULD NOT REVIVE', 'line 2', 'line 3'],
+          ),
+        }
+      }
+      return null
+    },
+    refsRaw: async (url) => {
+      const origin = url.searchParams.get('origin')
+      if (origin === 'A') {
+        aCalls += 1
+        if (aCalls === 1) {
+          gateA.markStarted()
+          await gateA.promise
+          return {
+            status: 200,
+            json: {
+              snapshot_id: SNAPSHOT,
+              references: [refAt('src/stale_a.c', 0)],
+              next_offset: null,
+              next_cursor: null,
+              complete: true,
+            },
+          }
+        }
+        if (aCalls === 2) {
+          gateAError.markStarted()
+          await gateAError.promise
+          return {
+            status: 503,
+            json: { error: 'late old origin error', code: 'busy' },
+          }
+        }
+        if (aCalls === 3) {
+          return {
+            status: 200,
+            json: {
+              snapshot_id: SNAPSHOT,
+              references: [refAt('src/a_page1.c', 0)],
+              next_offset: null,
+              next_cursor: 'A-NEXT',
+              complete: false,
+            },
+          }
+        }
+        if (aCalls === 4) {
+          gateALoadMore.markStarted()
+          await gateALoadMore.promise
+          return {
+            status: 200,
+            json: {
+              snapshot_id: SNAPSHOT,
+              references: [refAt('src/stale_a_more.c', 1)],
+              next_offset: null,
+              next_cursor: null,
+              complete: true,
+            },
+          }
+        }
+      }
+      if (origin === 'B') {
+        bCalls += 1
+        if (bCalls === 1) {
+          gateB.markStarted()
+          await gateB.promise
+          return {
+            status: 200,
+            json: {
+              snapshot_id: SNAPSHOT,
+              references: [refAt('src/stale_b.c', 0)],
+              next_offset: null,
+              next_cursor: null,
+              complete: true,
+            },
+          }
+        }
+        if (bCalls === 2) {
+          return {
+            status: 200,
+            json: {
+              snapshot_id: SNAPSHOT,
+              references: [refAt('src/b_late.c', 0)],
+              next_offset: null,
+              next_cursor: null,
+              complete: true,
+            },
+          }
+        }
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            references: [refAt('src/b_after_more.c', 0)],
+            next_offset: null,
+            next_cursor: null,
+            complete: true,
+          },
+        }
+      }
+      defaultCalls += 1
+      return {
+        status: 200,
+        json: {
+          snapshot_id: SNAPSHOT,
+          references: [
+            refAt(
+              defaultCalls <= 2
+                ? 'src/default_initial.c'
+                : defaultCalls === 3
+                  ? 'src/default_fresh.c'
+                  : 'src/default_after_preview.c',
+              0,
+            ),
+          ],
+          next_offset: null,
+          next_cursor: null,
+          complete: true,
+        },
+      }
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-loc')).toHaveText('src/default_initial.c:1:1')
+
+  // Keep the #129 relationships panel open across filter changes.
+  await page.locator('.xref-relationships-open').click()
+  await expect(page.locator('.xref-relationships-panel')).toContainText(
+    'cxx . demo/ Kept#',
+  )
+
+  // A and B first pages are both still pending; switching to Default wins.
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await gateA.started
+  await expect(page.locator('.xref-refs .loading')).toBeVisible()
+  await page.locator('.xref-refs-origin-select').selectOption('B')
+  await page.locator('.xref-refs-origin-apply').click()
+  await gateB.started
+  await expect(page.locator('.xref-refs .loading')).toBeVisible()
+  await page.locator('.xref-refs-origin-select').selectOption('')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    'src/default_fresh.c:1:1',
+  )
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'Default merged view (all origins)',
+  )
+  gateA.release()
+  gateB.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    'src/default_fresh.c:1:1',
+  )
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(1)')
+  await expect(page.locator('#xref')).not.toContainText('src/stale_a.c')
+  await expect(page.locator('#xref')).not.toContainText('src/stale_b.c')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-refs .xref-refs-error')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'Default merged view (all origins)',
+  )
+  await expect(page.locator('.xref-relationships-panel')).toContainText(
+    'cxx . demo/ Kept#',
+  )
+
+  // A late error must not overwrite a newer B list or flip back to Default.
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await gateAError.started
+  await page.locator('.xref-refs-origin-select').selectOption('B')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-loc')).toHaveText('src/b_late.c:1:1')
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin B',
+  )
+  gateAError.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-loc')).toHaveText('src/b_late.c:1:1')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-refs .xref-refs-error')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin B',
+  )
+
+  // A pending preview from B is invalidated by switching to Default and its
+  // late real response cannot revive the old preview or old B rows.
+  await page.locator('.xref-ref-preview-open').click()
+  await gatePreview.started
+  await expect(page.locator('.xref-ref-preview-loading')).toBeVisible()
+  await page.locator('.xref-refs-origin-select').selectOption('')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    'src/default_after_preview.c:1:1',
+  )
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  gatePreview.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-preview-panel')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText(
+    'STALE PREVIEW SHOULD NOT REVIVE',
+  )
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    'src/default_after_preview.c:1:1',
+  )
+
+  // Old A Load more button disappears immediately on switch; its late success
+  // cannot append A rows, restore its Load more or steal the B filter state.
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-refs-more')).toBeVisible()
+  await page.locator('.xref-refs-more').click()
+  await gateALoadMore.started
+  await page.locator('.xref-refs-origin-select').selectOption('B')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    'src/b_after_more.c:1:1',
+  )
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin B',
+  )
+  gateALoadMore.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    'src/b_after_more.c:1:1',
+  )
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('#xref')).not.toContainText('src/a_page1.c')
+  await expect(page.locator('#xref')).not.toContainText('src/stale_a_more.c')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-panel')).toContainText(
+    'cxx . demo/ Kept#',
+  )
+  expect(refsRequests.filter((url) => url.searchParams.get('origin') === null)).toHaveLength(4)
+})
+
+test('references origin filter focus stays on connected controls across Load more, retry and moved focus is not stolen', async ({
+  page,
+}) => {
+  const gateP1 = makeTreeDescendantGate()
+  const gateP2 = makeTreeDescendantGate()
+  let aCalls = 0
+  let bAttempts = 0
+  await installMocks(page, {
+    statsCoverage: [
+      { origin: 'A', state: 'covered', count: 1 },
+      { origin: 'B', state: 'covered', count: 1 },
+    ],
+    refsRaw: async (url) => {
+      const origin = url.searchParams.get('origin')
+      if (origin === 'A') {
+        aCalls += 1
+        const cursor = url.searchParams.get('cursor')
+        if (cursor === null) {
+          return {
+            status: 200,
+            json: {
+              snapshot_id: SNAPSHOT,
+              references: [refAt('src/a1.c', 0)],
+              next_offset: null,
+              next_cursor: 'P1',
+              complete: false,
+            },
+          }
+        }
+        if (cursor === 'P1') {
+          gateP1.markStarted()
+          await gateP1.promise
+          return {
+            status: 200,
+            json: {
+              snapshot_id: SNAPSHOT,
+              references: [refAt('src/a2.c', 1)],
+              next_offset: null,
+              next_cursor: 'P2',
+              complete: false,
+            },
+          }
+        }
+        if (cursor === 'P2') {
+          gateP2.markStarted()
+          await gateP2.promise
+          return {
+            status: 200,
+            json: {
+              snapshot_id: SNAPSHOT,
+              references: [refAt('src/a3.c', 2)],
+              next_offset: null,
+              next_cursor: 'P3',
+              complete: false,
+            },
+          }
+        }
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            references: [refAt('src/a4.c', 3)],
+            next_offset: null,
+            next_cursor: null,
+            complete: true,
+          },
+        }
+      }
+      if (origin === 'B') {
+        bAttempts += 1
+        if (bAttempts === 1) {
+          return {
+            status: 500,
+            json: { error: 'origin B first page down', code: 'internal' },
+          }
+        }
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            references: [refAt('src/b_ok.c', 0)],
+            next_offset: null,
+            next_cursor: null,
+            complete: true,
+          },
+        }
+      }
+      return null
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-refs-origin-apply')).toBeFocused()
+
+  // Load more stays focusable with aria-disabled/aria-busy in flight. Moving
+  // focus to the still-connected select while pending is never overridden.
+  const more = page.locator('.xref-refs-more')
+  await more.focus()
+  await expect(more).toBeFocused()
+  await more.click()
+  await gateP1.started
+  await expect(page.locator('.xref-refs-more')).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  )
+  await expect(page.locator('.xref-refs-more')).toHaveAttribute(
+    'aria-busy',
+    'true',
+  )
+  const select = page.locator('.xref-refs-origin-select')
+  await select.focus()
+  await expect(select).toBeFocused()
+  gateP1.release()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+  await expect(select).toBeFocused()
+  const moreP3 = page.locator('.xref-refs-more')
+  await expect(moreP3).toHaveCount(1)
+  await expect(moreP3).not.toHaveAttribute('aria-disabled', 'true')
+  await expect(moreP3).not.toBeFocused()
+
+  // A focused Load more hands focus to the rebuilt Load more when another page
+  // remains, then to the still-connected Apply control on the terminal page.
+  await moreP3.focus()
+  await expect(moreP3).toBeFocused()
+  await moreP3.click()
+  await gateP2.started
+  gateP2.release()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(3)
+  const moreP4 = page.locator('.xref-refs-more')
+  await expect(moreP4).toBeFocused()
+  await expect(moreP4).not.toHaveAttribute('aria-disabled', 'true')
+  await moreP4.click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(4)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(4)')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-origin-apply')).toBeFocused()
+
+  // Failed origin B first page keeps the Apply entry usable; explicit Retry
+  // uses captured B/pin/symbol/offset params and leaves focus on a connected
+  // control after success.
+  await page.locator('.xref-refs-origin-select').selectOption('B')
+  await page.locator('.xref-refs-origin-apply').click()
+  const error = page.locator('.xref-refs .xref-refs-error')
+  await expect(error).toHaveAttribute('data-http-status', '500')
+  await expect(page.locator('.xref-refs-origin-apply')).toBeFocused()
+  const retry = page.locator('.xref-refs-retry')
+  await retry.focus()
+  await expect(retry).toBeFocused()
+  await retry.click()
+  await expect(page.locator('.xref-ref-loc')).toHaveText('src/b_ok.c:1:1')
+  await expect(page.locator('.xref-refs-origin-apply')).toBeFocused()
+  expect(aCalls).toBe(4)
+  expect(bAttempts).toBe(2)
+})
+
+test('references origin filter pending response drops on symbol switch while the new and revisited symbol refs stay usable', async ({
+  page,
+}) => {
+  const gate = makeTreeDescendantGate()
+  let originACalls = 0
+  const spans = {
+    ...defaultSpans,
+    spans: [
+      span('panic', 0, 5, 'resolved', 11, 'declaration'),
+      span('panic', 3, 4, 'resolved', 12, 'reference'),
+    ],
+  }
+  const xref = (url: URL) => {
+    const id = url.searchParams.get('line') === '0' ? 11 : 12
+    const t = target(id, 'panic', location('src/systemcalls.c', 0, 5), null)
+    return {
+      ...defaultXref,
+      primary_symbol_id: id,
+      refs_for: id,
+      targets: [{ ...t, location: null, definition: null, definitions: [] }],
+    }
+  }
+  await installMocks(page, {
+    spans,
+    xref: xref as never,
+    statsCoverage: [{ origin: 'A', state: 'covered', count: 1 }],
+    refsRaw: async (url) => {
+      const origin = url.searchParams.get('origin')
+      const symbol = url.searchParams.get('symbol_id')
+      if (origin === 'A') {
+        originACalls += 1
+        gate.markStarted()
+        await gate.promise
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            references: [refAt('src/stale_old_symbol.c', 0)],
+            next_offset: null,
+            next_cursor: null,
+            complete: true,
+          },
+        }
+      }
+      if (symbol === '11') {
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            references: [refAt('src/old_symbol_default.c', 0)],
+            next_offset: null,
+            next_cursor: null,
+            complete: true,
+          },
+        }
+      }
+      return {
+        status: 200,
+        json: {
+          snapshot_id: SNAPSHOT,
+          references: [refAt('src/new_symbol_default.c', 0)],
+          next_offset: null,
+          next_cursor: null,
+          complete: true,
+        },
+      }
+    },
+  })
+  await openPanicFile(page)
+  const symbols = page.locator('.xref-symbol').filter({ hasText: 'panic' })
+  await symbols.nth(0).click()
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    'src/old_symbol_default.c:1:1',
+  )
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await gate.started
+  await symbols.nth(1).click()
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    'src/new_symbol_default.c:1:1',
+  )
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'Default merged view (all origins)',
+  )
+  gate.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    'src/new_symbol_default.c:1:1',
+  )
+  await expect(page.locator('#xref')).not.toContainText('src/stale_old_symbol.c')
+  await expect(page.locator('.xref-refs .xref-refs-error')).toHaveCount(0)
+
+  // Revisit the old symbol: a fresh default refs panel loads and the old
+  // pending filter response cannot revive a stale origin label or rows.
+  await symbols.nth(0).click()
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    'src/old_symbol_default.c:1:1',
+  )
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'Default merged view (all origins)',
+  )
+  await expect(page.locator('.xref-refs')).toHaveAttribute(
+    'data-filter-mode',
+    'default',
+  )
+  await expect(page.locator('#xref')).not.toContainText('src/stale_old_symbol.c')
+  await expect(page.locator('.xref-refs .xref-refs-error')).toHaveCount(0)
+  expect(originACalls).toBe(1)
 })
 
 test('resolved xref without the declared primary refuses to guess', async ({ page }) => {

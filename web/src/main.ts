@@ -407,6 +407,9 @@ interface RefsResponse {
   next_offset: number | null
   next_cursor?: string | null
   complete: boolean
+  evidence_budget_reached?: boolean
+  evidence_complete?: boolean
+  partial_reason?: string | null
 }
 /** One stored SCIP producer relationship edge (#129). */
 interface RelationshipEdge {
@@ -1066,6 +1069,28 @@ if (xrefResizerEl) {
 }
 
 let snapshotId = ''
+/** Known origins advertised by the loaded snapshot's stats coverage metadata.
+ * Captured together with the stats snapshot_id; never guessed from requests or
+ * inferred from an unrelated/current snapshot. The baseline `l1` origin is
+ * always known from the server contract and added separately. */
+let snapshotCoverageOrigins: { snapshot: string; origins: string[] } = {
+  snapshot: '',
+  origins: [],
+}
+function knownOriginsForSnapshot(snapshot: string): string[] {
+  const origins = new Set<string>()
+  if (
+    snapshot &&
+    snapshotCoverageOrigins.snapshot === snapshot &&
+    Array.isArray(snapshotCoverageOrigins.origins)
+  ) {
+    for (const origin of snapshotCoverageOrigins.origins) {
+      if (typeof origin === 'string' && origin.length > 0) origins.add(origin)
+    }
+  }
+  origins.add('l1')
+  return [...origins].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+}
 /** Explicit pin captured by the current view/URL, or null when the view has
  * no pin and follows the loaded snapshot. */
 let viewPinnedSnapshotId: string | null = null
@@ -10220,115 +10245,346 @@ function renderXref(res: XrefResponse, detail: number) {
   if (res.refs_for != null) void loadRefs(res.refs_for, '', detail)
 }
 
+type RefsFilterOrigin = string | null
+
+interface RefsPageRequest {
+  generation: number
+  origin: RefsFilterOrigin
+  offset: number
+  cursor: string | null
+  cursorMode: boolean
+  append: boolean
+}
+
+interface RefsViewState {
+  generation: number
+  origin: RefsFilterOrigin
+  offset: number
+  cursor: string | null
+  cursorMode: boolean
+  consumedCursors: Set<string>
+  seenOccurrences: Set<string>
+  shown: number
+  loading: boolean
+}
+
+interface RefsErrorInfo {
+  message: string
+  status: number | null
+  code: string
+  kind: string
+}
+
+function refsErrorInfo(error: unknown, origin: RefsFilterOrigin): RefsErrorInfo {
+  const originSuffix =
+    origin == null ? '' : ` Requested origin filter: ${origin}.`
+  if (error instanceof SnapshotError) {
+    return {
+      status: error.status || 409,
+      code: error.code || 'snapshot_mismatch',
+      kind: 'snapshot_mismatch',
+      message:
+        `Snapshot mismatch (${error.status || 409} ${error.code || 'snapshot_mismatch'}): ` +
+        `${error.message}. No fallback to the current snapshot or default view was performed.` +
+        originSuffix,
+    }
+  }
+  if (error instanceof ApiError) {
+    const code = error.code || `http_${error.status}`
+    if (error.status === 400) {
+      return {
+        status: 400,
+        code,
+        kind: 'bad_request',
+        message: `References request rejected (HTTP 400 ${code}): ${error.message}. No fallback to the default view was performed.${originSuffix}`,
+      }
+    }
+    if (error.status === 409) {
+      return {
+        status: 409,
+        code,
+        kind: 'snapshot_mismatch',
+        message: `Snapshot mismatch (409 ${code}): ${error.message}. No fallback to the current snapshot or default view was performed.${originSuffix}`,
+      }
+    }
+    if (error.status === 503) {
+      return {
+        status: 503,
+        code,
+        kind: 'busy',
+        message: `References service busy (HTTP 503 ${code}): ${error.message}. Retry the same captured filter request; no automatic retry or fallback was performed.${originSuffix}`,
+      }
+    }
+    return {
+      status: error.status,
+      code,
+      kind: error.status >= 500 ? 'server_error' : 'request_failed',
+      message: `Loading references failed (HTTP ${error.status} ${code}): ${error.message}`,
+    }
+  }
+  return {
+    status: null,
+    code: 'request_failed',
+    kind: 'request_failed',
+    message: `Loading references failed: ${String(error)}`,
+  }
+}
+
 async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   if (detail !== detailEpoch) return
   invalidateRelationshipsPanel()
   invalidateRefPreviewPanel()
+  const pinnedSnapshot = snapshotId
+  const requestEpoch = viewEpoch
   const box = el('div', 'xref-refs')
+  box.dataset.symbolId = String(symbolId)
+  box.dataset.snapshotId = pinnedSnapshot
   const head = el('div', 'xref-title', title || 'References')
-  box.append(head, el('div', 'loading', 'Loading references…'))
+  const knownOrigins = knownOriginsForSnapshot(pinnedSnapshot)
+  const hasCoverageMetadata =
+    snapshotCoverageOrigins.snapshot === pinnedSnapshot &&
+    snapshotCoverageOrigins.origins.length > 0
+  const filterBox = el('div', 'xref-refs-filter')
+  const originLabel = el('label', 'xref-refs-origin-label')
+  originLabel.append('Reference origin filter ')
+  const originSelect = el('select', 'xref-refs-origin-select')
+  originSelect.setAttribute('aria-label', 'Reference origin filter')
+  const defaultOption = el('option')
+  defaultOption.value = ''
+  defaultOption.textContent = 'Default merged view (all origins)'
+  originSelect.appendChild(defaultOption)
+  for (const origin of knownOrigins) {
+    const option = el('option')
+    option.value = origin
+    option.textContent =
+      origin === 'l1' ? 'Origin: l1 (baseline L1)' : `Origin: ${origin}`
+    originSelect.appendChild(option)
+  }
+  originLabel.appendChild(originSelect)
+  filterBox.appendChild(originLabel)
+  const applyButton = el(
+    'button',
+    'file-link xref-refs-origin-apply',
+    'Apply origin filter',
+  )
+  applyButton.type = 'button'
+  applyButton.setAttribute('aria-label', 'Apply reference origin filter')
+  filterBox.appendChild(applyButton)
+  filterBox.appendChild(
+    el(
+      'div',
+      'xref-refs-origin-note',
+      hasCoverageMetadata
+        ? 'Known origins for this pinned snapshot come from stats coverage plus baseline l1; this list is not a complete producer inventory.'
+        : 'Known origins for this pinned snapshot: baseline l1 only (no stats coverage origins advertised); this list is not a complete producer inventory.',
+    ),
+  )
+  const currentFilter = el('div', 'xref-refs-filter-current')
+  currentFilter.setAttribute('role', 'status')
+  filterBox.appendChild(currentFilter)
+  const body = el('div', 'xref-refs-body')
+  box.append(filterBox, head, body)
   xrefEl.appendChild(box)
-  let offset = 0
-  let cursor: string | null = null
-  let cursorMode = false
-  const consumedCursors = new Set<string>()
-  const seenOccurrences = new Set<string>()
-  let shown = 0
-  let loading = false
+
+  let generationSeq = 0
+  let activeView: RefsViewState | null = null
   let errorEl: HTMLElement | null = null
   const clearError = () => {
     errorEl?.remove()
     errorEl = null
   }
-  const showError = (message: string, retryable = true) => {
+  const isCurrentView = (generation: number) =>
+    detail === detailEpoch &&
+    requestEpoch === viewEpoch &&
+    box.isConnected &&
+    activeView?.generation === generation
+  const setFilterPresentation = (origin: RefsFilterOrigin) => {
+    box.dataset.filterMode = origin == null ? 'default' : 'origin'
+    if (origin == null) delete box.dataset.filterOrigin
+    else box.dataset.filterOrigin = origin
+    currentFilter.dataset.filterMode = origin == null ? 'default' : 'origin'
+    if (origin == null) delete currentFilter.dataset.filterOrigin
+    else currentFilter.dataset.filterOrigin = origin
+    currentFilter.textContent =
+      origin == null
+        ? 'Current filter: Default merged view (all origins)'
+        : `Current filter: origin ${origin}`
+  }
+  const showError = (info: RefsErrorInfo, retrySpec: RefsPageRequest | null) => {
     clearError()
-    const err = el('div', 'error', message)
-    if (retryable) {
+    const err = el('div', 'error xref-refs-error', info.message)
+    err.setAttribute('role', 'alert')
+    err.dataset.errorKind = info.kind
+    err.dataset.errorCode = info.code
+    if (info.status != null) err.dataset.httpStatus = String(info.status)
+    const origin =
+      retrySpec != null ? retrySpec.origin : (activeView?.origin ?? null)
+    err.dataset.filterMode = origin == null ? 'default' : 'origin'
+    if (origin != null) err.dataset.filterOrigin = origin
+    if (retrySpec != null) {
       const retry = el('button', 'file-link xref-refs-retry', 'Retry')
+      retry.type = 'button'
       retry.onclick = () => {
-        if (detail === detailEpoch) void request(shown > 0)
+        if (!isCurrentView(retrySpec.generation)) return
+        if (activeView?.loading) return
+        if (document.activeElement === retry) applyButton.focus()
+        void execute(retrySpec)
       }
       err.appendChild(retry)
     }
-    box.appendChild(err)
+    body.appendChild(err)
     errorEl = err
   }
-
-  const request = async (append: boolean) => {
-    if (loading || detail !== detailEpoch) return
-    invalidateRefPreviewPanel()
-    if (cursor != null && consumedCursors.has(cursor)) {
+  const buildUrl = (spec: RefsPageRequest) => {
+    const pageParam =
+      spec.cursor != null
+        ? `cursor=${qs(spec.cursor)}`
+        : `offset=${spec.offset}`
+    let url = `/api/v1/refs?symbol_id=${symbolId}&limit=200&${pageParam}`
+    if (spec.origin != null) url += `&origin=${qs(spec.origin)}`
+    if (pinnedSnapshot) url += `&snapshot_id=${qs(pinnedSnapshot)}`
+    return url
+  }
+  const makeSpec = (
+    view: RefsViewState,
+    append: boolean,
+  ): RefsPageRequest => ({
+    generation: view.generation,
+    origin: view.origin,
+    offset: view.offset,
+    cursor: view.cursor,
+    cursorMode: view.cursorMode,
+    append,
+  })
+  const execute = async (spec: RefsPageRequest) => {
+    const view = activeView
+    if (
+      !view ||
+      view.generation !== spec.generation ||
+      detail !== detailEpoch ||
+      requestEpoch !== viewEpoch ||
+      !box.isConnected
+    ) {
+      return
+    }
+    if (view.loading) return
+    if (spec.cursor != null && view.consumedCursors.has(spec.cursor)) {
+      body.querySelector('.loading')?.remove()
+      body.querySelector<HTMLButtonElement>('.xref-refs-more')?.remove()
       showError(
-        'Reference cursor loop detected; keeping the results already shown.',
-        false,
+        {
+          message:
+            'Reference cursor loop detected; keeping the results already shown.',
+          status: null,
+          code: 'cursor_loop',
+          kind: 'protocol',
+        },
+        null,
       )
       return
     }
-    loading = true
+    invalidateRefPreviewPanel()
+    view.loading = true
     clearError()
-    const oldMore = box.querySelector<HTMLButtonElement>('.xref-refs-more')
+    body.querySelector('.loading')?.remove()
+    const oldMore = body.querySelector<HTMLButtonElement>('.xref-refs-more')
     if (oldMore) {
-      oldMore.disabled = true
+      oldMore.setAttribute('aria-disabled', 'true')
+      oldMore.setAttribute('aria-busy', 'true')
       oldMore.textContent = 'Loading…'
     }
-    try {
-      const pageParam =
-        cursor != null
-          ? `cursor=${qs(cursor)}`
-          : `offset=${offset}`
-      const res = await api<RefsResponse>(
-        `/api/v1/refs?symbol_id=${symbolId}&limit=200&${pageParam}` +
-          (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
+    if (!spec.append && body.querySelector('.loading') == null) {
+      body.appendChild(
+        el(
+          'div',
+          'loading',
+          spec.origin == null
+            ? 'Loading references…'
+            : `Loading references for origin ${spec.origin}…`,
+        ),
       )
-      if (detail !== detailEpoch || !box.isConnected) return
+    }
+    try {
+      const res = await api<RefsResponse>(buildUrl(spec), {
+        expectedSnapshot: pinnedSnapshot,
+      })
+      if (!isCurrentView(spec.generation)) return
       const validation = validateCursorPage(
-        { consumed: consumedCursors, cursorMode, offset },
+        {
+          consumed: view.consumedCursors,
+          cursorMode: view.cursorMode,
+          offset: view.offset,
+        },
         res,
-        { cursorOnly: false, requestedCursor: cursor },
+        { cursorOnly: false, requestedCursor: spec.cursor },
       )
       if (!validation.ok) {
-        box.querySelector('.loading')?.remove()
+        body.querySelector('.loading')?.remove()
         oldMore?.remove()
         showError(
-          validation.reason === 'loop' || validation.reason === 'missing_cursor'
-            ? 'Reference cursor protocol is inconsistent; keeping the results already shown.'
-            : 'Reference pagination is inconsistent; keeping the results already shown.',
-          false,
+          {
+            message:
+              validation.reason === 'loop' ||
+              validation.reason === 'missing_cursor'
+                ? 'Reference cursor protocol is inconsistent; keeping the results already shown.'
+                : 'Reference pagination is inconsistent; keeping the results already shown.',
+            status: null,
+            code: 'pagination_inconsistent',
+            kind: 'protocol',
+          },
+          null,
         )
         return
       }
       const nextCursor = validation.nextCursor
       const next = validation.next
-      const occurrenceKey = (r: RefLocation) =>
-        typeof r.start_byte === 'number' && typeof r.end_byte === 'number'
-          ? `${r.path}\n${r.start_byte}\n${r.end_byte}`
-          : `${r.path}\n${r.start_line}\n${r.start_character}\n${r.end_line}\n${r.end_character}`
-      const newKeys = res.references.map(occurrenceKey)
+      const newKeys = res.references.map(referenceOccurrenceKey)
       if (
         new Set(newKeys).size !== newKeys.length ||
-        newKeys.some((key) => seenOccurrences.has(key))
+        newKeys.some((key) => view.seenOccurrences.has(key))
       ) {
-        box.querySelector('.loading')?.remove()
+        body.querySelector('.loading')?.remove()
         oldMore?.remove()
         showError(
-          'Reference pagination repeated an occurrence; keeping the results already shown.',
-          false,
+          {
+            message:
+              'Reference pagination repeated an occurrence; keeping the results already shown.',
+            status: null,
+            code: 'duplicate_occurrence',
+            kind: 'protocol',
+          },
+          null,
         )
         return
       }
-      if (cursor != null) consumedCursors.add(cursor)
+      if (spec.cursor != null) view.consumedCursors.add(spec.cursor)
+      body.querySelector('.loading')?.remove()
+      const oldMoreHadFocus =
+        oldMore != null && document.activeElement === oldMore
       oldMore?.remove()
-      if (!append) box.replaceChildren()
-      shown += res.references.length
-      for (const key of newKeys) seenOccurrences.add(key)
-      head.textContent = `${title || 'References'} (${shown}${res.complete ? '' : '+'})`
-      if (!head.isConnected) box.appendChild(head)
+      if (!spec.append) body.replaceChildren()
+      for (const old of body.querySelectorAll(
+        '.xref-empty, .xref-refs-partial-note',
+      )) {
+        old.remove()
+      }
+      view.shown += res.references.length
+      for (const key of newKeys) view.seenOccurrences.add(key)
+      head.textContent = `${title || 'References'} (${view.shown}${res.complete ? '' : '+'})`
       for (const r of res.references) {
         const refRow = el('div', 'xref-ref-row')
         const b = el('button', 'xref-ref')
         b.append(
-          el('span', 'xref-ref-loc', `${r.path}:${r.start_line + 1}:${r.start_character + 1}`),
-          el('span', 'xref-ref-kind', `${r.kind}${r.status ? ` · ${r.status}` : ''}${r.confidence ? ` · ${r.confidence}` : ''}${r.confidence_scope === 'import' ? ' · import' : ''}`),
+          el(
+            'span',
+            'xref-ref-loc',
+            `${r.path}:${r.start_line + 1}:${r.start_character + 1}`,
+          ),
+          el(
+            'span',
+            'xref-ref-kind',
+            `${r.kind}${r.status ? ` · ${r.status}` : ''}${r.confidence ? ` · ${r.confidence}` : ''}${r.confidence_scope === 'import' ? ' · import' : ''}`,
+          ),
         )
         if (
           r.evidence_partial ||
@@ -10370,53 +10626,173 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           void openRefPreview(r, symbolId, detail, preview, box)
         }
         refRow.appendChild(preview)
-        box.appendChild(refRow)
+        body.appendChild(refRow)
       }
-      if (res.references.length === 0 && shown === 0) {
-        box.appendChild(
+      if (res.references.length === 0 && view.shown === 0) {
+        if (spec.origin == null) {
+          body.appendChild(
+            el(
+              'div',
+              'xref-empty',
+              'No semantic references found. Text mentions are not counted as references.',
+            ),
+          )
+        } else if (res.complete) {
+          const empty = el(
+            'div',
+            'xref-empty xref-refs-empty',
+            `No semantic references visible for origin ${spec.origin} in this pinned snapshot. This is a complete empty result; no fallback to the default view was performed.`,
+          )
+          empty.dataset.filterOrigin = spec.origin
+          body.appendChild(empty)
+        } else {
+          const empty = el(
+            'div',
+            'xref-empty xref-refs-partial-empty',
+            `No references returned on this page for origin ${spec.origin}; the result is incomplete, not a complete empty result.`,
+          )
+          empty.dataset.filterOrigin = spec.origin
+          body.appendChild(empty)
+        }
+      }
+      const pagePartial =
+        res.evidence_budget_reached === true ||
+        res.evidence_complete === false ||
+        (typeof res.partial_reason === 'string' &&
+          res.partial_reason.length > 0)
+      if (pagePartial) {
+        const partialNote = el(
+          'div',
+          'xref-refs-partial-note',
+          `Partial evidence${spec.origin == null ? '' : ` for origin ${spec.origin}`}: ${res.partial_reason ?? 'some evidence is incomplete; this page is not a complete evidence result.'}`,
+        )
+        partialNote.setAttribute('role', 'status')
+        body.appendChild(partialNote)
+      }
+      if (next != null) {
+        const more = el(
+          'button',
+          'file-link xref-refs-more',
+          'Load more references',
+        )
+        more.type = 'button'
+        more.dataset.filterMode = spec.origin == null ? 'default' : 'origin'
+        if (spec.origin != null) more.dataset.filterOrigin = spec.origin
+        more.onclick = () => {
+          const current = activeView
+          if (
+            !current ||
+            current.generation !== spec.generation ||
+            current.loading
+          ) {
+            return
+          }
+          void execute(makeSpec(current, true))
+        }
+        body.appendChild(more)
+        if (oldMoreHadFocus) more.focus()
+      } else if (!res.complete) {
+        body.appendChild(
           el(
             'div',
             'xref-empty',
-            'No semantic references found. Text mentions are not counted as references.',
+            spec.origin == null
+              ? 'Reference limit reached; select a narrower symbol.'
+              : `Reference limit reached for origin ${spec.origin}; select a narrower symbol.`,
           ),
         )
-      }
-      if (next != null) {
-        const more = el('button', 'file-link xref-refs-more', 'Load more references')
-        more.onclick = () => void request(true)
-        box.appendChild(more)
-      } else if (!res.complete) {
-        box.appendChild(
-          el('div', 'xref-empty', 'Reference limit reached; select a narrower symbol.'),
-        )
+        if (oldMoreHadFocus) applyButton.focus()
+      } else if (oldMoreHadFocus) {
+        applyButton.focus()
       }
       if (nextCursor != null) {
-        cursorMode = true
-        cursor = nextCursor
-      } else if (cursorMode) {
-        cursor = null
+        view.cursorMode = true
+        view.cursor = nextCursor
+      } else if (view.cursorMode) {
+        view.cursor = null
       } else if (typeof next === 'number') {
-        offset = next
+        view.offset = next
       }
     } catch (e) {
-      if (detail === detailEpoch && box.isConnected) {
-        if (isSnapshotError(e)) {
-          showSnapshotError(e)
-          return
-        }
-        box.querySelector('.loading')?.remove()
-        showError(`Loading references failed: ${String(e)}`)
-      }
+      if (!isCurrentView(spec.generation)) return
+      body.querySelector('.loading')?.remove()
+      if (isSnapshotError(e)) showSnapshotError(e)
+      showError(refsErrorInfo(e, spec.origin), spec)
     } finally {
-      loading = false
-      if (oldMore?.isConnected) {
-        oldMore.disabled = false
+      view.loading = false
+      if (oldMore?.isConnected && isCurrentView(spec.generation)) {
+        oldMore.removeAttribute('aria-disabled')
+        oldMore.removeAttribute('aria-busy')
         oldMore.textContent = 'Load more references'
       }
     }
   }
+  const switchFilter = (nextOrigin: RefsFilterOrigin): Promise<void> => {
+    const nextGeneration = ++generationSeq
+    const view: RefsViewState = {
+      generation: nextGeneration,
+      origin: nextOrigin,
+      offset: 0,
+      cursor: null,
+      cursorMode: false,
+      consumedCursors: new Set(),
+      seenOccurrences: new Set(),
+      shown: 0,
+      loading: false,
+    }
+    activeView = view
+    const previewHadFocus = !!(
+      refPreviewPanel?.panel &&
+      refPreviewPanel.panel.contains(document.activeElement)
+    )
+    invalidateRefPreviewPanel()
+    body.replaceChildren()
+    clearError()
+    head.textContent = title || 'References'
+    originSelect.value = nextOrigin ?? ''
+    setFilterPresentation(nextOrigin)
+    body.appendChild(
+      el(
+        'div',
+        'loading',
+        nextOrigin == null
+          ? 'Loading references…'
+          : `Loading references for origin ${nextOrigin}…`,
+      ),
+    )
+    if (previewHadFocus && applyButton.isConnected) applyButton.focus()
+    return execute(makeSpec(view, false))
+  }
 
-  await request(false)
+  applyButton.onclick = () => {
+    if (detail !== detailEpoch || requestEpoch !== viewEpoch) return
+    if (!box.isConnected) return
+    const selected = originSelect.value
+    if (selected === '') {
+      void switchFilter(null)
+      return
+    }
+    if (!knownOrigins.includes(selected)) {
+      const previewHadFocus = !!(
+        refPreviewPanel?.panel &&
+        refPreviewPanel.panel.contains(document.activeElement)
+      )
+      invalidateRefPreviewPanel()
+      showError(
+        {
+          message: `Origin filter request rejected: origin ${selected} is not a known origin in this pinned snapshot; no request was sent and no fallback to the default view was performed.`,
+          status: null,
+          code: 'unknown_origin',
+          kind: 'unknown_origin',
+        },
+        null,
+      )
+      if (previewHadFocus && applyButton.isConnected) applyButton.focus()
+      return
+    }
+    void switchFilter(selected)
+  }
+  await switchFilter(null)
 }
 
 // ---------------------------------------------------------------------------
@@ -10784,6 +11160,7 @@ searchModeEl.addEventListener('change', () => {
 async function bootstrap() {
   clearXref()
   snapshotErrorShown = false
+  snapshotCoverageOrigins = { snapshot: '', origins: [] }
   statsEl.textContent = 'Loading index…'
   let stats: Stats
   try {
@@ -10809,6 +11186,22 @@ async function bootstrap() {
     return
   }
   snapshotId = stats.snapshot_id
+  const coverageOrigins = new Set<string>()
+  if (stats.coverage && Array.isArray(stats.coverage.by_origin)) {
+    for (const row of stats.coverage.by_origin) {
+      if (
+        row &&
+        typeof row.origin === 'string' &&
+        row.origin.length > 0
+      ) {
+        coverageOrigins.add(row.origin)
+      }
+    }
+  }
+  snapshotCoverageOrigins = {
+    snapshot: stats.snapshot_id,
+    origins: [...coverageOrigins],
+  }
   viewPinnedSnapshotId = initial.snapshot ?? null
   viewPinnedSnapshotUnavailable = false
   await loadDirectoryPaginationCapability()
