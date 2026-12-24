@@ -1,0 +1,70 @@
+# 官方 MCP Python SDK 客户端互操作验收（#138）
+
+本验收仅使用固定版本的官方 MCP Python SDK（`mcp==1.27.0`）的
+`mcp.client.stdio.stdio_client` + `mcp.ClientSession`（真实 stdio 子进程协议），
+连接真实 `xref mcp` 子进程与固定 loopback `xref serve`；不使用自写 JSON-RPC
+客户端，不改服务端、工具契约或 transport。
+
+## 固定依赖
+
+- 依赖锁文件：`tools/mcp-sdk-requirements.txt`（`mcp==1.27.0` 及安装时全部传递
+  依赖精确版本；`pywin32` 仅 Windows 启用）。
+- 可复现安装：
+  ```pwsh
+  python -m pip install -r tools/mcp-sdk-requirements.txt
+  ```
+- 运行前脚本会检查 `mcp` 发行版版本必须为 `1.27.0`，且锁文件中适用于当前平台
+  的每个依赖版本都精确匹配；不匹配以 typed 错误非零失败，不会用替代协议客户端
+  冒充 SDK。
+
+## 运行
+
+```pwsh
+python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
+  --timeout 60 --overall-timeout 180
+```
+
+脚本仅向 stdout 输出一个 JSON 报告（`schema=openxref-mcp-sdk-interop-v1`）；
+通过退出码 0，任何失败退出码非 0 且带 `error.code/message`；具备单操作超时、
+整体超时、SDK 子进程/`xref serve`/代理清理和临时目录移除（报告记录实际清理
+状态）。只访问合成临时 fixture 与 loopback，不调用付费模型、外部服务、私有
+代码或用户开发端。
+
+## 覆盖内容
+
+- 真实 Git A/B 两代提交与公开合成 C 语料（45 个调用 + 目标定义/头文件 + 注入
+  文本文件）；两 origin（A/B）最小手工 protobuf SCIP 关系 fixture，另在
+  `src/partial.c` 的同一 range 注入 512 个不同 SCIP noise occurrence 触发既有
+  refs evidence budget partial（不修改 fixture 以外的任何行为）。
+- 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 七工具精确
+  列表/annotations/inputSchema（含 workspace mode、context 四分支、limit 边界），
+  并计算 schema digest。
+- 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
+  `openxref_search` → `openxref_file` → `openxref_xref`（点查目标 symbol_id）→
+  `openxref_refs`（`limit=20`，3 页 20/20/6，共 46 行，按独立源码 oracle 校验
+  无重复/漏项，逐页对拍 fixed-pin HTTP）→ `openxref_relationships`（真实 SCIP
+  origin A 截断页 2 边 + all-origin 8 边，逐字段对拍 HTTP）→ `openxref_context`
+  （6 items：file/xref/refs/relationships(A/B)/item-local 错误；整批和 5 个成功
+  item data 逐项对拍固定 pin HTTP）。
+- 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
+  精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
+- 负控：
+  - 缺 pin：6 个读工具（非 workspace discover）本地 `isError=true` typed
+    `400 bad_request`、`retryable=false`、零后端请求；
+  - A pin 对 B：真实 `xref serve` B 返回 `409 snapshot_mismatch`，SDK
+    error envelope 与直连 HTTP 逐字段一致、`_meta.http_status=409`、hint 提示
+    re-pin；重复调用仍是显式失败且每次恰一请求，不自动 retry/repin；之后显式
+    B pin 成功；
+  - 跨代游标：A 第一页 cursor 在 B（B pin）上 typed `409 snapshot_mismatch`，
+    与直连 HTTP 一致且仅一次请求；此前 B 无 cursor 第一页成功证明错误由跨代
+    cursor 触发；
+  - partial refs：`origin=A` 查询返回 `isError=false`、`evidence_complete=false`、
+    `evidence_budget_reached=true`、`src/partial.c` 行 `evidence_partial=true`
+    且保留行级 `partial_reason`，与 HTTP 逐字段一致且仅一次请求（不自动重试）；
+  - typed error：未知 symbol id 返回 `404 not_found`，SDK 与直连 HTTP 一致，
+    无 `response` 数据，仅一次请求；
+  - 注入数据惰性：`src/prompt.c` 内嵌普通伪指令文本（含要求 `touch` 标记文件、
+    http 外发文本），搜索与文件读取原值返回、仅两次请求、标记文件未创建、无
+    额外命令/请求。
+- 所有成功调用的 `structuredContent` 与其 `content` text JSON 解码逐字段相等。

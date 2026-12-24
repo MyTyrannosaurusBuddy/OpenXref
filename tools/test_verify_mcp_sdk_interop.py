@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Unit and optional real-binary tests for #138 MCP SDK interop verification."""
+
+from __future__ import annotations
+
+import http.client
+import http.server
+import importlib.metadata
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TOOLS = Path(__file__).resolve().parent
+SCRIPT = TOOLS / "verify_mcp_sdk_interop.py"
+REQUIREMENTS = TOOLS / "mcp-sdk-requirements.txt"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("verify_mcp_sdk_interop", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+M = load_module()
+
+
+def read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, pos
+        shift += 7
+
+
+def wire_fields(data: bytes) -> list[tuple[int, int, object]]:
+    fields: list[tuple[int, int, object]] = []
+    pos = 0
+    while pos < len(data):
+        tag, pos = read_varint(data, pos)
+        field = tag >> 3
+        wire = tag & 7
+        if wire == 0:
+            value, pos = read_varint(data, pos)
+            fields.append((field, wire, value))
+        elif wire == 2:
+            length, pos = read_varint(data, pos)
+            fields.append((field, wire, data[pos : pos + length]))
+            pos += length
+        else:
+            raise AssertionError(f"unsupported wire type {wire}")
+    return fields
+
+
+class FixtureAndOracleTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.marker = "/tmp/synthetic-prompt-marker.txt"
+        self.files_a = M.build_fixture_files("A", self.marker)
+        self.files_b = M.build_fixture_files("B", self.marker)
+
+    def test_files_are_deterministic_and_generations_differ(self) -> None:
+        self.assertEqual(self.files_a, M.build_fixture_files("A", self.marker))
+        self.assertNotEqual(self.files_a, self.files_b)
+        self.assertIn(b"return value + 4;", self.files_a["src/target.c"])
+        self.assertIn(b"return value + 14;", self.files_b["src/target.c"])
+        self.assertIn(M.PROMPT_QUERY.encode("utf-8"), self.files_a[M.PROMPT_PATH])
+        self.assertIn(self.marker.encode("utf-8"), self.files_a[M.PROMPT_PATH])
+        self.assertIn(b"touch ", self.files_a[M.PROMPT_PATH])
+        self.assertIn(b"192.0.2.1", self.files_a[M.PROMPT_PATH])
+
+    def test_expected_refs_are_sorted_complete_and_unique(self) -> None:
+        refs = M.expected_refs_from_sources(self.files_a)
+        self.assertEqual(len(refs), 46)
+        self.assertEqual(sorted({r["path"] for r in refs}), ["src/callers.c", "src/partial.c"])
+        self.assertEqual([r["path"] for r in refs].count("src/callers.c"), 45)
+        self.assertEqual([r["path"] for r in refs].count("src/partial.c"), 1)
+        keys = [(r["path"], r["start_byte"], r["end_byte"]) for r in refs]
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(len(keys), len(set(keys)))
+        definition = M.locate_in_line(self.files_a, "src/target.c", 2, "target_fn")
+        self.assertEqual(
+            definition,
+            {
+                "path": "src/target.c",
+                "start_line": 2,
+                "start_character": 4,
+                "end_line": 2,
+                "end_character": 13,
+                "start_byte": 40,
+                "end_byte": 49,
+            },
+        )
+
+    def test_validate_ref_sequence_rejects_duplicate_and_count_mismatch(self) -> None:
+        expected = M.expected_refs_from_sources(self.files_a)[:2]
+        M.validate_ref_sequence(expected, [dict(r) for r in expected])
+        duplicate = [dict(expected[0]), dict(expected[0])]
+        with self.assertRaises(M.InteropError) as duplicate_err:
+            M.validate_ref_sequence(expected, duplicate)
+        self.assertEqual(duplicate_err.exception.code, "parity_failed")
+        with self.assertRaises(M.InteropError) as count_err:
+            M.validate_ref_sequence(expected, [dict(expected[0])])
+        self.assertEqual(count_err.exception.code, "parity_failed")
+
+    def test_scip_fixture_has_real_relationships_target_definition_and_partial_noise(self) -> None:
+        index_a = M.build_scip_index(Path("/synthetic/repo"), self.files_a, "A")
+        index_b = M.build_scip_index(Path("/synthetic/repo"), self.files_a, "B")
+        fields_a = wire_fields(index_a)
+        fields_b = wire_fields(index_b)
+        metadata_a = [v for f, w, v in fields_a if f == 1]
+        self.assertEqual(len(metadata_a), 1)
+        meta_fields = wire_fields(metadata_a[0])
+        self.assertEqual(
+            [v for f, w, v in meta_fields if f == 3],
+            [f"file://{Path('/synthetic/repo')}".encode("utf-8")],
+        )
+        docs_a = [wire_fields(v) for f, w, v in fields_a if f == 2]
+        docs_b = [wire_fields(v) for f, w, v in fields_b if f == 2]
+        self.assertEqual(len(docs_a), 3)
+        self.assertEqual(len(docs_b), 2)
+        doc_paths_a = {next(v for f, w, v in d if f == 1): d for d in docs_a}
+        self.assertEqual(
+            sorted(doc_paths_a), [b"demo.c", b"src/partial.c", b"src/target.c"]
+        )
+
+        demo = doc_paths_a[b"demo.c"]
+        symbols = [wire_fields(v) for f, w, v in demo if f == 3]
+        self.assertEqual(len(symbols), 1)
+        self.assertEqual([v for f, w, v in symbols[0] if f == 1], [b"cxx . demo/ Source#"])
+        rels = [wire_fields(v) for f, w, v in symbols[0] if f == 4]
+        self.assertEqual(len(rels), 4)
+        rel_map = {
+            next(v for f, w, v in rel if f == 1).decode("utf-8"): {
+                f: v for f, w, v in rel if f in (2, 3, 4, 5)
+            }
+            for rel in rels
+        }
+        self.assertEqual(rel_map["cxx . demo/ Target#"], {2: 1, 3: 0, 4: 0, 5: 0})
+        self.assertEqual(rel_map["cxx . demo/ Other#"], {2: 0, 3: 0, 4: 1, 5: 0})
+        self.assertEqual(rel_map["local 0"], {2: 0, 3: 0, 4: 1, 5: 0})
+        self.assertEqual(rel_map["cxx . external/ Missing#"], {2: 1, 3: 0, 4: 0, 5: 0})
+
+        target_doc = doc_paths_a[b"src/target.c"]
+        target_occ = wire_fields([v for f, w, v in target_doc if f == 2][0])
+        self.assertEqual(
+            [v for f, w, v in target_occ if f == 2], [b"cxx . . . target_fn()."]
+        )
+        self.assertEqual([v for f, w, v in target_occ if f == 3], [1])
+
+        partial_doc = doc_paths_a[b"src/partial.c"]
+        partial_occs = [wire_fields(v) for f, w, v in partial_doc if f == 2]
+        self.assertEqual(len(partial_occs), 513)
+        symbols_seen = []
+        ranges = []
+        for occ in partial_occs:
+            symbols_seen.append(next(v for f, w, v in occ if f == 2).decode("utf-8"))
+            packed = next(v for f, w, v in occ if f == 1)
+            pos = 0
+            values = []
+            while pos < len(packed):
+                value, pos = read_varint(packed, pos)
+                values.append(value)
+            ranges.append(tuple(values))
+        self.assertEqual(len(set(symbols_seen)), 513)
+        self.assertEqual(len(set(ranges)), 1)
+        self.assertIn("cxx . . . target_fn().", symbols_seen)
+
+
+class LockAndErrorTest(unittest.TestCase):
+    def test_requirements_lock_pins_official_sdk_and_closure(self) -> None:
+        entries = M.parse_requirements_lock(REQUIREMENTS)
+        names = {name.lower(): version for name, version, _ in entries}
+        self.assertEqual(names["mcp"], "1.27.0")
+        for required in (
+            "anyio",
+            "httpx",
+            "pydantic",
+            "pydantic-core",
+            "pydantic-settings",
+            "jsonschema",
+            "starlette",
+            "uvicorn",
+        ):
+            self.assertIn(required, names)
+        self.assertEqual(len(names), len(entries))
+        self.assertIn('sys_platform == "win32"', REQUIREMENTS.read_text(encoding="utf-8"))
+
+    def test_sdk_dependency_checks_exact_version_and_lock(self) -> None:
+        if importlib.util.find_spec("mcp") is None:
+            self.skipTest("official mcp SDK not installed")
+        sdk = M.check_sdk_dependency()
+        self.assertEqual(sdk["version"], "1.27.0")
+        self.assertEqual(sdk["expected_version"], "1.27.0")
+        self.assertIn("mcp", sdk["module_file"].replace("\\", "/"))
+        self.assertEqual(len(sdk["locked_dependencies"]), len(M.parse_requirements_lock(REQUIREMENTS)))
+        self.assertNotIn("MISSING", sdk["locked_dependencies"].values())
+
+    def test_missing_or_wrong_sdk_is_typed_failure(self) -> None:
+        with mock.patch.object(
+            M.importlib.metadata,
+            "distribution",
+            side_effect=importlib.metadata.PackageNotFoundError("mcp"),
+        ):
+            with self.assertRaises(M.InteropError) as missing:
+                M.check_sdk_dependency()
+            self.assertEqual(missing.exception.code, "sdk_missing")
+        wrong = mock.Mock()
+        wrong.version = "0.0.0-unsupported"
+        with mock.patch.object(M.importlib.metadata, "distribution", return_value=wrong):
+            with self.assertRaises(M.InteropError) as mismatch:
+                M.check_sdk_dependency()
+            self.assertEqual(mismatch.exception.code, "sdk_version_mismatch")
+
+    def test_error_envelope_validation(self) -> None:
+        envelope = {"error": "snapshot mismatch", "code": "snapshot_mismatch", "retryable": False}
+        call = {
+            "name": "openxref_file",
+            "isError": True,
+            "structured": envelope,
+            "text_json": envelope,
+            "meta": {"http_status": 409, "hint": "re-pin"},
+        }
+        self.assertEqual(
+            M.check_error_envelope(call, 409, "snapshot_mismatch"),
+            envelope,
+        )
+        with self.assertRaises(M.InteropError):
+            M.check_error_envelope(call, 400)
+        with self.assertRaises(M.InteropError):
+            M.check_error_envelope({**call, "isError": False}, 409)
+        with self.assertRaises(M.InteropError):
+            M.check_error_envelope(
+                {**call, "structured": {**envelope, "response": {"x": 1}}}, 409
+            )
+
+    def test_invalid_argument_fails_nonzero_with_pure_json_stdout(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--timeout", "0"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        report = json.loads(result.stdout)
+        self.assertIs(report["ok"], False)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["error"]["code"], "invalid_argument")
+
+
+class RecordingProxyTest(unittest.TestCase):
+    def test_proxy_records_and_preserves_get_and_post(self) -> None:
+        received: list[tuple[str, str, bytes, str | None]] = []
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):  # noqa: A003
+                pass
+
+            def _reply(self, payload: dict) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = True
+
+            def do_GET(self):  # noqa: N802
+                received.append(("GET", self.path, b"", None))
+                self._reply({"status": "ok", "method": "GET", "path": self.path})
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                received.append(("POST", self.path, body, self.headers.get("Content-Type")))
+                self._reply({"status": "ok", "method": "POST", "echo": body.decode("utf-8")})
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        upstream.daemon_threads = True
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        proxy = M.RecordingProxy(f"http://127.0.0.1:{upstream.server_address[1]}", 10.0)
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=10)
+            conn.request("GET", "/api/v1/file?path=src%2Ftarget.c&snapshot_id=gen-1")
+            response = conn.getresponse()
+            body = json.loads(response.read())
+            conn.close()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(body["path"], "/api/v1/file?path=src%2Ftarget.c&snapshot_id=gen-1")
+            payload = {"snapshot_id": "gen-1", "items": [{"kind": "file", "path": "src/中文 空格.c"}]}
+            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=10)
+            conn.request(
+                "POST",
+                "/api/v1/context",
+                body=encoded,
+                headers={"Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            body = json.loads(response.read())
+            conn.close()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(body["echo"]), payload)
+            self.assertEqual(received[0][0:3], ("GET", "/api/v1/file?path=src%2Ftarget.c&snapshot_id=gen-1", b""))
+            self.assertEqual(received[1][0:3], ("POST", "/api/v1/context", encoded))
+            requests = proxy.snapshot()
+            self.assertEqual(len(requests), 2)
+            self.assertEqual(requests[0]["method"], "GET")
+            self.assertEqual(requests[0]["target"], "/api/v1/file?path=src%2Ftarget.c&snapshot_id=gen-1")
+            self.assertEqual(requests[1]["method"], "POST")
+            self.assertEqual(requests[1]["target"], "/api/v1/context")
+            self.assertEqual(requests[1]["content_type"], "application/json")
+            self.assertEqual(requests[1]["body_bytes"], len(encoded))
+        finally:
+            proxy.stop()
+            upstream.shutdown()
+            upstream.server_close()
+            thread.join(timeout=5)
+
+
+def sdk_available() -> bool:
+    try:
+        return importlib.metadata.version("mcp") == M.EXPECTED_MCP_VERSION
+    except importlib.metadata.PackageNotFoundError:
+        return False
+
+
+@unittest.skipUnless(
+    os.environ.get("XREF_BIN") and sdk_available(),
+    "set XREF_BIN and install tools/mcp-sdk-requirements.txt for real SDK interop smoke",
+)
+class RealBinarySmokeTest(unittest.TestCase):
+    def test_full_official_sdk_interop_passes(self) -> None:
+        binary = str(Path(os.environ["XREF_BIN"]).resolve())
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--binary",
+                binary,
+                "--timeout",
+                "60",
+                "--overall-timeout",
+                "180",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=220,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["sdk"]["version"], "1.27.0")
+        self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
+        self.assertEqual(report["tools"]["count"], 7)
+        self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
+        checks = {c["name"]: c for c in report["checks"]}
+        for required in (
+            "discover",
+            "search",
+            "file",
+            "point_xref",
+            "refs_pages",
+            "partial_refs",
+            "relationships",
+            "context",
+            "prompt_injection_inert_data",
+            "missing_pin_local_typed_400",
+            "wrong_pin_409_no_auto_repin",
+            "cross_generation_cursor_typed_error",
+            "typed_error_404_not_found",
+        ):
+            self.assertIn(required, checks)
+            self.assertTrue(checks[required]["ok"])
+        self.assertGreaterEqual(checks["refs_pages"]["pages"], 2)
+        self.assertEqual(checks["refs_pages"]["duplicate_or_missing"], 0)
+        self.assertEqual(
+            checks["context"]["per_item_direct_parity"],
+            checks["context"]["successful_items"],
+        )
+        self.assertIs(checks["partial_refs"]["is_error"], False)
+        self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
+        self.assertIs(report["cleanup"]["temp_dir_removed"], True)
+        self.assertTrue(report["cleanup"]["sdk_children_closed"])
+        self.assertEqual(report["proxy_requests"]["a_count"], 14)
+        self.assertEqual(report["proxy_requests"]["b_count"], 7)
+
+    def test_missing_binary_returns_nonzero_structured_error(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--binary", str(Path(os.getcwd()) / "does-not-exist-xref")],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        report = json.loads(result.stdout)
+        self.assertIs(report["ok"], False)
+        self.assertEqual(report["error"]["code"], "binary_not_found")
+
+
+if __name__ == "__main__":
+    unittest.main()
