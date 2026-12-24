@@ -188,9 +188,14 @@ class _ReadinessChecker:
                 self.failures.add("response_file_cycle")
                 continue
             try:
-                text = path.read_text(encoding="utf-8")
+                data = path.read_bytes()
             except OSError:
                 self.failures.add("response_file_unreadable")
+                continue
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                self.failures.add("response_file_invalid_utf8")
                 continue
             try:
                 subtokens = shlex.split(text, posix=True)
@@ -426,18 +431,31 @@ class _ReadinessChecker:
             positional.append(token)
             index += 1
 
-        source_tokens = positional if positional else [file_field]
-        source_paths: list[Path] = []
-        for source in source_tokens:
-            path = self._resolve_path(source, cwd)
-            if not self._in_root(path):
+        # The entry's declared TU (`file`) and the unique positional source in
+        # the actual arguments/command must agree. Never synthesize a missing
+        # compile input from `file` when the command has no source argument.
+        declared_source = self._resolve_path(file_field, cwd)
+        if not self._in_root(declared_source):
+            self.failures.add("path_outside_root")
+            self.relative_paths_in_root = False
+        declared_exists = declared_source.is_file()
+        self._add("source", missing=not declared_exists)
+        if not declared_exists:
+            self.failures.add("source_missing")
+        if len(positional) == 0:
+            self.failures.add("source_arg_missing")
+        elif len(positional) > 1:
+            self.failures.add("source_arg_multiple")
+        else:
+            arg_source = self._resolve_path(positional[0], cwd)
+            if not self._in_root(arg_source):
                 self.failures.add("path_outside_root")
                 self.relative_paths_in_root = False
-            exists = path.is_file()
-            self._add("source", missing=not exists)
-            if not exists:
+            if arg_source != declared_source:
+                self.failures.add("declared_source_mismatch")
+            if not arg_source.is_file():
                 self.failures.add("source_missing")
-            source_paths.append(path)
+        source_paths = [declared_source]
 
         self._scan_generated_headers(source_paths, include_dirs)
 
@@ -457,7 +475,9 @@ class _ReadinessChecker:
             if not targets:
                 self.failures.add("target_config_missing")
                 matched = False
-            elif self.expected_target not in targets:
+            elif targets[-1] != self.expected_target:
+                # The last target option is the effective one; membership in
+                # earlier tokens must not mask a later conflicting target.
                 self.failures.add("target_config_mismatch")
                 matched = False
             self._target_results.append(matched)
@@ -468,27 +488,33 @@ class _ReadinessChecker:
             "entry_count": 0,
             "tu_count": 0,
         }
+        raw: Any = None
+        loaded = False
         try:
             raw = json.loads(compdb_path.read_text(encoding="utf-8"))
+            loaded = True
         except FileNotFoundError:
             self.failures.add("compdb_missing")
-            raw = None
+        except UnicodeDecodeError:
+            self.failures.add("compdb_invalid_utf8")
         except (OSError, ValueError):
             self.failures.add("invalid_compdb_json")
-            raw = None
         entries: list[Any] = []
-        if raw is not None:
+        if loaded:
             if isinstance(raw, list):
                 entries = raw
+                if not entries:
+                    self.failures.add("empty_compdb")
             elif isinstance(raw, dict):
                 entries = [raw]
             else:
-                self.failures.add("invalid_compdb_json")
-            if isinstance(raw, (list, dict)) and len(entries) == 0:
-                self.failures.add("empty_compdb")
-            if len(entries) > self.max_tus:
-                self.failures.add("too_many_tus")
-        if entries:
+                # Includes valid JSON `null`: distinguish it from a read/parse
+                # failure while still rejecting an invalid database root.
+                self.failures.add("invalid_compdb_root")
+        # Reject over-limit databases up front without traversing entries.
+        if len(entries) > self.max_tus:
+            self.failures.add("too_many_tus")
+        elif entries:
             for entry in entries:
                 self._analyze_entry(entry)
         result_base["entry_count"] = len(entries)

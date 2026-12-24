@@ -39,9 +39,23 @@ command parsing. Negative controls copy the fixture to a temporary directory
 
 - missing generated header (`generated_header_missing`);
 - wrong macro value and wrong target config
-  (`macro_config_mismatch`, `target_config_mismatch`) and missing macro
-  (`macro_missing`);
-- missing response file (`response_file_missing`).
+  (`macro_config_mismatch`, `target_config_mismatch`), missing macro
+  (`macro_missing`), and effective last-target semantics (a trailing
+  conflicting target fails instead of membership in an earlier token);
+- missing response file (`response_file_missing`), invalid UTF-8 response
+  file (`response_file_invalid_utf8`), with stable exit 2 sanitized JSON and
+  no traceback/raw input output;
+- entry declared TU (`file`) versus unique argument source consistency:
+  missing declared file (`source_missing`, `declared_source_mismatch`),
+  missing/multiple argument sources (`source_arg_missing`,
+  `source_arg_multiple` — `file` is never used to fabricate a missing compile
+  input);
+- JSON `null` root / empty DB / non-list-or-object root / malformed or
+  non-UTF-8 database / invalid entry schemas
+  (`invalid_compdb_root`, `empty_compdb`, `invalid_compdb_json`,
+  `compdb_invalid_utf8`, `invalid_entry_schema`);
+- `--max-tus` overflow rejected before traversal (`too_many_tus`), and
+  missing source/include dir (`source_missing`, `include_dir_missing`).
 
 Run the public unit tests:
 
@@ -51,6 +65,8 @@ python3 tools/test_verify_compdb_readiness.py -v
 
 The checker reports only typed status, booleans and category counts; tests
 assert sanitized output contains none of the fixture's raw paths, source name,
-compiler path, macro/target values or raw arguments. Real authorized-environment findings are kept
-separate from this synthetic method proof; this fixture does not claim Soong,
-full-tree or SCIP acceptance.
+compiler path, macro/target values or raw arguments. Expected failures exit 2
+with sanitized JSON and no Python traceback. Real authorized-environment
+findings are kept separate from this synthetic method proof; this fixture does
+not claim Soong, full-tree or SCIP acceptance, and the real Soong
+`compile_commands.json` artifact-missing blocker remains independent.

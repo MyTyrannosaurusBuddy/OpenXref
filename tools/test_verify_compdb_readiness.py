@@ -264,5 +264,262 @@ class CompdbReadinessTest(unittest.TestCase):
             self.assertNotIn(str(root), failed.stdout)
 
 
+    def test_json_null_empty_invalid_root_and_bad_entries_are_typed_blockers(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            cases = [
+                ("null.json", b"null", "invalid_compdb_root"),
+                ("empty.json", b"[]", "empty_compdb"),
+                ("string.json", b'"x"', "invalid_compdb_root"),
+                ("malformed.json", b"{", "invalid_compdb_json"),
+                ("invalid-utf8.json", b"\xff\xfe", "compdb_invalid_utf8"),
+                ("entry-null.json", b"[null]", "invalid_entry_schema"),
+                ("entry-empty.json", b"[{}]", "invalid_entry_schema"),
+            ]
+            for name, content, expected in cases:
+                with self.subTest(name=name):
+                    path = root / name
+                    path.write_bytes(content)
+                    result = check_compile_commands(path, root)
+                    self.assertEqual(result["typed_status"], "typed_blocker", result)
+                    self.assertIn(expected, result["failures"])
+                    self.assertNotIn("passed", result["typed_status"])
+            null_result = check_compile_commands(root / "null.json", root)
+            self.assertEqual(null_result["failures"], ["invalid_compdb_root"])
+            self.assertEqual(null_result["entry_count"], 0)
+            self.assertEqual(null_result["tu_count"], 0)
+            empty_result = check_compile_commands(root / "empty.json", root)
+            self.assertEqual(empty_result["failures"], ["empty_compdb"])
+
+    def test_too_many_tus_rejects_before_traversing_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            path = root / "too-many.json"
+            path.write_text(
+                json.dumps([{"invalid": 1}, {"invalid": 2}, {"invalid": 3}]),
+                encoding="utf-8",
+            )
+            result = check_compile_commands(path, root, max_tus=2)
+            self.assertEqual(result["typed_status"], "typed_blocker")
+            self.assertEqual(result["failures"], ["too_many_tus"])
+            self.assertEqual(result["entry_count"], 3)
+            self.assertEqual(result["tu_count"], 3)
+            self.assertTrue(result["command_parse_ok"])
+            for category in result["counts"].values():
+                self.assertEqual(category, {"present": 0, "missing": 0})
+            self.assertEqual(
+                result["argument_sources"], {"arguments": 0, "command": 0}
+            )
+            self.assertNotIn("invalid_entry_schema", result["failures"])
+
+    def test_declared_tu_must_match_unique_argument_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            path = root / "compile_commands.arguments.json"
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            entries[0]["file"] = "MISSING.c"
+            path.write_text(json.dumps(entries), encoding="utf-8")
+            result = check_compile_commands(
+                path, root, **self.positive_kwargs(root)
+            )
+            self.assertEqual(result["typed_status"], "typed_blocker")
+            self.assertIn("source_missing", result["failures"])
+            self.assertIn("declared_source_mismatch", result["failures"])
+            self.assertEqual(
+                result["counts"]["source"], {"present": 0, "missing": 1}
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            path = root / "compile_commands.arguments.json"
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            entries[0]["arguments"] = [
+                arg
+                for arg in entries[0]["arguments"]
+                if arg != "src dir/main file.c"
+            ]
+            path.write_text(json.dumps(entries), encoding="utf-8")
+            result = check_compile_commands(
+                path, root, **self.positive_kwargs(root)
+            )
+            self.assertEqual(result["typed_status"], "typed_blocker")
+            self.assertIn("source_arg_missing", result["failures"])
+            self.assertEqual(
+                result["counts"]["source"], {"present": 1, "missing": 0}
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            command_path = root / "compile_commands.command.json"
+            entries = json.loads(command_path.read_text(encoding="utf-8"))
+            entries[0]["command"] = entries[0]["command"].replace(
+                " 'src dir/main file.c'", ""
+            )
+            command_path.write_text(json.dumps(entries), encoding="utf-8")
+            result = check_compile_commands(
+                command_path, root, **self.positive_kwargs(root)
+            )
+            self.assertEqual(result["typed_status"], "typed_blocker")
+            self.assertIn("source_arg_missing", result["failures"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            (root / "src dir" / "other file.c").write_text(
+                "int other(void) { return 1; }\n", encoding="utf-8"
+            )
+            path = root / "compile_commands.arguments.json"
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            entries[0]["file"] = "src dir/other file.c"
+            path.write_text(json.dumps(entries), encoding="utf-8")
+            result = check_compile_commands(
+                path, root, **self.positive_kwargs(root)
+            )
+            self.assertEqual(result["typed_status"], "typed_blocker")
+            self.assertIn("declared_source_mismatch", result["failures"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            (root / "src dir" / "other file.c").write_text(
+                "int other(void) { return 1; }\n", encoding="utf-8"
+            )
+            path = root / "compile_commands.arguments.json"
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            entries[0]["arguments"] = entries[0]["arguments"][:-2] + [
+                "src dir/other file.c",
+                "-o",
+                "out/main.o",
+            ]
+            path.write_text(json.dumps(entries), encoding="utf-8")
+            result = check_compile_commands(
+                path, root, **self.positive_kwargs(root)
+            )
+            self.assertEqual(result["typed_status"], "typed_blocker")
+            self.assertIn("source_arg_multiple", result["failures"])
+
+    def test_effective_target_uses_last_option_and_rejects_trailing_conflict(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            rsp = root / "src dir" / "args.rsp"
+            rsp.write_text(
+                rsp.read_text(encoding="utf-8") + "--target=x86_64-linux-gnu\n",
+                encoding="utf-8",
+            )
+            result = check_compile_commands(
+                root / "compile_commands.arguments.json",
+                root,
+                **self.positive_kwargs(root),
+            )
+            self.assertEqual(result["typed_status"], "typed_blocker")
+            self.assertIn("target_config_mismatch", result["failures"])
+            self.assertEqual(
+                result["target"],
+                {"configured": True, "flag_present": True, "matched": False},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            path = root / "compile_commands.arguments.json"
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            args = entries[0]["arguments"]
+            rsp_index = args.index("@src dir/args.rsp")
+            args.insert(rsp_index, "--target=x86_64-linux-gnu")
+            path.write_text(json.dumps(entries), encoding="utf-8")
+            result = check_compile_commands(
+                path, root, **self.positive_kwargs(root)
+            )
+            self.assertEqual(result["typed_status"], "passed", result)
+            self.assertEqual(
+                result["target"],
+                {"configured": True, "flag_present": True, "matched": True},
+            )
+
+    def test_invalid_utf8_response_file_and_cli_errors_are_sanitized_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            rsp = root / "src dir" / "args.rsp"
+            rsp.write_bytes(b"\xff\xfe-DMODE=1\n")
+            result = check_compile_commands(
+                root / "compile_commands.arguments.json",
+                root,
+                **self.positive_kwargs(root),
+            )
+            self.assertEqual(result["typed_status"], "typed_blocker")
+            self.assertIn("response_file_invalid_utf8", result["failures"])
+            self.assertEqual(
+                result["counts"]["response_file"], {"present": 1, "missing": 0}
+            )
+            cmd = [
+                sys.executable,
+                str(TOOL),
+                "--compdb",
+                str(root / "compile_commands.arguments.json"),
+                "--root",
+                str(root),
+                "--generated-root",
+                "gen",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertEqual(proc.stderr, "")
+            self.assertNotIn("Traceback", proc.stdout)
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed["typed_status"], "typed_blocker")
+            self.assertIn("response_file_invalid_utf8", parsed["failures"])
+            self.assertNotIn(str(root), proc.stdout)
+            self.assertNotIn("MODE", proc.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            null_path = root / "null.json"
+            null_path.write_bytes(b"null")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOL),
+                    "--compdb",
+                    str(null_path),
+                    "--root",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertEqual(proc.stderr, "")
+            self.assertNotIn("Traceback", proc.stdout)
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed["typed_status"], "typed_blocker")
+            self.assertIn("invalid_compdb_root", parsed["failures"])
+
+            too_many = root / "too-many.json"
+            too_many.write_text(
+                json.dumps([{"bad": 1}, {"bad": 2}]), encoding="utf-8"
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOL),
+                    "--compdb",
+                    str(too_many),
+                    "--root",
+                    str(root),
+                    "--max-tus",
+                    "1",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertEqual(proc.stderr, "")
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed["typed_status"], "typed_blocker")
+            self.assertEqual(parsed["failures"], ["too_many_tus"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
