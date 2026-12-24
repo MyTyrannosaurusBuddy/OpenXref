@@ -463,6 +463,10 @@ class RealBinarySmokeTest(unittest.TestCase):
             "relationships",
             "context",
             "symbols_qualified",
+            "symbols_qualified_local_structural_400",
+            "symbols_qualified_forwarded_typed_400",
+            "symbols_qualified_wrong_pin_409",
+            "symbols_qualified_disabled_409",
             "prompt_injection_inert_data",
             "missing_pin_local_typed_400",
             "wrong_pin_409_no_auto_repin",
@@ -481,6 +485,12 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(checks["context"]["per_item_direct_parity"], 6)
         self.assertEqual(checks["symbols_qualified"]["outcome"], "complete")
         self.assertEqual(checks["symbols_qualified"]["http_requests"], 1)
+        self.assertEqual(checks["symbols_qualified_local_structural_400"]["http_requests"], 0)
+        self.assertEqual(checks["symbols_qualified_forwarded_typed_400"]["http_requests"], 2)
+        self.assertEqual(checks["symbols_qualified_wrong_pin_409"]["code"], "snapshot_mismatch")
+        self.assertEqual(checks["symbols_qualified_disabled_409"]["code"], "symbol_name_qualified_unavailable")
+        self.assertIs(checks["symbols_qualified_wrong_pin_409"]["hint_mentions_repin"], True)
+        self.assertIs(checks["symbols_qualified_disabled_409"]["distinct_from_snapshot_mismatch"], True)
         self.assertIs(checks["partial_refs"]["is_error"], False)
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)
@@ -488,8 +498,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 16)
-        self.assertEqual(report["proxy_requests"]["b_count"], 7)
+        self.assertEqual(report["proxy_requests"]["a_count"], 19)
+        self.assertEqual(report["proxy_requests"]["b_count"], 8)
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:
         binary = str(Path(os.environ["XREF_BIN"]).resolve())

@@ -754,9 +754,20 @@ def encode_query(params: dict[str, Any]) -> str:
 
 
 class RealServer:
-    def __init__(self, binary: Path, index: Path, root: Path, timeout: float, log_dir: Path, label: str):
+    def __init__(
+        self,
+        binary: Path,
+        index: Path,
+        root: Path,
+        timeout: float,
+        log_dir: Path,
+        label: str,
+        *,
+        enable_qualified: bool = False,
+    ):
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
+        self.enable_qualified = enable_qualified
         self.stdout_path = log_dir / f"{label}.serve.stdout.log"
         self.stderr_path = log_dir / f"{label}.serve.stderr.log"
         self._stdout = open(self.stdout_path, "wb")
@@ -772,20 +783,22 @@ class RealServer:
             if active is not None:
                 active.check("server spawn")
             try:
+                serve_args = [
+                    str(binary),
+                    "serve",
+                    "-i",
+                    str(index),
+                    "-r",
+                    str(root),
+                    "-p",
+                    str(self.port),
+                    "--bind",
+                    "127.0.0.1",
+                ]
+                if self.enable_qualified:
+                    serve_args.append("--symbol-name-qualified")
                 self.proc = subprocess.Popen(
-                    [
-                        str(binary),
-                        "serve",
-                        "-i",
-                        str(index),
-                        "-r",
-                        str(root),
-                        "-p",
-                        str(self.port),
-                        "--bind",
-                        "127.0.0.1",
-                        "--symbol-name-qualified",
-                    ],
+                    serve_args,
                     stdin=subprocess.DEVNULL,
                     stdout=self._stdout,
                     stderr=self._stderr,
@@ -1472,7 +1485,9 @@ async def verify_interop(
         }
 
         deadline.check("before server creation")
-        server_a = RealServer(binary, index_a, repo, args.timeout, log_dir, "a")
+        server_a = RealServer(
+            binary, index_a, repo, args.timeout, log_dir, "a", enable_qualified=True
+        )
         servers.append(server_a)
         server_b = RealServer(binary, index_b, repo, args.timeout, log_dir, "b")
         servers.append(server_b)
@@ -1552,7 +1567,7 @@ async def verify_interop(
             "instructions_mentions_all_tools": True,
         }
 
-        # 2. tools/list via official SDK; verify exact seven tools/schema/annotations.
+        # 2. tools/list via official SDK; verify exact eight tools/schema/annotations.
         tools_a = await client_a.list_tools_raw()
         tools_b = await client_b.list_tools_raw()
         deadline.check("tools/list completion")
@@ -2490,6 +2505,245 @@ async def verify_interop(
             http_requests=1,
         )
 
+        # 9c. Qualified symbols negative controls via official SDK: local
+        # structural errors are typed 400 with zero backend requests; integer
+        # out-of-range limit and literal invalid container forward one GET and
+        # match direct HTTP 400; wrong pin on enabled A keeps pin-priority
+        # 409 snapshot_mismatch (even with empty container/limit 0) with a
+        # re-pin hint; disabled B returns distinct typed 409
+        # symbol_name_qualified_unavailable, never snapshot_mismatch.
+        before_structural = len(proxy_a.snapshot())
+        structural_cases = [
+            {
+                "snapshot_id": pin_a,
+                "container": "QualifiedContainer",
+                "name": "qualified_method",
+                "limit": "1",
+            },
+            {
+                "snapshot_id": pin_a,
+                "container": "QualifiedContainer",
+                "name": "qualified_method",
+                "limit": None,
+            },
+            {
+                "snapshot_id": pin_a,
+                "container": "QualifiedContainer",
+                "name": "qualified_method",
+                "limit": 1.5,
+            },
+            {
+                "snapshot_id": pin_a,
+                "container": "QualifiedContainer",
+                "name": "qualified_method",
+                "extra": True,
+            },
+            {
+                "snapshot_id": pin_a,
+                "container": 1,
+                "name": "qualified_method",
+            },
+        ]
+        for bad_args in structural_cases:
+            call = await client_a.call_raw("openxref_symbols_qualified", bad_args)
+            expect_one_request(
+                call, "GET", "/api/v1/symbols/name-qualified?", allow_empty=True
+            )
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "qualified symbols local structural error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_a.snapshot()) == before_structural,
+            "request_count_mismatch",
+            "qualified symbols local structural errors must make zero requests",
+            {"requests": proxy_a.snapshot()[before_structural:]},
+        )
+        record(
+            "symbols_qualified_local_structural_400",
+            case_count=len(structural_cases),
+            http_requests=0,
+            retryable=False,
+        )
+
+        forwarded_error_cases = [
+            (
+                "limit_0",
+                {
+                    "snapshot_id": pin_a,
+                    "container": "QualifiedContainer",
+                    "name": "qualified_method",
+                    "limit": 0,
+                },
+            ),
+            (
+                "empty_container",
+                {
+                    "snapshot_id": pin_a,
+                    "container": "",
+                    "name": "qualified_method",
+                },
+            ),
+        ]
+        for label, bad_args in forwarded_error_cases:
+            call = await client_a.call_raw("openxref_symbols_qualified", bad_args)
+            request = expect_one_request(call, "GET", "/api/v1/symbols/name-qualified?")
+            qs = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(request["target"]).query, keep_blank_values=True
+            )
+            expected_qs = {
+                key: [str(value)] for key, value in bad_args.items()
+            }
+            check(
+                qs == expected_qs,
+                "request_mismatch",
+                f"qualified symbols {label} query mismatch",
+                {"query": qs, "expected": expected_qs},
+            )
+            direct_bad = direct_get(
+                server_a,
+                "/api/v1/symbols/name-qualified",
+                bad_args,
+                args.timeout,
+                expected_status=400,
+            )
+            error = parity_with_direct(
+                call,
+                pin_a,
+                "/api/v1/symbols/name-qualified",
+                direct_bad,
+                expected_status=400,
+            )
+            check(
+                error["code"] == "bad_request" and error["retryable"] is False,
+                "parity_failed",
+                f"qualified symbols {label} forwarded typed 400 mismatch",
+                {"error": error},
+            )
+        record(
+            "symbols_qualified_forwarded_typed_400",
+            case_count=len(forwarded_error_cases),
+            http_requests=len(forwarded_error_cases),
+            retryable=False,
+        )
+
+        wrong_pin_qualified_args = {
+            "snapshot_id": pin_b,
+            "container": "",
+            "name": "qualified_method",
+            "limit": 0,
+        }
+        before_wrong = len(proxy_a.snapshot())
+        call = await client_a.call_raw(
+            "openxref_symbols_qualified", wrong_pin_qualified_args
+        )
+        request = expect_one_request(call, "GET", "/api/v1/symbols/name-qualified?")
+        qs = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(request["target"]).query, keep_blank_values=True
+        )
+        check(
+            qs.get("snapshot_id") == [pin_b]
+            and qs.get("container") == [""]
+            and qs.get("name") == ["qualified_method"]
+            and qs.get("limit") == ["0"],
+            "request_mismatch",
+            "qualified wrong-pin request must forward explicit args unchanged",
+            {"target": request["target"]},
+        )
+        direct_wrong_qualified = direct_get(
+            server_a,
+            "/api/v1/symbols/name-qualified",
+            wrong_pin_qualified_args,
+            args.timeout,
+            expected_status=409,
+        )
+        error = parity_with_direct(
+            call,
+            pin_b,
+            "/api/v1/symbols/name-qualified",
+            direct_wrong_qualified,
+            expected_status=409,
+        )
+        check(
+            error["code"] == "snapshot_mismatch"
+            and error["retryable"] is False
+            and len(proxy_a.snapshot()) == before_wrong + 1,
+            "parity_failed",
+            "qualified wrong pin must stay pin-priority 409 with no retry/repin",
+            {"error": error, "requests": proxy_a.snapshot()[before_wrong:]},
+        )
+        hint = call["meta"].get("hint")
+        check(
+            isinstance(hint, str) and "re-pin" in hint,
+            "parity_failed",
+            "qualified snapshot_mismatch _meta.hint must mention re-pin",
+            {"meta": call["meta"]},
+        )
+        record(
+            "symbols_qualified_wrong_pin_409",
+            code=error["code"],
+            http_status=409,
+            http_requests=1,
+            pin_priority_with_invalid_literal_and_limit=True,
+            automatic_retry_or_repin=False,
+            hint_mentions_repin=True,
+        )
+
+        disabled_qualified_args = {
+            "snapshot_id": pin_b,
+            "container": "QualifiedContainer",
+            "name": "qualified_method",
+        }
+        call = await client_b.call_raw(
+            "openxref_symbols_qualified", disabled_qualified_args
+        )
+        request = expect_one_request(call, "GET", "/api/v1/symbols/name-qualified?")
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(request["target"]).query)
+        check(
+            qs
+            == {
+                "snapshot_id": [pin_b],
+                "container": ["QualifiedContainer"],
+                "name": ["qualified_method"],
+            },
+            "request_mismatch",
+            "qualified disabled request query mismatch",
+            {"query": qs},
+        )
+        direct_disabled = direct_get(
+            server_b,
+            "/api/v1/symbols/name-qualified",
+            disabled_qualified_args,
+            args.timeout,
+            expected_status=409,
+        )
+        error = parity_with_direct(
+            call,
+            pin_b,
+            "/api/v1/symbols/name-qualified",
+            direct_disabled,
+            expected_status=409,
+        )
+        check(
+            error["code"] == "symbol_name_qualified_unavailable"
+            and error["code"] != "snapshot_mismatch"
+            and error["retryable"] is False,
+            "parity_failed",
+            "disabled qualified route must return distinct typed 409",
+            {"error": error},
+        )
+        record(
+            "symbols_qualified_disabled_409",
+            code=error["code"],
+            http_status=409,
+            http_requests=1,
+            distinct_from_snapshot_mismatch=True,
+            automatic_retry=False,
+        )
+
         # 10. Prompt-injection data is inert: search + file return exact data,
         # one request each, and no embedded command/side effect executes.
         before_prompt = len(proxy_a.snapshot())
@@ -2556,6 +2810,10 @@ async def verify_interop(
             ("openxref_relationships", {"symbol_id": source_a_id, "direction": "outgoing"}),
             ("openxref_search", {"q": TARGET_SYMBOL}),
             ("openxref_context", {"items": [{"kind": "file", "path": TARGET_PATH}]}),
+            (
+                "openxref_symbols_qualified",
+                {"container": "QualifiedContainer", "name": "qualified_method"},
+            ),
         ]
         missing_results = []
         for name, bad_args in missing_pin_cases:
@@ -2769,6 +3027,8 @@ async def verify_interop(
             + 2  # relationships (origin A page + all origins)
             + 1  # context POST
             + 1  # qualified symbols GET
+            + 2  # qualified forwarded typed 400 (limit 0 + empty container)
+            + 1  # qualified wrong-pin 409 (pin priority)
             + 2  # prompt search + file
             + 1  # typed error 404
         )
@@ -2784,6 +3044,7 @@ async def verify_interop(
             + 1  # explicit B file
             + 1  # B xref
             + 1  # B refs first page sanity
+            + 1  # qualified disabled 409
             + 1  # cross-generation cursor error
         )
         check(

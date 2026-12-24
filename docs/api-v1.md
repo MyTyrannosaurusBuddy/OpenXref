@@ -4482,7 +4482,10 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     真实有界 4096 预算 `budget_exhausted` 与缺限定元数据 fixture 的 TCP/stdio
     recording proxy 测试在 `crates/xref-cli/tests/symbol_name_qualified_serve.rs`
     （每个成功/后端错误恰一次 GET 或本地结构错误零请求，与同 pin direct HTTP
-    和 #118 库 oracle 逐字段对拍），官方 SDK 1.27.0 正例/回归同步更新。
+    和 #118 库 oracle 逐字段对拍），官方 SDK 1.27.0 正例/负例（本地结构 400
+    零请求、整数越界/空 container 转发 typed 400、错 pin pin 优先 409
+    snapshot_mismatch + re-pin hint、未启用服务 409
+    `symbol_name_qualified_unavailable`）及旧 workflow 回归同步更新。
   - 除 `openxref_workspace` 的显式 `mode=discover` 外，每次工具调用要求非空
     显式 `snapshot_id`（`openxref_workspace mode=pinned` 同样要求非空），适配器
     将其原样传给对应 GET endpoint 或固定 POST context body；缺 pin/空 pin/

@@ -1721,7 +1721,7 @@ fn mcp_stdio_symbols_qualified_real_git_ab_proxy_states_and_errors() {
         "命名 空间",
         "名+%_",
         None,
-        None,
+        Some("container=%E5%91%BD%E5%90%8D%20%E7%A9%BA%E9%97%B4&name=%E5%90%8D%2B%25_"),
     );
     assert_eq!(
         cjk["result"]["structuredContent"]["response"]["entries"][0]["name"],
@@ -1796,7 +1796,7 @@ fn mcp_stdio_symbols_qualified_real_git_ab_proxy_states_and_errors() {
         "Cafe\u{0301}",
         "me\u{0301}todo",
         None,
-        None,
+        Some("container=Cafe%CC%81&name=me%CC%81todo"),
     );
     assert_eq!(
         nfd_exact["result"]["structuredContent"]["response"]["entries"]
@@ -1804,6 +1804,50 @@ fn mcp_stdio_symbols_qualified_real_git_ab_proxy_states_and_errors() {
             .unwrap()
             .len(),
         1
+    );
+    let limit_one = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Over",
+        "tick",
+        Some(1),
+        None,
+    );
+    assert_eq!(
+        limit_one["result"]["structuredContent"]["response"]["outcome"],
+        "truncated"
+    );
+    assert_eq!(
+        limit_one["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let limit_hundred = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Over",
+        "tick",
+        Some(100),
+        None,
+    );
+    assert_eq!(
+        limit_hundred["result"]["structuredContent"]["response"]["outcome"],
+        "complete"
+    );
+    assert_eq!(
+        limit_hundred["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        21
     );
     let truncated = mcp_qualified_success(
         &mut client_a,

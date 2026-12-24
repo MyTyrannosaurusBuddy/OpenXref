@@ -56,15 +56,26 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   （7 items：file/xref/legacy refs/exact_path refs（`src/callers.c` limit=20，
   对拍同 pin 单 GET exact oracle、单 POST、无 hidden GET）/relationships(A/B)/
   item-local 错误；整批和 6 个成功 item data 逐项对拍固定 pin HTTP）→
-  `openxref_symbols_qualified`（固定 pin + `QualifiedContainer`/`qualified_method`
-  limit=1：单次 GET `/api/v1/symbols/name-qualified`，response/outcome/work 与同 pin
-  direct HTTP 逐字段对拍，outcome=complete、entries=1、scan_budget=4096，
-  text JSON == structuredContent）。
+  `openxref_symbols_qualified`（#153 固定 pin + `QualifiedContainer`/
+  `qualified_method` limit=1：单次 GET `/api/v1/symbols/name-qualified`，
+  response/outcome/work 与同 pin direct HTTP 逐字段对拍，outcome=complete、
+  entries=1、scan_budget=4096，text JSON == structuredContent；另在未启用
+  `--symbol-name-qualified` 的 B 服务上以 B pin 调用验证 `409
+  symbol_name_qualified_unavailable` 与错 pin 区分）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
 - 负控：
-  - 缺 pin：6 个读工具（非 workspace discover）本地 `isError=true` typed
-    `400 bad_request`、`retryable=false`、零后端请求；
+  - 缺 pin：7 个读工具（非 workspace discover，含
+    `openxref_symbols_qualified`）本地 `isError=true` typed `400 bad_request`、
+    `retryable=false`、零后端请求；
+  - `openxref_symbols_qualified` 结构/参数/409 负例（#153）：非整数/null/浮点
+    limit、未知字段、非字符串 container 等 5 类本地结构错误均为 typed `400
+    bad_request` 且零请求；整数 `limit=0` 与空 `container` 原样转发一次并对拍
+    直连 HTTP `400 bad_request`；A 用 B pin 且带空 container/limit=0 时保持
+    pin 优先 `409 snapshot_mismatch`（与直连 HTTP 一致、`_meta.hint` 提示
+    re-pin、恰一次请求、不 retry/repin）；B 未启用 qualified 路由时返回
+    `409 symbol_name_qualified_unavailable`（与直连 HTTP 一致且不等于
+    `snapshot_mismatch`）；
   - A pin 对 B：真实 `xref serve` B 返回 `409 snapshot_mismatch`，SDK
     error envelope 与直连 HTTP 逐字段一致、`_meta.http_status=409`、hint 提示
     re-pin；重复调用仍是显式失败且每次恰一请求，不自动 retry/repin；之后显式
