@@ -2030,6 +2030,7 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
     {"kind": "file", "path": "src/a.c", "start_line": 0, "end_line": 50},
     {"kind": "xref", "path": "src/a.c", "line": 0, "character": 13, "origin": "l1"},
     {"kind": "refs", "symbol_id": 42, "limit": 100, "origin": "l1"},
+    {"kind": "refs", "symbol_id": 42, "limit": 100, "origin": "l1", "exact_path": "src/a.c"},
     {"kind": "relationships", "symbol_id": 42, "direction": "outgoing", "origin": "l1", "limit": 20}
   ]
 }
@@ -2051,17 +2052,73 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
   （默认 2000、硬上限 5000、空末页/反向范围语义一致）；`xref` 与
   `GET /api/v1/xref` 共用 `point_xref_json`（0-based UTF-16、origin 过滤、
   targets/ranges/evidence 一致）；`refs`（#66）仅支持 pinned snapshot 中
-  已存在 symbol 的**第一页**，字段仅 `symbol_id`（必填）、可选 `limit`、
-  可选 `origin`，不接受 `offset`/`cursor`（含这些未知字段的 item 在请求解析
-  阶段 400，不读取任何 item；无 batch continuation）。其 `data` 与同
-  snapshot 的 `GET /api/v1/refs?symbol_id=...&limit=...&origin=...` 首屏响应
-  逐字段一致（含 `requested_symbol_id`/`references`/`next_cursor`/
-  `next_offset`/`complete`/`evidence_budget_reached`/`evidence_complete`/
-  `response_bytes`/`partial_reason`/`work`），复用 refs 的 limit 默认 100/
-  clamp 到 1..1000、每页 row/target-row/evidence 预算与 256 KiB 单项 / 2 MiB
-  页面字节上限。`refs` item 的 `data.complete=false`/`next_cursor` 是 refs
-  单页 partial，由调用方用 `GET /api/v1/refs` 继续翻页；不使 batch 顶层
-  `complete` 变 false（顶层 `complete` 只表示 batch 是否因累计预算而中止）。
+  已存在 symbol 的**第一页**，字段为 `symbol_id`（必填）、可选 `limit`、
+  可选 `origin`（以及下条 #150 可选字面 `exact_path`），不接受 `cursor`
+  （未知字段在请求解析阶段 400，不读取任何 item；无 batch continuation）；
+  缺 `exact_path` 时 `offset` 仍是未知字段请求级 400，带 `exact_path` 时
+  `offset` 冲突见下条 item-local 400。缺 `exact_path` 时完全保持旧
+  schema/请求/响应/行为：
+  其 `data` 与同 snapshot 的
+  `GET /api/v1/refs?symbol_id=...&limit=...&origin=...` 首屏响应逐字段一致
+  （含 `requested_symbol_id`/`references`/`next_cursor`/`next_offset`/
+  `complete`/`evidence_budget_reached`/`evidence_complete`/
+  `response_bytes`/`partial_reason`/`work`，不新增 `exact_path`/`terminal`
+  字段），复用 refs 的 limit 默认 100/clamp 到 1..1000、每页
+  row/target-row/evidence 预算与 256 KiB 单项 / 2 MiB 页面字节上限。
+  `refs` item 的 `data.complete=false`/`next_cursor` 是 refs 单页 partial，
+  由调用方用 `GET /api/v1/refs` 继续翻页；不使 batch 顶层 `complete` 变
+  false（顶层 `complete` 只表示 batch 是否因累计预算而中止）。
+  - **可选字面 `exact_path`（#150）**：仅在 refs item 的 JSON 字段确实出现
+    时进入 exact 模式；该字段按原始 JSON 字段存在性检查（不把显式 `null`
+    当缺席）。必须是 JSON 字符串：`null`/数字/bool/数组/对象为 item-local
+    typed `bad_request`（`retryable=false`，message 为 `exact_path must be a
+    string when provided; null or non-string values are not accepted`），绝不
+    回落旧模式；空串为 item-local `bad_request`（message
+    `exact_path is required to be non-empty`）；非法/超限（>4096 UTF-8 字节）/
+    含 control/NUL/绝对路径/`..`/`//`/`\`/`:` 等路径为 item-local
+    `bad_request`，message 与 `GET /api/v1/refs?exact_path=...` 逐字一致
+    （`invalid exact_path: path must be a normalized index-relative path ...`）；
+    4096 字节边界接受（无命中为完整空），4097 及以上拒绝。路径是字面 UTF-8
+    索引内相对路径：不 trim、不大小写折叠、不做 Unicode NFC/NFD 归一化、不做
+    percent/二次 decode；CJK、空格、`+`、`%`、NFC/NFD 均为普通字符。exact
+    模式 `limit` 默认 100、严格 1..=1000 且**不 clamp**（0/1001 为 item-local
+    `bad_request`，message 与 #143 一致）；不接受 `offset`，与 `exact_path`
+    同时出现（字段存在，含 null）为 item-local `bad_request`（message
+    `offset is not supported with exact_path; use limit and the exact_path
+    cursor`）；缺 `exact_path` 的 `offset` 仍是旧请求级 400 未知字段；
+    `cursor` 仍不是 context item 字段（请求解析阶段 400）。继承 top-level 固定
+    `snapshot_id` 精确 pin（错 pin 为批级 `409 snapshot_mismatch`，不
+    fallback/repin/重建）。合法 item 的 `data` 与同 pin 直接
+    `GET /api/v1/refs?snapshot_id=...&symbol_id=...&limit=...&origin=...&exact_path=...`
+    响应逐字段一致（含 `exact_path`/`origin`/`limit`/`references`/
+    `next_cursor`/`terminal`/`complete`/`evidence_budget_reached`/
+    `evidence_complete`/`response_bytes`/`partial_reason`/`work`，无
+    `next_offset`）；`terminal`/`complete` 只描述 occurrence 枚举与响应字节
+    预算终止，`evidence_complete` 只描述本次实际返回行的证据完整性（真实
+    partial 可同时 `terminal=true`/`complete=true` 与
+    `evidence_budget_reached=true`/`evidence_complete=false`；page budget
+    延迟完整行时首页可 `terminal=false`/`complete=false` 且
+    `evidence_complete=true`）。`next_cursor` 是 #143 的 v2 exact_path cursor，
+    绑定 snapshot/symbol/origin/exact_path；续页仍走
+    `GET /api/v1/refs?...&exact_path=...&cursor=...`，v1/v2 双向不兼容且
+    跨 path/origin/symbol 为 400、跨 pin 为 409。路径缺失/无命中是完整空
+    （`references=[]`、`terminal=true`、`complete=true`、`work.posting_rows=0`），
+    不读工作区/HEAD/CURRENT。旧固定 generation 缺默认
+    `ref_occurrence_keys` 或显式 origin `ref_origin_occurrence_keys` 表/marker
+    时，该 item 为 item-local typed `code="refs_exact_path_unavailable"`、
+    `retryable=false`（message 与 #143 一致，含缺失表名与 rebuild fresh
+    snapshot/new output directory 指引，绝不返回空成功/不隐式重建/写入/
+    回退），前后合法 items（含旧 refs item 与 file item）保持顺序与结果；
+    `docs/api/schemas/context-item-error.schema.json` 闭集已加入该 code。
+    单 item 失败不摧毁前后合法项：所有校验/不可用/过大错误按 item 隔离；
+    exact item 的 `data` 与原 refs item 共用既有 8 MiB 实际源码读取 work
+    预算、5 s batch deadline、2 MiB 累计输出响应预算和 256 KiB 单项字节上限
+    （不绕过、不扩大）；读取触发 work 预算或累计输出预算时沿用 typed
+    `batch_limit_exceeded`/后续 `not processed` 结算，此前成功项不丢，
+    `refs_items_ok` 照常计数。请求级 16 items/256 KiB body 上限不变。
+    兼容样例（省略 `exact_path` 的旧 item 保持原样）：
+    `{"kind":"refs","symbol_id":42,"limit":100,"origin":"l1","exact_path":"src/a.c"}`。
+    MCP 适配器本轮不改（`openxref_context` 仍仅转发旧 item 字段，见 §12）。
 - `relationships`（#128）：字段仅 `symbol_id`（必填）、`direction`（必填
   `incoming`/`outgoing`）、可选 `origin`、可选 `limit`（默认 20、硬上限 100，
   与单条 `GET /api/v1/relationships` 一致；不 clamp，0/101 为 item
@@ -2170,6 +2227,37 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
   8 MiB work 预算与 2 MiB output 预算（typed `batch_limit_exceeded` 与
   skipped），以及首屏字段/未知 `cursor`/`offset` 400 与旧 top-level 字段兼容。
   复现：`cargo test -p xref-server --test context_refs -- --nocapture`。
+- `crates/xref-server/tests/context_refs_exact_path.rs` **6 passed**（#150）：
+  HTTP fixture 对默认/显式/未知/空/l1 origin、L1 fallback、空格/`+`/`%`/CJK、
+  NFC/NFD 分目录及翻转反例、前缀/大小写/符号隔离逐项与同 pin 单 GET 精确
+  oracle 字段对拍；205 refs limit=200 两页 + limit=1000 末页 + 空命中 +
+  v2 cursor 绑定与 v1/v2 双向隔离；真实 partial 行证据与 page budget 延迟
+  完整行的 `terminal`/`complete`/`evidence_*` 区分；null/非字符串/空/非法/
+  control/>4096 字节/4096 接受、limit 0/1001 不 clamp、offset 冲突、
+  不存在 symbol 的 item-local typed 错误及前后 sibling 保留，旧 offset/cursor/
+  错误类型/缺字段仍请求级 400、错 pin 批级 409、16 items/256 KiB 上限不变；
+  缺失默认/显式 origin posting 表时 item-local typed 409
+  `refs_exact_path_unavailable` 且 sibling/旧 refs 正常、只读验证无隐式重建；
+  混合合法/错误/共享 8 MiB work 与 2 MiB output 预算边界结算且成功项不丢、
+  旧 refs item 无 exact_path 时响应/limit clamp/v1 cursor 逐字段不变。
+  复现：`cargo test -p xref-server --test context_refs_exact_path -- --nocapture`。
+- `crates/xref-cli/tests/context_refs_exact_path_serve.rs` **1 passed（真实
+  TCP）**（#150）：真实 Git A/B + 两 origin SCIP + 真实 `xref serve` 两代
+  服务：mixed context 与同 pin 直接 HTTP 逐字段对拍、literal 空格/`+`/`%`/
+  CJK、NFC/NFD 分目录正例与翻转/大小写/前缀/前导空格反例、default/ctx-a/
+  ctx-b/L1 fallback、205 两页/末页/空、真实 partial 证据、v2/v1 cursor 跨
+  path/origin/symbol/mode/pin 负控、错 pin 批级 409、null/非字符串/空/非法/
+  control/>4096/4096、limit 0/1001、offset 冲突 item 隔离与 sibling 保留、
+  旧 schema 请求级 400、真实 8 MiB shared work 预算 mixed batch（此前与
+  中间错误后的合法项不丢）、真实旧格式缺 origin posting 表 typed item 409
+  且 sibling/旧 refs 正常、只读验证无隐式重建。
+  复现：`cargo test -p xref-cli --test context_refs_exact_path_serve -- --nocapture`。
+- `tools/test_api_v1_schema.py` 补充真实 HTTP context exact_path item 正/负控
+  与旧格式 `refs_exact_path_unavailable` item error 对
+  `docs/api/schemas/context-item-error.schema.json` Draft202012 校验。
+- 复现：`cargo test -p xref-server --test context_refs_exact_path -- --nocapture`、
+  `cargo test -p xref-cli --test context_refs_exact_path_serve -- --nocapture`、
+  `XREF_BIN=$PWD/target/release/xref python3 tools/test_api_v1_schema.py -v`。
 - `crates/xref-server/tests/context_relationships.rs` **3 passed**（#128）：真实
   两 origin SCIP + nullable `source_file` fixture，同一批 mixed file/xref/refs/
   relationships（16 items 上限内）逐项对拍直接路由 `data`，覆盖 incoming/
@@ -4055,7 +4143,9 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
   空 body、零查询/零副作用。`/api/v1/capabilities` 发布
   `features.refs_exact_path=true` 与 `refs_exact_path` 能力对象
   （cursor_version=2、offset_supported=false、requires_materialized_postings=true、
-  cursor_bound_conditions 等）。
+  cursor_bound_conditions 等）。`POST /api/v1/context` 的 refs item 可选
+  `exact_path`（#150）复用同一查询/响应与错误契约（见 §6.1），不新增
+  endpoint 或预算。
 - **测试与规模证据**：
   - `crates/xref-server/tests/refs_exact_path.rs` 6 项：默认/显式/未知/l1
     origin 下与旧 unfiltered HTTP 过滤后的逐行 JSON 对拍（前缀相同、CJK/

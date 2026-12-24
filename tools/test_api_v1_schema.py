@@ -539,8 +539,9 @@ class ApiSchemaTest(unittest.TestCase):
         self.assertEqual(status, 200, accepted)
         self.assertEqual(accepted["items"][0]["ok"], True)
 
-        # Item error schema accepts batch deadline errors and rejects wrong
-        # retryability/limit kinds; top-level error schema stays closed.
+        # Item error schema accepts batch deadline errors and the #150 typed
+        # exact-path unavailable code, and rejects wrong retryability/limit
+        # kinds; top-level error schema stays closed.
         deadline_error = {
             "error": "context batch deadline exceeded",
             "code": "batch_deadline_exceeded",
@@ -548,6 +549,13 @@ class ApiSchemaTest(unittest.TestCase):
             "limit": {"kind": "deadline", "limit": 5000, "used": 12},
         }
         VALIDATORS["context_item_error"].validate(deadline_error)
+        VALIDATORS["context_item_error"].validate(
+            {
+                "error": "lacks required materialized reference posting",
+                "code": "refs_exact_path_unavailable",
+                "retryable": False,
+            }
+        )
         bad = json.loads(json.dumps(deadline_error))
         bad["retryable"] = False
         with self.assertRaises(ValidationError):
@@ -560,6 +568,99 @@ class ApiSchemaTest(unittest.TestCase):
             VALIDATORS["error"].validate(
                 {"error": "x", "code": "batch_deadline_exceeded", "retryable": True}
             )
+
+    def test_context_refs_exact_path_item_errors_real_http_match_schema(self) -> None:
+        snap = urllib.parse.quote(self.snapshot)
+        status, _headers, symbols = self.get(
+            f"/api/v1/symbols?name=helper&role=definition&snapshot_id={snap}"
+        )
+        self.assertEqual(status, 200, symbols)
+        symbol_id = symbols["symbols"][0]["symbol_id"]
+        exact_query = urllib.parse.urlencode(
+            {
+                "snapshot_id": self.snapshot,
+                "symbol_id": symbol_id,
+                "limit": 1,
+                "exact_path": "a.c",
+            }
+        )
+        status, _headers, direct = self.get(f"/api/v1/refs?{exact_query}")
+        self.assertEqual(status, 200, direct)
+        self.assertEqual(direct["exact_path"], "a.c")
+        self.assertEqual(direct["limit"], 1)
+        self.assertIn("terminal", direct)
+        self.assertIn("complete", direct)
+        self.assertNotIn("next_offset", direct)
+
+        legacy_query = urllib.parse.urlencode(
+            {"snapshot_id": self.snapshot, "symbol_id": symbol_id, "limit": 1}
+        )
+        status, _headers, legacy_direct = self.get(f"/api/v1/refs?{legacy_query}")
+        self.assertEqual(status, 200, legacy_direct)
+
+        batch_items = [
+            {"kind": "file", "path": "a.c", "start_line": 0, "end_line": 1},
+            {
+                "kind": "refs",
+                "symbol_id": symbol_id,
+                "limit": 1,
+                "exact_path": "a.c",
+            },
+            {"kind": "refs", "symbol_id": symbol_id, "exact_path": None},
+            {"kind": "refs", "symbol_id": symbol_id, "exact_path": 5},
+            {"kind": "refs", "symbol_id": symbol_id, "exact_path": ""},
+            {"kind": "refs", "symbol_id": symbol_id, "exact_path": "../a.c"},
+            {
+                "kind": "refs",
+                "symbol_id": symbol_id,
+                "limit": 0,
+                "exact_path": "a.c",
+            },
+            {
+                "kind": "refs",
+                "symbol_id": symbol_id,
+                "offset": 1,
+                "exact_path": "a.c",
+            },
+            {"kind": "refs", "symbol_id": symbol_id, "limit": 1},
+            {"kind": "file", "path": "a.c", "start_line": 0, "end_line": 1},
+        ]
+        status, _headers, batch = self.post(
+            "/api/v1/context",
+            {"snapshot_id": self.snapshot, "items": batch_items},
+        )
+        self.assertEqual(status, 200, batch)
+        self.assertTrue(batch["complete"], batch)
+        self.assertFalse(batch["limit_status"]["hit"])
+        out = batch["items"]
+        self.assertEqual(len(out), len(batch_items))
+        self.assertTrue(out[0]["ok"], out[0])
+        self.assertTrue(out[1]["ok"], out[1])
+        self.assertEqual(out[1]["data"], direct)
+        self.assertNotIn("next_offset", out[1]["data"])
+        for index in range(2, 8):
+            item = out[index]
+            self.assertEqual(item["index"], index)
+            self.assertEqual(item["kind"], "refs")
+            self.assertFalse(item["ok"], item)
+            self.assertNotIn("data", item)
+            VALIDATORS["context_item_error"].validate(item["error"])
+            self.assertFalse(item["error"]["retryable"])
+            self.assertEqual(item["error"]["code"], "bad_request")
+        self.assertTrue(out[8]["ok"], out[8])
+        self.assertEqual(out[8]["data"], legacy_direct)
+        self.assertNotIn("exact_path", out[8]["data"])
+        self.assertNotIn("terminal", out[8]["data"])
+        self.assertTrue(out[9]["ok"], out[9])
+        self.assertEqual(batch["work"]["successful_items"], 4)
+        self.assertEqual(batch["work"]["failed_items"], 6)
+        self.assertEqual(batch["work"]["skipped_items"], 0)
+        self.assertEqual(batch["work"]["refs_items_ok"], 2)
+        self.assertEqual(
+            batch["work"]["successful_items"] + batch["work"]["failed_items"]
+            + batch["work"]["skipped_items"],
+            batch["work"]["items_requested"],
+        )
 
     def test_context_batch_real_http_does_not_cross_generations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -882,6 +983,68 @@ class ApiSchemaTest(unittest.TestCase):
                 validate("error", payload)
                 self.assertEqual(payload["code"], "refs_exact_path_unavailable")
                 self.assertFalse(payload["retryable"])
+
+                # Context refs item reuses the same typed unavailable code and
+                # isolates it from sibling items; validate the closed item
+                # error schema against the real HTTP error object.
+                context_request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/v1/context",
+                    data=json.dumps(
+                        {
+                            "snapshot_id": snapshot,
+                            "items": [
+                                {
+                                    "kind": "file",
+                                    "path": "a.c",
+                                    "start_line": 0,
+                                    "end_line": 1,
+                                },
+                                {
+                                    "kind": "refs",
+                                    "symbol_id": symbol_id,
+                                    "origin": "ctx-a",
+                                    "exact_path": "a.c",
+                                },
+                                {
+                                    "kind": "refs",
+                                    "symbol_id": symbol_id,
+                                    "origin": "ctx-a",
+                                    "limit": 5,
+                                },
+                                {
+                                    "kind": "file",
+                                    "path": "a.c",
+                                    "start_line": 0,
+                                    "end_line": 1,
+                                },
+                            ],
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(context_request, timeout=10) as response:
+                    self.assertEqual(response.status, 200)
+                    context = json.load(response)
+                self.assertTrue(context["complete"], context)
+                context_items = context["items"]
+                self.assertEqual(len(context_items), 4)
+                self.assertTrue(context_items[0]["ok"], context_items[0])
+                self.assertFalse(context_items[1]["ok"], context_items[1])
+                self.assertNotIn("data", context_items[1])
+                VALIDATORS["context_item_error"].validate(
+                    context_items[1]["error"]
+                )
+                self.assertEqual(
+                    context_items[1]["error"]["code"],
+                    "refs_exact_path_unavailable",
+                )
+                self.assertEqual(
+                    context_items[1]["error"]["error"], payload["error"]
+                )
+                self.assertFalse(context_items[1]["error"]["retryable"])
+                self.assertTrue(context_items[2]["ok"], context_items[2])
+                self.assertTrue(context_items[3]["ok"], context_items[3])
             finally:
                 server.terminate()
                 try:

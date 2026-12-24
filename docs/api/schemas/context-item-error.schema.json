@@ -17,6 +17,7 @@
         "busy",
         "snapshot_mismatch",
         "relationship_origin_index_missing",
+        "refs_exact_path_unavailable",
         "response_too_large",
         "request_too_large",
         "batch_limit_exceeded",

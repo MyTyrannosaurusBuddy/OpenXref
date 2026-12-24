@@ -83,8 +83,12 @@ only independent booleans:
 - `/api/v1/context` Content-Type 415 `unsupported_media_type` validates against
   the top-level error schema; failed context item error objects validate
   against the independent closed `context-item-error.schema.json` (including
-  `batch_limit_exceeded`/`batch_deadline_exceeded` limit objects) and batch
-  accounting partitions successful+failed+skipped items;
+  `batch_limit_exceeded`/`batch_deadline_exceeded` limit objects and the #150
+  `refs_exact_path_unavailable` code from the refs item's optional literal
+  `exact_path`), and batch accounting partitions successful+failed+skipped
+  items; real HTTP context batches compare valid exact-path refs item data
+  field-for-field with single GET `/api/v1/refs` and validate item-local
+  exact-path validation/409 error objects against the closed schema;
 - deliberate mismatches (missing `hits`, wrong field type, invalid span
   `status`) must raise `ValidationError`;
 - spans contradictory flags (e.g. `complete=true, partial_reason=null` while

@@ -4660,6 +4660,32 @@ struct V1ContextRequest {
     items: Vec<ContextItem>,
 }
 
+/// Records whether an optional JSON object key was present at all. This keeps
+/// an explicit `"exact_path": null` distinguishable from the absent legacy
+/// request so it can be rejected as a typed item error instead of silently
+/// falling back to the unfiltered refs protocol.
+#[derive(Default)]
+enum ContextJsonField {
+    #[default]
+    Absent,
+    Present(Value),
+}
+
+impl ContextJsonField {
+    fn is_present(&self) -> bool {
+        matches!(self, Self::Present(_))
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextJsonField {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Value::deserialize(deserializer).map(ContextJsonField::Present)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum ContextItem {
@@ -4679,12 +4705,21 @@ enum ContextItem {
     },
     /// First page of refs for an existing symbol in the batch's pinned
     /// snapshot. No offset/cursor: continuation stays on GET /api/v1/refs.
+    /// Optional literal `exact_path` reuses the #141/#143 exact-path query
+    /// and response contract; missing `exact_path` keeps the legacy schema.
     Refs {
         symbol_id: i64,
         #[serde(default)]
         limit: Option<usize>,
         #[serde(default)]
         origin: Option<String>,
+        #[serde(default)]
+        exact_path: ContextJsonField,
+        /// Accepted only to produce a typed item-local error when paired with
+        /// `exact_path`; without `exact_path` it stays a request-level 400
+        /// unknown field for backward-compatible schema behavior.
+        #[serde(default)]
+        offset: ContextJsonField,
     },
     /// First bounded one-hop relationship evidence page for an existing symbol
     /// in the batch's pinned snapshot. Reuses the accepted
@@ -4828,6 +4863,23 @@ async fn v1_context(
     .await?;
     let p: V1ContextRequest = serde_json::from_slice(&body)
         .map_err(|error| ApiError::bad_request(format!("invalid context JSON body: {error}")))?;
+    // `offset` is only recognized on refs items to isolate an
+    // offset+exact_path conflict as an item error. Without exact_path it must
+    // keep the legacy request-level unknown-field rejection before any item is
+    // read.
+    for item in &p.items {
+        if let ContextItem::Refs {
+            exact_path, offset, ..
+        } = item
+        {
+            if offset.is_present() && !exact_path.is_present() {
+                return Err(ApiError::bad_request(
+                    "invalid context JSON body: unknown field `offset`, expected one of `symbol_id`, `limit`, `origin`"
+                        .to_string(),
+                ));
+            }
+        }
+    }
     if p.snapshot_id.trim().is_empty() {
         return Err(ApiError::bad_request(
             "snapshot_id is required for /api/v1/context and must be non-empty".into(),
@@ -4978,13 +5030,32 @@ fn v1_context_in_with_deadline(
                 symbol_id,
                 limit,
                 origin,
-            } => context_refs_item_json(
-                searcher,
-                *symbol_id,
-                *limit,
-                origin.as_deref(),
-                &mut work_budget,
-            ),
+                exact_path,
+                offset,
+            } => {
+                if exact_path.is_present() {
+                    context_refs_exact_path_item_json(
+                        searcher,
+                        ContextRefsExactPathItem {
+                            snapshot_id: &p.snapshot_id,
+                            symbol_id: *symbol_id,
+                            limit: *limit,
+                            origin: origin.as_deref(),
+                            exact_path_field: exact_path,
+                            offset_field: offset,
+                        },
+                        &mut work_budget,
+                    )
+                } else {
+                    context_refs_item_json(
+                        searcher,
+                        *symbol_id,
+                        *limit,
+                        origin.as_deref(),
+                        &mut work_budget,
+                    )
+                }
+            }
             ContextItem::Relationships {
                 symbol_id,
                 direction,
@@ -6853,6 +6924,198 @@ fn context_refs_item_json(
     )
 }
 
+/// Shared request shape for the literal exact_path refs query used by both
+/// `GET /api/v1/refs?exact_path=...` (#143) and the context `refs` item
+/// (#150). Validation, cursor binding, store querying and response rendering
+/// all stay in the one shared query path below.
+struct RefsExactPathQuery<'a> {
+    snapshot_id: &'a str,
+    symbol_id: i64,
+    limit: Option<usize>,
+    offset_present: bool,
+    cursor: Option<&'a str>,
+    origin: Option<&'a str>,
+    exact_path: &'a str,
+}
+
+fn refs_exact_path_page_in(
+    searcher: &Searcher,
+    query: RefsExactPathQuery<'_>,
+    work_budget: Option<&mut ContextWorkBudget>,
+) -> Result<Value, SourceReadError> {
+    let RefsExactPathQuery {
+        snapshot_id,
+        symbol_id,
+        limit,
+        offset_present,
+        cursor,
+        origin,
+        exact_path,
+    } = query;
+    if exact_path.is_empty() {
+        return Err(SourceReadError::Api(ApiError::bad_request(
+            "exact_path is required to be non-empty".to_string(),
+        )));
+    }
+    if snapshot_id.trim().is_empty() {
+        return Err(SourceReadError::Api(ApiError::bad_request(
+            "snapshot_id is required for exact_path refs and must be non-empty".to_string(),
+        )));
+    }
+    // Exact pin comparison is literal (same as legacy check_snapshot and the
+    // #141 library); never trim leading/trailing whitespace to accept a pin.
+    check_snapshot(searcher, Some(snapshot_id)).map_err(SourceReadError::Api)?;
+    if offset_present {
+        return Err(SourceReadError::Api(ApiError::bad_request(
+            "offset is not supported with exact_path; use limit and the exact_path cursor"
+                .to_string(),
+        )));
+    }
+    let limit = match limit {
+        None => 100,
+        Some(limit) if (1..=1000).contains(&limit) => limit,
+        Some(limit) => {
+            return Err(SourceReadError::Api(ApiError::bad_request(format!(
+                "limit {limit} must be between 1 and 1000; values are not clamped for exact_path"
+            ))));
+        }
+    };
+    let cursor_payload = cursor
+        .map(decode_refs_cursor)
+        .transpose()
+        .map_err(SourceReadError::Api)?;
+    if let Some(cursor) = &cursor_payload {
+        if cursor.v != 2 || cursor.exact_path.is_none() {
+            return Err(SourceReadError::Api(ApiError::bad_request(
+                "cursor is not an exact_path cursor and cannot be used with exact_path".to_string(),
+            )));
+        }
+        if cursor.exact_path.as_deref() != Some(exact_path) {
+            return Err(SourceReadError::Api(ApiError::bad_request(
+                "cursor exact_path does not match the requested exact_path".to_string(),
+            )));
+        }
+        if cursor.snapshot_id != searcher.snapshot_id() {
+            return Err(SourceReadError::Api(ApiError::conflict(format!(
+                "cursor represents snapshot {} but loaded snapshot is {}",
+                cursor.snapshot_id,
+                searcher.snapshot_id()
+            ))));
+        }
+        if cursor.symbol_id != symbol_id || cursor.origin != origin.map(str::to_string) {
+            return Err(SourceReadError::Api(ApiError::bad_request(
+                "cursor does not belong to this symbol/origin query".to_string(),
+            )));
+        }
+        if cursor.path != exact_path {
+            return Err(SourceReadError::Api(ApiError::bad_request(
+                "cursor path does not match the requested exact_path".to_string(),
+            )));
+        }
+    }
+    if !searcher
+        .store()
+        .symbol_exists(symbol_id)
+        .map_err(|error| SourceReadError::Api(ApiError::from(error)))?
+    {
+        return Err(SourceReadError::Api(ApiError::not_found(format!(
+            "symbol {symbol_id} does not exist in this snapshot"
+        ))));
+    }
+    let page = if let Some(cursor) = &cursor_payload {
+        let library_cursor = RefPathCursor {
+            snapshot_id: cursor.snapshot_id.clone(),
+            symbol_id: cursor.symbol_id,
+            origin: cursor.origin.clone(),
+            path: cursor.path.clone(),
+            start_byte: cursor.start_byte,
+            end_byte: cursor.end_byte,
+        };
+        searcher.store().refs_for_symbol_page_after_with_exact_path(
+            searcher.snapshot_id(),
+            symbol_id,
+            limit,
+            origin,
+            exact_path,
+            &library_cursor,
+        )
+    } else {
+        searcher.store().refs_for_symbol_page_with_exact_path(
+            searcher.snapshot_id(),
+            symbol_id,
+            limit,
+            0,
+            origin,
+            exact_path,
+        )
+    }
+    .map_err(|error| SourceReadError::Api(refs_exact_path_api_error(error)))?;
+    build_refs_exact_path_page_json(
+        searcher,
+        symbol_id,
+        origin,
+        exact_path,
+        limit,
+        &page,
+        work_budget,
+    )
+}
+
+struct ContextRefsExactPathItem<'a> {
+    snapshot_id: &'a str,
+    symbol_id: i64,
+    limit: Option<usize>,
+    origin: Option<&'a str>,
+    exact_path_field: &'a ContextJsonField,
+    offset_field: &'a ContextJsonField,
+}
+
+/// Context `refs` item when the optional `exact_path` field is present. The
+/// field's raw presence was captured before serde so explicit null/non-string
+/// values are typed item errors rather than legacy fallback or request-level
+/// parse failures. Validation and response rendering reuse the shared #143
+/// exact-path query path with the same batch work/deadline budget hook.
+fn context_refs_exact_path_item_json(
+    searcher: &Searcher,
+    item: ContextRefsExactPathItem<'_>,
+    budget: &mut ContextWorkBudget,
+) -> Result<Value, SourceReadError> {
+    budget.check_deadline()?;
+    let exact_path = match item.exact_path_field {
+        ContextJsonField::Present(Value::String(path)) => path.as_str(),
+        ContextJsonField::Present(_) | ContextJsonField::Absent => {
+            return Err(SourceReadError::Api(ApiError::bad_request(
+                "exact_path must be a string when provided; null or non-string values are not accepted"
+                    .to_string(),
+            )));
+        }
+    };
+    if exact_path.is_empty() {
+        return Err(SourceReadError::Api(ApiError::bad_request(
+            "exact_path is required to be non-empty".to_string(),
+        )));
+    }
+    if item.offset_field.is_present() {
+        return Err(SourceReadError::Api(ApiError::bad_request(
+            "offset is not supported with exact_path; use limit and the exact_path cursor"
+                .to_string(),
+        )));
+    }
+    refs_exact_path_page_in(
+        searcher,
+        RefsExactPathQuery {
+            snapshot_id: item.snapshot_id,
+            symbol_id: item.symbol_id,
+            limit: item.limit,
+            offset_present: false,
+            cursor: None,
+            origin: item.origin,
+            exact_path,
+        },
+        Some(budget),
+    )
+}
+
 /// Context `relationships` item (#128): bounded one-hop stored relationship
 /// evidence for the batch's already-validated pinned snapshot. It reuses the
 /// exact `Searcher::relationships_one_hop` evaluator and `/api/v1/relationships`
@@ -7084,101 +7347,17 @@ fn v1_refs_exact_path_in(
     p: V1Refs,
     exact_path: &str,
 ) -> Result<Json<Value>, ApiError> {
-    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
-    if snapshot_id.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "snapshot_id is required for exact_path refs and must be non-empty".to_string(),
-        ));
-    }
-    // Exact pin comparison is literal (same as legacy check_snapshot and the
-    // #141 library); never trim leading/trailing whitespace to accept a pin.
-    check_snapshot(searcher, Some(snapshot_id))?;
-    if p.offset.is_some() {
-        return Err(ApiError::bad_request(
-            "offset is not supported with exact_path; use limit and the exact_path cursor"
-                .to_string(),
-        ));
-    }
-    let limit = match p.limit {
-        None => 100,
-        Some(limit) if (1..=1000).contains(&limit) => limit,
-        Some(limit) => {
-            return Err(ApiError::bad_request(format!(
-                "limit {limit} must be between 1 and 1000; values are not clamped for exact_path"
-            )));
-        }
-    };
-    let cursor_payload = p.cursor.as_deref().map(decode_refs_cursor).transpose()?;
-    if let Some(cursor) = &cursor_payload {
-        if cursor.v != 2 || cursor.exact_path.is_none() {
-            return Err(ApiError::bad_request(
-                "cursor is not an exact_path cursor and cannot be used with exact_path".to_string(),
-            ));
-        }
-        if cursor.exact_path.as_deref() != Some(exact_path) {
-            return Err(ApiError::bad_request(
-                "cursor exact_path does not match the requested exact_path".to_string(),
-            ));
-        }
-        if cursor.snapshot_id != searcher.snapshot_id() {
-            return Err(ApiError::conflict(format!(
-                "cursor represents snapshot {} but loaded snapshot is {}",
-                cursor.snapshot_id,
-                searcher.snapshot_id()
-            )));
-        }
-        if cursor.symbol_id != p.symbol_id || cursor.origin != p.origin {
-            return Err(ApiError::bad_request(
-                "cursor does not belong to this symbol/origin query".to_string(),
-            ));
-        }
-        if cursor.path != exact_path {
-            return Err(ApiError::bad_request(
-                "cursor path does not match the requested exact_path".to_string(),
-            ));
-        }
-    }
-    if !searcher.store().symbol_exists(p.symbol_id)? {
-        return Err(ApiError::not_found(format!(
-            "symbol {} does not exist in this snapshot",
-            p.symbol_id
-        )));
-    }
-    let page = if let Some(cursor) = &cursor_payload {
-        let library_cursor = RefPathCursor {
-            snapshot_id: cursor.snapshot_id.clone(),
-            symbol_id: cursor.symbol_id,
-            origin: cursor.origin.clone(),
-            path: cursor.path.clone(),
-            start_byte: cursor.start_byte,
-            end_byte: cursor.end_byte,
-        };
-        searcher.store().refs_for_symbol_page_after_with_exact_path(
-            searcher.snapshot_id(),
-            p.symbol_id,
-            limit,
-            p.origin.as_deref(),
-            exact_path,
-            &library_cursor,
-        )
-    } else {
-        searcher.store().refs_for_symbol_page_with_exact_path(
-            searcher.snapshot_id(),
-            p.symbol_id,
-            limit,
-            0,
-            p.origin.as_deref(),
-            exact_path,
-        )
-    }
-    .map_err(refs_exact_path_api_error)?;
-    let response = build_refs_exact_path_page_json(
+    let response = refs_exact_path_page_in(
         searcher,
-        p.symbol_id,
-        p.origin.as_deref(),
-        exact_path,
-        limit,
-        &page,
+        RefsExactPathQuery {
+            snapshot_id: p.snapshot_id.as_deref().unwrap_or(""),
+            symbol_id: p.symbol_id,
+            limit: p.limit,
+            offset_present: p.offset.is_some(),
+            cursor: p.cursor.as_deref(),
+            origin: p.origin.as_deref(),
+            exact_path,
+        },
         None,
     )
     .map_err(source_read_api_error)?;
