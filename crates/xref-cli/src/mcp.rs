@@ -9,7 +9,7 @@
 //! execution. stdout carries only newline-delimited JSON-RPC 2.0 protocol
 //! messages; diagnostics (if any) go to stderr.
 
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -2273,8 +2273,39 @@ pub fn serve_stdio(backend_url: &str) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
-        let line = line.context("read MCP stdio input")?;
+    let mut input = BufReader::new(stdin.lock());
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let read = input
+            .read_until(b'\n', &mut raw)
+            .context("read MCP stdio input")?;
+        if read == 0 {
+            break;
+        }
+        if raw.last() == Some(&b'\n') {
+            raw.pop();
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+        }
+        let line = match std::str::from_utf8(&raw) {
+            Ok(line) => line.to_string(),
+            Err(_) => {
+                // A non-UTF-8 line is not valid JSON-RPC text; reject it as a
+                // protocol parse error and keep the stdio session alive.
+                let response = jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    "Parse error: invalid UTF-8 input".to_string(),
+                );
+                let encoded =
+                    serde_json::to_string(&response).context("encode JSON-RPC response")?;
+                writeln!(out, "{encoded}").context("write MCP stdio response")?;
+                out.flush().context("flush MCP stdio response")?;
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }

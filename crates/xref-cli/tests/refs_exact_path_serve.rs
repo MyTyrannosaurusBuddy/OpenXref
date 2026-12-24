@@ -1038,9 +1038,14 @@ impl McpClient {
     }
 
     fn send_raw_expect_response(&mut self, line: &str) {
+        self.send_raw_bytes_expect_response(line.as_bytes());
+    }
+
+    fn send_raw_bytes_expect_response(&mut self, bytes: &[u8]) {
         self.expected_responses += 1;
         let stdin = self.stdin.as_mut().expect("mcp stdin open");
-        writeln!(stdin, "{line}").expect("write MCP request");
+        stdin.write_all(bytes).expect("write MCP request");
+        stdin.write_all(b"\n").expect("write MCP request newline");
         stdin.flush().expect("flush MCP request");
     }
 
@@ -2176,6 +2181,21 @@ fn mcp_stdio_refs_exact_path_literal_pages_origins_partial_cursors_schema_and_le
         );
         assert_mcp_text_matches_structured(&result["result"]);
     }
+    // Non-UTF-8 raw stdin line is a protocol parse error (-32700), makes no
+    // backend request, and keeps the stdio session usable for later calls.
+    let mut bad_utf8_line = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":9999,\"method\":\"tools/call\",\"params\":{{\"name\":\"openxref_refs\",\"arguments\":{{\"snapshot_id\":\"{snap_b}\",\"symbol_id\":{l1_foo},\"exact_path\":\"src/a.c"
+    )
+    .into_bytes();
+    bad_utf8_line.push(0xFF);
+    bad_utf8_line.extend_from_slice(b"\"}}}}");
+    client_b.send_raw_bytes_expect_response(&bad_utf8_line);
+    let bad_utf8_response: Value = serde_json::from_str(&client_b.read_line()).unwrap();
+    assert_eq!(bad_utf8_response["jsonrpc"], "2.0");
+    assert_eq!(bad_utf8_response["error"]["code"], -32700);
+    assert!(bad_utf8_response["id"].is_null());
+    assert_no_backend_requests(&proxy_b);
+
     // Exact_path empty local error envelope equals direct HTTP bad_request.
     let empty_result = client_b.call_tool(
         "openxref_refs",
