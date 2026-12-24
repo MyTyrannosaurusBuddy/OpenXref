@@ -1004,3 +1004,251 @@ test('shipped Web long refs list has bounded keyboard access to pagination, firs
   expect(lateRequests[1].searchParams.get('cursor')).toBeNull()
   expect(await page.locator('.cm-content').textContent()).toBe(editorTextBefore)
 })
+
+test('protocol pagination errors hand off keyboard focus and incomplete legacy zero rows are never mislabeled empty', async ({ page }) => {
+  const apiRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.includes('/api/v1/')) apiRequests.push(url)
+  })
+  const refsRequests = () => apiRequests.filter((url) => url.pathname.endsWith('/api/v1/refs'))
+  const more = page.getByRole('button', { name: 'Load more references' })
+  const paginationStatus = page.locator('.xref-refs-pagination-status')
+  const jumpPagination = page.getByRole('button', { name: 'Jump to references pagination control' })
+  const jumpHeader = page.getByRole('button', { name: 'Back to references header' })
+  const entryUrl = `${serverB!.url}/?path=src/defs.c&line=2&char=5&snapshot_id=${encodeURIComponent(genB)}`
+  const manyOracle = await fetchExactOracle(serverB!, genB, symbolB, 'src/many.c', 'ctx-a')
+  expect(manyOracle.pages).toHaveLength(2)
+  expect(manyOracle.pages[0].references).toHaveLength(200)
+
+  async function openManyRefs() {
+    await page.goto(entryUrl)
+    await expect(page.locator('#filebar')).toContainText('src/defs.c')
+    await expect(page.locator('.xref-ref-row').first()).toBeVisible()
+    await tabFromBodyTo(page, '.xref-refs-origin-select')
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.xref-refs')).toHaveAttribute('data-filter-mode', 'origin')
+    await expect(page.locator('.xref-refs-body .loading')).toHaveCount(0)
+    await page.keyboard.press('Tab')
+    const pathInput = page.getByRole('textbox', { name: 'Exact reference file path' })
+    await expect(pathInput).toBeFocused()
+    await page.keyboard.type('src/many.c')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.xref-refs')).toHaveAttribute('data-filter-mode', 'origin_exact_path')
+    await expect(page.locator('.xref-refs-body .loading')).toHaveCount(0)
+    await expect(page.locator('.xref-ref-row')).toHaveCount(200)
+    await expect(more).toHaveCount(1)
+  }
+  async function focusAndActivateLoadMore() {
+    await page.keyboard.press('Tab')
+    await expect(page.getByRole('button', { name: 'Apply exact reference path filter' })).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(page.getByRole('button', { name: 'Clear exact reference path filter' })).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(jumpPagination).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(more).toBeFocused()
+    await expectFocusVisible(page, more)
+  }
+
+  let protocolCase = 'duplicate_occurrence'
+  let holdReached!: () => void
+  let releaseHold!: () => void
+  let holdStarted = new Promise<void>((resolve) => {
+    holdReached = resolve
+  })
+  let holdGate = new Promise<void>((resolve) => {
+    releaseHold = resolve
+  })
+  const protocolRoute = async (route: Route) => {
+    const url = new URL(route.request().url())
+    if (
+      !url.pathname.endsWith('/api/v1/refs') ||
+      url.searchParams.get('cursor') == null ||
+      url.searchParams.get('exact_path') !== 'src/many.c'
+    ) {
+      await route.continue()
+      return
+    }
+    const response = await route.fetch()
+    const original = (await response.json()) as {
+      references: RefLocation[]
+      next_cursor?: string | null
+      next_offset?: number | null
+      terminal?: boolean
+      complete: boolean
+      exact_path?: string
+      [key: string]: unknown
+    }
+    const modified = { ...original }
+    if (protocolCase === 'duplicate_occurrence' || protocolCase === 'duplicate_moved') {
+      modified.references = [manyOracle.pages[0].references[0], ...original.references]
+    } else if (protocolCase === 'exact_path_mismatch') {
+      modified.exact_path = 'src/many.c.mismatch'
+    } else if (protocolCase === 'exact_terminal_invalid') {
+      modified.terminal = false
+    } else if (protocolCase === 'cursor_loop') {
+      modified.complete = false
+      modified.terminal = false
+      modified.next_cursor = url.searchParams.get('cursor')
+    } else if (protocolCase === 'cursor_missing') {
+      modified.complete = false
+      modified.terminal = false
+      modified.next_cursor = null
+      modified.next_offset = null
+    }
+    if (protocolCase === 'duplicate_moved') {
+      holdReached()
+      await holdGate
+    }
+    await route.fulfill({ response, json: modified })
+  }
+  await page.route('**/api/v1/refs**', protocolRoute)
+
+  const cases: Array<[string, string]> = [
+    ['duplicate_occurrence', 'duplicate_occurrence'],
+    ['exact_path_mismatch', 'exact_path_mismatch'],
+    ['exact_terminal_invalid', 'exact_terminal_invalid'],
+    ['cursor_loop', 'pagination_inconsistent'],
+    ['cursor_missing', 'pagination_inconsistent'],
+  ]
+  for (const [mode, expectedCode] of cases) {
+    protocolCase = mode
+    await openManyRefs()
+    await focusAndActivateLoadMore()
+    const refsBefore = refsRequests().length
+    await page.keyboard.press('Enter')
+    const alert = page.locator('.xref-refs-error')
+    await expect(alert).toBeVisible()
+    await expect(alert).toHaveAttribute('role', 'alert')
+    await expect(alert).toHaveAttribute('data-error-code', expectedCode)
+    await expect(page.locator('.xref-ref-row')).toHaveCount(200)
+    await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+    await expect(page.locator('.xref-refs-retry')).toHaveCount(0)
+    await expect(paginationStatus).toHaveAttribute('data-pagination-state', 'error')
+    await expect(paginationStatus).toContainText('no pagination retry available')
+    await expect(paginationStatus).toBeFocused()
+    await expectFocusVisible(page, paginationStatus)
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(false)
+    expect(await page.locator('.xref-refs-pagination-status').ariaSnapshot()).toContain(
+      'no pagination retry available',
+    )
+    const cursorRequests = refsRequests().slice(refsBefore)
+    expect(cursorRequests).toHaveLength(1)
+    const req = cursorRequests[0]
+    expect(req.searchParams.get('snapshot_id')).toBe(genB)
+    expect(req.searchParams.get('exact_path')).toBe('src/many.c')
+    expect(req.searchParams.get('origin')).toBe('ctx-a')
+    expect(req.searchParams.get('cursor')).toBe(manyOracle.pages[0].next_cursor)
+    expect(req.searchParams.get('offset')).toBeNull()
+  }
+
+  // User-moved focus during an in-flight continuation is never stolen when a
+  // protocol error removes the old pagination button.
+  protocolCase = 'duplicate_moved'
+  holdStarted = new Promise<void>((resolve) => {
+    holdReached = resolve
+  })
+  holdGate = new Promise<void>((resolve) => {
+    releaseHold = resolve
+  })
+  await openManyRefs()
+  await focusAndActivateLoadMore()
+  await page.keyboard.press('Enter')
+  await holdStarted
+  await expect(page.getByRole('button', { name: 'Loading…' })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(jumpHeader).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(jumpPagination).toBeFocused()
+  releaseHold()
+  await expect(page.locator('.xref-refs-error')).toBeVisible()
+  await expect(page.locator('.xref-refs-error')).toHaveAttribute('data-error-code', 'duplicate_occurrence')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(200)
+  await expect(jumpPagination).toBeFocused()
+  await expectFocusVisible(page, jumpPagination)
+  await expect(paginationStatus).toHaveAttribute('data-pagination-state', 'error')
+  await expect(await page.evaluate(() => document.activeElement === document.body)).toBe(false)
+  await page.unroute('**/api/v1/refs**', protocolRoute)
+
+  // Legacy origin first page with 0 rows, complete=false and no continuation
+  // (existing accepted partial legacy boundary) must be explicit "limit" /
+  // no-continuation, never "empty"/"no references returned"; exact mode missing
+  // cursor above remains a protocol error.
+  let legacyHeld = false
+  const legacyRoute = async (route: Route) => {
+    const url = new URL(route.request().url())
+    if (
+      !legacyHeld &&
+      url.pathname.endsWith('/api/v1/refs') &&
+      url.searchParams.get('origin') === 'ctx-b' &&
+      url.searchParams.get('exact_path') === null &&
+      url.searchParams.get('offset') === '0'
+    ) {
+      legacyHeld = true
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          snapshot_id: genB,
+          requested_symbol_id: symbolB,
+          origin: 'ctx-b',
+          limit: 200,
+          references: [],
+          next_offset: null,
+          next_cursor: null,
+          complete: false,
+          evidence_budget_reached: true,
+          evidence_complete: false,
+          partial_reason: 'evidence budget reached',
+        }),
+      })
+      return
+    }
+    await route.continue()
+  }
+  await page.route('**/api/v1/refs**', legacyRoute)
+  await page.goto(entryUrl)
+  await expect(page.locator('.xref-ref-row').first()).toBeVisible()
+  await tabFromBodyTo(page, '.xref-refs-origin-select')
+  const originSelect = page.getByRole('combobox', { name: 'Reference origin filter' })
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  await expect(originSelect).toHaveValue('ctx-b')
+  await page.keyboard.press('Tab')
+  const applyOrigin = page.getByRole('button', { name: 'Apply reference origin filter' })
+  await expect(applyOrigin).toBeFocused()
+  const apiBeforeLegacy = apiRequests.length
+  await page.keyboard.press('Enter')
+  const legacyEmpty = page.locator('.xref-refs-partial-empty')
+  await expect(legacyEmpty).toBeVisible()
+  await expect(legacyEmpty).toContainText('incomplete, not a complete empty result')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(0)
+  await expect(paginationStatus).toHaveAttribute('data-pagination-state', 'limit')
+  await expect(paginationStatus).toContainText('reference limit reached')
+  await expect(paginationStatus).not.toContainText('no references returned')
+  expect(refsRequests().filter((url) => url.searchParams.get('origin') === 'ctx-b')).toHaveLength(1)
+  await expect(applyOrigin).toBeFocused()
+  // Jump from actual filter area (apply origin -> path input -> apply path ->
+  // jump pagination) focuses the visible limit/no-continuation status target.
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Tab')
+  await expect(jumpPagination).toBeFocused()
+  const apiBeforeJump = apiRequests.length
+  await page.keyboard.press('Enter')
+  await expect(paginationStatus).toBeFocused()
+  await expectFocusVisible(page, paginationStatus)
+  await expect(paginationStatus).toHaveAttribute('data-pagination-state', 'limit')
+  await expect(paginationStatus).toContainText('reference limit reached')
+  expect(apiRequests.length).toBe(apiBeforeJump)
+  await page.keyboard.press('Tab')
+  await expect(jumpHeader).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(jumpPagination).toBeFocused()
+  expect(apiRequests.length).toBe(apiBeforeJump)
+  expect(apiRequests.length).toBeGreaterThan(apiBeforeLegacy)
+  await page.unroute('**/api/v1/refs**', legacyRoute)
+})

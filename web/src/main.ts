@@ -11179,6 +11179,28 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       ? 'Loading references…'
       : `Loading references for origin ${spec.origin}…`
   }
+  const showProtocolError = (
+    message: string,
+    code: string,
+    focusedMore: HTMLButtonElement | null,
+  ) => {
+    body.querySelector('.loading')?.remove()
+    const hadMoreFocus =
+      focusedMore != null && document.activeElement === focusedMore
+    focusedMore?.remove()
+    showError(
+      {
+        message,
+        status: null,
+        code,
+        kind: 'protocol',
+      },
+      null,
+    )
+    if (hadMoreFocus && paginationStatus.isConnected) {
+      paginationStatus.focus()
+    }
+  }
   const execute = async (spec: RefsPageRequest) => {
     const view = activeView
     if (
@@ -11192,17 +11214,10 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     }
     if (view.loading) return
     if (spec.cursor != null && view.consumedCursors.has(spec.cursor)) {
-      body.querySelector('.loading')?.remove()
-      body.querySelector<HTMLButtonElement>('.xref-refs-more')?.remove()
-      showError(
-        {
-          message:
-            'Reference cursor loop detected; keeping the results already shown.',
-          status: null,
-          code: 'cursor_loop',
-          kind: 'protocol',
-        },
-        null,
+      showProtocolError(
+        'Reference cursor loop detected; keeping the results already shown.',
+        'cursor_loop',
+        body.querySelector<HTMLButtonElement>('.xref-refs-more'),
       )
       return
     }
@@ -11237,17 +11252,10 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           typeof res.exact_path !== 'string' ||
           res.exact_path !== spec.exactPath
         ) {
-          body.querySelector('.loading')?.remove()
-          oldMore?.remove()
-          showError(
-            {
-              message:
-                'Exact path response did not echo the requested literal exact_path; keeping the results already shown.',
-              status: null,
-              code: 'exact_path_mismatch',
-              kind: 'protocol',
-            },
-            null,
+          showProtocolError(
+            'Exact path response did not echo the requested literal exact_path; keeping the results already shown.',
+            'exact_path_mismatch',
+            oldMore,
           )
           return
         }
@@ -11256,17 +11264,10 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           typeof res.complete !== 'boolean' ||
           res.terminal !== res.complete
         ) {
-          body.querySelector('.loading')?.remove()
-          oldMore?.remove()
-          showError(
-            {
-              message:
-                'Exact path response is missing consistent terminal/complete flags; keeping the results already shown.',
-              status: null,
-              code: 'exact_terminal_invalid',
-              kind: 'protocol',
-            },
-            null,
+          showProtocolError(
+            'Exact path response is missing consistent terminal/complete flags; keeping the results already shown.',
+            'exact_terminal_invalid',
+            oldMore,
           )
           return
         }
@@ -11284,20 +11285,13 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         },
       )
       if (!validation.ok) {
-        body.querySelector('.loading')?.remove()
-        oldMore?.remove()
-        showError(
-          {
-            message:
-              validation.reason === 'loop' ||
-              validation.reason === 'missing_cursor'
-                ? 'Reference cursor protocol is inconsistent; keeping the results already shown.'
-                : 'Reference pagination is inconsistent; keeping the results already shown.',
-            status: null,
-            code: 'pagination_inconsistent',
-            kind: 'protocol',
-          },
-          null,
+        showProtocolError(
+          validation.reason === 'loop' ||
+            validation.reason === 'missing_cursor'
+            ? 'Reference cursor protocol is inconsistent; keeping the results already shown.'
+            : 'Reference pagination is inconsistent; keeping the results already shown.',
+          'pagination_inconsistent',
+          oldMore,
         )
         return
       }
@@ -11308,17 +11302,10 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         new Set(newKeys).size !== newKeys.length ||
         newKeys.some((key) => view.seenOccurrences.has(key))
       ) {
-        body.querySelector('.loading')?.remove()
-        oldMore?.remove()
-        showError(
-          {
-            message:
-              'Reference pagination repeated an occurrence; keeping the results already shown.',
-            status: null,
-            code: 'duplicate_occurrence',
-            kind: 'protocol',
-          },
-          null,
+        showProtocolError(
+          'Reference pagination repeated an occurrence; keeping the results already shown.',
+          'duplicate_occurrence',
+          oldMore,
         )
         return
       }
@@ -11559,20 +11546,20 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           'more',
           'References pagination: more references available.',
         )
+      } else if (!res.complete) {
+        setPaginationState(
+          'limit',
+          'References pagination: reference limit reached; no continuation available.',
+        )
       } else if (res.references.length === 0 && view.shown === 0) {
         setPaginationState(
           'empty',
           'References pagination: no references returned.',
         )
-      } else if (res.complete) {
+      } else {
         setPaginationState(
           'terminal',
           'References pagination: terminal page loaded; no more references.',
-        )
-      } else {
-        setPaginationState(
-          'limit',
-          'References pagination: reference limit reached; no continuation available.',
         )
       }
       if (nextCursor != null) {
