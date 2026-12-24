@@ -1775,6 +1775,37 @@ body.xref-resizing {
   color: var(--text);
 }
 
+.xref-refs-jump-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.xref-refs-pagination-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+}
+
+.xref-refs-pagination-status {
+  color: var(--muted);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.xref-refs-pagination-status:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .xref-refs-partial-note {
   color: #9a6700;
   background: #fff8c5;

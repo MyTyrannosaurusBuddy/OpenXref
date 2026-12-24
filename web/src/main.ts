@@ -10939,14 +10939,60 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   const currentFilter = el('div', 'xref-refs-filter-current')
   currentFilter.setAttribute('role', 'status')
   filterBox.appendChild(currentFilter)
+  const jumpPaginationButton = el(
+    'button',
+    'file-link xref-refs-jump-pagination',
+    'Jump to pagination',
+  )
+  jumpPaginationButton.type = 'button'
+  jumpPaginationButton.setAttribute(
+    'aria-label',
+    'Jump to references pagination control',
+  )
+  const jumpFirstButton = el(
+    'button',
+    'file-link xref-refs-jump-first',
+    'First reference row',
+  )
+  jumpFirstButton.type = 'button'
+  jumpFirstButton.setAttribute('aria-label', 'Jump to first reference row')
+  const jumpControls = el('div', 'xref-refs-jump-controls')
+  jumpControls.setAttribute('role', 'group')
+  jumpControls.setAttribute('aria-label', 'Reference list navigation')
+  jumpControls.append(jumpPaginationButton, jumpFirstButton)
+  filterBox.appendChild(jumpControls)
+  const paginationStatus = el('div', 'xref-refs-pagination-status')
+  paginationStatus.setAttribute('role', 'status')
+  paginationStatus.tabIndex = -1
+  paginationStatus.id = `xref-refs-pagination-status-${symbolId}-${Math.random().toString(36).slice(2, 8)}`
+  jumpPaginationButton.setAttribute('aria-describedby', paginationStatus.id)
+  const jumpHeaderButton = el(
+    'button',
+    'file-link xref-refs-jump-header',
+    'Back to references header',
+  )
+  jumpHeaderButton.type = 'button'
+  jumpHeaderButton.setAttribute('aria-label', 'Back to references header')
+  const paginationFooter = el('div', 'xref-refs-pagination-footer')
+  paginationFooter.setAttribute('role', 'group')
+  paginationFooter.setAttribute('aria-label', 'References pagination')
+  paginationFooter.append(paginationStatus, jumpHeaderButton)
   const body = el('div', 'xref-refs-body')
-  box.append(filterBox, head, body)
+  box.append(filterBox, head, body, paginationFooter)
   xrefEl.appendChild(box)
 
   let generationSeq = 0
   let activeView: RefsViewState | null = null
   let errorEl: HTMLElement | null = null
   let pathImeComposing = false
+  const setPaginationState = (state: string, text: string) => {
+    paginationStatus.dataset.paginationState = state
+    paginationStatus.textContent = text
+  }
+  setPaginationState(
+    'loading',
+    'References pagination: loading references…',
+  )
   const clearError = () => {
     errorEl?.remove()
     errorEl = null
@@ -11025,8 +11071,71 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       }
       err.appendChild(retry)
     }
+    if (retrySpec != null) {
+      setPaginationState(
+        'error',
+        'References pagination: request failed; retry is available.',
+      )
+    } else {
+      setPaginationState(
+        'error',
+        'References pagination: error shown; no pagination retry available.',
+      )
+    }
     body.appendChild(err)
     errorEl = err
+  }
+  // Focus-only list shortcuts: they never trigger requests or change results.
+  jumpPaginationButton.onclick = () => {
+    if (detail !== detailEpoch || requestEpoch !== viewEpoch) return
+    if (!box.isConnected) return
+    if (activeView?.loading) {
+      jumpPaginationButton.focus()
+      return
+    }
+    const retry = body.querySelector<HTMLButtonElement>('.xref-refs-retry')
+    if (retry && retry.isConnected && !retry.disabled) {
+      retry.focus()
+      return
+    }
+    const more = body.querySelector<HTMLButtonElement>('.xref-refs-more')
+    if (
+      more &&
+      more.isConnected &&
+      !more.disabled &&
+      more.getAttribute('aria-disabled') !== 'true'
+    ) {
+      more.focus()
+      return
+    }
+    const state = paginationStatus.dataset.paginationState
+    if (
+      state === 'terminal' ||
+      state === 'limit' ||
+      state === 'empty' ||
+      state === 'error'
+    ) {
+      paginationStatus.focus()
+      return
+    }
+    jumpPaginationButton.focus()
+  }
+  jumpFirstButton.onclick = () => {
+    if (detail !== detailEpoch || requestEpoch !== viewEpoch) return
+    if (!box.isConnected) return
+    const firstRow = body.querySelector<HTMLButtonElement>(
+      '.xref-ref-row .xref-ref',
+    )
+    if (firstRow && firstRow.isConnected && !firstRow.disabled) {
+      firstRow.focus()
+      return
+    }
+    jumpFirstButton.focus()
+  }
+  jumpHeaderButton.onclick = () => {
+    if (detail !== detailEpoch || requestEpoch !== viewEpoch) return
+    if (!box.isConnected) return
+    jumpPaginationButton.focus()
   }
   const buildUrl = (spec: RefsPageRequest) => {
     if (spec.exactPath != null) {
@@ -11100,6 +11209,12 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     invalidateRefPreviewPanel()
     view.loading = true
     clearError()
+    setPaginationState(
+      'loading',
+      spec.append
+        ? 'References pagination: loading the next page…'
+        : 'References pagination: loading references…',
+    )
     body.querySelector('.loading')?.remove()
     const oldMore = body.querySelector<HTMLButtonElement>('.xref-refs-more')
     if (oldMore) {
@@ -11439,6 +11554,27 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       } else if (oldMoreHadFocus) {
         ;(spec.exactPath != null ? pathApplyButton : applyButton).focus()
       }
+      if (next != null) {
+        setPaginationState(
+          'more',
+          'References pagination: more references available.',
+        )
+      } else if (res.references.length === 0 && view.shown === 0) {
+        setPaginationState(
+          'empty',
+          'References pagination: no references returned.',
+        )
+      } else if (res.complete) {
+        setPaginationState(
+          'terminal',
+          'References pagination: terminal page loaded; no more references.',
+        )
+      } else {
+        setPaginationState(
+          'limit',
+          'References pagination: reference limit reached; no continuation available.',
+        )
+      }
       if (nextCursor != null) {
         view.cursorMode = true
         view.cursor = nextCursor
@@ -11500,6 +11636,10 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     originSelect.value = nextOrigin ?? ''
     pathInput.value = nextExactPath ?? ''
     setFilterPresentation(nextOrigin, nextExactPath)
+    setPaginationState(
+      'loading',
+      'References pagination: loading references…',
+    )
     const spec = makeSpec(view, false)
     const loading = el('div', 'loading', loadingText(spec))
     loading.setAttribute('role', 'status')
