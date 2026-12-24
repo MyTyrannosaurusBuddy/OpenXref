@@ -1,0 +1,5 @@
+-DMODE=1
+--target=aarch64-linux-android
+--sysroot=sysroot
+-Igen/include/extra
+-UOLD_MACRO

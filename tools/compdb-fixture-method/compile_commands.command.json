@@ -1,0 +1,8 @@
+[
+  {
+    "directory": ".",
+    "file": "src dir/main file.c",
+    "command": "PWD=/proc/self/cwd toolchain/clang++ -c 'src dir/main file.c' -DPLATFORM_MODE=2 '@src dir/args.rsp' -Igen/include -o 'out/main.o'",
+    "output": "out/main.o"
+  }
+]

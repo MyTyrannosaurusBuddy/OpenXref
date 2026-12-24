@@ -1,0 +1,3 @@
+#!/bin/sh
+# Synthetic placeholder used only for input-presence checks; never executed.
+exit 0
