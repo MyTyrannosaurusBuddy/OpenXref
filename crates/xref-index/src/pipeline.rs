@@ -3649,6 +3649,123 @@ mod tests {
         build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
     }
 
+    #[test]
+    fn posting_rebuild_failpoint_aborts_new_and_staged_builds_without_moving_current() {
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "src/a.c",
+            "int stable_fn(void) { return 0; }\n",
+        );
+
+        // New index staged build: failure inside posting rebuild leaves no
+        // published CURRENT.
+        crate::store::arm_test_posting_rebuild_failpoint("after_stmt1");
+        let err = build_index(&IndexOptions::new(root.path(), idx.path()))
+            .expect_err("injected posting rebuild failure must abort new build");
+        assert!(
+            format!("{err:#}").contains("injected posting rebuild failure"),
+            "{err:#}"
+        );
+        assert!(
+            !idx.path().join("CURRENT").exists(),
+            "failed new build must not publish CURRENT"
+        );
+
+        // Successful initial generation becomes the readable old generation.
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let current_before = fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let old_db = idx
+            .path()
+            .join("generations")
+            .join(&current_before)
+            .join("index.sqlite");
+        assert!(old_db.is_file());
+        let old_searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        assert_eq!(
+            old_searcher
+                .search(&parse_query("stable_fn"), 10)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+
+        // Staged incremental rebuild over the parent generation: failure in
+        // posting rebuild leaves CURRENT and the old generation intact/readable.
+        write(
+            root.path(),
+            "src/a.c",
+            "int changed_fn(void) { return 1; }\n",
+        );
+        write(root.path(), "src/b.c", "int added_fn(void) { return 2; }\n");
+        crate::store::arm_test_posting_rebuild_failpoint("after_stmt2");
+        let err = build_index(&IndexOptions::new(root.path(), idx.path()))
+            .expect_err("injected staged posting rebuild failure must abort build");
+        assert!(
+            format!("{err:#}").contains("injected posting rebuild failure"),
+            "{err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(idx.path().join("CURRENT"))
+                .unwrap()
+                .trim(),
+            current_before,
+            "failed staged build must not move CURRENT"
+        );
+        assert!(old_db.is_file(), "old generation must remain on disk");
+        let old_store = crate::store::Store::open(&old_db).unwrap();
+        let old_markers: (i64, i64) = old_store
+            .conn()
+            .query_row(
+                "SELECT
+                   (SELECT COUNT(*) FROM meta WHERE key='ref_occurrence_keys' AND value='1'),
+                   (SELECT COUNT(*) FROM meta WHERE key='ref_origin_occurrence_keys' AND value='1')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(old_markers, (1, 1));
+        let old_searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        assert_eq!(
+            old_searcher
+                .search(&parse_query("stable_fn"), 10)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(
+            old_searcher
+                .search(&parse_query("changed_fn"), 10)
+                .unwrap()
+                .hits
+                .len(),
+            0
+        );
+
+        // Retry after the one-shot failpoint succeeds and publishes a new gen.
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let current_after = fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(current_after, current_before);
+        let new_searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        assert_eq!(
+            new_searcher
+                .search(&parse_query("changed_fn"), 10)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn discovery_io_error_aborts_instead_of_skipping() {

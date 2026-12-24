@@ -1101,6 +1101,57 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path).with_context(|| format!("canonicalize database {}", path.display()))
 }
 
+fn query_temp_store(conn: &Connection) -> Result<i32> {
+    let value: i32 = conn
+        .query_row("PRAGMA temp_store", [], |row| row.get(0))
+        .context("query PRAGMA temp_store")?;
+    if !(0..=2).contains(&value) {
+        anyhow::bail!("unsupported PRAGMA temp_store value {value}");
+    }
+    Ok(value)
+}
+
+fn set_temp_store_exact(conn: &Connection, expected: i32, phase: &str) -> Result<()> {
+    let mode = match expected {
+        0 => "DEFAULT",
+        1 => "FILE",
+        2 => "MEMORY",
+        _ => anyhow::bail!("unsupported PRAGMA temp_store target {expected}"),
+    };
+    conn.execute_batch(&format!("PRAGMA temp_store={mode}"))
+        .with_context(|| format!("{phase}: set PRAGMA temp_store={mode}"))?;
+    let actual = query_temp_store(conn)
+        .with_context(|| format!("{phase}: verify PRAGMA temp_store={mode}"))?;
+    if actual != expected {
+        anyhow::bail!(
+            "{phase}: PRAGMA temp_store did not take effect (actual={actual}, expected={expected} {mode})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_POSTING_REBUILD_FAILPOINT: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn arm_test_posting_rebuild_failpoint(stage: &'static str) {
+    TEST_POSTING_REBUILD_FAILPOINT.with(|cell| cell.set(Some(stage)));
+}
+
+#[cfg(test)]
+fn maybe_fail_test_posting_rebuild(stage: &str) -> Result<()> {
+    TEST_POSTING_REBUILD_FAILPOINT.with(|cell| {
+        if cell.get() == Some(stage) {
+            cell.set(None);
+            anyhow::bail!("injected posting rebuild failure at test stage {stage}");
+        }
+        Ok(())
+    })
+}
+
 impl Store {
     pub fn create(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -4267,12 +4318,46 @@ impl Store {
     /// default-view keys plus explicit-origin keysets (including L1 fallback
     /// visibility per origin). Applied to staged copies only; old snapshots
     /// without the origin marker stay on the bounded fallback query.
+    ///
+    /// Only this posting-rebuild scope switches SQLite temporary storage to
+    /// FILE (`PRAGMA temp_store=1`, matching compile-time TEMP_STORE=1) before
+    /// the transaction starts, so the large origin sort spills instead of
+    /// accumulating memory/VMA mappings (see #142/#145). The caller's actual
+    /// pragma value is restored on both success and failure because writer
+    /// connections are reused.
     pub fn rebuild_ref_occurrence_keys(&mut self) -> Result<()> {
+        let original_temp_store = query_temp_store(&self.conn)
+            .context("rebuild_ref_occurrence_keys: read caller PRAGMA temp_store")?;
+        let result = (|| -> Result<()> {
+            set_temp_store_exact(
+                &self.conn,
+                1,
+                "rebuild_ref_occurrence_keys bounded temporary storage",
+            )?;
+            self.rebuild_ref_occurrence_keys_with_file_temp_store()
+        })();
+        let restore = set_temp_store_exact(
+            &self.conn,
+            original_temp_store,
+            "rebuild_ref_occurrence_keys restore caller PRAGMA temp_store",
+        );
+        match (result, restore) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(restore_error)) => Err(restore_error),
+            (Err(error), Err(restore_error)) => Err(error.context(format!(
+                "restore caller PRAGMA temp_store after posting rebuild also failed: {restore_error:#}"
+            ))),
+        }
+    }
+
+    fn rebuild_ref_occurrence_keys_with_file_temp_store(&mut self) -> Result<()> {
         // Staged copies of pre-origin-postings snapshots have the marker
         // absent and may lack the optional cache table/index; create them only
         // in the writable staging generation (never in read-only opens).
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS ref_origin_occurrence_keys (
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS ref_origin_occurrence_keys (
                origin     TEXT NOT NULL,
                symbol_id  INTEGER NOT NULL,
                file_id    INTEGER NOT NULL,
@@ -4287,9 +4372,11 @@ impl Store {
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS idx_coverage_origin
                ON document_coverage(origin);",
-        )?;
+            )
+            .context("rebuild_ref_occurrence_keys: create posting cache tables/index")?;
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM ref_occurrence_keys", [])?;
+        tx.execute("DELETE FROM ref_occurrence_keys", [])
+            .context("rebuild_ref_occurrence_keys: clear default posting cache")?;
         tx.execute(
             "INSERT OR IGNORE INTO ref_occurrence_keys(
                  symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col)
@@ -4302,8 +4389,12 @@ impl Store {
                 OR NOT EXISTS (
                     SELECT 1 FROM document_coverage dc WHERE dc.file_id=r.file_id)",
             [],
-        )?;
-        tx.execute("DELETE FROM ref_origin_occurrence_keys", [])?;
+        )
+        .context("rebuild_ref_occurrence_keys: build default posting cache (stmt1)")?;
+        #[cfg(test)]
+        maybe_fail_test_posting_rebuild("after_stmt1")?;
+        tx.execute("DELETE FROM ref_origin_occurrence_keys", [])
+            .context("rebuild_ref_occurrence_keys: clear origin posting cache")?;
         tx.execute(
             "WITH origins(origin) AS (
                  SELECT DISTINCT origin FROM refs
@@ -4328,18 +4419,24 @@ impl Store {
              GROUP BY o.origin, t.symbol_id, r.file_id, f.path,
                       r.start_byte, r.end_byte",
             [],
-        )?;
+        )
+        .context("rebuild_ref_occurrence_keys: build origin posting cache (stmt2)")?;
+        #[cfg(test)]
+        maybe_fail_test_posting_rebuild("after_stmt2")?;
         tx.execute(
             "INSERT INTO meta(key,value) VALUES('ref_occurrence_keys','1')
              ON CONFLICT(key) DO UPDATE SET value='1'",
             [],
-        )?;
+        )
+        .context("rebuild_ref_occurrence_keys: mark default postings")?;
         tx.execute(
             "INSERT INTO meta(key,value) VALUES('ref_origin_occurrence_keys','1')
              ON CONFLICT(key) DO UPDATE SET value='1'",
             [],
-        )?;
-        tx.commit()?;
+        )
+        .context("rebuild_ref_occurrence_keys: mark origin postings")?;
+        tx.commit()
+            .context("rebuild_ref_occurrence_keys: commit posting cache transaction")?;
         Ok(())
     }
 
@@ -10931,5 +11028,196 @@ mod tests {
                 "{label}: exact-path seek must not sort: {plan}"
             );
         }
+    }
+
+    fn seed_posting_temp_store_fixture(s: &mut Store) -> (i64, i64) {
+        let fa = add_file_with_doc(s, "src/a.c", 0);
+        let fb = add_file_with_doc(s, "src/b.c", 1);
+        let target = add_symbol(s, "l1::temp_target", "temp_target", "function");
+        s.set_coverage(fa, "ctx-a", "covered").unwrap();
+        s.set_coverage(fa, "ctx-b", "covered").unwrap();
+        let refs = [
+            (fa, 2u32, 3u32, "ctx-a", Some(target)),
+            (fa, 4, 5, "ctx-b", None),
+            (fb, 6, 7, "l1", Some(target)),
+        ];
+        for (index, (file_id, start, end, origin, target_id)) in refs.into_iter().enumerate() {
+            let rid = s
+                .insert_ref(
+                    file_id,
+                    start,
+                    end,
+                    index as u32 + 1,
+                    1,
+                    index as u32 + 1,
+                    2,
+                    "temp_target",
+                    "function",
+                    None,
+                    if target_id.is_some() {
+                        STATUS_RESOLVED
+                    } else {
+                        "unresolved"
+                    },
+                )
+                .unwrap();
+            s.conn
+                .execute(
+                    "UPDATE refs SET origin=?1 WHERE id=?2",
+                    params![origin, rid],
+                )
+                .unwrap();
+            if let Some(symbol_id) = target_id {
+                s.apply_resolutions(&[Resolution {
+                    ref_id: rid,
+                    symbol_id,
+                    rank: 0,
+                    status: STATUS_RESOLVED,
+                    candidate_count: Some(1),
+                    truncated: false,
+                }])
+                .unwrap();
+            }
+        }
+        (fa, target)
+    }
+
+    fn posting_snapshot(s: &Store) -> (Vec<String>, Vec<String>, i64, i64) {
+        let collect = |sql: &str| -> Vec<String> {
+            let mut stmt = s.conn.prepare(sql).unwrap();
+            stmt.query_map([], |row| {
+                Ok((0..row.as_ref().column_count())
+                    .map(|i| format!("{:?}", row.get_ref(i).unwrap()))
+                    .collect::<Vec<_>>()
+                    .join("|"))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let default_rows = collect(
+            "SELECT symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col
+             FROM ref_occurrence_keys ORDER BY symbol_id,path,start_byte,end_byte",
+        );
+        let origin_rows = collect(
+            "SELECT origin,symbol_id,file_id,path,start_byte,end_byte,line,col,end_line,end_col
+             FROM ref_origin_occurrence_keys
+             ORDER BY origin,symbol_id,path,start_byte,end_byte",
+        );
+        let markers = s
+            .conn
+            .query_row(
+                "SELECT
+                   (SELECT COUNT(*) FROM meta WHERE key='ref_occurrence_keys' AND value='1'),
+                   (SELECT COUNT(*) FROM meta WHERE key='ref_origin_occurrence_keys' AND value='1')",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        (default_rows, origin_rows, markers.0, markers.1)
+    }
+
+    #[test]
+    fn posting_rebuild_file_temp_store_restores_caller_pragma_and_commits() {
+        let (_dir, mut s) = tmp_store();
+        seed_posting_temp_store_fixture(&mut s);
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        let mut expected_snapshot = None;
+        for original in [0i32, 1, 2] {
+            set_temp_store_exact(&s.conn, original, "test setup").unwrap();
+            // Success proves the production method observed FILE (1) after its
+            // pre-transaction pragma check and still restored the caller value.
+            s.rebuild_ref_occurrence_keys().unwrap();
+            assert_eq!(
+                query_temp_store(&s.conn).unwrap(),
+                original,
+                "caller temp_store must be restored after success"
+            );
+            let snapshot = posting_snapshot(&s);
+            assert_eq!(snapshot.2, 1);
+            assert_eq!(snapshot.3, 1);
+            assert!(!snapshot.0.is_empty());
+            assert!(!snapshot.1.is_empty());
+            if let Some(expected) = &expected_snapshot {
+                assert_eq!(&snapshot, expected);
+            } else {
+                expected_snapshot = Some(snapshot);
+            }
+        }
+    }
+
+    #[test]
+    fn posting_rebuild_failure_restores_temp_store_and_rolls_back_partial_writes() {
+        // Fresh staged-like DB: no prior posting rows or meta markers.
+        let (_dir, mut s) = tmp_store();
+        seed_posting_temp_store_fixture(&mut s);
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        crate::store::arm_test_posting_rebuild_failpoint("after_stmt1");
+        let err = s.rebuild_ref_occurrence_keys().unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("injected posting rebuild failure"),
+            "{message}"
+        );
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        let snapshot = posting_snapshot(&s);
+        assert!(snapshot.0.is_empty());
+        assert!(snapshot.1.is_empty());
+        assert_eq!((snapshot.2, snapshot.3), (0, 0));
+
+        // Same connection is fully reusable after the failed transaction.
+        s.rebuild_ref_occurrence_keys().unwrap();
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        let good = posting_snapshot(&s);
+        assert!(!good.0.is_empty());
+        assert_eq!((good.2, good.3), (1, 1));
+
+        // A later failure after stmt2 preserves the previous committed
+        // postings/markers atomically and still restores caller pragma.
+        crate::store::arm_test_posting_rebuild_failpoint("after_stmt2");
+        let err = s.rebuild_ref_occurrence_keys().unwrap_err();
+        assert!(format!("{err:#}").contains("injected posting rebuild failure"));
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        assert_eq!(posting_snapshot(&s), good);
+    }
+
+    #[test]
+    fn posting_rebuild_propagates_sqlite_error_with_explicit_stage_and_rolls_back() {
+        let (_dir, mut s) = tmp_store();
+        seed_posting_temp_store_fixture(&mut s);
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_origin_posting_insert
+                 BEFORE INSERT ON ref_origin_occurrence_keys
+                 BEGIN
+                   SELECT RAISE(FAIL, 'injected origin posting write failure');
+                 END;",
+            )
+            .unwrap();
+        let err = s.rebuild_ref_occurrence_keys().unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("build origin posting cache (stmt2)"),
+            "SQLite failure must carry the posting stage context: {message}"
+        );
+        assert!(
+            message.contains("injected origin posting write failure"),
+            "underlying SQLite error/message must be preserved: {message}"
+        );
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        let rolled_back = posting_snapshot(&s);
+        assert!(rolled_back.0.is_empty());
+        assert!(rolled_back.1.is_empty());
+        assert_eq!((rolled_back.2, rolled_back.3), (0, 0));
+
+        s.conn
+            .execute_batch("DROP TRIGGER fail_origin_posting_insert")
+            .unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        let committed = posting_snapshot(&s);
+        assert!(!committed.0.is_empty());
+        assert!(!committed.1.is_empty());
+        assert_eq!((committed.2, committed.3), (1, 1));
     }
 }

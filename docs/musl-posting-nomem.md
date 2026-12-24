@@ -296,3 +296,54 @@ target/x86_64-unknown-linux-musl/release/examples/posting_rebuild_probe \
 脚本默认不删除任何 DB/JSON/scratch；每次运行在 `scratch_base` 下新建唯一
 `run.XXXXXX`，先自动执行安全/篡改负控并输出 `safety_negative_controls=ok`，结束时
 打印 `scratch_base=...` / `run_dir=...` 路径供人工检查或明确清理。
+
+## 8. 生产接入进展（#145）
+
+- `Store::rebuild_ref_occurrence_keys` 现在仅在 posting rebuild 作用域内：读取调用者
+  实际 `PRAGMA temp_store` → 事务开始前切到 `FILE` (1) 并校验实际值 → 以原有单事务
+  SQL/marker 完成重建 → 无论成功或失败均恢复调用者实际原设置（0/1/2）并校验；
+  SQLite 错误带 posting stage 上下文传播，事务 rollback 不提交部分 posting/marker。
+  全局 `Store::create/open_rw`、reader 与其他构建阶段策略未变。
+- 新增验证：
+  - `store.rs` 单测：FILE pragma 生效/恢复（0/1/2）、成功提交、失败回滚且 marker/
+    posting 无残留、SQLite trigger 错误带上下文传播。
+  - `pipeline.rs` 单测：新索引与 staged 增量（parent generation 上的 build）在
+    posting rebuild 注入失败后 `CURRENT` 不变、旧代文件/搜索/postings marker 可读，
+    重试成功。
+  - `tests/posting_rebuild_production.rs`：真实 Git A/B + 两 origin SCIP + 合成
+    多 origin/同坐标多 target/L1 fallback/coverage + 旧缺 `ref_origin_occurrence_keys`
+    table/index/marker 的 staged upgrade；生产 FILE 结果与 MEMORY 参考逐行 posting
+    digest 一致、默认/显式 origin/未知 origin/L1 fallback 逐页一致、PK/列/查询计划
+    不变、旧只读索引仍可读/未修改。
+- 真实生产路径公共合成 500k mixed（`tests/posting_rebuild_production_scale.rs`，
+  预检环境：隔离 WSL2 16 vCPU / `MemTotal` 7.8 GiB / `MemAvailable` 7.0 GiB /
+  `/dev/sdd` 可用 ~854 GiB / `vm.max_map_count=1048576` / `overcommit=0` /
+  `RLIMIT_AS=unlimited`；临时存储位置为独立 scratch 下 `sqlite-tmp`
+  （`SQLITE_TMPDIR`）；SQLite 3.54.1）：
+  - GNU production FILE：wall 3.12 s，caller pragma 2→2，maps peak 50，SQLite
+    highwater 10,254,256 B (~9.78 MiB)，VmHWM 14,996 KB，live temp peak 2 files /
+    61,088,300 B，leftover 0，postings 333,333 / 666,667，digest `7bc1592e…`。
+  - GNU MEMORY 参考（同 seed/DB 数据）：wall 3.43 s，maps peak 50（virtual
+    212,680,704 B vs FILE 147,623,936 B），highwater 75,485,352 B (~71.99 MiB)，
+    VmHWM 94,972 KB，live temp peak 0，postings/digest 与 production 完全相同
+    `7bc1592e…`。
+  - musl static production FILE：wall 4.00 s，caller pragma 2→2，maps peak 34
+    （virtual 17,657,856 B），highwater 10,254,256 B，VmHWM 14,156 KB，live temp
+    peak 2 files / 61,088,300 B，leftover 0，postings/digest 相同 `7bc1592e…`。
+  - musl static MEMORY 参考：wall 4.27 s，maps peak 1,180，highwater 75,485,352 B，
+    VmHWM 96,688 KB，live temp peak 0，postings/digest 相同 `7bc1592e…`。
+  - typed blocker：本票明确禁止修改主机全局 sysctl，故未在当前环境重新把
+    `vm.max_map_count` 改为 150 重跑“原 MEMORY failure vs 新 FILE success”真实生产
+    对照；该结论引用 #142 已验收的隔离 VMA=150 证据（MEMORY `stmt2` NOMEM vs FILE
+    success + GNU 对照），本轮以 default-limit 生产 FILE vs MEMORY-reference 及
+    隔离临时目录/真实 temp 文件 61 MB 量级/资源对比补充。未重跑 16M 或真实 #140 库。
+- 复现命令：
+  ```bash
+  cargo test -p xref-index --test posting_rebuild_production
+  cargo test -p xref-index --lib posting_rebuild
+  cargo test -p xref-index --lib posting_rebuild_failpoint
+  # 500k production scale (fresh scratch dir; no overwrite; ignored by default)
+  XREF_145_SCALE_DIR=/path/to/fresh-scratch XREF_145_MODE=production \
+    cargo test --release -p xref-index --test posting_rebuild_production_scale \
+      -- --ignored --nocapture
+  ```
