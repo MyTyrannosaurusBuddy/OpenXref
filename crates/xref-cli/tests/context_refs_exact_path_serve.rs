@@ -1225,6 +1225,69 @@ fn context_refs_exact_path_real_tcp_git_ab_two_origins_oracle_pages_errors_curso
     assert_eq!(mixed["work"]["skipped_items"], 0);
     assert_eq!(mixed["work"]["refs_items_ok"], 3);
 
+    // Exact-mode invalid integer/range/wrong-type limits are item-local typed
+    // 400 over real TCP; preceding/following legal items remain intact. Legacy
+    // refs without exact_path keeps request-level schema rejection.
+    let huge_limit: Value = serde_json::from_str("18446744073709551616").unwrap();
+    let limit_items = vec![
+        json!({"kind": "file", "path": "src/pair.c", "start_line": 0, "end_line": 1}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "limit": -1, "exact_path": "src/pair.c"}),
+        json!({"kind": "file", "path": "src/pair.c", "start_line": 0, "end_line": 1}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "limit": "10", "exact_path": "src/pair.c"}),
+        json!({"kind": "file", "path": "src/pair.c", "start_line": 0, "end_line": 1}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "limit": null, "exact_path": "src/pair.c"}),
+        json!({"kind": "file", "path": "src/pair.c", "start_line": 0, "end_line": 1}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "limit": huge_limit, "exact_path": "src/pair.c"}),
+        json!({"kind": "file", "path": "src/pair.c", "start_line": 0, "end_line": 1}),
+    ];
+    let (status, limit_batch) = http_post(
+        port_b,
+        "/api/v1/context",
+        &json!({"snapshot_id": snap_b, "items": limit_items}),
+    );
+    assert_eq!(status, 200, "{limit_batch}");
+    assert_eq!(limit_batch["complete"], true, "{limit_batch}");
+    let limit_out = limit_batch["items"].as_array().unwrap();
+    assert_eq!(limit_out.len(), 9);
+    for index in [1usize, 3, 5, 7] {
+        let err = &limit_out[index];
+        assert_eq!(err["index"], index as u64, "{err}");
+        assert_eq!(err["kind"], "refs", "{err}");
+        assert_eq!(err["ok"], false, "{err}");
+        assert!(err.get("data").is_none(), "{err}");
+        assert_eq!(err["error"]["code"], "bad_request", "{err}");
+        assert_eq!(err["error"]["retryable"], false, "{err}");
+    }
+    assert_eq!(
+        limit_out[1]["error"]["error"],
+        "limit -1 must be between 1 and 1000; values are not clamped for exact_path"
+    );
+    for index in [0usize, 2, 4, 6, 8] {
+        assert_eq!(
+            limit_out[index]["ok"], true,
+            "{index}: {}",
+            limit_out[index]
+        );
+    }
+    assert_eq!(limit_batch["work"]["successful_items"], 5);
+    assert_eq!(limit_batch["work"]["failed_items"], 4);
+    assert_eq!(limit_batch["work"]["refs_items_ok"], 0);
+    let (status, legacy_negative) = http_post(
+        port_b,
+        "/api/v1/context",
+        &json!({
+            "snapshot_id": snap_b,
+            "items": [
+                {"kind": "file", "path": "src/pair.c", "start_line": 0, "end_line": 1},
+                {"kind": "refs", "symbol_id": l1_foo, "limit": -1},
+                {"kind": "file", "path": "src/pair.c", "start_line": 0, "end_line": 1}
+            ]
+        }),
+    );
+    assert_eq!(status, 400, "{legacy_negative}");
+    assert_eq!(legacy_negative["code"], "bad_request");
+    assert!(legacy_negative.get("items").is_none());
+
     // Byte/UTF-8 path boundaries and control chars over real TCP: 4096 bytes
     // accepted (empty terminal), 4097 or multi-byte >4096/control rejected;
     // siblings remain intact.

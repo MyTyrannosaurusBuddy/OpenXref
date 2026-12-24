@@ -4677,6 +4677,55 @@ impl ContextJsonField {
     }
 }
 
+/// Legacy context refs `limit` keeps the old `Option<usize>` schema:
+/// absent/null => default clamp, and invalid JSON values reject the whole
+/// request before any item work.
+fn legacy_context_refs_limit(
+    field: &ContextJsonField,
+) -> std::result::Result<Option<usize>, String> {
+    match field {
+        ContextJsonField::Absent => Ok(None),
+        ContextJsonField::Present(Value::Null) => Ok(None),
+        ContextJsonField::Present(value) => serde_json::from_value::<usize>(value.clone())
+            .map(Some)
+            .map_err(|error| error.to_string()),
+    }
+}
+
+/// Exact-path context refs `limit` accepts only absent or a JSON unsigned
+/// integer representable as `usize`. Range checks (1..=1000) stay in the
+/// shared #143 query path; negatives, overflows, floats and wrong JSON types
+/// become item-local typed bad requests instead of request parse failures.
+fn exact_context_refs_limit(
+    field: &ContextJsonField,
+) -> std::result::Result<Option<usize>, String> {
+    match field {
+        ContextJsonField::Absent => Ok(None),
+        ContextJsonField::Present(Value::Number(number)) => {
+            if let Some(value) = number.as_u64() {
+                usize::try_from(value).map(Some).map_err(|_| {
+                    "limit is too large to represent; values are not clamped for exact_path"
+                        .to_string()
+                })
+            } else if let Some(value) = number.as_i64() {
+                // as_u64 failed, so this is a negative integer.
+                Err(format!(
+                    "limit {value} must be between 1 and 1000; values are not clamped for exact_path"
+                ))
+            } else {
+                Err(
+                    "limit must be an integer between 1 and 1000; values are not clamped for exact_path"
+                        .to_string(),
+                )
+            }
+        }
+        ContextJsonField::Present(_) => Err(
+            "limit must be an integer between 1 and 1000; values are not clamped for exact_path"
+                .to_string(),
+        ),
+    }
+}
+
 impl<'de> Deserialize<'de> for ContextJsonField {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -4709,8 +4758,12 @@ enum ContextItem {
     /// and response contract; missing `exact_path` keeps the legacy schema.
     Refs {
         symbol_id: i64,
+        /// Captured raw so exact-mode negatives/overflows/non-integers can be
+        /// isolated as item-local typed errors. Legacy items (without
+        /// `exact_path`) are validated before item work in `v1_context` to
+        /// preserve the request-level schema rejection.
         #[serde(default)]
-        limit: Option<usize>,
+        limit: ContextJsonField,
         #[serde(default)]
         origin: Option<String>,
         #[serde(default)]
@@ -4863,13 +4916,16 @@ async fn v1_context(
     .await?;
     let p: V1ContextRequest = serde_json::from_slice(&body)
         .map_err(|error| ApiError::bad_request(format!("invalid context JSON body: {error}")))?;
-    // `offset` is only recognized on refs items to isolate an
-    // offset+exact_path conflict as an item error. Without exact_path it must
-    // keep the legacy request-level unknown-field rejection before any item is
-    // read.
+    // `offset` and raw `limit` are captured on refs items so exact mode can
+    // isolate offset conflicts and integer-field errors as item-local typed
+    // errors. Without exact_path they must keep the legacy request-level
+    // schema rejection before any item is read.
     for item in &p.items {
         if let ContextItem::Refs {
-            exact_path, offset, ..
+            limit,
+            exact_path,
+            offset,
+            ..
         } = item
         {
             if offset.is_present() && !exact_path.is_present() {
@@ -4877,6 +4933,13 @@ async fn v1_context(
                     "invalid context JSON body: unknown field `offset`, expected one of `symbol_id`, `limit`, `origin`"
                         .to_string(),
                 ));
+            }
+            if !exact_path.is_present() {
+                if let Err(error) = legacy_context_refs_limit(limit) {
+                    return Err(ApiError::bad_request(format!(
+                        "invalid context JSON body: {error}"
+                    )));
+                }
             }
         }
     }
@@ -5039,7 +5102,7 @@ fn v1_context_in_with_deadline(
                         ContextRefsExactPathItem {
                             snapshot_id: &p.snapshot_id,
                             symbol_id: *symbol_id,
-                            limit: *limit,
+                            limit_field: limit,
                             origin: origin.as_deref(),
                             exact_path_field: exact_path,
                             offset_field: offset,
@@ -5047,10 +5110,18 @@ fn v1_context_in_with_deadline(
                         &mut work_budget,
                     )
                 } else {
+                    let legacy_limit = match legacy_context_refs_limit(limit) {
+                        Ok(limit) => limit,
+                        Err(error) => {
+                            return Err(ApiError::bad_request(format!(
+                                "invalid context JSON body: {error}"
+                            )));
+                        }
+                    };
                     context_refs_item_json(
                         searcher,
                         *symbol_id,
-                        *limit,
+                        legacy_limit,
                         origin.as_deref(),
                         &mut work_budget,
                     )
@@ -7064,7 +7135,7 @@ fn refs_exact_path_page_in(
 struct ContextRefsExactPathItem<'a> {
     snapshot_id: &'a str,
     symbol_id: i64,
-    limit: Option<usize>,
+    limit_field: &'a ContextJsonField,
     origin: Option<&'a str>,
     exact_path_field: &'a ContextJsonField,
     offset_field: &'a ContextJsonField,
@@ -7101,12 +7172,14 @@ fn context_refs_exact_path_item_json(
                 .to_string(),
         )));
     }
+    let limit = exact_context_refs_limit(item.limit_field)
+        .map_err(|message| SourceReadError::Api(ApiError::bad_request(message)))?;
     refs_exact_path_page_in(
         searcher,
         RefsExactPathQuery {
             snapshot_id: item.snapshot_id,
             symbol_id: item.symbol_id,
-            limit: item.limit,
+            limit,
             offset_present: false,
             cursor: None,
             origin: item.origin,

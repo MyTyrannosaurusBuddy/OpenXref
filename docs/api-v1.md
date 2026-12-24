@@ -2081,8 +2081,16 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
     4096 字节边界接受（无命中为完整空），4097 及以上拒绝。路径是字面 UTF-8
     索引内相对路径：不 trim、不大小写折叠、不做 Unicode NFC/NFD 归一化、不做
     percent/二次 decode；CJK、空格、`+`、`%`、NFC/NFD 均为普通字符。exact
-    模式 `limit` 默认 100、严格 1..=1000 且**不 clamp**（0/1001 为 item-local
-    `bad_request`，message 与 #143 一致）；不接受 `offset`，与 `exact_path`
+    模式 `limit` 缺省为 100；显式值必须是可表示 `usize` 的 JSON 无符号整数，
+    严格 1..=1000 且**不 clamp**（0/1001 为 item-local `bad_request`，
+    message 与 #143 一致；负数含 `-1` 为 item-local `bad_request`，message
+    `limit -1 must be between 1 and 1000; values are not clamped for
+    exact_path`；超过 `usize` 的整数（如 `18446744073709551616`）、浮点、
+    字符串、bool、数组、对象、null 均 item-local `bad_request`，不吞前后
+    items、不回落 legacy）。JSON 语法错误或超出 JSON/f64 数字范围的数字仍是
+    请求级 400。缺 `exact_path` 的旧 refs item 保持旧 `Option<usize>` schema：
+    缺省/null 按默认 100 clamp，`limit=-1`/非整数/溢出仍在读取任何 item 前
+    请求级 400；不接受 `offset`，与 `exact_path`
     同时出现（字段存在，含 null）为 item-local `bad_request`（message
     `offset is not supported with exact_path; use limit and the exact_path
     cursor`）；缺 `exact_path` 的 `offset` 仍是旧请求级 400 未知字段；
@@ -2227,15 +2235,18 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
   8 MiB work 预算与 2 MiB output 预算（typed `batch_limit_exceeded` 与
   skipped），以及首屏字段/未知 `cursor`/`offset` 400 与旧 top-level 字段兼容。
   复现：`cargo test -p xref-server --test context_refs -- --nocapture`。
-- `crates/xref-server/tests/context_refs_exact_path.rs` **6 passed**（#150）：
+- `crates/xref-server/tests/context_refs_exact_path.rs` **7 passed**（#150）：
   HTTP fixture 对默认/显式/未知/空/l1 origin、L1 fallback、空格/`+`/`%`/CJK、
   NFC/NFD 分目录及翻转反例、前缀/大小写/符号隔离逐项与同 pin 单 GET 精确
   oracle 字段对拍；205 refs limit=200 两页 + limit=1000 末页 + 空命中 +
   v2 cursor 绑定与 v1/v2 双向隔离；真实 partial 行证据与 page budget 延迟
   完整行的 `terminal`/`complete`/`evidence_*` 区分；null/非字符串/空/非法/
-  control/>4096 字节/4096 接受、limit 0/1001 不 clamp、offset 冲突、
-  不存在 symbol 的 item-local typed 错误及前后 sibling 保留，旧 offset/cursor/
-  错误类型/缺字段仍请求级 400、错 pin 批级 409、16 items/256 KiB 上限不变；
+  control/>4096 字节/4096 接受、limit 0/1001 不 clamp、exact 模式 limit 负数/
+  超 `usize`/浮点/字符串/bool/数组/对象/null 均 item-local typed 400 且前后
+  合法 sibling 保留（旧无 exact_path 的 `limit=-1`/非整数/溢出仍请求级 400，
+  null 旧语义保持）、offset 冲突、不存在 symbol 的 item-local typed 错误及前后
+  sibling 保留，旧 offset/cursor/错误类型/缺字段仍请求级 400、错 pin 批级 409、
+  16 items/256 KiB 上限不变；
   缺失默认/显式 origin posting 表时 item-local typed 409
   `refs_exact_path_unavailable` 且 sibling/旧 refs 正常、只读验证无隐式重建；
   混合合法/错误/共享 8 MiB work 与 2 MiB output 预算边界结算且成功项不丢、
@@ -2247,8 +2258,11 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
   CJK、NFC/NFD 分目录正例与翻转/大小写/前缀/前导空格反例、default/ctx-a/
   ctx-b/L1 fallback、205 两页/末页/空、真实 partial 证据、v2/v1 cursor 跨
   path/origin/symbol/mode/pin 负控、错 pin 批级 409、null/非字符串/空/非法/
-  control/>4096/4096、limit 0/1001、offset 冲突 item 隔离与 sibling 保留、
-  旧 schema 请求级 400、真实 8 MiB shared work 预算 mixed batch（此前与
+  control/>4096/4096、limit 0/1001、exact 模式 limit -1（明确 message）/
+  超 usize/字符串/null item-local typed 400 与前后合法文件 item 保留（旧
+  refs 无 exact_path 的 limit=-1 仍请求级 400 无 items）、offset 冲突 item
+  隔离与 sibling 保留、旧 schema 请求级 400、真实 8 MiB shared work 预算
+  mixed batch（此前与
   中间错误后的合法项不丢）、真实旧格式缺 origin posting 表 typed item 409
   且 sibling/旧 refs 正常、只读验证无隐式重建。
   复现：`cargo test -p xref-cli --test context_refs_exact_path_serve -- --nocapture`。

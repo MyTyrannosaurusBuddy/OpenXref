@@ -86,6 +86,25 @@ async fn post_json(app: &axum::Router, body: &Value) -> (StatusCode, Value) {
     (status, value)
 }
 
+async fn post_json_text(app: &axum::Router, body: String) -> (StatusCode, Value) {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/context")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = res.status();
+    let raw = res.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, value)
+}
+
 fn exact_get_uri(
     snapshot: &str,
     symbol_id: i64,
@@ -1933,4 +1952,142 @@ async fn context_refs_exact_path_shares_work_and_output_budgets_without_losing_s
         batch["work"]["file_bytes_read"],
         ((successes as u64) + failed as u64) * source.len() as u64
     );
+}
+
+#[tokio::test]
+async fn context_refs_exact_path_limit_errors_are_item_local_and_legacy_stays_request_level() {
+    let f = exact_fixture();
+    let snap = f.snapshot.as_str();
+    let snap_json = serde_json::to_string(snap).unwrap();
+    let target = f.target;
+    let (status, direct_valid) = get(
+        &f.app,
+        &exact_get_uri(snap, target, "src/a.c", None, Some(10), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{direct_valid}");
+
+    // Exact mode: every invalid non-absent limit shape is an item-local typed
+    // bad_request; valid siblings before and after survive untouched.
+    let raw_limits = [
+        ("negative", "-1"),
+        ("negative_large", "-9007199254740993"),
+        ("u64_overflow", "18446744073709551616"),
+        (
+            "huge_finite",
+            "999999999999999999999999999999999999999999999999999999999999999999",
+        ),
+        ("float", "1.5"),
+        ("float_zero", "0.0"),
+        ("string", "\"10\""),
+        ("null", "null"),
+        ("bool", "true"),
+        ("array", "[]"),
+        ("object", "{}"),
+    ];
+    for (label, raw_limit) in raw_limits {
+        let raw_body = format!(
+            r#"{{"snapshot_id":{snap_json},"items":[
+                {{"kind":"refs","symbol_id":{target},"limit":10,"exact_path":"src/a.c"}},
+                {{"kind":"refs","symbol_id":{target},"limit":{raw_limit},"exact_path":"src/a.c"}},
+                {{"kind":"refs","symbol_id":{target},"limit":10,"exact_path":"src/a.c"}}
+            ]}}"#
+        );
+        let (status, batch) = post_json_text(&f.app, raw_body).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {batch}");
+        assert_eq!(batch["complete"], true, "{label}: {batch}");
+        let items = batch["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{label}: {batch}");
+        assert_eq!(items[0]["ok"], true, "{label}: {}", items[0]);
+        assert_eq!(items[0]["data"], direct_valid, "{label}: {}", items[0]);
+        let err = &items[1];
+        assert_eq!(err["index"], 1, "{label}: {err}");
+        assert_eq!(err["kind"], "refs", "{label}: {err}");
+        assert_eq!(err["ok"], false, "{label}: {err}");
+        assert!(err.get("data").is_none(), "{label}: {err}");
+        assert_eq!(err["error"]["code"], "bad_request", "{label}: {err}");
+        assert_eq!(err["error"]["retryable"], false, "{label}: {err}");
+        let message = err["error"]["error"].as_str().unwrap_or("");
+        assert!(!message.is_empty(), "{label}: {err}");
+        assert_eq!(items[2]["ok"], true, "{label}: {}", items[2]);
+        assert_eq!(items[2]["data"], direct_valid, "{label}: {}", items[2]);
+        assert_eq!(batch["work"]["successful_items"], 2, "{label}: {batch}");
+        assert_eq!(batch["work"]["failed_items"], 1, "{label}: {batch}");
+        assert_eq!(batch["work"]["skipped_items"], 0, "{label}: {batch}");
+        assert_eq!(batch["work"]["refs_items_ok"], 2, "{label}: {batch}");
+    }
+
+    // Negative-range error remains a clear typed integer-range message and
+    // zero/1001 keep matching the shared #143 validation message.
+    let negative_body = format!(
+        r#"{{"snapshot_id":{snap_json},"items":[
+            {{"kind":"file","path":"src/a.c","start_line":0,"end_line":1}},
+            {{"kind":"refs","symbol_id":{target},"limit":-1,"exact_path":"src/a.c"}},
+            {{"kind":"file","path":"src/a.c","start_line":0,"end_line":1}}
+        ]}}"#
+    );
+    let (status, negative) = post_json_text(&f.app, negative_body).await;
+    assert_eq!(status, StatusCode::OK, "{negative}");
+    assert_eq!(
+        negative["items"][1]["error"]["error"],
+        "limit -1 must be between 1 and 1000; values are not clamped for exact_path"
+    );
+    assert_eq!(negative["items"][0]["ok"], true);
+    assert_eq!(negative["items"][2]["ok"], true);
+    for raw_limit in ["0", "1001"] {
+        let body = format!(
+            r#"{{"snapshot_id":{snap_json},"items":[
+                {{"kind":"file","path":"src/a.c","start_line":0,"end_line":1}},
+                {{"kind":"refs","symbol_id":{target},"limit":{raw_limit},"exact_path":"src/a.c"}},
+                {{"kind":"file","path":"src/a.c","start_line":0,"end_line":1}}
+            ]}}"#
+        );
+        let (status, batch) = post_json_text(&f.app, body).await;
+        assert_eq!(status, StatusCode::OK, "limit {raw_limit}: {batch}");
+        let (direct_status, direct) = direct_exact_error(
+            &f.app,
+            &exact_get_uri(
+                snap,
+                target,
+                "src/a.c",
+                None,
+                Some(raw_limit.parse().unwrap()),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(direct_status, StatusCode::BAD_REQUEST);
+        assert_eq!(batch["items"][1]["ok"], false);
+        assert_eq!(
+            batch["items"][1]["error"]["error"], direct["error"],
+            "limit {raw_limit}: {batch}"
+        );
+        assert_eq!(batch["items"][0]["ok"], true);
+        assert_eq!(batch["items"][2]["ok"], true);
+    }
+
+    // Legacy refs item without exact_path keeps the old request-level schema
+    // rejection before any item is read (including negative and huge limits).
+    for raw_limit in ["-1", "\"x\"", "18446744073709551616", "null"] {
+        let raw_body = format!(
+            r#"{{"snapshot_id":{snap_json},"items":[
+                {{"kind":"file","path":"src/a.c","start_line":0,"end_line":1}},
+                {{"kind":"refs","symbol_id":{target},"limit":{raw_limit}}},
+                {{"kind":"file","path":"src/a.c","start_line":0,"end_line":1}}
+            ]}}"#
+        );
+        // null is valid legacy Option<usize> (default limit) and therefore
+        // stays item-local success; all other invalid values stay request-level.
+        if raw_limit == "null" {
+            let (status, batch) = post_json_text(&f.app, raw_body).await;
+            assert_eq!(status, StatusCode::OK, "{batch}");
+            assert_eq!(batch["items"][1]["ok"], true, "{batch}");
+            assert!(batch["items"][1]["data"].get("exact_path").is_none());
+            continue;
+        }
+        let (status, err) = post_json_text(&f.app, raw_body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "legacy {raw_limit}: {err}");
+        assert_eq!(err["code"], "bad_request", "legacy {raw_limit}: {err}");
+        assert!(err.get("items").is_none(), "legacy {raw_limit}: {err}");
+    }
 }
