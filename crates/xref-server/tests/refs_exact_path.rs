@@ -489,6 +489,35 @@ async fn exact_path_query_validation_cursor_isolation_older_cursor_and_head() {
     assert_eq!(status, StatusCode::CONFLICT, "{err}");
     assert_eq!(err["code"], "snapshot_mismatch");
 
+    // Exact pin comparison is literal: surrounding whitespace must not be
+    // trimmed into a valid pin; empty/whitespace-only pins stay typed 400.
+    for padded in [
+        format!(" {}", f.snapshot),
+        format!("{} ", f.snapshot),
+        format!("\t{}\n", f.snapshot),
+    ] {
+        let uri = format!(
+            "/api/v1/refs?snapshot_id={}&symbol_id={}&limit=10&exact_path={}",
+            query_encode(&padded),
+            f.target,
+            query_encode(path)
+        );
+        let (status, err) = get(&f.app, &uri).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {err}");
+        assert_eq!(err["code"], "snapshot_mismatch", "{uri}: {err}");
+    }
+    for blank in ["", " ", "   \t\n"] {
+        let uri = format!(
+            "/api/v1/refs?snapshot_id={}&symbol_id={}&limit=10&exact_path={}",
+            query_encode(blank),
+            f.target,
+            query_encode(path)
+        );
+        let (status, err) = get(&f.app, &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {err}");
+        assert_eq!(err["code"], "bad_request", "{uri}: {err}");
+    }
+
     // Unknown symbol is explicit 404.
     let (status, err) = get(
         &f.app,
@@ -1023,6 +1052,146 @@ async fn exact_path_http_terminal_vs_evidence_partial_distinction() {
     assert_eq!(page["references"][0]["evidence_partial"], true, "{page}");
     assert_eq!(page["references"][0]["primary_is_final"], false, "{page}");
     assert!(page["references"][0]["evidence"].as_array().unwrap().len() >= 512);
+}
+
+#[tokio::test]
+async fn exact_path_page_budget_defers_complete_rows_and_keeps_evidence_complete() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    let content: String = (0..200)
+        .map(|_| "int page_target(void) { return 0; }\n")
+        .collect();
+    write(root.path(), "src/page.c", &content);
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let symbol = {
+        let mut store = Store::open_rw(&index_db_path(idx.path())).unwrap();
+        let fid: i64 = store
+            .conn()
+            .query_row("SELECT id FROM files WHERE path='src/page.c'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let sym = store
+            .upsert_symbol(
+                "l1",
+                "exact::page_budget",
+                None,
+                "c",
+                "page_budget_target",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "l1",
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "WITH RECURSIVE occ(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM occ WHERE x<9)
+                 INSERT INTO refs(file_id,start_byte,end_byte,line,col,end_line,end_col,
+                                  name,kind,resolution_status,origin)
+                 SELECT ?1, x*10, x*10+1, x+1, 1, x+1, 2,
+                        'page_budget_target', 'function', 'resolved', 'l1' FROM occ",
+                rusqlite::params![fid],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT r.id, ?1, 0, 'l1', 'heuristic'
+                 FROM refs r WHERE r.file_id=?2 AND r.name='page_budget_target'",
+                rusqlite::params![sym, fid],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<511)
+                 INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence)
+                 SELECT 'scip','page-ev-'||x,NULL,'c','page_ev_'||x,'function','scip:test','heuristic' FROM n",
+                [],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "WITH t AS (
+                   SELECT r.id AS rid, s.id AS sid,
+                          ROW_NUMBER() OVER (PARTITION BY r.id ORDER BY s.id) AS rn
+                   FROM refs r
+                   JOIN symbols s ON s.scheme='scip' AND s.key LIKE 'page-ev-%'
+                   WHERE r.file_id=?1 AND r.name='page_budget_target'
+                 )
+                 INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence)
+                 SELECT rid, sid, 1, 'l1', 'heuristic' FROM t WHERE rn<=511",
+                rusqlite::params![fid],
+            )
+            .unwrap();
+        store.rebuild_ref_occurrence_keys().unwrap();
+        sym
+    };
+    let pool = SearcherPool::open(idx.path(), 2).unwrap();
+    let snapshot = pool.snapshot_id().to_string();
+    let app = xref_server::router_with_workers(pool, None, 2, Vec::new());
+
+    let (status, first) = get(
+        &app,
+        &exact_uri(&snapshot, symbol, "src/page.c", None, 10, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first_rows = first["references"].as_array().unwrap();
+    assert_eq!(first_rows.len(), 8, "{first}");
+    assert_eq!(first["terminal"], false, "{first}");
+    assert_eq!(first["complete"], false, "{first}");
+    assert_eq!(first["evidence_budget_reached"], true, "{first}");
+    assert_eq!(
+        first["partial_reason"], "request evidence budget reached",
+        "{first}"
+    );
+    // Page budget only defers later complete occurrences; every row actually
+    // returned on this page has complete evidence and reports that separately.
+    assert_eq!(first["evidence_complete"], true, "{first}");
+    assert!(first_rows
+        .iter()
+        .all(|row| row["evidence_partial"] == false
+            && row["evidence"].as_array().unwrap().len() == 512));
+    let cursor = first["next_cursor"].as_str().unwrap().to_string();
+
+    let (status, second) = get(
+        &app,
+        &exact_uri(&snapshot, symbol, "src/page.c", None, 10, Some(&cursor)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let second_rows = second["references"].as_array().unwrap();
+    assert_eq!(second_rows.len(), 2, "{second}");
+    assert_eq!(second["terminal"], true, "{second}");
+    assert_eq!(second["complete"], true, "{second}");
+    assert!(second["next_cursor"].is_null(), "{second}");
+    assert_eq!(second["evidence_budget_reached"], false, "{second}");
+    assert_eq!(second["evidence_complete"], true, "{second}");
+    assert!(second["partial_reason"].is_null(), "{second}");
+
+    let mut coords: Vec<(u64, u64)> = Vec::new();
+    for row in first_rows.iter().chain(second_rows.iter()) {
+        let coord = (
+            row["start_byte"].as_u64().unwrap(),
+            row["end_byte"].as_u64().unwrap(),
+        );
+        assert!(!coords.contains(&coord), "duplicate coordinate {coord:?}");
+        coords.push(coord);
+    }
+    coords.sort_unstable();
+    let expected: Vec<(u64, u64)> = (0..10).map(|x| (x * 10, x * 10 + 1)).collect();
+    assert_eq!(
+        coords, expected,
+        "continuation must not lose or repeat rows"
+    );
 }
 
 fn scale_fixture(non_target: usize) -> (tempfile::TempDir, tempfile::TempDir, String, i64) {

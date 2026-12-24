@@ -7084,12 +7084,14 @@ fn v1_refs_exact_path_in(
     p: V1Refs,
     exact_path: &str,
 ) -> Result<Json<Value>, ApiError> {
-    let snapshot_id = p.snapshot_id.as_deref().map(str::trim).unwrap_or("");
-    if snapshot_id.is_empty() {
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.trim().is_empty() {
         return Err(ApiError::bad_request(
             "snapshot_id is required for exact_path refs and must be non-empty".to_string(),
         ));
     }
+    // Exact pin comparison is literal (same as legacy check_snapshot and the
+    // #141 library); never trim leading/trailing whitespace to accept a pin.
     check_snapshot(searcher, Some(snapshot_id))?;
     if p.offset.is_some() {
         return Err(ApiError::bad_request(

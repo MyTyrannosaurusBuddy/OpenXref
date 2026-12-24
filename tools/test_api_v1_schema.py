@@ -4,6 +4,7 @@
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -790,6 +791,104 @@ class ApiSchemaTest(unittest.TestCase):
                 partial_reason=reason,
             )
             validate("spans", case)
+
+    def test_refs_exact_path_unavailable_real_http_matches_error_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            (corpus / "a.c").write_text(
+                "int exact_helper(void) { return exact_helper(); }\n",
+                encoding="utf-8",
+            )
+            index = root / "index"
+            subprocess.run(
+                [str(BINARY), "index", str(corpus), "-o", str(index)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            current = (index / "CURRENT").read_text(encoding="utf-8").strip()
+            db = index / "generations" / current / "index.sqlite"
+            con = sqlite3.connect(db)
+            try:
+                row = con.execute(
+                    "SELECT id FROM symbols ORDER BY id LIMIT 1"
+                ).fetchone()
+                self.assertIsNotNone(row, "fixture must contain at least one symbol")
+                symbol_id = row[0]
+                con.execute(
+                    "DELETE FROM meta WHERE key='ref_origin_occurrence_keys'"
+                )
+                con.execute("DROP TABLE ref_origin_occurrence_keys")
+                con.commit()
+            finally:
+                con.close()
+            port = free_port()
+            server = subprocess.Popen(
+                [
+                    str(BINARY),
+                    "serve",
+                    "-i",
+                    str(index),
+                    "-r",
+                    str(corpus),
+                    "-p",
+                    str(port),
+                    "--bind",
+                    "127.0.0.1",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    if server.poll() is not None:
+                        self.fail("legacy fixture xref serve exited early")
+                    try:
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/api/v1/health", timeout=1
+                        ) as response:
+                            if response.status == 200:
+                                break
+                    except (urllib.error.URLError, OSError):
+                        pass
+                    time.sleep(0.05)
+                else:
+                    self.fail("legacy fixture xref serve did not become healthy")
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/v1/stats", timeout=10
+                ) as response:
+                    snapshot = json.load(response)["snapshot_id"]
+                query = urllib.parse.urlencode(
+                    {
+                        "snapshot_id": snapshot,
+                        "symbol_id": symbol_id,
+                        "origin": "ctx-a",
+                        "exact_path": "a.c",
+                    }
+                )
+                url = f"http://127.0.0.1:{port}/api/v1/refs?{query}"
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(url, timeout=10)
+                error = caught.exception
+                try:
+                    status = error.code
+                    payload = json.loads(error.read())
+                finally:
+                    error.close()
+                self.assertEqual(status, 409, payload)
+                validate("error", payload)
+                self.assertEqual(payload["code"], "refs_exact_path_unavailable")
+                self.assertFalse(payload["retryable"])
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
 
     def test_search_invariants_keep_legal_null_continuation_incomplete(self) -> None:
         status, _headers, payload = self.get("/api/v1/search?q=helper")

@@ -4002,8 +4002,10 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
 - **显式 opt-in**：在现有 `/api/v1/refs` 增加可选参数 `exact_path`。未传时
   完全保持旧协议、旧 cursor（v1，`refs1:` + JSON 无 `exact_path` 字段）及
   旧未知参数/offset 行为不变。传入时只接受 `symbol_id`、`snapshot_id`、
-  `limit`、`cursor`、`origin`、`exact_path`；`snapshot_id` 必填非空并与
-  固定加载 generation 严格比对（错 pin 409 `snapshot_mismatch`）；
+  `limit`、`cursor`、`origin`、`exact_path`；`snapshot_id` 必填且不得为空或
+  纯空白（`400 bad_request`），非空值按原始字面与固定加载 generation
+  严格比对、不做 trim（带前后空白的错 pin 返回 `409 snapshot_mismatch`，
+  不静默接受）；
   `limit` 默认 100、严格范围 1..=1000（不 clamp）；`offset` 拒绝（`400`，
   用 keyset cursor）；未知参数、重复参数（含编码后重复 key）、空
   `exact_path` 均为 typed `400 bad_request`。
@@ -4021,10 +4023,20 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
   `evidence_complete`、`response_bytes`、`partial_reason`、`work`（`posting_rows`、
   `ref_rows`、`target_rows`、`evidence_rows`、`sqlite_vm_steps`）。exact 模式
   不返回 `next_offset`。`terminal`/`complete` 仅在 occurrence 枚举完整且
-  未被响应字节预算截断时为 true；单 occurrence evidence partial 或 page
-  budget 时 `evidence_budget_reached=true`/`evidence_complete=false` 与
-  `terminal` 独立表达；`next_cursor` 仅真实 continuation 时非 null。
+  未被响应字节预算截断时为 true；`next_cursor` 仅真实 continuation 时非 null；
   空命中返回完整空（`terminal=true`、`complete=true`、`next_cursor=null`）。
+  `evidence_complete` 只表示**本次实际返回的 references 行**的
+  `evidence_partial`/`origins_truncated`/`untargeted_origins_truncated` 是否
+  全部完整（保持旧 refs 语义），与页枚举截断/预算是否 reached 独立：
+  page evidence/ref-row/target-lookup budget 达到时，库层把尚未开始的
+  occurrence 延迟到下一页（`terminal=false`、`complete=false`、
+  `evidence_budget_reached=true`、`partial_reason` 如 `request evidence
+  budget reached`，cursor 从最后返回 occurrence 续页，不重不漏），但首页
+  已返回的行仍完整，故 `evidence_complete=true`；单 occurrence 自身证据被
+  截断（如 `evidence_partial=true`）时返回行证据不完整
+  （`evidence_complete=false`），若 occurrence 枚举已终止仍可同时
+  `terminal=true`/`complete=true`；响应字节预算截断时 `terminal=false` 且
+  cursor 指向最后返回 occurrence。
 - **cursor 双向隔离**：exact 模式 mint `v=2` cursor（附带 `exact_path`），
   绑定 snapshot/symbol/origin/exact_path 与最后 occurrence 坐标；旧 v1
   cursor 传入 exact 模式、exact v2 cursor 传入无 filter 模式均 typed
@@ -4034,20 +4046,32 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
 - **旧格式/不可用**：固定 generation 缺 `ref_occurrence_keys`（默认）或
   `ref_origin_occurrence_keys`（显式 origin）表/marker 时返回
   `409 refs_exact_path_unavailable`（含 rebuild fresh snapshot/new output
-  directory 指引，不隐式重建/不写/不回退全表 scan）；未过滤旧查询在该
-  场景仍保持原有 bounded fallback 行为。
+  directory 指引，不隐式重建/不写/不回退全表 scan）；该错误码已加入共享
+  `docs/api/schemas/error.schema.json` 的 closed enum，真实 HTTP 响应原样
+  通过 Draft202012 schema 校验（`tools/test_api_v1_schema.py`）；未过滤
+  旧查询在该场景仍保持原有 bounded fallback 行为。其余 exact-path typed
+  `400`/`409` 错误沿用现有 error envelope/schema。
 - **HEAD 与能力**：`HEAD /api/v1/refs?...` 显式返回 `405` + `Allow: GET`、
   空 body、零查询/零副作用。`/api/v1/capabilities` 发布
   `features.refs_exact_path=true` 与 `refs_exact_path` 能力对象
   （cursor_version=2、offset_supported=false、requires_materialized_postings=true、
   cursor_bound_conditions 等）。
 - **测试与规模证据**：
-  - `crates/xref-server/tests/refs_exact_path.rs` 5 项：默认/显式/未知/l1
+  - `crates/xref-server/tests/refs_exact_path.rs` 6 项：默认/显式/未知/l1
     origin 下与旧 unfiltered HTTP 过滤后的逐行 JSON 对拍（前缀相同、CJK/
     空格/`+`/`%`、NFC/NFD、大小写、多 page size/offset 负控/空命中）；
-    query 校验/重复/编码/跨条件 cursor 双向隔离/跨 pin/HEAD；legacy 缺默认
+    query 校验/重复/编码/跨条件 cursor 双向隔离/跨 pin/HEAD/带前后空白 pin
+    不做 trim（409 `snapshot_mismatch`）/空或纯空白 pin 400；legacy 缺默认
     或 explicit postings typed 409 且旧查询仍工作；真实 partial occurrence
-    的 `terminal` 与 evidence partial 区分；10k→100k 非目标有效 refs 对照。
+    的 `terminal` 与 evidence partial 区分；page budget 延迟完整行检查
+    （首页 8 行每条 512 evidence 完整、`terminal=false`、
+    `evidence_budget_reached=true`、`evidence_complete=true`、
+    `partial_reason="request evidence budget reached"`，续页 2 行
+    `terminal=true`，10 个坐标无漏无重）；10k→100k 非目标有效 refs 对照。
+  - `tools/test_api_v1_schema.py` 增补真实 `xref serve` HTTP 对 legacy
+    缺 `ref_origin_occurrence_keys` 的 exact_path 请求返回 `409
+    refs_exact_path_unavailable`，响应原样通过 `error.schema.json`
+    Draft202012 校验。
   - `crates/xref-cli/tests/refs_exact_path_serve.rs` 1 项真实 TCP
     `xref serve` + 真实 Git 两代 A/B + 两 origin SCIP 夹具：default/A/B/
     l1/unknown 全量逐行对拍 #141 库 oracle 与旧 HTTP 过滤行；alias、
