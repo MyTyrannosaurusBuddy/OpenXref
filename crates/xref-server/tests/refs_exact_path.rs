@@ -136,6 +136,16 @@ struct ExactFixture {
     snapshot: String,
     target: i64,
     other: i64,
+    cafe_paths: Vec<String>,
+    cafe_aliases: Vec<String>,
+}
+
+fn flip_cafe_normalization(path: &str) -> String {
+    if path.contains("caf\u{00e9}") {
+        path.replace("caf\u{00e9}", "cafe\u{0301}")
+    } else {
+        path.replace("cafe\u{0301}", "caf\u{00e9}")
+    }
 }
 
 fn exact_fixture() -> ExactFixture {
@@ -146,7 +156,7 @@ fn exact_fixture() -> ExactFixture {
         "src/a.c.bak",
         "src/中文 空格+100%.c",
         "src/caf\u{00e9}.c",
-        "src/cafe\u{0301}.c",
+        "src/nfd/cafe\u{0301}.c",
         "dir1/same.c",
         "dir2/same.c",
         "src/Case.c",
@@ -161,6 +171,28 @@ fn exact_fixture() -> ExactFixture {
     build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
     let db = index_db_path(idx.path());
     let mut store = Store::open_rw(&db).unwrap();
+    // APFS/HFS+ may normalize NFC/NFD on disk; use the actual indexed paths
+    // for fixture rows and keep both alias forms as negative controls.
+    let cafe_root: String = store
+        .conn()
+        .query_row(
+            "SELECT path FROM files WHERE path LIKE 'src/caf%' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let cafe_nfd_dir: String = store
+        .conn()
+        .query_row(
+            "SELECT path FROM files WHERE path LIKE 'src/nfd/%' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let cafe_aliases = vec![
+        flip_cafe_normalization(&cafe_root),
+        flip_cafe_normalization(&cafe_nfd_dir),
+    ];
     let target = store
         .upsert_symbol(
             "l1",
@@ -209,8 +241,6 @@ fn exact_fixture() -> ExactFixture {
         ("src/a.c", 7, "l1"),
         ("src/a.c.bak", 1, "l1"),
         ("src/中文 空格+100%.c", 2, "ctx-a"),
-        ("src/caf\u{00e9}.c", 2, "ctx-b"),
-        ("src/cafe\u{0301}.c", 3, "ctx-b"),
         ("dir1/same.c", 2, "l1"),
         ("dir2/same.c", 2, "l1"),
         ("src/Case.c", 2, "l1"),
@@ -219,6 +249,10 @@ fn exact_fixture() -> ExactFixture {
     ] {
         let fid = file_id(&store, path);
         add_file_occ(&mut store, fid, start, start + 1, origin, target);
+    }
+    for (path, start) in [(&cafe_root, 2), (&cafe_nfd_dir, 3)] {
+        let fid = file_id(&store, path);
+        add_file_occ(&mut store, fid, start, start + 1, "ctx-b", target);
     }
     // Explicit origin coverage: A sees L1 fallback on B-covered file; A hides
     // L1 on A-covered file; default hides both.
@@ -243,6 +277,8 @@ fn exact_fixture() -> ExactFixture {
         snapshot,
         target,
         other,
+        cafe_paths: vec![cafe_root, cafe_nfd_dir],
+        cafe_aliases,
     }
 }
 
@@ -270,12 +306,10 @@ fn exact_uri(
 #[tokio::test]
 async fn exact_path_http_matches_unfiltered_filtered_oracle_all_origins_literal_paths_and_pages() {
     let f = exact_fixture();
-    let paths = [
+    let mut paths: Vec<&str> = vec![
         "src/a.c",
         "src/a.c.bak",
         "src/中文 空格+100%.c",
-        "src/caf\u{00e9}.c",
-        "src/cafe\u{0301}.c",
         "dir1/same.c",
         "dir2/same.c",
         "src/Case.c",
@@ -288,6 +322,8 @@ async fn exact_path_http_matches_unfiltered_filtered_oracle_all_origins_literal_
         "src/does-not-exist.c",
         "src/a",
     ];
+    paths.extend(f.cafe_paths.iter().map(String::as_str));
+    paths.extend(f.cafe_aliases.iter().map(String::as_str));
     let origins: [Option<&str>; 6] = [
         None,
         Some("ctx-a"),
@@ -307,7 +343,7 @@ async fn exact_path_http_matches_unfiltered_filtered_oracle_all_origins_literal_
         let (status, old) = get(&f.app, &old_uri).await;
         assert_eq!(status, StatusCode::OK, "{old_uri}: {old}");
         let old_refs = old["references"].as_array().unwrap();
-        for path in paths {
+        for &path in &paths {
             let expected: Vec<Value> = old_refs
                 .iter()
                 .filter(|row| row["path"] == path)
@@ -394,15 +430,16 @@ async fn exact_path_http_matches_unfiltered_filtered_oracle_all_origins_literal_
     assert_eq!(no_hit["work"]["evidence_rows"], 0);
 
     // Prefix is not a directory match; NFC and NFD stay distinct; case stays literal.
-    for (path, expect_len) in [
+    let mut literal_cases: Vec<(&str, usize)> = vec![
         ("src/a", 0),
-        ("src/caf\u{00e9}.c", 1),
-        ("src/cafe\u{0301}.c", 1),
         ("src/Covered.XML", 1),
         ("src/Covered.xml", 0),
         ("src/Case.c", 1),
         ("src/case.c", 0),
-    ] {
+    ];
+    literal_cases.extend(f.cafe_paths.iter().map(|p| (p.as_str(), 1)));
+    literal_cases.extend(f.cafe_aliases.iter().map(|p| (p.as_str(), 0)));
+    for (path, expect_len) in literal_cases {
         let (status, page) = get(
             &f.app,
             &exact_uri(&f.snapshot, f.target, path, None, 10, None),

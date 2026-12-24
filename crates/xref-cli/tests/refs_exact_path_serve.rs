@@ -46,6 +46,14 @@ fn init_git(root: &Path) {
     git(root, &["config", "commit.gpgsign", "false"]);
 }
 
+fn flip_cafe_normalization(path: &str) -> String {
+    if path.contains("caf\u{00e9}") {
+        path.replace("caf\u{00e9}", "cafe\u{0301}")
+    } else {
+        path.replace("cafe\u{0301}", "caf\u{00e9}")
+    }
+}
+
 fn query_encode(raw: &str) -> String {
     raw.bytes()
         .map(|byte| {
@@ -411,7 +419,9 @@ fn refs_exact_path_real_tcp_git_ab_two_origins_scip_oracle_and_negatives() {
     write(&corpus, "src/a.c.extra.c", foo_simple);
     write(&corpus, "src/中文 空格+100%.c", foo_simple);
     write(&corpus, "src/caf\u{00e9}.c", foo_simple);
-    write(&corpus, "src/cafe\u{0301}.c", foo_simple);
+    // Keep the NFD fixture in a distinct parent directory so NFC/NFD can
+    // coexist even on normalization-insensitive filesystems (APFS).
+    write(&corpus, "src/nfd/cafe\u{0301}.c", foo_simple);
     write(&corpus, "src/l1_fallback.c", foo_simple);
     write(&corpus, "src/Case.c", foo_simple);
     write(&corpus, "src/partial.c", foo_simple);
@@ -432,6 +442,31 @@ fn refs_exact_path_real_tcp_git_ab_two_origins_scip_oracle_and_negatives() {
     git(&corpus, &["add", "-A"]);
     git(&corpus, &["commit", "-q", "-m", "generation B"]);
     build_index(&IndexOptions::new(&corpus, &idx_b)).unwrap();
+    let (cafe_root, cafe_nfd_dir) = {
+        let store = Store::open(&db_path(&idx_b)).unwrap();
+        let root: String = store
+            .conn()
+            .query_row(
+                "SELECT path FROM files WHERE path LIKE 'src/caf%' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let nfd: String = store
+            .conn()
+            .query_row(
+                "SELECT path FROM files WHERE path LIKE 'src/nfd/%' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (root, nfd)
+    };
+    let cafe_paths = [cafe_root.clone(), cafe_nfd_dir.clone()];
+    let cafe_aliases = [
+        flip_cafe_normalization(&cafe_root),
+        flip_cafe_normalization(&cafe_nfd_dir),
+    ];
 
     // Two SCIP origins with real definitions/references on covered paths.
     let scip_foo = "cxx . src/a.c/ foo#";
@@ -458,8 +493,8 @@ fn refs_exact_path_real_tcp_git_ab_two_origins_scip_oracle_and_negatives() {
         "ctx-b",
         &[
             ("src/a.c", vec![doc_a[2]]),
-            ("src/caf\u{00e9}.c", doc_simple.clone()),
-            ("src/cafe\u{0301}.c", doc_simple.clone()),
+            (cafe_root.as_str(), doc_simple.clone()),
+            (cafe_nfd_dir.as_str(), doc_simple.clone()),
         ],
     );
 
@@ -550,12 +585,10 @@ fn refs_exact_path_real_tcp_git_ab_two_origins_scip_oracle_and_negatives() {
 
     // Full row-by-row oracle: exact HTTP pages == old unfiltered HTTP rows
     // filtered by exact path, and exact work/order matches the #141 library.
-    let paths = [
+    let mut paths: Vec<&str> = vec![
         "src/a.c",
         "src/a.c.extra.c",
         "src/中文 空格+100%.c",
-        "src/caf\u{00e9}.c",
-        "src/cafe\u{0301}.c",
         "src/Case.c",
         "src/case.c",
         "src/l1_fallback.c",
@@ -565,6 +598,8 @@ fn refs_exact_path_real_tcp_git_ab_two_origins_scip_oracle_and_negatives() {
         "src/a",
         "src/missing.c",
     ];
+    paths.extend(cafe_paths.iter().map(String::as_str));
+    paths.extend(cafe_aliases.iter().map(String::as_str));
     let origins: [Option<&str>; 5] = [
         None,
         Some("ctx-a"),
@@ -599,7 +634,7 @@ fn refs_exact_path_real_tcp_git_ab_two_origins_scip_oracle_and_negatives() {
             } else {
                 Vec::new()
             };
-            for path in paths {
+            for &path in &paths {
                 let expected: Vec<Value> = old_rows
                     .iter()
                     .filter(|row| row["path"] == path)
@@ -680,15 +715,15 @@ fn refs_exact_path_real_tcp_git_ab_two_origins_scip_oracle_and_negatives() {
         alias.1
     );
     assert!(alias.1["references"][0]["evidence"][0].is_object());
-    for path in [
+    let mut hit_paths: Vec<&str> = vec![
         "src/a.c.extra.c",
         "src/中文 空格+100%.c",
-        "src/caf\u{00e9}.c",
-        "src/cafe\u{0301}.c",
         "src/Case.c",
         "src/rename_new.c",
         "src/alias.c",
-    ] {
+    ];
+    hit_paths.extend(cafe_paths.iter().map(String::as_str));
+    for path in hit_paths {
         let sym = if path == "src/rename_new.c" {
             sym_old_fn
         } else {
@@ -701,7 +736,7 @@ fn refs_exact_path_real_tcp_git_ab_two_origins_scip_oracle_and_negatives() {
             "{path} must return its real occurrences: {page}"
         );
     }
-    for (path, sym) in [
+    let mut miss_paths: Vec<(&str, i64)> = vec![
         ("src/rename_old.c", sym_old_fn),
         (
             "src/case.c",
@@ -709,12 +744,14 @@ fn refs_exact_path_real_tcp_git_ab_two_origins_scip_oracle_and_negatives() {
         ),
         ("src/a", sym_a),
         ("src/missing.c", sym_a),
-    ] {
+    ];
+    miss_paths.extend(cafe_aliases.iter().map(|p| (p.as_str(), sym_a)));
+    for (path, sym) in miss_paths {
         let (status, page) = http_get(port_b, &exact_uri(&snap_b, sym, path, None, 100, None));
         assert_eq!(status, 200, "{path}: {page}");
         assert!(
             page["references"].as_array().unwrap().is_empty(),
-            "{path} must not match by prefix/case/rename: {page}"
+            "{path} must not match by prefix/case/rename/normalization: {page}"
         );
     }
     // L1 fallback visible for explicit A and hidden default on L1-only file.
