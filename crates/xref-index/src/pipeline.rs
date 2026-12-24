@@ -65,6 +65,12 @@ fn build_info_json() -> serde_json::Value {
     })
 }
 
+/// Default capture size cap (8 MiB); files larger than this are skipped.
+/// Shared with the fixed-snapshot file literal scan budget (#154).
+pub const DEFAULT_MAX_FILE_SIZE: u64 = 8 * 1024 * 1024;
+/// Existing capture-time binary sniff prefix (NUL bytes in the first 8 KiB).
+pub const BINARY_SNIFF_BYTES: usize = 8192;
+
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
     pub root: PathBuf,
@@ -86,7 +92,7 @@ impl IndexOptions {
         Self {
             root: root.into(),
             out_dir: out_dir.into(),
-            max_file_size: 8 * 1024 * 1024,
+            max_file_size: DEFAULT_MAX_FILE_SIZE,
             parse_chunk: 256,
             ref_batch: 100_000,
             selected_mounts: None,
@@ -1578,7 +1584,7 @@ fn capture_files(
             }
         };
         // Binary sniff: NUL byte in the first 8 KiB.
-        if bytes.iter().take(8192).any(|b| *b == 0) {
+        if bytes.iter().take(BINARY_SNIFF_BYTES).any(|b| *b == 0) {
             skips.record(SkipReason::Nul, root, abs);
             continue;
         }

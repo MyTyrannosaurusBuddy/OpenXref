@@ -899,6 +899,89 @@ bucket）、库内“固定快照符号名前缀 Top-K 候选身份查询”切�
 响应：根/shallow children、文件和目录字段、深度 clamp、文件型 prefix 返回空
 200、Unicode/相似前缀与 snapshot pin。
 
+## 固定快照整文件单行字面查找（#154）
+
+- **仅 library**：新增 `crates/xref-index/src/file_literal.rs`，公开入口
+  `Searcher::file_literal_find(snapshot_id, path, needle, limit)`；低层
+  `pub(crate) find_file_literal` 仅 crate 内可见（模块 doc 含 compile_fail
+  doctest）。不新增 cursor/分页/total、HTTP/Web/UI/MCP、索引格式/schema/依赖，
+  不改变默认 capture 行为、旧搜索或其它路由。
+- **输入字面保留到底**：`snapshot_id` 必填且最先校验（错 pin typed
+  `SnapshotMismatch`，不回退 `CURRENT`/工作树/`HEAD`/其它代或文件）；`path` 为
+  精确 literal normalized index-relative 路径（复用共享
+  `is_safe_repo_relative_path`：非空、`<=4096` UTF-8 字节、`/` 分隔、无
+  NUL/control/`\`/`:`、非绝对、无 `.`/`..`/空组件；Unicode、空格、字面 `%`/`+`、
+  NFC/NFD 是普通字符，不 trim/大小写折叠/Unicode 归一化/percent decode/glob/
+  regex）。`needle` 为非空、大小写敏感、单行 UTF-8 literal `<=4096` 字节、无
+  NUL/CR/LF（空/含 NUL/CR/LF/超 4096 → typed `InvalidNeedle`）；`limit` 默认 20、
+  范围 `1..=200`、不 clamp（`InvalidLimit`）。`path` 非法 → typed `InvalidPath`。
+- **目标范围与错误语义**：只按唯一 `files.path_key` 精确查找目标文件，只读取
+  该文件在已加载 immutable content pack 中的 range（`content_bytes`）；不打开
+  其它文件、不做全仓 scan、不执行搜索表达式。不存在或捕获时被跳过（
+  `max_file_size`/前 8 KiB NUL/非 UTF-8）的文件 → typed `FileNotFound`；
+  元数据存在但内容 range 不可用 → 防御性 typed `ContentMissing`。内容不是合法
+  UTF-8（或预算前缀里出现非法 UTF-8）→ typed `UnsupportedEncoding`；内容前
+  8 KiB 含 NUL（与捕获 binary sniff 相同）→ typed `BinaryContent`；绝不产出
+  lossy 坐标。（`load_generation` 已校验 pack range，正常加载快照上 `ContentMissing`
+  不可达，仅防御异常/未来状态。）
+- **匹配与坐标契约**：返回每个 `content[i..i+needle.len()] == needle` 的 0-based
+  raw byte start/end（half-open），按 `byte_start` 升序，允许并保留重叠匹配
+  （`aa` 在 `aaa` 命中 0/1/2；`aba` 在 `ababa` 命中两个）。坐标使用既有 EOL/
+  UTF-16 契约：仅 `\n` 开新行、CRLF 的 `\r` 留在前一行、裸 `\r` 是普通字符不
+  换行；`line`/`character`/`end_line`/`end_character` 为 0-based half-open
+  UTF-16（emoji 2 units、CJK 1 unit、NFC/NFD 原样计数）；单行 needle 保证
+  `end_line == line`。不回传整行大文本，不做语义解释。
+- **有界单遍扫描与三态**：使用 KMP 字节匹配器在已验证的 UTF-8 文本上单遍扫描，
+  同时维护行号与 UTF-16 列，无全文件副本、无全量 line-start 表、无正则编译；
+  叠加预算 `MAX_FILE_LITERAL_SCAN_BYTES = 8 MiB`（与默认 capture
+  `max_file_size` 共享常量 `DEFAULT_MAX_FILE_SIZE`；binary sniff 与捕获共享
+  `BINARY_SNIFF_BYTES = 8192`）。观察到第 K+1 个匹配即停并返回
+  `Truncated`（entries 为前 K 个，证明更多存在但不返回总数）；扫描到 EOF 且
+  至多 K 个匹配返回 `Complete`（空 entries 是已证无匹配）；命中预算上限但未到
+  EOF/未证 K+1 返回 `BudgetExhausted`（空 entries 明确不是无匹配）。work 报告
+  `algorithm`、`scan_budget_bytes`、`bytes_read`（目标文件实际验证的 UTF-8 前缀
+  字节，预算截断多字节字符时回退到最后一个完整字符）、`bytes_scanned`（匹配器
+  实际走过字节；Truncated 时止于第 K+1 个匹配末尾）、`files_read`（恒 1）、
+  `files_scanned`（恒 1）、`matches_seen`（含 K+1 lookahead）、
+  `entries_returned`。只访问目标文件，因此与无关文件数量无关。
+- **真实 Git A/B + 独立 oracle**：`crates/xref-index/tests/file_literal.rs`
+  （4 tests）通过现有 pipeline 索引真实 Git A/B 两代，期望位置完全由独立
+  `git show <commit>:<path>` blob bytes 加测试内手写 byte/UTF-16 推导（不调用
+  实现坐标 helper）：>5000 行且首/中/尾匹配、同一行多次/重叠、LF/CRLF/裸 CR、
+  emoji/CJK/NFC/NFD 正反、空格/字面 `%+`/大小写/不 trim、4096-byte needle 边界、
+  同名不同路径（`dir_a/same.txt`/`dir_b/same.txt` 及 NFC/NFD 目录实际存储路径与
+  归一化别名）、无命中/空文件、K/K+1（default 20 / 1 / 200）、错误 path/needle/
+  limit、错 pin 优先、A/B 内容隔离、`CURRENT` 推进 B 后旧 A 仍读 A 且新 A/B 均
+  看不到未提交脏工作树与未跟踪文件、capture-skipped 二进制/非 UTF-8 文件
+  `FileNotFound`。
+- **8 MiB 边界/超限与损坏内容注入**：8 MiB 整文件被默认 capture，末尾 marker
+  命中且 `bytes_scanned=8388608`、`Complete`；8 MiB+1 默认 capture 跳过 →
+  `FileNotFound`；显式提高 `max_file_size` 捕获 8 MiB+1 后，固定 8 MiB 预算下
+  prefix 命中/末尾不命中分别为 `BudgetExhausted`（entries 1 / 0，后者空不为
+  无匹配），预算内 K+1 命中仍 `Truncated`。手工改写 generation pack 目标 range
+  的字节（保持长度）后重开 generation：首字节 `0xFF` → `UnsupportedEncoding`；
+  首字节 `0x00` → `BinaryContent`；恢复原字节后正常命中。
+- **1k/10k 无关文件 work 不增长（实测观察）**：真实 repo 目标文件
+  （96 bytes，3 命中）在 1 / 1,001 / 10,001 个文件三个真实 index 下查询
+  `anchor_needle`：三者 entries/outcome 与 `FileLiteralWork` 完全相等
+  （`files_read=1, files_scanned=1, bytes_read=96, bytes_scanned=96,
+  matches_seen=3, entries_returned=3, scan_budget_bytes=8388608`），bulk 文件
+  计数核实 1000/10000；同机 debug test 单次观察（非 SLO）：
+  `base_build_ms=2502 base_query_us=108; 1k_build_ms=9626 1k_query_us=87;
+  10k_build_ms=69968 10k_query_us=127`，4 项集成测试整体约 91 s。
+- **复现**：
+  ```powershell
+  cargo test --locked -p xref-index --lib file_literal::tests
+  cargo test --locked -p xref-index --test file_literal -- --nocapture
+  cargo test --locked -p xref-index --doc
+  ```
+  本地结果：模块单测 10 passed（含 8 MiB 病态自重叠 needle 的 KMP 线性、
+  4096-byte needle、预算切在 UTF-8 字符中间、binary sniff 8 KiB 边界）、
+  integration 4 passed、doc 8 passed（含新 compile_fail）。
+- **明确未覆盖**：无 cursor/分页/总数字段、无 HTTP/Web/UI/CLI/MCP；不新增索引/
+  schema/依赖；不改旧搜索/捕获/文件窗口契约；不把单机 debug 观察外推为 AOSP 或
+  生产 SLO。
+
 ## 100k 路径实测（合成，WSL2 release，单次）
 
 机器可读归档：`docs/data/tree-index-bench.json`；由

@@ -17,6 +17,11 @@ use xref_search::{
     trigram::{Header, TrigramIndex},
 };
 
+pub use crate::file_literal::{
+    FileLiteralMatch, FileLiteralOutcome, FileLiteralPage, FileLiteralQueryError, FileLiteralWork,
+    DEFAULT_FILE_LITERAL_LIMIT, FILE_LITERAL_BINARY_SNIFF_BYTES, MAX_FILE_LITERAL_LIMIT,
+    MAX_FILE_LITERAL_NEEDLE_BYTES, MAX_FILE_LITERAL_SCAN_BYTES,
+};
 use crate::store::{
     FileMeta, RelationshipDirection, RelationshipPage, RelationshipQueryError, Store,
     DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
@@ -1827,6 +1832,93 @@ impl Searcher {
             outcome,
             work,
         })
+    }
+
+    /// Bounded fixed-snapshot whole-file single-line literal search (#154).
+    ///
+    /// `snapshot_id` is a required explicit pin and must equal this loaded
+    /// searcher's snapshot; a mismatch returns typed
+    /// [`FileLiteralQueryError::SnapshotMismatch`] before validating other
+    /// inputs and never switches to CURRENT, `HEAD` or the worktree.
+    /// `path` is an exact literal normalized index-relative path (non-empty
+    /// `<= 4096` UTF-8 bytes, `/`-separated, no NUL/control/backslash/colon,
+    /// absolute, traversal or empty components; Unicode, spaces, literal `%`
+    /// and `+` and NFC/NFD stay ordinary characters and no trim/case folding/
+    /// normalization/percent decoding is performed). `needle` is a non-empty
+    /// case-sensitive single-line UTF-8 literal `<= 4096` bytes without NUL,
+    /// CR or LF; no glob/regex/search expression is interpreted. `limit`
+    /// defaults to [`DEFAULT_FILE_LITERAL_LIMIT`] and must be
+    /// `1..=MAX_FILE_LITERAL_LIMIT`; invalid inputs are typed errors and are
+    /// never clamped.
+    ///
+    /// Only the one requested file's already-loaded immutable content pack
+    /// range is read; unrelated files are never opened or scanned and the
+    /// worktree/`HEAD`/`CURRENT`/other snapshots are never consulted. A file
+    /// absent from this snapshot (including files skipped at capture time) is
+    /// typed [`FileLiteralQueryError::FileNotFound`]; a metadata row whose
+    /// content range is unavailable is typed
+    /// [`FileLiteralQueryError::ContentMissing`]. Content that is not valid
+    /// UTF-8 (or would exceed the byte budget with an invalid prefix) is
+    /// typed [`FileLiteralQueryError::UnsupportedEncoding`], and content with
+    /// a NUL byte in the first 8 KiB (the existing capture binary sniff) is
+    /// typed [`FileLiteralQueryError::BinaryContent`]; lossy text coordinates
+    /// are never produced.
+    ///
+    /// Matches are every 0-based raw byte start whose bytes equal `needle`
+    /// exactly, reported ascending with overlapping same-line matches kept.
+    /// Coordinates are 0-based half-open UTF-16 line/character using the
+    /// existing EOL contract (only `\n` starts a line; CRLF `\r` stays on the
+    /// previous line; a bare `\r` is an ordinary character) plus raw
+    /// `byte_start`/`byte_end`; no line text is returned. The single pass is
+    /// bounded by [`MAX_FILE_LITERAL_SCAN_BYTES`] (8 MiB, matching the default
+    /// capture `max_file_size`) and observes at most K+1 matches:
+    /// [`Complete`](FileLiteralOutcome::Complete) proves EOF with at most K
+    /// matches, [`Truncated`](FileLiteralOutcome::Truncated) proves more
+    /// matches via the K+1th lookahead without a total, and
+    /// [`BudgetExhausted`](FileLiteralOutcome::BudgetExhausted) says the scan
+    /// stopped at the byte budget before EOF/K+1 (empty entries there are not
+    /// a proven no-match). No cursor, pagination, HTTP or UI is provided.
+    pub fn file_literal_find(
+        &self,
+        snapshot_id: &str,
+        path: &str,
+        needle: &str,
+        limit: Option<usize>,
+    ) -> std::result::Result<FileLiteralPage, FileLiteralQueryError> {
+        use crate::file_literal::{
+            find_file_literal, validate_file_literal_limit, validate_file_literal_needle,
+            validate_file_literal_path,
+        };
+        if snapshot_id != self.snapshot_id() {
+            return Err(FileLiteralQueryError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id().to_string(),
+            });
+        }
+        let limit = limit.unwrap_or(DEFAULT_FILE_LITERAL_LIMIT);
+        validate_file_literal_limit(limit)?;
+        validate_file_literal_path(path)?;
+        validate_file_literal_needle(needle)?;
+        let meta = self
+            .store
+            .file_by_path(path)
+            .map_err(|error| FileLiteralQueryError::Storage {
+                message: error.to_string(),
+            })?
+            .ok_or_else(|| FileLiteralQueryError::FileNotFound {
+                path: path.to_string(),
+            })?;
+        if meta.path != path {
+            return Err(FileLiteralQueryError::FileNotFound {
+                path: path.to_string(),
+            });
+        }
+        let Some(content) = self.content_bytes(&meta) else {
+            return Err(FileLiteralQueryError::ContentMissing {
+                path: path.to_string(),
+            });
+        };
+        find_file_literal(content, snapshot_id, path, needle, limit)
     }
 
     /// Bounded fixed-snapshot single-identity location lookup (#104).

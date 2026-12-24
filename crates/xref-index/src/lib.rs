@@ -2,6 +2,7 @@
 
 pub mod docids;
 pub mod facts;
+pub mod file_literal;
 pub mod history;
 pub mod pipeline;
 pub mod repo;
@@ -19,7 +20,14 @@ pub mod symbol_substring_offline_router;
 pub mod symbol_trigram_offline;
 pub mod tree_index;
 
-pub use pipeline::{build_index, IndexOptions, IndexReport};
+pub use file_literal::{
+    FileLiteralMatch, FileLiteralOutcome, FileLiteralPage, FileLiteralQueryError, FileLiteralWork,
+    DEFAULT_FILE_LITERAL_LIMIT, FILE_LITERAL_BINARY_SNIFF_BYTES, MAX_FILE_LITERAL_LIMIT,
+    MAX_FILE_LITERAL_NEEDLE_BYTES, MAX_FILE_LITERAL_SCAN_BYTES,
+};
+pub use pipeline::{
+    build_index, IndexOptions, IndexReport, BINARY_SNIFF_BYTES, DEFAULT_MAX_FILE_SIZE,
+};
 pub use search::{
     byte_to_utf16_position, utf16_to_byte_col, AstCandidatePlan, AstPlanBudgetKind,
     AstPlanDegradedReason, AstPlannerBudget, QueryError, SearchDeadlineExceeded, SearchHit,
