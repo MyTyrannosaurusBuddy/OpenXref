@@ -490,16 +490,21 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
         .as_str()
         .unwrap()
         .contains("openxref_search"));
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("openxref_workspace"));
     client.notify("notifications/initialized", json!({}));
     assert_eq!(client.request("ping", json!({}))["result"], json!({}));
 
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6, "only the six read-only tools are exposed");
+    assert_eq!(tools.len(), 7, "only the seven read-only tools are exposed");
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
+    assert!(names.contains(&"openxref_workspace"));
     assert!(names.contains(&"openxref_file"));
     assert!(names.contains(&"openxref_xref"));
     assert!(names.contains(&"openxref_refs"));
@@ -514,11 +519,15 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
         assert_eq!(tool["annotations"]["destructiveHint"], false);
         assert_eq!(tool["annotations"]["openWorldHint"], false);
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-        assert!(tool["inputSchema"]["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|value| value == "snapshot_id"));
+        if tool["name"] == "openxref_workspace" {
+            assert_eq!(tool["inputSchema"]["required"], json!(["mode"]));
+        } else {
+            assert!(tool["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "snapshot_id"));
+        }
     }
 
     // File window: requested range is preserved and truncated/complete is
@@ -868,7 +877,7 @@ fn mcp_stdio_refs_pages_errors_cursor_ownership_and_generation_parity() {
     client.notify("notifications/initialized", json!({}));
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let refs_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_refs")
@@ -1434,6 +1443,7 @@ fn init_relationship_client(binary: &str, port: u16, client_name: &str) -> McpCl
     assert!(instructions.contains("openxref_relationships"));
     assert!(instructions.contains("openxref_context"));
     assert!(instructions.contains("openxref_search"));
+    assert!(instructions.contains("openxref_workspace"));
     client.notify("notifications/initialized", json!({}));
     client
 }
@@ -1573,7 +1583,7 @@ fn mcp_stdio_relationships_one_hop_parity_flags_origins_limits_and_errors() {
     let mut client = init_relationship_client(binary, port_a, "mcp-relationships-a");
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_relationships")
@@ -2270,7 +2280,7 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
     let mut client_a = init_relationship_client(binary, port_a, "mcp-context-a");
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let context_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_context")
@@ -3039,7 +3049,7 @@ fn mcp_stdio_search_parity_ab_git_dirty_paging_encoding_filters_and_truncation()
     let mut client_a = init_relationship_client(binary, port_a, "mcp-search-a");
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let search_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_search")
@@ -3566,4 +3576,910 @@ fn mcp_stdio_search_single_get_encoding_schema_local_validation_and_typed_errors
     assert!(!stdout.is_empty());
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     drop(mock);
+}
+
+fn mock_workspace_response(snapshot: &str) -> Value {
+    json!({
+        "snapshot_id": snapshot,
+        "generation": snapshot,
+        "repositories": [
+            {
+                "name": "shared/project",
+                "mount": "mount-a",
+                "files": 2,
+                "revision": "1111111111111111111111111111111111111111",
+                "revision_status": "clean",
+                "observed_head": "1111111111111111111111111111111111111111",
+                "dirty": false,
+                "reason": null,
+                "revision_override": {
+                    "source": "local_manifest",
+                    "form": "extend_project",
+                    "declared_revision": "declared/a"
+                },
+                "source_revision": {
+                    "schema_version": 1,
+                    "kind": "git",
+                    "status": "clean",
+                    "commit": "1111111111111111111111111111111111111111",
+                    "observed_head": "1111111111111111111111111111111111111111",
+                    "dirty": false,
+                    "reason": null,
+                    "capture": {"files": 2}
+                }
+            },
+            {
+                "name": "shared/project",
+                "mount": "mount-b",
+                "files": 1,
+                "revision": "2222222222222222222222222222222222222222",
+                "revision_status": "clean",
+                "observed_head": "2222222222222222222222222222222222222222",
+                "dirty": false,
+                "reason": null,
+                "revision_override": null,
+                "source_revision": {
+                    "schema_version": 1,
+                    "kind": "git",
+                    "status": "clean",
+                    "commit": "2222222222222222222222222222222222222222",
+                    "observed_head": "2222222222222222222222222222222222222222",
+                    "dirty": false,
+                    "reason": null,
+                    "capture": {"files": 1}
+                }
+            }
+        ],
+        "selection": {
+            "schema_version": 1,
+            "kind": "openxref-manifest-mount-subset",
+            "mode": "explicit_mounts",
+            "selected_mounts": ["mount-a", "mount-b"],
+            "captured_files": 3
+        },
+        "source_revision": {
+            "schema_version": 1,
+            "kind": "git",
+            "status": "dirty",
+            "commit": null,
+            "observed_head": "3333333333333333333333333333333333333333",
+            "dirty": true,
+            "reason": "worktree has uncommitted changes"
+        },
+        "runtime_build": {
+            "version": "0.1.0",
+            "commit": "runtime-build-sha",
+            "dirty": false,
+            "index_format": 22
+        }
+    })
+}
+
+fn assert_decoded_text_matches_structured(result: &Value) {
+    let structured = &result["result"]["structuredContent"];
+    let text = result["result"]["content"][0]["text"].as_str().unwrap();
+    let decoded: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(&decoded, structured);
+}
+
+fn direct_workspace_path(args: &Value) -> String {
+    match args.get("mode").and_then(Value::as_str) {
+        Some("pinned") => format!(
+            "/api/v1/workspace?snapshot_id={}",
+            encode_search_component(args["snapshot_id"].as_str().unwrap_or_default())
+        ),
+        _ => "/api/v1/workspace".to_string(),
+    }
+}
+
+fn check_workspace_parity(client: &mut McpClient, port: u16, args: Value) -> Value {
+    let result = client.call_tool("openxref_workspace", args.clone());
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    assert_decoded_text_matches_structured(&result);
+    let structured = &result["result"]["structuredContent"];
+    let (status, direct) = http_get(port, &direct_workspace_path(&args)).unwrap();
+    assert_eq!(status, 200, "{direct}");
+    assert_eq!(structured["response"], direct);
+    assert_eq!(direct["snapshot_id"], structured["snapshot_id"]);
+    if args["mode"] == "discover" {
+        assert_eq!(structured["mode"], "discover");
+        assert_eq!(
+            structured["requested"],
+            json!({"mode": "discover", "snapshot_id": null})
+        );
+    } else {
+        assert_eq!(structured["mode"], "pinned");
+        assert_eq!(structured["requested"]["mode"], "pinned");
+        assert_eq!(structured["requested"]["snapshot_id"], args["snapshot_id"]);
+        assert_eq!(structured["snapshot_id"], args["snapshot_id"]);
+    }
+    assert_eq!(structured["provenance"]["endpoint"], "/api/v1/workspace");
+    assert_eq!(
+        structured["provenance"]["snapshot_id"],
+        structured["snapshot_id"]
+    );
+    structured.clone()
+}
+
+#[test]
+fn mcp_stdio_workspace_discover_pinned_schema_local_validation_encoding_and_typed_errors() {
+    let special_pin = "A+B %2BB & 中文 😀";
+    let special_target = format!(
+        "/api/v1/workspace?snapshot_id={}",
+        encode_search_component(special_pin)
+    );
+    let mock = MockBackend::start(move |request| {
+        let target = request.target.as_str();
+        if request.method != "GET" {
+            return mock_json_response(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "method not allowed", "code": "method_not_allowed", "retryable": false}),
+            );
+        }
+        if target == "/api/v1/workspace" {
+            return mock_json_response(200, "OK", &mock_workspace_response("loaded-pin"));
+        }
+        if target == special_target.as_str() {
+            return mock_json_response(200, "OK", &mock_workspace_response(special_pin));
+        }
+        if target == "/api/v1/workspace?snapshot_id=wrong-pin" {
+            return mock_json_response(
+                409,
+                "Conflict",
+                &json!({
+                    "error": "snapshot mismatch",
+                    "code": "snapshot_mismatch",
+                    "retryable": false
+                }),
+            );
+        }
+        if target == "/api/v1/workspace?snapshot_id=reply-wrong" {
+            return mock_json_response(200, "OK", &mock_workspace_response("loaded-pin"));
+        }
+        if target == "/api/v1/workspace?snapshot_id=busy-pin" {
+            return mock_json_response(
+                503,
+                "Service Unavailable",
+                &json!({
+                    "error": "query queue exceeded",
+                    "code": "busy",
+                    "retryable": true
+                }),
+            );
+        }
+        if target == "/api/v1/workspace?snapshot_id=huge-pin" {
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                32 * 1024 * 1024 + 1
+            )
+            .into_bytes();
+        }
+        mock_json_response(
+            500,
+            "Internal Server Error",
+            &json!({"error": "unexpected target", "code": "internal", "retryable": false}),
+        )
+    });
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let mut client = McpClient::start(binary, &mock.url());
+    let init = client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-workspace-mock", "version": "1.0"}
+        }),
+    );
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    for needle in [
+        "openxref_workspace",
+        "mode=discover",
+        "CURRENT",
+        "implicit pin",
+        "snapshot_mismatch",
+        "re-pin",
+        "openxref_search",
+        "openxref_context",
+    ] {
+        assert!(
+            instructions.contains(needle),
+            "missing {needle}: {instructions}"
+        );
+    }
+    client.notify("notifications/initialized", json!({}));
+
+    let listed = client.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7, "only the seven read-only tools are exposed");
+    let workspace_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_workspace")
+        .expect("openxref_workspace tool definition");
+    assert_eq!(workspace_tool["inputSchema"]["required"], json!(["mode"]));
+    assert_eq!(workspace_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        workspace_tool["inputSchema"]["properties"]["mode"]["enum"],
+        json!(["discover", "pinned"])
+    );
+    assert_eq!(
+        workspace_tool["inputSchema"]["properties"]["snapshot_id"]["type"],
+        "string"
+    );
+    assert_eq!(
+        workspace_tool["inputSchema"]["properties"]["snapshot_id"]["minLength"],
+        1
+    );
+    let description = workspace_tool["description"].as_str().unwrap();
+    for needle in [
+        "GET /api/v1/workspace",
+        "mode=discover",
+        "mode=pinned",
+        "CURRENT",
+        "no retry or automatic re-pin",
+        "implicit pin",
+    ] {
+        assert!(description.contains(needle), "{needle}: {description}");
+    }
+    assert_eq!(workspace_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(workspace_tool["annotations"]["destructiveHint"], false);
+    assert_eq!(workspace_tool["annotations"]["idempotentHint"], true);
+    assert_eq!(workspace_tool["annotations"]["openWorldHint"], false);
+
+    // Discover: exactly one GET /api/v1/workspace with no query string and
+    // full workspace response parity.
+    let discover_result = client.call_tool("openxref_workspace", json!({"mode": "discover"}));
+    assert_eq!(
+        discover_result["result"]["isError"], false,
+        "{discover_result}"
+    );
+    assert_decoded_text_matches_structured(&discover_result);
+    let discover = &discover_result["result"]["structuredContent"];
+    assert_eq!(discover["mode"], "discover");
+    assert_eq!(discover["snapshot_id"], "loaded-pin");
+    assert_eq!(
+        discover["requested"],
+        json!({"mode": "discover", "snapshot_id": null})
+    );
+    assert_eq!(
+        discover["provenance"],
+        json!({"endpoint": "/api/v1/workspace", "snapshot_id": "loaded-pin"})
+    );
+    assert_eq!(discover["response"], mock_workspace_response("loaded-pin"));
+    assert_eq!(
+        discover["response"]["repositories"][0]["revision_override"]["form"],
+        "extend_project"
+    );
+    assert_eq!(discover["response"]["source_revision"]["status"], "dirty");
+    assert_eq!(discover["response"]["runtime_build"]["index_format"], 22);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/api/v1/workspace");
+    assert!(!requests[0].target.contains("snapshot_id"));
+
+    // Discover result is never cached as an implicit pin: other tools without
+    // snapshot_id remain local typed 400 and send no backend request.
+    for (tool, args) in [
+        ("openxref_file", json!({"path": "a.c"})),
+        ("openxref_search", json!({"q": "needle"})),
+    ] {
+        let missing = client.call_tool(tool, args);
+        assert_eq!(missing["result"]["isError"], true, "{missing}");
+        let error = &missing["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{missing}");
+        assert_eq!(error["retryable"], false, "{missing}");
+        assert!(error.get("response").is_none(), "{missing}");
+        assert_eq!(missing["result"]["_meta"]["http_status"], 400, "{missing}");
+    }
+    assert_eq!(
+        mock.requests().len(),
+        1,
+        "local errors must not send requests"
+    );
+
+    // Pinned: exact once-encoded snapshot_id, full response/provenance parity.
+    let pinned_result = client.call_tool(
+        "openxref_workspace",
+        json!({"mode": "pinned", "snapshot_id": special_pin}),
+    );
+    assert_eq!(pinned_result["result"]["isError"], false, "{pinned_result}");
+    assert_decoded_text_matches_structured(&pinned_result);
+    let pinned = &pinned_result["result"]["structuredContent"];
+    assert_eq!(pinned["mode"], "pinned");
+    assert_eq!(pinned["snapshot_id"], special_pin);
+    assert_eq!(
+        pinned["requested"],
+        json!({"mode": "pinned", "snapshot_id": special_pin})
+    );
+    assert_eq!(
+        pinned["provenance"],
+        json!({"endpoint": "/api/v1/workspace", "snapshot_id": special_pin})
+    );
+    assert_eq!(pinned["response"], mock_workspace_response(special_pin));
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].target,
+        format!(
+            "/api/v1/workspace?snapshot_id={}",
+            encode_search_component(special_pin)
+        )
+    );
+    assert!(requests[1]
+        .target
+        .contains("snapshot_id=A%2BB%20%252BB%20%26%20%E4%B8%AD%E6%96%87%20%F0%9F%98%80"));
+    assert!(!requests[1].target.contains("snapshot_id=A+B"));
+
+    // Backend 409 wrong pin: typed error parity, re-pin hint, no retry.
+    let wrong_pin = client.call_tool(
+        "openxref_workspace",
+        json!({"mode": "pinned", "snapshot_id": "wrong-pin"}),
+    );
+    assert_eq!(wrong_pin["result"]["isError"], true, "{wrong_pin}");
+    assert_eq!(
+        wrong_pin["result"]["structuredContent"],
+        json!({
+            "error": "snapshot mismatch",
+            "code": "snapshot_mismatch",
+            "retryable": false
+        })
+    );
+    assert!(wrong_pin["result"]["structuredContent"]
+        .get("response")
+        .is_none());
+    assert_eq!(wrong_pin["result"]["_meta"]["http_status"], 409);
+    assert!(wrong_pin["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+    assert_eq!(mock.requests().len(), 3, "wrong pin must not retry");
+
+    // 200 response with a different snapshot_id is rejected locally as typed
+    // 409 snapshot_mismatch with the same re-pin hint, no retry.
+    let reply_wrong = client.call_tool(
+        "openxref_workspace",
+        json!({"mode": "pinned", "snapshot_id": "reply-wrong"}),
+    );
+    assert_eq!(reply_wrong["result"]["isError"], true, "{reply_wrong}");
+    let mismatch = &reply_wrong["result"]["structuredContent"];
+    assert_eq!(mismatch["code"], "snapshot_mismatch");
+    assert_eq!(mismatch["retryable"], false);
+    assert!(mismatch.get("response").is_none());
+    assert_eq!(reply_wrong["result"]["_meta"]["http_status"], 409);
+    assert!(reply_wrong["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+    assert_eq!(mock.requests().len(), 4, "200 wrong pin must not retry");
+
+    // Typed backend error (busy) is passed through unchanged with one request.
+    let busy = client.call_tool(
+        "openxref_workspace",
+        json!({"mode": "pinned", "snapshot_id": "busy-pin"}),
+    );
+    assert_eq!(busy["result"]["isError"], true, "{busy}");
+    assert_eq!(
+        busy["result"]["structuredContent"],
+        json!({"error": "query queue exceeded", "code": "busy", "retryable": true})
+    );
+    assert_eq!(busy["result"]["_meta"]["http_status"], 503);
+    assert_eq!(mock.requests().len(), 5);
+
+    // Existing GET 32 MiB transport cap remains bounded/deterministic.
+    let huge = client.call_tool(
+        "openxref_workspace",
+        json!({"mode": "pinned", "snapshot_id": "huge-pin"}),
+    );
+    assert_eq!(huge["result"]["isError"], true, "{huge}");
+    let huge_error = &huge["result"]["structuredContent"];
+    assert_eq!(huge_error["code"], "response_too_large");
+    assert_eq!(huge_error["retryable"], false);
+    assert!(huge_error["error"].as_str().unwrap().contains("33554432"));
+    assert_eq!(huge["result"]["_meta"]["http_status"], 413);
+    assert_eq!(mock.requests().len(), 6);
+
+    // Local schema/mode/conflict validation never sends a backend request.
+    for invalid in [
+        json!({}),
+        json!({"mode": "bogus"}),
+        json!({"mode": ""}),
+        json!({"mode": " discover "}),
+        json!({"mode": 7}),
+        json!({"mode": "discover", "snapshot_id": "loaded-pin"}),
+        json!({"mode": "discover", "snapshot_id": ""}),
+        json!({"mode": "discover", "snapshot_id": null}),
+        json!({"mode": "discover", "snapshot_id": 1}),
+        json!({"mode": "discover", "extra": true}),
+        json!({"mode": "pinned"}),
+        json!({"mode": "pinned", "snapshot_id": null}),
+        json!({"mode": "pinned", "snapshot_id": ""}),
+        json!({"mode": "pinned", "snapshot_id": "   "}),
+        json!({"mode": "pinned", "snapshot_id": 1}),
+        json!({"mode": "pinned", "snapshot_id": "loaded-pin", "extra": true}),
+    ] {
+        let result = client.call_tool("openxref_workspace", invalid.clone());
+        assert_eq!(result["result"]["isError"], true, "{invalid}: {result}");
+        let error = &result["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{invalid}: {result}");
+        assert_eq!(error["retryable"], false, "{invalid}: {result}");
+        assert!(error.get("response").is_none(), "{invalid}: {result}");
+        assert_eq!(
+            result["result"]["_meta"]["http_status"], 400,
+            "{invalid}: {result}"
+        );
+    }
+    assert_eq!(
+        mock.requests().len(),
+        6,
+        "invalid arguments must not reach the backend"
+    );
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+}
+
+#[test]
+fn mcp_stdio_workspace_real_ab_dirty_mount_subset_and_legacy_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_xref");
+
+    // ---- Single-repo generation A/B, old loaded server vs published B,
+    // dirty worktree isolation and clean/dirty captured identity.
+    let corpus = tmp.path().join("corpus");
+    let index = tmp.path().join("index");
+    init_relationship_git(&corpus);
+    write_file(
+        &corpus,
+        "a.c",
+        "int workspace_a(void) { return 1; } // NEEDLE_A\n",
+    );
+    write_file(&corpus, "b.h", "int workspace_b(void);\n");
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation A"]);
+    let commit_a = git(&corpus, &["rev-parse", "HEAD"]);
+    let report_a = build_index(&IndexOptions::new(&corpus, &index)).unwrap();
+    let snap_a = report_a.generation;
+    let port_a = free_port();
+    let mut server_a = start_server(binary, &corpus, &index, port_a);
+    assert_eq!(stats_snapshot(port_a), snap_a);
+    let mut client_a = init_relationship_client(binary, port_a, "mcp-workspace-a");
+
+    let discover_a = check_workspace_parity(&mut client_a, port_a, json!({"mode": "discover"}));
+    assert_eq!(discover_a["snapshot_id"], snap_a);
+    assert_eq!(discover_a["response"]["generation"], snap_a);
+    assert_eq!(discover_a["response"]["selection"], Value::Null);
+    assert_eq!(discover_a["response"]["source_revision"]["kind"], "git");
+    assert_eq!(discover_a["response"]["source_revision"]["status"], "clean");
+    assert_eq!(
+        discover_a["response"]["source_revision"]["commit"],
+        commit_a
+    );
+    assert_eq!(
+        discover_a["response"]["source_revision"]["observed_head"],
+        commit_a
+    );
+    assert_eq!(discover_a["response"]["source_revision"]["dirty"], false);
+    assert_eq!(
+        discover_a["response"]["runtime_build"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    let pinned_a = check_workspace_parity(
+        &mut client_a,
+        port_a,
+        json!({"mode": "pinned", "snapshot_id": snap_a}),
+    );
+    assert_eq!(pinned_a["response"], discover_a["response"]);
+
+    // Wrong pin: real HTTP typed 409 + re-pin hint, no response payload.
+    let wrong_args = json!({"mode": "pinned", "snapshot_id": "wrong-pin-135"});
+    let wrong = client_a.call_tool("openxref_workspace", wrong_args.clone());
+    assert_eq!(wrong["result"]["isError"], true, "{wrong}");
+    let (wrong_status, direct_wrong) =
+        http_get(port_a, &direct_workspace_path(&wrong_args)).unwrap();
+    assert_eq!(wrong_status, 409);
+    assert_eq!(wrong["result"]["structuredContent"], direct_wrong);
+    assert_eq!(
+        wrong["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    assert!(wrong["result"]["structuredContent"]
+        .get("response")
+        .is_none());
+    assert_eq!(wrong["result"]["_meta"]["http_status"], 409);
+    assert!(wrong["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+
+    // Publish generation B into the same index directory while server A keeps
+    // its already-loaded generation A.
+    write_file(
+        &corpus,
+        "a.c",
+        "int workspace_a(void) { return 2; } // NEEDLE_B\n",
+    );
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation B"]);
+    let commit_b = git(&corpus, &["rev-parse", "HEAD"]);
+    let report_b = build_index(&IndexOptions::new(&corpus, &index)).unwrap();
+    let snap_b = report_b.generation;
+    assert_ne!(snap_a, snap_b);
+
+    let old_a_discover = check_workspace_parity(&mut client_a, port_a, json!({"mode": "discover"}));
+    assert_eq!(old_a_discover["snapshot_id"], snap_a);
+    assert_eq!(
+        old_a_discover["response"]["source_revision"]["commit"],
+        commit_a
+    );
+
+    let port_b = free_port();
+    let mut server_b = start_server(binary, &corpus, &index, port_b);
+    assert_eq!(stats_snapshot(port_b), snap_b);
+    let mut client_b = init_relationship_client(binary, port_b, "mcp-workspace-b");
+    let discover_b = check_workspace_parity(&mut client_b, port_b, json!({"mode": "discover"}));
+    assert_eq!(discover_b["snapshot_id"], snap_b);
+    assert_eq!(
+        discover_b["response"]["source_revision"]["commit"],
+        commit_b
+    );
+    let pinned_b = check_workspace_parity(
+        &mut client_b,
+        port_b,
+        json!({"mode": "pinned", "snapshot_id": snap_b}),
+    );
+    assert_eq!(pinned_b["response"], discover_b["response"]);
+
+    // Cross pinned requests reject old A on B and expose the typed error.
+    let cross_args = json!({"mode": "pinned", "snapshot_id": snap_a});
+    let cross = client_b.call_tool("openxref_workspace", cross_args.clone());
+    assert_eq!(cross["result"]["isError"], true, "{cross}");
+    let (cross_status, direct_cross) =
+        http_get(port_b, &direct_workspace_path(&cross_args)).unwrap();
+    assert_eq!(cross_status, 409);
+    assert_eq!(cross["result"]["structuredContent"], direct_cross);
+    assert_eq!(
+        cross["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    assert!(cross["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+
+    // Dirty live worktree after both captures: fixed snapshots A/B do not
+    // change identity or leak dirty bytes.
+    write_file(
+        &corpus,
+        "a.c",
+        "int workspace_a(void) { return 999; } // DIRTY_LIVE_MARKER\n",
+    );
+    let discover_a_after =
+        check_workspace_parity(&mut client_a, port_a, json!({"mode": "discover"}));
+    assert_eq!(discover_a_after["response"], discover_a["response"]);
+    let discover_b_after =
+        check_workspace_parity(&mut client_b, port_b, json!({"mode": "discover"}));
+    assert_eq!(discover_b_after["response"], discover_b["response"]);
+    assert_eq!(
+        discover_b_after["response"]["source_revision"]["status"],
+        "clean"
+    );
+
+    // Subsequent real search/file reads use ONLY the explicitly discovered
+    // pin, never an implicit cached pin; missing pin stays local typed 400.
+    let search_b = client_b.call_tool(
+        "openxref_search",
+        json!({"snapshot_id": snap_b, "q": "NEEDLE_B"}),
+    );
+    assert_eq!(search_b["result"]["isError"], false, "{search_b}");
+    let (s_status, direct_search) = http_get(
+        port_b,
+        &format!("/api/v1/search?snapshot_id={snap_b}&q=NEEDLE_B"),
+    )
+    .unwrap();
+    assert_eq!(s_status, 200);
+    assert_eq!(
+        search_b["result"]["structuredContent"]["response"],
+        direct_search
+    );
+    assert_eq!(
+        search_b["result"]["structuredContent"]["response"]["hits"][0]["path"],
+        "a.c"
+    );
+    assert!(
+        search_b["result"]["structuredContent"]["response"]["hits"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("NEEDLE_B")
+    );
+    let file_b = client_b.call_tool(
+        "openxref_file",
+        json!({"snapshot_id": snap_b, "path": "a.c"}),
+    );
+    assert_eq!(file_b["result"]["isError"], false, "{file_b}");
+    let (f_status, direct_file) = http_get(
+        port_b,
+        &format!("/api/v1/file?path=a.c&snapshot_id={snap_b}"),
+    )
+    .unwrap();
+    assert_eq!(f_status, 200);
+    assert_eq!(
+        file_b["result"]["structuredContent"]["response"],
+        direct_file
+    );
+    assert!(file_b["result"]["structuredContent"]["response"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|line| line.as_str().unwrap().contains("NEEDLE_B")));
+    assert!(!file_b["result"]["structuredContent"]["response"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|line| line.as_str().unwrap().contains("DIRTY_LIVE_MARKER")));
+    for (tool, args) in [
+        ("openxref_search", json!({"q": "NEEDLE_B"})),
+        ("openxref_file", json!({"path": "a.c"})),
+    ] {
+        let missing = client_b.call_tool(tool, args);
+        assert_eq!(missing["result"]["isError"], true, "{missing}");
+        assert_eq!(
+            missing["result"]["structuredContent"]["code"],
+            "bad_request"
+        );
+        assert_eq!(missing["result"]["_meta"]["http_status"], 400);
+    }
+    let old_tool_on_b = client_b.call_tool(
+        "openxref_search",
+        json!({"snapshot_id": snap_a, "q": "NEEDLE_A"}),
+    );
+    assert_eq!(old_tool_on_b["result"]["isError"], true, "{old_tool_on_b}");
+    assert_eq!(
+        old_tool_on_b["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    assert_eq!(old_tool_on_b["result"]["_meta"]["http_status"], 409);
+
+    // A snapshot captured while the worktree is dirty records dirty/unknown
+    // commit explicitly and stays fixed if the worktree changes again.
+    let index_dirty = tmp.path().join("index-dirty");
+    let report_dirty = build_index(&IndexOptions::new(&corpus, &index_dirty)).unwrap();
+    let snap_dirty = report_dirty.generation;
+    let port_dirty = free_port();
+    let mut server_dirty = start_server(binary, &corpus, &index_dirty, port_dirty);
+    assert_eq!(stats_snapshot(port_dirty), snap_dirty);
+    let mut client_dirty = init_relationship_client(binary, port_dirty, "mcp-workspace-dirty");
+    let dirty_discover =
+        check_workspace_parity(&mut client_dirty, port_dirty, json!({"mode": "discover"}));
+    assert_eq!(dirty_discover["snapshot_id"], snap_dirty);
+    let dirty_sr = &dirty_discover["response"]["source_revision"];
+    assert_eq!(dirty_sr["status"], "dirty");
+    assert_eq!(dirty_sr["dirty"], true);
+    assert!(dirty_sr["commit"].is_null());
+    assert_eq!(dirty_sr["observed_head"], commit_b);
+    write_file(
+        &corpus,
+        "a.c",
+        "int workspace_a(void) { return 1000; } // DIRTY_LIVE_MARKER_2\n",
+    );
+    let dirty_discover_again =
+        check_workspace_parity(&mut client_dirty, port_dirty, json!({"mode": "discover"}));
+    assert_eq!(dirty_discover_again["response"], dirty_discover["response"]);
+    let _ = client_a.finish();
+    let _ = client_b.finish();
+    let _ = client_dirty.finish();
+    server_a.stop();
+    server_b.stop();
+    server_dirty.stop();
+
+    // ---- Manifest subset with two same-name mounts, unselected exclusion
+    // and legacy manifest unknown/null without fabrication.
+    let ws_root = tmp.path().join("workspace");
+    write_file(
+        &ws_root,
+        ".repo/manifest.xml",
+        r#"<manifest><include name="default.xml"/></manifest>"#,
+    );
+    write_file(
+        &ws_root,
+        ".repo/manifests/default.xml",
+        r#"<manifest>
+             <project name="shared/project" path="mount-a" revision="declared/a"/>
+             <project name="shared/project" path="mount-b" revision="declared/b"/>
+             <project name="other/project" path="mount-c" revision="declared/c"/>
+           </manifest>"#,
+    );
+    init_relationship_git(&ws_root.join("mount-a"));
+    write_file(
+        &ws_root.join("mount-a"),
+        "src/same.c",
+        "int sentinel_alpha(void) { return 101; }\n",
+    );
+    git(&ws_root.join("mount-a"), &["add", "-A"]);
+    git(&ws_root.join("mount-a"), &["commit", "-q", "-m", "mount a"]);
+    let commit_mount_a = git(&ws_root.join("mount-a"), &["rev-parse", "HEAD"]);
+    init_relationship_git(&ws_root.join("mount-b"));
+    write_file(
+        &ws_root.join("mount-b"),
+        "src/same.c",
+        "int sentinel_beta(void) { return 202; }\n",
+    );
+    git(&ws_root.join("mount-b"), &["add", "-A"]);
+    git(&ws_root.join("mount-b"), &["commit", "-q", "-m", "mount b"]);
+    let commit_mount_b = git(&ws_root.join("mount-b"), &["rev-parse", "HEAD"]);
+    init_relationship_git(&ws_root.join("mount-c"));
+    write_file(
+        &ws_root.join("mount-c"),
+        "src/same.c",
+        "int sentinel_gamma(void) { return 303; }\n",
+    );
+    git(&ws_root.join("mount-c"), &["add", "-A"]);
+    git(&ws_root.join("mount-c"), &["commit", "-q", "-m", "mount c"]);
+    let index_sub = tmp.path().join("index-subset");
+    let mut opts = IndexOptions::new(&ws_root, &index_sub);
+    opts.selected_mounts = Some(vec!["mount-a".to_string(), "mount-b".to_string()]);
+    let report_sub = build_index(&opts).unwrap();
+    let snap_sub = report_sub.generation;
+    assert_eq!(
+        report_sub.selection.as_ref().unwrap()["selected_mounts"],
+        json!(["mount-a", "mount-b"])
+    );
+    let port_sub = free_port();
+    let mut server_sub = start_server(binary, &ws_root, &index_sub, port_sub);
+    let mut client_sub = init_relationship_client(binary, port_sub, "mcp-workspace-subset");
+    let discover_sub =
+        check_workspace_parity(&mut client_sub, port_sub, json!({"mode": "discover"}));
+    assert_eq!(discover_sub["snapshot_id"], snap_sub);
+    assert_eq!(
+        discover_sub["response"]["selection"],
+        report_sub.selection.as_ref().unwrap().clone()
+    );
+    assert_eq!(
+        discover_sub["response"]["selection"]["kind"],
+        "openxref-manifest-mount-subset"
+    );
+    assert_eq!(
+        discover_sub["response"]["selection"]["mode"],
+        "explicit_mounts"
+    );
+    assert_eq!(
+        discover_sub["response"]["selection"]["selected_mounts"],
+        json!(["mount-a", "mount-b"])
+    );
+    assert_eq!(discover_sub["response"]["selection"]["captured_files"], 2);
+    let repos = discover_sub["response"]["repositories"].as_array().unwrap();
+    assert_eq!(repos.len(), 2);
+    assert!(repos.iter().all(|repo| repo["name"] == "shared/project"));
+    let repo_a = repos
+        .iter()
+        .find(|repo| repo["mount"] == "mount-a")
+        .unwrap();
+    let repo_b = repos
+        .iter()
+        .find(|repo| repo["mount"] == "mount-b")
+        .unwrap();
+    assert_eq!(repo_a["revision"], commit_mount_a);
+    assert_eq!(repo_b["revision"], commit_mount_b);
+    assert_ne!(repo_a["revision"], repo_b["revision"]);
+    assert_eq!(repo_a["observed_head"], commit_mount_a);
+    assert_eq!(repo_b["observed_head"], commit_mount_b);
+    assert_eq!(repo_a["revision_status"], "clean");
+    assert_eq!(repo_b["revision_status"], "clean");
+    assert_eq!(repo_a["dirty"], false);
+    assert_eq!(repo_b["dirty"], false);
+    assert!(repo_a["revision_override"].is_null());
+    assert!(repo_b["revision_override"].is_null());
+    assert_eq!(repo_a["source_revision"]["commit"], commit_mount_a);
+    assert_eq!(repo_b["source_revision"]["commit"], commit_mount_b);
+    assert!(repos.iter().all(|repo| repo["mount"] != "mount-c"));
+    let pinned_sub = check_workspace_parity(
+        &mut client_sub,
+        port_sub,
+        json!({"mode": "pinned", "snapshot_id": snap_sub}),
+    );
+    assert_eq!(pinned_sub["response"], discover_sub["response"]);
+    let file_a = client_sub.call_tool(
+        "openxref_file",
+        json!({"snapshot_id": snap_sub, "path": "mount-a/src/same.c"}),
+    );
+    assert_eq!(file_a["result"]["isError"], false, "{file_a}");
+    assert!(file_a["result"]["structuredContent"]["response"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|line| line.as_str().unwrap().contains("sentinel_alpha")));
+    let hidden_file = client_sub.call_tool(
+        "openxref_file",
+        json!({"snapshot_id": snap_sub, "path": "mount-c/src/same.c"}),
+    );
+    assert_eq!(hidden_file["result"]["isError"], true, "{hidden_file}");
+    assert_eq!(
+        hidden_file["result"]["structuredContent"]["code"],
+        "not_found"
+    );
+    let hidden_search = client_sub.call_tool(
+        "openxref_search",
+        json!({"snapshot_id": snap_sub, "q": "sentinel_gamma"}),
+    );
+    assert_eq!(hidden_search["result"]["isError"], false, "{hidden_search}");
+    assert_eq!(
+        hidden_search["result"]["structuredContent"]["response"]["hits"],
+        json!([])
+    );
+    let selected_search = client_sub.call_tool(
+        "openxref_search",
+        json!({"snapshot_id": snap_sub, "q": "sentinel_alpha"}),
+    );
+    assert_eq!(
+        selected_search["result"]["isError"], false,
+        "{selected_search}"
+    );
+    assert_eq!(
+        selected_search["result"]["structuredContent"]["response"]["hits"][0]["path"],
+        "mount-a/src/same.c"
+    );
+    let _ = client_sub.finish();
+    server_sub.stop();
+
+    // Strip modern provenance blocks from the generation manifest: workspace
+    // discovery must expose explicit unknown/null legacy fallbacks, never a
+    // fabricated commit or live Git read, while still matching direct HTTP.
+    let manifest_path = index_sub
+        .join("generations")
+        .join(&snap_sub)
+        .join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.as_object_mut().unwrap().remove("source_revision");
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace_repositories");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(index_sub.join("CURRENT"), &snap_sub).unwrap();
+    let port_legacy = free_port();
+    let mut server_legacy = start_server(binary, &ws_root, &index_sub, port_legacy);
+    assert_eq!(stats_snapshot(port_legacy), snap_sub);
+    let mut client_legacy = init_relationship_client(binary, port_legacy, "mcp-workspace-legacy");
+    let legacy =
+        check_workspace_parity(&mut client_legacy, port_legacy, json!({"mode": "discover"}));
+    assert_eq!(legacy["snapshot_id"], snap_sub);
+    assert_eq!(legacy["response"]["selection"], Value::Null);
+    assert_eq!(legacy["response"]["source_revision"]["kind"], "unknown");
+    assert_eq!(legacy["response"]["source_revision"]["status"], "unknown");
+    assert!(legacy["response"]["source_revision"]["commit"].is_null());
+    assert!(legacy["response"]["source_revision"]["observed_head"].is_null());
+    assert!(legacy["response"]["source_revision"]["dirty"].is_null());
+    assert!(legacy["response"]["source_revision"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("legacy"));
+    let legacy_repos = legacy["response"]["repositories"].as_array().unwrap();
+    assert!(!legacy_repos.is_empty());
+    for repo in legacy_repos {
+        assert!(repo["mount"].is_null(), "{repo}");
+        assert_eq!(repo["revision"], "unknown");
+        assert_eq!(repo["revision_status"], "unknown");
+        assert!(repo["observed_head"].is_null());
+        assert!(repo["dirty"].is_null());
+        assert!(repo["revision_override"].is_null());
+        assert_eq!(repo["source_revision"]["kind"], "unknown");
+        assert_eq!(repo["source_revision"]["status"], "unknown");
+        assert!(repo["source_revision"]["commit"].is_null());
+        assert!(repo["source_revision"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("legacy"));
+    }
+    let legacy_pinned = check_workspace_parity(
+        &mut client_legacy,
+        port_legacy,
+        json!({"mode": "pinned", "snapshot_id": snap_sub}),
+    );
+    assert_eq!(legacy_pinned["response"], legacy["response"]);
+    let _ = client_legacy.finish();
+    server_legacy.stop();
 }

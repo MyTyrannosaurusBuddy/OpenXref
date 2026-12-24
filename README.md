@@ -84,8 +84,10 @@ xref serve -i .xref -r /path/to/local/git/repo \
 xref serve -i .xref -r /path/to/local/git/repo \
   --file-history-pages --directory-history-pages --bind 127.0.0.1 --port 7890
 
-# Local read-only MCP stdio adapter over the loopback backend (file/xref/refs/relationships/context/search)
-# stdout carries JSON-RPC only; every read requires an explicit snapshot_id.
+# Local read-only MCP stdio adapter over the loopback backend
+# (workspace/file/xref/refs/relationships/context/search). stdout carries
+# JSON-RPC only; every read requires an explicit snapshot_id except
+# openxref_workspace mode=discover, which reports the currently loaded snapshot.
 xref mcp --backend http://127.0.0.1:7890
 ```
 

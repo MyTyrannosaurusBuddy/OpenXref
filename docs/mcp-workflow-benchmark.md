@@ -30,10 +30,11 @@ Harness：`tools/bench-mcp-workflow.py`，测试：`tools/test_bench_mcp_workflo
 1. `xref index` 构建真实索引；`xref serve -i <index> -r <fixture> --bind 127.0.0.1`
    启动本地后端；`xref mcp --backend <url>` 启动真实 stdio 适配器子进程。
 2. 脚本自身是真实 newline-delimited JSON-RPC 2.0 客户端：`initialize`、
-   `notifications/initialized`、`tools/list`（确认只暴露既有六个工具
-   `openxref_file`/`openxref_xref`/`openxref_refs`/`openxref_relationships`/
-   `openxref_context`/`openxref_search`，#132/#133 新增工具不改变本工作流），
-   随后在同一 pin 上执行 `openxref_file → openxref_xref → openxref_refs`。
+   `notifications/initialized`、`tools/list`（确认只暴露既有七个工具
+   `openxref_workspace`/`openxref_file`/`openxref_xref`/`openxref_refs`/
+   `openxref_relationships`/`openxref_context`/`openxref_search`，#132/#133/#135
+   新增工具不改变本工作流），随后在同一 pin 上执行
+   `openxref_file → openxref_xref → openxref_refs`。
 3. `openxref_xref` 从目标定义解析出 `refs_for`（不透明 `symbol_id`）。refs
    逐页请求时，下一页**原样发送上一页服务端返回的 `next_cursor` 字符串**，
    不自行计算 offset、不重建/修改游标、不自动 re-pin、不做隐藏重试。

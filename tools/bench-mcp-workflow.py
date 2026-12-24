@@ -711,6 +711,7 @@ class McpClient:
         tools = listed["message"]["result"].get("tools", [])
         names = {tool.get("name") for tool in tools if isinstance(tool, dict)}
         expected_tools = {
+            "openxref_workspace",
             "openxref_file",
             "openxref_xref",
             "openxref_refs",
