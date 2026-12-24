@@ -1111,6 +1111,74 @@ fn query_temp_store(conn: &Connection) -> Result<i32> {
     Ok(value)
 }
 
+fn temp_schema_objects(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn
+        .prepare("SELECT type, name FROM temp.sqlite_master ORDER BY type, name")
+        .context("inspect TEMP schema objects")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .context("query TEMP schema objects")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("collect TEMP schema objects")
+}
+
+fn temp_table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    let pragma = match table {
+        "enclosing_plan" => "PRAGMA temp.table_info(enclosing_plan)",
+        "merge_plan" => "PRAGMA temp.table_info(merge_plan)",
+        _ => anyhow::bail!("unexpected internal TEMP table {table}"),
+    };
+    let mut stmt = conn
+        .prepare(pragma)
+        .context("inspect internal TEMP table")?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .context("query internal TEMP table columns")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("collect internal TEMP table columns")
+}
+
+/// Changing `PRAGMA temp_store` clears SQLite's TEMP schema. Before switching
+/// away from a caller's non-FILE setting, only the known empty internal
+/// scratch tables (`enclosing_plan`, `merge_plan`) may be discarded; any other
+/// TEMP table/view/index/trigger or non-empty scratch state is caller state
+/// and must fail closed without changing pragma/persistent state.
+fn ensure_posting_temp_store_switch_safe(conn: &Connection) -> Result<()> {
+    for (kind, name) in temp_schema_objects(conn)? {
+        let expected_columns: Option<&[&str]> = match (kind.as_str(), name.as_str()) {
+            ("table", "enclosing_plan") => Some(&["r", "s"]),
+            ("table", "merge_plan") => Some(&["decl", "def"]),
+            _ => None,
+        };
+        let Some(expected_columns) = expected_columns else {
+            anyhow::bail!(
+                "refusing to change PRAGMA temp_store because TEMP schema contains non-discardable {kind} {name}; SQLite clears TEMP schema when temp_store changes; drop caller TEMP objects or use temp_store=FILE (1) before posting rebuild"
+            );
+        };
+        let columns = temp_table_columns(conn, &name)?;
+        if columns != expected_columns {
+            anyhow::bail!(
+                "refusing to change PRAGMA temp_store because TEMP table {name} does not match the known empty internal scratch schema (columns={columns:?})"
+            );
+        }
+        let count: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM temp.\"{name}\""),
+                [],
+                |row| row.get(0),
+            )
+            .with_context(|| format!("count internal TEMP scratch table {name}"))?;
+        if count != 0 {
+            anyhow::bail!(
+                "refusing to change PRAGMA temp_store because internal TEMP scratch table {name} is not empty ({count} rows); SQLite clears TEMP schema when temp_store changes"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn set_temp_store_exact(conn: &Connection, expected: i32, phase: &str) -> Result<()> {
     let mode = match expected {
         0 => "DEFAULT",
@@ -4328,6 +4396,14 @@ impl Store {
     pub fn rebuild_ref_occurrence_keys(&mut self) -> Result<()> {
         let original_temp_store = query_temp_store(&self.conn)
             .context("rebuild_ref_occurrence_keys: read caller PRAGMA temp_store")?;
+        if original_temp_store == 1 {
+            // No temp_store transition occurs: preserve any caller TEMP
+            // schema objects/data and run with the already-active FILE mode.
+            return self.rebuild_ref_occurrence_keys_with_file_temp_store();
+        }
+        ensure_posting_temp_store_switch_safe(&self.conn).context(
+            "rebuild_ref_occurrence_keys: inspect connection TEMP schema before temp_store switch",
+        )?;
         let result = (|| -> Result<()> {
             set_temp_store_exact(
                 &self.conn,
@@ -11219,5 +11295,148 @@ mod tests {
         assert!(!committed.0.is_empty());
         assert!(!committed.1.is_empty());
         assert_eq!((committed.2, committed.3), (1, 1));
+    }
+
+    fn caller_temp_schema_fixture(s: &Store) {
+        s.conn
+            .execute_batch(
+                "CREATE TEMP TABLE caller_state(x TEXT);
+                 INSERT INTO caller_state VALUES('keep me');
+                 CREATE TEMP VIEW caller_view AS SELECT x FROM caller_state;
+                 CREATE TEMP TRIGGER caller_trg BEFORE INSERT ON caller_state
+                 BEGIN
+                   SELECT RAISE(ABORT, 'keep caller trigger');
+                 END;",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn posting_rebuild_refuses_to_discard_caller_temp_schema() {
+        let (_dir, mut s) = tmp_store();
+        seed_posting_temp_store_fixture(&mut s);
+        s.rebuild_ref_occurrence_keys().unwrap();
+        let committed = posting_snapshot(&s);
+        for original in [0i32, 2] {
+            set_temp_store_exact(&s.conn, original, "test setup").unwrap();
+            caller_temp_schema_fixture(&s);
+            let before = temp_schema_objects(&s.conn).unwrap();
+            assert!(before.iter().any(|(_, name)| name == "caller_state"));
+            assert!(before.iter().any(|(_, name)| name == "caller_view"));
+            assert!(before.iter().any(|(_, name)| name == "caller_trg"));
+
+            let err = s.rebuild_ref_occurrence_keys().unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("refusing to change PRAGMA temp_store"),
+                "{message}"
+            );
+            assert!(message.contains("caller_state"), "{message}");
+            assert_eq!(query_temp_store(&s.conn).unwrap(), original);
+            assert_eq!(temp_schema_objects(&s.conn).unwrap(), before);
+            let kept: String = s
+                .conn
+                .query_row("SELECT x FROM temp.caller_state", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kept, "keep me");
+            assert_eq!(posting_snapshot(&s), committed);
+            s.conn
+                .execute_batch(
+                    "DROP TRIGGER temp.caller_trg;
+                     DROP VIEW temp.caller_view;
+                     DROP TABLE temp.caller_state;",
+                )
+                .unwrap();
+        }
+        // Once caller TEMP objects are gone, the same connection can rebuild.
+        set_temp_store_exact(&s.conn, 2, "test setup").unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        assert_eq!(posting_snapshot(&s), committed);
+    }
+
+    #[test]
+    fn posting_rebuild_preserves_caller_temp_schema_when_already_file() {
+        let (_dir, mut s) = tmp_store();
+        seed_posting_temp_store_fixture(&mut s);
+        set_temp_store_exact(&s.conn, 1, "test setup").unwrap();
+        caller_temp_schema_fixture(&s);
+        let before = temp_schema_objects(&s.conn).unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 1);
+        assert_eq!(temp_schema_objects(&s.conn).unwrap(), before);
+        let kept: String = s
+            .conn
+            .query_row("SELECT x FROM temp.caller_state", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, "keep me");
+        let snapshot = posting_snapshot(&s);
+        assert!(!snapshot.0.is_empty());
+        assert_eq!((snapshot.2, snapshot.3), (1, 1));
+    }
+
+    #[test]
+    fn posting_rebuild_only_discards_known_empty_internal_temp_scratch() {
+        let (_dir, mut s) = tmp_store();
+        seed_posting_temp_store_fixture(&mut s);
+        // Empty internal scratch left behind by resolver helpers is allowed;
+        // switching temp_store clears it without caller state loss.
+        s.conn
+            .execute_batch(
+                "CREATE TEMP TABLE enclosing_plan(
+                   r INTEGER PRIMARY KEY, s INTEGER NOT NULL);
+                 CREATE TEMP TABLE merge_plan(
+                   decl INTEGER PRIMARY KEY, def INTEGER NOT NULL);",
+            )
+            .unwrap();
+        s.rebuild_ref_occurrence_keys().unwrap();
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        let committed = posting_snapshot(&s);
+        assert_eq!((committed.2, committed.3), (1, 1));
+        assert!(temp_schema_objects(&s.conn).unwrap().is_empty());
+
+        // Non-empty internal scratch is not discardable: refuse without
+        // touching pragma, TEMP data, schema, or persistent postings.
+        s.conn
+            .execute_batch(
+                "CREATE TEMP TABLE enclosing_plan(
+                   r INTEGER PRIMARY KEY, s INTEGER NOT NULL);
+                 INSERT INTO enclosing_plan VALUES(1, 2);",
+            )
+            .unwrap();
+        let err = s.rebuild_ref_occurrence_keys().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("is not empty (1 rows)"),
+            "{err:#}"
+        );
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        let rows: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM temp.enclosing_plan", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(posting_snapshot(&s), committed);
+
+        // A caller table merely sharing an internal scratch name but with a
+        // different schema is also refused (not treated as discardable).
+        s.conn
+            .execute_batch(
+                "DROP TABLE temp.enclosing_plan;
+                 CREATE TEMP TABLE merge_plan(wrong TEXT);
+                 INSERT INTO merge_plan VALUES('caller data');",
+            )
+            .unwrap();
+        let err = s.rebuild_ref_occurrence_keys().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not match the known empty internal scratch schema"),
+            "{err:#}"
+        );
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        let kept: String = s
+            .conn
+            .query_row("SELECT wrong FROM temp.merge_plan", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, "caller data");
+        assert_eq!(posting_snapshot(&s), committed);
     }
 }

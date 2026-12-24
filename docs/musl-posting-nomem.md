@@ -300,13 +300,19 @@ target/x86_64-unknown-linux-musl/release/examples/posting_rebuild_probe \
 ## 8. 生产接入进展（#145）
 
 - `Store::rebuild_ref_occurrence_keys` 现在仅在 posting rebuild 作用域内：读取调用者
-  实际 `PRAGMA temp_store` → 事务开始前切到 `FILE` (1) 并校验实际值 → 以原有单事务
-  SQL/marker 完成重建 → 无论成功或失败均恢复调用者实际原设置（0/1/2）并校验；
-  SQLite 错误带 posting stage 上下文传播，事务 rollback 不提交部分 posting/marker。
-  全局 `Store::create/open_rw`、reader 与其他构建阶段策略未变。
+  实际 `PRAGMA temp_store` → 若原设置已是 `FILE` (1) 不发生切换、直接重建并保留
+  调用者任意 TEMP schema；否则在变更 temp_store 前检查 TEMP schema，只允许丢弃
+  已知且为空的内部 scratch（`enclosing_plan`/`merge_plan`），存在任意 caller TEMP
+  table/view/index/trigger 或非空内部 scratch 时不动 pragma/不写 posting 返回明确
+  错误 → 事务开始前切到 `FILE` (1) 并校验实际值 → 以原有单事务 SQL/marker 完成
+  重建 → 无论成功或失败均恢复调用者实际原设置（0/1/2）并校验；SQLite 错误带
+  posting stage 上下文传播，事务 rollback 不提交部分 posting/marker。全局
+  `Store::create/open_rw`、reader 与其他构建阶段策略未变。
 - 新增验证：
   - `store.rs` 单测：FILE pragma 生效/恢复（0/1/2）、成功提交、失败回滚且 marker/
-    posting 无残留、SQLite trigger 错误带上下文传播。
+    posting 无残留、SQLite trigger 错误带上下文传播；caller TEMP table/view/trigger
+    在非 FILE 设置下拒绝且不改 TEMP/schema/pragma/postings，在已为 FILE 时保留；
+    空的内部 `enclosing_plan`/`merge_plan` 可丢弃、非空时拒绝且不改状态。
   - `pipeline.rs` 单测：新索引与 staged 增量（parent generation 上的 build）在
     posting rebuild 注入失败后 `CURRENT` 不变、旧代文件/搜索/postings marker 可读，
     重试成功。
