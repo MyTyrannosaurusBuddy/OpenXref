@@ -2231,6 +2231,7 @@ async function runSearch(
     return
   }
   const loadingPlaceholder = el('div', 'loading', 'Searching…')
+  loadingPlaceholder.setAttribute('role', 'status')
   resultsEl.replaceChildren(loadingPlaceholder)
   // Path prefix first-page cancellation is independent of the rendered
   // continuation state: mode switches with an empty draft do not call
@@ -9587,9 +9588,15 @@ async function requestRefPreview(state: RefPreviewState) {
     currentPath === contextPath &&
     anchorEl.isConnected &&
     panel.isConnected
+  // Removing a focused error/retry result must not drop keyboard focus to
+  // <body>; keep it on the preview's close control while loading/retrying.
+  const hadFocusInsidePanel = panel.contains(document.activeElement)
   panel.querySelector('.xref-source-preview-result')?.remove()
   const oldLoading = panel.querySelector('.xref-source-preview-loading')
   if (oldLoading) oldLoading.remove()
+  if (hadFocusInsidePanel) {
+    panel.querySelector<HTMLButtonElement>('.xref-source-preview-close')?.focus()
+  }
   const loading = el(
     'div',
     `loading ${sourcePreviewClasses(kind, 'loading')}`,
@@ -9597,6 +9604,7 @@ async function requestRefPreview(state: RefPreviewState) {
       ? 'Loading source preview…'
       : 'Loading reference preview…',
   )
+  loading.setAttribute('role', 'status')
   panel.appendChild(loading)
   const windowStart = Math.max(0, line0 - 2)
   const windowEnd = line0 + 3
@@ -9660,6 +9668,7 @@ async function openSourcePreview(
   detail: number,
   entry: HTMLButtonElement,
   anchor: HTMLElement,
+  focusOnOpen = false,
 ) {
   if (
     !snapshot ||
@@ -9758,16 +9767,17 @@ async function openSourcePreview(
       `Pinned snapshot ${snapshot} · ${path} · ${startText}`,
     ),
   )
-  panel.appendChild(
-    el(
-      'div',
-      `loading ${sourcePreviewClasses(kind, 'loading')}`,
-      kind === 'definition'
-        ? 'Loading source preview…'
-        : 'Loading reference preview…',
-    ),
+  const initialLoading = el(
+    'div',
+    `loading ${sourcePreviewClasses(kind, 'loading')}`,
+    kind === 'definition'
+      ? 'Loading source preview…'
+      : 'Loading reference preview…',
   )
+  initialLoading.setAttribute('role', 'status')
+  panel.appendChild(initialLoading)
   xrefEl.appendChild(panel)
+  if (focusOnOpen) closeButton.focus()
   await requestRefPreview(state)
 }
 
@@ -9777,6 +9787,7 @@ async function openRefPreview(
   detail: number,
   entry: HTMLButtonElement,
   refsBox: HTMLElement,
+  focusOnOpen = false,
 ) {
   await openSourcePreview(
     'reference',
@@ -9792,6 +9803,7 @@ async function openRefPreview(
     detail,
     entry,
     refsBox,
+    focusOnOpen,
   )
 }
 
@@ -9802,6 +9814,7 @@ function openLocationPreview(
   detail: number,
   entry: HTMLButtonElement,
   anchor: HTMLElement,
+  focusOnOpen = false,
 ) {
   void openSourcePreview(
     'definition',
@@ -9817,6 +9830,7 @@ function openLocationPreview(
     detail,
     entry,
     anchor,
+    focusOnOpen,
   )
 }
 
@@ -9847,7 +9861,7 @@ function makeLocationPreviewButton(
     'aria-label',
     `Preview source at ${loc.path} line ${loc.start_line + 1} in pinned snapshot`,
   )
-  button.onclick = () => {
+  button.onclick = (event) => {
     if (
       detail !== detailEpoch ||
       !anchor.isConnected ||
@@ -9855,7 +9869,15 @@ function makeLocationPreviewButton(
     ) {
       return
     }
-    openLocationPreview(target, loc, role, detail, button, anchor)
+    openLocationPreview(
+      target,
+      loc,
+      role,
+      detail,
+      button,
+      anchor,
+      event.detail === 0,
+    )
   }
   return button
 }
@@ -9873,7 +9895,9 @@ async function showXref(
   invalidateRelationshipsPanel()
   invalidateRefPreviewPanel()
   const detail = ++detailEpoch
-  xrefEl.replaceChildren(el('div', 'loading', 'Resolving…'))
+  const resolving = el('div', 'loading', 'Resolving…')
+  resolving.setAttribute('role', 'status')
+  xrefEl.replaceChildren(resolving)
   xrefEl.scrollTop = 0
   try {
     const res = await api<XrefResponse>(
@@ -11084,7 +11108,9 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       oldMore.textContent = 'Loading…'
     }
     if (!spec.append && body.querySelector('.loading') == null) {
-      body.appendChild(el('div', 'loading', loadingText(spec)))
+      const loading = el('div', 'loading', loadingText(spec))
+      loading.setAttribute('role', 'status')
+      body.appendChild(loading)
     }
     try {
       const res = await api<RefsResponse>(buildUrl(spec), {
@@ -11257,9 +11283,16 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           'aria-label',
           `Preview source at ${r.path} line ${r.start_line + 1} in pinned snapshot`,
         )
-        preview.onclick = () => {
+        preview.onclick = (event) => {
           if (detail !== detailEpoch || !box.isConnected) return
-          void openRefPreview(r, symbolId, detail, preview, box)
+          void openRefPreview(
+            r,
+            symbolId,
+            detail,
+            preview,
+            box,
+            event.detail === 0,
+          )
         }
         const rowMain = el('div', 'xref-ref-row-main')
         rowMain.append(b, preview)
@@ -11468,7 +11501,9 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     pathInput.value = nextExactPath ?? ''
     setFilterPresentation(nextOrigin, nextExactPath)
     const spec = makeSpec(view, false)
-    body.appendChild(el('div', 'loading', loadingText(spec)))
+    const loading = el('div', 'loading', loadingText(spec))
+    loading.setAttribute('role', 'status')
+    body.appendChild(loading)
     const applyFocus =
       nextExactPath != null ? pathApplyButton : applyButton
     if (previewHadFocus && applyFocus.isConnected) applyFocus.focus()
@@ -11527,9 +11562,12 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   pathClearButton.onclick = () => {
     if (detail !== detailEpoch || requestEpoch !== viewEpoch) return
     if (!box.isConnected) return
+    const hadFocus = document.activeElement === pathClearButton
     pathInput.value = ''
     if (activeView?.exactPath != null) {
       void switchFilter(activeView.origin, null)
+      // Disabling the focused Clear button must not drop focus to <body>.
+      if (hadFocus && pathApplyButton.isConnected) pathApplyButton.focus()
     } else {
       clearError()
       setFilterPresentation(activeView?.origin ?? null, null)

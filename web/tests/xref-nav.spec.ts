@@ -10189,6 +10189,12 @@ test('exact filename mode sends only snapshot_id and basename and renders litera
   const padded = '  A b%_*  '
   await page.locator('#search').fill(padded)
   await page.locator('#search').press('Enter')
+  // Enter dispatches fetch synchronously in the page, but Playwright's route
+  // callback runs asynchronously in the runner. Wait for the exact literal
+  // request instead of racing that capture against the next assertion.
+  await expect
+    .poll(() => basenameRequests.at(-1)?.searchParams.get('basename'))
+    .toBe(padded)
   expect(basenameRequests.at(-1)!.searchParams.get('basename')).toBe(padded)
   await expect(page.locator('#search')).toHaveValue(padded)
   expect(new URL(page.url()).searchParams.get('q')).toBe(padded)

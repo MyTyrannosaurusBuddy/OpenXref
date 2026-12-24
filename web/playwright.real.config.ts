@@ -24,6 +24,7 @@ export default defineConfig({
     '**/xref-definition-preview-real.e2e.ts',
     '**/xref-refs-origin-real.e2e.ts',
     '**/xref-refs-exact-path-real.e2e.ts',
+    '**/xref-keyboard-a11y-real.e2e.ts',
   ],
   timeout: 120_000,
   expect: { timeout: 15_000 },
