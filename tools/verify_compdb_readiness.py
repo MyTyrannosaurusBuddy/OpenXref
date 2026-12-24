@@ -12,7 +12,9 @@ roots. It does not execute a compiler and does not modify the fixture/root.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
+import os
 import re
 import shlex
 import shutil
@@ -98,6 +100,26 @@ def _classify_input_exception(error: BaseException) -> str:
     return "invalid_input_path"
 
 
+def _has_symlink_loop(path: Path) -> bool:
+    # Python versions differ on whether Path.resolve(strict=False) raises for
+    # symlink loops (and Windows may surface ELOOP as winerror 1921 / ENOENT
+    # for a child below the loop). Probe os.stat on the path and ancestors so
+    # every supported runtime maps loops to the same sanitized blocker.
+    candidates = (path, *path.parents)
+    for candidate in candidates:
+        try:
+            os.stat(candidate)
+        except OSError as error:
+            if (
+                error.errno == errno.ELOOP
+                or getattr(error, "winerror", None) == 1921
+            ):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _resolve_input_path(raw: str | Path, base: Path | None = None) -> Path:
     text = str(raw)
     if "\x00" in text:
@@ -110,7 +132,11 @@ def _resolve_input_path(raw: str | Path, base: Path | None = None) -> Path:
         path = Path(text)
         if base is not None and not path.is_absolute():
             path = base / path
+        if _has_symlink_loop(path):
+            raise _PathInputFailure("path_resolution_error")
         return path.resolve(strict=False)
+    except _PathInputFailure:
+        raise
     except (ValueError, UnicodeError, OSError, RuntimeError) as error:
         raise _PathInputFailure("path_resolution_error") from error
 
