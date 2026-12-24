@@ -2818,6 +2818,715 @@ test('references origin filter pending response drops on symbol switch while the
   expect(originACalls).toBe(1)
 })
 
+test('ref row origin evidence shows actual response producers and expandable raw evidence as safe text without extra requests', async ({
+  page,
+}) => {
+  const strange = 'prod <img src=x onerror=alert(1)> 空格+%中文'
+  const evidenceA = {
+    origin: strange,
+    target_symbol_id: 1,
+    raw_target_symbol_id: 1,
+    rank: 0,
+    confidence: 'heuristic',
+    confidence_scope: 'current',
+    status: 'resolved',
+    relation: 'primary',
+    via_alias: false,
+  }
+  const evidenceB = {
+    origin: 'B',
+    target_symbol_id: 1,
+    raw_target_symbol_id: 2,
+    rank: 0,
+    confidence: 'heuristic',
+    confidence_scope: 'import',
+    status: 'resolved',
+    relation: 'alias_primary',
+    via_alias: true,
+  }
+  const evidenceL1 = {
+    origin: 'l1',
+    target_symbol_id: 1,
+    raw_target_symbol_id: 1,
+    rank: 0,
+    confidence: 'heuristic',
+    confidence_scope: 'current',
+    status: 'resolved',
+    relation: 'primary',
+    via_alias: false,
+  }
+  await installMocks(page, {
+    refs: {
+      snapshot_id: SNAPSHOT,
+      references: [
+        refAt('src/multi.c', 0, {
+          origins: [strange, 'B'],
+          evidence: [evidenceA, evidenceB],
+          untargeted_origins: [],
+          primary_conflict: false,
+          primary_is_final: true,
+          candidates_truncated: false,
+          evidence_partial: false,
+          origins_truncated: false,
+          untargeted_origins_truncated: false,
+        }),
+        refAt('src/l1.c', 1, {
+          origins: ['l1'],
+          evidence: [evidenceL1],
+          primary_is_final: true,
+          evidence_partial: false,
+          origins_truncated: false,
+        }),
+      ],
+      next_offset: null,
+      complete: true,
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+  const first = page.locator('.xref-ref-row').nth(0)
+  const second = page.locator('.xref-ref-row').nth(1)
+  expect(
+    await first.locator('.xref-ref-origin-chip').allTextContents(),
+  ).toEqual([strange, 'B'])
+  expect(
+    await second.locator('.xref-ref-origin-chip').allTextContents(),
+  ).toEqual(['l1'])
+  await expect(first.locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'known',
+  )
+  await expect(second.locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'known',
+  )
+  await expect(page.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-origin-unknown')).toHaveCount(0)
+  await expect(first.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  await expect(first.locator('.xref-ref')).toHaveCount(1)
+  await expect(first.locator('.xref-ref-preview-open')).toHaveCount(1)
+  await expect(first.locator('.xref-ref-loc')).toHaveText('src/multi.c:1:1')
+  await expect(first.locator('.xref-ref-kind')).toContainText('call · resolved · heuristic')
+  await expect(first.locator('img')).toHaveCount(0)
+  await expect(first).toContainText(strange)
+  expect(await first.locator('.xref-ref-origin-chip').nth(0).evaluate(
+    (el) => el.textContent,
+  )).toBe(strange)
+
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  const editorBefore = (await page.locator('.cm-content').textContent()) ?? ''
+  const requests: string[] = []
+  page.on('request', (request) => requests.push(request.url()))
+  const details = first.locator('.xref-ref-evidence')
+  await expect(details).not.toHaveAttribute('open', '')
+  await details.locator('summary').click()
+  await expect(details).toHaveAttribute('open', '')
+  await expect(details.locator('.xref-ref-evidence-item')).toHaveCount(2)
+  await expect(details.locator('.xref-ref-evidence-item').nth(0)).toContainText(
+    `origin: ${strange}`,
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(0)).toContainText(
+    'relation: primary',
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(0)).toContainText(
+    'status: resolved',
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(0)).toContainText(
+    'confidence: heuristic',
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(0)).toContainText(
+    'confidence_scope: current',
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(0)).toContainText(
+    'target: 1',
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(0)).toContainText(
+    'raw target: 1',
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(0)).toContainText(
+    'rank: 0',
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(0)).toContainText(
+    'via_alias: false',
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(1)).toContainText(
+    'origin: B',
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(1)).toContainText(
+    'confidence_scope: import',
+  )
+  await expect(details.locator('.xref-ref-evidence-item').nth(1)).toContainText(
+    'via_alias: true',
+  )
+  await expect(details.locator('img, script')).toHaveCount(0)
+  await details.locator('summary').click()
+  await expect(details).not.toHaveAttribute('open', '')
+  await page.waitForTimeout(120)
+  expect(requests).toEqual([])
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+  expect(await page.locator('.cm-content').textContent()).toBe(editorBefore)
+})
+
+test('ref row origin evidence marks explicit non-l1 L1 fallback and separates truncated/partial fallback from only-l1', async ({
+  page,
+}) => {
+  const ev = (origin: string) => ({
+    origin,
+    target_symbol_id: 1,
+    raw_target_symbol_id: 1,
+    rank: 0,
+    confidence: 'heuristic',
+    confidence_scope: 'current',
+    status: 'resolved',
+    relation: 'primary',
+    via_alias: false,
+  })
+  await installMocks(page, {
+    statsCoverage: [
+      { origin: 'A', state: 'covered', count: 1 },
+      { origin: 'B', state: 'covered', count: 1 },
+    ],
+    refs: (url) => {
+      const origin = url.searchParams.get('origin')
+      if (origin === 'A') {
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [
+            refAt('src/fallback_only.c', 0, {
+              origins: ['l1'],
+              evidence: [ev('l1')],
+              evidence_partial: false,
+              origins_truncated: false,
+              primary_is_final: true,
+            }),
+            refAt('src/fallback_trunc.c', 1, {
+              origins: ['l1'],
+              evidence: [ev('l1')],
+              origins_truncated: true,
+              evidence_partial: false,
+              primary_is_final: true,
+              partial_reason: 'origins truncated at byte budget',
+            }),
+            refAt('src/fallback_partial.c', 2, {
+              origins: ['l1'],
+              evidence: [ev('l1')],
+              evidence_partial: true,
+              origins_truncated: false,
+              primary_is_final: false,
+              partial_reason: 'occurrence evidence budget reached',
+            }),
+            refAt('src/actual_b.c', 3, {
+              origins: ['B'],
+              evidence: [ev('B')],
+              evidence_partial: false,
+              origins_truncated: false,
+              primary_is_final: true,
+            }),
+            refAt('src/mixed.c', 4, {
+              origins: ['l1', 'A'],
+              evidence: [ev('l1'), ev('A')],
+              evidence_partial: false,
+              origins_truncated: false,
+              primary_is_final: true,
+            }),
+          ],
+          next_offset: null,
+          next_cursor: null,
+          complete: true,
+        }
+      }
+      if (origin === 'l1') {
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [
+            refAt('src/baseline_l1.c', 0, {
+              origins: ['l1'],
+              evidence: [ev('l1')],
+              evidence_partial: false,
+              origins_truncated: false,
+              primary_is_final: true,
+            }),
+          ],
+          next_offset: null,
+          next_cursor: null,
+          complete: true,
+        }
+      }
+      if (origin === 'B') {
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [
+            refAt('src/b_missing_evidence.c', 0, {
+              origins: ['l1'],
+              evidence: [],
+              primary_is_final: true,
+            }),
+          ],
+          next_offset: null,
+          next_cursor: null,
+          complete: true,
+        }
+      }
+      return defaultRefs
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  const requests: string[] = []
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.endsWith('/api/v1/refs')) {
+      requests.push(request.url())
+    }
+  })
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(5)
+  const rows = page.locator('.xref-ref-row')
+  await expect(rows.nth(0).locator('.xref-ref-origin-chip')).toHaveText('l1')
+  await expect(rows.nth(0).locator('.xref-ref-origin-fallback')).toContainText(
+    'L1 fallback',
+  )
+  await expect(rows.nth(0).locator('.xref-ref-origin-fallback')).toContainText(
+    'only l1 evidence',
+  )
+  await expect(rows.nth(0).locator('.xref-ref-origin-fallback')).not.toContainText(
+    'full origin evidence unknown',
+  )
+  await expect(rows.nth(0).locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'l1_fallback_only',
+  )
+  for (const [index, reason] of [
+    [1, 'origins_truncated=true'],
+    [2, 'evidence_partial=true'],
+  ] as const) {
+    const row = rows.nth(index)
+    await expect(row.locator('.xref-ref-origin-chip')).toHaveText('l1')
+    const fallback = row.locator('.xref-ref-origin-fallback')
+    await expect(fallback).toContainText('known l1')
+    await expect(fallback).toContainText('full origin evidence unknown')
+    await expect(fallback).not.toContainText('only l1')
+    await expect(row.locator('.xref-ref-origin-block')).toHaveAttribute(
+      'data-origin-state',
+      'l1_fallback_partial',
+    )
+    await expect(row.locator('.xref-ref-origin-partial')).toContainText(reason)
+    await expect(row.locator('.xref-ref-origin-partial')).toContainText(
+      'known l1',
+    )
+  }
+  await expect(rows.nth(2).locator('.xref-ref-origin-partial')).toContainText(
+    'primary_is_final=false',
+  )
+  await rows.nth(2).locator('.xref-ref-evidence summary').click()
+  await expect(rows.nth(2).locator('.xref-ref-evidence-body')).toContainText(
+    'origins_truncated=false',
+  )
+  await expect(rows.nth(2).locator('.xref-ref-evidence-body')).toContainText(
+    'evidence_partial=true',
+  )
+  await expect(rows.nth(2).locator('.xref-ref-evidence-body')).toContainText(
+    'primary_is_final=false',
+  )
+  await expect(rows.nth(3).locator('.xref-ref-origin-chip')).toHaveText('B')
+  await expect(rows.nth(3).locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  await expect(rows.nth(3).locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'known',
+  )
+  expect(
+    await rows.nth(4).locator('.xref-ref-origin-chip').allTextContents(),
+  ).toEqual(['l1', 'A'])
+  await expect(rows.nth(4).locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'origin A',
+  )
+  await expect(page.locator('.xref-refs-filter-current')).not.toContainText(
+    'origin B',
+  )
+
+  await page.locator('.xref-refs-origin-select').selectOption('l1')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-origin-chip')).toHaveText('l1')
+  await expect(page.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'known',
+  )
+
+  await page.locator('.xref-refs-origin-select').selectOption('B')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-origin-fallback')).toContainText(
+    'known l1',
+  )
+  await expect(page.locator('.xref-ref-origin-fallback')).toContainText(
+    'full origin evidence unknown',
+  )
+  await expect(page.locator('.xref-ref-origin-fallback')).not.toContainText(
+    'only l1',
+  )
+  await expect(page.locator('.xref-ref-origin-partial')).toContainText(
+    'evidence[] missing/empty',
+  )
+  await expect(requests).toHaveLength(3)
+})
+
+test('ref row origin evidence renders missing, empty and malformed fields as unknown without fabricating l1', async ({
+  page,
+}) => {
+  const weirdEvidenceOrigin = '<script>alert("origin")</script>'
+  await installMocks(page, {
+    refs: {
+      snapshot_id: SNAPSHOT,
+      references: [
+        refAt('src/missing_all.c', 0),
+        refAt('src/empty_all.c', 1, { origins: [], evidence: [] }),
+        refAt('src/malformed_origins.c', 2, {
+          origins: [null, 7, '', { x: 1 }],
+          evidence: [],
+        }),
+        refAt('src/evidence_only.c', 3, {
+          evidence: [
+            {
+              origin: 'A',
+              relation: 'primary',
+              status: 'resolved',
+            },
+          ],
+        }),
+        refAt('src/origins_only.c', 4, {
+          origins: ['B', 'B', '', 42],
+        }),
+        refAt('src/mixed_malformed.c', 5, {
+          origins: ['C'],
+          evidence: [
+            null,
+            'bad-entry',
+            {
+              origin: weirdEvidenceOrigin,
+              relation: '<img src=x onerror=alert(2)>',
+              status: 'resolved',
+            },
+          ],
+          untargeted_origins: ['unused', '<b>raw</b>'],
+          untargeted_origins_truncated: true,
+        }),
+      ],
+      next_offset: null,
+      complete: true,
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(6)
+  const rows = page.locator('.xref-ref-row')
+  for (const index of [0, 1, 2]) {
+    const row = rows.nth(index)
+    await expect(row.locator('.xref-ref-origin-chip')).toHaveCount(0)
+    await expect(row.locator('.xref-ref-origin-unknown')).toContainText(
+      'unknown',
+    )
+    await expect(row.locator('.xref-ref-origin-unknown')).toContainText(
+      'not exhaustive',
+    )
+    await expect(row.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+    await expect(row.locator('.xref-ref-origin-block')).toHaveAttribute(
+      'data-origin-state',
+      'unknown',
+    )
+  }
+  await rows.nth(0).locator('.xref-ref-evidence summary').click()
+  await expect(rows.nth(0).locator('.xref-ref-evidence-body')).toContainText(
+    'Known origins: unknown',
+  )
+  await expect(rows.nth(0).locator('.xref-ref-evidence-body')).toContainText(
+    'evidence[]: unknown (missing)',
+  )
+  await expect(rows.nth(0).locator('.xref-ref-evidence-body')).toContainText(
+    'evidence_partial=unknown',
+  )
+  await expect(rows.nth(0).locator('.xref-ref-evidence-body')).toContainText(
+    'origins_truncated=unknown',
+  )
+  await expect(rows.nth(0).locator('.xref-ref-evidence-body')).toContainText(
+    'primary_is_final=unknown',
+  )
+  await expect(rows.nth(1).locator('.xref-ref-evidence-body')).toContainText(
+    'evidence[]: unknown (empty)',
+  )
+  const evidenceOnly = rows.nth(3)
+  await expect(evidenceOnly.locator('.xref-ref-origin-chip')).toHaveText('A')
+  await expect(evidenceOnly.locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'known_partial',
+  )
+  await expect(evidenceOnly.locator('.xref-ref-origin-partial')).toContainText(
+    'origins[] missing/empty',
+  )
+  await expect(evidenceOnly.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  const originsOnly = rows.nth(4)
+  await expect(originsOnly.locator('.xref-ref-origin-chip')).toHaveText('B')
+  await expect(originsOnly.locator('.xref-ref-origin-chip')).toHaveCount(1)
+  await expect(originsOnly.locator('.xref-ref-origin-partial')).toContainText(
+    'evidence[] missing/empty',
+  )
+  const mixed = rows.nth(5)
+  await expect(mixed.locator('.xref-ref-origin-chip')).toHaveText('C')
+  await expect(mixed.locator('.xref-ref-origin-partial')).toContainText(
+    'untargeted_origins_truncated=true',
+  )
+  await expect(mixed.locator('img, script')).toHaveCount(0)
+  await mixed.locator('.xref-ref-evidence summary').click()
+  const mixedBody = mixed.locator('.xref-ref-evidence-body')
+  await expect(mixedBody.locator('.xref-ref-evidence-item')).toHaveCount(3)
+  await expect(mixedBody.locator('.xref-ref-evidence-item').nth(0)).toContainText(
+    'unknown/malformed',
+  )
+  await expect(mixedBody.locator('.xref-ref-evidence-item').nth(1)).toContainText(
+    'unknown/malformed',
+  )
+  await expect(mixedBody.locator('.xref-ref-evidence-item').nth(2)).toContainText(
+    `origin: ${weirdEvidenceOrigin}`,
+  )
+  await expect(mixedBody.locator('.xref-ref-evidence-item').nth(2)).toContainText(
+    'relation: <img src=x onerror=alert(2)>',
+  )
+  await expect(mixedBody.locator('.xref-ref-evidence-item').nth(2)).toContainText(
+    'confidence: unknown',
+  )
+  await expect(mixedBody.locator('.xref-ref-evidence-item').nth(2)).toContainText(
+    'rank: unknown',
+  )
+  await expect(mixedBody.locator('.xref-ref-evidence-untargeted-origin')).toHaveText(
+    ['unused', '<b>raw</b>'],
+  )
+  await expect(mixedBody).toContainText('truncated; not exhaustive')
+  await expect(mixedBody).toContainText('primary_is_final=unknown')
+  await expect(mixedBody).toContainText('Missing or empty fields are unknown')
+  await expect(mixed.locator('img, script, b')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+})
+
+test('ref row origin evidence keeps per-response sources across continuation, filter switches and old responses while preserving preview, relationships, navigation and zero extra requests', async ({
+  page,
+}) => {
+  const gateContinuation = makeTreeDescendantGate()
+  let aCalls = 0
+  const ev = (origin: string) => ({
+    origin,
+    target_symbol_id: 1,
+    raw_target_symbol_id: 1,
+    rank: 0,
+    confidence: 'heuristic',
+    confidence_scope: 'current',
+    status: 'resolved',
+    relation: 'primary',
+    via_alias: false,
+  })
+  await installMocks(page, {
+    statsCoverage: [
+      { origin: 'A', state: 'covered', count: 1 },
+      { origin: 'B', state: 'covered', count: 1 },
+    ],
+    relationshipsCapability: true,
+    relationships: (url) => ({
+      json: relationshipsResponse(
+        Number(url.searchParams.get('symbol_id')),
+        url.searchParams.get('direction') ?? 'outgoing',
+        [relationshipEdge({ target_symbol: 'cxx . demo/ Kept#' })],
+      ),
+    }),
+    fileWindow: (url) => {
+      if (url.searchParams.get('path') === 'src/a_page.c') {
+        const start = Number(url.searchParams.get('start_line') ?? '0')
+        return {
+          json: refPreviewResponse(
+            SNAPSHOT,
+            'src/a_page.c',
+            start,
+            ['preview from A', 'line 2', 'line 3'],
+          ),
+        }
+      }
+      return null
+    },
+    refsRaw: async (url) => {
+      const origin = url.searchParams.get('origin')
+      const cursor = url.searchParams.get('cursor')
+      if (origin === 'A' && cursor === null) {
+        aCalls += 1
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            references: [
+              refAt('src/a_page.c', 0, {
+                origins: ['A'],
+                evidence: [ev('A')],
+                primary_is_final: true,
+              }),
+            ],
+            next_offset: null,
+            next_cursor: `A-CONT-${aCalls}`,
+            complete: false,
+          },
+        }
+      }
+      if (origin === 'A' && cursor === 'A-CONT-1') {
+        gateContinuation.markStarted()
+        await gateContinuation.promise
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            references: [
+              refAt('src/a_page2.c', 1, {
+                origins: ['l1'],
+                evidence: [ev('l1')],
+                evidence_partial: false,
+                origins_truncated: false,
+                primary_is_final: true,
+              }),
+            ],
+            next_offset: null,
+            next_cursor: null,
+            complete: true,
+          },
+        }
+      }
+      if (origin === 'A' && cursor === 'A-CONT-2') {
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            references: [
+              refAt('src/a_page2.c', 1, {
+                origins: ['l1'],
+                evidence: [ev('l1')],
+                evidence_partial: false,
+                origins_truncated: false,
+                primary_is_final: true,
+              }),
+            ],
+            next_offset: null,
+            next_cursor: null,
+            complete: true,
+          },
+        }
+      }
+      if (origin === 'B') {
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            references: [
+              refAt('src/b_page.c', 0, {
+                origins: ['B'],
+                evidence: [ev('B')],
+                primary_is_final: true,
+              }),
+            ],
+            next_offset: null,
+            next_cursor: null,
+            complete: true,
+          },
+        }
+      }
+      return null
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await page.locator('.xref-relationships-open').click()
+  await expect(page.locator('.xref-relationships-panel')).toContainText(
+    'cxx . demo/ Kept#',
+  )
+
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-origin-chip')).toHaveText('A')
+  await expect(page.locator('.xref-refs-more')).toBeVisible()
+  await page.locator('.xref-refs-more').click()
+  await gateContinuation.started
+  // Switch to B while A continuation is in flight; its late response must not
+  // append A/L1 rows or old origin chips under B.
+  await page.locator('.xref-refs-origin-select').selectOption('B')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-origin-chip')).toHaveText('B')
+  await expect(page.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  gateContinuation.release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-origin-chip')).toHaveText('B')
+  await expect(page.locator('#xref')).not.toContainText('src/a_page2.c')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(page.locator('.xref-relationships-panel')).toContainText(
+    'cxx . demo/ Kept#',
+  )
+
+  // Switch back to A and complete its continuation: page 1 is A, page 2 is
+  // explicitly L1 fallback (shown differently from A producer evidence).
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-origin-chip')).toHaveText('A')
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+  await expect(page.locator('.xref-ref-origin-chip')).toHaveText(['A', 'l1'])
+  await expect(page.locator('.xref-ref-origin-fallback')).toContainText(
+    'only l1 evidence',
+  )
+  await expect(page.locator('.xref-relationships-panel')).toContainText(
+    'cxx . demo/ Kept#',
+  )
+
+  // Preview and relationships coexist with expanded inline evidence and
+  // expanding evidence causes zero network requests and no URL/editor change.
+  await page.locator('.xref-ref-preview-open').first().click()
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText(
+    'preview from A',
+  )
+  await expect(page.locator('.xref-relationships-panel')).toContainText(
+    'cxx . demo/ Kept#',
+  )
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  const editorBefore = (await page.locator('.cm-content').textContent()) ?? ''
+  const requests: string[] = []
+  page.on('request', (request) => requests.push(request.url()))
+  const details = page.locator('.xref-ref-evidence').first()
+  await details.locator('summary').click()
+  await expect(details).toHaveAttribute('open', '')
+  await details.locator('summary').click()
+  await page.waitForTimeout(120)
+  expect(requests).toEqual([])
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+  expect(await page.locator('.cm-content').textContent()).toBe(editorBefore)
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText(
+    'preview from A',
+  )
+  await expect(page.locator('.xref-relationships-panel')).toContainText(
+    'cxx . demo/ Kept#',
+  )
+
+  // Original ref navigation still works and carries the fixed pin.
+  await page.locator('.xref-ref').first().click()
+  await expect(page.locator('#filebar')).toContainText('src/a_page.c')
+  const navigated = new URL(page.url())
+  expect(navigated.searchParams.get('path')).toBe('src/a_page.c')
+  expect(navigated.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(navigated.searchParams.get('line')).toBe('1')
+  expect(navigated.searchParams.get('char')).toBe('1')
+})
 test('resolved xref without the declared primary refuses to guess', async ({ page }) => {
   await installMocks(page, {
     xref: () => ({ ...defaultXref, primary_symbol_id: 999999 }),

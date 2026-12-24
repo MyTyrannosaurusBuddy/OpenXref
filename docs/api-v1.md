@@ -3835,6 +3835,83 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
   - 三种部署 base：`cd web && npm run test:build-base`；真实 e2e：`npm run build`
     后 `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts xref-refs-origin-real.e2e.ts`。
 
+## 9.6 Web 引用逐行证据来源与 L1 fallback 可见性（#139）
+
+**范围（Web-only）**：只消费既有 `GET /api/v1/refs` 响应中每行的
+`origins`、`evidence[].origin`、`evidence_partial`、`origins_truncated`、
+`primary_is_final`、`primary_conflict`、`untargeted_origins` 等字段，
+在每条 refs 行内显示实际来源与证据不完整状态；不新增 backend/schema/MCP、
+不发额外查询（展开/收起/筛选/预览均不增加 refs 请求或其它网络流量），
+也不改 §9.5 的 origin 选择器/分页契约。
+
+- **来源读取与状态**：每行由响应字段直接计算，**绝不从当前筛选的 origin
+  推断该行来自它**（例如筛选 A 时响应 `origins: ["B"]` 显示 B；默认 merged
+  视图同样显示实际来源，重叠 occurrence 并列显示所有已声明 producer）。
+  `origins` 为有效非空字符串数组时按其顺序去重展示；缺失/空数组时才回退到
+  `evidence[].origin` 的显式值并标记 `origins[] missing/empty`；两者均缺失/
+  空则显示 `Origins: unknown (response field missing or empty; not exhaustive)`，
+  不虚构 `l1` 或任意 producer。`evidence_partial=true`、
+  `origins_truncated=true`、`untargeted_origins_truncated=true`、
+  `primary_is_final=false` 或 `origins[]`/`evidence[]` 缺失/空均视为 evidence
+  incomplete：显示 `.xref-ref-origin-partial`（列出原因）并明确已知来源
+  可能不是完整清单。
+- **L1 fallback 判定**：仅当当前显式筛选非 `l1` 且响应已知来源恰好为
+  `["l1"]` 时显示 `.xref-ref-origin-fallback`：证据完整时文本为
+  `L1 fallback · only l1 evidence (requested origin: <origin>)`
+  （`data-fallback-kind="only-l1"`，明确区别于所请求 producer 的证据）；
+  证据不完整（如 `origins_truncated=true`、`evidence_partial=true`、
+  `primary_is_final=false`、`evidence[]` 缺失等）时文本为
+  `L1 fallback · known l1, full origin evidence unknown`
+  （`data-fallback-kind="partial"`），**不声称只有 L1**。默认 merged 视图和
+  显式筛选 `l1` 的 `["l1"]` 行是正常基线来源，不标 fallback；证据不完整时
+  只标 partial，不标 fallback。
+- **展示与安全**：`.xref-ref-row` 内保留原 `.xref-ref` 按钮（loc/kind/
+  status/confidence/`xref-ref-partial`）与兄弟 `.xref-ref-preview-open`，
+  新增 `.xref-ref-row-main` 与行内紧凑 `.xref-ref-origin-block`
+  （`data-origin-state` ∈ `known|known_partial|l1_fallback_only|
+  l1_fallback_partial|unknown`、`data-filter-origin`）：
+  `.xref-ref-origin-chip`（每个已知 origin 原文，含空格/`+`/`%`/Unicode 原样）、
+  `.xref-ref-origin-unknown`、`.xref-ref-origin-fallback`、
+  `.xref-ref-origin-partial`。每条行内提供原生可聚焦 `<details
+  class="xref-ref-evidence">`/`<summary>Evidence</summary>` 展开
+  `.xref-ref-evidence-body`：已知 origins、`evidence[]` 条目数或
+  `unknown (missing/empty)`、每个 evidence 条目的 origin/relation/status/
+  confidence/confidence_scope/target/raw target/rank/via_alias（缺失字段
+  显示 `unknown`，畸形条目显示 `evidence entry unknown/malformed`）、
+  untargeted origins 及截断说明、flags（`evidence_partial`/
+  `origins_truncated`/`untargeted_origins_truncated`/`primary_is_final`/
+  `primary_conflict`/`candidates_truncated`，缺失为 `unknown`）、
+  `partial_reason`。所有 producer 名、字段值、源码/文本都经 `textContent`
+  纯文本渲染，不作为 HTML/命令执行；不做通用图/新筛选器。
+- **既有行为保持**：不改变 refs 顺序/去重/深分页/Load more、原 `.xref-ref`
+  点击导航、Preview 源码预览、#129 关系面板、#136 origin 筛选/错误重试/
+  迟到响应 ownership；展开证据不写 URL/history、不改主编辑器、不移动焦点；
+  共享 `viewEpoch`/`searchRequestSeq`/`detailEpoch` 只读比对不递增。
+  #136 的后端响应 `origins`/`evidence` 截断场景沿用真实 partial fixture，
+  缺失/空/畸形字段由受控 hermetic mock 覆盖。
+- **测试与复现**：
+  - `web/tests/xref-nav.spec.ts` 新增 4 项 hermetic（当前全量
+    `npm run test:ui` **296 passed**）：默认 merged 显示响应实际 producers/
+    重叠出处/expandable raw evidence/`textContent` 安全（含 HTML-like origin）
+    且展开零请求、URL-history-编辑器不变；显式 A 下只有 l1 标
+    `only l1 evidence`，`origins_truncated`/`evidence_partial`/
+    `primary_is_final=false`/`evidence[]` 缺失标 `known l1, full origin
+    evidence unknown`（不出现 only l1），filter A 响应 origin B 显示 B，
+    mixed 出处不标 fallback，筛选 l1 不标 fallback；缺失/空/畸形字段显示
+    unknown 不虚构、evidence-only/origins-only 部分数据提示、malformed
+    evidence 文本安全；continuation 切 B 后迟到 A/L1 响应不串来源，预览/
+    关系面板并存，展开证据零网络、URL-history-编辑器不变、原 ref 导航保持。
+  - `web/tests/xref-refs-origin-real.e2e.ts`（现共 **5 passed**，含 #136 4 项
+    + #139 新增 1 项）真实 Git A/B + 两 origin SCIP + 真实 TCP `xref serve
+    --snapshot` + Chromium：default 完整 223 行、显式 A 211 行、B 18 行、
+    l1 223 行逐行对拍真实 HTTP 响应 `origins`/`evidence`/partial 状态与
+    occurrence 顺序/范围；真实未覆盖文件 L1 fallback、双 origin 重叠、
+    evidence budget partial 均显示正确；特殊空格/`+`/`%`/Unicode origin
+    原样安全文本；展开证据/预览不增加 refs 请求或其它网络流量；原 ref 导航与
+    固定 pin 保持；与 #130/#134/#129 真实回归联跑 14 passed。
+  - 三种部署 base：`cd web && npm run test:build-base`；真实 e2e：`npm run build`
+    后 `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts xref-refs-origin-real.e2e.ts`。
+
 ## 10. `GET /api/v1/tree`
 
 旧请求：`path?`（目录前缀）、`depth?`（默认 1，上限 3）、`snapshot_id?`。

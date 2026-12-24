@@ -396,6 +396,12 @@ interface RefLocation {
   end_character: number
   start_byte?: number
   end_byte?: number
+  origins?: unknown
+  evidence?: unknown
+  untargeted_origins?: unknown
+  primary_conflict?: unknown
+  primary_is_final?: unknown
+  candidates_truncated?: unknown
   evidence_partial?: boolean
   partial_reason?: string | null
   origins_truncated?: boolean
@@ -10330,6 +10336,315 @@ function refsErrorInfo(error: unknown, origin: RefsFilterOrigin): RefsErrorInfo 
   }
 }
 
+interface RefOriginEvidenceInfo {
+  requestedOrigin: RefsFilterOrigin
+  origins: string[]
+  evidenceEntries: unknown[] | null
+  untargetedOrigins: string[]
+  originsFieldMissingOrEmpty: boolean
+  evidenceMissingOrEmpty: boolean
+  originsTruncated: boolean
+  evidencePartial: boolean
+  untargetedOriginsTruncated: boolean
+  primaryIsFinal: boolean | null
+  primaryConflict: boolean | null
+  candidatesTruncated: boolean | null
+  evidenceIncomplete: boolean
+  l1Fallback: boolean
+  l1FallbackIncomplete: boolean
+  partialReasons: string[]
+  originState: string
+}
+
+function refStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (
+      typeof item === 'string' &&
+      item.length > 0 &&
+      !seen.has(item)
+    ) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+function refEvidenceOrigin(entry: unknown): string | null {
+  if (
+    typeof entry !== 'object' ||
+    entry === null ||
+    Array.isArray(entry)
+  ) {
+    return null
+  }
+  const origin = (entry as Record<string, unknown>).origin
+  return typeof origin === 'string' && origin.length > 0 ? origin : null
+}
+
+function refFlagOrNull(value: unknown): boolean | null {
+  if (value === true) return true
+  if (value === false) return false
+  return null
+}
+
+function refFlagText(value: boolean | null): string {
+  return value === null ? 'unknown' : value ? 'true' : 'false'
+}
+
+function refFieldText(value: unknown): string {
+  if (value === undefined) return 'unknown'
+  if (value === null) return 'null'
+  if (typeof value === 'string') return value
+  if (
+    typeof value === 'number' ||
+    typeof value === 'boolean' ||
+    typeof value === 'bigint'
+  ) {
+    return String(value)
+  }
+  return 'unknown'
+}
+
+function refOriginEvidenceInfo(
+  ref: RefLocation,
+  requestedOrigin: RefsFilterOrigin,
+): RefOriginEvidenceInfo {
+  const directOrigins = refStringList(ref.origins)
+  const evidenceEntries = Array.isArray(ref.evidence) ? ref.evidence : null
+  const evidenceOrigins: string[] = []
+  const seenEvidenceOrigins = new Set<string>()
+  for (const entry of evidenceEntries ?? []) {
+    const origin = refEvidenceOrigin(entry)
+    if (origin !== null && !seenEvidenceOrigins.has(origin)) {
+      seenEvidenceOrigins.add(origin)
+      evidenceOrigins.push(origin)
+    }
+  }
+  const origins = directOrigins.length > 0 ? directOrigins : evidenceOrigins
+  const originsFieldMissingOrEmpty = directOrigins.length === 0
+  const evidenceMissingOrEmpty =
+    evidenceEntries === null || evidenceEntries.length === 0
+  const originsTruncatedFlag = refFlagOrNull(ref.origins_truncated)
+  const evidencePartialFlag = refFlagOrNull(ref.evidence_partial)
+  const untargetedTruncatedFlag = refFlagOrNull(
+    ref.untargeted_origins_truncated,
+  )
+  const primaryIsFinal = refFlagOrNull(ref.primary_is_final)
+  const primaryConflict = refFlagOrNull(ref.primary_conflict)
+  const candidatesTruncated = refFlagOrNull(ref.candidates_truncated)
+  const originsTruncated = originsTruncatedFlag === true
+  const evidencePartial = evidencePartialFlag === true
+  const untargetedOriginsTruncated = untargetedTruncatedFlag === true
+  const evidenceIncomplete =
+    originsTruncated ||
+    evidencePartial ||
+    untargetedOriginsTruncated ||
+    primaryIsFinal === false ||
+    originsFieldMissingOrEmpty ||
+    evidenceMissingOrEmpty
+  const l1Fallback =
+    requestedOrigin != null &&
+    requestedOrigin !== 'l1' &&
+    origins.length === 1 &&
+    origins[0] === 'l1'
+  const l1FallbackIncomplete = l1Fallback && evidenceIncomplete
+  const partialReasons: string[] = []
+  if (originsTruncated) partialReasons.push('origins_truncated=true')
+  if (evidencePartial) partialReasons.push('evidence_partial=true')
+  if (untargetedOriginsTruncated) {
+    partialReasons.push('untargeted_origins_truncated=true')
+  }
+  if (primaryIsFinal === false) partialReasons.push('primary_is_final=false')
+  if (originsFieldMissingOrEmpty) partialReasons.push('origins[] missing/empty')
+  if (evidenceMissingOrEmpty) partialReasons.push('evidence[] missing/empty')
+  const originState =
+    origins.length === 0
+      ? 'unknown'
+      : l1FallbackIncomplete
+        ? 'l1_fallback_partial'
+        : l1Fallback
+          ? 'l1_fallback_only'
+          : evidenceIncomplete
+            ? 'known_partial'
+            : 'known'
+  return {
+    requestedOrigin,
+    origins,
+    evidenceEntries,
+    untargetedOrigins: refStringList(ref.untargeted_origins),
+    originsFieldMissingOrEmpty,
+    evidenceMissingOrEmpty,
+    originsTruncated,
+    evidencePartial,
+    untargetedOriginsTruncated,
+    primaryIsFinal,
+    primaryConflict,
+    candidatesTruncated,
+    evidenceIncomplete,
+    l1Fallback,
+    l1FallbackIncomplete,
+    partialReasons,
+    originState,
+  }
+}
+
+function buildRefOriginEvidenceBlock(
+  ref: RefLocation,
+  requestedOrigin: RefsFilterOrigin,
+): HTMLElement {
+  const info = refOriginEvidenceInfo(ref, requestedOrigin)
+  const block = el('div', 'xref-ref-origin-block')
+  block.dataset.originState = info.originState
+  block.dataset.filterOrigin = requestedOrigin ?? ''
+  const originsLine = el('div', 'xref-ref-origins')
+  originsLine.dataset.originState = info.originState
+  originsLine.appendChild(el('span', 'xref-ref-origin-label', 'Origins: '))
+  if (info.origins.length > 0) {
+    for (const origin of info.origins) {
+      const chip = el('span', 'xref-ref-origin-chip', origin)
+      chip.dataset.origin = origin
+      originsLine.appendChild(chip)
+    }
+  } else {
+    originsLine.appendChild(
+      el(
+        'span',
+        'xref-ref-origin-unknown',
+        'unknown (response field missing or empty; not exhaustive)',
+      ),
+    )
+  }
+  if (info.l1Fallback) {
+    const fallback = el(
+      'span',
+      'xref-ref-origin-fallback',
+      info.l1FallbackIncomplete
+        ? 'L1 fallback · known l1, full origin evidence unknown'
+        : `L1 fallback · only l1 evidence (requested origin: ${requestedOrigin})`,
+    )
+    fallback.dataset.fallbackKind = info.l1FallbackIncomplete
+      ? 'partial'
+      : 'only-l1'
+    originsLine.appendChild(fallback)
+  }
+  if (info.evidenceIncomplete && info.origins.length > 0) {
+    const partialText = info.l1FallbackIncomplete
+      ? `Origin evidence incomplete (${info.partialReasons.join(', ')}); known l1, full origins unknown`
+      : `Origin evidence incomplete (${info.partialReasons.join(', ')}); known origins may not be exhaustive`
+    originsLine.appendChild(el('span', 'xref-ref-origin-partial', partialText))
+  }
+  block.appendChild(originsLine)
+
+  const details = el('details', 'xref-ref-evidence')
+  details.dataset.originState = info.originState
+  details.appendChild(el('summary', 'xref-ref-evidence-summary', 'Evidence'))
+  const detailBody = el('div', 'xref-ref-evidence-body')
+  const originsDetail = el('div', 'xref-ref-evidence-line')
+  originsDetail.append('Known origins: ')
+  if (info.origins.length > 0) {
+    info.origins.forEach((origin, index) => {
+      if (index > 0) originsDetail.append(' · ')
+      const value = el('span', 'xref-ref-evidence-origin', origin)
+      value.dataset.origin = origin
+      originsDetail.appendChild(value)
+    })
+  } else {
+    originsDetail.append('unknown')
+  }
+  detailBody.appendChild(originsDetail)
+  detailBody.appendChild(
+    el(
+      'div',
+      'xref-ref-evidence-line',
+      `evidence[]: ${
+        info.evidenceEntries === null
+          ? 'unknown (missing)'
+          : info.evidenceEntries.length === 0
+            ? 'unknown (empty)'
+            : `${info.evidenceEntries.length} entries`
+      }`,
+    ),
+  )
+  if (info.evidenceEntries !== null) {
+    info.evidenceEntries.forEach((entry, index) => {
+      const item = el('div', 'xref-ref-evidence-item')
+      if (
+        typeof entry === 'object' &&
+        entry !== null &&
+        !Array.isArray(entry)
+      ) {
+        const record = entry as Record<string, unknown>
+        const origin = refEvidenceOrigin(entry)
+        if (origin !== null) item.dataset.evidenceOrigin = origin
+        item.textContent =
+          `[${index + 1}] origin: ${refFieldText(record.origin)}` +
+          ` · relation: ${refFieldText(record.relation)}` +
+          ` · status: ${refFieldText(record.status)}` +
+          ` · confidence: ${refFieldText(record.confidence)}` +
+          ` · confidence_scope: ${refFieldText(record.confidence_scope)}` +
+          ` · target: ${refFieldText(record.target_symbol_id)}` +
+          ` · raw target: ${refFieldText(record.raw_target_symbol_id)}` +
+          ` · rank: ${refFieldText(record.rank)}` +
+          ` · via_alias: ${refFieldText(record.via_alias)}`
+      } else {
+        item.textContent = `[${index + 1}] evidence entry unknown/malformed`
+      }
+      detailBody.appendChild(item)
+    })
+  }
+  const untargetedLine = el('div', 'xref-ref-evidence-line')
+  untargetedLine.append('Untargeted origins: ')
+  if (info.untargetedOrigins.length > 0) {
+    info.untargetedOrigins.forEach((origin, index) => {
+      if (index > 0) untargetedLine.append(' · ')
+      const value = el('span', 'xref-ref-evidence-untargeted-origin', origin)
+      value.dataset.origin = origin
+      untargetedLine.appendChild(value)
+    })
+  } else {
+    untargetedLine.append('unknown')
+  }
+  if (info.untargetedOriginsTruncated) {
+    untargetedLine.append(' (truncated; not exhaustive)')
+  }
+  detailBody.appendChild(untargetedLine)
+  detailBody.appendChild(
+    el(
+      'div',
+      'xref-ref-evidence-line',
+      `flags: evidence_partial=${refFlagText(refFlagOrNull(ref.evidence_partial))}` +
+        ` · origins_truncated=${refFlagText(refFlagOrNull(ref.origins_truncated))}` +
+        ` · untargeted_origins_truncated=${refFlagText(refFlagOrNull(ref.untargeted_origins_truncated))}` +
+        ` · primary_is_final=${refFlagText(info.primaryIsFinal)}` +
+        ` · primary_conflict=${refFlagText(info.primaryConflict)}` +
+        ` · candidates_truncated=${refFlagText(info.candidatesTruncated)}`,
+    ),
+  )
+  if (typeof ref.partial_reason === 'string' && ref.partial_reason.length > 0) {
+    detailBody.appendChild(
+      el(
+        'div',
+        'xref-ref-evidence-line xref-ref-evidence-partial-reason',
+        `partial_reason: ${ref.partial_reason}`,
+      ),
+    )
+  }
+  detailBody.appendChild(
+    el(
+      'div',
+      'xref-ref-evidence-line xref-ref-evidence-note',
+      'Missing or empty fields are unknown; origin/evidence data may not be exhaustive.',
+    ),
+  )
+  details.appendChild(detailBody)
+  block.appendChild(details)
+  return block
+}
+
 async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   if (detail !== detailEpoch) return
   invalidateRelationshipsPanel()
@@ -10606,7 +10921,6 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
             recordChar: r.start_character,
           })
         }
-        refRow.appendChild(b)
         const preview = el(
           'button',
           'file-link xref-ref-preview-open',
@@ -10625,7 +10939,10 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           if (detail !== detailEpoch || !box.isConnected) return
           void openRefPreview(r, symbolId, detail, preview, box)
         }
-        refRow.appendChild(preview)
+        const rowMain = el('div', 'xref-ref-row-main')
+        rowMain.append(b, preview)
+        refRow.appendChild(rowMain)
+        refRow.appendChild(buildRefOriginEvidenceBlock(r, spec.origin))
         body.appendChild(refRow)
       }
       if (res.references.length === 0 && view.shown === 0) {

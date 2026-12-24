@@ -604,6 +604,132 @@ async function assertRenderedRowsMatch(page: Page, oracle: RefLocation[]) {
   expect(await renderedRows(page)).toEqual(oracle.map(expectedRow))
 }
 
+function expectedEvidenceSummary(
+  ref: RefLocation,
+  requestedOrigin: string | null,
+) {
+  const directOrigins = Array.isArray(ref.origins)
+    ? ref.origins.filter(
+        (origin): origin is string =>
+          typeof origin === 'string' && origin.length > 0,
+      )
+    : []
+  const evidenceEntries = Array.isArray(ref.evidence) ? ref.evidence : null
+  const evidenceOrigins: string[] = []
+  for (const entry of evidenceEntries ?? []) {
+    const origin =
+      typeof entry === 'object' && entry !== null
+        ? (entry as RefEvidence).origin
+        : undefined
+    if (
+      typeof origin === 'string' &&
+      origin.length > 0 &&
+      !evidenceOrigins.includes(origin)
+    ) {
+      evidenceOrigins.push(origin)
+    }
+  }
+  const origins =
+    directOrigins.length > 0
+      ? [...new Set(directOrigins)]
+      : evidenceOrigins
+  const originsMissingOrEmpty = directOrigins.length === 0
+  const evidenceMissingOrEmpty =
+    evidenceEntries === null || evidenceEntries.length === 0
+  const incomplete =
+    ref.origins_truncated === true ||
+    ref.evidence_partial === true ||
+    ref.untargeted_origins_truncated === true ||
+    ref.primary_is_final === false ||
+    originsMissingOrEmpty ||
+    evidenceMissingOrEmpty
+  const fallback =
+    requestedOrigin != null &&
+    requestedOrigin !== 'l1' &&
+    origins.length === 1 &&
+    origins[0] === 'l1'
+  const fallbackKind = fallback ? (incomplete ? 'partial' : 'only-l1') : null
+  const reasons: string[] = []
+  if (ref.origins_truncated === true) reasons.push('origins_truncated=true')
+  if (ref.evidence_partial === true) reasons.push('evidence_partial=true')
+  if (ref.untargeted_origins_truncated === true) {
+    reasons.push('untargeted_origins_truncated=true')
+  }
+  if (ref.primary_is_final === false) reasons.push('primary_is_final=false')
+  if (originsMissingOrEmpty) reasons.push('origins[] missing/empty')
+  if (evidenceMissingOrEmpty) reasons.push('evidence[] missing/empty')
+  const state =
+    origins.length === 0
+      ? 'unknown'
+      : fallback && incomplete
+        ? 'l1_fallback_partial'
+        : fallback
+          ? 'l1_fallback_only'
+          : incomplete
+            ? 'known_partial'
+            : 'known'
+  return {
+    filterOrigin: requestedOrigin ?? '',
+    state,
+    chips: origins,
+    fallbackKind,
+    fallbackText: fallback
+      ? incomplete
+        ? 'L1 fallback · known l1, full origin evidence unknown'
+        : `L1 fallback · only l1 evidence (requested origin: ${requestedOrigin})`
+      : null,
+    originPartialText:
+      incomplete && origins.length > 0
+        ? fallback && incomplete
+          ? `Origin evidence incomplete (${reasons.join(', ')}); known l1, full origins unknown`
+          : `Origin evidence incomplete (${reasons.join(', ')}); known origins may not be exhaustive`
+        : null,
+    rowPartialText:
+      ref.evidence_partial ||
+      ref.origins_truncated ||
+      ref.untargeted_origins_truncated
+        ? (ref.partial_reason ?? 'partial evidence')
+        : null,
+  }
+}
+
+async function renderedEvidenceSummaries(page: Page) {
+  return page.locator('.xref-ref-row').evaluateAll((rows) =>
+    rows.map((row) => {
+      const block = row.querySelector(
+        '.xref-ref-origin-block',
+      ) as HTMLElement | null
+      const fallback = row.querySelector(
+        '.xref-ref-origin-fallback',
+      ) as HTMLElement | null
+      const originPartial = row.querySelector('.xref-ref-origin-partial')
+      const rowPartial = row.querySelector('.xref-ref-partial')
+      return {
+        filterOrigin: block?.dataset.filterOrigin ?? '',
+        state: block?.dataset.originState ?? '',
+        chips: Array.from(row.querySelectorAll('.xref-ref-origin-chip')).map(
+          (el) => el.textContent ?? '',
+        ),
+        fallbackKind: fallback?.dataset.fallbackKind ?? null,
+        fallbackText: fallback?.textContent ?? null,
+        originPartialText: originPartial?.textContent ?? null,
+        rowPartialText: rowPartial?.textContent ?? null,
+      }
+    }),
+  )
+}
+
+async function assertRenderedEvidenceMatches(
+  page: Page,
+  refs: RefLocation[],
+  requestedOrigin: string | null,
+) {
+  await expect(page.locator('.xref-ref-row')).toHaveCount(refs.length)
+  expect(await renderedEvidenceSummaries(page)).toEqual(
+    refs.map((ref) => expectedEvidenceSummary(ref, requestedOrigin)),
+  )
+}
+
 async function assertPartialNote(page: Page, pageOracle: RefsPage) {
   const expected =
     pageOracle.evidence_budget_reached === true ||
@@ -1664,4 +1790,220 @@ test('real-server origin filter retry uses the captured real request, recovers a
     page.locator('.xref-refs .xref-refs-empty'),
   ).toContainText('complete empty result')
   await expect(page.locator('.xref-refs-origin-apply')).toBeFocused()
+})
+
+test('real-server per-row origin evidence matches HTTP oracle for default/A/B/l1 full pages with fallback/partial, safe raw text, preview and zero extra requests', async ({
+  page,
+}) => {
+  const allRequests: string[] = []
+  const refsRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    allRequests.push(url.toString())
+    if (url.pathname.endsWith('/api/v1/refs')) refsRequests.push(url)
+  })
+  await openTargetXref(page, serverA!, genA, symbolA)
+  await assertRenderedEvidenceMatches(
+    page,
+    oracleDefaultA.pages[0].references,
+    null,
+  )
+  expect(await page.locator('.xref-ref-origin-fallback').count()).toBe(0)
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  const editorBefore = (await page.locator('.cm-content').textContent()) ?? ''
+  const allBeforeExpand = allRequests.length
+  const refsBeforeExpand = refsRequests.length
+  const firstRow = page.locator('.xref-ref-row').first()
+  await expect(firstRow.locator('.xref-ref-origin-chip')).toHaveText([
+    ORIGIN_A,
+  ])
+  await firstRow.locator('.xref-ref-evidence summary').click()
+  await expect(firstRow.locator('.xref-ref-evidence')).toHaveAttribute(
+    'open',
+    '',
+  )
+  await expect(firstRow.locator('.xref-ref-evidence-item')).toHaveCount(1)
+  await expect(firstRow.locator('.xref-ref-evidence-item')).toContainText(
+    `origin: ${ORIGIN_A}`,
+  )
+  await firstRow.locator('.xref-ref-evidence summary').click()
+  await page.waitForTimeout(100)
+  expect(allRequests.length).toBe(allBeforeExpand)
+  expect(refsRequests.length).toBe(refsBeforeExpand)
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+  expect(await page.locator('.cm-content').textContent()).toBe(editorBefore)
+
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(223)
+  await assertRenderedEvidenceMatches(page, oracleDefaultA.references, null)
+  await expect(page.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  const sharedIndex = oracleDefaultA.references.findIndex(
+    (ref) => ref.path === 'src/shared.c' && ref.start_line === 0,
+  )
+  const sharedRow = page.locator('.xref-ref-row').nth(sharedIndex)
+  await expect(sharedRow.locator('.xref-ref-origin-chip')).toHaveText([
+    ORIGIN_A,
+    ORIGIN_B,
+  ])
+  await sharedRow.locator('.xref-ref-evidence summary').click()
+  await expect(sharedRow.locator('.xref-ref-evidence-item')).toHaveCount(2)
+  await expect(
+    sharedRow.locator('.xref-ref-evidence-item').nth(0),
+  ).toContainText(`origin: ${ORIGIN_A}`)
+  await expect(
+    sharedRow.locator('.xref-ref-evidence-item').nth(1),
+  ).toContainText(`origin: ${ORIGIN_B}`)
+  await expect(sharedRow.locator('img, script')).toHaveCount(0)
+  const partialIndexDefault = oracleDefaultA.references.findIndex(
+    (ref) => ref.path === 'src/partial.c',
+  )
+  const partialRow = page.locator('.xref-ref-row').nth(partialIndexDefault)
+  await expect(partialRow.locator('.xref-ref-origin-chip')).toHaveText([
+    ORIGIN_A,
+  ])
+  await expect(partialRow.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  await expect(partialRow.locator('.xref-ref-origin-partial')).toContainText(
+    'evidence_partial=true',
+  )
+  await expect(partialRow.locator('.xref-ref-origin-partial')).toContainText(
+    'primary_is_final=false',
+  )
+  const allBeforePartialExpand = allRequests.length
+  const refsBeforePartialExpand = refsRequests.length
+  await partialRow.locator('.xref-ref-evidence summary').click()
+  await expect(partialRow.locator('.xref-ref-evidence-body')).toContainText(
+    'evidence_partial=true',
+  )
+  await expect(partialRow.locator('.xref-ref-evidence-body')).toContainText(
+    'primary_is_final=false',
+  )
+  await expect(partialRow.locator('.xref-ref-evidence-body')).toContainText(
+    'occurrence evidence budget reached',
+  )
+  await page.waitForTimeout(100)
+  expect(allRequests.length).toBe(allBeforePartialExpand)
+  expect(refsRequests.length).toBe(refsBeforePartialExpand)
+
+  await applyOrigin(page, ORIGIN_A)
+  await assertRenderedEvidenceMatches(
+    page,
+    oracleAA.pages[0].references,
+    ORIGIN_A,
+  )
+  await expect(page.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(211)
+  await assertRenderedEvidenceMatches(page, oracleAA.references, ORIGIN_A)
+  const fallbackRowsA = oracleAA.references.filter(
+    (ref) =>
+      Array.isArray(ref.origins) &&
+      ref.origins.length === 1 &&
+      ref.origins[0] === 'l1',
+  )
+  expect(fallbackRowsA.length).toBeGreaterThan(0)
+  const fallbackMarkersA = page.locator('.xref-ref-origin-fallback')
+  await expect(fallbackMarkersA).toHaveCount(fallbackRowsA.length)
+  for (let i = 0; i < fallbackRowsA.length; i += 1) {
+    await expect(fallbackMarkersA.nth(i)).toContainText('L1 fallback')
+    await expect(fallbackMarkersA.nth(i)).toContainText('only l1 evidence')
+    await expect(fallbackMarkersA.nth(i)).toContainText(
+      `requested origin: ${ORIGIN_A}`,
+    )
+    await expect(fallbackMarkersA.nth(i)).not.toContainText(
+      'full origin evidence unknown',
+    )
+  }
+  const partialIndexA = oracleAA.references.findIndex(
+    (ref) => ref.path === 'src/partial.c',
+  )
+  const partialA = page.locator('.xref-ref-row').nth(partialIndexA)
+  await expect(partialA.locator('.xref-ref-origin-chip')).toHaveText([
+    ORIGIN_A,
+  ])
+  await expect(partialA.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  await expect(partialA.locator('.xref-ref-origin-partial')).toContainText(
+    'evidence_partial=true',
+  )
+  const fallbackIndexA = oracleAA.references.findIndex(
+    (ref) => ref.path === 'src/l1_only.c',
+  )
+  const fallbackRowA = page.locator('.xref-ref-row').nth(fallbackIndexA)
+  await expect(fallbackRowA.locator('.xref-ref-origin-chip')).toHaveText([
+    'l1',
+  ])
+  const allBeforeFallbackExpand = allRequests.length
+  const refsBeforeFallbackExpand = refsRequests.length
+  await fallbackRowA.locator('.xref-ref-evidence summary').click()
+  await expect(fallbackRowA.locator('.xref-ref-evidence-body')).toContainText(
+    'Known origins: l1',
+  )
+  await expect(fallbackRowA.locator('.xref-ref-evidence-body')).toContainText(
+    'evidence_partial=false',
+  )
+  await page.waitForTimeout(100)
+  expect(allRequests.length).toBe(allBeforeFallbackExpand)
+  expect(refsRequests.length).toBe(refsBeforeFallbackExpand)
+
+  await applyOrigin(page, ORIGIN_B)
+  await assertRenderedEvidenceMatches(page, oracleBA.references, ORIGIN_B)
+  const fallbackRowsB = oracleBA.references.filter(
+    (ref) =>
+      Array.isArray(ref.origins) &&
+      ref.origins.length === 1 &&
+      ref.origins[0] === 'l1',
+  )
+  expect(fallbackRowsB.length).toBeGreaterThan(0)
+  await expect(page.locator('.xref-ref-origin-fallback')).toHaveCount(
+    fallbackRowsB.length,
+  )
+  await expect(page.locator('.xref-ref-origin-fallback').first()).toContainText(
+    `requested origin: ${ORIGIN_B}`,
+  )
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+
+  await applyOrigin(page, 'l1')
+  await assertRenderedEvidenceMatches(
+    page,
+    oracleL1A.pages[0].references,
+    'l1',
+  )
+  await expect(page.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(223)
+  await assertRenderedEvidenceMatches(page, oracleL1A.references, 'l1')
+  await expect(page.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+
+  await applyOrigin(page, null)
+  await assertRenderedEvidenceMatches(
+    page,
+    oracleDefaultA.pages[0].references,
+    null,
+  )
+  const refsBeforePreview = refsRequests.length
+  await page.locator('.xref-ref-preview-open').first().click()
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText(
+    'GEN A A',
+  )
+  expect(refsRequests.length).toBe(refsBeforePreview)
+  const allBeforeDetails = allRequests.length
+  await page.locator('.xref-ref-evidence summary').first().click()
+  await page.waitForTimeout(100)
+  expect(refsRequests.length).toBe(refsBeforePreview)
+  expect(allRequests.length).toBe(allBeforeDetails)
+  await expect(page.locator('.xref-ref-preview-panel')).toContainText(
+    'GEN A A',
+  )
+
+  const firstRef = oracleDefaultA.references[0]
+  await page.locator('.xref-ref').first().click()
+  await expect(page.locator('#filebar')).toContainText(firstRef.path)
+  const navigated = new URL(page.url())
+  expect(navigated.searchParams.get('path')).toBe(firstRef.path)
+  expect(navigated.searchParams.get('snapshot_id')).toBe(genA)
+  expect(navigated.searchParams.get('line')).toBe(
+    String(firstRef.start_line + 1),
+  )
+  expect(refsRequests).toHaveLength(8)
 })

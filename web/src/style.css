@@ -1858,6 +1858,13 @@ body.xref-resizing {
 
 .xref-ref-row {
   display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.xref-ref-row-main {
+  display: flex;
   align-items: stretch;
   gap: 4px;
   min-width: 0;
@@ -1866,6 +1873,108 @@ body.xref-resizing {
 .xref-ref-row .xref-ref {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+.xref-ref-origin-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 0 0 3px 2px;
+}
+
+.xref-ref-origins {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 5px;
+  min-width: 0;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.xref-ref-origin-label {
+  color: var(--muted);
+}
+
+.xref-ref-origin-chip,
+.xref-ref-evidence-origin,
+.xref-ref-evidence-untargeted-origin {
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 4px;
+  font-family: var(--mono);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.xref-ref-origin-unknown {
+  color: #9a6700;
+  font-style: italic;
+  overflow-wrap: anywhere;
+}
+
+.xref-ref-origin-fallback {
+  color: #9a6700;
+  background: #fff8c5;
+  border: 1px solid #d4a72c;
+  border-radius: 3px;
+  padding: 0 4px;
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.xref-ref-origin-partial {
+  color: #9a6700;
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.xref-ref-evidence {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.xref-ref-evidence-summary {
+  cursor: pointer;
+  font-size: 10px;
+  color: var(--muted);
+  user-select: none;
+  width: fit-content;
+}
+
+.xref-ref-evidence-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.xref-ref-evidence-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 0 10px;
+  padding-left: 6px;
+  border-left: 2px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.xref-ref-evidence-line,
+.xref-ref-evidence-item {
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.xref-ref-evidence-item {
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.xref-ref-evidence-note {
+  font-style: italic;
 }
 
 .xref-ref-preview-open,
