@@ -3934,6 +3934,65 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
   - 三种部署 base：`cd web && npm run test:build-base`；真实 e2e：`npm run build`
     后 `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts xref-refs-origin-real.e2e.ts`。
 
+## 9.7 xref-index 库层：引用按精确文件路径筛选（#141）
+
+**范围**：仅在 `xref_index::store::Store` 库层新增功能，无 HTTP/Web/MCP
+新入口、无 schema/格式升级、无全局索引重建；既有未加 path 过滤的库方法/
+行为不变。
+
+- **API**：
+  - `Store::refs_for_symbol_page_with_exact_path(snapshot_id, symbol_id,
+    limit, offset, origin, path) -> Result<RefPathPage, RefPathQueryError>`
+  - `Store::refs_for_symbol_page_after_with_exact_path(snapshot_id, symbol_id,
+    limit, origin, path, &RefPathCursor) -> Result<RefPathPage, RefPathQueryError>`
+  - 导出 `RefPathCursor`/`RefPathPage`/`RefPathQueryError`。`path` 是单个
+    精确、规范化的索引内相对路径（非空、≤4096 字节、正斜杠分隔、无
+    control/`\`/`:`、无绝对路径/`.`/`..`/空段）；不做 glob、前缀/子串、大小写、
+    Unicode NFC/NFD 或 `%`/`+`/空格归一化，只接受单个 path。无其它筛选维度。
+- **索引复用与证明**：默认 merged 复用 `ref_occurrence_keys` 的
+  `(symbol_id, path, start_byte, end_byte)` 主键 seek；显式 origin（含未知
+  origin 映射 `l1`、L1 fallback、alias 双 posting）复用
+  `ref_origin_occurrence_keys` 的 `(origin, symbol_id, path, start_byte,
+  end_byte)` seek；path 是 PK 等值前缀，游标用
+  `(start_byte, end_byte) > (...)` 续页。`EXPLAIN QUERY PLAN` 单测断言
+  `SEARCH ... USING PRIMARY KEY` 且含 `path=?`、无 `SCAN`、无 `TEMP B-TREE`；
+  不先取 symbol 页再本地过滤，也不在 occurrence 证据扩展后过滤。
+- **语义一致性**：选定 occurrence 后复用既有完整证据扩展、row/target/
+  evidence 聚合预算与 partial 逻辑；与同 pin 的未过滤 `refs_for_symbol_page*`
+  按 `loc.path == path` 过滤后的顺序、坐标、去重、alias/混合/未覆盖
+  L1 fallback、逐行 evidence/partial 逐字段一致。`RefPathPage` 返回
+  `limit`、`terminal`、`next_cursor`、`partial`、`budget_reached`/
+  `budget_reason` 及实际工作计数 `posting_rows_fetched`、
+  `ref_rows_scanned`、`target_rows_scanned`、`evidence_tuples_scanned`、
+  `sqlite_vm_steps`。no-hit/路径不存在是完整空（`terminal=true`、
+  `partial=false`、`posting_rows_fetched=0`），不读工作区/HEAD/CURRENT。
+- **拒绝/不可用**：
+  - 快照 pin 必须等于 Store 打开的 generation（缺 generation meta 报
+    `SnapshotUnavailable`，错 pin 报 `SnapshotMismatch`）。
+  - `RefPathCursor` 绑定 snapshot/symbol/origin/path 与最后 occurrence 坐标；
+    跨任一条件续页报 `CursorConditionMismatch`；非法 path/limit/offset 分别报
+    `InvalidPath`/`InvalidLimit`/`InvalidOffset`（limit 1..=1000、offset
+    ≤10000；cursor 方法仅 offset=0）。
+  - 仅接受 immutable read-only 固定 generation；writable/mutable Store 报
+    `MutableStoreUnavailable`。旧格式缺默认/显式物化 posting 表或 marker 时
+    报 `PostingsUnavailable { snapshot_id, required }` 并在错误中给出 fresh
+    rebuild 指引；不隐式建索引、不写模式、不静默回退全表 scan，也不宣称旧库
+    支持。既有未过滤查询在该场景仍保持原行为。
+- **测试与规模证据**：`crates/xref-index/tests/refs_exact_path.rs` 6 项：
+  默认/显式 origin/未知 origin/l1/L1 fallback/alias/重叠混合/未覆盖的完整
+  unfiltered oracle 对照（路径前缀相同不同文件、字面 CJK/空格/`+`/`%`、
+  NFC/NFD、同名目录、多 page size/offset/cursor、尾部/no-hit）；cursor
+  绑定与输入/legacy/mutable 负控；dense occurrence 与 page budget partial；
+  真实 Git A/B 快照 + 两 origin SCIP 夹具的逐行 oracle、rename 旧路径空、
+  alias 与 L1 fallback；`store.rs` 另有 EXPLAIN QUERY PLAN 单测。
+  10k→100k 非目标 posting 实测（每页 limit=20；括号内为真实
+  `sqlite_vm_steps`，`posting_rows_fetched` 恒为 21，missing 为 0）：
+  目标首页 1663/1663，目标高密度深页（cursor 在 10k 目标 occurrence 第
+  9000 个之后，返回 20 行）1763/1763，missing path 13/13，显式 origin 首页
+  1485/1485；非目标增长不增加 VM steps/访问行数。
+  复现：`cargo test -p xref-index --test refs_exact_path` 与
+  `cargo test -p xref-index --lib exact_path_postings_plans`。
+
 ## 10. `GET /api/v1/tree`
 
 旧请求：`path?`（目录前缀）、`depth?`（默认 1，上限 3）、`snapshot_id?`。

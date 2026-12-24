@@ -26,8 +26,9 @@ pub use search::{
     SearchOutcome, Searcher, SearcherBindingError, DEFAULT_AST_PLANNER_BUDGET,
 };
 pub use store::{
-    RelationshipDirection, RelationshipEdge, RelationshipPage, RelationshipQueryError, Store,
-    DEFAULT_RELATIONSHIP_LIMIT, MAX_RELATIONSHIP_LIMIT,
+    RefPathCursor, RefPathPage, RefPathQueryError, RelationshipDirection, RelationshipEdge,
+    RelationshipPage, RelationshipQueryError, Store, DEFAULT_RELATIONSHIP_LIMIT,
+    MAX_RELATIONSHIP_LIMIT,
 };
 pub use symbol_location::{
     SymbolIdentity, SymbolLocation, SymbolLocationQueryError, SymbolLocationResolution,

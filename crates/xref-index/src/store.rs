@@ -21,6 +21,8 @@ use thiserror::Error;
 
 use xref_core::path::path_lookup_key;
 
+use crate::symbol_location::is_safe_repo_relative_path;
+
 /// Identity conflicts (ambiguous or kind-incompatible overlaps). Aggregated
 /// process-wide; never logged per request.
 static ALIAS_CONFLICTS: AtomicU64 = AtomicU64::new(0);
@@ -97,6 +99,42 @@ const REFS_ORIGIN_POSTINGS_KEYS_SQL: &str = "SELECT path, file_id, start_byte, e
      ORDER BY path, start_byte, end_byte
      LIMIT ?6";
 
+/// Exact-path posting seeks. `path=?` is an equality prefix immediately after
+/// the identity prefix, so non-target paths are pruned by the ordered primary
+/// key; no post-filtering or prefix-page re-walk is performed.
+const REFS_EXACT_PATH_POSTINGS_KEYS_SQL: &str = "SELECT path, file_id, start_byte, end_byte,
+            line, col, end_line, end_col
+     FROM ref_occurrence_keys
+     WHERE symbol_id=?1 AND path=?2
+     ORDER BY start_byte, end_byte
+     LIMIT ?3";
+
+const REFS_EXACT_PATH_POSTINGS_KEYS_AFTER_SQL: &str = "SELECT path, file_id, start_byte, end_byte,
+            line, col, end_line, end_col
+     FROM ref_occurrence_keys
+     WHERE symbol_id=?1 AND path=?2
+       AND (start_byte, end_byte) > (?3, ?4)
+     ORDER BY start_byte, end_byte
+     LIMIT ?5";
+
+const REFS_ORIGIN_EXACT_PATH_POSTINGS_KEYS_SQL: &str = "SELECT path, file_id, start_byte, end_byte,
+            line, col, end_line, end_col
+     FROM ref_origin_occurrence_keys
+     WHERE origin=?1 AND symbol_id=?2 AND path=?3
+     ORDER BY start_byte, end_byte
+     LIMIT ?4";
+
+const REFS_ORIGIN_EXACT_PATH_POSTINGS_KEYS_AFTER_SQL: &str =
+    "SELECT path, file_id, start_byte, end_byte,
+            line, col, end_line, end_col
+     FROM ref_origin_occurrence_keys
+     WHERE origin=?1 AND symbol_id=?2 AND path=?3
+       AND (start_byte, end_byte) > (?4, ?5)
+     ORDER BY start_byte, end_byte
+     LIMIT ?6";
+
+const REF_PATH_ALGORITHM: &str = "sqlite_ref_occurrence_keys_exact_path_pk_seek";
+
 /// Opaque keyset position for refs paging. The caller encodes ownership
 /// (snapshot/symbol/origin) alongside this last occurrence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +165,103 @@ impl std::ops::Deref for RefsPage {
     fn deref(&self) -> &Self::Target {
         &self.locations
     }
+}
+
+/// Continuation cursor for exact-path reference paging. Every condition is
+/// embedded in the cursor and checked by the store: reusing a cursor with a
+/// different snapshot, symbol, origin or path is a typed error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefPathCursor {
+    pub snapshot_id: String,
+    pub symbol_id: i64,
+    pub origin: Option<String>,
+    pub path: String,
+    pub start_byte: u32,
+    pub end_byte: u32,
+}
+
+/// One bounded keyset page for references restricted to one exact index path.
+/// `terminal` is true only when the bounded enumeration is complete and no
+/// continuation exists; budget-cut pages keep `budget_reached=true` and a
+/// `next_cursor` when a returned occurrence exists. `posting_rows_fetched` and
+/// `sqlite_vm_steps` are real measured work counters for the underlying
+/// posting/expansion SQLite statements.
+#[derive(Debug)]
+pub struct RefPathPage {
+    pub algorithm: &'static str,
+    pub snapshot_id: String,
+    pub symbol_id: i64,
+    pub origin: Option<String>,
+    pub path: String,
+    pub limit: usize,
+    pub locations: Vec<XrefLocation>,
+    pub terminal: bool,
+    /// True when `budget_reached` or any returned occurrence's evidence was
+    /// cut by the existing per-occurrence/aggregate evidence budget.
+    pub partial: bool,
+    pub next_cursor: Option<RefPathCursor>,
+    pub budget_reached: bool,
+    pub budget_reason: Option<String>,
+    pub ref_rows_scanned: usize,
+    pub target_rows_scanned: usize,
+    pub evidence_tuples_scanned: usize,
+    pub posting_rows_fetched: usize,
+    pub sqlite_vm_steps: usize,
+}
+
+impl std::ops::Deref for RefPathPage {
+    type Target = Vec<XrefLocation>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.locations
+    }
+}
+
+/// Typed errors for exact-path reference queries. The API deliberately fails
+/// closed when a fixed snapshot lacks the materialized postings instead of
+/// scanning all refs, rebuilding an index or opening a write transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RefPathQueryError {
+    #[error("reference path snapshot pin {requested:?} does not match loaded snapshot {loaded:?}")]
+    SnapshotMismatch { requested: String, loaded: String },
+    #[error("reference path query requires a loaded snapshot generation id")]
+    SnapshotUnavailable,
+    #[error("invalid exact index path filter: {reason}")]
+    InvalidPath { reason: &'static str },
+    #[error("reference path page limit {limit} must be between 1 and {max}")]
+    InvalidLimit { limit: usize, max: usize },
+    #[error("reference path page offset {offset} must be at most {max}")]
+    InvalidOffset { offset: usize, max: usize },
+    #[error("reference path cursor continuation requires offset=0, got {offset}")]
+    CursorWithOffset { offset: usize },
+    #[error(
+        "reference path cursor is bound to {condition} {cursor_value:?}, not requested {requested_value:?}"
+    )]
+    CursorConditionMismatch {
+        condition: &'static str,
+        cursor_value: String,
+        requested_value: String,
+    },
+    #[error(
+        "reference path query unavailable for snapshot {snapshot_id:?}: required materialized posting {required} is missing; rebuild a fresh fixed snapshot in a new output directory (no implicit rebuild, fallback scan or write is performed)"
+    )]
+    PostingsUnavailable {
+        snapshot_id: String,
+        required: &'static str,
+    },
+    #[error(
+        "reference path query requires an immutable read-only fixed snapshot; writable/mutable stores are rejected"
+    )]
+    MutableStoreUnavailable,
+    #[error("reference path query storage error: {message}")]
+    Storage { message: String },
+}
+
+struct RefsQueryInternal {
+    page: RefsPage,
+    posting_rows_fetched: usize,
+    sqlite_vm_steps: usize,
+    has_more_keys: bool,
 }
 
 const REFS_PAGE_KEYS_SQL: &str = "SELECT r.file_id, r.start_byte, r.end_byte,
@@ -4248,8 +4383,15 @@ impl Store {
         // Legacy unbounded helper: keep it bounded and fail loudly instead of
         // returning a silently truncated collection. Callers that need pages
         // must use `refs_for_symbol_page*`.
-        let page =
-            self.refs_for_symbol_query(symbol_id, Some(REFS_PAGE_LIMIT_MAX + 1), 0, None, None)?;
+        let result = self.refs_for_symbol_query_internal(
+            symbol_id,
+            Some(REFS_PAGE_LIMIT_MAX + 1),
+            0,
+            None,
+            None,
+            None,
+        )?;
+        let page = result.page;
         if page.budget_reached || page.locations.len() > REFS_PAGE_LIMIT_MAX {
             anyhow::bail!(
                 "reference set exceeds the bounded Store helper; use refs_for_symbol_page* (reason: {})",
@@ -4279,7 +4421,217 @@ impl Store {
         origin: Option<&str>,
         after: &RefOccurrenceCursor,
     ) -> Result<RefsPage> {
-        self.refs_for_symbol_query(symbol_id, Some(limit), 0, origin, Some(after))
+        self.refs_for_symbol_query_internal(symbol_id, Some(limit), 0, origin, Some(after), None)
+            .map(|result| result.page)
+    }
+
+    /// Bounded keyset page of a symbol's references restricted to one exact,
+    /// normalized index-relative file path. Only immutable fixed snapshots
+    /// with materialized postings are accepted; missing postings return a
+    /// typed unavailable error with rebuild guidance instead of scanning all
+    /// refs or opening a write path.
+    pub fn refs_for_symbol_page_with_exact_path(
+        &self,
+        snapshot_id: &str,
+        symbol_id: i64,
+        limit: usize,
+        offset: usize,
+        origin: Option<&str>,
+        path: &str,
+    ) -> Result<RefPathPage, RefPathQueryError> {
+        self.refs_for_symbol_exact_path_query(
+            snapshot_id,
+            symbol_id,
+            limit,
+            offset,
+            origin,
+            path,
+            None,
+        )
+    }
+
+    /// Keyset continuation for exact-path references. The cursor is bound to
+    /// snapshot/symbol/origin/path and to the last returned occurrence; the
+    /// store rejects any cross-condition reuse.
+    pub fn refs_for_symbol_page_after_with_exact_path(
+        &self,
+        snapshot_id: &str,
+        symbol_id: i64,
+        limit: usize,
+        origin: Option<&str>,
+        path: &str,
+        after: &RefPathCursor,
+    ) -> Result<RefPathPage, RefPathQueryError> {
+        self.refs_for_symbol_exact_path_query(
+            snapshot_id,
+            symbol_id,
+            limit,
+            0,
+            origin,
+            path,
+            Some(after),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refs_for_symbol_exact_path_query(
+        &self,
+        snapshot_id: &str,
+        symbol_id: i64,
+        limit: usize,
+        offset: usize,
+        origin: Option<&str>,
+        path: &str,
+        after: Option<&RefPathCursor>,
+    ) -> Result<RefPathPage, RefPathQueryError> {
+        let storage = |error: &dyn std::fmt::Display| RefPathQueryError::Storage {
+            message: error.to_string(),
+        };
+        if !is_safe_repo_relative_path(path) {
+            return Err(RefPathQueryError::InvalidPath {
+                reason: "path must be a normalized index-relative path (non-empty, <=4096 bytes, no control/backslash/colon/absolute/traversal/empty component)",
+            });
+        }
+        if limit == 0 || limit > REFS_PAGE_LIMIT_MAX {
+            return Err(RefPathQueryError::InvalidLimit {
+                limit,
+                max: REFS_PAGE_LIMIT_MAX,
+            });
+        }
+        if offset > REFS_PAGE_OFFSET_MAX {
+            return Err(RefPathQueryError::InvalidOffset {
+                offset,
+                max: REFS_PAGE_OFFSET_MAX,
+            });
+        }
+        if after.is_some() && offset != 0 {
+            return Err(RefPathQueryError::CursorWithOffset { offset });
+        }
+        let loaded = self
+            .get_meta("generation")
+            .map_err(|error| storage(&error))?
+            .filter(|value| !value.is_empty())
+            .ok_or(RefPathQueryError::SnapshotUnavailable)?;
+        if snapshot_id != loaded {
+            return Err(RefPathQueryError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded,
+            });
+        }
+        if let Some(cursor) = after {
+            let requested_origin = origin.map(str::to_string);
+            let checks: [(&'static str, String, String); 4] = [
+                ("snapshot", cursor.snapshot_id.clone(), loaded.clone()),
+                (
+                    "symbol",
+                    cursor.symbol_id.to_string(),
+                    symbol_id.to_string(),
+                ),
+                (
+                    "origin",
+                    format!("{:?}", cursor.origin),
+                    format!("{:?}", requested_origin),
+                ),
+                ("path", cursor.path.clone(), path.to_string()),
+            ];
+            for (condition, cursor_value, requested_value) in checks {
+                if cursor_value != requested_value {
+                    return Err(RefPathQueryError::CursorConditionMismatch {
+                        condition,
+                        cursor_value,
+                        requested_value,
+                    });
+                }
+            }
+        }
+        if !self.read_only {
+            return Err(RefPathQueryError::MutableStoreUnavailable);
+        }
+        let default_postings_ready = self
+            .get_meta("ref_occurrence_keys")
+            .map_err(|error| storage(&error))?
+            .as_deref()
+            == Some("1")
+            && self
+                .has_table("ref_occurrence_keys")
+                .map_err(|error| storage(&error))?;
+        let origin_postings_ready = self
+            .get_meta("ref_origin_occurrence_keys")
+            .map_err(|error| storage(&error))?
+            .as_deref()
+            == Some("1")
+            && self
+                .has_table("ref_origin_occurrence_keys")
+                .map_err(|error| storage(&error))?;
+        match origin {
+            None if !default_postings_ready => {
+                return Err(RefPathQueryError::PostingsUnavailable {
+                    snapshot_id: loaded,
+                    required: "ref_occurrence_keys",
+                });
+            }
+            Some(_) if !origin_postings_ready => {
+                return Err(RefPathQueryError::PostingsUnavailable {
+                    snapshot_id: loaded,
+                    required: "ref_origin_occurrence_keys",
+                });
+            }
+            _ => {}
+        }
+        let position = after.map(|cursor| RefOccurrenceCursor {
+            path: cursor.path.clone(),
+            start_byte: cursor.start_byte,
+            end_byte: cursor.end_byte,
+        });
+        let result = self
+            .refs_for_symbol_query_internal(
+                symbol_id,
+                Some(limit),
+                offset,
+                origin,
+                position.as_ref(),
+                Some(path),
+            )
+            .map_err(|error| storage(&error))?;
+        let page = result.page;
+        let partial = page.budget_reached
+            || page
+                .locations
+                .iter()
+                .any(|location| location.evidence_partial);
+        let has_continuation = page.budget_reached || result.has_more_keys;
+        let next_cursor = if has_continuation {
+            page.locations.last().map(|last| RefPathCursor {
+                snapshot_id: loaded.clone(),
+                symbol_id,
+                origin: origin.map(str::to_string),
+                path: path.to_string(),
+                start_byte: last.start_byte,
+                end_byte: last.end_byte,
+            })
+        } else {
+            None
+        };
+        let terminal = !has_continuation;
+        Ok(RefPathPage {
+            algorithm: REF_PATH_ALGORITHM,
+            snapshot_id: loaded,
+            symbol_id,
+            origin: origin.map(str::to_string),
+            path: path.to_string(),
+            limit,
+            locations: page.locations,
+            terminal,
+            partial,
+            next_cursor,
+            budget_reached: page.budget_reached,
+            budget_reason: page.budget_reason,
+            ref_rows_scanned: page.ref_rows_scanned,
+            target_rows_scanned: page.target_rows_scanned,
+            evidence_tuples_scanned: page.evidence_tuples_scanned,
+            posting_rows_fetched: result.posting_rows_fetched,
+            sqlite_vm_steps: result.sqlite_vm_steps,
+        })
     }
 
     /// Merged reference list for one identity, optionally restricted to one
@@ -4298,17 +4650,19 @@ impl Store {
         offset: usize,
         origin: Option<&str>,
     ) -> Result<RefsPage> {
-        self.refs_for_symbol_query(symbol_id, Some(limit), offset, origin, None)
+        self.refs_for_symbol_query_internal(symbol_id, Some(limit), offset, origin, None, None)
+            .map(|result| result.page)
     }
 
-    fn refs_for_symbol_query(
+    fn refs_for_symbol_query_internal(
         &self,
         symbol_id: i64,
         limit: Option<usize>,
         offset: usize,
         origin: Option<&str>,
         after: Option<&RefOccurrenceCursor>,
-    ) -> Result<RefsPage> {
+        exact_path: Option<&str>,
+    ) -> Result<RefsQueryInternal> {
         // Bounded per occurrence; hitting either limit is explicit partial
         // evidence, never a silently complete primary.
         const EVIDENCE_LIMIT: usize = 512;
@@ -4390,76 +4744,124 @@ impl Store {
                 };
                 PostingSource::Origin(posting_origin)
             }
+            _ if exact_path.is_some() => {
+                anyhow::bail!("exact-path reference postings are unavailable")
+            }
             _ => PostingSource::Fallback,
         };
+        let mut posting_rows_fetched = 0usize;
+        let mut posting_vm_steps = 0usize;
+        let mut has_more_keys = false;
         let keys = match posting_source {
             PostingSource::Default | PostingSource::Origin(_) => {
                 let origin_arg = match posting_source {
                     PostingSource::Origin(o) => Some(o),
                     _ => None,
                 };
-                let sql = if origin_arg.is_some() {
-                    REFS_ORIGIN_POSTINGS_KEYS_SQL
-                } else {
-                    REFS_POSTINGS_KEYS_SQL
+                let sql = match (origin_arg.is_some(), exact_path.is_some(), after.is_some()) {
+                    (false, false, _) => REFS_POSTINGS_KEYS_SQL,
+                    (true, false, _) => REFS_ORIGIN_POSTINGS_KEYS_SQL,
+                    (false, true, false) => REFS_EXACT_PATH_POSTINGS_KEYS_SQL,
+                    (false, true, true) => REFS_EXACT_PATH_POSTINGS_KEYS_AFTER_SQL,
+                    (true, true, false) => REFS_ORIGIN_EXACT_PATH_POSTINGS_KEYS_SQL,
+                    (true, true, true) => REFS_ORIGIN_EXACT_PATH_POSTINGS_KEYS_AFTER_SQL,
                 };
                 let need = limit.unwrap_or(100).saturating_add(offset);
-                let fetch = need.saturating_mul(2).min(i64::MAX as usize) as i64;
-                let mut stmt = self.conn.prepare(sql)?;
-                let mut fetch_for = |sym: i64| -> Result<Vec<Key>> {
-                    if let Some(post_origin) = origin_arg {
-                        let rows = stmt.query_map(
-                            params![
-                                post_origin,
-                                sym,
-                                after.map(|c| c.path.as_str()).unwrap_or(""),
-                                after.map(|c| c.start_byte).unwrap_or(0),
-                                after.map(|c| c.end_byte).unwrap_or(0),
-                                fetch
-                            ],
-                            |r| {
-                                Ok(Key {
-                                    file_id: r.get(1)?,
-                                    start_byte: r.get(2)?,
-                                    end_byte: r.get(3)?,
-                                    line: r.get(4)?,
-                                    col: r.get(5)?,
-                                    end_line: r.get(6)?,
-                                    end_col: r.get(7)?,
-                                    path: r.get(0)?,
-                                })
-                            },
-                        )?;
-                        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-                    } else {
-                        let rows = stmt.query_map(
-                            params![
-                                sym,
-                                after.map(|c| c.path.as_str()).unwrap_or(""),
-                                after.map(|c| c.start_byte).unwrap_or(0),
-                                after.map(|c| c.end_byte).unwrap_or(0),
-                                fetch
-                            ],
-                            |r| {
-                                Ok(Key {
-                                    file_id: r.get(1)?,
-                                    start_byte: r.get(2)?,
-                                    end_byte: r.get(3)?,
-                                    line: r.get(4)?,
-                                    col: r.get(5)?,
-                                    end_line: r.get(6)?,
-                                    end_col: r.get(7)?,
-                                    path: r.get(0)?,
-                                })
-                            },
-                        )?;
-                        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-                    }
+                let fetch = if exact_path.is_some() {
+                    need.saturating_add(1).min(i64::MAX as usize) as i64
+                } else {
+                    need.saturating_mul(2).min(i64::MAX as usize) as i64
                 };
-                let mut merged = fetch_for(symbol_id)?;
-                if other != symbol_id {
-                    merged.extend(fetch_for(other)?);
-                }
+                let mut stmt = self.conn.prepare(sql)?;
+                let mut merged = {
+                    let key_from_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Key> {
+                        Ok(Key {
+                            file_id: r.get(1)?,
+                            start_byte: r.get(2)?,
+                            end_byte: r.get(3)?,
+                            line: r.get(4)?,
+                            col: r.get(5)?,
+                            end_line: r.get(6)?,
+                            end_col: r.get(7)?,
+                            path: r.get(0)?,
+                        })
+                    };
+                    let mut fetch_for = |sym: i64| -> Result<Vec<Key>> {
+                        let rows = match (origin_arg, exact_path, after) {
+                            (_, None, _) => {
+                                if let Some(post_origin) = origin_arg {
+                                    let mapped = stmt.query_map(
+                                        params![
+                                            post_origin,
+                                            sym,
+                                            after.map(|c| c.path.as_str()).unwrap_or(""),
+                                            after.map(|c| c.start_byte).unwrap_or(0),
+                                            after.map(|c| c.end_byte).unwrap_or(0),
+                                            fetch
+                                        ],
+                                        key_from_row,
+                                    )?;
+                                    mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                                } else {
+                                    let mapped = stmt.query_map(
+                                        params![
+                                            sym,
+                                            after.map(|c| c.path.as_str()).unwrap_or(""),
+                                            after.map(|c| c.start_byte).unwrap_or(0),
+                                            after.map(|c| c.end_byte).unwrap_or(0),
+                                            fetch
+                                        ],
+                                        key_from_row,
+                                    )?;
+                                    mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                                }
+                            }
+                            (None, Some(path), None) => {
+                                let mapped =
+                                    stmt.query_map(params![sym, path, fetch], key_from_row)?;
+                                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                            }
+                            (None, Some(path), Some(cursor)) => {
+                                let mapped = stmt.query_map(
+                                    params![sym, path, cursor.start_byte, cursor.end_byte, fetch],
+                                    key_from_row,
+                                )?;
+                                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                            }
+                            (Some(post_origin), Some(path), None) => {
+                                let mapped = stmt.query_map(
+                                    params![post_origin, sym, path, fetch],
+                                    key_from_row,
+                                )?;
+                                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                            }
+                            (Some(post_origin), Some(path), Some(cursor)) => {
+                                let mapped = stmt.query_map(
+                                    params![
+                                        post_origin,
+                                        sym,
+                                        path,
+                                        cursor.start_byte,
+                                        cursor.end_byte,
+                                        fetch
+                                    ],
+                                    key_from_row,
+                                )?;
+                                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                            }
+                        };
+                        posting_rows_fetched = posting_rows_fetched.saturating_add(rows.len());
+                        Ok(rows)
+                    };
+                    let mut merged = fetch_for(symbol_id)?;
+                    if other != symbol_id {
+                        merged.extend(fetch_for(other)?);
+                    }
+                    merged
+                };
+                posting_vm_steps = posting_vm_steps.saturating_add(
+                    stmt.get_status(rusqlite::StatementStatus::VmStep).max(0) as usize,
+                );
                 merged.sort_by(|a, b| {
                     a.path
                         .cmp(&b.path)
@@ -4469,6 +4871,9 @@ impl Store {
                 merged.dedup_by(|a, b| {
                     a.path == b.path && a.start_byte == b.start_byte && a.end_byte == b.end_byte
                 });
+                if exact_path.is_some() {
+                    has_more_keys = merged.len() > need;
+                }
                 merged
                     .into_iter()
                     .skip(offset)
@@ -4501,7 +4906,12 @@ impl Store {
                         })
                     },
                 )?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
+                let keys = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                posting_rows_fetched = keys.len();
+                posting_vm_steps = posting_vm_steps.saturating_add(
+                    stmt.get_status(rusqlite::StatementStatus::VmStep).max(0) as usize,
+                );
+                keys
             }
         };
 
@@ -4753,13 +5163,26 @@ impl Store {
                 break;
             }
         }
-        Ok(RefsPage {
+        let expansion_vm_steps = refs_stmt
+            .get_status(rusqlite::StatementStatus::VmStep)
+            .max(0) as usize
+            + targets_stmt
+                .get_status(rusqlite::StatementStatus::VmStep)
+                .max(0) as usize;
+        let sqlite_vm_steps = posting_vm_steps.saturating_add(expansion_vm_steps);
+        let page = RefsPage {
             locations: out,
             budget_reached: page_budget_reached,
             budget_reason,
             ref_rows_scanned,
             target_rows_scanned,
             evidence_tuples_scanned,
+        };
+        Ok(RefsQueryInternal {
+            page,
+            posting_rows_fetched,
+            sqlite_vm_steps,
+            has_more_keys,
         })
     }
 
@@ -10435,5 +10858,78 @@ mod tests {
             .relationships_one_hop_for_symbol(source, RelationshipDirection::Outgoing, None, 5)
             .unwrap();
         assert_eq!(all.len(), 1);
+    }
+
+    #[test]
+    fn exact_path_postings_plans_use_path_constrained_primary_key_seeks() {
+        fn explain(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map(params, |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n")
+        }
+        let (_d, s) = tmp_store();
+        let cases = [
+            (
+                "default first",
+                REFS_EXACT_PATH_POSTINGS_KEYS_SQL,
+                explain(
+                    &s.conn,
+                    REFS_EXACT_PATH_POSTINGS_KEYS_SQL,
+                    params![1i64, "src/a.c", 20i64],
+                ),
+                "ref_occurrence_keys",
+            ),
+            (
+                "default after",
+                REFS_EXACT_PATH_POSTINGS_KEYS_AFTER_SQL,
+                explain(
+                    &s.conn,
+                    REFS_EXACT_PATH_POSTINGS_KEYS_AFTER_SQL,
+                    params![1i64, "src/a.c", 10u32, 11u32, 20i64],
+                ),
+                "ref_occurrence_keys",
+            ),
+            (
+                "origin first",
+                REFS_ORIGIN_EXACT_PATH_POSTINGS_KEYS_SQL,
+                explain(
+                    &s.conn,
+                    REFS_ORIGIN_EXACT_PATH_POSTINGS_KEYS_SQL,
+                    params!["ctx-a", 1i64, "src/a.c", 20i64],
+                ),
+                "ref_origin_occurrence_keys",
+            ),
+            (
+                "origin after",
+                REFS_ORIGIN_EXACT_PATH_POSTINGS_KEYS_AFTER_SQL,
+                explain(
+                    &s.conn,
+                    REFS_ORIGIN_EXACT_PATH_POSTINGS_KEYS_AFTER_SQL,
+                    params!["ctx-a", 1i64, "src/a.c", 10u32, 11u32, 20i64],
+                ),
+                "ref_origin_occurrence_keys",
+            ),
+        ];
+        for (label, _sql, plan, table) in cases {
+            assert!(
+                plan.contains(&format!("SEARCH {table} USING PRIMARY KEY")),
+                "{label}: exact-path seek must use the postings PK: {plan}"
+            );
+            assert!(
+                plan.contains("path=?"),
+                "{label}: path equality must be part of the PK seek: {plan}"
+            );
+            assert!(
+                !plan.contains("SCAN"),
+                "{label}: exact-path seek must not scan the posting table: {plan}"
+            );
+            assert!(
+                !plan.to_ascii_uppercase().contains("TEMP B-TREE"),
+                "{label}: exact-path seek must not sort: {plan}"
+            );
+        }
     }
 }
