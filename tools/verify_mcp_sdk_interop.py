@@ -1619,6 +1619,21 @@ async def verify_interop(
             "schema_failed",
             "openxref_refs required mismatch",
         )
+        exact_path_schema = refs_schema.get("properties", {}).get("exact_path")
+        check(
+            isinstance(exact_path_schema, dict)
+            and exact_path_schema.get("type") == "string"
+            and exact_path_schema.get("minLength") == 1
+            and exact_path_schema.get("maxLength") == 4096
+            and "never trimmed" in (exact_path_schema.get("description") or "")
+            and "terminal/complete" in (exact_path_schema.get("description") or "")
+            and "evidence_complete" in (exact_path_schema.get("description") or "")
+            and "refs_exact_path_unavailable"
+            in (exact_path_schema.get("description") or ""),
+            "schema_failed",
+            "openxref_refs exact_path schema/compatibility mismatch",
+            {"schema": refs_schema},
+        )
         rel_schema = by_name["openxref_relationships"].inputSchema
         check(
             rel_schema.get("required") == ["snapshot_id", "symbol_id", "direction"]
@@ -1982,6 +1997,81 @@ async def verify_interop(
             expected_rows=len(expected_refs),
             duplicate_or_missing=0,
             page_details=refs_pages_report,
+        )
+
+        # 7a. #148 official SDK exact_path positive: one literal path page,
+        # thin HTTP parity, no offset and exactly one captured GET.
+        exact_path_args = {
+            "snapshot_id": pin_a,
+            "symbol_id": target_id,
+            "limit": REFS_PAGE_LIMIT,
+            "exact_path": "src/callers.c",
+        }
+        call = await client_a.call_raw("openxref_refs", exact_path_args)
+        request = expect_one_request(call, "GET", "/api/v1/refs?")
+        parsed_exact = urllib.parse.urlsplit(request["target"])
+        qs_exact = urllib.parse.parse_qs(parsed_exact.query)
+        check(
+            parsed_exact.path == "/api/v1/refs"
+            and qs_exact.get("snapshot_id") == [pin_a]
+            and qs_exact.get("symbol_id") == [str(target_id)]
+            and qs_exact.get("limit") == [str(REFS_PAGE_LIMIT)]
+            and qs_exact.get("exact_path") == ["src/callers.c"]
+            and "offset" not in qs_exact,
+            "request_mismatch",
+            "exact_path refs request query mismatch",
+            {"target": request["target"]},
+        )
+        direct_exact = direct_get(
+            server_a,
+            "/api/v1/refs",
+            {
+                "symbol_id": target_id,
+                "limit": REFS_PAGE_LIMIT,
+                "snapshot_id": pin_a,
+                "exact_path": "src/callers.c",
+            },
+            args.timeout,
+        )
+        structured = parity_with_direct(call, pin_a, "/api/v1/refs", direct_exact)
+        check(
+            structured["requested"]
+            == {
+                "symbol_id": target_id,
+                "limit": REFS_PAGE_LIMIT,
+                "offset": None,
+                "cursor": None,
+                "origin": None,
+                "exact_path": "src/callers.c",
+            }
+            and structured["limits"]
+            == {
+                "complete": direct_exact["complete"],
+                "truncated": not direct_exact["complete"],
+                "terminal": direct_exact["terminal"],
+                "returned_references": len(direct_exact["references"]),
+                "next_cursor": direct_exact["next_cursor"],
+                "next_offset": None,
+                "evidence_complete": direct_exact["evidence_complete"],
+                "evidence_budget_reached": direct_exact["evidence_budget_reached"],
+                "partial_reason": direct_exact["partial_reason"],
+            }
+            and direct_exact["exact_path"] == "src/callers.c"
+            and direct_exact["terminal"] is False
+            and direct_exact["complete"] is False
+            and len(direct_exact["references"]) == REFS_PAGE_LIMIT
+            and direct_exact["next_cursor"] is not None,
+            "parity_failed",
+            "exact_path refs structured envelope mismatch",
+            {"structured": structured, "direct": direct_exact},
+        )
+        record(
+            "refs_exact_path_sdk_positive",
+            exact_path="src/callers.c",
+            returned=len(direct_exact["references"]),
+            terminal=direct_exact["terminal"],
+            http_requests=1,
+            no_offset=True,
         )
 
         # 7b. partial refs (no error, flags/rows preserved, one request, no retry).
@@ -2533,6 +2623,7 @@ async def verify_interop(
             + 1  # file
             + 1  # xref
             + len(expected_pages)  # refs pages
+            + 1  # exact_path refs SDK positive
             + 1  # partial refs
             + 2  # relationships (origin A page + all origins)
             + 1  # context POST

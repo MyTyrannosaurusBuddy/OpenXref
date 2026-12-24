@@ -4184,15 +4184,75 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     （0-based UTF-16），可选 `origin`；沿用 `/api/v1/xref` 的 targets/locations/
     definitions/evidence/candidates 语义与限额。
   - `openxref_refs`：必填 `snapshot_id`/`symbol_id`，可选 `limit`、`offset`、
-    `cursor`、`origin`，原样传给 `GET /api/v1/refs` 并只返回**一页**；不自动
-    跨代换 pin、不聚合拉取所有页。`structuredContent` 的 `requested` 保留五个
-    参数（未提供为 null），`provenance={endpoint:"/api/v1/refs",snapshot_id}`，
-    `limits` 保真映射 `complete`/`truncated=!complete`/`returned_references`/
-    `next_cursor`/`next_offset`/`evidence_complete`/`evidence_budget_reached`/
-    `partial_reason`，`response` 与同一 pinned HTTP `/api/v1/refs` JSON 逐字段
-    相等（含预算 partial 的 200 `complete=false`/`evidence_budget_reached=true`/
-    `next_cursor`，不当作错误、不丢字段）。cursor 的 snapshot/symbol/origin
-    所有权错误保留后端 `400 bad_request`，旧 pin 保留 `409 snapshot_mismatch`。
+    `cursor`、`origin`，以及 #148 新增可选字面 `exact_path`，原样传给
+    `GET /api/v1/refs` 并只返回**一页**；不自动跨代换 pin、不聚合拉取所有页。
+    - **旧协议兼容**：缺 `exact_path`（或旧客户端不发送该字段）时完全保持旧
+      query（含 `offset`）、旧 v1 cursor 与旧 `requested` 五字段（不含
+      `exact_path`）、旧 `limits`（不含 `terminal`）及旧 `response` 语义；未知
+      字段仍本地 typed `400 bad_request`，不接受额外 URL。
+    - **exact_path 新模式**：仅当 `exact_path` 字段存在且为 JSON 字符串时启用；
+      `null`/数字/bool/数组/对象一律本地 typed `400 bad_request`（不静默当缺失
+      回落旧模式）。路径是字面 UTF-8 规范化索引内相对路径，遵循 #143 HTTP/库
+      现有严格校验（非空、≤4096 UTF-8 字节、`/` 分隔、拒绝 control/NUL/
+      反斜杠/冒号/绝对路径/`.`/`..`/空段；CJK、空格、`+`、`%`、NFC/NFD 均是
+      普通字符）：适配器**不 trim、不大小写折叠、不做 NFC/NFD 归一化、不做
+      percent decode/二次 decode**，只通过 `encode_query` 百分号编码一次；空值/
+      超限/结构非法/`exact_path` 非字符串或与 `offset` 同时出现时本地 typed
+      `400 bad_request` 且**零后端请求**（错误消息与 HTTP 同契约；HTTP 错误的
+      code/status 与直接请求一致）。其他非法参数（如 exact 模式 `limit` 不在
+      1..=1000）按薄适配原样发给后端，保留后端 typed `400`、不 clamp、不重试。
+    - **单次固定 loopback GET**：每次有效 exact 调用最多一次
+      `GET /api/v1/refs?snapshot_id=...&symbol_id=...&[limit=...]&[cursor=...]&[origin=...]&exact_path=...`；
+      **不发 `offset`**，不预发/不显式重发、不隐式 fallback 到无筛选引用、
+      不自动 repin、不自动分页或重试、不在本地过滤/二次解析；`limit`/`origin`/
+      `cursor` 原样转发且各编码一次，返回的 `response` 逐字段保留 HTTP JSON
+      （含 `exact_path` echo、`origin`、`limit`、`references` 行级证据字段、
+      `next_cursor`、`terminal`/`complete`、`evidence_*`、`partial_reason`、
+      `response_bytes`、`work`）。200 响应校验 `exact_path` echo 与请求字面相等、
+      `terminal`/`complete` 为一致 boolean，否则 typed `internal`。
+    - **cursor 隔离**：exact 模式使用 HTTP v2 exact_path cursor（绑定 snapshot/
+      symbol/origin/exact_path 与最后坐标）；旧 v1 cursor 传入 exact 模式与
+      exact v2 cursor 传入旧模式均原样保留后端 typed `400 bad_request`；跨代/
+      跨 path/跨 origin/跨 symbol 同样 typed 拒绝（跨代为 `409 snapshot_mismatch`，
+      其余 `400 bad_request`），无隐式重发/repin/fallback。
+    - **错误/不可用**：错 pin 原样保留 `409 snapshot_mismatch` + re-pin hint；
+      capability 不支持或旧索引缺 materialized posting 表/marker 时原样保留
+      `409 refs_exact_path_unavailable`（含 rebuild fresh snapshot 指引，绝
+      不误报 snapshot_mismatch、绝不返回空成功、不隐式重建/写入/回退）；未过滤
+      旧查询在该旧索引场景仍保持原有 bounded fallback。
+    - **结构化结果**：`provenance={endpoint:"/api/v1/refs",snapshot_id}`，旧模式
+      `requested`/`limits` 形状不变；exact 模式 `requested` 额外保留原始
+      `exact_path` 字面值与 `offset:null`，`limits` 额外保留布尔 `terminal`
+      （=`complete`；`truncated=!complete`、`next_offset:null`），并继续保真
+      映射 `returned_references`/`next_cursor`/`evidence_complete`/
+      `evidence_budget_reached`/`partial_reason`。exact 模式的
+      `terminal`/`complete` 只描述 occurrence 枚举与响应字节预算终止，
+      `evidence_complete` 只描述本次实际返回行的证据完整性；per-row
+      `evidence_partial`/`origins_truncated`/`untargeted_origins_truncated` 与
+      page budget（`evidence_budget_reached=true` + `terminal=false` +
+      `next_cursor`）不可混淆。
+    - 工具 schema：保留七工具与 `openxref_refs` required
+      `["snapshot_id","symbol_id"]`/`additionalProperties=false`；新增可选
+      `exact_path`（`type:string,minLength:1,maxLength:4096`）并在 description
+      明示字面/不归一化/单 GET/无 offset/terminal 与 evidence 区别/typed 409
+      不可用；旧字段描述兼容更新。
+    - #148 测试：`crates/xref-cli/tests/refs_exact_path_serve.rs` 新增真实
+      Git A/B + 两 origin SCIP + 真实 TCP `xref serve` + 真实 `xref mcp`
+      stdio + recording proxy 精确请求捕获：同 symbol 同前缀不同文件
+      `src/pair.c` vs `src/pair.c.extra.c`、空格/`+`/`%`/CJK、可移植分目录
+      NFC/NFD 正例与归一化/大小写/前缀/前导空格反例、default/显式 ctx-a/
+      ctx-b/L1 fallback、>200 两页（205 行 limit=200 page1 200 + page2 5，
+      无漏重 terminal/complete）、真实 partial（terminal=true 且
+      evidence_complete=false/row evidence_partial）、空终端，逐字段与同 pin
+      真实 HTTP oracle 对拍且每次捕获单 GET 精确 path/origin/pin/cursor、
+      无 offset/预发；负控缺 pin、错 pin、跨代/跨 path/跨 origin/跨 symbol
+      cursor、v1/v2 cursor 双向互换、空/null/非字符串/超 4096/4096 边界/
+      结构非法/`offset` 冲突/未知字段本地零请求或后端 typed 错误、limit 0/
+      1001 strict typed 400、旧格式缺 origin posting 表 typed 409 且无隐式重建、
+      旧模式真实续页与旧 `requested`/`limits` 形状保持不变。
+      `tools/verify_mcp_sdk_interop.py` 仅补必要兼容断言（schema 新字段）与
+      一个官方 MCP Python SDK 1.27.0 真实 `call_tool` exact_path 正例（直接
+      HTTP oracle 对拍、单请求、无 offset），不重做 #138 测试框架。
   - `openxref_relationships`：必填 `snapshot_id`/`symbol_id`/`direction`
     （`incoming`/`outgoing`），可选 `origin`、`limit`（默认 20、硬上限 100；
     `0`/`>100` 由后端返回 typed `400 bad_request`，不 clamp）；原样转发
@@ -4278,7 +4338,8 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
       mode=discover` 时为后端实际加载并返回的 snapshot；
     - `requested`：请求参数（workspace 为 `mode,snapshot_id`（discover 的
       snapshot_id 为 null），file 为 `path,start_line,end_line`，xref 为
-      `path,line,character,origin`，refs 为 `symbol_id,limit,offset,cursor,origin`，
+      `path,line,character,origin`，refs 为 `symbol_id,limit,offset,cursor,origin`
+      （exact_path 模式另含 `exact_path` 且 `offset:null`），
       relationships 为 `symbol_id,direction,origin,limit`，context 为 `items`
       typed 数组，search 为 `q,limit,offset`；未提供的可选参数为 null，
       context item 仅保留输入提供的可选字段）；

@@ -31,6 +31,7 @@ const MAX_CONTEXT_DEADLINE_MS: u64 = 5_000;
 const MAX_CONTEXT_RELATIONSHIP_LIMIT: u64 = 100;
 const MAX_SEARCH_LIMIT: usize = 200;
 const MAX_SEARCH_OFFSET: usize = 10_000;
+const MAX_REFS_EXACT_PATH_BYTES: usize = 4096;
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -419,6 +420,39 @@ fn encode_query(pairs: &[(&str, String)]) -> String {
         .join("&")
 }
 
+/// Mirrors xref-index's `is_safe_repo_relative_path` used by the #141/#143
+/// exact_path contract so this adapter rejects the same malformed/overlong
+/// literal paths locally without opening the backend or URL-decoding them.
+fn is_safe_refs_exact_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > MAX_REFS_EXACT_PATH_BYTES
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if path.starts_with('/') || path.contains('\\') || path.contains(':') {
+        return false;
+    }
+    path.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Local exact_path validation with the same typed bad_request messages as
+/// the HTTP/library contract; never trims or normalizes the literal path.
+fn validate_refs_exact_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("exact_path is required to be non-empty".to_string());
+    }
+    if !is_safe_refs_exact_path(path) {
+        return Err(
+            "invalid exact_path: path must be a normalized index-relative path (non-empty, <=4096 bytes, no control/backslash/colon/absolute/traversal/empty component)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn error_envelope(code: &str, message: String, retryable: bool) -> Value {
     json!({
         "error": message,
@@ -555,6 +589,10 @@ struct RefsArgs {
     cursor: Option<String>,
     #[serde(default)]
     origin: Option<String>,
+    /// Kept as a raw JSON value so an explicit null/non-string is rejected
+    /// rather than being silently treated as an absent legacy request.
+    #[serde(default)]
+    exact_path: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -850,31 +888,78 @@ fn execute_xref(backend: &Backend, raw_args: Value) -> Value {
 }
 
 fn execute_refs(backend: &Backend, raw_args: Value) -> Value {
+    // Inspect the raw arguments object before serde deserialization so an
+    // explicit `"exact_path": null` is rejected as an invalid present field
+    // instead of being collapsed into the absent/legacy case.
+    let exact_path_raw = raw_args
+        .as_object()
+        .and_then(|object| object.get("exact_path"))
+        .cloned();
     let args: RefsArgs = match serde_json::from_value(raw_args) {
         Ok(args) => args,
         Err(error) => {
             return local_bad_request(format!("invalid arguments for openxref_refs: {error}"));
         }
     };
+    let _ = args.exact_path.as_ref();
     let snapshot_id = match require_snapshot(args.snapshot_id) {
         Ok(snapshot_id) => snapshot_id,
         Err(error) => return error,
     };
+    let exact_path = match exact_path_raw {
+        None => None,
+        Some(Value::String(value)) => Some(value),
+        Some(_) => {
+            return local_bad_request(
+                "exact_path must be a string when provided; null or non-string values are not accepted"
+                    .to_string(),
+            );
+        }
+    };
+    if let Some(path) = &exact_path {
+        if args.offset.is_some() {
+            return local_bad_request(
+                "offset is not supported with exact_path; use limit and the exact_path cursor"
+                    .to_string(),
+            );
+        }
+        if let Err(message) = validate_refs_exact_path(path) {
+            return local_bad_request(message);
+        }
+    }
     let mut query = vec![
         ("snapshot_id", snapshot_id.clone()),
         ("symbol_id", args.symbol_id.to_string()),
     ];
-    if let Some(limit) = args.limit {
-        query.push(("limit", limit.to_string()));
-    }
-    if let Some(offset) = args.offset {
-        query.push(("offset", offset.to_string()));
-    }
-    if let Some(cursor) = &args.cursor {
-        query.push(("cursor", cursor.clone()));
-    }
-    if let Some(origin) = &args.origin {
-        query.push(("origin", origin.clone()));
+    if exact_path.is_some() {
+        // Exact mode maps one fixed loopback GET: no offset is ever emitted;
+        // limit/origin/cursor pass through literally and exact_path is
+        // percent-encoded exactly once via encode_query.
+        if let Some(limit) = args.limit {
+            query.push(("limit", limit.to_string()));
+        }
+        if let Some(cursor) = &args.cursor {
+            query.push(("cursor", cursor.clone()));
+        }
+        if let Some(origin) = &args.origin {
+            query.push(("origin", origin.clone()));
+        }
+        if let Some(path) = &exact_path {
+            query.push(("exact_path", path.clone()));
+        }
+    } else {
+        if let Some(limit) = args.limit {
+            query.push(("limit", limit.to_string()));
+        }
+        if let Some(offset) = args.offset {
+            query.push(("offset", offset.to_string()));
+        }
+        if let Some(cursor) = &args.cursor {
+            query.push(("cursor", cursor.clone()));
+        }
+        if let Some(origin) = &args.origin {
+            query.push(("origin", origin.clone()));
+        }
     }
     let target = format!("/api/v1/refs?{}", encode_query(&query));
     let (status, response) = match backend.request_json(&target) {
@@ -915,6 +1000,53 @@ fn execute_refs(backend: &Backend, raw_args: Value) -> Value {
             ),
             None,
         );
+    };
+    let exact_terminal = if let Some(exact_path) = &exact_path {
+        let Some(echo) = response.get("exact_path").and_then(Value::as_str) else {
+            return tool_error_result(
+                error_envelope(
+                    "internal",
+                    "backend exact_path refs response is missing string exact_path".to_string(),
+                    false,
+                ),
+                None,
+            );
+        };
+        if echo != exact_path {
+            return tool_error_result(
+                error_envelope(
+                    "internal",
+                    "backend exact_path refs response exact_path does not match the requested literal path"
+                        .to_string(),
+                    false,
+                ),
+                None,
+            );
+        }
+        let Some(terminal) = response.get("terminal").and_then(Value::as_bool) else {
+            return tool_error_result(
+                error_envelope(
+                    "internal",
+                    "backend exact_path refs response is missing boolean terminal".to_string(),
+                    false,
+                ),
+                None,
+            );
+        };
+        if terminal != complete {
+            return tool_error_result(
+                error_envelope(
+                    "internal",
+                    "backend exact_path refs response terminal and complete booleans disagree"
+                        .to_string(),
+                    false,
+                ),
+                None,
+            );
+        }
+        Some(terminal)
+    } else {
+        None
     };
     let Some(references) = response.get("references").and_then(Value::as_array) else {
         return tool_error_result(
@@ -991,20 +1123,36 @@ fn execute_refs(backend: &Backend, raw_args: Value) -> Value {
             )
         }
     };
-    let structured = json!({
-        "snapshot_id": snapshot_id.clone(),
-        "requested": {
+    let requested = match &exact_path {
+        Some(exact_path) => json!({
+            "symbol_id": args.symbol_id,
+            "limit": args.limit,
+            "offset": Value::Null,
+            "cursor": args.cursor.clone(),
+            "origin": args.origin.clone(),
+            "exact_path": exact_path,
+        }),
+        None => json!({
             "symbol_id": args.symbol_id,
             "limit": args.limit,
             "offset": args.offset,
-            "cursor": args.cursor,
-            "origin": args.origin,
-        },
-        "provenance": {
-            "endpoint": "/api/v1/refs",
-            "snapshot_id": snapshot_id,
-        },
-        "limits": {
+            "cursor": args.cursor.clone(),
+            "origin": args.origin.clone(),
+        }),
+    };
+    let limits = match exact_terminal {
+        Some(terminal) => json!({
+            "complete": complete,
+            "truncated": !complete,
+            "terminal": terminal,
+            "returned_references": references.len(),
+            "next_cursor": next_cursor,
+            "next_offset": next_offset,
+            "evidence_complete": evidence_complete,
+            "evidence_budget_reached": evidence_budget_reached,
+            "partial_reason": partial_reason,
+        }),
+        None => json!({
             "complete": complete,
             "truncated": !complete,
             "returned_references": references.len(),
@@ -1013,7 +1161,16 @@ fn execute_refs(backend: &Backend, raw_args: Value) -> Value {
             "evidence_complete": evidence_complete,
             "evidence_budget_reached": evidence_budget_reached,
             "partial_reason": partial_reason,
+        }),
+    };
+    let structured = json!({
+        "snapshot_id": snapshot_id.clone(),
+        "requested": requested,
+        "provenance": {
+            "endpoint": "/api/v1/refs",
+            "snapshot_id": snapshot_id,
         },
+        "limits": limits,
         "response": response,
     });
     tool_result(structured, false, None)
@@ -1766,7 +1923,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "openxref_refs",
-            "description": "Read one bounded page of references for a symbol from an explicitly pinned OpenXref snapshot via GET /api/v1/refs. Read-only; never switches generations or aggregates pages.",
+            "description": "Read one bounded page of references for a symbol from an explicitly pinned OpenXref snapshot via GET /api/v1/refs. Read-only; never switches generations or aggregates pages. Optional literal exact_path enables the opt-in exact-path mode (thin mapping to #143 HTTP): literal index-relative input is passed percent-encoded once with no trim/case/NFC/NFD normalization or second decode; exact mode never sends offset, forwards limit/origin/cursor unchanged, and returns one page with no implicit fallback, repin, auto-pagination, retry or local filtering. In exact mode terminal/complete describe occurrence enumeration/response-byte fitting while evidence_complete describes only returned-row evidence; per-row evidence_partial/origins_truncated/untargeted_origins_truncated and page budget flags are preserved as data. Missing materialized postings return typed 409 refs_exact_path_unavailable (never snapshot_mismatch or empty success). Legacy mode without exact_path is unchanged.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1784,20 +1941,26 @@ fn tool_definitions() -> Vec<Value> {
                     "limit": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Optional page size; passed unchanged to /api/v1/refs (server clamps to its existing bound)."
+                        "description": "Optional page size passed unchanged to /api/v1/refs. Legacy mode uses the server's existing bound/clamp behavior; exact_path mode enforces the server's strict 1..=1000 range without clamping."
                     },
                     "offset": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Optional legacy offset; mutually exclusive with cursor on the server."
+                        "description": "Optional legacy offset; mutually exclusive with cursor on the server. Rejected locally with typed bad_request when exact_path is provided (exact mode never emits offset)."
                     },
                     "cursor": {
                         "type": "string",
-                        "description": "Optional opaque refs1 cursor returned by a previous page; bound to snapshot, symbol and origin."
+                        "description": "Optional opaque server cursor returned by a previous page; legacy mode uses refs1 (bound to snapshot, symbol and origin), exact_path mode uses exact_path-bound v2 cursors. Legacy and exact_path cursors are mutually rejected across modes and across snapshot/symbol/origin/exact_path; passed through unchanged."
                     },
                     "origin": {
                         "type": "string",
-                        "description": "Optional import origin filter, passed through unchanged to /api/v1/refs."
+                        "description": "Optional literal import origin filter, passed through unchanged (encoded once) to /api/v1/refs; works in both legacy and exact_path modes. Unknown origins/l1 fallback follow the existing HTTP semantics."
+                    },
+                    "exact_path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096,
+                        "description": "Optional literal index-relative file path enabling exact-path refs mode (thin mapping to GET /api/v1/refs?exact_path=...). Must be a normalized index-relative path <=4096 UTF-8 bytes: non-empty, '/'-separated, no control/NUL/backslash/colon/absolute/traversal/empty component; literal CJK, spaces, '+', '%' and NFC/NFD are ordinary characters. The value is never trimmed, case-folded, Unicode-normalized or URL-decoded in the adapter and is percent-encoded exactly once; empty, over-limit, malformed/non-string (including null) and offset+exact_path requests are locally typed bad_request with no backend request. Each valid call maps to at most one fixed loopback GET /api/v1/refs (never preflights, retries, falls back to unfiltered refs, repins, paginates or filters locally); returned cursor/response are preserved. exact_path mode response has terminal/complete (occurrence enumeration + response byte fitting) distinct from evidence_complete (returned-row evidence only); per-row evidence_partial/origins_truncated/untargeted_origins_truncated and page budget flags/next_cursor are preserved. Missing materialized postings return typed 409 refs_exact_path_unavailable with rebuild guidance, never snapshot_mismatch or empty success."
                     }
                 }
             },

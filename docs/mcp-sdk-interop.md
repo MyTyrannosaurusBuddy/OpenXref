@@ -48,7 +48,10 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
 - 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
   `openxref_search` → `openxref_file` → `openxref_xref`（点查目标 symbol_id）→
   `openxref_refs`（`limit=20`，3 页 20/20/6，共 46 行，按独立源码 oracle 校验
-  无重复/漏项，逐页对拍 fixed-pin HTTP）→ `openxref_relationships`（真实 SCIP
+  无重复/漏项，逐页对拍 fixed-pin HTTP；#148 增补一个官方 SDK `exact_path`
+  正例：`src/callers.c` 单页 20 行、精确请求带 `exact_path` 且无 offset、
+  `terminal/complete/evidence_complete/next_cursor` 与 fixed-pin HTTP 对拍）→
+  `openxref_relationships`（真实 SCIP
   origin A 截断页 2 边 + all-origin 8 边，逐字段对拍 HTTP）→ `openxref_context`
   （6 items：file/xref/refs/relationships(A/B)/item-local 错误；整批和 5 个成功
   item data 逐项对拍固定 pin HTTP）。
