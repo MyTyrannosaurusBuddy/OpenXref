@@ -60,7 +60,8 @@ use xref_index::search::{
     MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
 };
 use xref_index::store::{
-    FileMeta, RelationshipDirection, RelationshipEdge, RelationshipPage, RelationshipQueryError,
+    FileMeta, RefPathCursor, RefPathPage, RefPathQueryError, RelationshipDirection,
+    RelationshipEdge, RelationshipPage, RelationshipQueryError,
 };
 use xref_search::{
     parse_query, parse_query_ast, CompiledQueryAst, EvalError, EvalFileHits, EvalHit, QueryAst,
@@ -1347,7 +1348,7 @@ fn router_with_workers_settings(
             "/api/v1/files/basename-prefix",
             get(v1_files_basename_prefix).head(v1_files_basename_head_not_allowed),
         )
-        .route("/api/v1/refs", get(v1_refs))
+        .route("/api/v1/refs", get(v1_refs).head(v1_refs_head_not_allowed))
         .route("/api/v1/relationships", get(v1_relationships))
         .route("/api/v1/stats", get(v1_stats))
         .route("/api/v1/health", get(v1_health))
@@ -6468,6 +6469,9 @@ struct V1Refs {
     cursor: Option<String>,
     /// Optional import context; omitted means merge all valid origins.
     origin: Option<String>,
+    /// Explicit opt-in exact index-relative path filter (#143). Omitted keeps
+    /// the original unfiltered refs protocol and cursor format unchanged.
+    exact_path: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -6479,6 +6483,10 @@ struct RefsCursorPayload {
     path: String,
     start_byte: u32,
     end_byte: u32,
+    /// Present only for exact_path cursors (v=2); omitted for legacy v=1
+    /// cursors so existing cursor bytes and protocol remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exact_path: Option<String>,
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -6523,7 +6531,7 @@ fn decode_refs_cursor(raw: &str) -> Result<RefsCursorPayload, ApiError> {
         .ok_or_else(|| ApiError::bad_request("invalid cursor".to_string()))?;
     let payload: RefsCursorPayload = serde_json::from_slice(&body)
         .map_err(|_| ApiError::bad_request("invalid cursor payload".to_string()))?;
-    if payload.v != 1 {
+    if payload.v != 1 && payload.v != 2 {
         return Err(ApiError::bad_request(
             "unsupported cursor version".to_string(),
         ));
@@ -6534,6 +6542,26 @@ fn decode_refs_cursor(raw: &str) -> Result<RefsCursorPayload, ApiError> {
     if payload.start_byte > payload.end_byte {
         return Err(ApiError::bad_request("invalid cursor range".to_string()));
     }
+    match payload.v {
+        1 if payload.exact_path.is_some() => {
+            return Err(ApiError::bad_request(
+                "invalid cursor payload: legacy cursor must not carry exact_path".to_string(),
+            ));
+        }
+        2 => {
+            let Some(exact_path) = payload.exact_path.as_deref() else {
+                return Err(ApiError::bad_request(
+                    "invalid cursor payload: exact_path cursor is missing exact_path".to_string(),
+                ));
+            };
+            if exact_path.is_empty() || exact_path.len() > 4096 || exact_path.contains('\0') {
+                return Err(ApiError::bad_request(
+                    "invalid cursor exact_path".to_string(),
+                ));
+            }
+        }
+        _ => {}
+    }
     Ok(payload)
 }
 
@@ -6543,15 +6571,19 @@ fn decode_refs_cursor(raw: &str) -> Result<RefsCursorPayload, ApiError> {
 /// work budget is present, every actual source-file read used for UTF-16
 /// coordinate conversion goes through the same per-item cache and shared
 /// batch work/deadline budget as file/xref items.
-fn build_refs_page_json(
+struct RenderedRefsItems {
+    references: Vec<Value>,
+    response_bytes: usize,
+    byte_budget_hit: bool,
+    item_budget_hit: bool,
+}
+
+fn render_refs_items(
     searcher: &Searcher,
-    symbol_id: i64,
-    origin: Option<&str>,
     limit: usize,
-    page: &xref_index::store::RefsPage,
-    offset_for_next: Option<usize>,
+    locations: &[xref_index::store::XrefLocation],
     mut work_budget: Option<&mut ContextWorkBudget>,
-) -> Result<Value, SourceReadError> {
+) -> Result<RenderedRefsItems, SourceReadError> {
     if let Some(budget) = work_budget.as_deref() {
         budget.check_deadline()?;
     }
@@ -6560,7 +6592,7 @@ fn build_refs_page_json(
     let mut response_bytes = 0usize;
     let mut byte_budget_hit = false;
     let mut item_budget_hit = false;
-    for r in page.locations.iter().take(limit) {
+    for r in locations.iter().take(limit) {
         let text = file_text_budgeted(searcher, &mut cache, &r.path, work_budget.as_deref_mut())?;
         let (sl, sc) = byte_to_utf16_position(text, r.start_byte as usize);
         let (el, ec) = byte_to_utf16_position(text, r.end_byte as usize);
@@ -6641,10 +6673,28 @@ fn build_refs_page_json(
         response_bytes = response_bytes.saturating_add(size);
         references.push(value);
     }
+    Ok(RenderedRefsItems {
+        references,
+        response_bytes,
+        byte_budget_hit,
+        item_budget_hit,
+    })
+}
+
+fn build_refs_page_json(
+    searcher: &Searcher,
+    symbol_id: i64,
+    origin: Option<&str>,
+    limit: usize,
+    page: &xref_index::store::RefsPage,
+    offset_for_next: Option<usize>,
+    work_budget: Option<&mut ContextWorkBudget>,
+) -> Result<Value, SourceReadError> {
+    let rendered = render_refs_items(searcher, limit, &page.locations, work_budget)?;
     let pagination_complete = page.locations.len() <= limit && !page.budget_reached;
-    let complete = pagination_complete && !byte_budget_hit;
-    let next_cursor = if !complete && !references.is_empty() {
-        let last = &page.locations[references.len() - 1];
+    let complete = pagination_complete && !rendered.byte_budget_hit;
+    let next_cursor = if !complete && !rendered.references.is_empty() {
+        let last = &page.locations[rendered.references.len() - 1];
         json!(encode_refs_cursor(&RefsCursorPayload {
             v: 1,
             snapshot_id: searcher.snapshot_id().to_string(),
@@ -6653,36 +6703,40 @@ fn build_refs_page_json(
             path: last.path.clone(),
             start_byte: last.start_byte,
             end_byte: last.end_byte,
+            exact_path: None,
         }))
     } else {
         Value::Null
     };
     let evidence_budget_reached = page.budget_reached
-        || byte_budget_hit
-        || item_budget_hit
-        || references.iter().any(|r| r["evidence_partial"] == true);
+        || rendered.byte_budget_hit
+        || rendered.item_budget_hit
+        || rendered
+            .references
+            .iter()
+            .any(|r| r["evidence_partial"] == true);
     Ok(json!({
         "snapshot_id": searcher.snapshot_id(),
         "requested_symbol_id": symbol_id,
-        "references": references,
+        "references": rendered.references,
         "next_cursor": next_cursor,
         "next_offset": match offset_for_next {
-            Some(offset) => next_page(offset, references.len(), !complete),
+            Some(offset) => next_page(offset, rendered.references.len(), !complete),
             None => Value::Null,
         },
         "complete": complete,
         "evidence_budget_reached": evidence_budget_reached,
-        "evidence_complete": !references.iter().any(|r| {
+        "evidence_complete": !rendered.references.iter().any(|r| {
             r["evidence_partial"] == true
                 || r["origins_truncated"] == true
                 || r["untargeted_origins_truncated"] == true
         }),
-        "response_bytes": response_bytes,
-        "partial_reason": if byte_budget_hit {
+        "response_bytes": rendered.response_bytes,
+        "partial_reason": if rendered.byte_budget_hit {
             json!("response byte budget reached; continue with next_cursor")
         } else if let Some(reason) = &page.budget_reason {
             json!(reason)
-        } else if item_budget_hit {
+        } else if rendered.item_budget_hit {
             json!("response item byte budget reached; some evidence or origin arrays are truncated")
         } else {
             Value::Null
@@ -6691,6 +6745,77 @@ fn build_refs_page_json(
             "ref_rows": page.ref_rows_scanned,
             "target_rows": page.target_rows_scanned,
             "evidence_rows": page.evidence_tuples_scanned,
+        },
+    }))
+}
+
+fn build_refs_exact_path_page_json(
+    searcher: &Searcher,
+    symbol_id: i64,
+    origin: Option<&str>,
+    exact_path: &str,
+    limit: usize,
+    page: &RefPathPage,
+    work_budget: Option<&mut ContextWorkBudget>,
+) -> Result<Value, SourceReadError> {
+    let rendered = render_refs_items(searcher, limit, &page.locations, work_budget)?;
+    // `terminal` describes occurrence enumeration + response byte fitting;
+    // per-occurrence/evidence partial is reported separately below.
+    let terminal = page.terminal && !rendered.byte_budget_hit;
+    let next_cursor = if !terminal && !rendered.references.is_empty() {
+        let last = &page.locations[rendered.references.len() - 1];
+        json!(encode_refs_cursor(&RefsCursorPayload {
+            v: 2,
+            snapshot_id: searcher.snapshot_id().to_string(),
+            symbol_id,
+            origin: origin.map(str::to_string),
+            path: last.path.clone(),
+            start_byte: last.start_byte,
+            end_byte: last.end_byte,
+            exact_path: Some(exact_path.to_string()),
+        }))
+    } else {
+        Value::Null
+    };
+    let evidence_budget_reached = page.partial
+        || rendered.byte_budget_hit
+        || rendered.item_budget_hit
+        || rendered
+            .references
+            .iter()
+            .any(|r| r["evidence_partial"] == true);
+    Ok(json!({
+        "snapshot_id": searcher.snapshot_id(),
+        "requested_symbol_id": symbol_id,
+        "exact_path": exact_path,
+        "origin": origin,
+        "limit": limit,
+        "references": rendered.references,
+        "next_cursor": next_cursor,
+        "terminal": terminal,
+        "complete": terminal,
+        "evidence_budget_reached": evidence_budget_reached,
+        "evidence_complete": !rendered.references.iter().any(|r| {
+            r["evidence_partial"] == true
+                || r["origins_truncated"] == true
+                || r["untargeted_origins_truncated"] == true
+        }),
+        "response_bytes": rendered.response_bytes,
+        "partial_reason": if rendered.byte_budget_hit {
+            json!("response byte budget reached; continue with next_cursor")
+        } else if let Some(reason) = &page.budget_reason {
+            json!(reason)
+        } else if rendered.item_budget_hit {
+            json!("response item byte budget reached; some evidence or origin arrays are truncated")
+        } else {
+            Value::Null
+        },
+        "work": {
+            "posting_rows": page.posting_rows_fetched,
+            "ref_rows": page.ref_rows_scanned,
+            "target_rows": page.target_rows_scanned,
+            "evidence_rows": page.evidence_tuples_scanned,
+            "sqlite_vm_steps": page.sqlite_vm_steps,
         },
     }))
 }
@@ -6752,14 +6877,97 @@ fn context_relationships_item_json(
     Ok(relationship_page_json(&page))
 }
 
+async fn v1_refs_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+/// Strict validation for explicit `exact_path` refs requests. Legacy requests
+/// without `exact_path` keep the original permissive extractor behavior.
+/// Exact-path requests accept only known parameters once, with strict UTF-8
+/// percent decoding and no second decode; `exact_path` is required to be
+/// non-empty and `offset` is rejected in favor of keyset cursors.
+fn validate_refs_exact_path_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut has_exact_path = false;
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, _) = pair.split_once('=').unwrap_or((pair, ""));
+        if let Some(key) = percent_decode_query_component(raw_key) {
+            if key == "exact_path" {
+                has_exact_path = true;
+                break;
+            }
+        }
+    }
+    if !has_exact_path {
+        return Ok(());
+    }
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        let value = percent_decode_query_component(raw_value).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            ))
+        })?;
+        if !matches!(
+            key.as_str(),
+            "symbol_id" | "snapshot_id" | "limit" | "offset" | "cursor" | "origin" | "exact_path"
+        ) {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/refs with exact_path; only symbol_id, snapshot_id, limit, cursor, origin and exact_path are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/refs with exact_path"
+            )));
+        }
+        if key == "offset" {
+            return Err(ApiError::bad_request(
+                "offset is not supported with exact_path; use limit and the exact_path cursor"
+                    .to_string(),
+            ));
+        }
+        if key == "exact_path" && value.is_empty() {
+            return Err(ApiError::bad_request(
+                "exact_path is required to be non-empty".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn v1_refs(
     State(st): State<Shared>,
     ApiQuery(p): ApiQuery<V1Refs>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
+    validate_refs_exact_path_query_parameters(raw.as_deref())?;
     run(&st, move |s| v1_refs_in(s, p)).await
 }
 
 fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
+    if let Some(exact_path) = p.exact_path.clone() {
+        return v1_refs_exact_path_in(searcher, p, &exact_path);
+    }
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, 1000);
     if p.cursor.is_some() && p.offset.is_some() {
@@ -6774,6 +6982,11 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
         paged_offset(p.offset)?
     };
     if let Some(c) = &cursor {
+        if c.v != 1 || c.exact_path.is_some() {
+            return Err(ApiError::bad_request(
+                "cursor is an exact_path cursor and cannot be used without exact_path".to_string(),
+            ));
+        }
         if c.snapshot_id != searcher.snapshot_id() {
             return Err(ApiError::conflict(format!(
                 "cursor represents snapshot {} but loaded snapshot is {}",
@@ -6820,6 +7033,150 @@ fn v1_refs_in(searcher: &Searcher, p: V1Refs) -> Result<Json<Value>, ApiError> {
         limit,
         &page,
         if cursor.is_some() { None } else { Some(offset) },
+        None,
+    )
+    .map_err(source_read_api_error)?;
+    Ok(Json(response))
+}
+
+fn refs_exact_path_api_error(error: RefPathQueryError) -> ApiError {
+    match error {
+        RefPathQueryError::SnapshotMismatch { requested, loaded } => ApiError::conflict(format!(
+            "snapshot {requested} is not the loaded snapshot {loaded}"
+        )),
+        RefPathQueryError::SnapshotUnavailable => ApiError::refs_exact_path_unavailable(
+            "snapshot generation identity is unavailable for exact_path refs".to_string(),
+        ),
+        RefPathQueryError::InvalidPath { reason } => {
+            ApiError::bad_request(format!("invalid exact_path: {reason}"))
+        }
+        RefPathQueryError::InvalidLimit { limit, max } => ApiError::bad_request(format!(
+            "limit {limit} must be between 1 and {max}; values are not clamped for exact_path"
+        )),
+        RefPathQueryError::InvalidOffset { offset, max } => ApiError::bad_request(format!(
+            "offset {offset} must be at most {max}"
+        )),
+        RefPathQueryError::CursorWithOffset { offset } => ApiError::bad_request(format!(
+            "offset {offset} is not supported with exact_path cursor"
+        )),
+        RefPathQueryError::CursorConditionMismatch { condition, .. } => {
+            ApiError::bad_request(format!(
+                "cursor {condition} does not match the exact_path refs query"
+            ))
+        }
+        RefPathQueryError::PostingsUnavailable {
+            snapshot_id,
+            required,
+        } => ApiError::refs_exact_path_unavailable(format!(
+            "snapshot {snapshot_id:?} lacks required materialized reference posting {required} for exact_path; rebuild a fresh fixed snapshot in a new output directory (no implicit rebuild, fallback scan or write is performed)"
+        )),
+        RefPathQueryError::MutableStoreUnavailable => ApiError::refs_exact_path_unavailable(
+            "exact_path refs require an immutable read-only fixed snapshot".to_string(),
+        ),
+        RefPathQueryError::Storage { .. } => {
+            ApiError::internal("reference exact_path query failed".to_string())
+        }
+    }
+}
+
+fn v1_refs_exact_path_in(
+    searcher: &Searcher,
+    p: V1Refs,
+    exact_path: &str,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().map(str::trim).unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for exact_path refs and must be non-empty".to_string(),
+        ));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    if p.offset.is_some() {
+        return Err(ApiError::bad_request(
+            "offset is not supported with exact_path; use limit and the exact_path cursor"
+                .to_string(),
+        ));
+    }
+    let limit = match p.limit {
+        None => 100,
+        Some(limit) if (1..=1000).contains(&limit) => limit,
+        Some(limit) => {
+            return Err(ApiError::bad_request(format!(
+                "limit {limit} must be between 1 and 1000; values are not clamped for exact_path"
+            )));
+        }
+    };
+    let cursor_payload = p.cursor.as_deref().map(decode_refs_cursor).transpose()?;
+    if let Some(cursor) = &cursor_payload {
+        if cursor.v != 2 || cursor.exact_path.is_none() {
+            return Err(ApiError::bad_request(
+                "cursor is not an exact_path cursor and cannot be used with exact_path".to_string(),
+            ));
+        }
+        if cursor.exact_path.as_deref() != Some(exact_path) {
+            return Err(ApiError::bad_request(
+                "cursor exact_path does not match the requested exact_path".to_string(),
+            ));
+        }
+        if cursor.snapshot_id != searcher.snapshot_id() {
+            return Err(ApiError::conflict(format!(
+                "cursor represents snapshot {} but loaded snapshot is {}",
+                cursor.snapshot_id,
+                searcher.snapshot_id()
+            )));
+        }
+        if cursor.symbol_id != p.symbol_id || cursor.origin != p.origin {
+            return Err(ApiError::bad_request(
+                "cursor does not belong to this symbol/origin query".to_string(),
+            ));
+        }
+        if cursor.path != exact_path {
+            return Err(ApiError::bad_request(
+                "cursor path does not match the requested exact_path".to_string(),
+            ));
+        }
+    }
+    if !searcher.store().symbol_exists(p.symbol_id)? {
+        return Err(ApiError::not_found(format!(
+            "symbol {} does not exist in this snapshot",
+            p.symbol_id
+        )));
+    }
+    let page = if let Some(cursor) = &cursor_payload {
+        let library_cursor = RefPathCursor {
+            snapshot_id: cursor.snapshot_id.clone(),
+            symbol_id: cursor.symbol_id,
+            origin: cursor.origin.clone(),
+            path: cursor.path.clone(),
+            start_byte: cursor.start_byte,
+            end_byte: cursor.end_byte,
+        };
+        searcher.store().refs_for_symbol_page_after_with_exact_path(
+            searcher.snapshot_id(),
+            p.symbol_id,
+            limit,
+            p.origin.as_deref(),
+            exact_path,
+            &library_cursor,
+        )
+    } else {
+        searcher.store().refs_for_symbol_page_with_exact_path(
+            searcher.snapshot_id(),
+            p.symbol_id,
+            limit,
+            0,
+            p.origin.as_deref(),
+            exact_path,
+        )
+    }
+    .map_err(refs_exact_path_api_error)?;
+    let response = build_refs_exact_path_page_json(
+        searcher,
+        p.symbol_id,
+        p.origin.as_deref(),
+        exact_path,
+        limit,
+        &page,
         None,
     )
     .map_err(source_read_api_error)?;
@@ -7087,6 +7444,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "tree_direct_children_pagination": true,
             "tree_descendant_top_k": st.tree_descendants,
             "refs_keyset_cursor": true,
+            "refs_exact_path": true,
             "context_batch": true,
             "context_relationships": true,
             "cors": st.cors_enabled,
@@ -7097,6 +7455,15 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "scan_row_budget": MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
             "covers_large_index_full_scan": false,
             "limitation": "Bounded single-cursor literal substring scan of at most 4096 symbol rows per query; outcome budget_exhausted is partial and does not prove a symbol is absent, and this is not a full-index substring search for large indexes.",
+        },
+        "refs_exact_path": {
+            "enabled": true,
+            "parameter": "exact_path",
+            "cursor_version": 2,
+            "offset_supported": false,
+            "requires_materialized_postings": true,
+            "cursor_bound_conditions": ["snapshot_id", "symbol_id", "origin", "exact_path"],
+            "limitation": "Opt-in literal exact index-relative path filter on GET /api/v1/refs; no glob/prefix/suffix/case/Unicode normalization; exact_path cursor is isolated from legacy refs cursors; missing materialized postings return typed refs_exact_path_unavailable with rebuild guidance.",
         },
         "symbol_name_qualified": {
             "enabled": st.symbol_name_qualified,
@@ -7689,6 +8056,13 @@ impl ApiError {
         Self {
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
             code: "unsupported_media_type",
+            message,
+        }
+    }
+    fn refs_exact_path_unavailable(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "refs_exact_path_unavailable",
             message,
         }
     }

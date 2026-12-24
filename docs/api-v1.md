@@ -3993,6 +3993,75 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
   复现：`cargo test -p xref-index --test refs_exact_path` 与
   `cargo test -p xref-index --lib exact_path_postings_plans`。
 
+## 9.8 `GET /api/v1/refs` 精确文件路径筛选 HTTP 接入（#143）
+
+**范围**：薄 HTTP 适配 #141 库层 `Store::refs_for_symbol_page_with_exact_path` /
+`refs_for_symbol_page_after_with_exact_path`；无 Web/MCP 入口、无新 route、
+无 schema/格式升级。
+
+- **显式 opt-in**：在现有 `/api/v1/refs` 增加可选参数 `exact_path`。未传时
+  完全保持旧协议、旧 cursor（v1，`refs1:` + JSON 无 `exact_path` 字段）及
+  旧未知参数/offset 行为不变。传入时只接受 `symbol_id`、`snapshot_id`、
+  `limit`、`cursor`、`origin`、`exact_path`；`snapshot_id` 必填非空并与
+  固定加载 generation 严格比对（错 pin 409 `snapshot_mismatch`）；
+  `limit` 默认 100、严格范围 1..=1000（不 clamp）；`offset` 拒绝（`400`，
+  用 keyset cursor）；未知参数、重复参数（含编码后重复 key）、空
+  `exact_path` 均为 typed `400 bad_request`。
+- **路径解码与字面语义**：raw query 按一次 percent-decode + 严格 UTF-8
+  校验（不写回、不二次解码；标准 form 编码下空格可用 `+`/`%20`，字面
+  `+` 用 `%2B`，字面 `%` 用 `%25`）；`exact_path` 原样交给 #141 库校验
+  （非空、≤4096 字节、规范化索引内相对路径，拒绝绝对路径/`..`/`//`/`\`/
+  `:`/control/NUL），不做 glob、前缀/子串、大小写或 NFC/NFD 归一化，
+  保持字面 CJK/空格/`+`/`%`。路径不存在或无命中是完整空，不读工作区/
+  HEAD/CURRENT；不本地过滤、不重复证据扩展、不新增未过滤 scan。
+- **响应契约（仅 exact_path 模式）**：返回 `snapshot_id`、
+  `requested_symbol_id`、`exact_path`、`origin`、`limit`、`references`
+  （与旧协议完全相同的行字段、完整证据/row-target-evidence budget/partial
+  语义）、`next_cursor`、`terminal`、`complete`、`evidence_budget_reached`、
+  `evidence_complete`、`response_bytes`、`partial_reason`、`work`（`posting_rows`、
+  `ref_rows`、`target_rows`、`evidence_rows`、`sqlite_vm_steps`）。exact 模式
+  不返回 `next_offset`。`terminal`/`complete` 仅在 occurrence 枚举完整且
+  未被响应字节预算截断时为 true；单 occurrence evidence partial 或 page
+  budget 时 `evidence_budget_reached=true`/`evidence_complete=false` 与
+  `terminal` 独立表达；`next_cursor` 仅真实 continuation 时非 null。
+  空命中返回完整空（`terminal=true`、`complete=true`、`next_cursor=null`）。
+- **cursor 双向隔离**：exact 模式 mint `v=2` cursor（附带 `exact_path`），
+  绑定 snapshot/symbol/origin/exact_path 与最后 occurrence 坐标；旧 v1
+  cursor 传入 exact 模式、exact v2 cursor 传入无 filter 模式均 typed
+  `400 bad_request`；exact cursor 跨 path/symbol/origin 为 `400`，跨 pin
+  为 `409 snapshot_mismatch`。现有 admission/queue timeout/limit/响应字节
+  `2 MiB` 预算/单 item `256 KiB` 预算全部沿用。
+- **旧格式/不可用**：固定 generation 缺 `ref_occurrence_keys`（默认）或
+  `ref_origin_occurrence_keys`（显式 origin）表/marker 时返回
+  `409 refs_exact_path_unavailable`（含 rebuild fresh snapshot/new output
+  directory 指引，不隐式重建/不写/不回退全表 scan）；未过滤旧查询在该
+  场景仍保持原有 bounded fallback 行为。
+- **HEAD 与能力**：`HEAD /api/v1/refs?...` 显式返回 `405` + `Allow: GET`、
+  空 body、零查询/零副作用。`/api/v1/capabilities` 发布
+  `features.refs_exact_path=true` 与 `refs_exact_path` 能力对象
+  （cursor_version=2、offset_supported=false、requires_materialized_postings=true、
+  cursor_bound_conditions 等）。
+- **测试与规模证据**：
+  - `crates/xref-server/tests/refs_exact_path.rs` 5 项：默认/显式/未知/l1
+    origin 下与旧 unfiltered HTTP 过滤后的逐行 JSON 对拍（前缀相同、CJK/
+    空格/`+`/`%`、NFC/NFD、大小写、多 page size/offset 负控/空命中）；
+    query 校验/重复/编码/跨条件 cursor 双向隔离/跨 pin/HEAD；legacy 缺默认
+    或 explicit postings typed 409 且旧查询仍工作；真实 partial occurrence
+    的 `terminal` 与 evidence partial 区分；10k→100k 非目标有效 refs 对照。
+  - `crates/xref-cli/tests/refs_exact_path_serve.rs` 1 项真实 TCP
+    `xref serve` + 真实 Git 两代 A/B + 两 origin SCIP 夹具：default/A/B/
+    l1/unknown 全量逐行对拍 #141 库 oracle 与旧 HTTP 过滤行；alias、
+    L1 fallback、真实 >512 targets partial、rename 旧路径空、dirty 工作树
+    不影响 pinned 响应、literal 路径编码、跨 pin/path/symbol/origin/旧
+    cursor、malformed/UTF-8、HEAD 405、legacy missing postings 负控。
+  - HTTP 规模实测（limit=20；10k→100k 非目标有效 refs 两份都是相同值）：
+    目标首页 `work={posting_rows:21, ref_rows:20, target_rows:20,
+    evidence_rows:20, sqlite_vm_steps:1663}`；目标深页（cursor 在第 9000 个
+    occurrence 后）`1763`；missing path `posting_rows:0, ref_rows:0,
+    target_rows:0, evidence_rows:0, sqlite_vm_steps:13`；显式 origin 首页
+    `1485`。HTTP `work` 与 #141 库层同页实测逐字段相等，无新增未过滤
+    scan。
+
 ## 10. `GET /api/v1/tree`
 
 旧请求：`path?`（目录前缀）、`depth?`（默认 1，上限 3）、`snapshot_id?`。
