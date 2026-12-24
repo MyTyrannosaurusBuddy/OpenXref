@@ -3847,24 +3847,37 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
 - **来源读取与状态**：每行由响应字段直接计算，**绝不从当前筛选的 origin
   推断该行来自它**（例如筛选 A 时响应 `origins: ["B"]` 显示 B；默认 merged
   视图同样显示实际来源，重叠 occurrence 并列显示所有已声明 producer）。
-  `origins` 为有效非空字符串数组时按其顺序去重展示；缺失/空数组时才回退到
-  `evidence[].origin` 的显式值并标记 `origins[] missing/empty`；两者均缺失/
-  空则显示 `Origins: unknown (response field missing or empty; not exhaustive)`，
-  不虚构 `l1` 或任意 producer。`evidence_partial=true`、
+  已知来源始终取 `origins[]` 合法非空字符串项与 `evidence[].origin` 显式
+  producer 的**并集**（保持 `origins[]` 顺序，再补其未列出的 evidence origin）：
+  非空 `origins[]` 不会隐藏 `evidence[]` 中的 producer；缺失/空 `origins[]`
+  时仍从 `evidence[]` 取已知来源并标记 `origins[] missing/empty`；两者均
+  缺失/空则显示 `Origins: unknown (response field missing or empty; not exhaustive)`
+  （含畸形项时显示 `missing, empty or malformed`），不虚构 `l1` 或任意
+  producer。数组中的非字符串/空字符串项与缺少合法非空 `origin` 的
+  evidence 条目不被当作 producer，但计入 malformed 并在
+  `.xref-ref-origin-partial`/证据区明确标记（`origins[] malformed entries`、
+  `evidence[] malformed entries`）；非截断 `origins[]` 未列出的 evidence
+  origin 标明不一致（`evidence origin(s) not listed in origins[]`）。上述
+  malformed/不一致、`origins[]`/`evidence[]` 缺失/空与以下任一 true/false
+  显式不完整旗标均视为 evidence incomplete：`evidence_partial=true`、
   `origins_truncated=true`、`untargeted_origins_truncated=true`、
-  `primary_is_final=false` 或 `origins[]`/`evidence[]` 缺失/空均视为 evidence
-  incomplete：显示 `.xref-ref-origin-partial`（列出原因）并明确已知来源
-  可能不是完整清单。
+  `primary_is_final=false`；显示 `.xref-ref-origin-partial`（列出原因）并
+  明确已知来源可能不是完整清单。服务端省略的可选 false 截断字段
+  （缺失即按非截断处理，不强制字段存在）不会把完整行误判为 incomplete。
 - **L1 fallback 判定**：仅当当前显式筛选非 `l1` 且响应已知来源恰好为
   `["l1"]` 时显示 `.xref-ref-origin-fallback`：证据完整时文本为
   `L1 fallback · only l1 evidence (requested origin: <origin>)`
   （`data-fallback-kind="only-l1"`，明确区别于所请求 producer 的证据）；
   证据不完整（如 `origins_truncated=true`、`evidence_partial=true`、
-  `primary_is_final=false`、`evidence[]` 缺失等）时文本为
+  `primary_is_final=false`、`evidence[]` 缺失、数组混入非法项或 evidence
+  含非法 origin 等）时文本为
   `L1 fallback · known l1, full origin evidence unknown`
-  （`data-fallback-kind="partial"`），**不声称只有 L1**。默认 merged 视图和
-  显式筛选 `l1` 的 `["l1"]` 行是正常基线来源，不标 fallback；证据不完整时
-  只标 partial，不标 fallback。
+  （`data-fallback-kind="partial"`），**不声称只有 L1**。已知来源只要含
+  任一非 `l1` producer（包括仅由 `evidence[]` 补入却未列于 `origins[]`
+  的 producer）就绝不显示 only-l1 或任何 fallback，而显示完整并集与
+  `known_partial`/不一致提示。默认 merged 视图和显式筛选 `l1` 的
+  `["l1"]` 行是正常基线来源，不标 fallback；证据不完整时只标 partial，
+  不标 fallback。
 - **展示与安全**：`.xref-ref-row` 内保留原 `.xref-ref` 按钮（loc/kind/
   status/confidence/`xref-ref-partial`）与兄弟 `.xref-ref-preview-open`，
   新增 `.xref-ref-row-main` 与行内紧凑 `.xref-ref-origin-block`
@@ -3875,9 +3888,12 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
   `.xref-ref-origin-partial`。每条行内提供原生可聚焦 `<details
   class="xref-ref-evidence">`/`<summary>Evidence</summary>` 展开
   `.xref-ref-evidence-body`：已知 origins、`evidence[]` 条目数或
-  `unknown (missing/empty)`、每个 evidence 条目的 origin/relation/status/
+  `unknown (missing/empty/malformed)`、畸形计数
+  `malformed entries: origins[]=N · evidence[]=M`、evidence origin 未列于
+  `origins[]` 的不一致提示、每个 evidence 条目的 origin/relation/status/
   confidence/confidence_scope/target/raw target/rank/via_alias（缺失字段
-  显示 `unknown`，畸形条目显示 `evidence entry unknown/malformed`）、
+  显示 `unknown`，非对象畸形条目显示 `evidence entry unknown/malformed`，
+  对象条目缺少合法非空 origin 时在 origin 后标 `(malformed)`）、
   untargeted origins 及截断说明、flags（`evidence_partial`/
   `origins_truncated`/`untargeted_origins_truncated`/`primary_is_final`/
   `primary_conflict`/`candidates_truncated`，缺失为 `unknown`）、
@@ -3890,8 +3906,8 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
   #136 的后端响应 `origins`/`evidence` 截断场景沿用真实 partial fixture，
   缺失/空/畸形字段由受控 hermetic mock 覆盖。
 - **测试与复现**：
-  - `web/tests/xref-nav.spec.ts` 新增 4 项 hermetic（当前全量
-    `npm run test:ui` **296 passed**）：默认 merged 显示响应实际 producers/
+  - `web/tests/xref-nav.spec.ts` 新增 5 项 hermetic（当前全量
+    `npm run test:ui` **297 passed**）：默认 merged 显示响应实际 producers/
     重叠出处/expandable raw evidence/`textContent` 安全（含 HTML-like origin）
     且展开零请求、URL-history-编辑器不变；显式 A 下只有 l1 标
     `only l1 evidence`，`origins_truncated`/`evidence_partial`/
@@ -3899,8 +3915,14 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
     evidence unknown`（不出现 only l1），filter A 响应 origin B 显示 B，
     mixed 出处不标 fallback，筛选 l1 不标 fallback；缺失/空/畸形字段显示
     unknown 不虚构、evidence-only/origins-only 部分数据提示、malformed
-    evidence 文本安全；continuation 切 B 后迟到 A/L1 响应不串来源，预览/
-    关系面板并存，展开证据零网络、URL-history-编辑器不变、原 ref 导航保持。
+    evidence 文本安全；**negative controls** 覆盖 `origins:["l1", null]`
+    混入非法项不标 only-l1、`evidence[]` 含非对象/非法 origin（null/空串）
+    计数并标 known l1/full unknown、非截断 `origins:["l1"]` + evidence A
+    并集显示 `l1`+A 且绝不标 fallback、`origins:["B"]` + evidence C 并集
+    保留 direct 顺序后补 C、仅畸形 `origins[]` 不误判为 missing/empty 且仍
+    并集 evidence origin；正控省略可选 false 截断字段的完整 l1 仍为 only-l1；
+    continuation 切 B 后迟到 A/L1 响应不串来源，预览/关系面板并存，展开证据
+    零网络、URL-history-编辑器不变、原 ref 导航保持。
   - `web/tests/xref-refs-origin-real.e2e.ts`（现共 **5 passed**，含 #136 4 项
     + #139 新增 1 项）真实 Git A/B + 两 origin SCIP + 真实 TCP `xref serve
     --snapshot` + Chromium：default 完整 223 行、显式 A 211 行、B 18 行、

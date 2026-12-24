@@ -10343,6 +10343,10 @@ interface RefOriginEvidenceInfo {
   untargetedOrigins: string[]
   originsFieldMissingOrEmpty: boolean
   evidenceMissingOrEmpty: boolean
+  evidenceFieldMalformed: boolean
+  originsMalformedCount: number
+  evidenceMalformedCount: number
+  evidenceOriginsNotListed: boolean
   originsTruncated: boolean
   evidencePartial: boolean
   untargetedOriginsTruncated: boolean
@@ -10356,21 +10360,43 @@ interface RefOriginEvidenceInfo {
   originState: string
 }
 
-function refStringList(value: unknown): string[] {
-  if (!Array.isArray(value)) return []
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const item of value) {
-    if (
-      typeof item === 'string' &&
-      item.length > 0 &&
-      !seen.has(item)
-    ) {
-      seen.add(item)
-      out.push(item)
+interface RefStringListInfo {
+  items: string[]
+  missingOrEmpty: boolean
+  malformedCount: number
+}
+
+function refStringListInfo(value: unknown): RefStringListInfo {
+  if (!Array.isArray(value)) {
+    const missingOrEmpty = value === undefined || value === null
+    return {
+      items: [],
+      missingOrEmpty,
+      malformedCount: missingOrEmpty ? 0 : 1,
     }
   }
-  return out
+  const items: string[] = []
+  const seen = new Set<string>()
+  let malformedCount = 0
+  for (const item of value) {
+    if (typeof item === 'string' && item.length > 0) {
+      if (!seen.has(item)) {
+        seen.add(item)
+        items.push(item)
+      }
+    } else {
+      malformedCount += 1
+    }
+  }
+  return {
+    items,
+    missingOrEmpty: value.length === 0,
+    malformedCount,
+  }
+}
+
+function refStringList(value: unknown): string[] {
+  return refStringListInfo(value).items
 }
 
 function refEvidenceOrigin(entry: unknown): string | null {
@@ -10413,21 +10439,33 @@ function refOriginEvidenceInfo(
   ref: RefLocation,
   requestedOrigin: RefsFilterOrigin,
 ): RefOriginEvidenceInfo {
-  const directOrigins = refStringList(ref.origins)
+  const originsInfo = refStringListInfo(ref.origins)
+  const directOrigins = originsInfo.items
+  const originsFieldMissingOrEmpty = originsInfo.missingOrEmpty
+  const originsMalformedCount = originsInfo.malformedCount
   const evidenceEntries = Array.isArray(ref.evidence) ? ref.evidence : null
+  const evidenceFieldMalformed =
+    ref.evidence !== undefined &&
+    ref.evidence !== null &&
+    !Array.isArray(ref.evidence)
+  const evidenceMissingOrEmpty =
+    ref.evidence === undefined ||
+    ref.evidence === null ||
+    (Array.isArray(ref.evidence) && ref.evidence.length === 0)
+  let evidenceMalformedCount = evidenceFieldMalformed ? 1 : 0
   const evidenceOrigins: string[] = []
   const seenEvidenceOrigins = new Set<string>()
   for (const entry of evidenceEntries ?? []) {
     const origin = refEvidenceOrigin(entry)
-    if (origin !== null && !seenEvidenceOrigins.has(origin)) {
+    if (origin === null) {
+      evidenceMalformedCount += 1
+      continue
+    }
+    if (!seenEvidenceOrigins.has(origin)) {
       seenEvidenceOrigins.add(origin)
       evidenceOrigins.push(origin)
     }
   }
-  const origins = directOrigins.length > 0 ? directOrigins : evidenceOrigins
-  const originsFieldMissingOrEmpty = directOrigins.length === 0
-  const evidenceMissingOrEmpty =
-    evidenceEntries === null || evidenceEntries.length === 0
   const originsTruncatedFlag = refFlagOrNull(ref.origins_truncated)
   const evidencePartialFlag = refFlagOrNull(ref.evidence_partial)
   const untargetedTruncatedFlag = refFlagOrNull(
@@ -10439,18 +10477,39 @@ function refOriginEvidenceInfo(
   const originsTruncated = originsTruncatedFlag === true
   const evidencePartial = evidencePartialFlag === true
   const untargetedOriginsTruncated = untargetedTruncatedFlag === true
+  const evidenceOriginsNotListed =
+    directOrigins.length > 0 &&
+    !originsTruncated &&
+    evidenceOrigins.some((origin) => !directOrigins.includes(origin))
+  // Known origins are the union of declared origins and explicit evidence
+  // origins; a non-empty declared list must never hide another producer shown
+  // by evidence[].
+  const origins: string[] = []
+  const seenOrigins = new Set<string>()
+  for (const origin of [...directOrigins, ...evidenceOrigins]) {
+    if (!seenOrigins.has(origin)) {
+      seenOrigins.add(origin)
+      origins.push(origin)
+    }
+  }
   const evidenceIncomplete =
     originsTruncated ||
     evidencePartial ||
     untargetedOriginsTruncated ||
     primaryIsFinal === false ||
     originsFieldMissingOrEmpty ||
-    evidenceMissingOrEmpty
+    evidenceMissingOrEmpty ||
+    originsMalformedCount > 0 ||
+    evidenceMalformedCount > 0 ||
+    evidenceOriginsNotListed
+  const onlyKnownL1 =
+    origins.length === 1 &&
+    origins[0] === 'l1' &&
+    !origins.some((origin) => origin !== 'l1')
   const l1Fallback =
     requestedOrigin != null &&
     requestedOrigin !== 'l1' &&
-    origins.length === 1 &&
-    origins[0] === 'l1'
+    onlyKnownL1
   const l1FallbackIncomplete = l1Fallback && evidenceIncomplete
   const partialReasons: string[] = []
   if (originsTruncated) partialReasons.push('origins_truncated=true')
@@ -10461,6 +10520,15 @@ function refOriginEvidenceInfo(
   if (primaryIsFinal === false) partialReasons.push('primary_is_final=false')
   if (originsFieldMissingOrEmpty) partialReasons.push('origins[] missing/empty')
   if (evidenceMissingOrEmpty) partialReasons.push('evidence[] missing/empty')
+  if (originsMalformedCount > 0) {
+    partialReasons.push('origins[] malformed entries')
+  }
+  if (evidenceMalformedCount > 0) {
+    partialReasons.push('evidence[] malformed entries')
+  }
+  if (evidenceOriginsNotListed) {
+    partialReasons.push('evidence origin(s) not listed in origins[]')
+  }
   const originState =
     origins.length === 0
       ? 'unknown'
@@ -10478,6 +10546,10 @@ function refOriginEvidenceInfo(
     untargetedOrigins: refStringList(ref.untargeted_origins),
     originsFieldMissingOrEmpty,
     evidenceMissingOrEmpty,
+    evidenceFieldMalformed,
+    originsMalformedCount,
+    evidenceMalformedCount,
+    evidenceOriginsNotListed,
     originsTruncated,
     evidencePartial,
     untargetedOriginsTruncated,
@@ -10516,7 +10588,9 @@ function buildRefEvidenceDetailsBody(
       'xref-ref-evidence-line',
       `evidence[]: ${
         info.evidenceEntries === null
-          ? 'unknown (missing)'
+          ? info.evidenceFieldMalformed
+            ? 'unknown (malformed)'
+            : 'unknown (missing)'
           : info.evidenceEntries.length === 0
             ? 'unknown (empty)'
             : `${info.evidenceEntries.length} entries`
@@ -10536,6 +10610,7 @@ function buildRefEvidenceDetailsBody(
         if (origin !== null) item.dataset.evidenceOrigin = origin
         item.textContent =
           `[${index + 1}] origin: ${refFieldText(record.origin)}` +
+          (origin === null ? ' (malformed)' : '') +
           ` · relation: ${refFieldText(record.relation)}` +
           ` · status: ${refFieldText(record.status)}` +
           ` · confidence: ${refFieldText(record.confidence)}` +
@@ -10549,6 +10624,25 @@ function buildRefEvidenceDetailsBody(
       }
       detailBody.appendChild(item)
     })
+  }
+  if (info.originsMalformedCount > 0 || info.evidenceMalformedCount > 0) {
+    detailBody.appendChild(
+      el(
+        'div',
+        'xref-ref-evidence-line xref-ref-evidence-malformed',
+        `malformed entries: origins[]=${info.originsMalformedCount}` +
+          ` · evidence[]=${info.evidenceMalformedCount}`,
+      ),
+    )
+  }
+  if (info.evidenceOriginsNotListed) {
+    detailBody.appendChild(
+      el(
+        'div',
+        'xref-ref-evidence-line xref-ref-evidence-inconsistent',
+        'inconsistent: evidence origin(s) not listed in origins[]',
+      ),
+    )
   }
   const untargetedLine = el('div', 'xref-ref-evidence-line')
   untargetedLine.append('Untargeted origins: ')
@@ -10619,7 +10713,9 @@ function buildRefOriginEvidenceBlock(
       el(
         'span',
         'xref-ref-origin-unknown',
-        'unknown (response field missing or empty; not exhaustive)',
+        info.originsMalformedCount > 0 || info.evidenceMalformedCount > 0
+          ? 'unknown (response field missing, empty or malformed; not exhaustive)'
+          : 'unknown (response field missing or empty; not exhaustive)',
       ),
     )
   }

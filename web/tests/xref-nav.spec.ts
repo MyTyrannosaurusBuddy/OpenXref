@@ -3257,9 +3257,16 @@ test('ref row origin evidence renders missing, empty and malformed fields as unk
   await expect(rows.nth(0).locator('.xref-ref-evidence-body')).toContainText(
     'primary_is_final=unknown',
   )
+  await expect(rows.nth(2).locator('.xref-ref-origin-unknown')).toContainText(
+    'malformed',
+  )
   await rows.nth(1).locator('.xref-ref-evidence summary').click()
   await expect(rows.nth(1).locator('.xref-ref-evidence-body')).toContainText(
     'evidence[]: unknown (empty)',
+  )
+  await rows.nth(2).locator('.xref-ref-evidence summary').click()
+  await expect(rows.nth(2).locator('.xref-ref-evidence-body')).toContainText(
+    'malformed entries: origins[]=4 · evidence[]=0',
   )
   const evidenceOnly = rows.nth(3)
   await expect(evidenceOnly.locator('.xref-ref-origin-chip')).toHaveText('A')
@@ -3278,9 +3285,22 @@ test('ref row origin evidence renders missing, empty and malformed fields as unk
     'evidence[] missing/empty',
   )
   const mixed = rows.nth(5)
-  await expect(mixed.locator('.xref-ref-origin-chip')).toHaveText('C')
+  await expect(mixed.locator('.xref-ref-origin-chip')).toHaveText([
+    'C',
+    weirdEvidenceOrigin,
+  ])
+  await expect(mixed.locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'known_partial',
+  )
   await expect(mixed.locator('.xref-ref-origin-partial')).toContainText(
     'untargeted_origins_truncated=true',
+  )
+  await expect(mixed.locator('.xref-ref-origin-partial')).toContainText(
+    'evidence[] malformed entries',
+  )
+  await expect(mixed.locator('.xref-ref-origin-partial')).toContainText(
+    'evidence origin(s) not listed in origins[]',
   )
   await expect(mixed.locator('img, script')).toHaveCount(0)
   await mixed.locator('.xref-ref-evidence summary').click()
@@ -3309,9 +3329,226 @@ test('ref row origin evidence renders missing, empty and malformed fields as unk
   )
   await expect(mixedBody).toContainText('truncated; not exhaustive')
   await expect(mixedBody).toContainText('primary_is_final=unknown')
+  await expect(mixedBody).toContainText(
+    'malformed entries: origins[]=0 · evidence[]=2',
+  )
+  await expect(mixedBody).toContainText(
+    'inconsistent: evidence origin(s) not listed in origins[]',
+  )
   await expect(mixedBody).toContainText('Missing or empty fields are unknown')
   await expect(mixed.locator('img, script, b')).toHaveCount(0)
   await expect(page.locator('.xref-ref-origin-fallback')).toHaveCount(0)
+})
+
+test('ref row origin evidence negative controls: malformed arrays, invalid evidence origins, unlisted evidence origins and omitted optional false flags', async ({
+  page,
+}) => {
+  const ev = (origin: unknown) => ({
+    origin,
+    target_symbol_id: 1,
+    raw_target_symbol_id: 1,
+    rank: 0,
+    confidence: 'heuristic',
+    confidence_scope: 'current',
+    status: 'resolved',
+    relation: 'primary',
+    via_alias: false,
+  })
+  await installMocks(page, {
+    statsCoverage: [
+      { origin: 'A', state: 'covered', count: 1 },
+      { origin: 'B', state: 'covered', count: 1 },
+    ],
+    refs: (url) => {
+      if (url.searchParams.get('origin') === 'A') {
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [
+            refAt('src/n1_origin_malformed.c', 0, {
+              origins: ['l1', null],
+              evidence: [ev('l1')],
+              evidence_partial: false,
+              origins_truncated: false,
+              primary_is_final: true,
+            }),
+            refAt('src/n2_evidence_malformed.c', 1, {
+              origins: ['l1'],
+              evidence: [
+                ev('l1'),
+                null,
+                'bad-entry',
+                { origin: null },
+                { origin: '' },
+              ],
+              evidence_partial: false,
+              origins_truncated: false,
+              primary_is_final: true,
+            }),
+            refAt('src/n3_evidence_unlisted_l1.c', 2, {
+              origins: ['l1'],
+              evidence: [ev('l1'), ev('A')],
+              evidence_partial: false,
+              origins_truncated: false,
+              primary_is_final: true,
+            }),
+            refAt('src/n4_direct_b_evidence_c.c', 3, {
+              origins: ['B'],
+              evidence: [ev('B'), ev('C')],
+              evidence_partial: false,
+              origins_truncated: false,
+              primary_is_final: true,
+            }),
+            refAt('src/n5_malformed_only_origins.c', 4, {
+              origins: [null, 7, '', { x: 1 }],
+              evidence: [ev('A')],
+              evidence_partial: false,
+              origins_truncated: false,
+              primary_is_final: true,
+            }),
+            refAt('src/p0_complete_l1_omitted_optional.c', 5, {
+              origins: ['l1'],
+              evidence: [ev('l1')],
+            }),
+          ],
+          next_offset: null,
+          next_cursor: null,
+          complete: true,
+        }
+      }
+      return defaultRefs
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  const requests: string[] = []
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.endsWith('/api/v1/refs')) {
+      requests.push(request.url())
+    }
+  })
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(6)
+  const rows = page.locator('.xref-ref-row')
+
+  // N1: malformed direct origins array must not look complete.
+  await expect(rows.nth(0).locator('.xref-ref-origin-chip')).toHaveText(['l1'])
+  await expect(rows.nth(0).locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'l1_fallback_partial',
+  )
+  const n1Fallback = rows.nth(0).locator('.xref-ref-origin-fallback')
+  await expect(n1Fallback).toHaveAttribute('data-fallback-kind', 'partial')
+  await expect(n1Fallback).toContainText('known l1')
+  await expect(n1Fallback).toContainText('full origin evidence unknown')
+  await expect(n1Fallback).not.toContainText('only l1')
+  await expect(rows.nth(0).locator('.xref-ref-origin-partial')).toContainText(
+    'origins[] malformed entries',
+  )
+  await expect(rows.nth(0).locator('.xref-ref-evidence-body')).toHaveCount(0)
+  await rows.nth(0).locator('.xref-ref-evidence summary').click()
+  await expect(rows.nth(0).locator('.xref-ref-evidence-body')).toContainText(
+    'malformed entries: origins[]=1 · evidence[]=0',
+  )
+
+  // N2: malformed evidence entries and invalid evidence origins must be
+  // counted, not silently dropped.
+  await expect(rows.nth(1).locator('.xref-ref-origin-chip')).toHaveText(['l1'])
+  await expect(rows.nth(1).locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'l1_fallback_partial',
+  )
+  await expect(
+    rows.nth(1).locator('.xref-ref-origin-fallback'),
+  ).toHaveAttribute('data-fallback-kind', 'partial')
+  await expect(rows.nth(1).locator('.xref-ref-origin-fallback')).not.toContainText(
+    'only l1',
+  )
+  await expect(rows.nth(1).locator('.xref-ref-origin-partial')).toContainText(
+    'evidence[] malformed entries',
+  )
+  await rows.nth(1).locator('.xref-ref-evidence summary').click()
+  await expect(rows.nth(1).locator('.xref-ref-evidence-body')).toContainText(
+    'malformed entries: origins[]=0 · evidence[]=4',
+  )
+  await expect(
+    rows.nth(1).locator('.xref-ref-evidence-item').nth(3),
+  ).toContainText('(malformed)')
+  await expect(
+    rows.nth(1).locator('.xref-ref-evidence-item').nth(4),
+  ).toContainText('(malformed)')
+
+  // N3: direct non-empty ["l1"] must not hide evidence origin A; known non-l1
+  // forbids any fallback marker.
+  await expect(rows.nth(2).locator('.xref-ref-origin-chip')).toHaveText([
+    'l1',
+    'A',
+  ])
+  await expect(rows.nth(2).locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'known_partial',
+  )
+  await expect(rows.nth(2).locator('.xref-ref-origin-fallback')).toHaveCount(0)
+  await expect(rows.nth(2).locator('.xref-ref-origin-partial')).toContainText(
+    'evidence origin(s) not listed in origins[]',
+  )
+  await rows.nth(2).locator('.xref-ref-evidence summary').click()
+  await expect(rows.nth(2).locator('.xref-ref-evidence-body')).toContainText(
+    'Known origins: l1 · A',
+  )
+  await expect(rows.nth(2).locator('.xref-ref-evidence-body')).toContainText(
+    'inconsistent: evidence origin(s) not listed in origins[]',
+  )
+
+  // N4: union keeps direct order then appends unlisted evidence origins.
+  await expect(rows.nth(3).locator('.xref-ref-origin-chip')).toHaveText([
+    'B',
+    'C',
+  ])
+  await expect(rows.nth(3).locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'known_partial',
+  )
+  await expect(rows.nth(3).locator('.xref-ref-origin-partial')).toContainText(
+    'evidence origin(s) not listed in origins[]',
+  )
+
+  // N5: malformed-only origins[] is not treated as missing/empty; evidence
+  // origin is still unioned and the row is partial.
+  await expect(rows.nth(4).locator('.xref-ref-origin-chip')).toHaveText(['A'])
+  await expect(rows.nth(4).locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'known_partial',
+  )
+  await expect(rows.nth(4).locator('.xref-ref-origin-partial')).toContainText(
+    'origins[] malformed entries',
+  )
+  await expect(rows.nth(4).locator('.xref-ref-origin-partial')).not.toContainText(
+    'origins[] missing/empty',
+  )
+
+  // Positive control: server-omitted optional truncation false flags keep a
+  // complete l1 row as only-l1 fallback.
+  await expect(rows.nth(5).locator('.xref-ref-origin-chip')).toHaveText(['l1'])
+  await expect(rows.nth(5).locator('.xref-ref-origin-block')).toHaveAttribute(
+    'data-origin-state',
+    'l1_fallback_only',
+  )
+  await expect(rows.nth(5).locator('.xref-ref-origin-fallback')).toHaveAttribute(
+    'data-fallback-kind',
+    'only-l1',
+  )
+  await expect(rows.nth(5).locator('.xref-ref-origin-fallback')).toContainText(
+    'only l1 evidence (requested origin: A)',
+  )
+  await expect(rows.nth(5).locator('.xref-ref-origin-partial')).toHaveCount(0)
+  await expect(rows.nth(5).locator('.xref-ref-evidence-body')).toHaveCount(0)
+  await rows.nth(5).locator('.xref-ref-evidence summary').click()
+  await expect(rows.nth(5).locator('.xref-ref-evidence-body')).toContainText(
+    'Known origins: l1',
+  )
+  expect(requests).toHaveLength(1)
 })
 
 test('ref row origin evidence keeps per-response sources across continuation, filter switches and old responses while preserving preview, relationships, navigation and zero extra requests', async ({

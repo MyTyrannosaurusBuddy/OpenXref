@@ -608,41 +608,70 @@ function expectedEvidenceSummary(
   ref: RefLocation,
   requestedOrigin: string | null,
 ) {
-  const directOrigins = Array.isArray(ref.origins)
-    ? ref.origins.filter(
-        (origin): origin is string =>
-          typeof origin === 'string' && origin.length > 0,
-      )
-    : []
-  const evidenceEntries = Array.isArray(ref.evidence) ? ref.evidence : null
+  const rawOrigins: unknown = ref.origins
+  const rawOriginsList = Array.isArray(rawOrigins) ? rawOrigins : []
+  const directOrigins: string[] = []
+  for (const item of rawOriginsList) {
+    if (
+      typeof item === 'string' &&
+      item.length > 0 &&
+      !directOrigins.includes(item)
+    ) {
+      directOrigins.push(item)
+    }
+  }
+  const originsMalformedCount = !Array.isArray(rawOrigins)
+    ? rawOrigins === undefined || rawOrigins === null
+      ? 0
+      : 1
+    : rawOriginsList.filter(
+        (item) => typeof item !== 'string' || item.length === 0,
+      ).length
+  const originsMissingOrEmpty = Array.isArray(rawOrigins)
+    ? rawOriginsList.length === 0
+    : rawOrigins === undefined || rawOrigins === null
+  const rawEvidence: unknown = ref.evidence
+  const evidenceEntries = Array.isArray(rawEvidence) ? rawEvidence : null
+  const evidenceFieldMalformed =
+    rawEvidence !== undefined &&
+    rawEvidence !== null &&
+    !Array.isArray(rawEvidence)
+  const evidenceMissingOrEmpty =
+    rawEvidence === undefined ||
+    rawEvidence === null ||
+    (Array.isArray(rawEvidence) && rawEvidence.length === 0)
+  let evidenceMalformedCount = evidenceFieldMalformed ? 1 : 0
   const evidenceOrigins: string[] = []
   for (const entry of evidenceEntries ?? []) {
     const origin =
-      typeof entry === 'object' && entry !== null
+      typeof entry === 'object' &&
+      entry !== null &&
+      !Array.isArray(entry)
         ? (entry as RefEvidence).origin
         : undefined
-    if (
-      typeof origin === 'string' &&
-      origin.length > 0 &&
-      !evidenceOrigins.includes(origin)
-    ) {
+    if (typeof origin !== 'string' || origin.length === 0) {
+      evidenceMalformedCount += 1
+      continue
+    }
+    if (!evidenceOrigins.includes(origin)) {
       evidenceOrigins.push(origin)
     }
   }
-  const origins =
-    directOrigins.length > 0
-      ? [...new Set(directOrigins)]
-      : evidenceOrigins
-  const originsMissingOrEmpty = directOrigins.length === 0
-  const evidenceMissingOrEmpty =
-    evidenceEntries === null || evidenceEntries.length === 0
+  const origins = [...new Set([...directOrigins, ...evidenceOrigins])]
+  const evidenceOriginsNotListed =
+    directOrigins.length > 0 &&
+    ref.origins_truncated !== true &&
+    evidenceOrigins.some((origin) => !directOrigins.includes(origin))
   const incomplete =
     ref.origins_truncated === true ||
     ref.evidence_partial === true ||
     ref.untargeted_origins_truncated === true ||
     ref.primary_is_final === false ||
     originsMissingOrEmpty ||
-    evidenceMissingOrEmpty
+    evidenceMissingOrEmpty ||
+    originsMalformedCount > 0 ||
+    evidenceMalformedCount > 0 ||
+    evidenceOriginsNotListed
   const fallback =
     requestedOrigin != null &&
     requestedOrigin !== 'l1' &&
@@ -658,6 +687,11 @@ function expectedEvidenceSummary(
   if (ref.primary_is_final === false) reasons.push('primary_is_final=false')
   if (originsMissingOrEmpty) reasons.push('origins[] missing/empty')
   if (evidenceMissingOrEmpty) reasons.push('evidence[] missing/empty')
+  if (originsMalformedCount > 0) reasons.push('origins[] malformed entries')
+  if (evidenceMalformedCount > 0) reasons.push('evidence[] malformed entries')
+  if (evidenceOriginsNotListed) {
+    reasons.push('evidence origin(s) not listed in origins[]')
+  }
   const state =
     origins.length === 0
       ? 'unknown'
