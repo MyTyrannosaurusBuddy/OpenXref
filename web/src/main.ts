@@ -10492,56 +10492,10 @@ function refOriginEvidenceInfo(
   }
 }
 
-function buildRefOriginEvidenceBlock(
+function buildRefEvidenceDetailsBody(
   ref: RefLocation,
-  requestedOrigin: RefsFilterOrigin,
+  info: RefOriginEvidenceInfo,
 ): HTMLElement {
-  const info = refOriginEvidenceInfo(ref, requestedOrigin)
-  const block = el('div', 'xref-ref-origin-block')
-  block.dataset.originState = info.originState
-  block.dataset.filterOrigin = requestedOrigin ?? ''
-  const originsLine = el('div', 'xref-ref-origins')
-  originsLine.dataset.originState = info.originState
-  originsLine.appendChild(el('span', 'xref-ref-origin-label', 'Origins: '))
-  if (info.origins.length > 0) {
-    for (const origin of info.origins) {
-      const chip = el('span', 'xref-ref-origin-chip', origin)
-      chip.dataset.origin = origin
-      originsLine.appendChild(chip)
-    }
-  } else {
-    originsLine.appendChild(
-      el(
-        'span',
-        'xref-ref-origin-unknown',
-        'unknown (response field missing or empty; not exhaustive)',
-      ),
-    )
-  }
-  if (info.l1Fallback) {
-    const fallback = el(
-      'span',
-      'xref-ref-origin-fallback',
-      info.l1FallbackIncomplete
-        ? 'L1 fallback · known l1, full origin evidence unknown'
-        : `L1 fallback · only l1 evidence (requested origin: ${requestedOrigin})`,
-    )
-    fallback.dataset.fallbackKind = info.l1FallbackIncomplete
-      ? 'partial'
-      : 'only-l1'
-    originsLine.appendChild(fallback)
-  }
-  if (info.evidenceIncomplete && info.origins.length > 0) {
-    const partialText = info.l1FallbackIncomplete
-      ? `Origin evidence incomplete (${info.partialReasons.join(', ')}); known l1, full origins unknown`
-      : `Origin evidence incomplete (${info.partialReasons.join(', ')}); known origins may not be exhaustive`
-    originsLine.appendChild(el('span', 'xref-ref-origin-partial', partialText))
-  }
-  block.appendChild(originsLine)
-
-  const details = el('details', 'xref-ref-evidence')
-  details.dataset.originState = info.originState
-  details.appendChild(el('summary', 'xref-ref-evidence-summary', 'Evidence'))
   const detailBody = el('div', 'xref-ref-evidence-body')
   const originsDetail = el('div', 'xref-ref-evidence-line')
   originsDetail.append('Known origins: ')
@@ -10640,7 +10594,76 @@ function buildRefOriginEvidenceBlock(
       'Missing or empty fields are unknown; origin/evidence data may not be exhaustive.',
     ),
   )
-  details.appendChild(detailBody)
+  return detailBody
+}
+
+function buildRefOriginEvidenceBlock(
+  ref: RefLocation,
+  requestedOrigin: RefsFilterOrigin,
+): HTMLElement {
+  const info = refOriginEvidenceInfo(ref, requestedOrigin)
+  const block = el('div', 'xref-ref-origin-block')
+  block.dataset.originState = info.originState
+  block.dataset.filterOrigin = requestedOrigin ?? ''
+  const originsLine = el('div', 'xref-ref-origins')
+  originsLine.dataset.originState = info.originState
+  originsLine.appendChild(el('span', 'xref-ref-origin-label', 'Origins: '))
+  if (info.origins.length > 0) {
+    for (const origin of info.origins) {
+      const chip = el('span', 'xref-ref-origin-chip', origin)
+      chip.dataset.origin = origin
+      originsLine.appendChild(chip)
+    }
+  } else {
+    originsLine.appendChild(
+      el(
+        'span',
+        'xref-ref-origin-unknown',
+        'unknown (response field missing or empty; not exhaustive)',
+      ),
+    )
+  }
+  if (info.l1Fallback) {
+    const fallback = el(
+      'span',
+      'xref-ref-origin-fallback',
+      info.l1FallbackIncomplete
+        ? 'L1 fallback · known l1, full origin evidence unknown'
+        : `L1 fallback · only l1 evidence (requested origin: ${requestedOrigin})`,
+    )
+    fallback.dataset.fallbackKind = info.l1FallbackIncomplete
+      ? 'partial'
+      : 'only-l1'
+    originsLine.appendChild(fallback)
+  }
+  if (info.evidenceIncomplete && info.origins.length > 0) {
+    const partialText = info.l1FallbackIncomplete
+      ? `Origin evidence incomplete (${info.partialReasons.join(', ')}); known l1, full origins unknown`
+      : `Origin evidence incomplete (${info.partialReasons.join(', ')}); known origins may not be exhaustive`
+    originsLine.appendChild(el('span', 'xref-ref-origin-partial', partialText))
+  }
+  block.appendChild(originsLine)
+
+  const details = el('details', 'xref-ref-evidence')
+  details.dataset.originState = info.originState
+  const summary = el('summary', 'xref-ref-evidence-summary', 'Evidence')
+  details.appendChild(summary)
+  // Keep collapsed rows lightweight (deep refs lists can contain >10k rows):
+  // build the raw evidence body only when the user expands this row.
+  let detailBody: HTMLElement | null = null
+  const ensureDetailBody = () => {
+    if (detailBody !== null) return
+    detailBody = buildRefEvidenceDetailsBody(ref, info)
+    details.appendChild(detailBody)
+  }
+  details.addEventListener('toggle', () => {
+    if (details.open) ensureDetailBody()
+  })
+  summary.addEventListener('click', () => {
+    queueMicrotask(() => {
+      if (details.open) ensureDetailBody()
+    })
+  })
   block.appendChild(details)
   return block
 }

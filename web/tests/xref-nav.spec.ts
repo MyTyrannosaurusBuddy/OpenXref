@@ -3257,6 +3257,7 @@ test('ref row origin evidence renders missing, empty and malformed fields as unk
   await expect(rows.nth(0).locator('.xref-ref-evidence-body')).toContainText(
     'primary_is_final=unknown',
   )
+  await rows.nth(1).locator('.xref-ref-evidence summary').click()
   await expect(rows.nth(1).locator('.xref-ref-evidence-body')).toContainText(
     'evidence[]: unknown (empty)',
   )
