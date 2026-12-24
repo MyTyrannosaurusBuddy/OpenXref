@@ -29129,3 +29129,184 @@ test('delayed exact path response after switching path is dropped and cannot pol
   await expect(page.locator('.xref-refs-error')).toHaveCount(0)
   expect(requests).toHaveLength(fastRequestCount)
 })
+
+test('exact path accumulated returned-row evidence stays partial across a complete terminal page, resets on path/origin switch, and survives failed continuation', async ({
+  page,
+}) => {
+  const partialPath = 'src/many_partial.c'
+  const completePath = 'src/all_complete.c'
+  const partialRow = (line: number) =>
+    refAt(partialPath, line, {
+      evidence_partial: true,
+      partial_reason: 'occurrence evidence budget reached; status and primary are observed values',
+    })
+  const firstPageRows = [
+    partialRow(0),
+    ...Array.from({ length: 199 }, (_, i) => refAt(partialPath, i + 1)),
+  ]
+  const lastPageRows = Array.from({ length: 5 }, (_, i) =>
+    refAt(partialPath, 200 + i),
+  )
+  const completeRows = Array.from({ length: 2 }, (_, i) =>
+    refAt(completePath, i),
+  )
+  let partialContinuationAttempts = 0
+  await installMocks(page, {
+    refsExactPathCapability: true,
+    statsCoverage: [{ origin: 'A', state: 'covered', count: 1 }],
+    refsRaw: (url) => {
+      const exact = url.searchParams.get('exact_path')
+      if (exact == null) return null
+      const origin = url.searchParams.get('origin')
+      const cursor = url.searchParams.get('cursor')
+      if (exact === partialPath && origin == null) {
+        if (cursor == null) {
+          return {
+            status: 200,
+            json: {
+              snapshot_id: SNAPSHOT,
+              requested_symbol_id: 1,
+              exact_path: exact,
+              origin: null,
+              limit: 200,
+              references: firstPageRows,
+              next_offset: null,
+              next_cursor: 'partial-next',
+              terminal: false,
+              complete: false,
+              evidence_budget_reached: true,
+              evidence_complete: false,
+              partial_reason:
+                'occurrence evidence budget reached; status and primary are observed values',
+            },
+          }
+        }
+        if (cursor === 'partial-next') {
+          partialContinuationAttempts += 1
+          if (partialContinuationAttempts === 1) {
+            return { status: 500, json: { error: 'page failed', code: 'internal' } }
+          }
+          return {
+            status: 200,
+            json: {
+              snapshot_id: SNAPSHOT,
+              requested_symbol_id: 1,
+              exact_path: exact,
+              origin: null,
+              limit: 200,
+              references: lastPageRows,
+              next_offset: null,
+              next_cursor: null,
+              terminal: true,
+              complete: true,
+              evidence_budget_reached: false,
+              evidence_complete: true,
+              partial_reason: null,
+            },
+          }
+        }
+      }
+      if (exact === partialPath && origin === 'A') {
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            requested_symbol_id: 1,
+            exact_path: exact,
+            origin: 'A',
+            limit: 200,
+            references: [],
+            next_offset: null,
+            next_cursor: null,
+            terminal: true,
+            complete: true,
+            evidence_budget_reached: false,
+            evidence_complete: true,
+            partial_reason: null,
+          },
+        }
+      }
+      if (exact === completePath) {
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            requested_symbol_id: 1,
+            exact_path: exact,
+            origin,
+            limit: 200,
+            references: completeRows,
+            next_offset: null,
+            next_cursor: null,
+            terminal: true,
+            complete: true,
+            evidence_budget_reached: false,
+            evidence_complete: true,
+            partial_reason: null,
+          },
+        }
+      }
+      return null
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  const input = page.locator('.xref-refs-path-input')
+  const status = page.locator('.xref-refs-enumeration-status')
+  await input.fill(partialPath)
+  await page.locator('.xref-refs-path-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(200)
+  await expect(status).toHaveAttribute('data-enumeration-complete', 'false')
+  await expect(status).toHaveAttribute('data-evidence-complete', 'false')
+  await expect(page.locator('.xref-refs-partial-note')).toBeVisible()
+  await expect(page.locator('.xref-refs-partial-note')).toContainText(
+    'occurrence evidence budget reached',
+  )
+  await expect(page.locator('.xref-ref-partial')).toHaveCount(1)
+
+  // Failed continuation must not clear accumulated partial evidence.
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-refs-error')).toContainText('HTTP 500 internal')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(200)
+  await expect(status).toHaveAttribute('data-evidence-complete', 'false')
+  await expect(page.locator('.xref-refs-partial-note')).toBeVisible()
+  await expect(page.locator('.xref-ref-partial')).toHaveCount(1)
+
+  // Retry reaches terminal page with evidence_complete=true, but accumulated
+  // evidence remains partial and the early partial row/note stay visible.
+  await page.locator('.xref-refs-retry').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(205)
+  await expect(status).toHaveAttribute('data-enumeration-complete', 'true')
+  await expect(status).toHaveAttribute('data-evidence-complete', 'false')
+  await expect(status).toContainText('Occurrence enumeration: complete')
+  await expect(status).toContainText('returned-row evidence: partial or unknown')
+  await expect(page.locator('.xref-ref-partial')).toHaveCount(1)
+  await expect(page.locator('.xref-refs-partial-note')).toBeVisible()
+  await expect(page.locator('.xref-refs-partial-note')).toContainText(
+    'occurrence evidence budget reached',
+  )
+
+  // Switching exact path starts a fresh generation: all-complete positive
+  // control must clear accumulated partial state and note markers.
+  await input.fill(completePath)
+  await page.locator('.xref-refs-path-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+  await expect(status).toHaveAttribute('data-enumeration-complete', 'true')
+  await expect(status).toHaveAttribute('data-evidence-complete', 'true')
+  await expect(page.locator('.xref-refs-partial-note')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-partial')).toHaveCount(0)
+
+  // Switching origin (fresh generation) also resets accumulated partial state.
+  await input.fill(partialPath)
+  await page.locator('.xref-refs-path-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(200)
+  await expect(status).toHaveAttribute('data-evidence-complete', 'false')
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-refs-empty')).toContainText('complete empty')
+  await expect(status).toHaveAttribute('data-enumeration-complete', 'true')
+  await expect(status).toHaveAttribute('data-evidence-complete', 'true')
+  await expect(page.locator('.xref-refs-partial-note')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-partial')).toHaveCount(0)
+})

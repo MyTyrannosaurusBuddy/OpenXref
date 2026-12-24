@@ -10294,6 +10294,11 @@ interface RefsViewState {
   consumedCursors: Set<string>
   seenOccurrences: Set<string>
   shown: number
+  /** Cumulative returned-row evidence completeness for all accepted pages in
+   * this filter generation; once false/missing it stays false until a new
+   * filter intent creates a fresh generation. */
+  rowsEvidenceComplete: boolean
+  rowsEvidencePartialReason: string | null
   loading: boolean
 }
 
@@ -11176,6 +11181,19 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         )
         return
       }
+      if (spec.exactPath != null) {
+        const pageRowsEvidenceComplete = res.evidence_complete === true
+        if (!pageRowsEvidenceComplete) {
+          view.rowsEvidenceComplete = false
+          if (
+            view.rowsEvidencePartialReason == null &&
+            typeof res.partial_reason === 'string' &&
+            res.partial_reason.length > 0
+          ) {
+            view.rowsEvidencePartialReason = res.partial_reason
+          }
+        }
+      }
       if (spec.cursor != null) view.consumedCursors.add(spec.cursor)
       body.querySelector('.loading')?.remove()
       const oldMoreHadFocus =
@@ -11300,7 +11318,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       if (spec.exactPath != null) {
         const enumerationComplete =
           res.complete === true && res.terminal === true
-        const rowsEvidenceComplete = res.evidence_complete === true
+        const rowsEvidenceComplete = view.rowsEvidenceComplete
         const enumerationStatus = el(
           'div',
           'xref-refs-enumeration-status',
@@ -11320,7 +11338,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           const partialNote = el(
             'div',
             'xref-refs-partial-note',
-            `Partial evidence for returned rows${spec.origin == null ? '' : ` for origin ${spec.origin}`}: ${res.partial_reason ?? 'evidence_complete is false or missing; returned-row evidence is incomplete.'}`,
+            `Partial evidence for returned rows${spec.origin == null ? '' : ` for origin ${spec.origin}`}: ${view.rowsEvidencePartialReason ?? res.partial_reason ?? 'evidence_complete is false or missing; returned-row evidence is incomplete.'}`,
           )
           partialNote.setAttribute('role', 'status')
           partialNote.dataset.filterExactPath = spec.exactPath
@@ -11433,6 +11451,8 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       consumedCursors: new Set(),
       seenOccurrences: new Set(),
       shown: 0,
+      rowsEvidenceComplete: true,
+      rowsEvidencePartialReason: null,
       loading: false,
     }
     activeView = view

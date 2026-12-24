@@ -120,7 +120,15 @@ function writeScip(repo: string, files: Record<string, string>, which: 'A' | 'B'
     return out
   }
   if (which === 'A') {
-    doc('src/a_many.c', targetLines('src/a_many.c'))
+    const many = targetLines('src/a_many.c')
+    // Put >512 SCIP target occurrences on the first target_fn occurrence so
+    // page 1 (200 rows) has evidence_partial/evidence_complete=false while the
+    // final page (5 rows) is complete, reproducing the #144 P2 cumulative
+    // evidence status case on a real 205-row exact path.
+    for (let i = 0; i < 512; i += 1) {
+      many.push(lineOccurrence(files['src/a_many.c'], 0, 'target_fn', `cxx . . . many_noise${i}#`, 0))
+    }
+    doc('src/a_many.c', many)
     doc('src/a_many.c.extra.c', targetLines('src/a_many.c.extra.c'))
     doc('src/Case.c', targetLines('src/Case.c'))
     doc('src/with space+100%.c', targetLines('src/with space+100%.c'))
@@ -417,10 +425,22 @@ test('real Git A/B two-origin SCIP exact path literal pages, origin/L1 fallback,
   expect(moreReq.searchParams.get('offset')).toBeNull()
   await expect(page.locator('.xref-refs-more')).toHaveCount(0)
   await expect(page.locator('.xref-refs-enumeration-status')).toHaveAttribute('data-enumeration-complete', 'true')
-  await expect(page.locator('.xref-refs-enumeration-status')).toHaveAttribute('data-evidence-complete', 'true')
+  await expect(page.locator('.xref-refs-enumeration-status')).toHaveAttribute('data-evidence-complete', 'false')
+  await expect(page.locator('.xref-refs-enumeration-status')).toContainText('Occurrence enumeration: complete')
+  await expect(page.locator('.xref-refs-enumeration-status')).toContainText('returned-row evidence: partial or unknown')
+  await expect(page.locator('.xref-refs-partial-note')).toBeVisible()
+  await expect(page.locator('.xref-ref-partial')).toHaveCount(1)
   expect(await renderedRows(page)).toEqual(
     [...manyOracle.pages[0].references, ...manyOracle.pages[1].references].map(expectedRow),
   )
+  // Switching to a fully complete exact path resets accumulated evidence state.
+  await applyExactPath(page, 'src/a_many.c.extra.c')
+  const completeOracle = await fetchExactOracle(serverB!, genB, symbolB, 'src/a_many.c.extra.c', null)
+  await assertRows(page, completeOracle.references)
+  await expect(page.locator('.xref-refs-enumeration-status')).toHaveAttribute('data-enumeration-complete', 'true')
+  await expect(page.locator('.xref-refs-enumeration-status')).toHaveAttribute('data-evidence-complete', 'true')
+  await expect(page.locator('.xref-refs-partial-note')).toHaveCount(0)
+  await expect(page.locator('.xref-ref-partial')).toHaveCount(0)
 
   // L1 fallback: default/ctx-b empty, ctx-a shows L1 fallback rows matching oracle.
   await applyExactPath(page, 'src/l1_fallback.c')
