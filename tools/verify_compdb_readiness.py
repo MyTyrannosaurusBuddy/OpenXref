@@ -80,6 +80,67 @@ FILE_CATEGORIES = (
 )
 
 
+class _PathInputFailure(RuntimeError):
+    """Sanitized input-path failure; never carries raw path/error text."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _classify_input_exception(error: BaseException) -> str:
+    if isinstance(error, _PathInputFailure):
+        return error.code
+    if isinstance(error, UnicodeError):
+        return "invalid_path_encoding"
+    if isinstance(error, ValueError) and "embedded null" in str(error):
+        return "invalid_path_nul"
+    return "invalid_input_path"
+
+
+def _resolve_input_path(raw: str | Path, base: Path | None = None) -> Path:
+    text = str(raw)
+    if "\x00" in text:
+        raise _PathInputFailure("invalid_path_nul")
+    try:
+        text.encode("utf-8", "strict")
+    except UnicodeEncodeError as error:
+        raise _PathInputFailure("invalid_path_encoding") from error
+    try:
+        path = Path(text)
+        if base is not None and not path.is_absolute():
+            path = base / path
+        return path.resolve(strict=False)
+    except (ValueError, UnicodeError, OSError, RuntimeError) as error:
+        raise _PathInputFailure("path_resolution_error") from error
+
+
+def _failure_only_result(failures: list[str]) -> dict[str, Any]:
+    return {
+        "checker": CHECKER_NAME,
+        "entry_count": 0,
+        "tu_count": 0,
+        "typed_status": "typed_blocker",
+        "failures": sorted(set(failures)),
+        "argument_sources": {"arguments": 0, "command": 0},
+        "command_parse_ok": False,
+        "cwd_relative_path_check": False,
+        "relative_paths_resolved_from_fixed_root": False,
+        "counts": {
+            category: {"present": 0, "missing": 0}
+            for category in FILE_CATEGORIES
+        },
+        "macros": {"define_count": 0, "undef_count": 0},
+        "macro_expectations": {"configured": False, "matched": None},
+        "target": {
+            "configured": False,
+            "flag_present": False,
+            "matched": None,
+        },
+        "ignored_output_arg_count": 0,
+    }
+
+
 class _ReadinessChecker:
     def __init__(
         self,
@@ -89,9 +150,9 @@ class _ReadinessChecker:
         expected_target: str | None = None,
         max_tus: int = 3,
     ) -> None:
-        self.root = root.resolve()
+        self.root = _resolve_input_path(root)
         self.generated_roots = [
-            self._resolve_path(str(value), self.root)
+            _resolve_input_path(value, self.root)
             for value in (generated_roots or [])
         ]
         self.expected_macros = dict(expected_macros or {})
@@ -115,10 +176,7 @@ class _ReadinessChecker:
 
     @staticmethod
     def _resolve_path(raw: str, base: Path) -> Path:
-        path = Path(raw)
-        if not path.is_absolute():
-            path = base / path
-        return path.resolve(strict=False)
+        return _resolve_input_path(raw, base)
 
     def _in_root(self, path: Path) -> bool:
         return path == self.root or self.root in path.parents
@@ -516,7 +574,13 @@ class _ReadinessChecker:
             self.failures.add("too_many_tus")
         elif entries:
             for entry in entries:
-                self._analyze_entry(entry)
+                try:
+                    self._analyze_entry(entry)
+                except (ValueError, UnicodeError, OSError, RuntimeError) as error:
+                    # Input-driven resolve/stat/encoding/symlink-loop failures
+                    # stay sanitized fixed typed blockers (no raw exception or
+                    # path text can reach CLI output/stderr).
+                    self.failures.add(_classify_input_exception(error))
         result_base["entry_count"] = len(entries)
         result_base["tu_count"] = len(entries)
         macro_configured = bool(self.expected_macros)
@@ -568,21 +632,22 @@ def check_compile_commands(
     expected_target: str | None = None,
     max_tus: int = 3,
 ) -> dict[str, Any]:
-    resolved_root = Path(root).resolve()
-    resolved_generated = [
-        Path(value).resolve()
-        if Path(value).is_absolute()
-        else (resolved_root / value).resolve()
-        for value in (generated_roots or [])
-    ]
-    checker = _ReadinessChecker(
-        resolved_root,
-        generated_roots=resolved_generated,
-        expected_macros=expected_macros,
-        expected_target=expected_target,
-        max_tus=max_tus,
-    )
-    return checker.analyze(Path(compdb_path).resolve())
+    try:
+        resolved_root = _resolve_input_path(root)
+        resolved_generated = [
+            _resolve_input_path(value, resolved_root)
+            for value in (generated_roots or [])
+        ]
+        checker = _ReadinessChecker(
+            resolved_root,
+            generated_roots=resolved_generated,
+            expected_macros=expected_macros,
+            expected_target=expected_target,
+            max_tus=max_tus,
+        )
+        return checker.analyze(_resolve_input_path(compdb_path))
+    except (ValueError, UnicodeError, OSError, RuntimeError) as error:
+        return _failure_only_result([_classify_input_exception(error)])
 
 
 def _parse_expected_macro(raw: str) -> tuple[str, str | None]:
@@ -611,14 +676,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expect-target")
     parser.add_argument("--max-tus", type=int, default=3)
     args = parser.parse_args(argv)
-    result = check_compile_commands(
-        args.compdb,
-        args.root,
-        generated_roots=args.generated_root,
-        expected_macros=dict(args.expect_macro),
-        expected_target=args.expect_target,
-        max_tus=args.max_tus,
-    )
+    try:
+        result = check_compile_commands(
+            args.compdb,
+            args.root,
+            generated_roots=args.generated_root,
+            expected_macros=dict(args.expect_macro),
+            expected_target=args.expect_target,
+            max_tus=args.max_tus,
+        )
+    except (ValueError, UnicodeError, OSError, RuntimeError) as error:
+        result = _failure_only_result([_classify_input_exception(error)])
     print(json.dumps(result, sort_keys=True, indent=2))
     return 0 if result["typed_status"] == "passed" else 2
 

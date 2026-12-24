@@ -55,7 +55,14 @@ command parsing. Negative controls copy the fixture to a temporary directory
   (`invalid_compdb_root`, `empty_compdb`, `invalid_compdb_json`,
   `compdb_invalid_utf8`, `invalid_entry_schema`);
 - `--max-tus` overflow rejected before traversal (`too_many_tus`), and
-  missing source/include dir (`source_missing`, `include_dir_missing`).
+  missing source/include dir (`source_missing`, `include_dir_missing`);
+- input-driven path/encoding resolution failures mapped at the unified entry
+  to fixed typed blockers, exit 2 sanitized JSON, empty stderr and no Python
+  traceback or raw path/exception leak: NUL in `file`/`directory`/`compiler`/
+  `@response` (`invalid_path_nul`), unpaired surrogate in
+  `file`/`directory`/include (`invalid_path_encoding`), and fixture-local
+  self-referential symlink loop via `directory`/`file`/`@response`/include/
+  generated-root/root (`path_resolution_error`).
 
 Run the public unit tests:
 

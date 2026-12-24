@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -520,6 +521,211 @@ class CompdbReadinessTest(unittest.TestCase):
             parsed = json.loads(proc.stdout)
             self.assertEqual(parsed["typed_status"], "typed_blocker")
             self.assertEqual(parsed["failures"], ["too_many_tus"])
+
+    def _run_cli(
+        self,
+        compdb: Path,
+        root: Path,
+        *extra: str,
+    ) -> tuple[subprocess.CompletedProcess[str], dict]:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(TOOL),
+                "--compdb",
+                str(compdb),
+                "--root",
+                str(root),
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertNotIn("Traceback", proc.stdout)
+        self.assertNotIn(str(root), proc.stdout)
+        self.assertNotIn(str(root), proc.stderr)
+        return proc, json.loads(proc.stdout)
+
+    def test_nul_and_surrogate_paths_are_typed_blockers_without_traceback(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            base_path = root / "compile_commands.arguments.json"
+            original = json.loads(base_path.read_text(encoding="utf-8"))
+
+            def mutate_file_nul(entries: list) -> None:
+                entries[0]["file"] = "src dir/main \x00 file.c"
+
+            def mutate_directory_nul(entries: list) -> None:
+                entries[0]["directory"] = "src dir\x00"
+
+            def mutate_response_nul(entries: list) -> None:
+                entries[0]["arguments"] = [
+                    "@src dir/args\x00.rsp"
+                    if isinstance(arg, str) and arg.startswith("@")
+                    else arg
+                    for arg in entries[0]["arguments"]
+                ]
+
+            def mutate_compiler_nul(entries: list) -> None:
+                entries[0]["arguments"][1] = "toolchain/\x00clang++"
+
+            def mutate_file_surrogate(entries: list) -> None:
+                entries[0]["file"] = "src dir/main \ud800 file.c"
+
+            def mutate_directory_surrogate(entries: list) -> None:
+                entries[0]["directory"] = "src dir\udfff"
+
+            def mutate_include_surrogate(entries: list) -> None:
+                entries[0]["arguments"].append("-Ibad\ud800include")
+
+            cases = [
+                ("file_nul", mutate_file_nul, "invalid_path_nul"),
+                ("directory_nul", mutate_directory_nul, "invalid_path_nul"),
+                ("response_nul", mutate_response_nul, "invalid_path_nul"),
+                ("compiler_nul", mutate_compiler_nul, "invalid_path_nul"),
+                ("file_surrogate", mutate_file_surrogate, "invalid_path_encoding"),
+                (
+                    "directory_surrogate",
+                    mutate_directory_surrogate,
+                    "invalid_path_encoding",
+                ),
+                (
+                    "include_surrogate",
+                    mutate_include_surrogate,
+                    "invalid_path_encoding",
+                ),
+            ]
+            for name, mutate, expected in cases:
+                with self.subTest(name=name):
+                    entries = json.loads(json.dumps(original))
+                    mutate(entries)
+                    path = root / f"{name}.json"
+                    path.write_text(
+                        json.dumps(entries, ensure_ascii=True), encoding="utf-8"
+                    )
+                    result = check_compile_commands(path, root)
+                    self.assertEqual(
+                        result["typed_status"], "typed_blocker", result
+                    )
+                    self.assertIn(expected, result["failures"])
+                    proc, parsed = self._run_cli(path, root)
+                    self.assertEqual(parsed["typed_status"], "typed_blocker")
+                    self.assertIn(expected, parsed["failures"])
+                    for forbidden in (
+                        "main file.c",
+                        "src dir",
+                        "clang++",
+                        "args.rsp",
+                        "\x00",
+                        "Traceback",
+                    ):
+                        self.assertNotIn(forbidden, proc.stdout)
+                        self.assertNotIn(forbidden, proc.stderr)
+
+    def test_symlink_loop_paths_are_typed_blockers_sanitized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.copy_fixture(tmp)
+            try:
+                os.symlink("loop_b", root / "loop_a", target_is_directory=True)
+                os.symlink("loop_a", root / "loop_b", target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink creation unavailable: {error}")
+            if not (root / "loop_a").is_symlink():
+                self.skipTest("symlink creation did not produce a symlink")
+            base_path = root / "compile_commands.arguments.json"
+            original = json.loads(base_path.read_text(encoding="utf-8"))
+
+            def mutate_directory_loop(entries: list) -> None:
+                entries[0]["directory"] = "loop_a"
+
+            def mutate_file_loop(entries: list) -> None:
+                entries[0]["file"] = "loop_a"
+
+            def mutate_response_loop(entries: list) -> None:
+                entries[0]["arguments"] = [
+                    "@loop_a"
+                    if isinstance(arg, str) and arg.startswith("@")
+                    else arg
+                    for arg in entries[0]["arguments"]
+                ]
+
+            def mutate_include_loop(entries: list) -> None:
+                entries[0]["arguments"].append("-Iloop_a")
+
+            cases = [
+                ("directory_loop", mutate_directory_loop),
+                ("file_loop", mutate_file_loop),
+                ("response_loop", mutate_response_loop),
+                ("include_loop", mutate_include_loop),
+            ]
+            for name, mutate in cases:
+                with self.subTest(name=name):
+                    entries = json.loads(json.dumps(original))
+                    mutate(entries)
+                    path = root / f"{name}.json"
+                    path.write_text(json.dumps(entries), encoding="utf-8")
+                    result = check_compile_commands(path, root)
+                    self.assertEqual(
+                        result["typed_status"], "typed_blocker", result
+                    )
+                    self.assertIn("path_resolution_error", result["failures"])
+                    proc, parsed = self._run_cli(path, root)
+                    self.assertEqual(parsed["typed_status"], "typed_blocker")
+                    self.assertIn("path_resolution_error", parsed["failures"])
+                    for forbidden in (
+                        "loop_a",
+                        "loop_b",
+                        "main file.c",
+                        "args.rsp",
+                        "Traceback",
+                    ):
+                        self.assertNotIn(forbidden, proc.stdout)
+                        self.assertNotIn(forbidden, proc.stderr)
+
+            # Generated-root and root resolution also use the same sanitized
+            # boundary instead of raising pathlib's raw RuntimeError.
+            generated_result = check_compile_commands(
+                base_path, root, generated_roots=[root / "loop_a"]
+            )
+            self.assertEqual(generated_result["typed_status"], "typed_blocker")
+            self.assertIn("path_resolution_error", generated_result["failures"])
+            root_result = check_compile_commands(base_path, root / "loop_a")
+            self.assertEqual(root_result["typed_status"], "typed_blocker")
+            self.assertIn("path_resolution_error", root_result["failures"])
+
+            for extra, root_arg in (
+                (("--generated-root", "loop_a"), root),
+                ((), root / "loop_a"),
+            ):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(TOOL),
+                        "--compdb",
+                        str(base_path),
+                        "--root",
+                        str(root_arg),
+                        *extra,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                self.assertNotIn("Traceback", proc.stdout)
+                self.assertNotIn(str(root), proc.stdout)
+                self.assertNotIn(str(root), proc.stderr)
+                self.assertNotIn("loop_a", proc.stdout)
+                parsed = json.loads(proc.stdout)
+                self.assertEqual(parsed["typed_status"], "typed_blocker")
+                self.assertIn("path_resolution_error", parsed["failures"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
