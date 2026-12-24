@@ -186,6 +186,7 @@ interface MockOptions {
   spansDelayMs?: number
   xrefDelayMs?: number | ((url: URL) => number)
   refsDelayMs?: number
+  refsExactPathCapability?: boolean
   /** Optional #130 reference-preview file window response/error per request. */
   fileWindow?:
     | { status?: number; json: Record<string, unknown> }
@@ -1004,6 +1005,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               options.symbolNameSubstringCapability === true,
             symbol_name_qualified_top_k:
               options.symbolNameQualifiedCapability === true,
+            refs_exact_path: options.refsExactPathCapability === true,
             symbol_location_by_id: options.symbolLocationCapability === true,
           },
           ...(diffPair ? { file_diff_pair: diffPair } : {}),
@@ -28706,4 +28708,424 @@ test('definition preview pending responses drop across relationships, history, f
   await page.waitForTimeout(150)
   await expect(panel).toHaveCount(0)
   await expect(page.locator('body')).not.toContainText('src/a.c preview line')
+})
+
+test('references exact path filter is literal, cursor-paged, preserves origin/context, supports IME/empty/clear and never sends unfiltered fallback', async ({
+  page,
+}) => {
+  const exactPath = 'src/caf\u00e9 space+100%.c'
+  const paddedPath = '  src/padded path  '
+  const refsRequests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/refs')) refsRequests.push(url)
+  })
+  const exactResponse = (
+    path: string,
+    origin: string | null,
+    references: ReturnType<typeof refAt>[],
+    extra: Record<string, unknown> = {},
+  ) => ({
+    snapshot_id: SNAPSHOT,
+    requested_symbol_id: 1,
+    exact_path: path,
+    origin,
+    limit: 200,
+    references,
+    next_offset: null,
+    next_cursor: null,
+    terminal: true,
+    complete: true,
+    evidence_budget_reached: false,
+    evidence_complete: true,
+    partial_reason: null,
+    ...extra,
+  })
+  await installMocks(page, {
+    refsExactPathCapability: true,
+    statsCoverage: [{ origin: 'A', state: 'covered', count: 1 }],
+    refs: (url) => {
+      const path = url.searchParams.get('exact_path')
+      if (path != null) {
+        const origin = url.searchParams.get('origin')
+        if (path === exactPath && origin == null) {
+          const cursor = url.searchParams.get('cursor')
+          if (cursor == null) {
+            return exactResponse(path, null, [refAt(path, 0)], {
+              next_cursor: 'exact-cursor-1',
+              terminal: false,
+              complete: false,
+              evidence_budget_reached: true,
+              partial_reason: 'request evidence budget reached',
+            })
+          }
+          if (cursor === 'exact-cursor-1') {
+            return exactResponse(path, null, [refAt(path, 1)])
+          }
+        }
+        if (path === exactPath && origin === 'A') {
+          return exactResponse(path, 'A', [])
+        }
+        return exactResponse(path, origin, [])
+      }
+      if (url.searchParams.get('origin') === 'A') {
+        return {
+          snapshot_id: SNAPSHOT,
+          references: [refAt('src/origin_a.c', 4)],
+          next_offset: null,
+          next_cursor: null,
+          complete: true,
+        }
+      }
+      return defaultRefs
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await page.waitForTimeout(100)
+  const initialRequestCount = refsRequests.length
+  const pathInput = page.locator('.xref-refs-path-input')
+  const applyPath = page.locator('.xref-refs-path-apply')
+  const clearPath = page.locator('.xref-refs-path-clear')
+
+  // Empty / whitespace-only is rejected without a request or fallback.
+  await pathInput.fill('')
+  await applyPath.click()
+  await expect(page.locator('.xref-refs-error')).toHaveAttribute(
+    'data-error-code',
+    'empty_exact_path',
+  )
+  await expect(pathInput).toBeFocused()
+  await pathInput.fill('   ')
+  await applyPath.click()
+  await expect(page.locator('.xref-refs-error')).toHaveAttribute(
+    'data-error-code',
+    'empty_exact_path',
+  )
+  expect(refsRequests).toHaveLength(initialRequestCount)
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+
+  // Surrounding spaces are preserved literally (not trimmed) in the request.
+  await pathInput.fill(paddedPath)
+  await applyPath.click()
+  await expect(page.locator('.xref-refs-empty')).toContainText('complete empty')
+  expect(refsRequests).toHaveLength(initialRequestCount + 1)
+  const paddedRequest = refsRequests[refsRequests.length - 1]
+  expect(paddedRequest.searchParams.get('exact_path')).toBe(paddedPath)
+  expect(paddedRequest.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(paddedRequest.searchParams.get('offset')).toBeNull()
+  expect(paddedRequest.searchParams.get('cursor')).toBeNull()
+  expect(paddedRequest.searchParams.get('symbol_id')).toBe('1')
+  expect(paddedRequest.searchParams.get('limit')).toBe('200')
+
+  // IME: Enter during composition does not submit; compositionend then a
+  // normal Enter applies the final value exactly once.
+  await pathInput.fill('')
+  await pathInput.focus()
+  await pathInput.evaluate((element, finalValue) => {
+    const input = element as HTMLInputElement
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    input.value = finalValue
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, data: finalValue }))
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 229,
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+  }, exactPath)
+  await page.waitForTimeout(120)
+  expect(refsRequests).toHaveLength(initialRequestCount + 1)
+  await pathInput.evaluate((element) => {
+    const input = element as HTMLInputElement
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }))
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+  })
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-loc')).toHaveText(
+    `${exactPath}:1:1`,
+  )
+  expect(refsRequests).toHaveLength(initialRequestCount + 2)
+  const firstExact = refsRequests[refsRequests.length - 1]
+  expect(firstExact.searchParams.get('exact_path')).toBe(exactPath)
+  expect(firstExact.searchParams.getAll('exact_path')).toHaveLength(1)
+  expect(firstExact.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(firstExact.searchParams.get('offset')).toBeNull()
+  expect(firstExact.searchParams.get('cursor')).toBeNull()
+  expect(firstExact.searchParams.get('origin')).toBeNull()
+  expect(firstExact.searchParams.get('symbol_id')).toBe('1')
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    `exact path ${JSON.stringify(exactPath)}`,
+  )
+  await expect(page.locator('.xref-refs')).toHaveAttribute(
+    'data-filter-mode',
+    'exact_path',
+  )
+  await expect(page.locator('.xref-refs')).toHaveAttribute(
+    'data-filter-exact-path',
+    exactPath,
+  )
+  const enumeration = page.locator('.xref-refs-enumeration-status')
+  await expect(enumeration).toHaveAttribute('data-enumeration-complete', 'false')
+  await expect(enumeration).toHaveAttribute('data-evidence-complete', 'true')
+  await expect(enumeration).toContainText('Occurrence enumeration: not complete')
+  await expect(enumeration).toContainText('returned-row evidence: complete')
+  await expect(enumeration).toContainText('request evidence budget reached')
+  await expect(page.locator('.xref-refs-partial-note')).toHaveCount(0)
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(1+)')
+
+  // Continuation sends the same literal path/pin/symbol and only the server cursor.
+  await page.locator('.xref-refs-more').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(2)
+  expect(refsRequests).toHaveLength(initialRequestCount + 3)
+  const secondExact = refsRequests[refsRequests.length - 1]
+  expect(secondExact.searchParams.get('exact_path')).toBe(exactPath)
+  expect(secondExact.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(secondExact.searchParams.get('cursor')).toBe('exact-cursor-1')
+  expect(secondExact.searchParams.get('offset')).toBeNull()
+  expect(secondExact.searchParams.get('origin')).toBeNull()
+  await expect(page.locator('.xref-refs .xref-title')).toContainText('(2)')
+  await expect(enumeration).toHaveAttribute('data-enumeration-complete', 'true')
+  await expect(enumeration).toHaveAttribute('data-evidence-complete', 'true')
+  await expect(page.locator('.xref-refs-more')).toHaveCount(0)
+  await expect(clearPath).toBeEnabled()
+
+  // Applying origin preserves the applied exact path and resets pagination.
+  await page.locator('.xref-refs-origin-select').selectOption('A')
+  await page.locator('.xref-refs-origin-apply').click()
+  await expect(page.locator('.xref-refs-empty')).toContainText('complete empty')
+  await expect(page.locator('.xref-refs-empty')).toContainText(exactPath)
+  await expect(page.locator('.xref-refs-empty')).toContainText('origin A')
+  expect(refsRequests).toHaveLength(initialRequestCount + 4)
+  const originExact = refsRequests[refsRequests.length - 1]
+  expect(originExact.searchParams.get('exact_path')).toBe(exactPath)
+  expect(originExact.searchParams.get('origin')).toBe('A')
+  expect(originExact.searchParams.get('cursor')).toBeNull()
+  expect(originExact.searchParams.get('offset')).toBeNull()
+  await expect(page.locator('.xref-refs')).toHaveAttribute(
+    'data-filter-mode',
+    'origin_exact_path',
+  )
+
+  // Explicit clear restores the old unfiltered protocol while keeping origin,
+  // and resets old cursor/results; a second clear sends nothing.
+  await clearPath.click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-loc')).toHaveText('src/origin_a.c:5:1')
+  expect(refsRequests).toHaveLength(initialRequestCount + 5)
+  const cleared = refsRequests[refsRequests.length - 1]
+  expect(cleared.searchParams.get('exact_path')).toBeNull()
+  expect(cleared.searchParams.get('origin')).toBe('A')
+  expect(cleared.searchParams.get('offset')).toBe('0')
+  expect(cleared.searchParams.get('cursor')).toBeNull()
+  await expect(page.locator('.xref-refs-filter-current')).toContainText('origin A')
+  await expect(page.locator('.xref-refs-filter-current')).not.toContainText('exact path')
+  expect(await page.locator('.xref-refs').getAttribute('data-filter-exact-path')).toBeNull()
+  await expect(pathInput).toHaveValue('')
+  await expect(clearPath).toBeDisabled()
+  await expect(page.locator('.xref-refs')).toHaveAttribute('data-filter-mode', 'origin')
+})
+
+test('references exact path capability is explicit and typed 409/400 errors retry the same captured filter without fallback', async ({
+  page,
+}) => {
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/refs')) requests.push(url)
+  })
+  await installMocks(page, {
+    refsExactPathCapability: false,
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  const unavailableBefore = requests.length
+  await expect(page.locator('.xref-refs-path-note')).toHaveAttribute(
+    'data-capability',
+    'unavailable',
+  )
+  await expect(page.locator('.xref-refs-path-note')).toContainText('unavailable')
+  await page.locator('.xref-refs-path-input').fill('src/a.c')
+  await page.locator('.xref-refs-path-apply').click()
+  await expect(page.locator('.xref-refs-error')).toHaveAttribute(
+    'data-error-code',
+    'refs_exact_path_unavailable',
+  )
+  await expect(page.locator('.xref-refs-error')).toHaveAttribute(
+    'data-error-kind',
+    'refs_exact_path_unavailable',
+  )
+  await expect(page.locator('.xref-refs-error')).toContainText('no fallback')
+  expect(requests).toHaveLength(unavailableBefore)
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(
+    'Default merged view (all origins)',
+  )
+
+  // Now capability is available; 409 unavailable then 400 invalid path then OK.
+  const attempts: Array<{ status?: number; json: Record<string, unknown> }> = [
+    {
+      status: 409,
+      json: { error: 'missing posting table', code: 'refs_exact_path_unavailable' },
+    },
+    { status: 400, json: { error: 'invalid exact_path', code: 'bad_request' } },
+    {
+      status: 200,
+      json: {
+        snapshot_id: SNAPSHOT,
+        requested_symbol_id: 1,
+        exact_path: 'src/a.c',
+        origin: null,
+        limit: 200,
+        references: [],
+        next_offset: null,
+        next_cursor: null,
+        terminal: true,
+        complete: true,
+        evidence_budget_reached: false,
+        evidence_complete: true,
+        partial_reason: null,
+      },
+    },
+  ]
+  const exactUrls: string[] = []
+  await installMocks(page, {
+    refsExactPathCapability: true,
+    refsRaw: (url) => {
+      if (url.searchParams.get('exact_path') !== 'src/a.c') return null
+      exactUrls.push(url.toString())
+      return attempts[Math.min(exactUrls.length - 1, attempts.length - 1)]
+    },
+  })
+  await page.reload()
+  await expect(page.locator('#stats')).toContainText('2 files')
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await page.locator('.xref-refs-path-input').fill('src/a.c')
+  await page.locator('.xref-refs-path-apply').click()
+  const error = page.locator('.xref-refs-error')
+  await expect(error).toHaveAttribute('data-http-status', '409')
+  await expect(error).toHaveAttribute('data-error-code', 'refs_exact_path_unavailable')
+  await expect(error).toHaveAttribute('data-error-kind', 'refs_exact_path_unavailable')
+  await expect(error).toContainText('No implicit rebuild or fallback')
+  await expect(page.locator('.xref-refs-filter-current')).toContainText('src/a.c')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(0)
+  expect(exactUrls).toHaveLength(1)
+  const captured = exactUrls[0]
+  await page.locator('.xref-refs-retry').click()
+  await expect(error).toHaveAttribute('data-http-status', '400')
+  await expect(error).toHaveAttribute('data-error-code', 'bad_request')
+  await expect(error).toContainText('HTTP 400 bad_request')
+  expect(exactUrls).toHaveLength(2)
+  expect(exactUrls[1]).toBe(captured)
+  await page.locator('.xref-refs-retry').click()
+  await expect(page.locator('.xref-refs-error')).toHaveCount(0)
+  await expect(page.locator('.xref-refs-empty')).toContainText('complete empty')
+  await expect(page.locator('.xref-refs-enumeration-status')).toHaveAttribute(
+    'data-enumeration-complete',
+    'true',
+  )
+  expect(exactUrls).toHaveLength(3)
+  expect(exactUrls[2]).toBe(captured)
+})
+
+test('delayed exact path response after switching path is dropped and cannot pollute the new intent', async ({
+  page,
+}) => {
+  const slowGate = makeTreeDescendantGate()
+  const slowPath = 'src/slow-path.c'
+  const fastPath = 'src/fast-path.c'
+  const requests: URL[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/refs')) requests.push(url)
+  })
+  await installMocks(page, {
+    refsExactPathCapability: true,
+    refsRaw: async (url) => {
+      const path = url.searchParams.get('exact_path')
+      if (path === slowPath) {
+        slowGate.markStarted()
+        await slowGate.promise
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            requested_symbol_id: 1,
+            exact_path: slowPath,
+            origin: null,
+            limit: 200,
+            references: [refAt(slowPath, 9)],
+            next_offset: null,
+            next_cursor: null,
+            terminal: true,
+            complete: true,
+            evidence_budget_reached: false,
+            evidence_complete: true,
+            partial_reason: null,
+          },
+        }
+      }
+      if (path === fastPath) {
+        return {
+          status: 200,
+          json: {
+            snapshot_id: SNAPSHOT,
+            requested_symbol_id: 1,
+            exact_path: fastPath,
+            origin: null,
+            limit: 200,
+            references: [refAt(fastPath, 2)],
+            next_offset: null,
+            next_cursor: null,
+            terminal: true,
+            complete: true,
+            evidence_budget_reached: false,
+            evidence_complete: true,
+            partial_reason: null,
+          },
+        }
+      }
+      return null
+    },
+  })
+  await openPanicFile(page)
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  const input = page.locator('.xref-refs-path-input')
+  await input.fill(slowPath)
+  await page.locator('.xref-refs-path-apply').click()
+  await slowGate.started
+  await expect(page.locator('.xref-refs .loading')).toContainText(slowPath)
+  // Switch to fast path before slow response arrives.
+  await input.fill(fastPath)
+  await page.locator('.xref-refs-path-apply').click()
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-loc')).toHaveText(`${fastPath}:3:1`)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(fastPath)
+  await expect(page.locator('.xref-refs-filter-current')).not.toContainText(slowPath)
+  const fastRequestCount = requests.length
+  slowGate.release()
+  await page.waitForTimeout(200)
+  await expect(page.locator('.xref-ref-row')).toHaveCount(1)
+  await expect(page.locator('.xref-ref-loc')).toHaveText(`${fastPath}:3:1`)
+  await expect(page.locator('body')).not.toContainText(slowPath)
+  await expect(page.locator('.xref-refs-filter-current')).toContainText(fastPath)
+  await expect(page.locator('.xref-refs-error')).toHaveCount(0)
+  expect(requests).toHaveLength(fastRequestCount)
 })

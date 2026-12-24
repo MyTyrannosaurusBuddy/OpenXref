@@ -409,13 +409,26 @@ interface RefLocation {
 }
 interface RefsResponse {
   snapshot_id: string
+  requested_symbol_id?: number
+  exact_path?: string
+  origin?: string | null
+  limit?: number
   references: RefLocation[]
   next_offset: number | null
   next_cursor?: string | null
+  terminal?: boolean
   complete: boolean
   evidence_budget_reached?: boolean
   evidence_complete?: boolean
   partial_reason?: string | null
+  response_bytes?: number
+  work?: {
+    posting_rows?: number
+    ref_rows?: number
+    target_rows?: number
+    evidence_rows?: number
+    sqlite_vm_steps?: number
+  }
 }
 /** One stored SCIP producer relationship edge (#129). */
 interface RelationshipEdge {
@@ -538,6 +551,8 @@ interface CapabilitiesResponse {
     symbol_name_qualified_top_k?: boolean
     /** #105 single-identity location lookup. */
     symbol_location_by_id?: boolean
+    /** #143 opt-in literal exact_path refs filtering. */
+    refs_exact_path?: boolean
   }
   file_diff_pair?: {
     old_snapshot_id?: unknown
@@ -1222,6 +1237,8 @@ let symbolNamePrefixCapability = false
 let symbolNameSubstringCapability = false
 let symbolNameQualifiedCapability = false
 let symbolLocationCapability = false
+/** #143 exact_path refs filtering is opt-in and never emulated locally. */
+let refsExactPathCapability = false
 function symbolNamePrefixModeAvailable(): boolean {
   return symbolNamePrefixCapability && symbolLocationCapability
 }
@@ -1413,6 +1430,7 @@ async function loadDirectoryPaginationCapability() {
   symbolNameSubstringCapability = false
   symbolNameQualifiedCapability = false
   symbolLocationCapability = false
+  refsExactPathCapability = false
   fileBlameCapability = null
   fileDiffCapability = null
   fileDiffPair = null
@@ -1438,6 +1456,7 @@ async function loadDirectoryPaginationCapability() {
     symbolNameQualifiedCapability =
       caps.features?.symbol_name_qualified_top_k === true
     symbolLocationCapability = caps.features?.symbol_location_by_id === true
+    refsExactPathCapability = caps.features?.refs_exact_path === true
     fileBlameCapability = caps.features?.file_blame === true
     fileDiffCapability = caps.features?.file_diff === true
     fileDiffPair = parseFileDiffPair(caps)
@@ -1468,6 +1487,7 @@ async function loadDirectoryPaginationCapability() {
       symbolNameSubstringCapability = false
       symbolNameQualifiedCapability = false
       symbolLocationCapability = false
+      refsExactPathCapability = false
       fileBlameCapability = false
       fileDiffCapability = false
       fileDiffPair = null
@@ -1489,6 +1509,7 @@ async function loadDirectoryPaginationCapability() {
     symbolNameSubstringCapability = false
     symbolNameQualifiedCapability = false
     symbolLocationCapability = false
+    refsExactPathCapability = false
     fileDiffCapability = false
     fileDiffPair = null
     directoryPaginationMode = 'error'
@@ -10256,6 +10277,7 @@ type RefsFilterOrigin = string | null
 interface RefsPageRequest {
   generation: number
   origin: RefsFilterOrigin
+  exactPath: string | null
   offset: number
   cursor: string | null
   cursorMode: boolean
@@ -10265,6 +10287,7 @@ interface RefsPageRequest {
 interface RefsViewState {
   generation: number
   origin: RefsFilterOrigin
+  exactPath: string | null
   offset: number
   cursor: string | null
   cursorMode: boolean
@@ -10281,10 +10304,32 @@ interface RefsErrorInfo {
   kind: string
 }
 
-function refsErrorInfo(error: unknown, origin: RefsFilterOrigin): RefsErrorInfo {
-  const originSuffix =
-    origin == null ? '' : ` Requested origin filter: ${origin}.`
+function refsErrorInfo(
+  error: unknown,
+  origin: RefsFilterOrigin,
+  exactPath: string | null = null,
+): RefsErrorInfo {
+  const filterSuffix =
+    (origin == null ? '' : ` Requested origin filter: ${origin}.`) +
+    (exactPath == null
+      ? ''
+      : ` Requested exact path filter (literal): ${JSON.stringify(exactPath)}.`)
+  const exactUnavailableSuffix =
+    exactPath == null
+      ? ''
+      : ' No implicit rebuild or fallback to unfiltered references was performed.'
   if (error instanceof SnapshotError) {
+    if (error.code === 'refs_exact_path_unavailable') {
+      return {
+        status: error.status || 409,
+        code: error.code,
+        kind: 'refs_exact_path_unavailable',
+        message:
+          `Exact path references unavailable (409 ${error.code}): ${error.message}.` +
+          exactUnavailableSuffix +
+          filterSuffix,
+      }
+    }
     return {
       status: error.status || 409,
       code: error.code || 'snapshot_mismatch',
@@ -10292,7 +10337,7 @@ function refsErrorInfo(error: unknown, origin: RefsFilterOrigin): RefsErrorInfo 
       message:
         `Snapshot mismatch (${error.status || 409} ${error.code || 'snapshot_mismatch'}): ` +
         `${error.message}. No fallback to the current snapshot or default view was performed.` +
-        originSuffix,
+        filterSuffix,
     }
   }
   if (error instanceof ApiError) {
@@ -10302,7 +10347,18 @@ function refsErrorInfo(error: unknown, origin: RefsFilterOrigin): RefsErrorInfo 
         status: 400,
         code,
         kind: 'bad_request',
-        message: `References request rejected (HTTP 400 ${code}): ${error.message}. No fallback to the default view was performed.${originSuffix}`,
+        message: `References request rejected (HTTP 400 ${code}): ${error.message}. No fallback to the default view was performed.${filterSuffix}`,
+      }
+    }
+    if (error.status === 409 && code === 'refs_exact_path_unavailable') {
+      return {
+        status: 409,
+        code,
+        kind: 'refs_exact_path_unavailable',
+        message:
+          `Exact path references unavailable (409 ${code}): ${error.message}.` +
+          exactUnavailableSuffix +
+          filterSuffix,
       }
     }
     if (error.status === 409) {
@@ -10310,7 +10366,7 @@ function refsErrorInfo(error: unknown, origin: RefsFilterOrigin): RefsErrorInfo 
         status: 409,
         code,
         kind: 'snapshot_mismatch',
-        message: `Snapshot mismatch (409 ${code}): ${error.message}. No fallback to the current snapshot or default view was performed.${originSuffix}`,
+        message: `Snapshot mismatch (409 ${code}): ${error.message}. No fallback to the current snapshot or default view was performed.${filterSuffix}`,
       }
     }
     if (error.status === 503) {
@@ -10318,21 +10374,21 @@ function refsErrorInfo(error: unknown, origin: RefsFilterOrigin): RefsErrorInfo 
         status: 503,
         code,
         kind: 'busy',
-        message: `References service busy (HTTP 503 ${code}): ${error.message}. Retry the same captured filter request; no automatic retry or fallback was performed.${originSuffix}`,
+        message: `References service busy (HTTP 503 ${code}): ${error.message}. Retry the same captured filter request; no automatic retry or fallback was performed.${filterSuffix}`,
       }
     }
     return {
       status: error.status,
       code,
       kind: error.status >= 500 ? 'server_error' : 'request_failed',
-      message: `Loading references failed (HTTP ${error.status} ${code}): ${error.message}`,
+      message: `Loading references failed (HTTP ${error.status} ${code}): ${error.message}${filterSuffix}`,
     }
   }
   return {
     status: null,
     code: 'request_failed',
     kind: 'request_failed',
-    message: `Loading references failed: ${String(error)}`,
+    message: `Loading references failed: ${String(error)}${filterSuffix}`,
   }
 }
 
@@ -10813,6 +10869,44 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         : 'Known origins for this pinned snapshot: baseline l1 only (no stats coverage origins advertised); this list is not a complete producer inventory.',
     ),
   )
+  const pathLabel = el('label', 'xref-refs-path-label')
+  pathLabel.append('Exact file path (literal) ')
+  const pathInput = document.createElement('input')
+  pathInput.type = 'text'
+  pathInput.className = 'xref-refs-path-input'
+  pathInput.id = `xref-refs-path-${symbolId}-${Math.random().toString(36).slice(2, 8)}`
+  pathInput.setAttribute('aria-label', 'Exact reference file path')
+  pathInput.placeholder = 'src/file.c (literal; not trimmed)'
+  pathInput.autocomplete = 'off'
+  pathInput.spellcheck = false
+  pathLabel.appendChild(pathInput)
+  const pathApplyButton = el(
+    'button',
+    'file-link xref-refs-path-apply',
+    'Apply exact path',
+  )
+  pathApplyButton.type = 'button'
+  pathApplyButton.setAttribute('aria-label', 'Apply exact reference path filter')
+  const pathClearButton = el(
+    'button',
+    'file-link xref-refs-path-clear',
+    'Clear exact path',
+  )
+  pathClearButton.type = 'button'
+  pathClearButton.setAttribute('aria-label', 'Clear exact reference path filter')
+  const pathActions = el('div', 'xref-refs-path-actions')
+  pathActions.append(pathApplyButton, pathClearButton)
+  const pathNote = el(
+    'div',
+    'xref-refs-path-note',
+    refsExactPathCapability
+      ? 'Literal index-relative path sent as typed (no trim, case or NFC/NFD normalization). Empty or whitespace-only values are rejected; use Clear exact path to remove the filter.'
+      : 'Exact path filter unavailable on this server: features.refs_exact_path is not advertised; no request is sent and no fallback is performed.',
+  )
+  pathNote.dataset.capability = refsExactPathCapability ? 'available' : 'unavailable'
+  filterBox.appendChild(pathLabel)
+  filterBox.appendChild(pathActions)
+  filterBox.appendChild(pathNote)
   const currentFilter = el('div', 'xref-refs-filter-current')
   currentFilter.setAttribute('role', 'status')
   filterBox.appendChild(currentFilter)
@@ -10823,6 +10917,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   let generationSeq = 0
   let activeView: RefsViewState | null = null
   let errorEl: HTMLElement | null = null
+  let pathImeComposing = false
   const clearError = () => {
     errorEl?.remove()
     errorEl = null
@@ -10832,17 +10927,44 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     requestEpoch === viewEpoch &&
     box.isConnected &&
     activeView?.generation === generation
-  const setFilterPresentation = (origin: RefsFilterOrigin) => {
-    box.dataset.filterMode = origin == null ? 'default' : 'origin'
+  const filterModeLabel = (
+    origin: RefsFilterOrigin,
+    exactPath: string | null,
+  ) =>
+    exactPath == null
+      ? origin == null
+        ? 'default'
+        : 'origin'
+      : origin == null
+        ? 'exact_path'
+        : 'origin_exact_path'
+  const setFilterPresentation = (
+    origin: RefsFilterOrigin,
+    exactPath: string | null,
+  ) => {
+    const mode = filterModeLabel(origin, exactPath)
+    box.dataset.filterMode = mode
+    currentFilter.dataset.filterMode = mode
     if (origin == null) delete box.dataset.filterOrigin
     else box.dataset.filterOrigin = origin
-    currentFilter.dataset.filterMode = origin == null ? 'default' : 'origin'
     if (origin == null) delete currentFilter.dataset.filterOrigin
     else currentFilter.dataset.filterOrigin = origin
-    currentFilter.textContent =
+    if (exactPath == null) {
+      delete box.dataset.filterExactPath
+      delete currentFilter.dataset.filterExactPath
+    } else {
+      box.dataset.filterExactPath = exactPath
+      currentFilter.dataset.filterExactPath = exactPath
+    }
+    const originText =
       origin == null
-        ? 'Current filter: Default merged view (all origins)'
-        : `Current filter: origin ${origin}`
+        ? 'Default merged view (all origins)'
+        : `origin ${origin}`
+    const pathText =
+      exactPath == null ? '' : ` · exact path ${JSON.stringify(exactPath)}`
+    currentFilter.textContent =
+      `Current filter: ${originText}${pathText}`
+    pathClearButton.disabled = exactPath == null
   }
   const showError = (info: RefsErrorInfo, retrySpec: RefsPageRequest | null) => {
     clearError()
@@ -10853,15 +10975,23 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     if (info.status != null) err.dataset.httpStatus = String(info.status)
     const origin =
       retrySpec != null ? retrySpec.origin : (activeView?.origin ?? null)
-    err.dataset.filterMode = origin == null ? 'default' : 'origin'
+    const exactPath =
+      retrySpec != null
+        ? retrySpec.exactPath
+        : (activeView?.exactPath ?? null)
+    err.dataset.filterMode = filterModeLabel(origin, exactPath)
     if (origin != null) err.dataset.filterOrigin = origin
+    if (exactPath != null) err.dataset.filterExactPath = exactPath
     if (retrySpec != null) {
       const retry = el('button', 'file-link xref-refs-retry', 'Retry')
       retry.type = 'button'
       retry.onclick = () => {
         if (!isCurrentView(retrySpec.generation)) return
         if (activeView?.loading) return
-        if (document.activeElement === retry) applyButton.focus()
+        if (document.activeElement === retry) {
+          if (retrySpec.exactPath != null) pathApplyButton.focus()
+          else applyButton.focus()
+        }
         void execute(retrySpec)
       }
       err.appendChild(retry)
@@ -10870,6 +11000,15 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     errorEl = err
   }
   const buildUrl = (spec: RefsPageRequest) => {
+    if (spec.exactPath != null) {
+      let url =
+        `/api/v1/refs?symbol_id=${symbolId}&limit=200` +
+        `&snapshot_id=${qs(pinnedSnapshot)}` +
+        `&exact_path=${qs(spec.exactPath)}`
+      if (spec.origin != null) url += `&origin=${qs(spec.origin)}`
+      if (spec.cursor != null) url += `&cursor=${qs(spec.cursor)}`
+      return url
+    }
     const pageParam =
       spec.cursor != null
         ? `cursor=${qs(spec.cursor)}`
@@ -10885,11 +11024,23 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
   ): RefsPageRequest => ({
     generation: view.generation,
     origin: view.origin,
+    exactPath: view.exactPath,
     offset: view.offset,
     cursor: view.cursor,
     cursorMode: view.cursorMode,
     append,
   })
+  const loadingText = (spec: RefsPageRequest) => {
+    if (spec.exactPath != null) {
+      return (
+        `Loading references for exact path ${JSON.stringify(spec.exactPath)}` +
+        `${spec.origin == null ? '' : ` and origin ${spec.origin}`}…`
+      )
+    }
+    return spec.origin == null
+      ? 'Loading references…'
+      : `Loading references for origin ${spec.origin}…`
+  }
   const execute = async (spec: RefsPageRequest) => {
     const view = activeView
     if (
@@ -10928,21 +11079,52 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       oldMore.textContent = 'Loading…'
     }
     if (!spec.append && body.querySelector('.loading') == null) {
-      body.appendChild(
-        el(
-          'div',
-          'loading',
-          spec.origin == null
-            ? 'Loading references…'
-            : `Loading references for origin ${spec.origin}…`,
-        ),
-      )
+      body.appendChild(el('div', 'loading', loadingText(spec)))
     }
     try {
       const res = await api<RefsResponse>(buildUrl(spec), {
         expectedSnapshot: pinnedSnapshot,
       })
       if (!isCurrentView(spec.generation)) return
+      if (spec.exactPath != null) {
+        if (
+          typeof res.exact_path !== 'string' ||
+          res.exact_path !== spec.exactPath
+        ) {
+          body.querySelector('.loading')?.remove()
+          oldMore?.remove()
+          showError(
+            {
+              message:
+                'Exact path response did not echo the requested literal exact_path; keeping the results already shown.',
+              status: null,
+              code: 'exact_path_mismatch',
+              kind: 'protocol',
+            },
+            null,
+          )
+          return
+        }
+        if (
+          typeof res.terminal !== 'boolean' ||
+          typeof res.complete !== 'boolean' ||
+          res.terminal !== res.complete
+        ) {
+          body.querySelector('.loading')?.remove()
+          oldMore?.remove()
+          showError(
+            {
+              message:
+                'Exact path response is missing consistent terminal/complete flags; keeping the results already shown.',
+              status: null,
+              code: 'exact_terminal_invalid',
+              kind: 'protocol',
+            },
+            null,
+          )
+          return
+        }
+      }
       const validation = validateCursorPage(
         {
           consumed: view.consumedCursors,
@@ -10950,7 +11132,10 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           offset: view.offset,
         },
         res,
-        { cursorOnly: false, requestedCursor: spec.cursor },
+        {
+          cursorOnly: spec.exactPath != null,
+          requestedCursor: spec.cursor,
+        },
       )
       if (!validation.ok) {
         body.querySelector('.loading')?.remove()
@@ -10998,7 +11183,7 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       oldMore?.remove()
       if (!spec.append) body.replaceChildren()
       for (const old of body.querySelectorAll(
-        '.xref-empty, .xref-refs-partial-note',
+        '.xref-empty, .xref-refs-partial-note, .xref-refs-enumeration-status',
       )) {
         old.remove()
       }
@@ -11065,7 +11250,28 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
         body.appendChild(refRow)
       }
       if (res.references.length === 0 && view.shown === 0) {
-        if (spec.origin == null) {
+        if (spec.exactPath != null) {
+          const scope = `exact path ${JSON.stringify(spec.exactPath)}${spec.origin == null ? '' : ` with origin ${spec.origin}`}`
+          if (res.complete === true) {
+            const empty = el(
+              'div',
+              'xref-empty xref-refs-empty',
+              `No semantic references visible for ${scope} in this pinned snapshot. This is a complete empty result; no fallback and no live worktree or HEAD read was performed.`,
+            )
+            empty.dataset.filterExactPath = spec.exactPath
+            if (spec.origin != null) empty.dataset.filterOrigin = spec.origin
+            body.appendChild(empty)
+          } else {
+            const empty = el(
+              'div',
+              'xref-empty xref-refs-partial-empty',
+              `No references returned on this page for ${scope}; the result is incomplete, not a complete empty result.`,
+            )
+            empty.dataset.filterExactPath = spec.exactPath
+            if (spec.origin != null) empty.dataset.filterOrigin = spec.origin
+            body.appendChild(empty)
+          }
+        } else if (spec.origin == null) {
           body.appendChild(
             el(
               'div',
@@ -11091,19 +11297,53 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           body.appendChild(empty)
         }
       }
-      const pagePartial =
-        res.evidence_budget_reached === true ||
-        res.evidence_complete === false ||
-        (typeof res.partial_reason === 'string' &&
-          res.partial_reason.length > 0)
-      if (pagePartial) {
-        const partialNote = el(
+      if (spec.exactPath != null) {
+        const enumerationComplete =
+          res.complete === true && res.terminal === true
+        const rowsEvidenceComplete = res.evidence_complete === true
+        const enumerationStatus = el(
           'div',
-          'xref-refs-partial-note',
-          `Partial evidence${spec.origin == null ? '' : ` for origin ${spec.origin}`}: ${res.partial_reason ?? 'some evidence is incomplete; this page is not a complete evidence result.'}`,
+          'xref-refs-enumeration-status',
+          `Occurrence enumeration: ${enumerationComplete ? 'complete' : 'not complete'}` +
+            ` · returned-row evidence: ${rowsEvidenceComplete ? 'complete' : 'partial or unknown'}` +
+            `${typeof res.partial_reason === 'string' && res.partial_reason.length > 0 ? ` · ${res.partial_reason}` : ''}`,
         )
-        partialNote.setAttribute('role', 'status')
-        body.appendChild(partialNote)
+        enumerationStatus.setAttribute('role', 'status')
+        enumerationStatus.dataset.enumerationComplete = String(enumerationComplete)
+        enumerationStatus.dataset.evidenceComplete = String(rowsEvidenceComplete)
+        enumerationStatus.dataset.filterExactPath = spec.exactPath
+        if (spec.origin != null) {
+          enumerationStatus.dataset.filterOrigin = spec.origin
+        }
+        body.appendChild(enumerationStatus)
+        if (!rowsEvidenceComplete) {
+          const partialNote = el(
+            'div',
+            'xref-refs-partial-note',
+            `Partial evidence for returned rows${spec.origin == null ? '' : ` for origin ${spec.origin}`}: ${res.partial_reason ?? 'evidence_complete is false or missing; returned-row evidence is incomplete.'}`,
+          )
+          partialNote.setAttribute('role', 'status')
+          partialNote.dataset.filterExactPath = spec.exactPath
+          if (spec.origin != null) {
+            partialNote.dataset.filterOrigin = spec.origin
+          }
+          body.appendChild(partialNote)
+        }
+      } else {
+        const pagePartial =
+          res.evidence_budget_reached === true ||
+          res.evidence_complete === false ||
+          (typeof res.partial_reason === 'string' &&
+            res.partial_reason.length > 0)
+        if (pagePartial) {
+          const partialNote = el(
+            'div',
+            'xref-refs-partial-note',
+            `Partial evidence${spec.origin == null ? '' : ` for origin ${spec.origin}`}: ${res.partial_reason ?? 'some evidence is incomplete; this page is not a complete evidence result.'}`,
+          )
+          partialNote.setAttribute('role', 'status')
+          body.appendChild(partialNote)
+        }
       }
       if (next != null) {
         const more = el(
@@ -11112,8 +11352,11 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           'Load more references',
         )
         more.type = 'button'
-        more.dataset.filterMode = spec.origin == null ? 'default' : 'origin'
+        more.dataset.filterMode = filterModeLabel(spec.origin, spec.exactPath)
         if (spec.origin != null) more.dataset.filterOrigin = spec.origin
+        if (spec.exactPath != null) {
+          more.dataset.filterExactPath = spec.exactPath
+        }
         more.onclick = () => {
           const current = activeView
           if (
@@ -11132,14 +11375,18 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
           el(
             'div',
             'xref-empty',
-            spec.origin == null
-              ? 'Reference limit reached; select a narrower symbol.'
-              : `Reference limit reached for origin ${spec.origin}; select a narrower symbol.`,
+            spec.exactPath != null
+              ? `Reference limit reached for exact path ${JSON.stringify(spec.exactPath)}; select a narrower symbol.`
+              : spec.origin == null
+                ? 'Reference limit reached; select a narrower symbol.'
+                : `Reference limit reached for origin ${spec.origin}; select a narrower symbol.`,
           ),
         )
-        if (oldMoreHadFocus) applyButton.focus()
+        if (oldMoreHadFocus) {
+          ;(spec.exactPath != null ? pathApplyButton : applyButton).focus()
+        }
       } else if (oldMoreHadFocus) {
-        applyButton.focus()
+        ;(spec.exactPath != null ? pathApplyButton : applyButton).focus()
       }
       if (nextCursor != null) {
         view.cursorMode = true
@@ -11152,8 +11399,16 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     } catch (e) {
       if (!isCurrentView(spec.generation)) return
       body.querySelector('.loading')?.remove()
-      if (isSnapshotError(e)) showSnapshotError(e)
-      showError(refsErrorInfo(e, spec.origin), spec)
+      if (
+        isSnapshotError(e) &&
+        !(
+          e instanceof SnapshotError &&
+          e.code === 'refs_exact_path_unavailable'
+        )
+      ) {
+        showSnapshotError(e)
+      }
+      showError(refsErrorInfo(e, spec.origin, spec.exactPath), spec)
     } finally {
       view.loading = false
       if (oldMore?.isConnected && isCurrentView(spec.generation)) {
@@ -11163,11 +11418,15 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       }
     }
   }
-  const switchFilter = (nextOrigin: RefsFilterOrigin): Promise<void> => {
+  const switchFilter = (
+    nextOrigin: RefsFilterOrigin,
+    nextExactPath: string | null,
+  ): Promise<void> => {
     const nextGeneration = ++generationSeq
     const view: RefsViewState = {
       generation: nextGeneration,
       origin: nextOrigin,
+      exactPath: nextExactPath,
       offset: 0,
       cursor: null,
       cursorMode: false,
@@ -11186,26 +11445,98 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
     clearError()
     head.textContent = title || 'References'
     originSelect.value = nextOrigin ?? ''
-    setFilterPresentation(nextOrigin)
-    body.appendChild(
-      el(
-        'div',
-        'loading',
-        nextOrigin == null
-          ? 'Loading references…'
-          : `Loading references for origin ${nextOrigin}…`,
-      ),
-    )
-    if (previewHadFocus && applyButton.isConnected) applyButton.focus()
-    return execute(makeSpec(view, false))
+    pathInput.value = nextExactPath ?? ''
+    setFilterPresentation(nextOrigin, nextExactPath)
+    const spec = makeSpec(view, false)
+    body.appendChild(el('div', 'loading', loadingText(spec)))
+    const applyFocus =
+      nextExactPath != null ? pathApplyButton : applyButton
+    if (previewHadFocus && applyFocus.isConnected) applyFocus.focus()
+    return execute(spec)
   }
+
+  const applyExactPath = () => {
+    if (detail !== detailEpoch || requestEpoch !== viewEpoch) return
+    if (!box.isConnected) return
+    const raw = pathInput.value
+    if (raw.length === 0 || raw.trim().length === 0) {
+      showError(
+        {
+          message:
+            'Exact path must not be empty or whitespace-only; no request was sent and the current filter is unchanged. Use Clear exact path to remove an applied filter.',
+          status: null,
+          code: 'empty_exact_path',
+          kind: 'bad_request',
+        },
+        null,
+      )
+      pathInput.focus()
+      return
+    }
+    if (!refsExactPathCapability) {
+      showError(
+        {
+          message:
+            'Exact path references are unavailable on this server: features.refs_exact_path is not advertised; no request was sent and no fallback to unfiltered references was performed.',
+          status: null,
+          code: 'refs_exact_path_unavailable',
+          kind: 'refs_exact_path_unavailable',
+        },
+        null,
+      )
+      pathApplyButton.focus()
+      return
+    }
+    if (!pinnedSnapshot) {
+      showError(
+        {
+          message:
+            'Exact path filter requires a fixed snapshot pin; no request was sent and no fallback was performed.',
+          status: null,
+          code: 'snapshot_unavailable',
+          kind: 'bad_request',
+        },
+        null,
+      )
+      return
+    }
+    void switchFilter(activeView?.origin ?? null, raw)
+  }
+
+  pathApplyButton.onclick = applyExactPath
+  pathClearButton.onclick = () => {
+    if (detail !== detailEpoch || requestEpoch !== viewEpoch) return
+    if (!box.isConnected) return
+    pathInput.value = ''
+    if (activeView?.exactPath != null) {
+      void switchFilter(activeView.origin, null)
+    } else {
+      clearError()
+      setFilterPresentation(activeView?.origin ?? null, null)
+      pathApplyButton.focus()
+    }
+  }
+  pathInput.addEventListener('compositionstart', () => {
+    pathImeComposing = true
+  })
+  pathInput.addEventListener('compositionend', () => {
+    pathImeComposing = false
+  })
+  pathInput.addEventListener('keydown', (event) => {
+    if (pathImeComposing || event.isComposing || event.keyCode === 229) return
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      applyExactPath()
+    }
+  })
 
   applyButton.onclick = () => {
     if (detail !== detailEpoch || requestEpoch !== viewEpoch) return
     if (!box.isConnected) return
     const selected = originSelect.value
+    const appliedExactPath = activeView?.exactPath ?? null
     if (selected === '') {
-      void switchFilter(null)
+      void switchFilter(null, appliedExactPath)
       return
     }
     if (!knownOrigins.includes(selected)) {
@@ -11226,9 +11557,9 @@ async function loadRefs(symbolId: number, title: string, detail = detailEpoch) {
       if (previewHadFocus && applyButton.isConnected) applyButton.focus()
       return
     }
-    void switchFilter(selected)
+    void switchFilter(selected, appliedExactPath)
   }
-  await switchFilter(null)
+  await switchFilter(null, null)
 }
 
 // ---------------------------------------------------------------------------

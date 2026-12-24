@@ -1719,7 +1719,8 @@ body.xref-resizing {
   padding: 2px 4px;
 }
 
-.xref-refs-origin-apply {
+.xref-refs-origin-apply,
+.xref-refs-path-actions .file-link {
   align-self: flex-start;
   border: 1px solid var(--border);
   border-radius: 3px;
@@ -1727,8 +1728,43 @@ body.xref-resizing {
   font-size: 11px;
 }
 
+.xref-refs-path-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.xref-refs-path-input {
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font: inherit;
+  font-size: 11.5px;
+  padding: 3px 5px;
+}
+
+.xref-refs-path-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.xref-refs-path-actions .file-link:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .xref-refs-origin-note,
+.xref-refs-path-note,
 .xref-refs-filter-current,
+.xref-refs-enumeration-status,
 .xref-refs-partial-note {
   color: var(--muted);
   font-size: 10.5px;
