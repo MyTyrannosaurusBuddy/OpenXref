@@ -303,6 +303,56 @@ fn http_get(port: u16, path: &str) -> (u16, Value) {
     (res.status, res.json())
 }
 
+fn http_post(port: u16, path: &str, body: &Value) -> (u16, Value) {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&bytes).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let header_end = find_subsequence(&raw, b"\r\n\r\n").unwrap();
+    let headers_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let status = headers_text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap();
+    let mut chunked = false;
+    let mut content_length = None;
+    for line in headers_text.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+            if name == "content-length" {
+                content_length = value.parse::<usize>().ok();
+            }
+        }
+    }
+    let mut response = raw[header_end + 4..].to_vec();
+    if chunked {
+        response = decode_chunked(&response).unwrap();
+    } else if let Some(length) = content_length {
+        response.truncate(length.min(response.len()));
+    }
+    let value = serde_json::from_slice(&response).unwrap_or(Value::Null);
+    (status, value)
+}
+
 struct Server(Option<Child>);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -1202,8 +1252,30 @@ impl RecordingProxy {
                             continue;
                         };
                         let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
-                        let request_line = headers.lines().next().unwrap_or("").to_string();
-                        thread_requests.lock().unwrap().push(request_line);
+                        let content_length = headers
+                            .lines()
+                            .skip(1)
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.trim().eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        let total = header_end + 4 + content_length;
+                        while raw.len() < total {
+                            match client.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                                Err(_) => break,
+                            }
+                        }
+                        thread_requests
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&raw).to_string());
                         let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target_port))
                         else {
                             continue;
@@ -1214,9 +1286,8 @@ impl RecordingProxy {
                         upstream
                             .set_write_timeout(Some(Duration::from_secs(15)))
                             .ok();
-                        if upstream.write_all(&raw[..header_end + 4]).is_err()
-                            || upstream.flush().is_err()
-                        {
+                        let forwarded = &raw[..total.min(raw.len())];
+                        if upstream.write_all(forwarded).is_err() || upstream.flush().is_err() {
                             continue;
                         }
                         let mut response = Vec::new();
@@ -1312,6 +1383,17 @@ fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> 
         .iter()
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.as_str())
+}
+
+fn parse_captured_post(raw: &str) -> (String, String, Value) {
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+    let request_line = head.lines().next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let payload = serde_json::from_str::<Value>(body)
+        .unwrap_or_else(|error| panic!("captured POST body is not JSON: {error}: {body:?}"));
+    (method, target, payload)
 }
 
 fn assert_no_backend_requests(proxy: &RecordingProxy) {
@@ -1504,6 +1586,14 @@ fn mcp_stdio_refs_exact_path_literal_pages_origins_partial_cursors_schema_and_le
         many.push_str(&format!("int many_{i:03}(void) {{ return foo(); }}\n"));
     }
     write(&corpus, "src/many.c", &many);
+    let big_comment = format!("/*{}*/", "x".repeat(600 * 1024));
+    write(
+        &corpus,
+        "src/big.c",
+        &format!(
+            "{big_comment}\nint big_use1(void) {{ return foo(); }}\nint big_use2(void) {{ return foo(); }}\n"
+        ),
+    );
     git(&corpus, &["add", "-A"]);
     git(&corpus, &["commit", "-q", "-m", "generation A"]);
     build_index(&IndexOptions::new(&corpus, &idx_a)).unwrap();
@@ -2300,6 +2390,385 @@ fn mcp_stdio_refs_exact_path_literal_pages_origins_partial_cursors_schema_and_le
         assert_mcp_http_error_parity(&result["result"], status, &direct, "bad_request");
     }
 
+    // #152 MCP openxref_context refs exact_path thin adapter over the single
+    // POST /api/v1/context batch: schema, raw item-local forwarding, direct
+    // same-pin HTTP response/body parity, continuation via openxref_refs GET,
+    // structural boundary, wrong-pin batch error, request/work budgets.
+    let ctx_listed = client_b.request("tools/list", json!({}));
+    let ctx_tools = ctx_listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(ctx_tools.len(), 7);
+    let context_tool = ctx_tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_context")
+        .expect("openxref_context tool");
+    let context_desc = context_tool["description"].as_str().unwrap();
+    for needle in [
+        "exact_path",
+        "openxref_refs GET",
+        "item-local",
+        "first page",
+    ] {
+        assert!(context_desc.contains(needle), "{needle}: {context_desc}");
+    }
+    let ctx_branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(ctx_branches.len(), 4);
+    let ctx_refs_branch = ctx_branches
+        .iter()
+        .find(|branch| branch["properties"]["kind"]["const"] == "refs")
+        .unwrap();
+    assert_eq!(ctx_refs_branch["additionalProperties"], false);
+    let ctx_exact_prop = &ctx_refs_branch["properties"]["exact_path"];
+    assert_eq!(ctx_exact_prop["type"], "string");
+    assert_eq!(ctx_exact_prop["minLength"], 1);
+    assert_eq!(ctx_exact_prop["maxLength"], 4096);
+    let ctx_exact_desc = ctx_exact_prop["description"].as_str().unwrap();
+    for needle in [
+        "literal",
+        "first page only",
+        "openxref_refs GET",
+        "exact v2 cursor",
+        "item-local",
+    ] {
+        assert!(
+            ctx_exact_desc.contains(needle),
+            "{needle}: {ctx_exact_desc}"
+        );
+    }
+    assert_no_backend_requests(&proxy_b);
+
+    let huge_limit: Value = serde_json::from_str("18446744073709551616").unwrap();
+    let batch1_items = vec![
+        json!({"kind": "file", "path": "src/a.c", "start_line": 0, "end_line": 1}),
+        json!({"kind": "xref", "path": "src/a.c", "line": 1, "character": 23}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "limit": 5}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "limit": 5}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": actual_cafe_paths[2], "limit": 5}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": actual_cafe_paths[0], "limit": 5}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": actual_cafe_paths[1], "limit": 5}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": cafe_alias_nfc}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": cafe_alias_nfd}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/many.c", "limit": 200}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/missing.c"}),
+        json!({"kind": "refs", "symbol_id": scip_symbol, "exact_path": "src/a.c", "origin": "ctx-a", "limit": 10}),
+        json!({"kind": "refs", "symbol_id": scip_symbol, "exact_path": "src/a.c", "origin": "ctx-b", "limit": 10}),
+        json!({"kind": "refs", "symbol_id": l1_fallback, "exact_path": "src/l1_fallback.c", "origin": "ctx-a", "limit": 10}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": null, "limit": 5}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "limit": -1}),
+    ];
+    assert_eq!(batch1_items.len(), 16);
+    let batch1_args = json!({"snapshot_id": snap_b, "items": batch1_items});
+    let batch1_mcp = client_b.call_tool("openxref_context", batch1_args.clone());
+    let batch_reqs = proxy_b.take_requests();
+    assert_eq!(batch_reqs.len(), 1, "{batch_reqs:?}");
+    let (post_method, post_target, captured_body) = parse_captured_post(&batch_reqs[0]);
+    assert_eq!(post_method, "POST");
+    assert_eq!(post_target, "/api/v1/context");
+    assert_eq!(captured_body, batch1_args);
+    let (direct_status, direct_batch1) = http_post(port_b, "/api/v1/context", &batch1_args);
+    assert_eq!(direct_status, 200, "{direct_batch1}");
+    assert_eq!(batch1_mcp["result"]["isError"], false, "{batch1_mcp}");
+    assert_mcp_text_matches_structured(&batch1_mcp["result"]);
+    let structured1 = &batch1_mcp["result"]["structuredContent"];
+    assert_eq!(structured1["snapshot_id"], snap_b);
+    assert_eq!(
+        structured1["provenance"],
+        json!({"endpoint": "/api/v1/context", "snapshot_id": snap_b})
+    );
+    assert_eq!(structured1["response"], direct_batch1);
+    assert_eq!(
+        structured1["requested"],
+        json!({"items": batch1_args["items"]})
+    );
+    assert_eq!(structured1["limits"]["complete"], direct_batch1["complete"]);
+    assert_eq!(
+        structured1["limits"]["response_bytes"],
+        direct_batch1["response_bytes"]
+    );
+    for key in [
+        "items_requested",
+        "items_processed",
+        "successful_items",
+        "failed_items",
+        "skipped_items",
+        "file_bytes_read",
+    ] {
+        assert_eq!(
+            structured1["limits"][key], direct_batch1["work"][key],
+            "{key}"
+        );
+    }
+    assert_eq!(
+        structured1["limits"]["budget"],
+        direct_batch1["work"]["budget"]
+    );
+    let batch1_out = direct_batch1["items"].as_array().unwrap();
+    assert_eq!(batch1_out.len(), 16);
+    for (index, item) in batch1_out.iter().enumerate().take(14) {
+        assert_eq!(item["ok"], true, "{index}: {item}");
+    }
+    for index in [14usize, 15] {
+        let item = &batch1_out[index];
+        assert_eq!(item["ok"], false, "{item}");
+        assert!(item.get("data").is_none(), "{item}");
+        assert_eq!(item["error"]["code"], "bad_request", "{item}");
+        assert_eq!(item["error"]["retryable"], false, "{item}");
+    }
+    assert_eq!(batch1_out[3]["data"]["exact_path"], "src/pair.c");
+    assert_eq!(batch1_out[4]["data"]["exact_path"], actual_cafe_paths[2]);
+    assert_eq!(batch1_out[5]["data"]["exact_path"], actual_cafe_paths[0]);
+    assert_eq!(batch1_out[6]["data"]["exact_path"], actual_cafe_paths[1]);
+    assert_eq!(batch1_out[7]["data"]["references"], json!([]));
+    assert_eq!(batch1_out[8]["data"]["references"], json!([]));
+    assert_eq!(batch1_out[7]["data"]["exact_path"], cafe_alias_nfc);
+    assert_eq!(batch1_out[8]["data"]["exact_path"], cafe_alias_nfd);
+    assert_eq!(
+        batch1_out[9]["data"]["references"]
+            .as_array()
+            .unwrap()
+            .len(),
+        200
+    );
+    assert_eq!(batch1_out[9]["data"]["terminal"], false);
+    let batch_cursor = batch1_out[9]["data"]["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(batch1_out[10]["data"]["references"], json!([]));
+    assert_eq!(batch1_out[10]["data"]["terminal"], true);
+    assert_eq!(batch1_out[11]["data"]["origin"], "ctx-a");
+    assert_eq!(batch1_out[12]["data"]["origin"], "ctx-b");
+    assert!(!batch1_out[13]["data"]["references"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // Continuation must use existing single openxref_refs GET exact v2 cursor.
+    let continuation = mcp_exact_call_direct(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        &snap_b,
+        l1_foo,
+        "src/many.c",
+        None,
+        Some(200),
+        Some(&batch_cursor),
+    );
+    let cont_response = &continuation["result"]["structuredContent"]["response"];
+    assert_eq!(cont_response["references"].as_array().unwrap().len(), 5);
+    assert_eq!(cont_response["terminal"], true);
+    assert_eq!(cont_response["complete"], true);
+
+    let batch2_items = vec![
+        json!({"kind": "file", "path": "src/a.c", "start_line": 0, "end_line": 1}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "../escape.c"}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "a".repeat(4097)}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "limit": 0}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "limit": 1001}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "limit": "10"}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "limit": null}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "limit": -1}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "limit": huge_limit}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "offset": 1}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "limit": 1.5}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": 7}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "limit": 5}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "limit": 5}),
+        json!({"kind": "file", "path": "src/a.c", "start_line": 0, "end_line": 1}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": ""}),
+    ];
+    let batch2_args = json!({"snapshot_id": snap_b, "items": batch2_items});
+    let batch2_mcp = client_b.call_tool("openxref_context", batch2_args.clone());
+    let batch2_reqs = proxy_b.take_requests();
+    assert_eq!(batch2_reqs.len(), 1);
+    let (m2, t2, body2) = parse_captured_post(&batch2_reqs[0]);
+    assert_eq!(m2, "POST");
+    assert_eq!(t2, "/api/v1/context");
+    assert_eq!(body2, batch2_args);
+    let (status2, direct_batch2) = http_post(port_b, "/api/v1/context", &batch2_args);
+    assert_eq!(status2, 200, "{direct_batch2}");
+    assert_eq!(batch2_mcp["result"]["isError"], false, "{batch2_mcp}");
+    assert_mcp_text_matches_structured(&batch2_mcp["result"]);
+    assert_eq!(
+        batch2_mcp["result"]["structuredContent"]["response"],
+        direct_batch2
+    );
+    assert_eq!(
+        batch2_mcp["result"]["structuredContent"]["requested"]["items"],
+        batch2_args["items"]
+    );
+    let batch2_out = direct_batch2["items"].as_array().unwrap();
+    assert_eq!(batch2_out.len(), 16);
+    for index in [0usize, 12, 13, 14] {
+        assert_eq!(
+            batch2_out[index]["ok"], true,
+            "{index}: {}",
+            batch2_out[index]
+        );
+    }
+    for index in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15] {
+        let item = &batch2_out[index];
+        assert_eq!(item["ok"], false, "{index}: {item}");
+        assert!(item.get("data").is_none(), "{item}");
+        assert_eq!(item["error"]["code"], "bad_request", "{item}");
+        assert_eq!(item["error"]["retryable"], false, "{item}");
+    }
+
+    // Legacy items without exact_path keep old local structural rejection with
+    // zero backend requests; structural errors on exact items also stay local.
+    for (label, args) in [
+        (
+            "exact unknown field",
+            json!({"snapshot_id": snap_b, "items": [{"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "cursor": "x"}]}),
+        ),
+        (
+            "exact missing symbol",
+            json!({"snapshot_id": snap_b, "items": [{"kind": "refs", "exact_path": "src/pair.c"}]}),
+        ),
+        (
+            "exact invalid origin type",
+            json!({"snapshot_id": snap_b, "items": [{"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c", "origin": 7}]}),
+        ),
+        (
+            "legacy offset",
+            json!({"snapshot_id": snap_b, "items": [{"kind": "refs", "symbol_id": l1_foo, "offset": 0}]}),
+        ),
+        (
+            "legacy negative limit",
+            json!({"snapshot_id": snap_b, "items": [{"kind": "refs", "symbol_id": l1_foo, "limit": -1}]}),
+        ),
+        (
+            "legacy string limit",
+            json!({"snapshot_id": snap_b, "items": [{"kind": "refs", "symbol_id": l1_foo, "limit": "x"}]}),
+        ),
+        (
+            "mixed legacy invalid",
+            json!({"snapshot_id": snap_b, "items": [
+                {"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c"},
+                {"kind": "refs", "symbol_id": l1_foo, "offset": 0}
+            ]}),
+        ),
+    ] {
+        let result = client_b.call_tool("openxref_context", args);
+        assert_no_backend_requests(&proxy_b);
+        assert_eq!(result["result"]["isError"], true, "{label}: {result}");
+        assert_eq!(
+            result["result"]["structuredContent"]["code"], "bad_request",
+            "{label}: {result}"
+        );
+        assert!(result["result"]["structuredContent"]
+            .get("response")
+            .is_none());
+        assert_eq!(
+            result["result"]["_meta"]["http_status"], 400,
+            "{label}: {result}"
+        );
+        assert_mcp_text_matches_structured(&result["result"]);
+    }
+
+    // Wrong top-level pin remains batch-level typed 409 snapshot_mismatch on
+    // the single POST, preserving re-pin hint and direct HTTP error parity.
+    let wrong_pin_args = json!({
+        "snapshot_id": snap_a,
+        "items": [
+            {"kind": "file", "path": "src/a.c"},
+            {"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/pair.c"}
+        ]
+    });
+    let wrong_pin = client_b.call_tool("openxref_context", wrong_pin_args.clone());
+    let wrong_reqs = proxy_b.take_requests();
+    assert_eq!(wrong_reqs.len(), 1);
+    let (_, _, wrong_body) = parse_captured_post(&wrong_reqs[0]);
+    assert_eq!(wrong_body, wrong_pin_args);
+    let (wrong_status, wrong_direct) = http_post(port_b, "/api/v1/context", &wrong_pin_args);
+    assert_eq!(wrong_status, 409, "{wrong_direct}");
+    assert_mcp_http_error_parity(
+        &wrong_pin["result"],
+        wrong_status,
+        &wrong_direct,
+        "snapshot_mismatch",
+    );
+    assert!(wrong_pin["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+
+    // Local request-size cap with exact_path item: >256 KiB returns typed 413
+    // without opening the loopback backend; direct strong parity of message.
+    let oversized_path = "a".repeat(260 * 1024);
+    let oversized = client_b.call_tool(
+        "openxref_context",
+        json!({"snapshot_id": snap_b, "items": [{"kind": "refs", "symbol_id": l1_foo, "exact_path": oversized_path}]}),
+    );
+    assert_no_backend_requests(&proxy_b);
+    assert_eq!(oversized["result"]["isError"], true, "{oversized}");
+    assert_eq!(
+        oversized["result"]["structuredContent"],
+        json!({
+            "error": "context request body exceeds 262144 bytes; no items were read",
+            "code": "request_too_large",
+            "retryable": false
+        })
+    );
+    assert_eq!(oversized["result"]["_meta"]["http_status"], 413);
+    assert_mcp_text_matches_structured(&oversized["result"]);
+
+    // Shared real source-work budget: 16 exact_path items over src/big.c
+    // (600 KiB source each) hit the existing 8 MiB work budget; response
+    // complete/limit_status/item errors/accounting pass through identically.
+    let big_items: Vec<Value> = (0..16)
+        .map(|_| json!({"kind": "refs", "symbol_id": l1_foo, "exact_path": "src/big.c", "limit": 10}))
+        .collect();
+    let big_args = json!({"snapshot_id": snap_b, "items": big_items});
+    let big_mcp = client_b.call_tool("openxref_context", big_args.clone());
+    let big_reqs = proxy_b.take_requests();
+    assert_eq!(big_reqs.len(), 1);
+    let (bm, bt, bbody) = parse_captured_post(&big_reqs[0]);
+    assert_eq!((bm.as_str(), bt.as_str()), ("POST", "/api/v1/context"));
+    assert_eq!(bbody, big_args);
+    let (big_status, direct_big) = http_post(port_b, "/api/v1/context", &big_args);
+    assert_eq!(big_status, 200, "{direct_big}");
+    assert_eq!(big_mcp["result"]["isError"], false, "{big_mcp}");
+    assert_mcp_text_matches_structured(&big_mcp["result"]);
+    let big_structured = &big_mcp["result"]["structuredContent"];
+    assert_eq!(big_structured["response"], direct_big);
+    assert_eq!(big_structured["requested"]["items"], big_args["items"]);
+    assert_eq!(direct_big["complete"], false, "{direct_big}");
+    assert_eq!(direct_big["limit_status"]["hit"], true, "{direct_big}");
+    assert_eq!(
+        direct_big["limit_status"]["kind"], "request_work_bytes",
+        "{direct_big}"
+    );
+    assert_eq!(direct_big["limit_status"]["limit"], 8 * 1024 * 1024);
+    let big_out = direct_big["items"].as_array().unwrap();
+    assert_eq!(big_out.len(), 16);
+    assert!(
+        big_out.iter().any(|item| item["ok"] == true),
+        "{direct_big}"
+    );
+    assert!(
+        big_out
+            .iter()
+            .any(|item| item["ok"] == false && item["error"]["code"] == "batch_limit_exceeded"),
+        "{direct_big}"
+    );
+    assert!(direct_big["work"]["file_bytes_read"].as_u64().unwrap() > 7 * 1024 * 1024);
+    for key in [
+        "items_requested",
+        "items_processed",
+        "successful_items",
+        "failed_items",
+        "skipped_items",
+        "file_bytes_read",
+    ] {
+        assert_eq!(big_structured["limits"][key], direct_big["work"][key]);
+    }
+    assert_eq!(
+        big_structured["limits"]["budget"],
+        direct_big["work"]["budget"]
+    );
+
     let (stdout_b, stderr_b) = client_b.finish();
     assert!(stdout_b.len() >= 20);
     assert!(stderr_b.is_empty(), "unexpected stderr: {stderr_b}");
@@ -2398,6 +2867,43 @@ fn mcp_stdio_refs_exact_path_literal_pages_origins_partial_cursors_schema_and_le
     );
     assert_eq!(status, 200, "{direct}");
     assert_mcp_http_success_parity(&old_origin["result"], &direct, &snap_c, None);
+
+    // #152 context exact_path item on old missing-origin-postings snapshot:
+    // item-local typed 409 refs_exact_path_unavailable preserves siblings and
+    // never triggers implicit rebuild/write through the MCP adapter.
+    let old_ctx_items = vec![
+        json!({"kind": "file", "path": "src/a.c", "start_line": 0, "end_line": 1}),
+        json!({"kind": "refs", "symbol_id": scip_symbol, "exact_path": "src/a.c", "origin": "ctx-a", "limit": 10}),
+        json!({"kind": "refs", "symbol_id": l1_foo, "limit": 5}),
+        json!({"kind": "file", "path": "src/a.c", "start_line": 0, "end_line": 1}),
+    ];
+    let old_ctx_args = json!({"snapshot_id": snap_c, "items": old_ctx_items});
+    let old_ctx = client_c.call_tool("openxref_context", old_ctx_args.clone());
+    let old_ctx_reqs = proxy_c.take_requests();
+    assert_eq!(old_ctx_reqs.len(), 1);
+    let (om, ot, obody) = parse_captured_post(&old_ctx_reqs[0]);
+    assert_eq!((om.as_str(), ot.as_str()), ("POST", "/api/v1/context"));
+    assert_eq!(obody, old_ctx_args);
+    let (old_ctx_status, old_ctx_direct) = http_post(port_c, "/api/v1/context", &old_ctx_args);
+    assert_eq!(old_ctx_status, 200, "{old_ctx_direct}");
+    assert_eq!(old_ctx["result"]["isError"], false, "{old_ctx}");
+    assert_mcp_text_matches_structured(&old_ctx["result"]);
+    assert_eq!(
+        old_ctx["result"]["structuredContent"]["response"],
+        old_ctx_direct
+    );
+    let old_ctx_out = old_ctx_direct["items"].as_array().unwrap();
+    assert_eq!(old_ctx_out.len(), 4);
+    assert_eq!(old_ctx_out[0]["ok"], true, "{}", old_ctx_out[0]);
+    assert_eq!(old_ctx_out[1]["ok"], false, "{}", old_ctx_out[1]);
+    assert!(old_ctx_out[1].get("data").is_none());
+    assert_eq!(
+        old_ctx_out[1]["error"]["code"],
+        "refs_exact_path_unavailable"
+    );
+    assert_eq!(old_ctx_out[1]["error"]["retryable"], false);
+    assert_eq!(old_ctx_out[2]["ok"], true, "{}", old_ctx_out[2]);
+    assert_eq!(old_ctx_out[3]["ok"], true, "{}", old_ctx_out[3]);
     // No implicit rebuild/write occurred.
     let searcher = Searcher::open(&corpus, &idx_b).unwrap();
     let table_count: i64 = searcher

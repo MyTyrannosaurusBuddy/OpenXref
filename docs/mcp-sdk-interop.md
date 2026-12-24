@@ -53,8 +53,9 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `terminal/complete/evidence_complete/next_cursor` 与 fixed-pin HTTP 对拍）→
   `openxref_relationships`（真实 SCIP
   origin A 截断页 2 边 + all-origin 8 边，逐字段对拍 HTTP）→ `openxref_context`
-  （6 items：file/xref/refs/relationships(A/B)/item-local 错误；整批和 5 个成功
-  item data 逐项对拍固定 pin HTTP）。
+  （7 items：file/xref/legacy refs/exact_path refs（`src/callers.c` limit=20，
+  对拍同 pin 单 GET exact oracle、单 POST、无 hidden GET）/relationships(A/B)/
+  item-local 错误；整批和 6 个成功 item data 逐项对拍固定 pin HTTP）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
 - 负控：

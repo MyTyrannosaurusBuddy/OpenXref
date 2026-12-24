@@ -476,6 +476,8 @@ class RealBinarySmokeTest(unittest.TestCase):
             checks["context"]["per_item_direct_parity"],
             checks["context"]["successful_items"],
         )
+        self.assertEqual(checks["context"]["exact_path_items"], 1)
+        self.assertEqual(checks["context"]["per_item_direct_parity"], 6)
         self.assertIs(checks["partial_refs"]["is_error"], False)
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)

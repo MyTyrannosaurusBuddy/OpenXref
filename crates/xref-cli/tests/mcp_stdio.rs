@@ -2329,6 +2329,26 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
         json!(["incoming", "outgoing"])
     );
     assert_eq!(relationships_branch["properties"]["limit"]["maximum"], 100);
+    let refs_branch = branches
+        .iter()
+        .find(|branch| branch["properties"]["kind"]["const"] == "refs")
+        .unwrap();
+    let context_exact_path = &refs_branch["properties"]["exact_path"];
+    assert_eq!(context_exact_path["type"], "string");
+    assert_eq!(context_exact_path["minLength"], 1);
+    assert_eq!(context_exact_path["maxLength"], 4096);
+    let context_exact_desc = context_exact_path["description"].as_str().unwrap();
+    for needle in [
+        "literal",
+        "first page only",
+        "openxref_refs GET",
+        "item-local",
+    ] {
+        assert!(
+            context_exact_desc.contains(needle),
+            "{needle}: {context_exact_desc}"
+        );
+    }
     let description = context_tool["description"].as_str().unwrap();
     for needle in [
         "1..=16 items",
@@ -2339,6 +2359,9 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
         "limit <= 100",
         "POST /api/v1/context",
         "never switches",
+        "exact_path",
+        "openxref_refs GET",
+        "item-local",
     ] {
         assert!(description.contains(needle), "{needle}: {description}");
     }
@@ -2646,6 +2669,10 @@ fn mcp_stdio_context_batch_item_request_limits_local_schema_and_old_origin_index
         json!({"snapshot_id": snapshot, "items": [{"kind": "file", "path": "demo.c", "extra": true}]}),
         json!({"snapshot_id": snapshot, "items": [{"kind": "xref", "path": "demo.c", "line": 0}]}),
         json!({"snapshot_id": snapshot, "items": [{"kind": "refs", "symbol_id": source_id, "offset": 0}]}),
+        json!({"snapshot_id": snapshot, "items": [{"kind": "refs", "symbol_id": source_id, "limit": -1}]}),
+        json!({"snapshot_id": snapshot, "items": [{"kind": "refs", "symbol_id": source_id, "exact_path": "demo.c", "cursor": "x"}]}),
+        json!({"snapshot_id": snapshot, "items": [{"kind": "refs", "exact_path": "demo.c"}]}),
+        json!({"snapshot_id": snapshot, "items": [{"kind": "refs", "symbol_id": source_id, "exact_path": "demo.c", "origin": 7}]}),
         json!({"snapshot_id": snapshot, "items": [{"kind": "file", "path": "demo.c", "start_line": "0"}]}),
     ] {
         let result = client.call_tool("openxref_context", args);

@@ -2126,7 +2126,7 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
     `refs_items_ok` 照常计数。请求级 16 items/256 KiB body 上限不变。
     兼容样例（省略 `exact_path` 的旧 item 保持原样）：
     `{"kind":"refs","symbol_id":42,"limit":100,"origin":"l1","exact_path":"src/a.c"}`。
-    MCP 适配器本轮不改（`openxref_context` 仍仅转发旧 item 字段，见 §12）。
+    MCP `openxref_context` 已由 #152 薄适配 `exact_path`（见 §12）；HTTP 契约本身不变。
 - `relationships`（#128）：字段仅 `symbol_id`（必填）、`direction`（必填
   `incoming`/`outgoing`）、可选 `origin`、可选 `limit`（默认 20、硬上限 100，
   与单条 `GET /api/v1/relationships` 一致；不 clamp，0/101 为 item
@@ -4401,7 +4401,8 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `snapshot_id` 与 `items`（JSON Schema `minItems=1`/`maxItems=16`，每个 item
     `oneOf` 四种 typed item：`file` 必填 `path`、可选 `start_line`/`end_line`；
     `xref` 必填 `path`/`line`/`character`、可选 `origin`；`refs` 必填
-    `symbol_id`、可选 `limit`/`origin`（仅第一页，不接受 `offset`/`cursor`）；
+    `symbol_id`、可选 `limit`/`origin`/`exact_path`（仅第一页，schema 不接受
+    `offset`/`cursor`；`exact_path` 薄适配见下条）；
     `relationships` 必填 `symbol_id`/`direction`（`incoming`/`outgoing`）、可选
     `origin`/`limit`（1..=100）；各分支 `additionalProperties=false`）。
     tools/list 描述与 schema 明确声明 1..=16 items、既有 256 KiB 请求上限、
@@ -4418,6 +4419,40 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `limit_status`、`response_bytes` 与 `work` 计账字段，不一致返回 typed
     internal，不冒充成功；错误不回落 CURRENT，旧 format-22 origin 错误保持
     item-local typed `relationship_origin_index_missing` 且 sibling 继续。
+  - **#152 `openxref_context` refs `exact_path` 薄适配**：仅当 refs item 的原始
+    JSON 出现 `exact_path` 字段（存在即启用，含显式 null/非法值，不被整批 serde
+    吞掉或静默丢弃）时进入新形状。适配器只做结构校验（`kind=refs`、
+    `symbol_id` 为 i64，`origin` 可选 string/null，允许字段仅
+    `kind/symbol_id/limit/origin/exact_path/offset`，未知字段含 `cursor` 仍
+    本地 400）后，将 `exact_path`/`limit`/`offset` 的**原始 JSON 值原样转发**给
+    单次固定 loopback `POST /api/v1/context`；由已验 #150 HTTP batch 契约返回
+    item-local typed 错误并保留前后合法项：exact_path null/非字符串/空/非法/
+    >4096 UTF-8 字节，limit 负数/超 `usize`/浮点/字符串/bool/数组/对象/null，
+    offset 冲突，旧 posting typed 409 `refs_exact_path_unavailable` 等，均不
+    吞 batch、不 clamp/fallback/trim/归一化/二次 decode。合法 exact refs item
+    是**第一页**（无 offset/cursor/自动分页）；字面 UTF-8 path 原样转发且只编码
+    一次；续页必须由调用方用既有单 `openxref_refs` GET 携带返回的 exact v2
+    cursor 请求（跨 path/origin/pin/symbol/旧版 cursor 仍按 #148/#150 契约
+    typed 拒绝）。缺 `exact_path` 的 legacy refs item 保持原严格本地 typed
+    schema：`offset` 未知字段、`limit=-1`/非整数等仍本地 typed 400 零后端请求，
+    `limit:null` 旧省略语义/旧响应 shape/旧错误隔离不变；其它 item、未知字段、
+    七工具名单、URL/method 与其它 endpoint 均不扩。适配器仍每次调用最多一次
+    固定 loopback POST（无预发/隐藏 GET、无跨端点、无自动 retry/repin/分页/
+    本地过滤）；响应逐字段保真（`item.data` 含 `exact_path`/`terminal`/
+    `complete`/`next_cursor`/`evidence_*`/`partial_reason`/`work`，每 item
+    error、`complete`/`partial_reason`/`limit_status`/`response_bytes`/`work`
+    与 `budget` 原样），`text` JSON 与 `structuredContent` 相等；既有 256 KiB
+    请求/16 items/2 MiB 响应/8 MiB work/5000 ms deadline 上限不变。schema/
+    description 明示 exact_path 第一页+`openxref_refs` GET 续页、structural
+    local 错误与 semantic item-local 错误边界。真实 Git A/B 两 origin SCIP +
+    TCP/stdio recording proxy 测试扩展在
+    `crates/xref-cli/tests/refs_exact_path_serve.rs`（混合 file/xref/legacy/
+    exact refs、字面空格/`+`/`%`/CJK、NFC/NFD 正反、default/explicit origin/L1
+    fallback、跨页 next_cursor 续页、partial/empty/terminal、null/负数/超大/
+    非整数/错误类型 limit 与 exact_path/offset 冲突 item-local、结构错误本地
+    400 零请求、错 pin 批级 409、request 413/work 8 MiB 预算结算、旧 posting
+    item 409 无隐式重建、TCP 捕获单 POST body 与同 pin direct HTTP 响应逐字段
+    对拍），并更新官方 SDK 1.27.0 context 正例包含 exact_path refs item。
   - 除 `openxref_workspace` 的显式 `mode=discover` 外，每次工具调用要求非空
     显式 `snapshot_id`（`openxref_workspace mode=pinned` 同样要求非空），适配器
     将其原样传给对应 GET endpoint 或固定 POST context body；缺 pin/空 pin/

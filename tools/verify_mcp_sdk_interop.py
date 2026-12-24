@@ -1658,12 +1658,24 @@ async def verify_interop(
         ctx_schema = by_name["openxref_context"].inputSchema
         branches = ctx_schema["properties"]["items"]["items"]["oneOf"]
         kinds = [branch["properties"]["kind"]["const"] for branch in branches]
+        ctx_refs_branch = next(
+            branch for branch in branches if branch["properties"]["kind"]["const"] == "refs"
+        )
+        ctx_exact_path = ctx_refs_branch["properties"].get("exact_path", {})
+        ctx_desc = by_name["openxref_context"].description
         check(
             ctx_schema.get("required") == ["snapshot_id", "items"]
             and ctx_schema["properties"]["items"].get("minItems") == 1
             and ctx_schema["properties"]["items"].get("maxItems") == 16
             and kinds == ["file", "xref", "refs", "relationships"]
-            and all(branch.get("additionalProperties") is False for branch in branches),
+            and all(branch.get("additionalProperties") is False for branch in branches)
+            and ctx_exact_path.get("type") == "string"
+            and ctx_exact_path.get("minLength") == 1
+            and ctx_exact_path.get("maxLength") == 4096
+            and "literal" in ctx_exact_path.get("description", "")
+            and "item-local" in ctx_exact_path.get("description", "")
+            and "exact_path" in ctx_desc
+            and "openxref_refs GET" in ctx_desc,
             "schema_failed",
             "openxref_context schema mismatch",
             {"schema": ctx_schema},
@@ -2247,6 +2259,12 @@ async def verify_interop(
             },
             {"kind": "refs", "symbol_id": target_id, "limit": 5},
             {
+                "kind": "refs",
+                "symbol_id": target_id,
+                "exact_path": "src/callers.c",
+                "limit": 20,
+            },
+            {
                 "kind": "relationships",
                 "symbol_id": source_a_id,
                 "direction": "outgoing",
@@ -2304,12 +2322,31 @@ async def verify_interop(
         check(
             len(items) == len(context_items)
             and [item.get("index") for item in items] == list(range(len(context_items)))
-            and items[5].get("ok") is False
-            and items[5]["error"]["code"] == "not_found"
-            and all(items[i].get("ok") is True for i in range(5)),
+            and items[6].get("ok") is False
+            and items[6]["error"]["code"] == "not_found"
+            and all(items[i].get("ok") is True for i in range(6))
+            and items[3]["data"].get("exact_path") == "src/callers.c"
+            and items[3]["data"].get("terminal") is False,
             "parity_failed",
             "context item statuses mismatch",
             {"items": items},
+        )
+        direct_context_exact = direct_get(
+            server_a,
+            "/api/v1/refs",
+            {
+                "symbol_id": target_id,
+                "exact_path": "src/callers.c",
+                "limit": 20,
+                "snapshot_id": pin_a,
+            },
+            args.timeout,
+        )
+        check(
+            direct_context_exact.get("exact_path") == "src/callers.c"
+            and len(direct_context_exact.get("references", [])) == 20,
+            "fixture_error",
+            "context exact path direct oracle mismatch",
         )
         per_item_direct = [
             direct_file,
@@ -2320,6 +2357,7 @@ async def verify_interop(
                 {"symbol_id": target_id, "limit": 5, "snapshot_id": pin_a},
                 args.timeout,
             ),
+            direct_context_exact,
             direct_rel,
             direct_get(
                 server_a,
@@ -2345,7 +2383,8 @@ async def verify_interop(
             items=len(context_items),
             successful_items=work["successful_items"],
             failed_items=work["failed_items"],
-            per_item_direct_parity=5,
+            per_item_direct_parity=6,
+            exact_path_items=1,
             http_requests=1,
         )
 
