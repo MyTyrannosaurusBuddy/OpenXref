@@ -1101,6 +1101,11 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path).with_context(|| format!("canonicalize database {}", path.display()))
 }
 
+const ENCLOSING_PLAN_TEMP_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS enclosing_plan(
+               r INTEGER PRIMARY KEY, s INTEGER NOT NULL);";
+const MERGE_PLAN_TEMP_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS merge_plan(
+               decl INTEGER PRIMARY KEY, def INTEGER NOT NULL);";
+
 fn query_temp_store(conn: &Connection) -> Result<i32> {
     let value: i32 = conn
         .query_row("PRAGMA temp_store", [], |row| row.get(0))
@@ -1124,44 +1129,173 @@ fn temp_schema_objects(conn: &Connection) -> Result<Vec<(String, String)>> {
         .context("collect TEMP schema objects")
 }
 
-fn temp_table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
-    let pragma = match table {
-        "enclosing_plan" => "PRAGMA temp.table_info(enclosing_plan)",
-        "merge_plan" => "PRAGMA temp.table_info(merge_plan)",
-        _ => anyhow::bail!("unexpected internal TEMP table {table}"),
-    };
+type TempTableInfoRow = (i64, String, String, i64, Option<String>, i64);
+
+#[derive(Clone, Copy)]
+struct ExpectedTempColumn {
+    cid: i64,
+    name: &'static str,
+    decl_type: &'static str,
+    notnull: i64,
+    default: Option<&'static str>,
+    pk: i64,
+}
+
+fn normalize_temp_table_sql(sql: &str) -> String {
+    let normalized = sql
+        .trim()
+        .trim_end_matches(';')
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    normalized
+        .strip_prefix("create temp table if not exists ")
+        .map(|rest| format!("create table {rest}"))
+        .unwrap_or(normalized)
+}
+
+fn verify_internal_temp_table_shape(
+    conn: &Connection,
+    table: &str,
+    expected_ddl: &str,
+    expected_columns: &[ExpectedTempColumn],
+) -> Result<()> {
+    let pragma = format!("PRAGMA temp.table_info({table})");
     let mut stmt = conn
-        .prepare(pragma)
-        .context("inspect internal TEMP table")?;
-    let rows = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .context("query internal TEMP table columns")?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .context("collect internal TEMP table columns")
+        .prepare(&pragma)
+        .with_context(|| format!("inspect internal TEMP table {table}"))?;
+    let actual = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .with_context(|| format!("query internal TEMP table {table} info"))?
+        .collect::<rusqlite::Result<Vec<TempTableInfoRow>>>()
+        .with_context(|| format!("collect internal TEMP table {table} info"))?;
+    let matches_columns = actual.len() == expected_columns.len()
+        && actual
+            .iter()
+            .zip(expected_columns)
+            .all(|(actual, expected)| {
+                actual.0 == expected.cid
+                    && actual.1 == expected.name
+                    && actual.2 == expected.decl_type
+                    && actual.3 == expected.notnull
+                    && actual.4.as_deref() == expected.default
+                    && actual.5 == expected.pk
+            });
+    if !matches_columns {
+        anyhow::bail!(
+            "refusing to change PRAGMA temp_store because TEMP table {table} does not match the exact internal scratch schema (columns={actual:?})"
+        );
+    }
+    let stored_sql: String = conn
+        .query_row(
+            "SELECT sql FROM temp.sqlite_master WHERE type='table' AND name=?1",
+            [table],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("read internal TEMP table {table} SQL"))?;
+    if normalize_temp_table_sql(&stored_sql) != normalize_temp_table_sql(expected_ddl) {
+        anyhow::bail!(
+            "refusing to change PRAGMA temp_store because TEMP table {table} definition/constraints do not exactly match internal scratch DDL"
+        );
+    }
+    let mut index_stmt = conn
+        .prepare(&format!("PRAGMA temp.index_list({table})"))
+        .with_context(|| format!("inspect internal TEMP table {table} indexes"))?;
+    let mut indexes = index_stmt
+        .query([])
+        .with_context(|| format!("query internal TEMP table {table} indexes"))?;
+    if indexes
+        .next()
+        .with_context(|| format!("read internal TEMP table {table} index row"))?
+        .is_some()
+    {
+        anyhow::bail!(
+            "refusing to change PRAGMA temp_store because TEMP table {table} has unexpected indexes/constraints"
+        );
+    }
+    Ok(())
+}
+
+fn ensure_internal_temp_table_matches(conn: &Connection, name: &str) -> Result<()> {
+    match name {
+        "enclosing_plan" => verify_internal_temp_table_shape(
+            conn,
+            name,
+            ENCLOSING_PLAN_TEMP_DDL,
+            &[
+                ExpectedTempColumn {
+                    cid: 0,
+                    name: "r",
+                    decl_type: "INTEGER",
+                    notnull: 0,
+                    default: None,
+                    pk: 1,
+                },
+                ExpectedTempColumn {
+                    cid: 1,
+                    name: "s",
+                    decl_type: "INTEGER",
+                    notnull: 1,
+                    default: None,
+                    pk: 0,
+                },
+            ],
+        ),
+        "merge_plan" => verify_internal_temp_table_shape(
+            conn,
+            name,
+            MERGE_PLAN_TEMP_DDL,
+            &[
+                ExpectedTempColumn {
+                    cid: 0,
+                    name: "decl",
+                    decl_type: "INTEGER",
+                    notnull: 0,
+                    default: None,
+                    pk: 1,
+                },
+                ExpectedTempColumn {
+                    cid: 1,
+                    name: "def",
+                    decl_type: "INTEGER",
+                    notnull: 1,
+                    default: None,
+                    pk: 0,
+                },
+            ],
+        ),
+        _ => anyhow::bail!("unexpected internal TEMP table {name}"),
+    }
 }
 
 /// Changing `PRAGMA temp_store` clears SQLite's TEMP schema. Before switching
 /// away from a caller's non-FILE setting, only the known empty internal
-/// scratch tables (`enclosing_plan`, `merge_plan`) may be discarded; any other
+/// scratch tables (`enclosing_plan`, `merge_plan`) may be discarded; their
+/// full SQLite metadata (columns/types/NOT NULL/PK/default), normalized DDL
+/// and absence of extra indexes/constraints must match exactly. Any other
 /// TEMP table/view/index/trigger or non-empty scratch state is caller state
 /// and must fail closed without changing pragma/persistent state.
 fn ensure_posting_temp_store_switch_safe(conn: &Connection) -> Result<()> {
     for (kind, name) in temp_schema_objects(conn)? {
-        let expected_columns: Option<&[&str]> = match (kind.as_str(), name.as_str()) {
-            ("table", "enclosing_plan") => Some(&["r", "s"]),
-            ("table", "merge_plan") => Some(&["decl", "def"]),
-            _ => None,
-        };
-        let Some(expected_columns) = expected_columns else {
-            anyhow::bail!(
-                "refusing to change PRAGMA temp_store because TEMP schema contains non-discardable {kind} {name}; SQLite clears TEMP schema when temp_store changes; drop caller TEMP objects or use temp_store=FILE (1) before posting rebuild"
-            );
-        };
-        let columns = temp_table_columns(conn, &name)?;
-        if columns != expected_columns {
-            anyhow::bail!(
-                "refusing to change PRAGMA temp_store because TEMP table {name} does not match the known empty internal scratch schema (columns={columns:?})"
-            );
+        match (kind.as_str(), name.as_str()) {
+            ("table", "enclosing_plan") | ("table", "merge_plan") => {
+                ensure_internal_temp_table_matches(conn, &name)?;
+            }
+            _ => {
+                anyhow::bail!(
+                    "refusing to change PRAGMA temp_store because TEMP schema contains non-discardable {kind} {name}; SQLite clears TEMP schema when temp_store changes; drop caller TEMP objects or use temp_store=FILE (1) before posting rebuild"
+                );
+            }
         }
         let count: i64 = conn
             .query_row(
@@ -1496,11 +1630,8 @@ impl Store {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS enclosing_plan(
-               r INTEGER PRIMARY KEY, s INTEGER NOT NULL);
-             DELETE FROM enclosing_plan;",
-        )?;
+        tx.execute_batch(ENCLOSING_PLAN_TEMP_DDL)?;
+        tx.execute_batch("DELETE FROM enclosing_plan")?;
         {
             let mut ins =
                 tx.prepare("INSERT OR REPLACE INTO enclosing_plan(r, s) VALUES(?1, ?2)")?;
@@ -1729,11 +1860,8 @@ impl Store {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS merge_plan(
-               decl INTEGER PRIMARY KEY, def INTEGER NOT NULL);
-             DELETE FROM merge_plan;",
-        )?;
+        tx.execute_batch(MERGE_PLAN_TEMP_DDL)?;
+        tx.execute_batch("DELETE FROM merge_plan")?;
         {
             let mut ins =
                 tx.prepare("INSERT OR REPLACE INTO merge_plan(decl, def) VALUES(?1, ?2)")?;
@@ -11428,7 +11556,7 @@ mod tests {
             .unwrap();
         let err = s.rebuild_ref_occurrence_keys().unwrap_err();
         assert!(
-            format!("{err:#}").contains("does not match the known empty internal scratch schema"),
+            format!("{err:#}").contains("does not match the exact internal scratch schema"),
             "{err:#}"
         );
         assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
@@ -11437,6 +11565,59 @@ mod tests {
             .query_row("SELECT wrong FROM temp.merge_plan", [], |r| r.get(0))
             .unwrap();
         assert_eq!(kept, "caller data");
+        assert_eq!(posting_snapshot(&s), committed);
+
+        // Same table name and same column names, but different types/defaults
+        // and empty: still NOT internal scratch; must be refused/preserved.
+        s.conn
+            .execute_batch(
+                "DROP TABLE temp.merge_plan;
+                 CREATE TEMP TABLE enclosing_plan(
+                   r TEXT, s TEXT DEFAULT 'caller-owned schema');",
+            )
+            .unwrap();
+        let before = temp_schema_objects(&s.conn).unwrap();
+        let err = s.rebuild_ref_occurrence_keys().unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("does not match the exact internal scratch schema"),
+            "{message}"
+        );
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        assert_eq!(temp_schema_objects(&s.conn).unwrap(), before);
+        let stored_sql: String = s
+            .conn
+            .query_row(
+                "SELECT sql FROM temp.sqlite_master WHERE type='table' AND name='enclosing_plan'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            stored_sql.contains("caller-owned schema"),
+            "caller TEMP table definition must be preserved: {stored_sql}"
+        );
+        assert_eq!(posting_snapshot(&s), committed);
+
+        // Same columns/types/PK/NOT NULL but an extra CHECK constraint must
+        // also be rejected by the exact DDL/constraint guard.
+        s.conn
+            .execute_batch(
+                "DROP TABLE temp.enclosing_plan;
+                 CREATE TEMP TABLE enclosing_plan(
+                   r INTEGER PRIMARY KEY,
+                   s INTEGER NOT NULL CHECK(length(s) > 0));",
+            )
+            .unwrap();
+        let before = temp_schema_objects(&s.conn).unwrap();
+        let err = s.rebuild_ref_occurrence_keys().unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("definition/constraints do not exactly match"),
+            "{message}"
+        );
+        assert_eq!(query_temp_store(&s.conn).unwrap(), 2);
+        assert_eq!(temp_schema_objects(&s.conn).unwrap(), before);
         assert_eq!(posting_snapshot(&s), committed);
     }
 }
