@@ -10,14 +10,20 @@
 //! Modes:
 //! - default: create a new scratch DB, generate fixture, rebuild postings
 //! - `--prepare-only`: create a new scratch DB + deterministic fixture only
-//!   (checkpointed single file, marked with the synthetic input digest)
+//!   (checkpointed single file, marked with the synthetic spec digest, actual
+//!   logical row counts and content digest)
 //! - `--rebuild-only`: open an explicit copy of a previously prepared probe
-//!   fixture (verified by its synthetic marker + input digest), replay reset +
-//!   both posting statements in one transaction, and report
+//!   fixture (verified by version/spec/row-count/content digest), replay reset
+//!   + both posting statements in one transaction, and report
+//! - `--verify-only`: read-only open + full fixture integrity verification and
+//!   report durable posting/meta state
 //!
+//! Supported fixture shape is intentionally narrow: `--targets` must equal
+//! `--refs` so every synthetic ref has exactly one unique rank-0 target row.
 //! It never opens existing indexes, workspaces or CURRENT files, refuses to
-//! overwrite an existing database path, and refuses `--rebuild-only` unless
-//! the database carries the matching synthetic probe marker.
+//! overwrite an existing file or symlink path, refuses symlink DB paths, and
+//! refuses `--rebuild-only`/`--verify-only` unless the database carries a
+//! matching synthetic probe fixture with verified row counts/content digest.
 
 #![recursion_limit = "256"]
 
@@ -27,7 +33,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension};
 use xref_index::store::{Store, SCHEMA};
 
 const SQL_STMT1: &str = "INSERT OR IGNORE INTO ref_occurrence_keys(
@@ -71,7 +78,11 @@ const SQL_META2: &str = "INSERT INTO meta(key,value) VALUES('ref_origin_occurren
 
 const MAP_BUCKETS: [&str; 6] = ["<64K", "64-128K", "128-256K", "256K-1M", "1M-64M", ">64M"];
 
-const PROBE_FIXTURE_VERSION: &str = "2";
+const PROBE_FIXTURE_VERSION: &str = "3";
+// Parameter/schema/SQL digest formula version is kept at v2 so the spec digest
+// values recorded in #142 evidence remain comparable after adding fixture
+// row-count/content integrity checks in fixture version 3.
+const PROBE_SPEC_DIGEST_PREFIX: &str = "v2";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -244,25 +255,251 @@ fn sqlite_error_fields(error: &rusqlite::Error) -> (i32, Option<i32>, String) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FixtureCounts {
+    files: u64,
+    symbols: u64,
+    refs: u64,
+    ref_targets: u64,
+    document_coverage: u64,
+}
+
+impl FixtureCounts {
+    fn expected(refs: usize, files: usize, symbols: usize, coverage_mode: &str) -> Self {
+        Self {
+            files: files as u64,
+            symbols: symbols as u64,
+            refs: refs as u64,
+            ref_targets: refs as u64,
+            document_coverage: if coverage_mode == "mixed" {
+                files as u64
+            } else {
+                0
+            },
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "files": self.files,
+            "symbols": self.symbols,
+            "refs": self.refs,
+            "ref_targets": self.ref_targets,
+            "document_coverage": self.document_coverage,
+        })
+    }
+
+    fn from_json(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            files: value.get("files")?.as_u64()?,
+            symbols: value.get("symbols")?.as_u64()?,
+            refs: value.get("refs")?.as_u64()?,
+            ref_targets: value.get("ref_targets")?.as_u64()?,
+            document_coverage: value.get("document_coverage")?.as_u64()?,
+        })
+    }
+
+    fn to_meta_string(&self) -> String {
+        self.to_json().to_string()
+    }
+}
+
+struct FixtureAudit {
+    counts: FixtureCounts,
+    content_digest: String,
+}
+
+fn hash_sqlite_value(hasher: &mut blake3::Hasher, value: ValueRef<'_>) {
+    match value {
+        ValueRef::Null => {
+            hasher.update(b"N");
+        }
+        ValueRef::Integer(v) => {
+            hasher.update(b"I");
+            hasher.update(&v.to_le_bytes());
+        }
+        ValueRef::Real(v) => {
+            hasher.update(b"R");
+            hasher.update(&v.to_bits().to_le_bytes());
+        }
+        ValueRef::Text(bytes) => {
+            hasher.update(b"T");
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        ValueRef::Blob(bytes) => {
+            hasher.update(b"B");
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+    }
+}
+
+fn hash_fixture_table(
+    conn: &Connection,
+    label: &str,
+    sql: &str,
+    hasher: &mut blake3::Hasher,
+) -> rusqlite::Result<u64> {
+    hasher.update(b"table:");
+    hasher.update(label.as_bytes());
+    hasher.update(b"\0");
+    let mut stmt = conn.prepare(sql)?;
+    let columns = stmt.column_count();
+    let mut rows = stmt.query([])?;
+    let mut count = 0u64;
+    while let Some(row) = rows.next()? {
+        hasher.update(b"row");
+        for i in 0..columns {
+            hash_sqlite_value(hasher, row.get_ref(i)?);
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn audit_fixture(conn: &Connection) -> rusqlite::Result<FixtureAudit> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"openxref-posting-probe-fixture-v3");
+    let files = hash_fixture_table(
+        conn,
+        "files",
+        "SELECT id,doc_id,path,path_key,repo,lang,size,mtime,hash,is_ascii,
+                content_pack,content_offset,content_length,indexed_at
+         FROM files ORDER BY id",
+        &mut hasher,
+    )?;
+    let symbols = hash_fixture_table(
+        conn,
+        "symbols",
+        "SELECT id,scheme,key,raw_symbol,lang,name,kind,container,signature,params,scope,
+                origin,confidence,is_local,internal_linkage
+         FROM symbols ORDER BY id",
+        &mut hasher,
+    )?;
+    let refs = hash_fixture_table(
+        conn,
+        "refs",
+        "SELECT id,file_id,start_byte,end_byte,line,col,end_line,end_col,name,kind,
+                enclosing_key,enclosing_symbol_id,resolution_status,candidate_count,
+                candidates_truncated,origin
+         FROM refs ORDER BY id",
+        &mut hasher,
+    )?;
+    let ref_targets = hash_fixture_table(
+        conn,
+        "ref_targets",
+        "SELECT ref_id,symbol_id,rank,origin,confidence
+         FROM ref_targets ORDER BY ref_id,symbol_id",
+        &mut hasher,
+    )?;
+    let document_coverage = hash_fixture_table(
+        conn,
+        "document_coverage",
+        "SELECT file_id,origin,state FROM document_coverage ORDER BY file_id,origin",
+        &mut hasher,
+    )?;
+    Ok(FixtureAudit {
+        counts: FixtureCounts {
+            files,
+            symbols,
+            refs,
+            ref_targets,
+            document_coverage,
+        },
+        content_digest: hasher.finalize().to_hex().to_string(),
+    })
+}
+
+fn meta_value(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+/// Validate the synthetic marker version and recompute actual logical row
+/// counts/content digest. Callers pass the expected spec digest / row counts
+/// when they know the requested fixture parameters (prepare/rebuild); verify-
+/// only checks stored-vs-actual consistency and reports the stored values.
+fn verify_synthetic_fixture(
+    conn: &Connection,
+    expected_spec_digest: Option<&str>,
+    expected_counts: Option<&FixtureCounts>,
+) -> Result<(String, String, FixtureCounts)> {
+    let version = meta_value(conn, "probe_fixture_version")?
+        .ok_or_else(|| anyhow::anyhow!("missing synthetic probe fixture version marker"))?;
+    if version != PROBE_FIXTURE_VERSION {
+        anyhow::bail!("unsupported synthetic probe fixture version: {version}");
+    }
+    let spec_digest = meta_value(conn, "probe_fixture_spec_digest")?
+        .ok_or_else(|| anyhow::anyhow!("missing synthetic probe fixture spec digest"))?;
+    let stored_content = meta_value(conn, "probe_fixture_content_digest")?
+        .ok_or_else(|| anyhow::anyhow!("missing synthetic probe fixture content digest"))?;
+    let stored_counts_raw = meta_value(conn, "probe_fixture_row_counts")?
+        .ok_or_else(|| anyhow::anyhow!("missing synthetic probe fixture row counts"))?;
+    let stored_counts_value: serde_json::Value = serde_json::from_str(&stored_counts_raw)
+        .context("invalid synthetic probe fixture row counts marker")?;
+    let stored_counts = FixtureCounts::from_json(&stored_counts_value)
+        .ok_or_else(|| anyhow::anyhow!("incomplete synthetic probe fixture row counts marker"))?;
+    if let Some(expected) = expected_counts {
+        if stored_counts != *expected {
+            anyhow::bail!(
+                "synthetic probe fixture row-count marker does not match requested spec (stored={}, expected={})",
+                stored_counts.to_meta_string(),
+                expected.to_meta_string()
+            );
+        }
+    }
+    if let Some(expected) = expected_spec_digest {
+        if spec_digest != expected {
+            anyhow::bail!(
+                "synthetic probe fixture spec digest mismatch (stored={spec_digest}, expected={expected})"
+            );
+        }
+    }
+    let audit = audit_fixture(conn).context("audit synthetic probe fixture rows")?;
+    if audit.counts != stored_counts {
+        anyhow::bail!(
+            "synthetic probe fixture actual row counts mismatch (stored={}, actual={})",
+            stored_counts.to_meta_string(),
+            audit.counts.to_meta_string()
+        );
+    }
+    if audit.content_digest != stored_content {
+        anyhow::bail!(
+            "synthetic probe fixture actual content digest mismatch (stored={stored_content}, actual={})",
+            audit.content_digest
+        );
+    }
+    if let Some(expected) = expected_counts {
+        if audit.counts != *expected {
+            anyhow::bail!(
+                "synthetic probe fixture actual row counts do not match requested spec (actual={}, expected={})",
+                audit.counts.to_meta_string(),
+                expected.to_meta_string()
+            );
+        }
+    }
+    Ok((spec_digest, audit.content_digest, audit.counts))
+}
+
 struct FixtureSpec<'a> {
     refs: usize,
-    targets: usize,
     files: usize,
     symbols: usize,
     coverage_mode: &'a str,
     seed: u64,
-    input_digest: &'a str,
+    spec_digest: &'a str,
 }
 
-fn generate(store: &Store, spec: &FixtureSpec<'_>) -> rusqlite::Result<()> {
+fn generate(store: &Store, spec: &FixtureSpec<'_>) -> Result<FixtureAudit> {
     let FixtureSpec {
         refs,
-        targets,
         files,
         symbols,
         coverage_mode,
         seed,
-        input_digest,
+        spec_digest,
     } = *spec;
     let conn = store.conn();
     conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -341,14 +578,10 @@ fn generate(store: &Store, spec: &FixtureSpec<'_>) -> rusqlite::Result<()> {
                 origin
             ])?;
             let rid = conn.last_insert_rowid();
-            if i < targets.min(refs) {
-                let symbol_id = (next() % symbols as u64) as i64 + 1;
-                ins_target.execute(rusqlite::params![rid, symbol_id, 0])?;
-            }
-            if targets > refs && i < targets - refs {
-                let symbol_id = (next() % symbols as u64) as i64 + 1;
-                ins_target.execute(rusqlite::params![rid, symbol_id, 1])?;
-            }
+            // `--targets == --refs` is enforced at CLI parse time: exactly one
+            // unique rank-0 target row per synthetic ref.
+            let symbol_id = (next() % symbols as u64) as i64 + 1;
+            ins_target.execute(rusqlite::params![rid, symbol_id, 0])?;
         }
         conn.execute(
             "INSERT INTO meta(key,value) VALUES('probe_fixture_version',?1)
@@ -356,13 +589,32 @@ fn generate(store: &Store, spec: &FixtureSpec<'_>) -> rusqlite::Result<()> {
             [PROBE_FIXTURE_VERSION],
         )?;
         conn.execute(
-            "INSERT INTO meta(key,value) VALUES('probe_fixture_input_digest',?1)
+            "INSERT INTO meta(key,value) VALUES('probe_fixture_spec_digest',?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [input_digest],
+            [spec_digest],
         )?;
     }
+    let audit = audit_fixture(conn)?;
+    let expected = FixtureCounts::expected(refs, files, symbols, coverage_mode);
+    if audit.counts != expected {
+        anyhow::bail!(
+            "generated synthetic fixture row counts mismatch (actual={}, expected={})",
+            audit.counts.to_meta_string(),
+            expected.to_meta_string()
+        );
+    }
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES('probe_fixture_content_digest',?1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [audit.content_digest.as_str()],
+    )?;
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES('probe_fixture_row_counts',?1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [audit.counts.to_meta_string()],
+    )?;
     conn.execute_batch("COMMIT")?;
-    Ok(())
+    Ok(audit)
 }
 
 fn file_size(path: &Path) -> u64 {
@@ -464,6 +716,17 @@ fn main() -> Result<()> {
     } else {
         "full"
     };
+    if let Ok(meta) = fs::symlink_metadata(&db) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing symlink probe DB path {}", db.display());
+        }
+        if !rebuild_only && !verify_only {
+            anyhow::bail!("refusing to overwrite existing probe DB {}", db.display());
+        }
+        if (rebuild_only || verify_only) && !meta.file_type().is_file() {
+            anyhow::bail!("probe DB path must be a regular file {}", db.display());
+        }
+    }
     if verify_only {
         if !db.exists() {
             anyhow::bail!(
@@ -472,12 +735,20 @@ fn main() -> Result<()> {
             );
         }
         let opened = Store::open(&db)?;
-        let fixture_version = opened.get_meta("probe_fixture_version")?;
-        let fixture_digest = opened.get_meta("probe_fixture_input_digest")?;
-        if fixture_version.as_deref() != Some(PROBE_FIXTURE_VERSION) || fixture_digest.is_none() {
-            anyhow::bail!("refusing --verify-only: database is not a synthetic probe fixture");
-        }
         let conn = opened.conn();
+        let (fixture_spec_digest, fixture_content_digest, fixture_row_counts) =
+            verify_synthetic_fixture(conn, None, None)?;
+        let fixture_version =
+            meta_value(conn, "probe_fixture_version")?.unwrap_or_else(|| "unknown".to_string());
+        let sqlite_version = unsafe {
+            std::ffi::CStr::from_ptr(rusqlite::ffi::sqlite3_libversion())
+                .to_string_lossy()
+                .into_owned()
+        };
+        let (compile_options, _) = sqlite_compile_options(conn);
+        let schema_digest = blake3::hash(SCHEMA.as_bytes()).to_hex().to_string();
+        let sql_spec = format!("{SQL_STMT1}|{SQL_STMT2}|{SQL_META1}|{SQL_META2}");
+        let sql_digest = blake3::hash(sql_spec.as_bytes()).to_hex().to_string();
         let rec1: i64 = conn
             .query_row("SELECT COUNT(*) FROM ref_occurrence_keys", [], |r| r.get(0))
             .unwrap_or(-1);
@@ -501,10 +772,12 @@ fn main() -> Result<()> {
             )
             .unwrap_or(-1);
         let out = serde_json::json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "probe": "posting_rebuild_probe",
             "mode": "verify",
             "target_env": if cfg!(target_env = "musl") { "musl" } else if cfg!(target_env = "gnu") { "gnu" } else { "other" },
+            "sqlite_version": sqlite_version,
+            "compile_options": compile_options,
             "status": "ok",
             "post_close_open_ok": true,
             "post_close_posting_rows": {
@@ -516,7 +789,11 @@ fn main() -> Result<()> {
                 "ref_origin_occurrence_keys": meta2,
             },
             "fixture_version": fixture_version,
-            "fixture_input_digest_blake3": fixture_digest,
+            "fixture_row_counts": fixture_row_counts.to_json(),
+            "schema_digest_blake3": schema_digest,
+            "sql_digest_blake3": sql_digest,
+            "spec_digest_blake3": fixture_spec_digest,
+            "fixture_content_digest_blake3": fixture_content_digest,
             "db_bytes": {
                 "main": file_size(&db),
                 "wal": file_size(&PathBuf::from(format!("{}-wal", db.display()))),
@@ -525,9 +802,6 @@ fn main() -> Result<()> {
         });
         println!("{}", serde_json::to_string(&out)?);
         return Ok(());
-    }
-    if !rebuild_only && db.exists() {
-        anyhow::bail!("refusing to overwrite existing probe DB {}", db.display());
     }
     let refs = parse_usize(&args, "--refs", 10_000)?;
     let targets = parse_usize(&args, "--targets", refs)?;
@@ -541,38 +815,38 @@ fn main() -> Result<()> {
     if !matches!(temp_store_mode.as_str(), "memory" | "file" | "default") {
         anyhow::bail!("--temp-store must be memory, file or default");
     }
-    if files == 0 || symbols == 0 || targets < refs {
-        anyhow::bail!("files/symbols must be >0 and targets >= refs");
+    if targets != refs {
+        anyhow::bail!(
+            "--targets ({targets}) must equal --refs ({refs}): supported synthetic fixture has exactly one unique rank-0 target per ref"
+        );
+    }
+    if files == 0 || symbols == 0 {
+        anyhow::bail!("files/symbols must be >0");
     }
     let seed = parse_seed(&args);
 
     let schema_digest = blake3::hash(SCHEMA.as_bytes()).to_hex().to_string();
     let sql_spec = format!("{SQL_STMT1}|{SQL_STMT2}|{SQL_META1}|{SQL_META2}");
     let sql_digest = blake3::hash(sql_spec.as_bytes()).to_hex().to_string();
-    let input_digest = blake3::hash(
+    let spec_digest = blake3::hash(
         format!(
-            "v2|refs={refs}|targets={targets}|files={files}|symbols={symbols}|coverage={coverage_mode}|seed={seed}|schema={schema_digest}|sql={sql_digest}"
+            "{PROBE_SPEC_DIGEST_PREFIX}|refs={refs}|targets={targets}|files={files}|symbols={symbols}|coverage={coverage_mode}|seed={seed}|schema={schema_digest}|sql={sql_digest}"
         )
         .as_bytes(),
     )
     .to_hex()
     .to_string();
+    let expected_counts = FixtureCounts::expected(refs, files, symbols, &coverage_mode);
 
     let mut generate_ms: Option<f64> = None;
-    let store = if rebuild_only {
+    let (store, fixture_content_digest, fixture_row_counts) = if rebuild_only {
         let read_only = Store::open(&db)
             .with_context(|| format!("open existing probe fixture {}", db.display()))?;
-        let version = read_only.get_meta("probe_fixture_version")?;
-        let digest = read_only.get_meta("probe_fixture_input_digest")?;
+        let (_, content_digest, counts) =
+            verify_synthetic_fixture(read_only.conn(), Some(&spec_digest), Some(&expected_counts))
+                .context("refusing --rebuild-only: synthetic probe fixture verification failed")?;
         drop(read_only);
-        if version.as_deref() != Some(PROBE_FIXTURE_VERSION)
-            || digest.as_deref() != Some(input_digest.as_str())
-        {
-            anyhow::bail!(
-                "refusing --rebuild-only: database is not a matching synthetic probe fixture"
-            );
-        }
-        Store::open_rw(&db)?
+        (Store::open_rw(&db)?, content_digest, counts)
     } else {
         if let Some(parent) = db.parent() {
             fs::create_dir_all(parent)?;
@@ -581,22 +855,26 @@ fn main() -> Result<()> {
         let gen_start = Instant::now();
         let spec = FixtureSpec {
             refs,
-            targets,
             files,
             symbols,
             coverage_mode: &coverage_mode,
             seed,
-            input_digest: &input_digest,
+            spec_digest: &spec_digest,
         };
         let gen_result = generate(&store, &spec);
         generate_ms = Some(gen_start.elapsed().as_secs_f64() * 1000.0);
-        if let Err(error) = gen_result {
-            let (code, ext, message) = sqlite_error_fields(&error);
-            anyhow::bail!(
-                "synthetic fixture generation failed: sqlite_code={code} extended={ext:?} message={message}"
-            );
-        }
-        store
+        let audit = match gen_result {
+            Ok(audit) => audit,
+            Err(error) => {
+                let sqlite_code = error
+                    .downcast_ref::<rusqlite::Error>()
+                    .map(|sqlite_error| sqlite_error_fields(sqlite_error).0);
+                anyhow::bail!(
+                    "synthetic fixture generation failed: sqlite_code={sqlite_code:?} message={error}"
+                );
+            }
+        };
+        (store, audit.content_digest, audit.counts)
     };
 
     if temp_store_mode != "memory" {
@@ -806,7 +1084,7 @@ fn main() -> Result<()> {
         .or_else(|| read_trimmed("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
 
     let out = serde_json::json!({
-        "schema_version": 2,
+        "schema_version": 3,
         "probe": "posting_rebuild_probe",
         "mode": mode,
         "target_env": if cfg!(target_env = "musl") { "musl" } else if cfg!(target_env = "gnu") { "gnu" } else { "other" },
@@ -825,7 +1103,10 @@ fn main() -> Result<()> {
         },
         "schema_digest_blake3": schema_digest,
         "sql_digest_blake3": sql_digest,
-        "input_digest_blake3": input_digest,
+        "spec_digest_blake3": spec_digest,
+        "fixture_version": PROBE_FIXTURE_VERSION,
+        "fixture_row_counts": fixture_row_counts.to_json(),
+        "fixture_content_digest_blake3": fixture_content_digest,
         "generate_ms": generate_ms,
         "rebuild_ms": rebuild_ms,
         "phase_ms": phases_json,

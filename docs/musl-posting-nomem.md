@@ -28,36 +28,65 @@
 ## 2. 公共合成探针与驱动脚本
 
 - 探针：`crates/xref-index/examples/posting_rebuild_probe.rs`（crate example）
-  - 仅创建全新 scratch SQLite DB（已存在路径直接拒绝覆盖），复用生产 `SCHEMA` 并插入
-    确定性合成 `files/symbols/refs/ref_targets/document_coverage`；不打开任何既有
-    index、工作区、`CURRENT` 或真实数据。
+  - 仅创建全新 scratch SQLite DB（已有普通文件/DB/符号链接路径均拒绝覆盖，悬空
+    符号链接也通过 `symlink_metadata` 拒绝），复用生产 `SCHEMA` 并插入确定性合成
+    `files/symbols/refs/ref_targets/document_coverage`；不打开任何既有 index、工作区、
+    `CURRENT` 或真实数据。
   - 固定 seed/LCG、固定行数、默认 `coverage=mixed`（`ctx-a`/`ctx-b` 覆盖交替、refs
     按 `l1`/`ctx-a`/`ctx-b` 轮转，迫使 `stmt2` 走多 origin + L1 fallback 的
-    `GROUP BY`/排序路径）；低/高规模可复现。
+    `GROUP BY`/排序路径）；低/高规模可复现。**支持的 fixture 约定收窄为
+    `--targets == --refs`**：每个 ref 恰好一个唯一 rank-0 target 行；不匹配直接非零
+    拒绝（修复原 `targets>refs` 只插部分行却上报参数行数的缺口）。
   - 输出可审计 digest：`schema_digest_blake3`、`sql_digest_blake3`、
-    `input_digest_blake3`（覆盖行数/seed/schema/SQL；跨 gnu/musl/temp_store 变体必须
-    相同）；同时记录每阶段（begin/delete/stmt1/delete/stmt2/meta/commit）ms、总 wall、
-    SQLite `sqlite3_status64` memory highwater/current、`/proc/self/status`
-    `VmPeak/VmSize/VmHWM/VmRSS`、VMA/maps peak（带尺寸桶）及 `maps_before/after`、
-    进程实际错误阶段/primary+extended code/message、事务 committed/auto-rolled-back/
-    rolled-back 状态、rollback/autocommit 判定、posting 行数与 meta marker、事务失败
-    后同进程/独立进程持久态、`/proc/sys/vm/max_map_count`、overcommit、cgroup memory
-    上限与 `RLIMIT_AS/DATA/RSS`。
-  - 支持 `--prepare-only` 生成单文件 checkpoint 后的确定性合成 fixture 并写入
-    `probe_fixture_version` / `probe_fixture_input_digest` 标记；`--rebuild-only` 仅在
-    marker + digest 严格匹配时打开副本并重放生产 reset + 两条 posting SQL 事务（独立
-    副本，不改 seed fixture）；`--verify-only` 在全新进程打开 DB 报告持久 posting/meta
-    状态。`--temp-store memory|file|default` 用于单因素对照，默认 `memory` 保持生产
-    行为。
+    `spec_digest_blake3`（参数/schema/SQL 摘要；保留 v2 公式值以兼容既有记录，明确
+    命名为 spec 而非实际数据摘要）、`fixture_row_counts`（prepare 时由实际表行计数的
+    确定性逻辑计数）与 `fixture_content_digest_blake3`（对 files/symbols/refs/
+    ref_targets/document_coverage 全列按主键排序的规范化类型/长度/内容 BLAKE3；
+    跨 gnu/musl/temp_store 变体必须相同）。同时记录每阶段（begin/delete/stmt1/
+    delete/stmt2/meta/commit）ms、总 wall、SQLite `sqlite3_status64` memory
+    highwater/current、`/proc/self/status` `VmPeak/VmSize/VmHWM/VmRSS`、VMA/maps
+    peak（带尺寸桶）及 `maps_before/after`、进程实际错误阶段/primary+extended
+    code/message、事务 committed/auto-rolled-back/rolled-back 状态、rollback/
+    autocommit 判定、posting 行数与 meta marker、事务失败后同进程/独立进程持久态、
+    `/proc/sys/vm/max_map_count`、overcommit、cgroup memory 上限与
+    `RLIMIT_AS/DATA/RSS`。
+  - 支持 `--prepare-only` 生成单文件 checkpoint 后的确定性合成 fixture：生成事务内
+    写入 `probe_fixture_version=3` / `probe_fixture_spec_digest` 后立即计算实际
+    row counts + content digest 并核对期望 spec 行数，再写入
+    `probe_fixture_content_digest` / `probe_fixture_row_counts`；`--rebuild-only` 先在
+    read-only 连接核验版本/spec digest/实际行计数/实际内容 digest（删除一行、改一行
+    值、改参数 targets 均非零拒绝）后才打开副本重放生产 reset + 两条 posting SQL
+    事务（独立副本，不改 seed fixture）；`--verify-only` 在全新进程 read-only 打开
+    DB 做同样完整性核验并报告持久 posting/meta 状态，且拒绝非合成 fixture/符号链接。
+    `--temp-store memory|file|default` 用于单因素对照，默认 `memory` 保持生产行为。
+  - 证据版本说明：§4 的 16M/10M/3M/1.5M/500k 结果由 v2 fixture 生成并保留（按复审
+    要求不重跑大规模）；v3 仅增加 targets==refs 约束、实际行计数/内容 digest 校验、
+    spec 字段命名与符号链接保护，`targets==refs` 时同一 seed/参数的 fixture 行内容与
+    spec digest 公式不变。
 - 驱动脚本：`tools/repro-musl-posting-nomem.sh`
   - Linux 上先做 preflight：磁盘可用空间、`MemAvailable`/`MemTotal`、估算 wall 时间、
-    `vm.max_map_count`/overcommit、rust/cargo/python3、musl target/linker；不满足即中止。
-  - 在独立 scratch（`--scratch-dir` 或 `mktemp -d`）构建 gnu/musl release probe 与
-    fixture；脚本不删除文件/scratch、不修改 sysctl、不触碰任何真实索引。
-  - 固定矩阵：1000 refs gnu/musl 低规模成功正控 → prepare 一份 fixture → 独立副本
-    rebuild-only：gnu `MEMORY`、musl `MEMORY`、musl `FILE` → 每个变体全新进程
-    `--verify-only` → 断言并输出汇总表。支持 `--require-max-map-count N` 仅做 preflight
-    校验（不自动改内核参数）。
+    `vm.max_map_count`/overcommit、rust/cargo/python3/sha256sum/musl target/linker；
+    `--targets != --refs` 在 preflight 即非零拒绝。
+  - 每次运行在 `--scratch-dir`（或新 mktemp base）下用 `mktemp -d` 建唯一 `run.XXXXXX`
+    子目录；只复用 base 下已构建的 gnu/musl probe 二进制，所有 DB/JSON/日志都写入
+    新 run 子目录，复制目标先检查不存在且非符号链接再独占复制；prepare 非零/非
+    `prepared` 立即退出、不继续 copy；脚本不删除任何文件/scratch、不修改 sysctl、
+    不触碰任何真实索引。
+  - 每次运行先执行小规模安全负控（10 refs tiny fixture）：已有普通文件 sentinel、
+    已有 probe DB、symlink sentinel（写/verify 两次）、`targets!=refs`、删除一行
+    ref+target 篡改、同计数改行值篡改——全部必须非零拒绝且 sentinel/DB main 文件
+    sha256 readback 不变；随后固定矩阵：1000 refs gnu/musl 低规模成功正控 →
+    prepare 一份 fixture → 独立副本 rebuild-only：gnu `MEMORY`、musl `MEMORY`、
+    musl `FILE` → 每个变体全新进程 `--verify-only`；所有 probe/verify 的退出码
+    必须为 0。
+  - 严格矩阵断言：每个变体实际 `target_env`（gnu/musl 匹配对应二进制位）、
+    `mode`、schema_version/fixture_version、`sqlite_version == 3.54.1`、完整
+    `compile_options` 与 prepared 完全一致且包含 `SYSTEM_MALLOC`/`TEMP_STORE=1`/
+    `MALLOC_SOFT_LIMIT=1024`/`DEFAULT_CACHE_SIZE=-2000`/`DEFAULT_PAGE_SIZE=4096`/
+    `THREADSAFE=1`、实际 `PRAGMA temp_store`（MEMORY 变体=2、FILE 变体=1）、
+    schema/SQL/spec/content digest 与 `fixture_row_counts` 全一致；任何错目标/错
+    pragma/错编译选项/错 digest/verify 非零均使脚本非零退出，不会打印有效复现结论。
+    支持 `--require-max-map-count N` 仅做 preflight 校验（不自动改内核参数）。
 
 ## 3. 合成实验环境与预检
 
@@ -76,7 +105,7 @@
 
 ### 4.1 低规模正控（1000 refs，coverage=none，seed=142）
 
-输入 digest：`57e9901b4b318855e6b3d63519f45bc5532924293379a696a5c9c3f5a2c9a636`
+spec digest：`57e9901b4b318855e6b3d63519f45bc5532924293379a696a5c9c3f5a2c9a636`
 （gnu/musl 相同）。SQLite 3.54.1，`temp_store=2`，`max_map_count=65530`。
 
 | env | status | postings (default/origin) | rebuild wall | sqlite highwater | VmHWM | maps peak |
@@ -86,7 +115,7 @@
 
 ### 4.2 受控 VMA 限额单因素对照（500k refs，mixed，**max_map_count=150**）
 
-输入 digest：
+spec digest：
 `5c0ea5fa72cd898052e63e92e40dfd4248de4d04665c1c88f81859dfa1f19178`（同一份 prepared
 fixture、同一 SQLite 3.54.1/编译选项/seed/SQL；只改 target libc 或 temp_store）。
 
@@ -115,7 +144,7 @@ fixture、同一 SQLite 3.54.1/编译选项/seed/SQL；只改 target libc 或 te
 以下所有行均为独立 fresh 副本 `--rebuild-only`，`temp_store=MEMORY`，SQLite 3.54.1，
 同一生产 SQL；digest 对每个规模固定（跨 env/变体相同）。
 
-| refs | env / temp_store | status | postings (default/origin) | rebuild wall | stmt1 / stmt2 | sqlite highwater | VmHWM | maps peak | input digest (短) |
+| refs | env / temp_store | status | postings (default/origin) | rebuild wall | stmt1 / stmt2 | sqlite highwater | VmHWM | maps peak | spec digest (短) |
 |---:|---|---|---|---:|---:|---:|---:|---:|---|
 | 500,000 | gnu / MEMORY | ok | 333,333 / 666,667 | 3.38 s | 1.28 / 1.92 s | 75,485,264 B | 94,196 KB | 38 | `5c0ea5fa72cd8980` |
 | 500,000 | musl / MEMORY | ok | 333,333 / 666,667 | 4.27 s | 1.55 / 2.55 s | 75,485,272 B | 96,164 KB | 246 | `5c0ea5fa72cd8980` |
@@ -136,7 +165,7 @@ fixture、同一 SQLite 3.54.1/编译选项/seed/SQL；只改 target libc 或 te
   VmHWM 2,931,476 KB（~2.80 GiB），仍远低于 7.2 GiB 可用内存，cgroup/RLIMIT/
   overcommit 无限制；事务 `rolled_back_on_error`，同进程 + 独立路径（`post_close_open_ok=true`）
   验证 postings 0/0、两个 posting meta marker 0/0（fixture marker 保留）。14 行
-  input digest 为 `8af09dab7779b3f8e19161cb367f31fac4cc4293ffd04b9a8e9409fcef1d7215`
+  spec digest 为 `8af09dab7779b3f8e19161cb367f31fac4cc4293ffd04b9a8e9409fcef1d7215`
   （prepare 阶段 426.03 s；`stmt2` 在累计 highwater ~2.29 GiB 处失败）。
 - 该 16M 自然失败与受控 `max_map_count=150` 的 500k 失败签名一致（`stmt2` /
   SQLITE primary+extended code 7 / `out of memory` / VMA 数逼近 `max_map_count` /
@@ -144,11 +173,11 @@ fixture、同一 SQLite 3.54.1/编译选项/seed/SQL；只改 target libc 或 te
   进程 VMA 计数/失败调用栈，因此本票仍只把它作为高置信可复现边界，不把合成实验
   直接宣称成真实语料唯一根因。
 - `temp_store=FILE` 在 1.5M 时把 musl highwater 从 222 MB 降到 22 MB（10x）、maps
-  peak 从 4,387 降到 29，并保持相同 postings 与输入/SQL digest。
+  peak 从 4,387 降到 29，并保持相同 postings 与 spec/SQL digest。
 
 ### 4.4 16M 同规模单因素对照（默认 `max_map_count=65530`）
 
-同一份 16M prepared fixture（input digest
+同一份 16M prepared fixture（spec digest
 `8af09dab7779b3f8e19161cb367f31fac4cc4293ffd04b9a8e9409fcef1d7215`）的独立副本；
 `gnu + MEMORY` 与 `musl + FILE` 在 16 vCPU 上并发运行（共享主机 CPU/盘 IO，因此下
 两行 wall 仅作量级记录，不作严格性能比；资源/行数/失败签名是确定的）。
@@ -167,6 +196,40 @@ fixture、同一 SQLite 3.54.1/编译选项/seed/SQL；只改 target libc 或 te
 - 这组同规模单因素对照 + 受控 limit=150 小规模复现共同把边界收窄到 musl 分配器
   VMA 占用与 `temp_store=MEMORY` 组合；#140 真实语料的 VMA 计数/调用栈仍未测得，
   因此不把它上升为“唯一已证根因”。
+
+### 4.5 公共工具加固与可复现负控（probe fixture v3 / script）
+
+按复审要求保留 §4 的大规模证据，不重跑 16M；对公共工具做小规模端到端加固验证：
+
+- **fixture 完整性**：`--targets != --refs` 在脚本 preflight 直接 exit 2，probe 自身也
+  非零拒绝（如 `--refs 10 --targets 31` 不创建 DB）。prepare 在生成事务内核对实际
+  逻辑 row counts（files/symbols/refs/ref_targets/document_coverage）并写入实际
+  content digest；rebuild/verify 先在 read-only 连接重算实际 counts/content digest
+  与 marker 对比。
+- **篡改/覆盖/符号链接 sentinel 负控**（脚本每次自动跑 tiny 10-ref fixture）：
+  - 已有普通文件 sentinel、已有 probe DB、symlink sentinel（写入与 `--verify-only`
+    两次）、`targets!=refs`、删除一行 ref+target（marker 不改）、同计数修改一行
+    `refs.line` 值——全部非零拒绝；sentinel/DB main 文件执行前后 `sha256sum` 相同；
+  - 脚本输出 `safety_negative_controls=ok ... (sentinel hashes unchanged)`。
+- **重复运行 readback/hash**：同一 `--scratch-dir` 连续执行两次 `--refs 1000`，脚本
+  分别创建不同 `run.XXXXXX` 目录；第一次 run 目录下 63 个文件（DB/JSON/log）的
+  sha256 清单在第二次运行后完全一致（无覆盖/删除）。
+- **严格矩阵断言与错 target 负控**：
+  - 正常 `--refs 1000`（默认 `max_map_count=1048576`）脚本 exit 0：低规模 gnu/musl
+    正控 committed（1000/1000，spec digest `57e9901b…`）、prepared（spec
+    `27e217c2…`、content `063e14d4…`、counts 与参数一致）、三个变体 postings
+    666/1334、三个 verify-only rc=0 且 postings/markers 与承诺一致；
+  - 受控 `max_map_count=150` + `--refs 500000` 脚本 exit 0 并打印 reproduced：
+    gnu MEMORY ok（postings 333333/666667，maps 37，highwater 72.0 MiB，RSS 92.1 MiB）、
+    musl MEMORY `stmt2` code 7（`rolled_back_on_error`，postings/meta 0/0，maps
+    150/150，highwater 72.0 MiB，RSS 99.0 MiB）、musl FILE ok（postings 相同，maps
+    23，highwater 9.8 MiB，RSS 13.4 MiB）；verify-only：成功态 postings/markers 一致、
+    失败态 0/0，全部 rc=0；schema/SQL/spec/content digest 跨变体一致，spec digest
+    保持 `5c0ea5fa…`；
+  - 把 GNU 编译的 probe 放到 MUSL 路径/路径互换后运行脚本：非零失败（exit 1，
+    `AssertionError ('control-musl', 'wrong target_env', 'gnu')`），不会输出有效
+    RESULT；实际 `temp_store`、完整 `compile_options`、SQLite 版本、digest、
+    verify-only rc 均由脚本断言，任一不符同样非零退出。
 
 ## 5. 后续最小修复策略与验收建议
 
@@ -209,6 +272,9 @@ fixture、同一 SQLite 3.54.1/编译选项/seed/SQL；只改 target libc 或 te
   自然复现 musl `stmt2` NOMEM，生成 fixture 426 s、rebuild 256.6 s）；未继续扩大
   到真实 #140 的 19.1M refs 或更高；未修改 schema、生产代码、部署/发布配置，也未
   实现上述修复策略。
+- 大规模 §4 证据由 probe fixture v2 采集并保留；v3 增加实际行计数/content digest
+  完整性校验、`targets==refs` 约束、符号链接保护与 spec digest 命名（保持 v2 公式
+  值），未重跑大规模，仅在 10/100/1000/500k 规模做正负控。
 
 ## 7. 复现命令
 
@@ -227,5 +293,6 @@ target/x86_64-unknown-linux-musl/release/examples/posting_rebuild_probe \
   --symbols 64 --coverage mixed --seed 142
 ```
 
-脚本默认不删除任何 DB/JSON/scratch；结束时打印 `scratch=...` 路径供人工检查或明确
-清理。
+脚本默认不删除任何 DB/JSON/scratch；每次运行在 `scratch_base` 下新建唯一
+`run.XXXXXX`，先自动执行安全/篡改负控并输出 `safety_negative_controls=ok`，结束时
+打印 `scratch_base=...` / `run_dir=...` 路径供人工检查或明确清理。
