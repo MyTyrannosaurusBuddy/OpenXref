@@ -42,9 +42,9 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `src/partial.c` 的同一 range 注入 512 个不同 SCIP noise occurrence 触发既有
   refs evidence budget partial（不修改 fixture 以外的任何行为）。
 - 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
-  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 七工具精确
-  列表/annotations/inputSchema（含 workspace mode、context 四分支、limit 边界），
-  并计算 schema digest。
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 八工具精确
+  列表/annotations/inputSchema（含 workspace mode、context 四分支、limit 边界、
+  `openxref_symbols_qualified` required/container/name 边界），并计算 schema digest。
 - 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
   `openxref_search` → `openxref_file` → `openxref_xref`（点查目标 symbol_id）→
   `openxref_refs`（`limit=20`，3 页 20/20/6，共 46 行，按独立源码 oracle 校验
@@ -55,7 +55,11 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   origin A 截断页 2 边 + all-origin 8 边，逐字段对拍 HTTP）→ `openxref_context`
   （7 items：file/xref/legacy refs/exact_path refs（`src/callers.c` limit=20，
   对拍同 pin 单 GET exact oracle、单 POST、无 hidden GET）/relationships(A/B)/
-  item-local 错误；整批和 6 个成功 item data 逐项对拍固定 pin HTTP）。
+  item-local 错误；整批和 6 个成功 item data 逐项对拍固定 pin HTTP）→
+  `openxref_symbols_qualified`（固定 pin + `QualifiedContainer`/`qualified_method`
+  limit=1：单次 GET `/api/v1/symbols/name-qualified`，response/outcome/work 与同 pin
+  direct HTTP 逐字段对拍，outcome=complete、entries=1、scan_budget=4096，
+  text JSON == structuredContent）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
 - 负控：

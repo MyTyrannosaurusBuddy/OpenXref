@@ -449,7 +449,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 7)
+        self.assertEqual(report["tools"]["count"], 8)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         checks = {c["name"]: c for c in report["checks"]}
         for required in (
@@ -462,6 +462,7 @@ class RealBinarySmokeTest(unittest.TestCase):
             "partial_refs",
             "relationships",
             "context",
+            "symbols_qualified",
             "prompt_injection_inert_data",
             "missing_pin_local_typed_400",
             "wrong_pin_409_no_auto_repin",
@@ -478,6 +479,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         )
         self.assertEqual(checks["context"]["exact_path_items"], 1)
         self.assertEqual(checks["context"]["per_item_direct_parity"], 6)
+        self.assertEqual(checks["symbols_qualified"]["outcome"], "complete")
+        self.assertEqual(checks["symbols_qualified"]["http_requests"], 1)
         self.assertIs(checks["partial_refs"]["is_error"], False)
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)
@@ -485,7 +488,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 15)
+        self.assertEqual(report["proxy_requests"]["a_count"], 16)
         self.assertEqual(report["proxy_requests"]["b_count"], 7)
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:

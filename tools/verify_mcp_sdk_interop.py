@@ -53,6 +53,7 @@ REQUIRED_TOOLS = (
     "openxref_relationships",
     "openxref_search",
     "openxref_context",
+    "openxref_symbols_qualified",
 )
 TARGET_SYMBOL = "target_fn"
 TARGET_PATH = "src/target.c"
@@ -383,6 +384,9 @@ def build_fixture_files(which: str, marker_posix: str) -> dict[str, bytes]:
             f"int call_{index:02d}(void) {{ return target_fn({base} + {index}); }}"
         )
     files["src/callers.c"] = ("\n".join(caller_lines) + "\n").encode("utf-8")
+    files["src/qualified.py"] = (
+        f"class QualifiedContainer:\n    def qualified_method(self):\n        return {base}\n"
+    ).encode("utf-8")
     files["src/partial.c"] = (
         f"int p0(void) {{ return target_fn({base + 700}); }}\n"
     ).encode("utf-8")
@@ -780,6 +784,7 @@ class RealServer:
                         str(self.port),
                         "--bind",
                         "127.0.0.1",
+                        "--symbol-name-qualified",
                     ],
                     stdin=subprocess.DEVNULL,
                     stdout=self._stdout,
@@ -1544,7 +1549,7 @@ async def verify_interop(
                 "version": init_a.serverInfo.version,
             },
             "capabilities_tools": result_to_json_safe(init_a.capabilities.tools),
-            "instructions_mentions_all_seven_tools": True,
+            "instructions_mentions_all_tools": True,
         }
 
         # 2. tools/list via official SDK; verify exact seven tools/schema/annotations.
@@ -1679,6 +1684,25 @@ async def verify_interop(
             "schema_failed",
             "openxref_context schema mismatch",
             {"schema": ctx_schema},
+        )
+        qualified_schema = by_name["openxref_symbols_qualified"].inputSchema
+        qualified_desc = by_name["openxref_symbols_qualified"].description
+        qualified_props = qualified_schema.get("properties", {})
+        check(
+            qualified_schema.get("required") == ["snapshot_id", "container", "name"]
+            and qualified_schema.get("additionalProperties") is False
+            and qualified_props.get("limit", {}).get("minimum") == 1
+            and qualified_props.get("limit", {}).get("maximum") == 100
+            and qualified_props.get("limit", {}).get("default") == 20
+            and qualified_props.get("container", {}).get("maxLength") == 4096
+            and qualified_props.get("name", {}).get("maxLength") == 4096
+            and "GET /api/v1/symbols/name-qualified" in qualified_desc
+            and "budget_exhausted" in qualified_desc
+            and "missing_qualification_metadata" in qualified_desc
+            and "not no-match" in qualified_desc,
+            "schema_failed",
+            "openxref_symbols_qualified schema mismatch",
+            {"schema": qualified_schema},
         )
         tools_dump = [result_to_json_safe(t) for t in tools_a]
         report["tools"] = {
@@ -2388,6 +2412,84 @@ async def verify_interop(
             http_requests=1,
         )
 
+        # 9b. Qualified symbol exact Top-K via fixed-snapshot HTTP endpoint.
+        qualified_args = {
+            "snapshot_id": pin_a,
+            "container": "QualifiedContainer",
+            "name": "qualified_method",
+            "limit": 1,
+        }
+        qualified_call = await client_a.call_raw("openxref_symbols_qualified", qualified_args)
+        qualified_request = expect_one_request(
+            qualified_call, "GET", "/api/v1/symbols/name-qualified?"
+        )
+        qualified_qs = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(qualified_request["target"]).query
+        )
+        check(
+            qualified_qs
+            == {
+                "snapshot_id": [pin_a],
+                "container": ["QualifiedContainer"],
+                "name": ["qualified_method"],
+                "limit": ["1"],
+            },
+            "request_mismatch",
+            "qualified symbols request query mismatch",
+            {"query": qualified_qs},
+        )
+        direct_qualified = direct_get(
+            server_a,
+            "/api/v1/symbols/name-qualified",
+            qualified_args,
+            args.timeout,
+        )
+        qualified_structured = parity_with_direct(
+            qualified_call, pin_a, "/api/v1/symbols/name-qualified", direct_qualified
+        )
+        check(
+            qualified_structured.get("requested")
+            == {"container": "QualifiedContainer", "name": "qualified_method", "limit": 1}
+            and qualified_structured["limits"]
+            == {
+                "limit": direct_qualified["limit"],
+                "returned_entries": len(direct_qualified["entries"]),
+                "outcome": direct_qualified["outcome"],
+                "algorithm": direct_qualified["work"]["algorithm"],
+                "scan_budget": direct_qualified["work"]["scan_budget"],
+                "scanned_rows": direct_qualified["work"]["scanned_rows"],
+                "matches_seen": direct_qualified["work"]["matches_seen"],
+                "unqualified_container_rows": direct_qualified["work"][
+                    "unqualified_container_rows"
+                ],
+                "entries_returned": direct_qualified["work"]["entries_returned"],
+                "cursor_probes": direct_qualified["work"]["cursor_probes"],
+                "sqlite_vm_steps": direct_qualified["work"]["sqlite_vm_steps"],
+            },
+            "parity_failed",
+            "qualified symbols requested/limits mismatch",
+            {"structured": qualified_structured},
+        )
+        check(
+            direct_qualified["outcome"] == "complete"
+            and len(direct_qualified["entries"]) == 1
+            and direct_qualified["entries"][0]["container"] == "QualifiedContainer"
+            and direct_qualified["entries"][0]["name"] == "qualified_method"
+            and direct_qualified["work"]["scan_budget"] == 4096,
+            "fixture_error",
+            "qualified symbols direct result mismatch",
+            {"response": direct_qualified},
+        )
+        record(
+            "symbols_qualified",
+            container="QualifiedContainer",
+            symbol_name="qualified_method",
+            outcome="complete",
+            items=1,
+            limit=1,
+            http_requests=1,
+        )
+
         # 10. Prompt-injection data is inert: search + file return exact data,
         # one request each, and no embedded command/side effect executes.
         before_prompt = len(proxy_a.snapshot())
@@ -2666,6 +2768,7 @@ async def verify_interop(
             + 1  # partial refs
             + 2  # relationships (origin A page + all origins)
             + 1  # context POST
+            + 1  # qualified symbols GET
             + 2  # prompt search + file
             + 1  # typed error 404
         )

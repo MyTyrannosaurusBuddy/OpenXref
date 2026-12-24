@@ -12,10 +12,12 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1055,4 +1057,1046 @@ fn cli_serve_symbol_name_qualified_budget_exhausted_real_tcp() {
     assert!(a_after_b["entries"].as_array().unwrap().is_empty());
     drop(server_a);
     drop(server_b);
+}
+
+// ---------------------------------------------------------------------------
+// #153 MCP stdio openxref_symbols_qualified acceptance helpers
+
+struct McpClient {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    rx: mpsc::Receiver<String>,
+    reader: Option<thread::JoinHandle<()>>,
+    stderr: Option<thread::JoinHandle<String>>,
+    seen: Vec<String>,
+    next_id: u64,
+    expected_responses: usize,
+}
+
+impl McpClient {
+    fn start(binary: &str, backend: &str) -> Self {
+        let mut child = Command::new(binary)
+            .args(["mcp", "--backend", backend])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn xref mcp");
+        let stdin = child.stdin.take().expect("mcp stdin");
+        let stdout = child.stdout.take().expect("mcp stdout");
+        let stderr = child.stderr.take().expect("mcp stderr");
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr = thread::spawn(move || {
+            let mut text = String::new();
+            let mut reader = BufReader::new(stderr);
+            let _ = reader.read_to_string(&mut text);
+            text
+        });
+        Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            rx,
+            reader: Some(reader),
+            stderr: Some(stderr),
+            seen: Vec::new(),
+            next_id: 0,
+            expected_responses: 0,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+        });
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        self.expected_responses += 1;
+        let stdin = self.stdin.as_mut().expect("mcp stdin open");
+        let encoded = serde_json::to_string(&message).unwrap();
+        writeln!(stdin, "{encoded}").unwrap();
+        stdin.flush().unwrap();
+        let line = self
+            .rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("timed out waiting for MCP stdout response");
+        self.seen.push(line.clone());
+        let value: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|error| panic!("MCP stdout line is not JSON: {error}: {line:?}"));
+        assert_eq!(value["jsonrpc"], "2.0", "non JSON-RPC stdout line: {line}");
+        assert_eq!(value["id"], id, "response id mismatch: {line}");
+        value
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        let mut message = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+        });
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        let stdin = self.stdin.as_mut().expect("mcp stdin open");
+        writeln!(stdin, "{}", serde_json::to_string(&message).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn init(&mut self) -> Value {
+        let init = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-qualified-symbols-test", "version": "1.0"}
+            }),
+        );
+        self.notify("notifications/initialized", json!({}));
+        init
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+
+    fn finish(mut self) -> (Vec<String>, String) {
+        self.stdin.take();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if !exited {
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            panic!("xref mcp did not exit after stdin close");
+        }
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        while let Ok(line) = self.rx.try_recv() {
+            self.seen.push(line);
+        }
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        for line in &self.seen {
+            let value: Value = serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("stdout contains non-JSON line {line:?}: {error}"));
+            assert_eq!(value["jsonrpc"], "2.0");
+            assert!(value.get("result").is_some() || value.get("error").is_some());
+        }
+        assert_eq!(self.seen.len(), self.expected_responses);
+        (self.seen, stderr)
+    }
+}
+
+struct RecordingProxy {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RecordingProxy {
+    fn start(target_port: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_requests = Arc::clone(&requests);
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        client.set_nonblocking(false).ok();
+                        client.set_read_timeout(Some(Duration::from_secs(15))).ok();
+                        client.set_write_timeout(Some(Duration::from_secs(15))).ok();
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let header_end = loop {
+                            match client.read(&mut buf) {
+                                Ok(0) => break None,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if let Some(pos) = find_subsequence(&raw, b"\r\n\r\n") {
+                                        break Some(pos);
+                                    }
+                                }
+                                Err(_) => break None,
+                            }
+                        };
+                        let Some(header_end) = header_end else {
+                            continue;
+                        };
+                        let request_line = String::from_utf8_lossy(&raw[..header_end])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        thread_requests.lock().unwrap().push(request_line);
+                        let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target_port))
+                        else {
+                            continue;
+                        };
+                        upstream
+                            .set_read_timeout(Some(Duration::from_secs(15)))
+                            .ok();
+                        upstream
+                            .set_write_timeout(Some(Duration::from_secs(15)))
+                            .ok();
+                        if upstream.write_all(&raw[..header_end + 4]).is_err()
+                            || upstream.flush().is_err()
+                        {
+                            continue;
+                        }
+                        let mut response = Vec::new();
+                        let mut rbuf = [0u8; 8192];
+                        loop {
+                            match upstream.read(&mut rbuf) {
+                                Ok(0) => break,
+                                Ok(n) => response.extend_from_slice(&rbuf[..n]),
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = client.write_all(&response);
+                        let _ = client.flush();
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn take_requests(&self) -> Vec<String> {
+        let mut guard = self.requests.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+}
+
+impl Drop for RecordingProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn percent_decode_once(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+            out.push(u8::from_str_radix(hex, 16).unwrap());
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn parse_captured_get(request_line: &str) -> (String, String, Vec<(String, String)>) {
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let (path, query) = target
+        .split_once('?')
+        .map(|(p, q)| (p.to_string(), q.to_string()))
+        .unwrap_or_else(|| (target.clone(), String::new()));
+    let mut pairs = Vec::new();
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            pairs.push((percent_decode_once(k), percent_decode_once(v)));
+        }
+    }
+    (method, path, pairs)
+}
+
+fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn assert_mcp_text_matches_structured(result: &Value) {
+    let content = result["content"].as_array().unwrap();
+    assert_eq!(content.len(), 1, "{result}");
+    assert_eq!(content[0]["type"], "text");
+    let text_json: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text_json, result["structuredContent"]);
+}
+
+fn inject_mcp_custom_qualified_symbols(index: &Path, generation: &str) {
+    let db = index
+        .join("generations")
+        .join(generation)
+        .join("index.sqlite");
+    let mut store = Store::open_rw(&db).unwrap();
+    store
+        .upsert_symbol(
+            "l1",
+            "mcp_q_cjk",
+            None,
+            "python",
+            "名+%_",
+            "method",
+            Some("命名 空间"),
+            None,
+            None,
+            None,
+            false,
+            "l1",
+        )
+        .unwrap();
+    store
+        .upsert_symbol(
+            "l1",
+            "mcp_q_nfd",
+            None,
+            "python",
+            "me\u{0301}todo",
+            "method",
+            Some("Cafe\u{0301}"),
+            None,
+            None,
+            None,
+            false,
+            "l1",
+        )
+        .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mcp_qualified_success(
+    client: &mut McpClient,
+    proxy: &RecordingProxy,
+    port: u16,
+    oracle: &Searcher,
+    pin: &str,
+    container: &str,
+    name: &str,
+    limit: Option<usize>,
+    raw_fragment: Option<&str>,
+) -> Value {
+    let mut args = json!({
+        "snapshot_id": pin,
+        "container": container,
+        "name": name,
+    });
+    if let Some(limit) = limit {
+        args["limit"] = json!(limit);
+    }
+    let result = client.call_tool("openxref_symbols_qualified", args);
+    let requests = proxy.take_requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let raw = &requests[0];
+    if let Some(fragment) = raw_fragment {
+        assert!(
+            raw.contains(fragment),
+            "raw request missing {fragment}: {raw}"
+        );
+    }
+    let (method, path, pairs) = parse_captured_get(raw);
+    assert_eq!(method, "GET");
+    assert_eq!(path, "/api/v1/symbols/name-qualified");
+    assert_eq!(query_value(&pairs, "snapshot_id"), Some(pin));
+    assert_eq!(query_value(&pairs, "container"), Some(container));
+    assert_eq!(query_value(&pairs, "name"), Some(name));
+    assert_eq!(
+        query_value(&pairs, "limit"),
+        limit.map(|value| value.to_string()).as_deref()
+    );
+    let effective = limit.unwrap_or(DEFAULT_SYMBOL_QUALIFIED_LIMIT);
+    let (status, direct) = http_get(port, &qualified_uri(pin, container, name, limit)).unwrap();
+    assert_eq!(status, 200, "{direct}");
+    assert_eq!(direct, expected_body(oracle, container, name, effective));
+    let outer = &result["result"];
+    assert_eq!(outer["isError"], false, "{outer}");
+    assert_mcp_text_matches_structured(outer);
+    let structured = &outer["structuredContent"];
+    assert_eq!(structured["snapshot_id"], pin);
+    assert_eq!(
+        structured["provenance"],
+        json!({"endpoint": "/api/v1/symbols/name-qualified", "snapshot_id": pin})
+    );
+    assert_eq!(
+        structured["requested"],
+        json!({"container": container, "name": name, "limit": limit})
+    );
+    assert_eq!(structured["response"], direct);
+    let response = &structured["response"];
+    assert_eq!(
+        response
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            "container",
+            "entries",
+            "limit",
+            "name",
+            "outcome",
+            "snapshot_id",
+            "work"
+        ]
+    );
+    assert_eq!(response["container"], container);
+    assert_eq!(response["name"], name);
+    assert_eq!(response["limit"], effective);
+    assert_eq!(
+        response["entries"].as_array().unwrap().len(),
+        response["work"]["entries_returned"].as_u64().unwrap() as usize
+    );
+    assert_eq!(
+        response["work"]["scan_budget"],
+        MAX_SYMBOL_QUALIFIED_SCAN_ROWS
+    );
+    let limits = &structured["limits"];
+    assert_eq!(limits["limit"], effective);
+    assert_eq!(limits["outcome"], response["outcome"]);
+    assert_eq!(
+        limits["returned_entries"],
+        response["entries"].as_array().unwrap().len()
+    );
+    for key in [
+        "algorithm",
+        "scan_budget",
+        "scanned_rows",
+        "matches_seen",
+        "unqualified_container_rows",
+        "entries_returned",
+        "cursor_probes",
+        "sqlite_vm_steps",
+    ] {
+        assert_eq!(limits[key], response["work"][key], "{key}");
+    }
+    result
+}
+
+fn mcp_qualified_error(
+    client: &mut McpClient,
+    proxy: &RecordingProxy,
+    port: u16,
+    args: Value,
+    expected_status: u16,
+    expected_code: &str,
+) -> Value {
+    let result = client.call_tool("openxref_symbols_qualified", args);
+    let requests = proxy.take_requests();
+    assert_eq!(requests.len(), 1, "expected one GET: {requests:?}");
+    let (method, path, _) = parse_captured_get(&requests[0]);
+    assert_eq!(method, "GET");
+    assert_eq!(path, "/api/v1/symbols/name-qualified");
+    let target = requests[0].split_whitespace().nth(1).unwrap();
+    let (status, direct) = http_get(port, target).unwrap();
+    assert_eq!(status, expected_status, "{direct}");
+    assert_eq!(direct["code"], expected_code, "{direct}");
+    let outer = &result["result"];
+    assert_eq!(outer["isError"], true, "{outer}");
+    assert_eq!(outer["structuredContent"], direct);
+    assert!(outer["structuredContent"].get("entries").is_none());
+    assert!(outer["structuredContent"].get("outcome").is_none());
+    assert!(outer["structuredContent"].get("work").is_none());
+    assert_eq!(outer["_meta"]["http_status"], expected_status);
+    assert_mcp_text_matches_structured(outer);
+    if expected_code == "snapshot_mismatch" {
+        assert!(outer["_meta"]["hint"].as_str().unwrap().contains("re-pin"));
+    }
+    result
+}
+
+#[test]
+fn mcp_stdio_symbols_qualified_real_git_ab_proxy_states_and_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, index, gen_a) = setup_real_git_a(&tmp);
+    inject_mcp_custom_qualified_symbols(&index, &gen_a);
+    write(
+        &repo,
+        "b_outer.py",
+        "class Outer:\n    def extra(self):\n        return 6\n",
+    );
+    commit_all(&repo, "generation B");
+    let gen_b = build_generation(&repo, &index);
+    inject_extra_symbols(&index, &gen_b);
+    inject_mcp_custom_qualified_symbols(&index, &gen_b);
+    insert_mass_hot_symbols(&index, &gen_b);
+    let oracle_a = Searcher::open_generation(Path::new(""), &index, &gen_a).unwrap();
+    let oracle_b = Searcher::open_generation(Path::new(""), &index, &gen_b).unwrap();
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port_a = free_port();
+    let _server_a = start_server(
+        binary,
+        &index,
+        &repo,
+        port_a,
+        &["--snapshot", &gen_a, "--symbol-name-qualified"],
+        "127.0.0.1",
+    );
+    let port_b = free_port();
+    let _server_b = start_server(
+        binary,
+        &index,
+        &repo,
+        port_b,
+        &["--snapshot", &gen_b, "--symbol-name-qualified"],
+        "127.0.0.1",
+    );
+    let port_disabled = free_port();
+    let _server_disabled = start_server(
+        binary,
+        &index,
+        &repo,
+        port_disabled,
+        &["--snapshot", &gen_a],
+        "127.0.0.1",
+    );
+    let proxy_a = RecordingProxy::start(port_a);
+    let proxy_b = RecordingProxy::start(port_b);
+    let proxy_disabled = RecordingProxy::start(port_disabled);
+    let mut client_a = McpClient::start(binary, &proxy_a.url());
+    let mut client_b = McpClient::start(binary, &proxy_b.url());
+    let mut client_disabled = McpClient::start(binary, &proxy_disabled.url());
+    let init_a = client_a.init();
+    let init_b = client_b.init();
+    let init_disabled = client_disabled.init();
+    for init in [&init_a, &init_b, &init_disabled] {
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        for needle in [
+            "openxref_workspace",
+            "openxref_file",
+            "openxref_xref",
+            "openxref_refs",
+            "openxref_relationships",
+            "openxref_context",
+            "openxref_search",
+            "openxref_symbols_qualified",
+        ] {
+            assert!(instructions.contains(needle), "{needle}: {instructions}");
+        }
+    }
+    let listed = client_a.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 8);
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_symbols_qualified")
+        .expect("openxref_symbols_qualified tool");
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["snapshot_id", "container", "name"])
+    );
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(tool["inputSchema"]["properties"]["limit"]["minimum"], 1);
+    assert_eq!(tool["inputSchema"]["properties"]["limit"]["maximum"], 100);
+    assert_eq!(tool["inputSchema"]["properties"]["limit"]["default"], 20);
+    assert_eq!(
+        tool["inputSchema"]["properties"]["container"]["maxLength"],
+        4096
+    );
+    assert_eq!(tool["inputSchema"]["properties"]["name"]["maxLength"], 4096);
+    let description = tool["description"].as_str().unwrap();
+    for needle in [
+        "GET /api/v1/symbols/name-qualified",
+        "complete",
+        "truncated",
+        "budget_exhausted",
+        "missing_qualification_metadata",
+        "4096",
+        "not no-match",
+        "pin-priority",
+        "Never repins",
+    ] {
+        assert!(description.contains(needle), "{needle}: {description}");
+    }
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+    assert_eq!(tool["annotations"]["openWorldHint"], false);
+
+    // Real Git A/B + same-name different container + default/limits + outcomes.
+    let outer = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Outer",
+        "run",
+        None,
+        None,
+    );
+    assert_eq!(
+        outer["result"]["structuredContent"]["response"]["outcome"],
+        "complete"
+    );
+    let other = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Other",
+        "run",
+        None,
+        None,
+    );
+    assert_eq!(
+        other["result"]["structuredContent"]["response"]["outcome"],
+        "complete"
+    );
+    assert_ne!(
+        outer["result"]["structuredContent"]["response"]["entries"][0]["symbol_id"],
+        other["result"]["structuredContent"]["response"]["entries"][0]["symbol_id"]
+    );
+    let special = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "space name",
+        "name+%_",
+        None,
+        Some("container=space%20name&name=name%2B%25_"),
+    );
+    assert_eq!(
+        special["result"]["structuredContent"]["response"]["entries"][0]["container"],
+        "space name"
+    );
+    let cjk = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "命名 空间",
+        "名+%_",
+        None,
+        None,
+    );
+    assert_eq!(
+        cjk["result"]["structuredContent"]["response"]["entries"][0]["name"],
+        "名+%_"
+    );
+    assert_eq!(
+        cjk["result"]["structuredContent"]["response"]["entries"][0]["container"],
+        "命名 空间"
+    );
+    let nfc = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Caf\u{e9}",
+        "m\u{e9}todo",
+        None,
+        None,
+    );
+    assert_eq!(
+        nfc["result"]["structuredContent"]["response"]["outcome"],
+        "complete"
+    );
+    assert_eq!(
+        nfc["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let nfd_miss = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Cafe\u{0301}",
+        "m\u{e9}todo",
+        None,
+        None,
+    );
+    assert_eq!(
+        nfd_miss["result"]["structuredContent"]["response"]["outcome"],
+        "complete"
+    );
+    assert_eq!(
+        nfd_miss["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    let nfd_name_miss = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Caf\u{e9}",
+        "me\u{0301}todo",
+        None,
+        None,
+    );
+    assert_eq!(
+        nfd_name_miss["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    let nfd_exact = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Cafe\u{0301}",
+        "me\u{0301}todo",
+        None,
+        None,
+    );
+    assert_eq!(
+        nfd_exact["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let truncated = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Over",
+        "tick",
+        Some(20),
+        None,
+    );
+    assert_eq!(
+        truncated["result"]["structuredContent"]["response"]["outcome"],
+        "truncated"
+    );
+    assert_eq!(
+        truncated["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        20
+    );
+    let complete_tick = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Over",
+        "tick",
+        Some(21),
+        None,
+    );
+    assert_eq!(
+        complete_tick["result"]["structuredContent"]["response"]["outcome"],
+        "complete"
+    );
+    assert_eq!(
+        complete_tick["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        21
+    );
+    let missing_meta = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "NoSuchContainer",
+        "free_symbol",
+        None,
+        None,
+    );
+    assert_eq!(
+        missing_meta["result"]["structuredContent"]["response"]["outcome"],
+        "missing_qualification_metadata"
+    );
+    assert_eq!(
+        missing_meta["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    assert!(
+        missing_meta["result"]["structuredContent"]["response"]["work"]
+            ["unqualified_container_rows"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(
+        missing_meta["result"]["structuredContent"]["limits"]["outcome"],
+        "missing_qualification_metadata"
+    );
+
+    // A/B separation + real bounded same-name budget_exhausted (empty entries ≠ no-match).
+    let b_extra = mcp_qualified_success(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        &oracle_b,
+        &gen_b,
+        "Outer",
+        "extra",
+        None,
+        None,
+    );
+    assert_eq!(b_extra["result"]["structuredContent"]["snapshot_id"], gen_b);
+    assert_eq!(
+        b_extra["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let a_extra = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Outer",
+        "extra",
+        None,
+        None,
+    );
+    assert_eq!(
+        a_extra["result"]["structuredContent"]["response"]["outcome"],
+        "complete"
+    );
+    assert_eq!(
+        a_extra["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    let budget_miss = mcp_qualified_success(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        &oracle_b,
+        &gen_b,
+        "Target",
+        "hot",
+        None,
+        None,
+    );
+    assert_eq!(
+        budget_miss["result"]["structuredContent"]["response"]["outcome"],
+        "budget_exhausted"
+    );
+    assert_eq!(
+        budget_miss["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    assert_eq!(
+        budget_miss["result"]["structuredContent"]["response"]["work"]["scan_budget"],
+        MAX_SYMBOL_QUALIFIED_SCAN_ROWS
+    );
+    assert_eq!(
+        budget_miss["result"]["structuredContent"]["response"]["work"]["scanned_rows"],
+        MAX_SYMBOL_QUALIFIED_SCAN_ROWS
+    );
+    let budget_hit = mcp_qualified_success(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        &oracle_b,
+        &gen_b,
+        "Other0000",
+        "hot",
+        None,
+        None,
+    );
+    assert_eq!(
+        budget_hit["result"]["structuredContent"]["response"]["outcome"],
+        "budget_exhausted"
+    );
+    assert_eq!(
+        budget_hit["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let small_extra = mcp_qualified_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Target",
+        "hot",
+        None,
+        None,
+    );
+    assert_eq!(
+        small_extra["result"]["structuredContent"]["response"]["outcome"],
+        "complete"
+    );
+    assert_eq!(
+        small_extra["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+
+    // Wrong pin 409 snapshot_mismatch and disabled opt-in 409
+    // symbol_name_qualified_unavailable remain distinct and pin-priority;
+    // invalid literal inputs/range are forwarded once with direct HTTP parity.
+    let wrong_pin = mcp_qualified_error(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        json!({"snapshot_id": gen_b, "container": "Outer", "name": "run"}),
+        409,
+        "snapshot_mismatch",
+    );
+    assert_eq!(
+        wrong_pin["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    let wrong_pin_empty_container = mcp_qualified_error(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        json!({"snapshot_id": gen_b, "container": "", "name": "run"}),
+        409,
+        "snapshot_mismatch",
+    );
+    assert_eq!(
+        wrong_pin_empty_container["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    let wrong_pin_limit0 = mcp_qualified_error(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        json!({"snapshot_id": gen_b, "container": "Outer", "name": "run", "limit": 0}),
+        409,
+        "snapshot_mismatch",
+    );
+    assert_eq!(
+        wrong_pin_limit0["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    let disabled = mcp_qualified_error(
+        &mut client_disabled,
+        &proxy_disabled,
+        port_disabled,
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run"}),
+        409,
+        "symbol_name_qualified_unavailable",
+    );
+    assert_ne!(
+        disabled["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    for args in [
+        json!({"snapshot_id": gen_a, "container": "", "name": "run"}),
+        json!({"snapshot_id": gen_a, "container": "A\u{0000}B", "name": "run"}),
+        json!({"snapshot_id": gen_a, "container": "a".repeat(4097), "name": "run"}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": ""}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run\u{0000}"}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "limit": 0}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "limit": 101}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "limit": -1}),
+    ] {
+        mcp_qualified_error(&mut client_a, &proxy_a, port_a, args, 400, "bad_request");
+    }
+
+    // Local structural errors: typed bad_request, zero backend requests.
+    let huge_non_integer: Value = serde_json::from_str("18446744073709551616").unwrap();
+    for args in [
+        json!({"container": "Outer", "name": "run"}),
+        json!({"snapshot_id": "", "container": "Outer", "name": "run"}),
+        json!({"snapshot_id": " ", "container": "Outer", "name": "run"}),
+        json!({"snapshot_id": null, "container": "Outer", "name": "run"}),
+        json!({"snapshot_id": gen_a, "name": "run"}),
+        json!({"snapshot_id": gen_a, "container": 7, "name": "run"}),
+        json!({"snapshot_id": gen_a, "container": "Outer"}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": false}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "limit": "20"}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "limit": 1.5}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "limit": null}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "limit": true}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "limit": []}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "limit": {}}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "limit": huge_non_integer}),
+        json!({"snapshot_id": gen_a, "container": "Outer", "name": "run", "extra": true}),
+    ] {
+        let result = client_a.call_tool("openxref_symbols_qualified", args);
+        let requests = proxy_a.take_requests();
+        assert!(
+            requests.is_empty(),
+            "structural errors must send zero requests: {requests:?}"
+        );
+        let outer = &result["result"];
+        assert_eq!(outer["isError"], true, "{outer}");
+        assert_eq!(outer["structuredContent"]["code"], "bad_request");
+        assert_eq!(outer["structuredContent"]["retryable"], false);
+        assert!(outer["structuredContent"].get("response").is_none());
+        assert_eq!(outer["_meta"]["http_status"], 400);
+        assert_mcp_text_matches_structured(outer);
+    }
+
+    let (stdout_a, stderr_a) = client_a.finish();
+    assert!(!stdout_a.is_empty());
+    assert!(stderr_a.is_empty(), "{stderr_a}");
+    let (stdout_b, stderr_b) = client_b.finish();
+    assert!(!stdout_b.is_empty());
+    assert!(stderr_b.is_empty(), "{stderr_b}");
+    let (stdout_disabled, stderr_disabled) = client_disabled.finish();
+    assert!(!stdout_disabled.is_empty());
+    assert!(stderr_disabled.is_empty(), "{stderr_disabled}");
+    drop(proxy_a);
+    drop(proxy_b);
+    drop(proxy_disabled);
 }
