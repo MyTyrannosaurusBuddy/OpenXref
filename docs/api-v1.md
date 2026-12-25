@@ -147,6 +147,11 @@ occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过�
   并发压力脚本 `tools/bench-reader-pool-ownership.py` 与
   `tools/test_bench_reader_pool_ownership.py` 验证真实 Git/TCP 固定 pin
   并发请求下 `no idle connection` 与 `never_started` 消失且计账守恒。
+  公开实测归档见 `docs/data/reader-pool-ownership-173.results.json`：
+  baseline `9a4e727` 在 2-core/4-core 6400 GET 与 4-core 12 个合成报告中
+  复现 `no idle connection` 500/never_started；candidate `623e1cd` 0 HTTP500、
+  0 never_started、2/4-core 各 6400 HTTP200、4-core 12/12 报告 passed、
+  mixed_heavy 保持 96 partial/light 各 132 success、零重试/伪 busy。
 - 时间均为基于 `Instant` 的单调毫秒（向下取整），不是 wall-clock；`*_max`
   是进程生命周期最大值、无 reset/窗口，`*_total` 速率需外部两次采样差分；
   本端点不提供 histogram/分桶。
