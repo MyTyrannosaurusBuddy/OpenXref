@@ -135,6 +135,18 @@ occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过�
   panic（闭包内 `catch_unwind` 区分后重新 unwind）分别计数。
 - `execution_ms_total/max`：仅统计已结束的真实执行耗时；与排队耗时分开。
   连接获取时间不计入执行耗时，由 `in_flight_now` / `never_started` 反映。
+- **连接归还先于 permit 释放**：`run()` 的 admitted lease 在 success / typed
+  error / panic unwind 路径都先将 pooled searcher/store 归还连接池，再释放
+  admission permit（并在 permit 对下一次准入可见前递减 `in_flight_now`）。
+  因此持有 permit 的请求不会因为前一个请求“permit 已释放但 store 尚未归还”的
+  顺序窗口而得到内部 `500 {"code":"internal","error":"no idle connection"}`
+  错误；`executions_never_started_total` 仍只反映真正未开始的已准入调用
+  （例如外部占用连接或 runtime 在执行前取消），不用于隐藏该错误。
+  确定性单测覆盖 success/error/panic 三支的 store-before-permit 顺序 hook 与
+  legacy permit-before-store 负控（`cargo test -p xref-server --lib`）；公开
+  并发压力脚本 `tools/bench-reader-pool-ownership.py` 与
+  `tools/test_bench_reader_pool_ownership.py` 验证真实 Git/TCP 固定 pin
+  并发请求下 `no idle connection` 与 `never_started` 消失且计账守恒。
 - 时间均为基于 `Instant` 的单调毫秒（向下取整），不是 wall-clock；`*_max`
   是进程生命周期最大值、无 reset/窗口，`*_total` 速率需外部两次采样差分；
   本端点不提供 histogram/分桶。

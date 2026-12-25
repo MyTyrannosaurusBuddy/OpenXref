@@ -700,10 +700,79 @@ impl PermitGuard {
 
 impl Drop for PermitGuard {
     fn drop(&mut self) {
-        // Settle the gauge at the permit boundary. Independent atomics are
-        // still not a linearizable snapshot; see docs/api-v1.md.
-        drop(self.permit.take());
+        // Settle the gauge before the semaphore permit becomes visible to a
+        // new request. Independent atomics are still not a linearizable
+        // snapshot; see docs/api-v1.md. Releasing the permit last also means
+        // a newly admitted request cannot observe a stale in_flight count
+        // from this request when it increments its own.
         self.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+        drop(self.permit.take());
+    }
+}
+
+/// Owns one admitted request's pooled connection and admission permit.
+///
+/// The pooled connection must be returned to the pool *before* the admission
+/// permit is released. Otherwise a new request can acquire the permit and
+/// call `pool.acquire()` while the previous request's store has not yet been
+/// pushed back, which produces an avoidable internal `no idle connection`
+/// error even though the permit accounting is correct. The explicit `Drop`
+/// implementation enforces this ordering on success, error and panic-unwind
+/// paths without holding any extra lock across execution.
+struct AdmittedLease {
+    searcher: Option<xref_index::search::PooledSearcher>,
+    permit: Option<PermitGuard>,
+}
+
+impl AdmittedLease {
+    fn new(searcher: xref_index::search::PooledSearcher, permit: PermitGuard) -> Self {
+        Self {
+            searcher: Some(searcher),
+            permit: Some(permit),
+        }
+    }
+
+    fn searcher(&self) -> &Searcher {
+        self.searcher
+            .as_ref()
+            .expect("admitted lease owns a pooled searcher")
+    }
+}
+
+impl Drop for AdmittedLease {
+    fn drop(&mut self) {
+        // 1) Push the store back into the pool first.
+        drop(self.searcher.take());
+        #[cfg(test)]
+        lease_test_hook::run_after_store_return();
+        // 2) Only then release the admission permit (and settle in_flight).
+        drop(self.permit.take());
+    }
+}
+
+#[cfg(test)]
+mod lease_test_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static AFTER_STORE_RETURN: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Test-only, thread-local hook installed by a blocking worker closure.
+    /// It runs after the pooled searcher is returned and before the admission
+    /// permit is released. Never compiled into production binaries.
+    pub(super) fn install(hook: Box<dyn FnOnce()>) {
+        AFTER_STORE_RETURN.with(|slot| {
+            *slot.borrow_mut() = Some(hook);
+        });
+    }
+
+    pub(super) fn run_after_store_return() {
+        let hook = AFTER_STORE_RETURN.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -818,22 +887,24 @@ where
                 return Err(ApiError::internal("no idle connection".into()));
             }
         };
+        let lease = AdmittedLease::new(searcher, permit);
         let execution = ExecutionGuard::start(active, metrics);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&searcher)));
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(lease.searcher())));
         match outcome {
             Ok(Ok(value)) => {
                 execution.finish(ExecutionOutcome::Success);
-                drop(permit);
+                drop(lease);
                 Ok(value)
             }
             Ok(Err(error)) => {
                 execution.finish(ExecutionOutcome::Error);
-                drop(permit);
+                drop(lease);
                 Err(error)
             }
             Err(payload) => {
                 execution.finish(ExecutionOutcome::Panic);
-                drop(permit);
+                drop(lease);
                 std::panic::resume_unwind(payload)
             }
         }
@@ -10544,6 +10615,157 @@ mod tests {
         let health = v1_health(State(Arc::clone(&st))).await.0;
         assert_eq!(health["ready"], true);
         assert_eq!(health["admission"]["executions_panicked_total"], 1);
+    }
+
+    async fn assert_store_returned_before_permit_for(outcome: &'static str) {
+        let (_root, idx) = build_test_index();
+        let st = test_state_with_static(idx.path(), None, 1);
+        let (hook_entered_tx, hook_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_hook_tx, release_hook_rx) = std::sync::mpsc::channel::<()>();
+        let hook_st = Arc::clone(&st);
+        let first = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move {
+                run(&st, move |_| -> Result<&'static str, ApiError> {
+                    let hook_st = Arc::clone(&hook_st);
+                    lease_test_hook::install(Box::new(move || {
+                        let stats = hook_st.admission_stats();
+                        let _ = hook_entered_tx.send((
+                            hook_st.pool.available_connections(),
+                            stats.available_permits,
+                            stats.in_flight_now,
+                            stats.executing_now,
+                            stats.executions_finished_total,
+                        ));
+                        let _ = release_hook_rx.recv();
+                    }));
+                    match outcome {
+                        "success" => Ok("first-ok"),
+                        "error" => {
+                            Err(ApiError::bad_request("intentional typed error".to_string()))
+                        }
+                        "panic" => panic!("intentional lease panic"),
+                        _ => unreachable!("unknown test outcome"),
+                    }
+                })
+                .await
+            }
+        });
+
+        // At the test hook the pooled store must already be back in the pool
+        // while the admission permit and in_flight gauge are still held.
+        let observed = tokio::time::timeout(Duration::from_secs(5), hook_entered_rx)
+            .await
+            .unwrap_or_else(|_| panic!("{outcome}: lease hook timed out"))
+            .unwrap_or_else(|_| panic!("{outcome}: lease hook sender dropped"));
+        assert_eq!(
+            observed,
+            (1, 0, 1, 0, 1),
+            "{outcome}: expected (idle_store, available_permits, in_flight, executing, finished) \
+             after store return and before permit release"
+        );
+
+        let second = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move { run(&st, |_| Ok("second-ok")).await }
+        });
+        let mut observed_waiting = false;
+        for _ in 0..200 {
+            if st.admission_stats().waiting_now == 1 {
+                observed_waiting = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            observed_waiting,
+            "{outcome}: second request must queue until permit release"
+        );
+        let during = st.admission_stats();
+        assert_eq!(during.queue_entries_total, 2, "{outcome}");
+        assert_eq!(during.queue_acquired_total, 1, "{outcome}");
+        assert_eq!(during.in_flight_now, 1, "{outcome}");
+        assert_eq!(during.available_permits, 0, "{outcome}");
+        assert_eq!(st.pool.available_connections(), 1, "{outcome}");
+        assert!(
+            !second.is_finished(),
+            "{outcome}: second request was admitted before the permit was released"
+        );
+
+        release_hook_tx.send(()).unwrap();
+        let first_result = first.await.unwrap();
+        match outcome {
+            "success" => assert_eq!(first_result.unwrap(), "first-ok"),
+            "error" => assert_eq!(first_result.unwrap_err().code, "bad_request"),
+            "panic" => {
+                let error = first_result.unwrap_err();
+                assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(error.message.contains("worker failed"), "{error:?}");
+            }
+            _ => unreachable!("unknown test outcome"),
+        }
+        assert_eq!(second.await.unwrap().unwrap(), "second-ok");
+
+        let stats = st.admission_stats();
+        assert_eq!(stats.queue_entries_total, 2, "{outcome}");
+        assert_eq!(stats.queue_acquired_total, 2, "{outcome}");
+        assert_eq!(stats.queue_timeouts_total, 0, "{outcome}");
+        assert_eq!(stats.executions_started_total, 2, "{outcome}");
+        assert_eq!(stats.executions_finished_total, 2, "{outcome}");
+        assert_eq!(stats.executions_never_started_total, 0, "{outcome}");
+        assert_eq!(stats.executing_now, 0, "{outcome}");
+        assert_eq!(stats.in_flight_now, 0, "{outcome}");
+        assert_eq!(stats.available_permits, 1, "{outcome}");
+        assert_eq!(st.active_jobs.load(Ordering::Relaxed), 0, "{outcome}");
+        assert_eq!(st.pool.available_connections(), 1, "{outcome}");
+        match outcome {
+            "success" => {
+                assert_eq!(stats.executions_succeeded_total, 2, "{outcome}");
+                assert_eq!(stats.executions_errored_total, 0, "{outcome}");
+                assert_eq!(stats.executions_panicked_total, 0, "{outcome}");
+            }
+            "error" => {
+                assert_eq!(stats.executions_succeeded_total, 1, "{outcome}");
+                assert_eq!(stats.executions_errored_total, 1, "{outcome}");
+                assert_eq!(stats.executions_panicked_total, 0, "{outcome}");
+            }
+            "panic" => {
+                assert_eq!(stats.executions_succeeded_total, 1, "{outcome}");
+                assert_eq!(stats.executions_errored_total, 0, "{outcome}");
+                assert_eq!(stats.executions_panicked_total, 1, "{outcome}");
+            }
+            _ => unreachable!("unknown test outcome"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pooled_store_is_returned_before_permit_release_for_success_error_and_panic() {
+        for outcome in ["success", "error", "panic"] {
+            assert_store_returned_before_permit_for(outcome).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_permit_before_store_order_deterministically_exposes_no_idle_connection() {
+        let (_root, idx) = build_test_index();
+        let st = test_state_with_static(idx.path(), None, 1);
+        // Reproduce the old ordering at the primitive level: a permit is
+        // released while the only pooled store is still held by the previous
+        // request. The next admitted request can acquire a permit but gets
+        // `None` from the pool, which is the `no idle connection` 500 bug.
+        let held_store = st.pool.clone().acquire().expect("idle connection");
+        let permit = st.sem.clone().acquire_owned().await.unwrap();
+        drop(permit);
+        let next_permit = st.sem.clone().acquire_owned().await.unwrap();
+        assert!(
+            st.pool.clone().acquire().is_none(),
+            "legacy permit-before-store ordering must deterministically expose an empty pool"
+        );
+        drop(held_store);
+        let recovered = st.pool.clone().acquire().expect("store returned");
+        drop(recovered);
+        drop(next_permit);
+        assert_eq!(st.admission_stats().available_permits, 1);
     }
 
     #[tokio::test]
