@@ -481,6 +481,93 @@ async function clickHitAndVerify(
 const FILE_FIND_ROUTE = /\/api\/v1\/file\/find\?/
 const FILE_WINDOW_ROUTE = /\/api\/v1\/file\?/
 
+function raceCContent(): string {
+  const lines: string[] = []
+  for (let line = 0; line < 6000; line += 1) {
+    if (line === 0) lines.push('int early_symbol(void) { return 1; }')
+    else if (line === 5100) lines.push('int find_marker(void) { return 2; }')
+    else if (line === 5700) lines.push('int later_symbol(void) { return 3; }')
+    else lines.push(`/* pad line ${line} */`)
+  }
+  return lines.join('\n') + '\n'
+}
+
+async function openOutlinePanel(page: Page) {
+  const details = page.locator('#outline')
+  await expect(details).toBeVisible()
+  if (!(await details.evaluate((el) => (el as HTMLDetailsElement).open))) {
+    await page.locator('#outline summary').click()
+  }
+  expect(
+    await details.evaluate((el) => (el as HTMLDetailsElement).open),
+  ).toBe(true)
+  await expect(page.locator('.outline-row').first()).toBeVisible()
+}
+
+async function activateOutlineSymbol(
+  page: Page,
+  name: string,
+  mode: 'click' | 'keyboard',
+) {
+  const row = page.locator('.outline-row').filter({ hasText: name }).first()
+  await expect(row).toBeVisible()
+  await row.scrollIntoViewIfNeeded()
+  if (mode === 'keyboard') {
+    await row.focus()
+    await expect(row).toBeFocused()
+    await page.keyboard.press('Enter')
+  } else {
+    await row.click()
+  }
+}
+
+async function assertNoFindOutlineOverlap(page: Page, outlineSymbol: string) {
+  const findBox = await page.locator('#file-find').boundingBox()
+  const outlineBox = await page.locator('#outline').boundingBox()
+  expect(findBox, 'Find panel box').not.toBeNull()
+  expect(outlineBox, 'Outline box').not.toBeNull()
+  const overlaps = !(
+    findBox!.x + findBox!.width <= outlineBox!.x + 1 ||
+    outlineBox!.x + outlineBox!.width <= findBox!.x + 1 ||
+    findBox!.y + findBox!.height <= outlineBox!.y + 1 ||
+    outlineBox!.y + outlineBox!.height <= findBox!.y + 1
+  )
+  expect(overlaps, 'Find panel and Outline must not overlap').toBe(false)
+  const probe = await page.evaluate((symbol) => {
+    const centerHit = (element: Element | null | undefined) => {
+      if (!element) return null
+      const rect = element.getBoundingClientRect()
+      const hit = document.elementFromPoint(
+        rect.left + rect.width / 2,
+        rect.top + rect.height / 2,
+      )
+      return hit
+        ? {
+            inside: element.contains(hit),
+            hitClass: (hit as HTMLElement).className,
+            hitTag: hit.tagName,
+            hitId: hit.id,
+          }
+        : null
+    }
+    const row = [...document.querySelectorAll<HTMLElement>('.outline-row')].find(
+      (element) => (element.textContent ?? '').includes(symbol),
+    )
+    return {
+      row: centerHit(row),
+      close: centerHit(document.querySelector('.file-find-close')),
+      submit: centerHit(document.querySelector('.file-find-submit')),
+      input: centerHit(document.querySelector('.file-find-input')),
+      hit: centerHit(document.querySelector('.file-find-hit')),
+    }
+  }, outlineSymbol)
+  expect(probe.row?.inside, JSON.stringify(probe)).toBe(true)
+  expect(probe.close?.inside, JSON.stringify(probe)).toBe(true)
+  expect(probe.submit?.inside, JSON.stringify(probe)).toBe(true)
+  expect(probe.input?.inside, JSON.stringify(probe)).toBe(true)
+  expect(probe.hit?.inside, JSON.stringify(probe)).toBe(true)
+}
+
 function makeFixture(): { root: string; repo: string; index: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openxref-file-find-ui-'))
   const repo = path.join(root, 'repo')
@@ -517,6 +604,7 @@ function makeFixture(): { root: string; repo: string; index: string } {
   writeBytes(repo, 'src/shared.txt', Buffer.from('shared_token line\n', 'utf8'))
   writeBytes(repo, 'src/中文 空格+%_ path.c', Buffer.from('path_special needle\n', 'utf8'))
   writeBytes(repo, 'src/skip_binary.bin', Buffer.from('abc\0def\n', 'utf8'))
+  writeBytes(repo, 'src/race.c', Buffer.from(raceCContent(), 'utf8'))
   commitAll(repo, 'generation A')
   return { root, repo, index }
 }
@@ -1410,4 +1498,396 @@ test('real A/B pins, dirty exclusion, wrong-pin/old-pin/404/400 errors, unavaila
   expect(capCounts.find.length).toBe(0)
   expect(capCounts.file.length).toBe(1)
   await page.unroute(/\/api\/v1\/capabilities(\?|$)/)
+})
+
+test('real same-file Outline window replacement keeps valid Find responses in before/during/after reload orders', async ({
+  page,
+}) => {
+  let activeFindGate: ReturnType<typeof makeGate> | null = null
+  let activeWindowGate: ReturnType<typeof makeGate> | null = null
+  const findRequests: string[] = []
+  page.on('request', (request) => {
+    if (request.method() !== 'GET') return
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/file/find')) findRequests.push(request.url())
+  })
+  await page.route(FILE_FIND_ROUTE, async (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('needle') === 'find_marker' && activeFindGate) {
+      const gate = activeFindGate
+      activeFindGate = null
+      const response = await route.fetch()
+      expect(response.status()).toBe(200)
+      gate.markStarted()
+      await gate.promise
+      await route.fulfill({ response })
+      return
+    }
+    await route.continue()
+  })
+  await page.route(FILE_WINDOW_ROUTE, async (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/api/v1/file') && activeWindowGate) {
+      const start = Number(url.searchParams.get('start_line') ?? '0')
+      if (start >= 4900) {
+        const gate = activeWindowGate
+        activeWindowGate = null
+        gate.markStarted()
+        await gate.promise
+      }
+    }
+    await route.continue()
+  })
+  const raceUrl = `${serverA!.url}/?path=${encodeURIComponent('src/race.c')}`
+
+  // Order 1: real 200 response arrives and renders before a same-file Outline
+  // window replacement starts. The Outline reload must keep the results.
+  await page.goto(raceUrl)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  await openFind(page)
+  await submitFind(page, 'find_marker')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'complete')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  expect(findRequests).toHaveLength(1)
+  await openOutlinePanel(page)
+  await activateOutlineSymbol(page, 'later_symbol', 'keyboard')
+  await expect(page.locator('#filebar')).toContainText('lines 5501–6001 of 6001')
+  await expect(page.locator('.cm-content')).toContainText('later_symbol')
+  const urlBeforeOrder1 = new URL(page.url())
+  expect(urlBeforeOrder1.searchParams.get('line')).toBe('5701')
+  expect(urlBeforeOrder1.searchParams.get('char')).toBe('5')
+  await expect(page.locator('#file-find')).toBeVisible()
+  await expect(page.locator('#file-find')).not.toHaveAttribute('data-state', 'loading')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'complete')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await expect(page.locator('.file-find-status')).not.toContainText('Searching')
+  expect(findRequests).toHaveLength(1)
+
+  // Order 2: real 200 response arrives during the non-deferred same-file
+  // Outline reload (currentPath/currentFilePin are transiently cleared). It
+  // must render (not stay loading forever), then the target window commits
+  // with the Find results preserved and no implicit re-request.
+  await page.goto(raceUrl)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  await openFind(page)
+  const duringFindGate = makeGate()
+  activeFindGate = duringFindGate
+  await submitFind(page, 'find_marker')
+  await duringFindGate.started
+  await expect(page.locator('#file-find')).toHaveAttribute('data-state', 'loading')
+  await openOutlinePanel(page)
+  const duringWindowGate = makeGate()
+  activeWindowGate = duringWindowGate
+  await activateOutlineSymbol(page, 'later_symbol', 'keyboard')
+  await duringWindowGate.started
+  duringFindGate.release()
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'complete')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await expect(page.locator('#file-find')).not.toHaveAttribute('data-state', 'loading')
+  await expect(page.locator('.file-find-status')).not.toContainText('Searching')
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  duringWindowGate.release()
+  await expect(page.locator('#filebar')).toContainText('lines 5501–6001 of 6001')
+  await expect(page.locator('.cm-content')).toContainText('later_symbol')
+  const urlOrder2 = new URL(page.url())
+  expect(urlOrder2.searchParams.get('line')).toBe('5701')
+  expect(urlOrder2.searchParams.get('char')).toBe('5')
+  await expect(page.locator('#file-find')).toBeVisible()
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'complete')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await expect(page.locator('.file-find-status')).not.toContainText('Searching')
+  expect(findRequests).toHaveLength(2)
+
+  // Order 3: real 200 response arrives after the same-file Outline reload has
+  // already committed; it must render in the new window's Find panel without
+  // changing the committed window, URL or sending another request.
+  await page.goto(raceUrl)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  await openFind(page)
+  const afterFindGate = makeGate()
+  activeFindGate = afterFindGate
+  await submitFind(page, 'find_marker')
+  await afterFindGate.started
+  await openOutlinePanel(page)
+  const afterWindowGate = makeGate()
+  activeWindowGate = afterWindowGate
+  await activateOutlineSymbol(page, 'later_symbol', 'keyboard')
+  await afterWindowGate.started
+  afterWindowGate.release()
+  await expect(page.locator('#filebar')).toContainText('lines 5501–6001 of 6001')
+  await expect(page.locator('.cm-content')).toContainText('later_symbol')
+  const urlBeforeAfterResponse = page.url()
+  expect(new URL(urlBeforeAfterResponse).searchParams.get('line')).toBe('5701')
+  expect(new URL(urlBeforeAfterResponse).searchParams.get('char')).toBe('5')
+  await expect(page.locator('#file-find')).toHaveAttribute('data-state', 'loading')
+  afterFindGate.release()
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'complete')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await expect(page.locator('#file-find')).not.toHaveAttribute('data-state', 'loading')
+  await expect(page.locator('.file-find-status')).not.toContainText('Searching')
+  await expect(page.locator('#filebar')).toContainText('lines 5501–6001 of 6001')
+  expect(page.url()).toBe(urlBeforeAfterResponse)
+  expect(findRequests).toHaveLength(3)
+})
+
+test('real late Find target-window response cannot overwrite a newer same-file Outline navigation or in-window selectCommitted, and re-selecting Find still works', async ({
+  page,
+}) => {
+  let activeWindowGate: ReturnType<typeof makeGate> | null = null
+  const findRequests: string[] = []
+  page.on('request', (request) => {
+    if (request.method() !== 'GET') return
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/api/v1/file/find')) findRequests.push(request.url())
+  })
+  await page.route(FILE_WINDOW_ROUTE, async (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/api/v1/file') && activeWindowGate) {
+      const start = Number(url.searchParams.get('start_line') ?? '0')
+      if (start >= 4900) {
+        const gate = activeWindowGate
+        activeWindowGate = null
+        gate.markStarted()
+        await gate.promise
+      }
+    }
+    await route.continue()
+  })
+  const raceUrl = `${serverA!.url}/?path=${encodeURIComponent('src/race.c')}`
+
+  // Subcase A: user selects a Find result (pending target window), then uses
+  // keyboard on a real Outline symbol outside the current window. Releasing
+  // the older Find window response must not overwrite the Outline navigation.
+  await page.goto(raceUrl)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  await openFind(page)
+  await submitFind(page, 'find_marker')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'complete')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  expect(findRequests).toHaveLength(1)
+  await openOutlinePanel(page)
+  const outlineJumpGate = makeGate()
+  activeWindowGate = outlineJumpGate
+  await page.locator('.file-find-hit').nth(0).click()
+  await outlineJumpGate.started
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  await activateOutlineSymbol(page, 'later_symbol', 'keyboard')
+  await expect(page.locator('#filebar')).toContainText('lines 5501–6001 of 6001')
+  await expect(page.locator('.cm-content')).toContainText('later_symbol')
+  await expect(page.locator('.outline-row')).toHaveCount(3)
+  const urlAfterOutline = page.url()
+  expect(new URL(urlAfterOutline).searchParams.get('line')).toBe('5701')
+  expect(new URL(urlAfterOutline).searchParams.get('char')).toBe('5')
+  const stateBeforeRelease = await page.evaluate(() => {
+    const view = (
+      window as unknown as {
+        __xrefView: {
+          state: {
+            selection: { main: { from: number; anchor: number; head: number } }
+            doc: { lineAt: (pos: number) => { text: string } }
+          }
+        }
+      }
+    ).__xrefView
+    const selection = view.state.selection.main
+    const active = document.activeElement as HTMLElement | null
+    return {
+      from: selection.from,
+      anchor: selection.anchor,
+      head: selection.head,
+      lineText: view.state.doc.lineAt(selection.from).text,
+      activeTag: active?.tagName ?? '',
+      activeClass: active?.className ?? '',
+      activeText: (active?.textContent ?? '').slice(0, 60),
+    }
+  })
+  expect(stateBeforeRelease.lineText).toBe('int later_symbol(void) { return 3; }')
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+  outlineJumpGate.release()
+  await page.waitForTimeout(300)
+  await expect(page.locator('#filebar')).toContainText('lines 5501–6001 of 6001')
+  expect(page.url()).toBe(urlAfterOutline)
+  const stateAfterRelease = await page.evaluate(() => {
+    const view = (
+      window as unknown as {
+        __xrefView: {
+          state: {
+            selection: { main: { from: number; anchor: number; head: number } }
+            doc: { lineAt: (pos: number) => { text: string } }
+          }
+        }
+      }
+    ).__xrefView
+    const selection = view.state.selection.main
+    const active = document.activeElement as HTMLElement | null
+    return {
+      from: selection.from,
+      anchor: selection.anchor,
+      head: selection.head,
+      lineText: view.state.doc.lineAt(selection.from).text,
+      activeTag: active?.tagName ?? '',
+      activeClass: active?.className ?? '',
+      activeText: (active?.textContent ?? '').slice(0, 60),
+    }
+  })
+  expect(stateAfterRelease).toEqual(stateBeforeRelease)
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'complete')
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+  expect(findRequests).toHaveLength(1)
+
+  // Reverse: explicit Find row selection after the Outline navigation still
+  // loads the straddling target window and highlights the literal exactly.
+  const historyBeforeReselect = await page.evaluate(() => history.length)
+  await page.locator('.file-find-hit').nth(0).click()
+  await expect(page.locator('#filebar')).toContainText('lines 4901–5900 of 6001')
+  await expect(page.locator('.file-find-match')).toHaveText('find_marker')
+  const reselectProbe = await readHighlight(page)
+  expect(reselectProbe.line0 + 4900).toBe(5100)
+  expect(reselectProbe.character).toBe(4)
+  expect(reselectProbe.endCharacter).toBe(15)
+  expect(reselectProbe.slice).toBe('find_marker')
+  expect(reselectProbe.lineText).toBe('int find_marker(void) { return 2; }')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('5101')
+  expect(await page.evaluate(() => history.length)).toBe(historyBeforeReselect)
+  expect(findRequests).toHaveLength(1)
+
+  // Subcase B: pending Find target-window jump followed by an in-window
+  // Outline symbol (selectCommitted without openFile). The late Find window
+  // response must not overwrite the in-window navigation/URL/selection.
+  await page.goto(raceUrl)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  await openFind(page)
+  await submitFind(page, 'find_marker')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await openOutlinePanel(page)
+  const committedGate = makeGate()
+  activeWindowGate = committedGate
+  await page.locator('.file-find-hit').nth(0).click()
+  await committedGate.started
+  const historyBeforeCommitted = await page.evaluate(() => history.length)
+  await activateOutlineSymbol(page, 'early_symbol', 'keyboard')
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  const urlAfterCommitted = page.url()
+  expect(new URL(urlAfterCommitted).searchParams.get('line')).toBe('1')
+  expect(new URL(urlAfterCommitted).searchParams.get('char')).toBe('5')
+  expect(await page.evaluate(() => history.length)).toBe(historyBeforeCommitted + 1)
+  const committedSelectionBefore = await page.evaluate(() => {
+    const view = (
+      window as unknown as {
+        __xrefView: {
+          state: {
+            selection: { main: { from: number } }
+            doc: { lineAt: (pos: number) => { text: string } }
+          }
+        }
+      }
+    ).__xrefView
+    const selection = view.state.selection.main
+    return {
+      from: selection.from,
+      lineText: view.state.doc.lineAt(selection.from).text,
+    }
+  })
+  expect(committedSelectionBefore.lineText).toBe('int early_symbol(void) { return 1; }')
+  committedGate.release()
+  await page.waitForTimeout(300)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  expect(page.url()).toBe(urlAfterCommitted)
+  const committedSelectionAfter = await page.evaluate(() => {
+    const view = (
+      window as unknown as {
+        __xrefView: {
+          state: {
+            selection: { main: { from: number } }
+            doc: { lineAt: (pos: number) => { text: string } }
+          }
+        }
+      }
+    ).__xrefView
+    const selection = view.state.selection.main
+    return {
+      from: selection.from,
+      lineText: view.state.doc.lineAt(selection.from).text,
+    }
+  })
+  expect(committedSelectionAfter).toEqual(committedSelectionBefore)
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+  expect(findRequests).toHaveLength(2)
+
+  await page.locator('.file-find-hit').nth(0).click()
+  await expect(page.locator('#filebar')).toContainText('lines 4901–5900 of 6001')
+  await expect(page.locator('.file-find-match')).toHaveText('find_marker')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('5101')
+  expect(findRequests).toHaveLength(2)
+})
+
+test('real Find panel and Outline coexist without overlap for mouse and keyboard at 1/20 results and small width', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 720 })
+  await page.goto(`${serverA!.url}/?path=${encodeURIComponent('src/race.c')}`)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  await openOutlinePanel(page)
+  await expect(page.locator('.outline-row')).toHaveCount(3)
+  await openFind(page)
+  await submitFind(page, 'find_marker')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'complete')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await assertNoFindOutlineOverlap(page, 'later_symbol')
+
+  // Real mouse click on an Outline row while Find has 1 result.
+  await activateOutlineSymbol(page, 'early_symbol', 'click')
+  await expect(page.locator('.file-find')).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('line')).toBe('1')
+  expect(new URL(page.url()).searchParams.get('char')).toBe('5')
+
+  // Real mouse click on the Find result loads its target window while Outline
+  // remains open/clickable and non-overlapping.
+  await page.locator('.file-find-hit').nth(0).click()
+  await expect(page.locator('#filebar')).toContainText('lines 4901–5900 of 6001')
+  await expect(page.locator('.file-find-match')).toHaveText('find_marker')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('5101')
+  await expect(page.locator('.outline-row')).toHaveCount(3)
+  await assertNoFindOutlineOverlap(page, 'later_symbol')
+
+  // 20 truncated results at 1280x720: both Outline mouse click and Find rows
+  // remain clickable.
+  await page.locator('.file-find-input').fill('pad')
+  await page.locator('.file-find-input').press('Enter')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'truncated')
+  await expect(page.locator('.file-find-hit')).toHaveCount(20)
+  await assertNoFindOutlineOverlap(page, 'later_symbol')
+  await activateOutlineSymbol(page, 'later_symbol', 'click')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('5701')
+  expect(new URL(page.url()).searchParams.get('char')).toBe('5')
+  await page.locator('.file-find-hit').nth(0).click()
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6001')
+  await expect(page.locator('.file-find-match')).toHaveText('pad')
+  await expect(page.locator('.file-find-hit')).toHaveCount(20)
+  await assertNoFindOutlineOverlap(page, 'early_symbol')
+
+  // Small width with 20 results: spatial separation still holds and both
+  // sides accept real mouse clicks and keyboard focus.
+  await page.setViewportSize({ width: 900, height: 600 })
+  await expect(page.locator('.file-find-hit')).toHaveCount(20)
+  await assertNoFindOutlineOverlap(page, 'early_symbol')
+  await activateOutlineSymbol(page, 'early_symbol', 'click')
+  expect(new URL(page.url()).searchParams.get('line')).toBe('1')
+  expect(new URL(page.url()).searchParams.get('char')).toBe('5')
+  await expect(page.locator('.file-find')).toBeVisible()
+  await page.locator('.file-find-input').click()
+  await expect(page.locator('.file-find-input')).toBeFocused()
+  await page.locator('.file-find-hit').nth(0).click()
+  await expect(page.locator('.file-find-match')).toHaveText('pad')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'truncated')
+  await expect(page.locator('.file-find-hit')).toHaveCount(20)
+  await assertNoFindOutlineOverlap(page, 'early_symbol')
+  const row = page.locator('.outline-row').filter({ hasText: 'early_symbol' }).first()
+  await row.focus()
+  await expect(row).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.file-find')).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('line')).toBe('1')
 })

@@ -37,6 +37,7 @@ body {
 
 #app {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 48px 1fr;
   height: 100vh;
 }
@@ -2466,8 +2467,9 @@ body.xref-resizing {
 
 /* #156 fixed-snapshot whole-file literal find in the open file view. */
 .file-find {
-  position: relative;
-  z-index: 40;
+  align-self: stretch;
+  min-width: 0;
+  max-width: calc(100% - 24px);
   margin: 0 12px 8px;
   padding: 8px 10px;
   border: 1px solid #d0d7de;
@@ -2476,9 +2478,30 @@ body.xref-resizing {
   font-size: 12px;
 }
 
+/* Keep the Find panel and the Outline from overlapping: while Find is open,
+ * the Outline joins the viewer flex column below the Find panel so both the
+ * outline rows and the Find input/results/Close stay fully mouse- and
+ * keyboard-clickable without a z-index stacking conflict. When Find closes,
+ * the Outline returns to its existing floating overlay position. */
+#viewer[data-file-find-open='true'] #outline {
+  position: static;
+  align-self: flex-end;
+  flex: 0 0 auto;
+  z-index: auto;
+  margin: 0 12px 6px 0;
+  max-width: calc(100% - 24px);
+  max-height: min(35vh, 300px);
+}
+
+#viewer[data-file-find-open='true'] #outline-list {
+  max-height: min(30vh, 240px);
+}
+
 .file-find-head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
   gap: 8px;
   margin-bottom: 6px;
 }
@@ -2488,8 +2511,10 @@ body.xref-resizing {
 }
 
 .file-find-scope {
+  min-width: 0;
   color: #57606a;
   font-size: 11px;
+  overflow-wrap: anywhere;
 }
 
 .file-find-close {
@@ -2498,6 +2523,7 @@ body.xref-resizing {
 
 .file-find-form {
   display: flex;
+  min-width: 0;
   gap: 6px;
   margin-bottom: 6px;
 }
@@ -2513,6 +2539,7 @@ body.xref-resizing {
 .file-find-status {
   color: #57606a;
   margin-bottom: 4px;
+  overflow-wrap: anywhere;
 }
 
 .file-find-outcome-complete {

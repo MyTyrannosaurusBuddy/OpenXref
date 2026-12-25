@@ -1020,6 +1020,7 @@ const treeEl = document.getElementById('tree') as HTMLElement
 const resultsEl = document.getElementById('results') as HTMLDivElement
 const editorEl = document.getElementById('editor') as HTMLDivElement
 const filebarEl = document.getElementById('filebar') as HTMLDivElement
+const viewerEl = document.getElementById('viewer') as HTMLElement
 const fileFindEl = document.getElementById('file-find') as HTMLDivElement
 const symbolLocationContextEl = document.getElementById(
   'symbol-location-context',
@@ -1422,6 +1423,11 @@ let fileFindCapability = false
 let fileFindPanelOpen = false
 let fileFindToken = 0
 let fileFindNavigationToken = 0
+/** Monotonic reading-navigation intent sequence. Every openFile call and every
+ * in-window selectCommitted navigation bumps it, so a stale deferred Find
+ * jump cannot commit over a newer same-file Outline/navigation intent. */
+let viewNavigationSeq = 0
+let fileFindEscapeListenerBound = false
 let fileFindInputEl: HTMLInputElement | null = null
 let fileFindStatusEl: HTMLElement | null = null
 let fileFindResultsEl: HTMLElement | null = null
@@ -5694,6 +5700,10 @@ function setFileFindNavigationNote(message: string): void {
   fileFindNoteEl.textContent = message
 }
 
+function syncFileFindLayout(): void {
+  viewerEl.dataset.fileFindOpen = fileFindPanelOpen ? 'true' : 'false'
+}
+
 function invalidateFileFindForNavigation(
   opts: { keepEntry?: boolean } = {},
 ): void {
@@ -5709,6 +5719,7 @@ function invalidateFileFindForNavigation(
     fileFindResultsEl = null
     fileFindNoteEl = null
   }
+  syncFileFindLayout()
   delete fileFindEl.dataset.state
   delete fileFindEl.dataset.outcome
   delete fileFindEl.dataset.count
@@ -5733,6 +5744,7 @@ function closeFileFindPanel(returnFocus: boolean): void {
   fileFindNavigationToken += 1
   fileFindState = null
   fileFindPanelOpen = false
+  syncFileFindLayout()
   clearFileFindHighlight()
   fileFindEl.hidden = true
   fileFindEl.replaceChildren()
@@ -5795,13 +5807,16 @@ function buildFileFindPanel(): void {
   const note = el('div', 'file-find-note')
   note.hidden = true
   fileFindEl.append(status, results, note)
-  fileFindEl.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      event.stopPropagation()
-      closeFileFindPanel(true)
-    }
-  })
+  if (!fileFindEscapeListenerBound) {
+    fileFindEscapeListenerBound = true
+    fileFindEl.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeFileFindPanel(true)
+      }
+    })
+  }
   fileFindInputEl = input
   fileFindStatusEl = status
   fileFindResultsEl = results
@@ -5813,6 +5828,7 @@ function openOrFocusFileFindPanel(): void {
   if (!fileFindPanelOpen) {
     fileFindPanelOpen = true
     fileFindEl.hidden = false
+    syncFileFindLayout()
     if (!fileFindEl.querySelector('.file-find-form')) buildFileFindPanel()
     delete fileFindEl.dataset.state
     delete fileFindEl.dataset.outcome
@@ -6101,13 +6117,19 @@ function fileFindRequestStillCurrent(
   pin: string,
   path: string,
 ): boolean {
+  // Query ownership is independent from the transient same-file window reload
+  // fields (currentPath/currentFilePin are nulled while an openFile fetch is
+  // in flight). Different file/search/mode/Back/snapshot invalidation clears
+  // fileFindState and bumps fileFindToken, while same-file window replacement
+  // preserves this identity so a valid fixed-pin/path/query response is
+  // rendered/kept rather than silently dropped while leaving loading forever.
   return (
     fileFindPanelOpen &&
     fileFindState === state &&
     fileFindToken === token &&
     state.token === token &&
-    currentPath === path &&
-    currentFilePin === pin &&
+    state.path === path &&
+    state.snapshotId === pin &&
     snapshotId === pin
   )
 }
@@ -6370,7 +6392,11 @@ function locateFileFindMatch(
   }
 }
 
-function applyFileFindHighlight(entry: FileFindEntry, needle: string): boolean {
+function applyFileFindHighlight(
+  entry: FileFindEntry,
+  needle: string,
+  opts: { scroll?: boolean } = {},
+): boolean {
   const located = locateFileFindMatch(entry, needle)
   if (!located) {
     clearFileFindHighlight()
@@ -6386,9 +6412,11 @@ function applyFileFindHighlight(entry: FileFindEntry, needle: string): boolean {
       ]),
     ),
   })
-  view.dispatch({
-    effects: EditorView.scrollIntoView(located.from, { y: 'center' }),
-  })
+  if (opts.scroll !== false) {
+    view.dispatch({
+      effects: EditorView.scrollIntoView(located.from, { y: 'center' }),
+    })
+  }
   return true
 }
 
@@ -6404,7 +6432,9 @@ function reapplyActiveFileFindHighlight(): void {
   }
   const entry = state.entries[state.activeIndex]
   if (!entry) return
-  applyFileFindHighlight(entry, state.needle)
+  // Passive decoration only: a non-Find navigation (same-file window reload,
+  // Outline jump, scroll etc.) must keep its own selection/scroll/focus.
+  applyFileFindHighlight(entry, state.needle, { scroll: false })
 }
 
 async function selectFileFindResult(
@@ -6432,6 +6462,9 @@ async function selectFileFindResult(
   const entry = state.entries[index]
   if (!entry) return
   const navigationToken = ++fileFindNavigationToken
+  // Every explicit Find selection/current-window jump is a reading intent: it
+  // cancels any older pending deferred file open (Find or symbol location).
+  viewNavigationSeq += 1
   clearFileFindHighlight()
   state.activeIndex = index
   if (fileFindResultsEl) {
@@ -6526,6 +6559,9 @@ async function openFile(
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return { status: 'failed' }
   }
+  // Every openFile (same-file Outline/permalink/reload or cross-file) is a new
+  // reading navigation intent. Older deferred commits must verify ownership.
+  const navigationSeq = ++viewNavigationSeq
   const deferred = opts.deferViewCommit === true
   const sameFileForFind =
     currentPath === path &&
@@ -6589,6 +6625,9 @@ async function openFile(
       }
     }
     if (deferred) {
+      if (navigationSeq !== viewNavigationSeq || epoch !== viewEpoch) {
+        return { status: 'superseded' }
+      }
       if (!(opts.isStillCurrent?.() ?? false)) return { status: 'superseded' }
       if (!sameFileForFind) invalidateFileFindForNavigation()
       else clearFileFindHighlight()
@@ -6674,6 +6713,9 @@ async function openFile(
     return { status: 'committed', fileEpoch: epoch, detailEpoch: detail }
   } catch (e) {
     if (deferred) {
+      if (navigationSeq !== viewNavigationSeq || epoch !== viewEpoch) {
+        return { status: 'superseded' }
+      }
       if (!(opts.isStillCurrent?.() ?? false)) return { status: 'superseded' }
       return { status: 'failed', error: e }
     }
@@ -11148,6 +11190,9 @@ function inCommittedWindow(path: string, line0: number): boolean {
 /** Scroll/select inside the already committed document and update the URL. */
 function selectCommitted(path: string, line0: number, char0: number): boolean {
   if (!inCommittedWindow(path, line0)) return false
+  // An explicit in-window reading navigation (Outline row, symbol target, ref
+  // click) cancels any older pending deferred Find/symbol jump ownership.
+  viewNavigationSeq += 1
   const line = view.state.doc.line(line0 - currentStartLine + 1)
   const pos = Math.min(line.from + char0, line.to)
   view.dispatch({
