@@ -1448,7 +1448,7 @@ fn mcp_stdio_symbols_prefix_real_git_ab_proxy_states_errors_and_orphans() {
     }
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_symbols_prefix")

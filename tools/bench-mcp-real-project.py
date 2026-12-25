@@ -89,6 +89,7 @@ EXPECTED_TOOL_NAMES = sorted([
     "openxref_symbols_prefix",
     "openxref_file_find",
     "openxref_file_blame",
+    "openxref_file_history",
 ])
 
 
@@ -690,7 +691,7 @@ class OfficialSdkClient:
             setup_proxy = self.proxy.snapshot()[proxy_before:]
             tool_names = sorted(t.name for t in tools_result.tools)
             if tool_names != EXPECTED_TOOL_NAMES:
-                fail("sdk_protocol_failed", "SDK tools/list did not return the expected twelve OpenXref tools", {"tools": tool_names})
+                fail("sdk_protocol_failed", "SDK tools/list did not return the expected thirteen OpenXref tools", {"tools": tool_names})
             if setup_proxy:
                 fail("sdk_protocol_failed", "SDK initialize/tools/list unexpectedly issued backend HTTP requests", setup_proxy)
             self.setup_stats = {

@@ -723,6 +723,7 @@ class McpClient:
             "openxref_symbols_prefix",
             "openxref_file_find",
             "openxref_file_blame",
+            "openxref_file_history",
         }
         if names != expected_tools:
             raise WorkflowError(

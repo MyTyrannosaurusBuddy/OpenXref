@@ -593,6 +593,29 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
   `crates/xref-server/tests/file_history.rs`。
 - 真实 Git fixture 依赖本机 `git` 命令（与索引 provenance 捕获一致）。
 
+## MCP 只读适配（#167）
+
+`openxref_file_history` 是既有 `GET /api/v1/file/history` 的薄只读 MCP adapter
+（不修改本文件所述的库/HTTP 语义）：固定显式 pin、literal normalized
+repo-relative path（≤4096 UTF-8 字节；NFC/NFD/空格/`+`/`%`/冒号均为普通字符，
+一次 percent/form 编码）、可选严格整数 `limit` 1..=100（默认 20，不 clamp）；
+固定沿用 HTTP 默认预算 `max_commits_scanned=256`、`max_output_bytes=262144`，
+不暴露 `repo`/`root`/`commit`/`revision`/`cursor`/任意 Git 参数或预算覆盖。
+所有结构与边界错误本地 typed 400 零后端请求（含与错 pin 组合），仅结构合法
+且在上限内的请求发一次 GET，保留后端 pin-priority 409 `snapshot_mismatch` +
+re-pin hint、404/409/500 typed 错误与完整 15 字段响应（`recorded_commit`、
+`entries[]` 的 commit/parents/author/time/subject 顺序、`commits_scanned`、
+`output_bytes`、`complete/truncated/shallow`、`renames_followed=false`、
+`rename_boundary_note`、`incomplete_reasons` 等）；无 capability 预检、隐式
+补 pin/自动 repin/retry/分页/隐式读源码/Git fetch/checkout。真实 Git
+A/B/M/C（merge 多 parent、rename 不跟随、literal 路径、dirty/未 pin C、
+shallow/dirty/legacy/非 Git/partial/missing object/limit/output cap）与明确
+标注的受控 mock backend 测试见 `crates/xref-cli/tests/file_history_serve.rs`；
+官方 MCP Python SDK 1.27.0 真 stdio/proxy 与直接 HTTP 及独立 raw Git oracle
+对拍见 `tools/verify_mcp_sdk_interop.py`。服务端 `GET /api/v1/file/history`
+路由/参数/默认值保持不变，MCP 适配器只在本地更严格拒绝未知字段并只发送
+`snapshot_id`/`path`/可选 `limit`。
+
 ## 测试与复现
 
 ```bash

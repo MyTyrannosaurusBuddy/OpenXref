@@ -44,12 +44,13 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   occurrence 触发既有 refs evidence budget partial（不修改 fixture 以外的任何
   行为）。
 - 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
-  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十二工具精确
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十三工具精确
   列表/annotations/inputSchema（含 workspace mode、context 四分支、limit 边界、
   `openxref_symbols_qualified` required/container/name 边界、`openxref_file_find`
   required path/needle 与 limit 1..=200 边界、`openxref_file_blame` required
   snapshot_id/path/start_line/end_line 与 path maxLength 4096/1-based minimum 1
-  边界），并计算 schema digest。
+  边界、`openxref_file_history` required snapshot_id/path 与 limit 1..=100
+  default 20 边界），并计算 schema digest。
 - 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
   `openxref_search` → `openxref_file` → `openxref_xref`（点查目标 symbol_id）→
   `openxref_refs`（`limit=20`，3 页 20/20/6，共 46 行，按独立源码 oracle 校验
@@ -92,15 +93,32 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `src/long.txt` 1..=200 行边界、NFC/NFD literal 路径单次编码、4096 字节
   ASCII/UTF-8 路径本地合法转发 404、缺失路径 404、合法 A pin 对 B 409 与
   错 pin + >200 行本地 400 零请求；每例与直接 HTTP 及真实 Git commit 归属
-  对拍，完整 16 字段 response 保真，不制造 source/author/cursor 字段）。
+  对拍，完整 16 字段 response 保真，不制造 source/author/cursor 字段）→
+  `openxref_file_history` 固定快照近期文件历史（#167：A/B 固定 pin、默认
+  limit 与 1..=100 K/K+1 边界、NFC/NFD literal 路径单次编码、4096 字节
+  ASCII/UTF-8 路径本地合法转发 404、缺失/冒号 literal 路径 404、合法 A pin
+  对 B 409 与错 pin + limit 101 本地 400 零请求；每例与直接 HTTP 及独立 raw
+  `git log/cat-file/show` oracle 对拍，完整 15 字段 response 与固定预算
+  `max_commits_scanned=256`/`max_output_bytes=262144` 保真，无
+  budget/repo/root/commit/revision/cursor 字段）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
-  当前官方 SDK 会话 proxy 精确计数 A=72、B=11 次请求。
+  当前官方 SDK 会话 proxy 精确计数 A=79、B=16 次请求。
 - 负控：
-  - 缺 pin：11 个读工具（非 workspace discover，含
+  - 缺 pin：12 个读工具（非 workspace discover，含
     `openxref_symbols_qualified`、`openxref_symbols_location`、
-    `openxref_symbols_prefix`、`openxref_file_find` 与 `openxref_file_blame`）
-    本地 `isError=true` typed `400 bad_request`、`retryable=false`、零后端请求；
+    `openxref_symbols_prefix`、`openxref_file_find`、`openxref_file_blame` 与
+    `openxref_file_history`）本地 `isError=true` typed `400 bad_request`、
+    `retryable=false`、零后端请求；
+  - `openxref_file_history` 负例/状态控制（#167）：48 类本地结构/边界错误
+    （缺/空/空白/null/数字 snapshot_id、缺/null/数字/空/NUL/control/反斜杠/
+    绝对/穿越/点段/空段/尾斜杠/4097 字节 ASCII 与 UTF-8 path、limit null/
+    bool/浮点/字符串/数组/对象/0/-1/101/超 u64、未知 repo/root/commit/revision/
+    cursor/max_commits_scanned/max_output_bytes/budget/offset/page_token 字段、
+    错 pin 与非法 path/limit/unknown 组合）全部 typed `400 bad_request` 零请求；
+    4096 字节 ASCII/UTF-8 路径、缺失路径与冒号 literal 路径（4 个边界例）恰一次
+    GET 且与直连 HTTP 对拍；错误后恢复成功；合法 A pin 对 B 保持 pin 优先
+    `409 snapshot_mismatch` + re-pin hint 且无 retry/repin；
   - `openxref_file_blame` 负例/状态控制（#165）：45 类本地结构/边界错误
     （缺/空/空白/null/数字 snapshot_id、缺/null/数字/空/NUL/control/反斜杠/
     绝对/穿越/空段/4097 字节 ASCII 与 UTF-8 path、缺/null/bool/浮点/字符串/
@@ -166,6 +184,15 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
     http 外发文本），搜索与文件读取原值返回、仅两次请求、标记文件未创建、无
     额外命令/请求。
 - 所有成功调用的 `structuredContent` 与其 `content` text JSON 解码逐字段相等。
-- 工具发现自 #165 起为十二个；#160/#161 冻结归档保持十工具、#163 基线
-  `73e9e06...` 保持十一工具、当前 clean binary 为十二工具，A/B 混合或错误
+- 工具发现自 #167 起为十三个（新增只读 `openxref_file_history`）；#160/#161
+  冻结归档保持十工具、#163 基线 `73e9e06...` 保持十一工具、#165 基线
+  `2ebdf92...` 保持十二工具、当前 clean binary 为十三工具，A/B 混合或错误
   档位由 `tools/verify_mcp_real_project_report.py` 拒绝。
+- 真实与 mock 明确区分：SDK 互操作脚本全程连接真实 `xref serve` 与真实
+  `xref mcp`（仅使用临时合成 Git A/B fixture）；`openxref_file_history` 的
+  401/404/409/500、空 partial/shallow、固定预算 `commit_scan_limit_reached`
+  partial 及响应 shape/identity/budget/type 校验由 `crates/xref-cli/tests/
+  file_history_serve.rs` 中明确标注的受控 mock backend 测试覆盖，不伪称真实
+  Git；同一文件另有真实临时 Git A/B/M/C 的 merge 多 parent、rename 不跟随、
+  shallow/dirty/legacy/非 Git/partial/missing object/limit/output cap 测试，
+  以及 `tools/verify_mcp_sdk_interop.py` 的真实 SDK 完整字段对拍。

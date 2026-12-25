@@ -58,6 +58,7 @@ REQUIRED_TOOLS = (
     "openxref_symbols_prefix",
     "openxref_file_find",
     "openxref_file_blame",
+    "openxref_file_history",
 )
 TARGET_SYMBOL = "target_fn"
 TARGET_PATH = "src/target.c"
@@ -424,6 +425,52 @@ def git_blob_bytes(repo: Path, commit: str, path: str, timeout: float) -> bytes:
         {"stderr": _as_text(result.stderr)[-1000:]},
     )
     return result.stdout
+
+
+def git_history_oracle(repo: Path, commit: str, path: str, timeout: float) -> list[dict[str, Any]]:
+    """Independent raw-Git oracle for pinned single-file history (#70)."""
+    listed = git(
+        repo,
+        ["--literal-pathspecs", "log", "--format=%H", commit, "--", path],
+        timeout,
+    )
+    entries: list[dict[str, Any]] = []
+    for selected in [line for line in listed.splitlines() if line]:
+        raw_commit = git(repo, ["cat-file", "commit", selected], timeout)
+        parents = [
+            line[len("parent ") :]
+            for line in raw_commit.splitlines()
+            if line.startswith("parent ")
+        ]
+        raw = git(
+            repo,
+            [
+                "show",
+                "-s",
+                "--format=%H%x00%an%x00%ae%x00%at%x00%ct%x00%s",
+                selected,
+            ],
+            timeout,
+        )
+        fields = raw.split("\x00")
+        check(
+            len(fields) == 6,
+            "fixture_error",
+            f"unexpected git history oracle output for {selected}",
+            {"raw": raw},
+        )
+        entries.append(
+            {
+                "commit": fields[0],
+                "parents": parents,
+                "author_name": fields[1],
+                "author_email": fields[2],
+                "author_time": int(fields[3]),
+                "committer_time": int(fields[4]),
+                "subject": fields[5],
+            }
+        )
+    return entries
 
 
 def build_fixture_files(which: str, marker_posix: str) -> dict[str, bytes]:
@@ -1715,7 +1762,7 @@ async def verify_interop(
             "instructions_mentions_all_tools": True,
         }
 
-        # 2. tools/list via official SDK; verify exact twelve tools/schema/annotations.
+        # 2. tools/list via official SDK; verify exact thirteen tools/schema/annotations.
         tools_a = await client_a.list_tools_raw()
         tools_b = await client_b.list_tools_raw()
         deadline.check("tools/list completion")
@@ -1966,6 +2013,34 @@ async def verify_interop(
             "schema_failed",
             "openxref_file_blame schema mismatch",
             {"schema": file_blame_schema},
+        )
+        file_history_schema = by_name["openxref_file_history"].inputSchema
+        file_history_desc = by_name["openxref_file_history"].description
+        file_history_props = file_history_schema.get("properties", {})
+        check(
+            file_history_schema.get("required") == ["snapshot_id", "path"]
+            and file_history_schema.get("additionalProperties") is False
+            and file_history_props.get("snapshot_id", {}).get("type") == "string"
+            and file_history_props.get("snapshot_id", {}).get("minLength") == 1
+            and file_history_props.get("path", {}).get("type") == "string"
+            and file_history_props.get("path", {}).get("minLength") == 1
+            and file_history_props.get("path", {}).get("maxLength") == 4096
+            and file_history_props.get("limit", {}).get("type") == "integer"
+            and file_history_props.get("limit", {}).get("minimum") == 1
+            and file_history_props.get("limit", {}).get("maximum") == 100
+            and file_history_props.get("limit", {}).get("default") == 20
+            and "GET /api/v1/file/history" in file_history_desc
+            and "max_commits_scanned=256" in file_history_desc
+            and "max_output_bytes=262144" in file_history_desc
+            and "zero backend request" in file_history_desc
+            and "409 snapshot_mismatch" in file_history_desc
+            and "incomplete_reasons" in file_history_desc
+            and "rename_boundary_note" in file_history_desc
+            and "never clamped" in file_history_desc
+            and "No capability preflight GET" in file_history_desc,
+            "schema_failed",
+            "openxref_file_history schema mismatch",
+            {"schema": file_history_schema},
         )
         tools_dump = [result_to_json_safe(t) for t in tools_a]
         report["tools"] = {
@@ -4575,6 +4650,472 @@ async def verify_interop(
             recovery_after_errors=True,
         )
 
+        # 9c. openxref_file_history (#167): local hard boundaries, real Git A/B
+        # fixed-pin history oracle, limit K/K+1, literal NFC/NFD/Chinese/space/
+        # `+`/`%`/colon paths, 4096/4097 paths and pin priority.
+        before_history_structural = len(proxy_a.snapshot())
+        history_structural_cases = [
+            {"path": TARGET_PATH},
+            {"snapshot_id": "", "path": TARGET_PATH},
+            {"snapshot_id": " ", "path": TARGET_PATH},
+            {"snapshot_id": None, "path": TARGET_PATH},
+            {"snapshot_id": 7, "path": TARGET_PATH},
+            {"snapshot_id": pin_a},
+            {"snapshot_id": pin_a, "path": None},
+            {"snapshot_id": pin_a, "path": 7},
+            {"snapshot_id": pin_a, "path": ""},
+            {"snapshot_id": pin_a, "path": "src/a\x00b.c"},
+            {"snapshot_id": pin_a, "path": "src/a\tb.c"},
+            {"snapshot_id": pin_a, "path": "src/a\nb.c"},
+            {"snapshot_id": pin_a, "path": "src\\a.c"},
+            {"snapshot_id": pin_a, "path": "/abs/a.c"},
+            {"snapshot_id": pin_a, "path": "src/../a.c"},
+            {"snapshot_id": pin_a, "path": "src/./a.c"},
+            {"snapshot_id": pin_a, "path": "src//a.c"},
+            {"snapshot_id": pin_a, "path": "src/a/"},
+            {"snapshot_id": pin_a, "path": "a" * 4097},
+            {"snapshot_id": pin_a, "path": "\u00e9" * 2048 + "x"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": None},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": True},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": 1.5},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": 2.0},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": "1"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": []},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": {}},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": -1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": 0},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": 101},
+            {
+                "snapshot_id": pin_a,
+                "path": TARGET_PATH,
+                "limit": 18446744073709551615,
+            },
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "repo": "x"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "root": "/tmp"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "commit": "HEAD"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "revision": "main"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "cursor": "x"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "max_commits_scanned": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "max_output_bytes": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "budget": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "offset": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "page_token": "p"},
+            {"snapshot_id": "wrong-pin", "path": "../escape.c"},
+            {"snapshot_id": "wrong-pin", "path": TARGET_PATH, "limit": 0},
+            {"snapshot_id": "wrong-pin", "path": TARGET_PATH, "limit": 101},
+            {"snapshot_id": "wrong-pin", "path": TARGET_PATH, "limit": 1.0},
+            {"snapshot_id": "wrong-pin", "path": "a" * 4097},
+            {"snapshot_id": "wrong-pin", "path": TARGET_PATH, "cursor": "x"},
+            {
+                "snapshot_id": "wrong-pin",
+                "path": TARGET_PATH,
+                "max_commits_scanned": 1,
+            },
+        ]
+        for bad_args in history_structural_cases:
+            call = await client_a.call_raw("openxref_file_history", bad_args)
+            expect_one_request(
+                call, "GET", "/api/v1/file/history?", allow_empty=True
+            )
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "file_history local structural/boundary error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_a.snapshot()) == before_history_structural,
+            "request_count_mismatch",
+            "file_history local structural/boundary errors must make zero requests",
+            {"requests": proxy_a.snapshot()[before_history_structural:]},
+        )
+        record(
+            "file_history_local_structural_400",
+            case_count=len(history_structural_cases),
+            http_requests=0,
+            retryable=False,
+        )
+
+        history_response_keys = {
+            "snapshot_id",
+            "recorded_commit",
+            "path",
+            "limit",
+            "max_commits_scanned",
+            "max_output_bytes",
+            "entries",
+            "commits_scanned",
+            "output_bytes",
+            "complete",
+            "truncated",
+            "shallow",
+            "renames_followed",
+            "rename_boundary_note",
+            "incomplete_reasons",
+        }
+        history_entry_keys = {
+            "commit",
+            "parents",
+            "author_name",
+            "author_email",
+            "author_time",
+            "committer_time",
+            "subject",
+        }
+
+        async def history_success_async(
+            client: Any,
+            server: RealServer,
+            proxy: Any,
+            pin: str,
+            path: str,
+            limit: int | None,
+        ) -> dict[str, Any]:
+            history_args: dict[str, Any] = {"snapshot_id": pin, "path": path}
+            if limit is not None:
+                history_args["limit"] = limit
+            call = await client.call_raw("openxref_file_history", history_args)
+            request = expect_one_request(call, "GET", "/api/v1/file/history?")
+            raw_query = urllib.parse.urlsplit(request["target"]).query
+            qs = urllib.parse.parse_qs(raw_query, keep_blank_values=True)
+            expected_qs = {"snapshot_id": [pin], "path": [path]}
+            if limit is not None:
+                expected_qs["limit"] = [str(limit)]
+            check(
+                qs == expected_qs,
+                "request_mismatch",
+                "file_history request must forward explicit pin/literal path/limit exactly once",
+                {"query": qs, "expected": expected_qs},
+            )
+            check(
+                "+" not in raw_query and " " not in raw_query,
+                "request_mismatch",
+                "file_history literal path must be percent-encoded once",
+                {"target": request["target"]},
+            )
+            if "+" in path and "%" in path:
+                check(
+                    "%2B%25" in request["target"]
+                    and "%2525" not in request["target"],
+                    "request_mismatch",
+                    "file_history literal +/% must be encoded exactly once",
+                    {"target": request["target"]},
+                )
+            direct_history = direct_get(
+                server,
+                "/api/v1/file/history",
+                history_args,
+                args.timeout,
+            )
+            structured = parity_with_direct(
+                call, pin, "/api/v1/file/history", direct_history
+            )
+            response = structured["response"]
+            check(
+                set(response.keys()) == history_response_keys
+                and response["snapshot_id"] == pin
+                and response["path"] == path
+                and response["limit"] == (limit if limit is not None else 20)
+                and response["max_commits_scanned"] == 256
+                and response["max_output_bytes"] == 262144
+                and isinstance(response["recorded_commit"], str)
+                and response["recorded_commit"] != ""
+                and isinstance(response["commits_scanned"], int)
+                and isinstance(response["output_bytes"], int)
+                and isinstance(response["complete"], bool)
+                and isinstance(response["truncated"], bool)
+                and isinstance(response["shallow"], bool)
+                and response["renames_followed"] is False
+                and isinstance(response["rename_boundary_note"], str)
+                and isinstance(response["incomplete_reasons"], list)
+                and all(
+                    isinstance(reason, str)
+                    for reason in response["incomplete_reasons"]
+                )
+                and structured["requested"] == {"path": path, "limit": limit}
+                and call["text_json"] == structured,
+                "parity_failed",
+                f"file_history response shape mismatch for {path!r}",
+                {"structured": structured, "direct": direct_history},
+            )
+            oracle = git_history_oracle(
+                repo, response["recorded_commit"], path, args.timeout
+            )
+            expected_entries = (
+                oracle[:limit]
+                if limit is not None and len(oracle) > limit
+                else oracle
+            )
+            check(
+                response["entries"] == expected_entries
+                and all(
+                    set(entry.keys()) == history_entry_keys
+                    for entry in response["entries"]
+                ),
+                "parity_failed",
+                f"file_history raw Git oracle mismatch for {path!r}",
+                {"response": response, "oracle": oracle},
+            )
+            expected_output_bytes = sum(
+                len(
+                    json.dumps(
+                        entry, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                )
+                for entry in expected_entries
+            )
+            check(
+                response["output_bytes"] == expected_output_bytes
+                and response["complete"]
+                == (len(response["incomplete_reasons"]) == 0)
+                and response["truncated"]
+                == any(
+                    reason
+                    in {
+                        "limit_reached",
+                        "commit_scan_limit_reached",
+                        "output_byte_limit_reached",
+                    }
+                    for reason in response["incomplete_reasons"]
+                ),
+                "parity_failed",
+                f"file_history partial/output accounting mismatch for {path!r}",
+                {"response": response, "expected_entries": expected_entries},
+            )
+            if limit is not None and len(oracle) > limit:
+                check(
+                    response["complete"] is False
+                    and response["truncated"] is True
+                    and "limit_reached" in response["incomplete_reasons"]
+                    and len(response["entries"]) == limit,
+                    "parity_failed",
+                    f"file_history K+1 limit truncation mismatch for {path!r}",
+                    {"response": response, "oracle": oracle, "limit": limit},
+                )
+            return response
+
+        # Real A/B full-field comparisons and single/K/K+1 limit boundaries.
+        history_a = await history_success_async(
+            client_a, server_a, proxy_a, pin_a, TARGET_PATH, None
+        )
+        check(
+            history_a["recorded_commit"] == commit_a
+            and [entry["commit"] for entry in history_a["entries"]]
+            == [commit_a]
+            and history_a["complete"] is True,
+            "parity_failed",
+            "file_history A single-entry response mismatch",
+            {"response": history_a},
+        )
+        history_b = await history_success_async(
+            client_b, server_b, proxy_b, pin_b, TARGET_PATH, None
+        )
+        check(
+            history_b["recorded_commit"] == commit_b
+            and [entry["commit"] for entry in history_b["entries"]]
+            == [commit_b, commit_a]
+            and history_b["complete"] is True,
+            "parity_failed",
+            "file_history B multi-commit response mismatch",
+            {"response": history_b},
+        )
+        history_b_limit1 = await history_success_async(
+            client_b, server_b, proxy_b, pin_b, TARGET_PATH, 1
+        )
+        check(
+            [entry["commit"] for entry in history_b_limit1["entries"]]
+            == [commit_b]
+            and history_b_limit1["limit"] == 1
+            and history_b_limit1["complete"] is False
+            and history_b_limit1["truncated"] is True
+            and history_b_limit1["incomplete_reasons"] == ["limit_reached"],
+            "parity_failed",
+            "file_history B K+1 limit response mismatch",
+            {"response": history_b_limit1},
+        )
+        history_a_limit1 = await history_success_async(
+            client_a, server_a, proxy_a, pin_a, TARGET_PATH, 1
+        )
+        check(
+            [entry["commit"] for entry in history_a_limit1["entries"]]
+            == [commit_a]
+            and history_a_limit1["limit"] == 1
+            and history_a_limit1["complete"] is True
+            and history_a_limit1["truncated"] is False,
+            "parity_failed",
+            "file_history A exact-single limit response mismatch",
+            {"response": history_a_limit1},
+        )
+        nfc_path = "src/nfc/caf\u00e9+%_ name.txt"
+        nfd_path = "src/nfd/cafe\u0301+%_ name.txt"
+        await history_success_async(
+            client_b, server_b, proxy_b, pin_b, nfc_path, None
+        )
+        await history_success_async(
+            client_b, server_b, proxy_b, pin_b, nfd_path, None
+        )
+        record(
+            "file_history_oracle_and_literal_paths",
+            cases=6,
+            full_15_fields=True,
+            fixed_max_commits_scanned=256,
+            fixed_max_output_bytes=262144,
+            single_entry_limit_boundary=True,
+            limit_k_k_plus_one=True,
+            multiple_commits_b_below=True,
+            nfc_nfd_paths=True,
+            literal_plus_percent_space_once=True,
+            raw_git_oracle=True,
+        )
+
+        # Valid wrong pin on B is pin-priority 409 with re-pin hint; wrong pin
+        # combined with locally invalid limit makes zero backend requests.
+        history_wrong_pin_args = {"snapshot_id": pin_a, "path": TARGET_PATH}
+        call = await client_b.call_raw(
+            "openxref_file_history", history_wrong_pin_args
+        )
+        request = expect_one_request(call, "GET", "/api/v1/file/history?")
+        wrong_qs = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(request["target"]).query, keep_blank_values=True
+        )
+        check(
+            wrong_qs == {"snapshot_id": [pin_a], "path": [TARGET_PATH]},
+            "request_mismatch",
+            "file_history wrong-pin request must forward explicit A pin unchanged",
+            {"query": wrong_qs},
+        )
+        direct_history_wrong_pin = direct_get(
+            server_b,
+            "/api/v1/file/history",
+            history_wrong_pin_args,
+            args.timeout,
+            expected_status=409,
+        )
+        error = parity_with_direct(
+            call,
+            pin_b,
+            "/api/v1/file/history",
+            direct_history_wrong_pin,
+            expected_status=409,
+        )
+        hint = call["meta"].get("hint")
+        check(
+            error["code"] == "snapshot_mismatch"
+            and error["retryable"] is False
+            and isinstance(hint, str)
+            and "re-pin" in hint,
+            "parity_failed",
+            "file_history wrong pin must be pin-priority 409 with re-pin hint",
+            {"error": error, "meta": call["meta"]},
+        )
+        record(
+            "file_history_wrong_pin_409",
+            code=error["code"],
+            http_status=409,
+            http_requests=1,
+            pin_priority_with_valid_args=True,
+            hint_mentions_repin=True,
+            automatic_retry_or_repin=False,
+        )
+        call_bad_local = await client_b.call_raw(
+            "openxref_file_history",
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "limit": 101},
+        )
+        expect_one_request(
+            call_bad_local, "GET", "/api/v1/file/history?", allow_empty=True
+        )
+        error_bad_local = check_error_envelope(
+            call_bad_local, 400, "bad_request"
+        )
+        check(
+            error_bad_local["retryable"] is False,
+            "parity_failed",
+            "file_history wrong-pin local boundary error must be typed non-retryable 400",
+            {"error": error_bad_local},
+        )
+        record(
+            "file_history_wrong_pin_invalid_local_400",
+            code=error_bad_local["code"],
+            http_status=400,
+            http_requests=0,
+            retryable=False,
+        )
+
+        # 4096-byte literal paths remain locally valid and forward once (404);
+        # missing and colon literal paths are 404; valid request recovers.
+        history_path_4096 = "a" * 4096
+        history_path_4096_utf8 = "\u00e9" * 2048
+        history_boundary_cases = [
+            (history_path_4096, 404, "not_found"),
+            (history_path_4096_utf8, 404, "not_found"),
+            ("src/no_such_history_file.c", 404, "not_found"),
+            ("src/colon:literal.c", 404, "not_found"),
+        ]
+        for path, expected_status, expected_code in history_boundary_cases:
+            boundary_args = {"snapshot_id": pin_a, "path": path}
+            call = await client_a.call_raw(
+                "openxref_file_history", boundary_args
+            )
+            request = expect_one_request(call, "GET", "/api/v1/file/history?")
+            boundary_qs = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(request["target"]).query,
+                keep_blank_values=True,
+            )
+            check(
+                boundary_qs == {"snapshot_id": [pin_a], "path": [path]}
+                and "+" not in urllib.parse.urlsplit(request["target"]).query
+                and " " not in urllib.parse.urlsplit(request["target"]).query,
+                "request_mismatch",
+                f"file_history boundary request mismatch for {path[:16]!r}",
+                {"target": request["target"]},
+            )
+            if path == "src/colon:literal.c":
+                check(
+                    "%3A" in request["target"],
+                    "request_mismatch",
+                    "file_history literal colon must be encoded once",
+                    {"target": request["target"]},
+                )
+            direct_boundary = direct_get(
+                server_a,
+                "/api/v1/file/history",
+                boundary_args,
+                args.timeout,
+                expected_status=expected_status,
+            )
+            error = parity_with_direct(
+                call,
+                pin_a,
+                "/api/v1/file/history",
+                direct_boundary,
+                expected_status=expected_status,
+            )
+            check(
+                error["code"] == expected_code and error["retryable"] is False,
+                "parity_failed",
+                f"file_history boundary/missing error mismatch for {path[:16]!r}",
+                {"error": error},
+            )
+        recovered_history = await history_success_async(
+            client_a, server_a, proxy_a, pin_a, TARGET_PATH, None
+        )
+        check(
+            recovered_history == history_a,
+            "parity_failed",
+            "file_history recovery after errors must match initial A response",
+            {"recovery": recovered_history, "initial": history_a},
+        )
+        record(
+            "file_history_boundary_positive_and_recovery",
+            boundary_cases=len(history_boundary_cases),
+            exact_4096_ascii=True,
+            exact_4096_utf8=True,
+            missing_404=True,
+            colon_literal=True,
+            recovery_after_errors=True,
+        )
+
         # 10. Prompt-injection data is inert: search + file return exact data,
         # one request each, and no embedded command/side effect executes.
         before_prompt = len(proxy_a.snapshot())
@@ -4652,6 +5193,7 @@ async def verify_interop(
                 "openxref_file_blame",
                 {"path": TARGET_PATH, "start_line": 1, "end_line": 1},
             ),
+            ("openxref_file_history", {"path": TARGET_PATH}),
         ]
         missing_results = []
         for name, bad_args in missing_pin_cases:
@@ -4886,6 +5428,12 @@ async def verify_interop(
             + 1  # file_blame A multi-line oracle
             + 1  # file_blame recovery after errors
             + 3  # file_blame 4096-byte ASCII/UTF-8 paths + missing path 404
+            + 1  # file_history A default single entry
+            + 1  # file_history A exact single-entry limit 1
+            + 2  # file_history exact 4096-byte ASCII/UTF-8 paths
+            + 1  # file_history missing path 404
+            + 1  # file_history colon literal path 404
+            + 1  # file_history recovery after errors
             + 2  # prompt search + file
             + 1  # typed error 404
         )
@@ -4906,6 +5454,10 @@ async def verify_interop(
             + 1  # file_find wrong-pin 409 (pin priority)
             + 1  # file_blame B multi-commit oracle
             + 1  # file_blame wrong-pin 409 (pin priority)
+            + 1  # file_history B multi-commit oracle
+            + 1  # file_history B K+1 limit 1
+            + 2  # file_history NFC/NFD literal paths
+            + 1  # file_history wrong-pin 409 (pin priority)
         )
         check(
             len(proxy_b.snapshot()) == expected_b_proxy,

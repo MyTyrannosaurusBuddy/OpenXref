@@ -69,9 +69,11 @@ raw pinned Git blob / `git show` 原始字节，不从待测 MCP/HTTP 输出反�
 - 两个真实 stdio session（A server / B server）均在 session setup 时由 SDK
   完成 `initialize` 与显式 `tools/list`（历史 #160 归档冻结记录为 10 个工具：
   `openxref_workspace/file/xref/refs/relationships/context/search/symbols_qualified/symbols_location/symbols_prefix`；
-  #163 基线 `73e9e06` 为 11 个（增加 `openxref_file_find`），#165 起当前工具
-  发现为 12 个（增加 `openxref_file_blame`），冻结任务/取样/历史归档不改写，
-  verifier 明确区分历史十工具、`73e9e06` 十一工具与当前十二工具）。
+  #163 基线 `73e9e06` 为 11 个（增加 `openxref_file_find`），#165 基线
+  `2ebdf92` 为 12 个（增加 `openxref_file_blame`），#167 起当前工具发现为
+  13 个（增加 `openxref_file_history`），冻结任务/取样/历史归档不改写，
+  verifier 明确区分历史十工具、`73e9e06` 十一工具、`2ebdf92` 十二工具与当前
+  十三工具）。
   SDK 1.27 在首个成功 `call_tool` 内部会惰性拉取 `tools/list` 缓存 schema，
   因此脚本显式在 setup 完成并单列 bytes：每个 session `initialize` 请求/响应
   `154/2,263 B`，`tools/list` 请求/响应 `104/23,189 B`，**0 个 backend HTTP
@@ -297,14 +299,17 @@ python tools/test_bench_mcp_real_project.py -v
   `relationships`；**不声称** `openxref_context` 能合并 `openxref_search`、
   `openxref_symbols_prefix`、`openxref_symbols_qualified`、
   `openxref_symbols_location`、`openxref_file_find`、`openxref_file_blame`、
-  `openxref_workspace` 等不支持工具。
+  `openxref_file_history`、`openxref_workspace` 等不支持工具。
 - 历史 #160/#161 归档与冻结任务/取样保持十工具记录；当前执行器工具发现已更新
-  为十二工具（新增只读 `openxref_file_find` 与 `openxref_file_blame`）。
-  验证器强制同一固定 binary 的 A/B 两个 session 使用完全相同的 exact
-  inventory，并按 binary build commit 绑定：已知历史基线
+  为十三工具（新增只读 `openxref_file_find`、`openxref_file_blame` 与
+  `openxref_file_history`）。验证器强制同一固定 binary 的 A/B 两个 session
+  使用完全相同的 exact inventory，并按 binary build commit 绑定：
   `8dfdec541ea0c9253ab2827664d664786cb89afd` 必须为历史十工具，#163 基线
-  `73e9e06fa19fde53fbd1777d44d1c625278e2452` 必须为十一工具，其它当前 clean
-  binary 必须为当前十二工具；A/B 混合或任一档位错配均拒绝，历史归档原样通过。
+  `73e9e06fa19fde53fbd1777d44d1c625278e2452` 必须为十一工具，#165 基线
+  `2ebdf920964877436b646bb089143f81510481a5` 必须为十二工具，其它当前 clean
+  binary 必须为当前十三工具；A/B 混合或任一档位错配均拒绝，历史归档原样通过。
+  未在本机重新生成当前 clean 真实工程报告，也未重写任何历史归档；上述档位
+  约束通过 verifier 合成报告与负控测试验证，不声称 Android17/AOSP 生产行为。
 - `effective_data_bytes` 是 JSON 字节数而非 token 数，报告不做 token 估算；
   HTTP header bytes、SDK 进程启动/初始化不算入任务 HTTP body bytes，初始化与
   `tools/list` 协议 bytes 单列在 `sdk.session_setup`。源文件内容只作为数据，不
