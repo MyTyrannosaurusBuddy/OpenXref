@@ -82,6 +82,43 @@ DEFAULT_TIMEOUT = 60.0
 DEFAULT_OVERALL_TIMEOUT = 300.0
 CLEANUP_TIMEOUT = 15.0
 _ACTIVE_DEADLINE: "RunDeadline | None" = None
+REDACTED_PAGE_TOKEN = "<redacted-page-token>"
+# Final-output-only redaction: never mutate MCP responses or HTTP requests,
+# only scrub raw and percent-encoded opaque history tokens from the report
+# JSON serialization boundary (nested error details, messages, targets...).
+_PAGE_TOKEN_OUTPUT_PATTERNS = (
+    re.compile(r"(?i)(?<![0-9a-z])(?:fhp1|dhp1)%3[aA][0-9a-f%:_-]+"),
+    re.compile(r"(?i)(?<![0-9a-z])(?:fhp1|dhp1):[0-9a-f:]+"),
+)
+
+
+def redact_page_token_string(value: str) -> str:
+    redacted = value
+    for pattern in _PAGE_TOKEN_OUTPUT_PATTERNS:
+        redacted = pattern.sub(REDACTED_PAGE_TOKEN, redacted)
+    return redacted
+
+
+def redact_page_tokens_in_output(value: Any) -> Any:
+    """Return a JSON-safe copy with opaque page tokens redacted in all strings.
+
+    Numeric counts, booleans, typed error codes, filesystem paths and cleanup
+    status are preserved verbatim; only fhp1/dhp1 token substrings (raw or
+    percent-encoded) are replaced at the final report output boundary.
+    """
+    if isinstance(value, str):
+        return redact_page_token_string(value)
+    if isinstance(value, list):
+        return [redact_page_tokens_in_output(item) for item in value]
+    if isinstance(value, tuple):
+        return [redact_page_tokens_in_output(item) for item in value]
+    if isinstance(value, dict):
+        sanitized: dict[Any, Any] = {}
+        for key, item in value.items():
+            new_key = redact_page_token_string(key) if isinstance(key, str) else key
+            sanitized[new_key] = redact_page_tokens_in_output(item)
+        return sanitized
+    return value
 
 
 class InteropError(Exception):
@@ -2135,11 +2172,12 @@ async def verify_interop(
         )
         for tool in tools_a:
             annotations = tool.annotations
+            expected_idempotent = tool.name != "openxref_file_history_pages"
             check(
                 annotations is not None
                 and annotations.readOnlyHint is True
                 and annotations.destructiveHint is False
-                and annotations.idempotentHint is True
+                and annotations.idempotentHint is expected_idempotent
                 and annotations.openWorldHint is False,
                 "schema_failed",
                 f"tool {tool.name} annotations mismatch",
@@ -2551,6 +2589,7 @@ async def verify_interop(
             "names": names_a,
             "count": len(names_a),
             "annotations_all_read_only_no_open_world": True,
+            "file_history_pages_idempotent_hint": False,
             "schema_digest_sha256": sha256_bytes(
                 json.dumps(tools_dump, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             ),
@@ -8180,7 +8219,7 @@ def main(argv: list[str] | None = None) -> int:
         exit_code = 1
     finally:
         report["finished_at_unix"] = round(time.time(), 3)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(json.dumps(redact_page_tokens_in_output(report), ensure_ascii=False, indent=2))
     return exit_code
 
 

@@ -1236,7 +1236,7 @@ fn assert_tool_inventory_and_schema(init: &Value, listed: &Value) {
     );
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
     assert_eq!(tool["annotations"]["destructiveHint"], false);
-    assert_eq!(tool["annotations"]["idempotentHint"], true);
+    assert_eq!(tool["annotations"]["idempotentHint"], false);
     assert_eq!(tool["annotations"]["openWorldHint"], false);
     let desc = tool["description"].as_str().unwrap();
     for needle in [
@@ -1254,6 +1254,8 @@ fn assert_tool_inventory_and_schema(init: &Value, listed: &Value) {
         "terminal null",
         "No capability preflight GET",
         "No automatic pagination",
+        "lost continuation response must not be blindly retried",
+        "idempotentHint annotation is false",
         "whitespace-only path is a legal literal",
     ] {
         assert!(

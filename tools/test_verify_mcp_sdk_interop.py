@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import http.client
 import http.server
 import importlib.metadata
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -16,6 +18,7 @@ import sys
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -419,6 +422,81 @@ def sdk_available() -> bool:
         return False
 
 
+class OutputRedactionTest(unittest.TestCase):
+    def test_recursive_output_boundary_redaction_preserves_typed_fields(self) -> None:
+        raw_fhp = "fhp1:" + "a" * 32 + ":1:" + "b" * 64
+        encoded_fhp = "fhp1%3A" + "a" * 32 + "%3A1%3A" + "b" * 64
+        raw_dhp = "dhp1:" + "c" * 32 + ":2:" + "d" * 64
+        encoded_dhp = "dhp1%3A" + "c" * 32 + "%3A2%3A" + "d" * 64
+        original = {
+            "status": "failed",
+            "error": {
+                "code": "request_mismatch",
+                "message": f"continuation mismatch for page_token={encoded_fhp}",
+                "details": {
+                    "target": f"/api/v1/file/history/pages?page_token={encoded_fhp}",
+                    "expected": f"/api/v1/file/history/pages?page_token={encoded_fhp}",
+                    "structured": {
+                        "requested": {"page_token": raw_fhp},
+                        "response": {"next_page_token": raw_fhp, "path": "src/a.c"},
+                    },
+                    "cross_route": raw_dhp,
+                    "encoded_cross_route": encoded_dhp,
+                    "count": 7,
+                    "cleanup": {"temp_dir_removed": True, "attempts": 2},
+                    "path": "/tmp/example-kept",
+                },
+            },
+            "checks": [{"name": "file_history_pages_token_lifecycle", "ok": True}],
+        }
+        original_dump = json.dumps(original, ensure_ascii=False)
+        sanitized = M.redact_page_tokens_in_output(original)
+        sanitized_dump = json.dumps(sanitized, ensure_ascii=False)
+        for token in (raw_fhp, encoded_fhp, raw_dhp, encoded_dhp):
+            self.assertIn(token, original_dump)
+            self.assertNotIn(token, sanitized_dump)
+        self.assertIn(M.REDACTED_PAGE_TOKEN, sanitized_dump)
+        self.assertEqual(sanitized["status"], "failed")
+        self.assertEqual(sanitized["error"]["code"], "request_mismatch")
+        details = sanitized["error"]["details"]
+        self.assertEqual(details["count"], 7)
+        self.assertIs(details["cleanup"]["temp_dir_removed"], True)
+        self.assertEqual(details["path"], "/tmp/example-kept")
+        self.assertEqual(details["structured"]["response"]["path"], "src/a.c")
+        self.assertEqual(sanitized["checks"], original["checks"])
+        # The input report object used by verification logic is not mutated.
+        self.assertIn(raw_fhp, json.dumps(original, ensure_ascii=False))
+
+    def test_main_output_boundary_redacts_error_details_and_message(self) -> None:
+        raw = "fhp1:" + "e" * 32 + ":3:" + "f" * 64
+        encoded = "fhp1%3A" + "e" * 32 + "%3A3%3A" + "f" * 64
+
+        async def failing_run_async(args: argparse.Namespace, report: dict) -> None:
+            report["status"] = "failed"
+            report["cleanup_ok"] = True
+            report["cleanup"] = {"temp_dir_removed": True}
+            raise M.InteropError(
+                "request_mismatch",
+                f"target mismatch page_token={encoded}",
+                {"target": f"/api/v1/file/history/pages?page_token={encoded}", "page_token": raw},
+            )
+
+        buf = io.StringIO()
+        with mock.patch.object(M, "run_async", side_effect=failing_run_async):
+            with contextlib.redirect_stdout(buf):
+                rc = M.main(["--binary", "synthetic-xref"])
+        stdout = buf.getvalue()
+        self.assertEqual(rc, 1)
+        report = json.loads(stdout)
+        self.assertIs(report["ok"], False)
+        self.assertEqual(report["error"]["code"], "request_mismatch")
+        self.assertIs(report["cleanup_ok"], True)
+        self.assertNotIn(raw, stdout)
+        self.assertNotIn(encoded, stdout)
+        self.assertNotRegex(stdout, r"(?i)(?:fhp1|dhp1)(?::|%3a)")
+        self.assertIn(M.REDACTED_PAGE_TOKEN, stdout)
+
+
 @unittest.skipUnless(
     os.environ.get("XREF_BIN") and sdk_available(),
     "set XREF_BIN and install tools/mcp-sdk-requirements.txt for real SDK interop smoke",
@@ -451,6 +529,9 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
         self.assertEqual(report["tools"]["count"], 16)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
+        self.assertIs(report["tools"]["annotations_all_read_only_no_open_world"], True)
+        self.assertIs(report["tools"]["file_history_pages_idempotent_hint"], False)
+        self.assertNotRegex(result.stdout, r"(?i)(?:fhp1|dhp1)(?::|%3a)")
         checks = {c["name"]: c for c in report["checks"]}
         for required in (
             "discover",
@@ -795,6 +876,54 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIn("cleanup_ms", report["cleanup"])
         self.assertEqual(report["proxy_requests"]["a_count"], 105)
         self.assertEqual(report["proxy_requests"]["b_count"], 107)
+
+    def test_continuation_failure_report_redacts_same_real_session_token(self) -> None:
+        binary = str(Path(os.environ["XREF_BIN"]).resolve())
+        original_check = M.check
+        captured: list[dict] = []
+
+        def fail_on_continuation_target(condition, code, message, details=None):
+            if (
+                code == "request_mismatch"
+                and message.startswith(
+                    "file_history_pages continuation must forward only encoded page_token"
+                )
+            ):
+                captured.append(details)
+                raise M.InteropError(code, message, details)
+            return original_check(condition, code, message, details)
+
+        buf = io.StringIO()
+        with mock.patch.object(M, "check", side_effect=fail_on_continuation_target):
+            with contextlib.redirect_stdout(buf):
+                rc = M.main(
+                    [
+                        "--binary",
+                        binary,
+                        "--timeout",
+                        "60",
+                        "--overall-timeout",
+                        "300",
+                    ]
+                )
+        stdout = buf.getvalue()
+        self.assertEqual(rc, 1)
+        report = json.loads(stdout)
+        self.assertIs(report["ok"], False)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["error"]["code"], "request_mismatch")
+        self.assertIs(report["cleanup_ok"], True)
+        self.assertIs(report["cleanup"]["temp_dir_removed"], True)
+        self.assertEqual(len(captured), 1)
+        expected_target = captured[0]["expected"]
+        self.assertTrue(expected_target.startswith("/api/v1/file/history/pages?page_token="))
+        encoded_token = expected_target.split("page_token=", 1)[1]
+        raw_token = urllib.parse.unquote(encoded_token)
+        self.assertTrue(raw_token.startswith("fhp1:"))
+        self.assertIn(M.REDACTED_PAGE_TOKEN, stdout)
+        self.assertNotIn(raw_token, stdout)
+        self.assertNotIn(encoded_token, stdout)
+        self.assertNotRegex(stdout, r"(?i)(?:fhp1|dhp1)(?::|%3a)")
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:
         binary = str(Path(os.environ["XREF_BIN"]).resolve())

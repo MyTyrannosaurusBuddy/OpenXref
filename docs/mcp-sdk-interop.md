@@ -56,7 +56,14 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `openxref_file_history_pages` 两支 `oneOf` 均 `additionalProperties=false`
   （首次 required `snapshot_id`/`path` + 可选 page_size 1..=100 default 20；
   续页仅 required `page_token` minLength 1；顶层属性并集四字段且无预算/
-  cursor/root 字段），并计算 schema digest。
+  cursor/root 字段；该单次消费分页工具 `idempotentHint=false`，其余 15 个
+  工具保持 `idempotentHint=true`），并计算 schema digest。
+- 最终 JSON 报告输出边界递归脱敏（只作用于打印副本，不改 MCP 响应或真实
+  HTTP 请求）：嵌套 error `details`/`message`/`target`/`expected` 中的 raw
+  `fhp1:`/`dhp1:` 及 percent-encoded `fhp1%3A`/`dhp1%3A` token 统一替换为
+  `<redacted-page-token>`，同时保留 typed error code、计数、路径与 cleanup
+  状态；失败路径与成功路径都保证输出零真实 token（真实 session 受控
+  continuation target failure 负控 + 正常 success 正控）。
 - 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
   `openxref_search` → `openxref_file` → `openxref_xref`（点查目标 symbol_id）→
   `openxref_refs`（`limit=20`，3 页 20/20/6，共 46 行，按独立源码 oracle 校验
@@ -281,7 +288,8 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
 - 工具发现自 #176 起为十六个（新增只读 `openxref_file_history_pages`，schema
   两支 `oneOf` 均 `additionalProperties=false`，首次只允许
   snapshot_id/path/page_size，续页仅允许 page_token）；#174 实现提交
-  `27f9d019...` 的实际十五工具报告同档保留为唯一历史十五档；
+  `27f9d019...` 的实际十五工具报告同档保留为唯一历史十五档；第 16 个单次
+  消费分页工具 annotations `idempotentHint=false`（其余 15 个 true）；
   #160/#161 冻结归档保持十工具、#163 基线 `73e9e06...` 保持十一工具、#165
   基线 `2ebdf92...` 保持十二工具、#167 基线 `904bed80...`（及同档实现提交
   `c52a390...`）保持十三工具、#170 基线 `d9ad404...`（及同档实现提交

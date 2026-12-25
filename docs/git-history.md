@@ -656,7 +656,12 @@ output cap、shallow、缺对象、dirty/legacy/非 Git/partial clone/无 root�
 `openxref_file_history_pages` 是 #84 `GET /api/v1/file/history/pages` 的薄只读
 分页 MCP adapter（默认仍禁用，必须显式
 `xref serve --file-history-pages --bind loopback`；未启用时透传 typed 409
-`file_history_pages_unavailable`，绝不空页/404/空成功）。两种严格互斥且
+`file_history_pages_unavailable`，绝不空页/404/空成功）。工具 annotations 为
+`readOnlyHint=true`、`destructiveHint=false`、`openWorldHint=false`，仅本工具
+`idempotentHint=false`（其余 15 个只读工具保持 `idempotentHint=true`）：续页
+`page_token` 单次消费，丢失 continuation 响应不可盲目重试，重放会得到 typed
+409 `file_history_page_conflict`（终态 410 `file_history_page_unavailable`），
+必须用显式 pinned `snapshot_id` 重新发起首屏请求。两种严格互斥且
 `additionalProperties=false` 的 shape：
 
 - 首次（无 `page_token`）：required 原始非空 `snapshot_id` + literal normalized

@@ -567,6 +567,10 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
         assert_eq!(tool["annotations"]["openWorldHint"], false);
+        assert_eq!(
+            tool["annotations"]["idempotentHint"],
+            tool["name"].as_str() != Some("openxref_file_history_pages")
+        );
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         if tool["name"] == "openxref_workspace" {
             assert_eq!(tool["inputSchema"]["required"], json!(["mode"]));

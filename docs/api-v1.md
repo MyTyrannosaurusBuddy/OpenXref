@@ -4355,7 +4355,12 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   非法 request `-32600`，未知工具/非法 params `-32602`。不实现 resources/prompts/
   远程 transport。
 - 仅暴露十六个工具（`tools/list` 只返回这十六个；均标注 `readOnlyHint=true`、
-  `destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`）：
+  `destructiveHint=false`、`openWorldHint=false`；前十五个工具标注
+  `idempotentHint=true`，仅第 16 个单次消费分页工具
+  `openxref_file_history_pages` 标注 `idempotentHint=false`——续页 token
+  单次消费，丢失 continuation 响应不可盲目重试，重放会得到 typed 409
+  `file_history_page_conflict`（终态 410 `file_history_page_unavailable`），
+  必须用显式 pinned `snapshot_id` 重新发起首屏请求；其余 15 个工具行为不变）：
   - `openxref_workspace`（#135）：唯一允许显式不带 pin 的发现工具，必填
     `mode`（JSON Schema `enum=["discover","pinned"]`，缺省/未知/非字符串本地
     typed 400），可选 `snapshot_id` 仅用于 `pinned`。`discover` 禁止传
@@ -4958,6 +4963,12 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `crates/xref-cli/tests/mcp_file_history_pages_serve.rs`；服务端窄修测试在
     `crates/xref-server/tests/file_history_pages.rs`；官方 SDK 1.27.0
     真 stdio/proxy 正/负例对拍覆盖 `tools/verify_mcp_sdk_interop.py`。
+    annotations 仅本工具 `idempotentHint=false`（其余 15 个 true），明确
+    continuation token 单次消费、丢失响应不可盲目重试（重放 409 conflict/
+    终态 410，需显式 pinned 首屏重新开始）；SDK verifier 在最终 JSON 输出
+    边界递归脱敏嵌套 error details/message/target 中的 raw/percent-encoded
+    `fhp1`/`dhp1` token（保留 typed code/counts/path/cleanup，不改 MCP API
+    响应或真实请求），成功与受控失败输出均零真实 token。
   - 除 `openxref_workspace` 的显式 `mode=discover`、`openxref_file_diff`
     的显式双 pin 例外（`old_snapshot_id` + `new_snapshot_id`，绝不接收/填充
     单 `snapshot_id`）以及 `openxref_file_history_pages` 的续页例外（仅
