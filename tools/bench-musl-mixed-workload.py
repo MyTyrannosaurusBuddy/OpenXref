@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import http.client
 import json
 import os
 import platform
@@ -109,6 +108,11 @@ PUBLIC_THRESHOLD_BOUNDS = {
     "http_timeout_min": 0.01,
     "http_timeout_max": 60.0,
 }
+# One explicit small cleanup grace after the shared absolute phase deadline;
+# workers and in-flight request reads are already bounded by that deadline.
+# Tests allow this grace plus a platform scheduling/timer tolerance (~0.3s).
+PHASE_CLEANUP_GRACE_S = 0.20
+PHASE_DEADLINE_TIMING_TOLERANCE_S = 0.30
 
 
 class BenchError(Exception):
@@ -190,6 +194,123 @@ def build_query_target(endpoint: str, params: dict[str, Any]) -> str:
     return endpoint + ("?" + "&".join(pairs) if pairs else "")
 
 
+class _DeadlineReader:
+    """Socket reader bounded by one shared absolute monotonic deadline."""
+
+    def __init__(self, sock: socket.socket, deadline: float):
+        self.sock = sock
+        self.deadline = deadline
+        self.buffer = bytearray()
+
+    def _recv_more(self) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request wall deadline exceeded")
+        self.sock.settimeout(remaining)
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise ConnectionError("connection closed before full response")
+        self.buffer.extend(chunk)
+
+    def read_until(self, needle: bytes, max_bytes: int) -> bytes:
+        while True:
+            index = self.buffer.find(needle)
+            if index != -1:
+                end = index + len(needle)
+                result = bytes(self.buffer[:index])
+                del self.buffer[:end]
+                return result
+            if len(self.buffer) > max_bytes:
+                raise ValueError("response header/trailer section too large")
+            self._recv_more()
+
+    def read_exact(self, count: int) -> bytes:
+        if count < 0:
+            raise ValueError("negative read count")
+        while len(self.buffer) < count:
+            self._recv_more()
+        result = bytes(self.buffer[:count])
+        del self.buffer[:count]
+        return result
+
+    def read_to_eof(self) -> bytes:
+        while True:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request wall deadline exceeded")
+            self.sock.settimeout(remaining)
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                break
+            self.buffer.extend(chunk)
+        result = bytes(self.buffer)
+        self.buffer.clear()
+        return result
+
+
+def _send_all_with_deadline(sock: socket.socket, data: bytes, deadline: float) -> None:
+    view = memoryview(data)
+    while view:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request wall deadline exceeded")
+        sock.settimeout(remaining)
+        sent = sock.send(view)
+        if sent <= 0:
+            raise ConnectionError("socket send failed")
+        view = view[sent:]
+
+
+def _read_http_headers(reader: _DeadlineReader) -> tuple[int, dict[str, str]]:
+    raw = reader.read_until(b"\r\n\r\n", 65536)
+    lines = raw.split(b"\r\n")
+    if not lines:
+        raise ValueError("empty HTTP response")
+    status_parts = lines[0].decode("iso-8859-1").split(" ", 2)
+    if len(status_parts) < 2 or not status_parts[0].startswith("HTTP/"):
+        raise ValueError("invalid HTTP status line")
+    status = int(status_parts[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if not line:
+            continue
+        if b":" not in line:
+            raise ValueError("invalid HTTP header line")
+        name, value = line.split(b":", 1)
+        key = name.decode("iso-8859-1").strip().lower()
+        val = value.decode("iso-8859-1").strip()
+        if key == "content-length" and key in headers and headers[key] != val:
+            raise ValueError("conflicting content-length")
+        headers[key] = val
+    return status, headers
+
+
+def _read_chunked_body(reader: _DeadlineReader) -> bytes:
+    body = bytearray()
+    while True:
+        size_line = reader.read_until(b"\r\n", 8192)
+        if not size_line:
+            raise ValueError("empty chunk size")
+        size_text = size_line.split(b";", 1)[0].strip()
+        if not size_text:
+            raise ValueError("invalid chunk size")
+        size = int(size_text, 16)
+        if size < 0:
+            raise ValueError("negative chunk size")
+        if size == 0:
+            while True:
+                trailer = reader.read_until(b"\r\n", 8192)
+                if trailer == b"":
+                    break
+            break
+        body.extend(reader.read_exact(size))
+        if reader.read_exact(2) != b"\r\n":
+            raise ValueError("invalid chunk terminator")
+        if len(body) > 256 * 1024 * 1024:
+            raise ValueError("response body too large")
+    return bytes(body)
+
+
 def http_json_request(
     port: int,
     endpoint: str,
@@ -197,25 +318,59 @@ def http_json_request(
     *,
     timeout: float,
     method: str = "GET",
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     target = build_query_target(endpoint, params) if method == "GET" else endpoint
     started = time.perf_counter()
+    wall_deadline = time.monotonic() + max(0.0, float(timeout))
+    if deadline is not None:
+        wall_deadline = min(wall_deadline, float(deadline))
     status = 0
     payload: Any = None
     body = b""
     error_class = "none"
-    conn = None
+    sock: socket.socket | None = None
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-        headers = {"Accept": "application/json"}
-        body_bytes = None
+        request_headers = [
+            f"{method} {target} HTTP/1.1",
+            f"Host: 127.0.0.1:{port}",
+            "Accept: application/json",
+            "Connection: close",
+        ]
+        request_body = b""
         if method != "GET":
-            body_bytes = json.dumps(params).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        conn.request(method, target, body=body_bytes, headers=headers)
-        response = conn.getresponse()
-        status = response.status
-        body = response.read()
+            request_body = json.dumps(params).encode("utf-8")
+            request_headers.append("Content-Type: application/json")
+            request_headers.append(f"Content-Length: {len(request_body)}")
+        request_bytes = (
+            ("\r\n".join(request_headers) + "\r\n\r\n").encode("ascii")
+            + request_body
+        )
+        remaining = wall_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request wall deadline exceeded")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(remaining)
+        sock.connect(("127.0.0.1", port))
+        _send_all_with_deadline(sock, request_bytes, wall_deadline)
+        reader = _DeadlineReader(sock, wall_deadline)
+        while True:
+            status, response_headers = _read_http_headers(reader)
+            if 100 <= status < 200 and status != 101:
+                continue
+            break
+        if method == "HEAD" or status in (204, 304) or 100 <= status < 200:
+            body = b""
+        elif "chunked" in response_headers.get("transfer-encoding", "").lower():
+            body = _read_chunked_body(reader)
+        elif "content-length" in response_headers:
+            length_text = response_headers["content-length"].split(",", 1)[0].strip()
+            length = int(length_text)
+            if length < 0:
+                raise ValueError("negative content-length")
+            body = reader.read_exact(length)
+        else:
+            body = reader.read_to_eof()
         try:
             payload = json.loads(body.decode("utf-8")) if body else None
         except Exception:
@@ -227,9 +382,9 @@ def http_json_request(
     except Exception:
         error_class = "transport"
     finally:
-        if conn is not None:
+        if sock is not None:
             try:
-                conn.close()
+                sock.close()
             except Exception:
                 pass
     ended = time.perf_counter()
@@ -806,12 +961,15 @@ def build_event(
     sequence: int,
     workload_class: str,
     params_override: dict[str, Any] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     params = copy.deepcopy(query["params"])
     params["snapshot_id"] = pin
     if params_override:
         params.update(params_override)
-    res = http_json_request(port, query["endpoint"], params, timeout=timeout)
+    res = http_json_request(
+        port, query["endpoint"], params, timeout=timeout, deadline=deadline
+    )
     outcome, partial = classify_outcome(
         query["endpoint"], res["status"], res["payload"], res["error_class"]
     )
@@ -851,6 +1009,22 @@ def build_event(
         event["candidate_files"] = res["payload"].get("candidate_files")
         event["scanned_files"] = res["payload"].get("scanned_files")
     return event
+
+
+def join_threads_bounded(
+    threads: list[threading.Thread], cleanup_deadline: float
+) -> bool:
+    """Join all threads against one shared absolute cleanup deadline."""
+    for thread in threads:
+        if not thread.is_alive():
+            continue
+        remaining = cleanup_deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        thread.join(timeout=remaining)
+        if thread.is_alive():
+            return False
+    return True
 
 
 def run_light_alone(
@@ -893,7 +1067,8 @@ def run_light_alone(
                 query,
                 pin,
                 port,
-                timeout=max(0.001, min(timeout, remaining)),
+                timeout=timeout,
+                deadline=deadline,
                 block_start=block_start,
                 phase="light_alone",
                 repeat_index=repeat_index,
@@ -909,9 +1084,8 @@ def run_light_alone(
     ]
     for thread in threads:
         thread.start()
-    for thread in threads:
-        thread.join(timeout=timeout + 2.0)
-    if any(thread.is_alive() for thread in threads) or len(events) != total_tasks or deadline_hit.is_set():
+    joined = join_threads_bounded(threads, deadline + PHASE_CLEANUP_GRACE_S)
+    if not joined or len(events) != total_tasks or deadline_hit.is_set():
         fail(
             "phase_timeout_incomplete",
             "absolute phase deadline expired before the fixed light request count completed",
@@ -978,7 +1152,8 @@ def run_mixed(
                 query,
                 pin,
                 port,
-                timeout=max(0.001, min(timeout, remaining)),
+                timeout=timeout,
+                deadline=deadline,
                 block_start=block_start,
                 phase="mixed_light",
                 repeat_index=repeat_index,
@@ -1012,7 +1187,8 @@ def run_mixed(
                 heavy,
                 pin,
                 port,
-                timeout=max(0.001, min(timeout, remaining)),
+                timeout=timeout,
+                deadline=deadline,
                 block_start=block_start,
                 phase="mixed_heavy",
                 repeat_index=repeat_index,
@@ -1035,13 +1211,13 @@ def run_mixed(
     ]
     for thread in light_threads + heavy_threads:
         thread.start()
-    for thread in light_threads:
-        thread.join(timeout=timeout + 2.0)
+    cleanup_deadline = deadline + PHASE_CLEANUP_GRACE_S
+    light_joined = join_threads_bounded(light_threads, cleanup_deadline)
     stop_heavy.set()
-    for thread in heavy_threads:
-        thread.join(timeout=timeout + 2.0)
+    heavy_joined = join_threads_bounded(heavy_threads, cleanup_deadline)
     if (
-        any(thread.is_alive() for thread in light_threads + heavy_threads)
+        not light_joined
+        or not heavy_joined
         or len(light_events) != total_light
         or deadline_hit.is_set()
     ):

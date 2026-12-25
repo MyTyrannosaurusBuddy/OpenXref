@@ -93,6 +93,8 @@ BOUNDS = {
     "http_timeout_min": 0.01,
     "http_timeout_max": 60.0,
 }
+PHASE_CLEANUP_GRACE_S = 0.20
+PHASE_DEADLINE_TIMING_TOLERANCE_S = 0.30
 OUTCOME_VALUES = {"success", "partial", "busy", "error"}
 ERROR_CLASSES = {
     "none",
@@ -1010,13 +1012,22 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
 
     wall = require_list(report["phase_wall_ms"], "schema_error", "phase_wall_ms")
     require(len(wall) == repeats * 2, "request_accounting_mismatch", "phase_wall_ms count mismatch")
+    max_phase_wall_ms = (
+        phase_timeout + PHASE_CLEANUP_GRACE_S + PHASE_DEADLINE_TIMING_TOLERANCE_S
+    ) * 1000.0
     for index, item in enumerate(wall):
         entry = require_dict(item, "schema_error", f"phase_wall_ms[{index}]")
         require_exact_keys(entry, {"phase", "repeat", "wall_ms"}, "schema_error", f"phase_wall_ms[{index}]")
         require(entry["phase"] in {"light_alone", "mixed"}, "schema_error", f"phase_wall_ms[{index}].phase invalid")
         require_int(entry["repeat"], "schema_error", f"phase_wall_ms[{index}].repeat")
         require(entry["repeat"] < repeats, "schema_error", f"phase_wall_ms[{index}].repeat out of range")
-        require_number(entry["wall_ms"], "schema_error", f"phase_wall_ms[{index}].wall_ms")
+        wall_ms = require_number(entry["wall_ms"], "schema_error", f"phase_wall_ms[{index}].wall_ms")
+        require(
+            wall_ms <= max_phase_wall_ms,
+            "phase_deadline_exceeded",
+            f"phase_wall_ms[{index}].wall_ms exceeds absolute phase deadline + cleanup grace + tolerance",
+            {"max_ms": max_phase_wall_ms, "actual_ms": wall_ms},
+        )
     warmup = require_dict(report["warmup"], "schema_error", "warmup")
     require_exact_keys(warmup, {"passes", "discarded_events", "included_in_metrics"}, "schema_error", "warmup")
     require(warmup["passes"] == warmup_passes, "schema_error", "warmup.passes mismatch")

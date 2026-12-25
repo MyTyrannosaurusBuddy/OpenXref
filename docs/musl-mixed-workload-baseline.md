@@ -71,12 +71,20 @@ synthetic 仅允许其固定匿名值；caller 把这些字段改为任何 senti
   **8 requests**（每块最多 32、总上限 96），当 light 块完成、达到 per-worker
   上限或 phase timeout（30s）任一条件即停止；不重试、不追加工作、不无限拉高
   负载。实测每 mixed repeat 均 32 个 heavy 请求，3 repeats 共 96。
-- HTTP timeout 30s；**统一 absolute phase deadline 30s 同时约束 light 与
-  heavy worker**：截止后不再发送新请求，已在途请求以剩余预算为 timeout并有界
-  join/cleanup；固定 light 请求计数未完成时 typed `phase_timeout_incomplete`
-  失败，绝不输出成功报告；配置在起线程前本地限制 6–12 queries、repeats
-  3–5、warmup 1–3、light/heavy concurrency<=8 且总和<=12、rounds<=8、
-  heavy per-worker cap<=16、phase/http timeout<=60s（不大量起线程后再拒绝）。
+- HTTP timeout 30s；**统一 absolute monotonic phase deadline 30s 同时约束
+  light 与 heavy worker**：截止后不再发送新请求；HTTP 客户端不使用不可靠的
+  socket idle timeout 作为整请求上限——连接、请求写入、状态/header 读取、body
+  （含持续短间隔分块持续有字节的 trickle body）全部在每次 I/O 前按**同一绝对
+  剩余预算**设置/检查 deadline，超过即中止并关闭连接；worker join 共用同一个
+  `deadline + cleanup grace`（`PHASE_CLEANUP_GRACE_S=0.20s`）绝对截止而非每个
+  线程各自重置 timeout，因此不会在截止后等待多个独立 socket timeout。固定
+  light 请求计数未完成、deadline 到期或线程超过共享 cleanup grace 时 typed
+  `phase_timeout_incomplete` 失败，绝不输出成功报告。测试/报告视角的墙钟允许
+  `deadline + cleanup grace + PHASE_DEADLINE_TIMING_TOLERANCE_S(0.30s)` 的平台
+  调度/计时容差；verifier 对 `phase_wall_ms` 同规则拒绝超限。配置在起线程前
+  本地限制 6–12 queries、repeats 3–5、warmup 1–3、light/heavy concurrency<=8
+  且总和<=12、rounds<=8、heavy per-worker cap<=16、phase/http timeout<=60s
+  （不大量起线程后再拒绝）。
 - 本地 loopback 隔离；资源预检 disk free `2,630,480,146,432 B`、
   MemAvailable `400,615,304 KB`、256 logical CPUs；worker 默认配置/资源限额
   未改。
@@ -144,7 +152,7 @@ python3 tools/bench-musl-mixed-workload.py --fixture synthetic \
 python3 tools/verify_musl_mixed_report.py --report /tmp/musl-mixed-synthetic-public.json
 ```
 
-`tools/test_bench_musl_mixed_workload.py` 共 **19 tests**（含真实 release CLI
+`tools/test_bench_musl_mixed_workload.py` 共 **20 tests**（含真实 release CLI
 公共合成 A/B smoke）：生成/verifier 公共 schema 与固定匿名标签、真实 pairwise
 时间区间重叠正控、fake overlap（heavy 移出 light 窗口 + 只保留包络相交但
 pairwise=0 的中间空档构造 + pairwise 计数篡改）拒绝、light/heavy 计数交换与
@@ -155,10 +163,14 @@ mount_aliases/params 时 typed 拒绝且 stdout/stderr/report 无 marker、输�
 （manifest/SQLite/WAL/pack/segment 任一篡改 typed `reader_artifact_mismatch`
 且 server 不启动；transient shm/lease 变化不影响）、authorized 归档
 binary commit/sha/static_musl/aggregate/reader_matches/labels/limitations/
-config bounds 篡改拒绝、slow-loopback absolute deadline 负控（light alone 与
-mixed 均 typed `phase_timeout_incomplete` 且截止后不发新请求）、配置边界
-（queries 6–12、repeats/warmup/concurrency/rounds/timeout 上限）与缺 artifact
-typed 失败零索引。CI package job 运行同一测试命令。
+config bounds 篡改拒绝、phase_wall_ms 超 deadline+grace+tolerance 拒绝、
+slow-loopback absolute deadline 负控（不回应 server 与持续 20ms/3B trickle body
+server 的 direct request/light alone/mixed 均在 deadline 内中止、wall 在
+deadline+0.2s grace+0.3s 平台容差内、截止后不发新请求、typed
+`phase_timeout_incomplete`；4 个卡住线程对共享 cleanup deadline 的 join 不按
+线程数累加）、配置边界（queries 6–12、repeats/warmup/concurrency/rounds/
+timeout 上限）与缺 artifact typed 失败零索引。CI package job 运行同一测试
+命令。
 
 ## 授权环境复跑命令（占位符；真实路径/私有配置不进入公仓）
 

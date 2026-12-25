@@ -391,6 +391,15 @@ class SyntheticFixtureTest(unittest.TestCase):
     def test_synthetic_report_passes_verifier_and_has_required_public_shape(self):
         result = V.validate_report(self.report)
         self.assertTrue(result["ok"])
+        exceeded_wall = copy.deepcopy(self.report)
+        exceeded_wall["phase_wall_ms"][0]["wall_ms"] = (
+            self.report["workload"]["phase_timeout_s"]
+            + B.PHASE_CLEANUP_GRACE_S
+            + B.PHASE_DEADLINE_TIMING_TOLERANCE_S
+        ) * 1000.0 + 1.0
+        with self.assertRaises(V.VerifyError) as ctx:
+            V.validate_report(exceeded_wall)
+        self.assertEqual(ctx.exception.code, "phase_deadline_exceeded")
         self.assertEqual(result["fixture_kind"], "public_synthetic_git_ab")
         self.assertEqual(result["repeats"], 3)
         self.assertGreaterEqual(result["light_query_count"], 6)
@@ -810,6 +819,125 @@ class SyntheticFixtureTest(unittest.TestCase):
             self.assertLessEqual(max(t - before_mixed for t in mixed_arrivals), 0.3)
         finally:
             slow.close()
+
+    def test_trickle_body_deadline_bounds_wall_and_cleanup_grace_is_shared(self):
+        class TrickleServer:
+            def __init__(self, chunk: bytes = b"   ", interval: float = 0.02, chunks: int = 100):
+                self.arrivals: list[float] = []
+                self.bytes_written = 0
+                self.chunk = chunk
+                self.interval = interval
+                self.chunks = chunks
+                server = self
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
+                    def log_message(self, fmt, *args):  # noqa: A003
+                        pass
+
+                    def do_GET(self):  # noqa: N802
+                        server.arrivals.append(time.monotonic())
+                        try:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(server.chunk) * server.chunks))
+                            self.end_headers()
+                            for _ in range(server.chunks):
+                                self.wfile.write(server.chunk)
+                                self.wfile.flush()
+                                server.bytes_written += len(server.chunk)
+                                time.sleep(server.interval)
+                        except Exception:
+                            pass
+
+                class QuietServer(http.server.ThreadingHTTPServer):
+                    daemon_threads = True
+                    block_on_close = False
+
+                    def handle_error(self, request, client_address):
+                        pass
+
+                self.httpd = QuietServer(("127.0.0.1", 0), Handler)
+                self.port = int(self.httpd.server_address[1])
+                self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+                self.thread.start()
+
+            def close(self):
+                self.httpd.shutdown()
+                self.httpd.server_close()
+                self.thread.join(timeout=2)
+
+        deadline_s = 0.05
+        tolerance_s = 0.30  # platform scheduling/timer tolerance beyond grace
+        max_wall_s = deadline_s + B.PHASE_CLEANUP_GRACE_S + tolerance_s
+        trickle = TrickleServer()
+        try:
+            config = base_config()
+            config.update(
+                {
+                    "light_concurrency": 2,
+                    "heavy_concurrency": 2,
+                    "phase_timeout_s": deadline_s,
+                    "http_timeout_s": 1.0,
+                }
+            )
+            # Direct request: trickle interval 20ms < idle timeout 50ms, so a
+            # socket-idle-only timeout would never fire; absolute deadline must.
+            before = time.monotonic()
+            res = B.http_json_request(
+                trickle.port,
+                "/api/v1/search",
+                {"q": "x"},
+                timeout=1.0,
+                deadline=time.monotonic() + deadline_s,
+            )
+            elapsed = time.monotonic() - before
+            self.assertEqual(res["error_class"], "timeout")
+            self.assertLess(elapsed, max_wall_s)
+
+            # Light-alone phase must stop reading trickle body at deadline and
+            # exit within deadline + shared cleanup grace.
+            trickle.arrivals.clear()
+            before = time.monotonic()
+            with self.assertRaises(B.BenchError) as ctx:
+                B.run_light_alone(trickle.port, "pin", config, 0, rounds=2)
+            elapsed_light = time.monotonic() - before
+            self.assertEqual(ctx.exception.code, "phase_timeout_incomplete")
+            light_arrivals = list(trickle.arrivals)
+            self.assertGreaterEqual(len(light_arrivals), 1)
+            self.assertLessEqual(len(light_arrivals), 4)
+            self.assertLess(elapsed_light, max_wall_s)
+            self.assertLessEqual(max(t - before for t in light_arrivals), 0.25)
+
+            trickle.arrivals.clear()
+            before = time.monotonic()
+            with self.assertRaises(B.BenchError) as ctx:
+                B.run_mixed(trickle.port, "pin", config, 0, rounds=2)
+            elapsed_mixed = time.monotonic() - before
+            self.assertEqual(ctx.exception.code, "phase_timeout_incomplete")
+            mixed_arrivals = list(trickle.arrivals)
+            self.assertGreaterEqual(len(mixed_arrivals), 1)
+            self.assertLessEqual(len(mixed_arrivals), 8)
+            self.assertLess(elapsed_mixed, max_wall_s)
+            self.assertLessEqual(max(t - before for t in mixed_arrivals), 0.25)
+        finally:
+            trickle.close()
+
+        # Shared cleanup deadline: N stuck threads must not add N independent
+        # join(timeout) waits. Four 0.6s sleepers joined against one shared
+        # 0.12s deadline must return near 0.12s, not 4 * 0.12s or 0.6s.
+        stuck = [
+            threading.Thread(target=time.sleep, args=(0.6,), daemon=True)
+            for _ in range(4)
+        ]
+        for thread in stuck:
+            thread.start()
+        before = time.monotonic()
+        joined = B.join_threads_bounded(stuck, time.monotonic() + 0.12)
+        elapsed_stuck = time.monotonic() - before
+        self.assertFalse(joined)
+        self.assertLess(elapsed_stuck, 0.35)
 
     def test_authorized_mode_missing_artifact_fails_typed_without_indexing(self):
         with tempfile.TemporaryDirectory() as tmp:
