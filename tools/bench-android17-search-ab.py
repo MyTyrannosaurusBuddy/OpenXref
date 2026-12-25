@@ -1298,8 +1298,9 @@ def _immutable_file_entries(index_dir: Path) -> list[tuple[Path, str]]:
             if (base / dirname).is_symlink():
                 fail("reader_not_independent", "index tree contains a symlinked directory")
         for filename in filenames:
-            if filename == "index.sqlite-shm":
-                continue
+            # Transient SQLite shm is excluded from immutable content digests
+            # by #164 fingerprint, but physical independence/alias checks must
+            # still inspect any existing shm (symlink or shared inode).
             path = base / filename
             if path.is_symlink():
                 fail("reader_not_independent", "index tree contains a symlinked file")
@@ -1494,7 +1495,21 @@ def _validate_artifact_after(source: Path, copies: dict[str, Path], before: dict
 
 def _ensure_private_work_dir(path_text: str | None, forbidden_roots: list[Path] | tuple[Path, ...] = ()) -> Path:
     if path_text is None:
-        return Path(tempfile.mkdtemp(prefix="openxref-169-work-"))
+        temp_parent = Path(tempfile.gettempdir())
+        for root in forbidden_roots:
+            if _path_is_within(temp_parent, Path(root)):
+                fail(
+                    "output_inside_protected_tree",
+                    "refusing default temporary work directory inside protected artifact/source/repo tree",
+                )
+        created = Path(tempfile.mkdtemp(prefix="openxref-169-work-"))
+        for root in forbidden_roots:
+            if _path_is_within(created, Path(root)):
+                fail(
+                    "output_inside_protected_tree",
+                    "refusing created temporary work directory inside protected artifact/source/repo tree",
+                )
+        return created
     path = Path(path_text)
     if not path.is_dir() or path.is_symlink():
         fail("workdir_missing", "private work directory missing or symlink")
@@ -2106,15 +2121,15 @@ def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
             _req(_is_int(event["scanned_files"]) and event["scanned_files"] >= 0, "report_schema_invalid", "search scanned_files invalid")
             _req(isinstance(event["full_scan"], bool), "report_schema_invalid", "search full_scan invalid")
             _req(event["scanned_files"] <= event["candidate_files"], "report_consistency_violation", "search scanned_files must not exceed candidate_files")
+            _req(event["outcome"] == "success" and event["response_complete"] is True and event["response_truncated"] is False, "report_consistency_violation", "frozen search class event must be complete success")
+            if event["class"] == "search_unique":
+                _req(event["result_count"] == 1, "report_consistency_violation", "frozen search_unique result_count must be 1")
+            else:
+                _req(event["result_count"] == 0, "report_consistency_violation", "frozen search_no_hit result_count must be 0")
             if fixture_kind == "authorized_existing_fixed_snapshot":
-                _req(event["outcome"] == "success" and event["response_complete"] is True and event["response_truncated"] is False, "report_consistency_violation", "frozen search class event must be complete success")
                 _req(event["full_scan"] is False, "report_consistency_violation", "frozen finite-candidate search event must not be full_scan")
                 _req(event["candidate_files"] > 0, "report_consistency_violation", "frozen search candidate_files must be positive")
                 _req(event["scanned_files"] == event["candidate_files"], "report_consistency_violation", "frozen complete search scanned_files must equal candidate_files")
-                if event["class"] == "search_unique":
-                    _req(event["result_count"] == 1, "report_consistency_violation", "frozen search_unique result_count must be 1")
-                else:
-                    _req(event["result_count"] == 0, "report_consistency_violation", "frozen search_no_hit result_count must be 0")
         else:
             _req(event["response_complete"] is None and event["response_truncated"] is None, "report_consistency_violation", "file_window complete/truncated must be null")
             _req(event["outcome"] == "success", "report_consistency_violation", "file_window event must be success in passed report")

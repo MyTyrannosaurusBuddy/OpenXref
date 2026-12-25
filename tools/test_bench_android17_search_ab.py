@@ -667,6 +667,22 @@ class HarnessTests(unittest.TestCase):
         bad["tool_sha256"] = B.LEGACY_TOOL_SHA256
         with self.assertRaises(B.BenchError):
             B.validate_public_report(bad)
+        # v2 synthetic report must also reject both-side forged class result
+        # counts after summaries/comparisons/verdict are recomputed, while not
+        # imposing authorized-only non-zero candidate/full_scan constraints.
+        for label, cls, new_value, expected_text in (
+            ("synthetic search_unique result_count=0", "search_unique", 0, "result_count must be 1"),
+            ("synthetic search_no_hit result_count=1", "search_no_hit", 1, "result_count must be 0"),
+        ):
+            bad = copy.deepcopy(self.report)
+            for event in bad["events"]:
+                if event["class"] == cls:
+                    event["result_count"] = new_value
+            rederive_report(bad)
+            with self.assertRaises(B.BenchError) as ctx:
+                B.validate_public_report(bad)
+            self.assertEqual(ctx.exception.code, "report_consistency_violation", label)
+            self.assertIn(expected_text, ctx.exception.message, label)
 
     def test_reader_independence_manifest_mounts_stats_identity_and_protected_roots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -713,6 +729,41 @@ class HarnessTests(unittest.TestCase):
                 with self.assertRaises(B.BenchError) as ctx:
                     B._validate_reader_layout(source, {"baseline": base, "candidate": hard})
                 self.assertEqual(ctx.exception.code, "reader_shared_hardlink")
+            # Existing transient sqlite-shm is still physically checked for
+            # symlink/hardlink aliasing even though content digests exclude it.
+            shm_base = base / "generations" / "gen-t" / "index.sqlite-shm"
+            shm_cand = cand / "generations" / "gen-t" / "index.sqlite-shm"
+            shm_base.write_bytes(b"shm-base")
+            try:
+                os.link(shm_base, shm_cand)
+            except OSError:
+                pass
+            else:
+                with self.assertRaises(B.BenchError) as ctx:
+                    B._validate_reader_layout(source, {"baseline": base, "candidate": cand})
+                self.assertEqual(ctx.exception.code, "reader_shared_hardlink")
+            if shm_cand.exists():
+                shm_cand.unlink()
+            try:
+                shm_cand.symlink_to(shm_base)
+            except (OSError, NotImplementedError):
+                shm_cand = None
+            if shm_cand is not None:
+                with self.assertRaises(B.BenchError) as ctx:
+                    B._validate_reader_layout(source, {"baseline": base, "candidate": cand})
+                self.assertEqual(ctx.exception.code, "reader_not_independent")
+                shm_cand.unlink()
+            # Default tempfile workdir whose temp parent is protected is rejected
+            # before mkdtemp creates any directory/file.
+            protected_tmp = root / "protected-tmp"
+            protected_tmp.mkdir()
+            with mock.patch.object(B.tempfile, "gettempdir", return_value=str(protected_tmp)), mock.patch.object(
+                B.tempfile, "mkdtemp", side_effect=AssertionError("mkdtemp must not be called")
+            ):
+                with self.assertRaises(B.BenchError) as ctx:
+                    B._ensure_private_work_dir(None, [protected_tmp])
+                self.assertEqual(ctx.exception.code, "output_inside_protected_tree")
+            self.assertEqual(list(protected_tmp.iterdir()), [])
             # Manifest mount count is observed, not a constant.
             self.assertEqual(B._manifest_identity(source, "gen-t")["mounts"], 3)
             other = fake_index(root / "othermounts", "gen-t", mounts=2)
