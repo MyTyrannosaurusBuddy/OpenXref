@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import hashlib
 import http.client
 import http.server
@@ -182,7 +183,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if args.corpus:
         args.corpus = str(Path(args.corpus).resolve())
     if args.out != "-":
-        target = Path(args.out).resolve()
+        raw_target = Path(args.out)
+        if raw_target.is_symlink():
+            fail("output_symlink", f"refusing symlink output target: {raw_target}")
+        target = Path(os.path.abspath(raw_target))
         parent = target.parent
         if not parent.exists():
             fail("output_parent_missing", f"output directory does not exist: {parent}")
@@ -1067,7 +1071,7 @@ def task_w1(ctx: dict[str, Any]) -> dict[str, Any]:
         "refs": {
             "limit": 1,
             "pages": [
-                {"complete": refs_body1["complete"], "evidence_complete": refs_body1["evidence_complete"], "next_offset": refs_body1["next_offset"], "next_cursor_present": True, "returned_references": len(refs_body1["references"])},
+                {"complete": refs_body1["complete"], "evidence_complete": refs_body1["evidence_complete"], "next_offset": refs_body1["next_offset"], "next_cursor_present": True, "next_cursor": refs_body1["next_cursor"], "returned_references": len(refs_body1["references"])},
                 {"complete": refs_body2["complete"], "evidence_complete": refs_body2["evidence_complete"], "next_cursor": refs_body2["next_cursor"], "next_offset": refs_body2["next_offset"], "returned_references": len(refs_body2["references"])},
             ],
             "references": observed_refs,
@@ -1384,6 +1388,7 @@ def task_w6(ctx: dict[str, Any]) -> dict[str, Any]:
         role = loc["role"]
         sdk_loc_by_role[role] = r_loc["structured"]["response"]
         observed_locs.append({
+            "symbol_id": sid,
             "path": loc["path"], "raw_line1": loc["line"], "raw_col1": loc["col"], "raw_end_line1": loc["end_line"], "raw_end_col1": loc["end_col"],
             "role": role, "start_byte": loc["start_byte"], "end_byte": loc["end_byte"],
         })
@@ -1409,7 +1414,9 @@ def task_w6(ctx: dict[str, Any]) -> dict[str, Any]:
         } for loc in truth["locations"]],
         key=lambda x: (x["path"], x["raw_line1"]),
     )
-    ensure(observed_locs_sorted == expected_locs_sorted, "W6 locations mismatch", {"expected": expected_locs_sorted, "actual": observed_locs_sorted})
+    compare_keys = ("path", "raw_line1", "raw_col1", "raw_end_line1", "raw_end_col1", "role", "start_byte", "end_byte")
+    observed_locs_compare = [{k: loc[k] for k in compare_keys} for loc in observed_locs_sorted]
+    ensure(observed_locs_compare == expected_locs_sorted, "W6 locations mismatch", {"expected": expected_locs_sorted, "actual": observed_locs_compare})
     exp_def_refs = truth["refs_by_role"]["definition"]
     exp_decl_refs = truth["refs_by_role"]["declaration"]
     ensure(refs_by_role["definition"]["complete"] is True and refs_by_role["definition"]["references"] == exp_def_refs["references"], "W6 definition refs mismatch (expected empty)")
@@ -2118,14 +2125,26 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(f"mcp real-project benchmark failed: {getattr(primary_error, 'code', 'error')}: {getattr(primary_error, 'message', str(primary_error))}\n")
         return 0 if report.get("ok") else 1
     try:
-        with open(args.out, "x", encoding="utf-8") as fh:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(args.out, flags, 0o644)
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
             fh.write(text)
     except FileExistsError:
         payload = {"schema": SCHEMA, "ok": False, "status": "failed", "error": {"code": "output_exists", "message": f"refusing to overwrite existing output target: {args.out}"}}
         sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return 1
     except OSError as exc:
-        payload = {"schema": SCHEMA, "ok": False, "status": "failed", "error": {"code": "output_failed", "message": f"could not write new report target {args.out}: {exc}"}}
+        if getattr(exc, "errno", None) == errno.ELOOP:
+            payload = {"schema": SCHEMA, "ok": False, "status": "failed", "error": {"code": "output_symlink", "message": f"refusing symlink output target: {args.out}"}}
+        else:
+            payload = {"schema": SCHEMA, "ok": False, "status": "failed", "error": {"code": "output_failed", "message": f"could not write new report target {args.out}: {exc}"}}
         sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return 1
     if primary_error is not None:

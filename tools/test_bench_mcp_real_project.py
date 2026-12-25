@@ -241,6 +241,70 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             calls[2]["name"], calls[3]["name"] = calls[3]["name"], calls[2]["name"]
         self.mutate_and_expect(swap, "evidence_mismatch")
 
+    def test_sdk_call_arguments_must_match_truth_and_observed_evidence(self):
+        def prefix_arg(r):
+            r["tasks"][0]["repeats"][0]["metrics"]["sdk_calls"][0]["arguments"]["prefix"] = "NO_SUCH_PREFIX"
+        self.mutate_and_expect(prefix_arg, "evidence_mismatch")
+
+        def file_path_arg(r):
+            r["tasks"][0]["repeats"][0]["metrics"]["sdk_calls"][2]["arguments"]["path"] = "kernel/sched/nonexistent.c"
+        self.mutate_and_expect(file_path_arg, "evidence_mismatch")
+
+        def search_q_arg(r):
+            r["tasks"][2]["repeats"][0]["metrics"]["sdk_calls"][0]["arguments"]["q"] = "wrong_query"
+        self.mutate_and_expect(search_q_arg, "evidence_mismatch")
+
+        def location_sid_arg(r):
+            r["tasks"][1]["repeats"][0]["metrics"]["sdk_calls"][1]["arguments"]["symbol_id"] = 999999
+        self.mutate_and_expect(location_sid_arg, "evidence_mismatch")
+
+        def xref_point_arg(r):
+            r["tasks"][5]["repeats"][0]["metrics"]["sdk_calls"][5]["arguments"]["line"] = 0
+        self.mutate_and_expect(xref_point_arg, "evidence_mismatch")
+
+        def dirty_path_arg(r):
+            r["tasks"][6]["repeats"][0]["metrics"]["sdk_calls"][4]["arguments"]["path"] = "kernel/sched/other.c"
+        self.mutate_and_expect(dirty_path_arg, "evidence_mismatch")
+
+        def cursor_value(r):
+            p1 = r["tasks"][0]["repeats"][0]["observed"]["refs"]["pages"][0]
+            p1["next_cursor"] = "tampered-cursor"
+        self.mutate_and_expect(cursor_value, "evidence_mismatch")
+
+    def test_per_call_http_bytes_must_match_unique_exchange(self):
+        def swap_response_bytes(r):
+            calls = r["tasks"][0]["repeats"][0]["metrics"]["sdk_calls"]
+            calls[0]["http_response_body_bytes"], calls[1]["http_response_body_bytes"] = calls[1]["http_response_body_bytes"], calls[0]["http_response_body_bytes"]
+        self.mutate_and_expect(swap_response_bytes, "bytes_mismatch")
+
+        def swap_request_bytes(r):
+            calls = r["tasks"][0]["repeats"][0]["metrics"]["sdk_calls"]
+            assert calls[0]["http_request_body_bytes"] != calls[6]["http_request_body_bytes"]
+            calls[0]["http_request_body_bytes"], calls[6]["http_request_body_bytes"] = calls[6]["http_request_body_bytes"], calls[0]["http_request_body_bytes"]
+        self.mutate_and_expect(swap_request_bytes, "bytes_mismatch")
+
+        def effective_bytes(r):
+            r["tasks"][0]["repeats"][0]["metrics"]["sdk_calls"][0]["effective_data_bytes"] += 1
+        self.mutate_and_expect(effective_bytes, "bytes_mismatch")
+
+    def test_recorded_exchange_query_and_direct_validation_bound_to_call(self):
+        def sdk_query(r):
+            ex = r["tasks"][0]["repeats"][0]["metrics"]["http"]["exchanges"][0]
+            ex["path"] = ex["path"].replace("prefix=sugov_update_single_freq", "prefix=NO_SUCH_PREFIX")
+        self.mutate_and_expect(sdk_query, "evidence_mismatch")
+
+        def direct_cursor_query(r):
+            ex = r["tasks"][0]["repeats"][0]["metrics"]["validation_http"]["a"]["exchanges"][4]
+            self.assertNotEqual(ex["path"], "")
+            ex["path"] = ex["path"].split("&cursor=")[0]
+        self.mutate_and_expect(direct_cursor_query, "evidence_mismatch")
+
+        def direct_bytes_swap(r):
+            exs = r["tasks"][0]["repeats"][0]["metrics"]["validation_http"]["a"]["exchanges"]
+            assert exs[0]["response_body_bytes"] != exs[1]["response_body_bytes"]
+            exs[0]["response_body_bytes"], exs[1]["response_body_bytes"] = exs[1]["response_body_bytes"], exs[0]["response_body_bytes"]
+        self.mutate_and_expect(direct_bytes_swap, "bytes_mismatch")
+
     def test_w2_partial_or_guessed_candidate_rejected(self):
         def forged_success(r):
             r["tasks"][1]["status"] = "success"
@@ -592,6 +656,46 @@ class BenchmarkCliBoundaryTest(unittest.TestCase):
             payload = json.loads(result.stdout)
             self.assertFalse(payload["ok"])
             self.assertEqual(payload["error"]["code"], "output_exists")
+
+    def test_refuses_dangling_symlink_output_without_creating_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dummy = self._dummy_binary(tmp)
+            missing_target = Path(tmp) / "missing-target.json"
+            dangling = Path(tmp) / "dangling.json"
+            try:
+                dangling.symlink_to(missing_target.name)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink creation unavailable in this environment: {exc}")
+            self.assertTrue(dangling.is_symlink())
+            result = subprocess.run(
+                [sys.executable, str(BENCH_PATH), "--binary", str(dummy), "--corpus", tmp, "--out", str(dangling)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            payload = json.loads(result.stdout)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"]["code"], "output_symlink")
+            self.assertFalse(missing_target.exists(), "dangling symlink target must not be created on refusal")
+            self.assertTrue(dangling.is_symlink(), "dangling symlink must remain untouched")
+
+            existing_target = Path(tmp) / "existing-target.json"
+            existing_target.write_text("keep-existing\n", encoding="utf-8")
+            existing_link = Path(tmp) / "existing-link.json"
+            try:
+                existing_link.symlink_to(existing_target.name)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink creation unavailable in this environment: {exc}")
+            second = subprocess.run(
+                [sys.executable, str(BENCH_PATH), "--binary", str(dummy), "--corpus", tmp, "--out", str(existing_link)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(second.returncode, 0)
+            self.assertEqual(json.loads(second.stdout)["error"]["code"], "output_symlink")
+            self.assertEqual(existing_target.read_text(encoding="utf-8"), "keep-existing\n")
 
     def test_rejects_invalid_repeats_missing_corpus_and_missing_parent(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -35,8 +35,8 @@ raw pinned Git blob / `git show` 原始字节，不从待测 MCP/HTTP 输出反�
   `083697f4d2e96898deead20e2d55372846c09530`，B
   `7dfda1f4e7cc468031a0a034213f091b6146ec5b`），任务真值由
   `git show <capture_commit>:<path>` 原始行/字节独立校验。
-- 索引 A、B 到同一临时 index 目录（A pin `gen-1798172038233`，B pin
-  `gen-1798172040419`，两代 pin 不同；`snapshot_id` 每次运行按实际索引生成，
+- 索引 A、B 到同一临时 index 目录（A pin `gen-1798173928811`，B pin
+  `gen-1798173930921`，两代 pin 不同；`snapshot_id` 每次运行按实际索引生成，
   但每个任务每一步都携带报告记录的显式 `snapshot_id`，验证器逐调用核对）。
   **索引完成之后**才在 A 的临时 worktree 末尾追加
   `DIRTY_LIVE_ONLY_MCP_BENCH_51d7` 到 `kernel/sched/fair.c` 并新增未跟踪
@@ -49,12 +49,12 @@ raw pinned Git blob / `git show` 原始字节，不从待测 MCP/HTTP 输出反�
 ## 产物、SDK 与运行环境
 
 - 机器可读结果：`docs/data/mcp-real-project-linux-v6.12-8dfdec5.results.json`
-  （schema `openxref-mcp-real-project-workflow-benchmark-v1`，333,001 bytes）
+  （schema `openxref-mcp-real-project-workflow-benchmark-v1`，325,688 bytes）
 - 冻结任务/真值清单：`tools/real-project-mcp-workflow.tasks.json`
   （schema `openxref-mcp-real-project-workflow-tasks-v1`，7 个任务）
 - Benchmark：`tools/bench-mcp-real-project.py`
 - Fail-closed 报告验证器：`tools/verify_mcp_real_project_report.py`
-- 验证器/负控与 CLI 边界测试：`tools/test_bench_mcp_real_project.py`（31 tests）
+- 验证器/负控与 CLI 边界测试：`tools/test_bench_mcp_real_project.py`（35 tests）
 - 本次归档二进制：`target/release/xref.exe`，version `0.1.0`，build commit
   `8dfdec541ea0c9253ab2827664d664786cb89afd`，**`dirty=false`**，index format
   `22`，size `21,292,544` bytes，SHA-256
@@ -124,16 +124,16 @@ bytes 及重复汇总以 artifact 为准）：
 
 | 任务 id | 真实阅读工作流 | 结果 / 分类 | `task_ms` min / median / max | `sum_sdk_call_ms` min / median / max | 单 repeat calls / HTTP req / HTTP req+resp bytes / protocol req+resp bytes / effective bytes / validation req(A+B) |
 |---|---|---|---:|---:|---|
-| `prefix_location_file_refs_chain` | prefix `sugov_update_single_freq` → 唯一候选手动显式选择（`auto_selected=false`）→ location → file 窗口 → refs `limit=1` 两页分页 → standalone refs `limit=20` vs 合并 context `[file, refs]` | `success` / `l1_heuristic_chain` / `correct` | 52.465 / 53.296 / 95.930 | 47.955 / 48.605 / 91.306 | 7 / 7 / 179+7,644 / 1,613+24,289 / 7,644 / 7+0 |
-| `ambiguous_conditional_definitions` | prefix `update_load_avg` → 两个条件同名定义均显式定位、不自动猜测 → xref `fair.c:5403:1` ambiguous 2 targets | `partial` / `partial_ambiguous_l1` / `partial` | 18.800 / 34.543 / 65.664 | 16.588 / 31.380 / 62.717 | 4 / 4 / 0+3,617 / 674+11,342 / 3,617 / 4+0 |
-| `full_text_search_and_context_batch` | L0 全文字面搜索 `detach_tasks`（7 hits）→ file 窗口 + xref 点分别读取 → 合并 context `[file, xref]` 对比单独响应与 direct POST | `success` / `l0_search_and_context_batch` / `correct` | 50.351 / 65.780 / 70.162 | 47.208 / 62.894 / 67.072 | 4 / 4 / 196+6,163 / 840+16,923 / 6,163 / 4+0 |
-| `stored_relationships_l1_absence` | L1-only 切片对 `sugov_update_single_freq` 查 stored relationships（outgoing, limit 20）→ 诚实记录空/complete/coverage；对比 context relationships item | `success` / `l1_no_scip_stored_relationships_empty` / `correct`（语义范围 `unknown` 不声称） | 44.739 / 47.125 / 48.636 | 42.234 / 45.053 / 46.551 | 3 / 3 / 121+1,046 / 588+4,835 / 1,046 / 3+0 |
-| `no_hit_unresolved_and_prefix_empty` | 负控：全文 no-hit、prefix no-match、COMMENT 位置点 xref unresolved | `success` / `negative_controls_no_hit_unresolved` / `correct`（missing/unresolved 已确认） | 26.381 / 31.677 / 46.888 | 24.588 / 29.922 / 44.685 | 3 / 3 / 0+526 / 580+3,231 / 526 / 3+0 |
-| `declaration_definition_l1_gap` | prefix `__update_load_avg_se` → pelt.c definition 与 pelt.h declaration 显式定位 → 分别 refs → call 点 xref 仅到 declaration、不虚构 definition | `partial` / `partial_declaration_definition_l1_gap` / `partial` | 63.457 / 68.751 / 94.050 | 59.848 / 65.055 / 89.195 | 6 / 6 / 0+3,164 / 997+12,238 / 3,164 / 6+0 |
-| `wrong_pin_dirty_and_generation_isolation` | 错 pin typed 409、无回退无数据；dirty worktree 排除；B 代真实 `rt.c` 隔离与跨代 pin 拒绝；全部 direct HTTP 等价 | `success` / `negative_controls_generation_isolation` / `correct` | 92.075 / 156.032 / 158.419 | 85.737 / 149.408 / 149.646 | 11 / 11 / 0+2,778 / 1,974+10,986 / 2,778 / 8+3 |
+| `prefix_location_file_refs_chain` | prefix `sugov_update_single_freq` → 唯一候选手动显式选择（`auto_selected=false`）→ location → file 窗口 → refs `limit=1` 两页分页 → standalone refs `limit=20` vs 合并 context `[file, refs]` | `success` / `l1_heuristic_chain` / `correct` | 53.382 / 80.804 / 80.935 | 48.882 / 76.388 / 76.497 | 7 / 7 / 179+7,644 / 1,613+24,289 / 7,644 / 7+0 |
+| `ambiguous_conditional_definitions` | prefix `update_load_avg` → 两个条件同名定义均显式定位、不自动猜测 → xref `fair.c:5403:1` ambiguous 2 targets | `partial` / `partial_ambiguous_l1` / `partial` | 28.441 / 50.771 / 77.667 | 26.072 / 48.102 / 74.757 | 4 / 4 / 0+3,617 / 674+11,342 / 3,617 / 4+0 |
+| `full_text_search_and_context_batch` | L0 全文字面搜索 `detach_tasks`（7 hits）→ file 窗口 + xref 点分别读取 → 合并 context `[file, xref]` 对比单独响应与 direct POST | `success` / `l0_search_and_context_batch` / `correct` | 22.338 / 24.209 / 46.549 | 19.629 / 21.148 / 42.978 | 4 / 4 / 196+6,163 / 840+16,923 / 6,163 / 4+0 |
+| `stored_relationships_l1_absence` | L1-only 切片对 `sugov_update_single_freq` 查 stored relationships（outgoing, limit 20）→ 诚实记录空/complete/coverage；对比 context relationships item | `success` / `l1_no_scip_stored_relationships_empty` / `correct`（语义范围 `unknown` 不声称） | 36.015 / 53.606 / 54.973 | 33.833 / 51.654 / 52.840 | 3 / 3 / 121+1,046 / 588+4,835 / 1,046 / 3+0 |
+| `no_hit_unresolved_and_prefix_empty` | 负控：全文 no-hit、prefix no-match、COMMENT 位置点 xref unresolved | `success` / `negative_controls_no_hit_unresolved` / `correct`（missing/unresolved 已确认） | 28.278 / 34.888 / 39.554 | 26.261 / 32.979 / 37.862 | 3 / 3 / 0+526 / 580+3,231 / 526 / 3+0 |
+| `declaration_definition_l1_gap` | prefix `__update_load_avg_se` → pelt.c definition 与 pelt.h declaration 显式定位 → 分别 refs → call 点 xref 仅到 declaration、不虚构 definition | `partial` / `partial_declaration_definition_l1_gap` / `partial` | 63.351 / 65.998 / 78.401 | 59.218 / 61.765 / 74.395 | 6 / 6 / 0+3,164 / 997+12,238 / 3,164 / 6+0 |
+| `wrong_pin_dirty_and_generation_isolation` | 错 pin typed 409、无回退无数据；dirty worktree 排除；B 代真实 `rt.c` 隔离与跨代 pin 拒绝；全部 direct HTTP 等价 | `success` / `negative_controls_generation_isolation` / `correct` | 42.437 / 105.696 / 115.504 | 36.531 / 98.980 / 108.739 | 11 / 11 / 0+2,778 / 1,974+10,986 / 2,778 / 8+3 |
 
-- 每次 repeat 跨 7 任务总 `task_ms` 原始样本 `[458.076, 502.097, 425.048]`，
-  min/median/max = **425.048 / 458.076 / 502.097 ms**（仅本机 warm 诊断）。
+- 每次 repeat 跨 7 任务总 `task_ms` 原始样本 `[416.961, 419.311, 347.525]`，
+  min/median/max = **347.525 / 416.961 / 419.311 ms**（仅本机 warm 诊断）。
 - **W1 定位/分页/合并证据**：`sugov_update_single_freq` 选中候选 identity
   `{name, scheme=l1, kind=function, lang=c, container=null}`（本次索引
   `symbol_id=1624`），location raw `kernel/sched/cpufreq_schedutil.c` line
@@ -202,21 +202,30 @@ bytes 及重复汇总以 artifact 为准）：
 
 `tools/verify_mcp_real_project_report.py` 为 fail-closed 验证器：校验冻结任务
 集合/顺序/truth 与 manifest 一致、每任务每 repeat 状态/分类/`result_category`、
-显式 pin（每个 SDK call 必须带 `snapshot_id` 且属于本次 pin）、per-task
-evidence 与 raw-blob truth、direct HTTP 等价 flag、每次 call 恰好 1 HTTP 请求、
-精确路由与 status 序列、HTTP 请求/body 字节与逐调用之和、MCP protocol 字节与
-effective 字节分离、validation 流量单独核对、SDK session setup 10 工具/0 HTTP、
-SDK 版本 1.27.0/协议版本/依赖锁、clean binary build-info、corpus A/B hash、
-capture dirty 排除标记、context merge 边界、limitations 与 timing
-min/median/max/重复总计/summary。缺失/重复/额外任务、伪造计数、伪造 partial/
-success、错 pin/错证据/错路由/错 status、dirty binary、corpus/B 代 hash 篡改、
-覆盖输出、非法 repeats 等均返回 typed JSON 错误和非零退出码；测试不依赖网络。
+显式 pin（每个 SDK call 必须带 `snapshot_id` 且属于本次 pin）、**逐任务逐调用
+精确 arguments 与真值/observed identity 绑定**（prefix/q/limit/path/文件行范围/
+xref 点/symbol_id/context items/错 pin 调用等，不允许留下与真值矛盾的调用参数）、
+per-task evidence 与 raw-blob truth、direct HTTP 等价 flag、每次 call 恰好 1 HTTP
+请求、精确路由与 status 序列、**每个 call 的 GET/query 参数与 arguments 一致，
+每个 call 的 request/response body bytes 与 effective_data_bytes 一一绑定到其
+唯一 recorded exchange**（非仅总和守恒），direct HTTP validation 亦按顺序与对应
+SDK call 的 query/请求响应字节逐项绑定、W1
+分页逐页保存上一页实际 `next_cursor` 并核验 page2 同值复用、W6 observed
+location `symbol_id` 与 location/refs 调用双向绑定、HTTP 请求/body 字节与逐调用
+之和、MCP protocol 字节与 effective 字节分离、validation 流量单独核对、SDK
+session setup 10 工具/0 HTTP、SDK 版本 1.27.0/协议版本/依赖锁、clean binary
+build-info、corpus A/B hash、capture dirty 排除标记、context merge 边界、
+limitations 与 timing min/median/max/重复总计/summary。缺失/重复/额外任务、
+伪造计数、伪造 partial/success、错 pin/错证据/错路由/错 status/错 arguments、
+交换 per-call bytes、dirty binary、corpus/B 代 hash 篡改、覆盖输出（含 dangling
+leaf symlink）、非法 repeats 等均返回 typed JSON 错误和非零退出码；测试不依赖
+网络。
 
 已执行（实际输出）：
 
 ```text
 $ python tools/test_bench_mcp_real_project.py -v
-Ran 31 tests in 2.207s
+Ran 35 tests in 2.848s
 OK
 
 $ python tools/verify_mcp_real_project_report.py --report docs/data/mcp-real-project-linux-v6.12-8dfdec5.results.json
@@ -228,8 +237,8 @@ $ python tools/verify_mcp_real_project_report.py --report docs/data/mcp-real-pro
   "success_tasks": 5,
   "partial_tasks": 2,
   "checked_repeats": 21,
-  "pin_a": "gen-1798172038233",
-  "pin_b": "gen-1798172040419",
+  "pin_a": "gen-1798173928811",
+  "pin_b": "gen-1798173930921",
   "binary_commit": "8dfdec541ea0c9253ab2827664d664786cb89afd",
   "binary_dirty": false,
   "sdk_version": "1.27.0",
@@ -261,9 +270,11 @@ python tools/verify_mcp_real_project_report.py \
 python tools/test_bench_mcp_real_project.py -v
 ```
 
-- 输出只允许新文件（`--out PATH` 已存在则拒绝并保留原文件）或 stdout
-  （`--out -`）；临时数据都在临时目录并清理。`--corpus DIR` 可离线复用已校验的
-  8 个真实文件（A 7 个 + `rt.c`）；`--fetch` 需要访问公开 raw.githubusercontent.com。
+- 输出只允许新文件（`--out PATH` 已存在则拒绝并保留原文件；leaf symlink 含
+  dangling symlink 也在 resolve 前直接拒绝且不会创建其目标，写入使用 exclusive
+  `O_CREAT|O_EXCL` + 可用时 `O_NOFOLLOW`）或 stdout（`--out -`）；临时数据都在
+  临时目录并清理。`--corpus DIR` 可离线复用已校验的 8 个真实文件（A 7 个 +
+  `rt.c`）；`--fetch` 需要访问公开 raw.githubusercontent.com。
 - 验证器支持 `--report PATH`（默认读取仓库内任务清单与 corpus manifest），也
   可显式传 `--tasks` / `--corpus-manifest`；报告重新生成时 pin 与 `task_ms` 会
   随运行变化，验证器按该次报告内部的 pin/truth/计数关系重新校验。

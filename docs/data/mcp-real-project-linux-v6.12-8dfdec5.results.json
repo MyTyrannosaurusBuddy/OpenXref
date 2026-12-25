@@ -27,7 +27,7 @@
       "extra": "unexpected hit/candidate/definition/leaked dirty or generation content; expected count is zero and verifier fails any report claiming success with extra evidence",
       "unknown": "semantic scope not evidenced by the L1-only slice (stored SCIP relationships are empty; semantic relationship graph is unknown and not claimed)"
     },
-    "elapsed_ms": 26141.339
+    "elapsed_ms": 25516.873
   },
   "tasks": [
     {
@@ -188,7 +188,7 @@
           "status": "success",
           "classification": "l1_heuristic_chain",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "auto_selected": false,
             "candidate_identity": {
               "name": "sugov_update_single_freq",
@@ -245,6 +245,7 @@
                   "evidence_complete": true,
                   "next_offset": 1,
                   "next_cursor_present": true,
+                  "next_cursor": "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
                   "returned_references": 1
                 },
                 {
@@ -376,8 +377,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 95.93,
-            "sum_sdk_call_ms": 91.306,
+            "task_ms": 53.382,
+            "sum_sdk_call_ms": 48.882,
             "sdk_call_count": 7,
             "http": {
               "requests": 7,
@@ -386,7 +387,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 225,
@@ -395,7 +396,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=1624",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=1624",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 343,
@@ -404,7 +405,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 496,
@@ -413,7 +414,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1258,
@@ -422,7 +423,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313732303338323333222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 961,
@@ -431,7 +432,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=20",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1631,
@@ -462,42 +463,42 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 225
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=1624",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=1624",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 343
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 496
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1258
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313732303338323333222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 961
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=20",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1631
@@ -522,11 +523,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "sugov_update_single_freq"
                 },
                 "is_error": false,
-                "duration_ms": 3.3,
+                "duration_ms": 3.291,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 225,
@@ -539,11 +540,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624
                 },
                 "is_error": false,
-                "duration_ms": 26.989,
+                "duration_ms": 23.298,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 343,
@@ -556,13 +557,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/cpufreq_schedutil.c",
                   "start_line": 388,
                   "end_line": 396
                 },
                 "is_error": false,
-                "duration_ms": 15.521,
+                "duration_ms": 4.831,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 496,
@@ -575,12 +576,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "limit": 1
                 },
                 "is_error": false,
-                "duration_ms": 15.855,
+                "duration_ms": 3.984,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1258,
@@ -593,13 +594,13 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "limit": 1,
-                  "cursor": "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313732303338323333222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d"
+                  "cursor": "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d"
                 },
                 "is_error": false,
-                "duration_ms": 3.773,
+                "duration_ms": 4.657,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 961,
@@ -612,12 +613,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 3.725,
+                "duration_ms": 4.599,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1631,
@@ -630,7 +631,7 @@
               {
                 "name": "openxref_context",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "items": [
                     {
                       "kind": "file",
@@ -646,7 +647,7 @@
                   ]
                 },
                 "is_error": false,
-                "duration_ms": 22.143,
+                "duration_ms": 4.222,
                 "http_requests": 1,
                 "http_request_body_bytes": 179,
                 "http_response_body_bytes": 2730,
@@ -666,7 +667,7 @@
           "status": "success",
           "classification": "l1_heuristic_chain",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "auto_selected": false,
             "candidate_identity": {
               "name": "sugov_update_single_freq",
@@ -723,6 +724,7 @@
                   "evidence_complete": true,
                   "next_offset": 1,
                   "next_cursor_present": true,
+                  "next_cursor": "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
                   "returned_references": 1
                 },
                 {
@@ -854,8 +856,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 53.296,
-            "sum_sdk_call_ms": 48.605,
+            "task_ms": 80.935,
+            "sum_sdk_call_ms": 76.497,
             "sdk_call_count": 7,
             "http": {
               "requests": 7,
@@ -864,7 +866,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 225,
@@ -873,7 +875,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=1624",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=1624",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 343,
@@ -882,7 +884,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 496,
@@ -891,7 +893,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1258,
@@ -900,7 +902,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313732303338323333222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 961,
@@ -909,7 +911,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=20",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1631,
@@ -940,42 +942,42 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 225
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=1624",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=1624",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 343
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 496
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1258
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313732303338323333222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 961
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=20",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1631
@@ -1000,11 +1002,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "sugov_update_single_freq"
                 },
                 "is_error": false,
-                "duration_ms": 15.641,
+                "duration_ms": 3.1,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 225,
@@ -1017,11 +1019,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624
                 },
                 "is_error": false,
-                "duration_ms": 3.307,
+                "duration_ms": 10.363,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 343,
@@ -1034,13 +1036,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/cpufreq_schedutil.c",
                   "start_line": 388,
                   "end_line": 396
                 },
                 "is_error": false,
-                "duration_ms": 2.877,
+                "duration_ms": 2.862,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 496,
@@ -1053,12 +1055,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "limit": 1
                 },
                 "is_error": false,
-                "duration_ms": 3.842,
+                "duration_ms": 29.559,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1258,
@@ -1071,13 +1073,13 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "limit": 1,
-                  "cursor": "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313732303338323333222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d"
+                  "cursor": "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d"
                 },
                 "is_error": false,
-                "duration_ms": 4.021,
+                "duration_ms": 3.875,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 961,
@@ -1090,12 +1092,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 14.876,
+                "duration_ms": 3.354,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1631,
@@ -1108,7 +1110,7 @@
               {
                 "name": "openxref_context",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "items": [
                     {
                       "kind": "file",
@@ -1124,7 +1126,7 @@
                   ]
                 },
                 "is_error": false,
-                "duration_ms": 4.041,
+                "duration_ms": 23.384,
                 "http_requests": 1,
                 "http_request_body_bytes": 179,
                 "http_response_body_bytes": 2730,
@@ -1144,7 +1146,7 @@
           "status": "success",
           "classification": "l1_heuristic_chain",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "auto_selected": false,
             "candidate_identity": {
               "name": "sugov_update_single_freq",
@@ -1201,6 +1203,7 @@
                   "evidence_complete": true,
                   "next_offset": 1,
                   "next_cursor_present": true,
+                  "next_cursor": "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
                   "returned_references": 1
                 },
                 {
@@ -1332,8 +1335,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 52.465,
-            "sum_sdk_call_ms": 47.955,
+            "task_ms": 80.804,
+            "sum_sdk_call_ms": 76.388,
             "sdk_call_count": 7,
             "http": {
               "requests": 7,
@@ -1342,7 +1345,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 225,
@@ -1351,7 +1354,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=1624",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=1624",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 343,
@@ -1360,7 +1363,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 496,
@@ -1369,7 +1372,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1258,
@@ -1378,7 +1381,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313732303338323333222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 961,
@@ -1387,7 +1390,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=20",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1631,
@@ -1418,42 +1421,42 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 225
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=1624",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=1624",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 343
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fcpufreq_schedutil.c&start_line=388&end_line=396",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 496
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1258
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313732303338323333222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=1&cursor=refs1%3A7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 961
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=1624&limit=20",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=1624&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1631
@@ -1478,11 +1481,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "sugov_update_single_freq"
                 },
                 "is_error": false,
-                "duration_ms": 3.991,
+                "duration_ms": 3.33,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 225,
@@ -1495,11 +1498,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624
                 },
                 "is_error": false,
-                "duration_ms": 3.201,
+                "duration_ms": 10.414,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 343,
@@ -1512,13 +1515,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/cpufreq_schedutil.c",
                   "start_line": 388,
                   "end_line": 396
                 },
                 "is_error": false,
-                "duration_ms": 3.581,
+                "duration_ms": 3.434,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 496,
@@ -1531,12 +1534,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "limit": 1
                 },
                 "is_error": false,
-                "duration_ms": 3.744,
+                "duration_ms": 28.645,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1258,
@@ -1549,13 +1552,13 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "limit": 1,
-                  "cursor": "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313732303338323333222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d"
+                  "cursor": "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373938313733393238383131222c2273796d626f6c5f6964223a313632342c226f726967696e223a6e756c6c2c2270617468223a226b65726e656c2f73636865642f637075667265715f73636865647574696c2e63222c2273746172745f62797465223a31333231372c22656e645f62797465223a31333234317d"
                 },
                 "is_error": false,
-                "duration_ms": 3.754,
+                "duration_ms": 3.758,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 961,
@@ -1568,12 +1571,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 25.609,
+                "duration_ms": 3.121,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1631,
@@ -1586,7 +1589,7 @@
               {
                 "name": "openxref_context",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "items": [
                     {
                       "kind": "file",
@@ -1602,7 +1605,7 @@
                   ]
                 },
                 "is_error": false,
-                "duration_ms": 4.075,
+                "duration_ms": 23.686,
                 "http_requests": 1,
                 "http_request_body_bytes": 179,
                 "http_response_body_bytes": 2730,
@@ -1622,23 +1625,23 @@
       "aggregate": {
         "task_ms": {
           "samples": [
-            95.93,
-            53.296,
-            52.465
+            53.382,
+            80.935,
+            80.804
           ],
-          "min_ms": 52.465,
-          "median_ms": 53.296,
-          "max_ms": 95.93
+          "min_ms": 53.382,
+          "median_ms": 80.804,
+          "max_ms": 80.935
         },
         "sum_sdk_call_ms": {
           "samples": [
-            91.306,
-            48.605,
-            47.955
+            48.882,
+            76.497,
+            76.388
           ],
-          "min_ms": 47.955,
-          "median_ms": 48.605,
-          "max_ms": 91.306
+          "min_ms": 48.882,
+          "median_ms": 76.388,
+          "max_ms": 76.497
         },
         "http_totals_over_repeats": {
           "requests": 21,
@@ -1763,7 +1766,7 @@
           "status": "partial",
           "classification": "partial_ambiguous_l1",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "auto_selected": false,
             "candidate_count": 2,
             "candidate_identity": {
@@ -1841,8 +1844,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 18.8,
-            "sum_sdk_call_ms": 16.588,
+            "task_ms": 77.667,
+            "sum_sdk_call_ms": 74.757,
             "sdk_call_count": 4,
             "http": {
               "requests": 4,
@@ -1851,7 +1854,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=update_load_avg",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=update_load_avg",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 311,
@@ -1860,7 +1863,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2495",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2495",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 325,
@@ -1869,7 +1872,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2561",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2561",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 325,
@@ -1878,7 +1881,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 2656,
@@ -1900,28 +1903,28 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=update_load_avg",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=update_load_avg",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 311
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2495",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2495",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 325
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2561",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2561",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 325
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 2656
@@ -1939,11 +1942,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "update_load_avg"
                 },
                 "is_error": false,
-                "duration_ms": 3.424,
+                "duration_ms": 8.573,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 311,
@@ -1956,11 +1959,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 2495
                 },
                 "is_error": false,
-                "duration_ms": 3.421,
+                "duration_ms": 16.053,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 325,
@@ -1973,11 +1976,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 2561
                 },
                 "is_error": false,
-                "duration_ms": 3.469,
+                "duration_ms": 30.333,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 325,
@@ -1990,13 +1993,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 5403,
                   "character": 1
                 },
                 "is_error": false,
-                "duration_ms": 6.274,
+                "duration_ms": 19.798,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 2656,
@@ -2016,7 +2019,7 @@
           "status": "partial",
           "classification": "partial_ambiguous_l1",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "auto_selected": false,
             "candidate_count": 2,
             "candidate_identity": {
@@ -2094,8 +2097,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 34.543,
-            "sum_sdk_call_ms": 31.38,
+            "task_ms": 28.441,
+            "sum_sdk_call_ms": 26.072,
             "sdk_call_count": 4,
             "http": {
               "requests": 4,
@@ -2104,7 +2107,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=update_load_avg",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=update_load_avg",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 311,
@@ -2113,7 +2116,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2495",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2495",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 325,
@@ -2122,7 +2125,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2561",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2561",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 325,
@@ -2131,7 +2134,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 2656,
@@ -2153,28 +2156,28 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=update_load_avg",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=update_load_avg",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 311
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2495",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2495",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 325
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2561",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2561",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 325
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 2656
@@ -2192,11 +2195,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "update_load_avg"
                 },
                 "is_error": false,
-                "duration_ms": 15.315,
+                "duration_ms": 3.618,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 311,
@@ -2209,11 +2212,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 2495
                 },
                 "is_error": false,
-                "duration_ms": 5.194,
+                "duration_ms": 3.103,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 325,
@@ -2226,11 +2229,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 2561
                 },
                 "is_error": false,
-                "duration_ms": 3.936,
+                "duration_ms": 3.576,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 325,
@@ -2243,13 +2246,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 5403,
                   "character": 1
                 },
                 "is_error": false,
-                "duration_ms": 6.935,
+                "duration_ms": 15.775,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 2656,
@@ -2269,7 +2272,7 @@
           "status": "partial",
           "classification": "partial_ambiguous_l1",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "auto_selected": false,
             "candidate_count": 2,
             "candidate_identity": {
@@ -2347,8 +2350,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 65.664,
-            "sum_sdk_call_ms": 62.717,
+            "task_ms": 50.771,
+            "sum_sdk_call_ms": 48.102,
             "sdk_call_count": 4,
             "http": {
               "requests": 4,
@@ -2357,7 +2360,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=update_load_avg",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=update_load_avg",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 311,
@@ -2366,7 +2369,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2495",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2495",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 325,
@@ -2375,7 +2378,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2561",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2561",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 325,
@@ -2384,7 +2387,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 2656,
@@ -2406,28 +2409,28 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=update_load_avg",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=update_load_avg",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 311
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2495",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2495",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 325
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=2561",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=2561",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 325
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=5403&character=1",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 2656
@@ -2445,11 +2448,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "update_load_avg"
                 },
                 "is_error": false,
-                "duration_ms": 30.681,
+                "duration_ms": 13.712,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 311,
@@ -2462,11 +2465,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 2495
                 },
                 "is_error": false,
-                "duration_ms": 3.873,
+                "duration_ms": 3.4,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 325,
@@ -2479,11 +2482,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 2561
                 },
                 "is_error": false,
-                "duration_ms": 10.847,
+                "duration_ms": 3.281,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 325,
@@ -2496,13 +2499,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 5403,
                   "character": 1
                 },
                 "is_error": false,
-                "duration_ms": 17.316,
+                "duration_ms": 27.709,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 2656,
@@ -2522,23 +2525,23 @@
       "aggregate": {
         "task_ms": {
           "samples": [
-            18.8,
-            34.543,
-            65.664
+            77.667,
+            28.441,
+            50.771
           ],
-          "min_ms": 18.8,
-          "median_ms": 34.543,
-          "max_ms": 65.664
+          "min_ms": 28.441,
+          "median_ms": 50.771,
+          "max_ms": 77.667
         },
         "sum_sdk_call_ms": {
           "samples": [
-            16.588,
-            31.38,
-            62.717
+            74.757,
+            26.072,
+            48.102
           ],
-          "min_ms": 16.588,
-          "median_ms": 31.38,
-          "max_ms": 62.717
+          "min_ms": 26.072,
+          "median_ms": 48.102,
+          "max_ms": 74.757
         },
         "http_totals_over_repeats": {
           "requests": 12,
@@ -2730,7 +2733,7 @@
           "status": "success",
           "classification": "l0_search_and_context_batch",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "search": {
               "q": "detach_tasks",
               "limit": 100,
@@ -2865,7 +2868,7 @@
                       "\t\tif (cfs_rq_is_idle(group_cfs_rq(se)))"
                     ],
                     "path": "kernel/sched/fair.c",
-                    "snapshot_id": "gen-1798172038233",
+                    "snapshot_id": "gen-1798173928811",
                     "start_line": 6081,
                     "total_lines": 13684
                   }
@@ -2880,7 +2883,7 @@
                     "primary_symbol_id": 3176,
                     "refs_endpoint": "/api/v1/refs",
                     "refs_for": 3176,
-                    "snapshot_id": "gen-1798172038233",
+                    "snapshot_id": "gen-1798173928811",
                     "status": "resolved",
                     "targets": [
                       {
@@ -2974,8 +2977,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 50.351,
-            "sum_sdk_call_ms": 47.208,
+            "task_ms": 22.338,
+            "sum_sdk_call_ms": 19.629,
             "sdk_call_count": 4,
             "http": {
               "requests": 4,
@@ -2984,7 +2987,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=100",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=100",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1983,
@@ -2993,7 +2996,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 369,
@@ -3002,7 +3005,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1419,
@@ -3033,21 +3036,21 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=100",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=100",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1983
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 369
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1419
@@ -3072,12 +3075,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "detach_tasks",
                   "limit": 100
                 },
                 "is_error": false,
-                "duration_ms": 7.058,
+                "duration_ms": 5.577,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1983,
@@ -3090,13 +3093,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "start_line": 6081,
                   "end_line": 6088
                 },
                 "is_error": false,
-                "duration_ms": 4.827,
+                "duration_ms": 4.424,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 369,
@@ -3109,13 +3112,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 9455,
                   "character": 12
                 },
                 "is_error": false,
-                "duration_ms": 29.4,
+                "duration_ms": 4.743,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1419,
@@ -3128,7 +3131,7 @@
               {
                 "name": "openxref_context",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "items": [
                     {
                       "kind": "file",
@@ -3145,7 +3148,7 @@
                   ]
                 },
                 "is_error": false,
-                "duration_ms": 5.923,
+                "duration_ms": 4.885,
                 "http_requests": 1,
                 "http_request_body_bytes": 196,
                 "http_response_body_bytes": 2392,
@@ -3165,7 +3168,7 @@
           "status": "success",
           "classification": "l0_search_and_context_batch",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "search": {
               "q": "detach_tasks",
               "limit": 100,
@@ -3300,7 +3303,7 @@
                       "\t\tif (cfs_rq_is_idle(group_cfs_rq(se)))"
                     ],
                     "path": "kernel/sched/fair.c",
-                    "snapshot_id": "gen-1798172038233",
+                    "snapshot_id": "gen-1798173928811",
                     "start_line": 6081,
                     "total_lines": 13684
                   }
@@ -3315,7 +3318,7 @@
                     "primary_symbol_id": 3176,
                     "refs_endpoint": "/api/v1/refs",
                     "refs_for": 3176,
-                    "snapshot_id": "gen-1798172038233",
+                    "snapshot_id": "gen-1798173928811",
                     "status": "resolved",
                     "targets": [
                       {
@@ -3409,8 +3412,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 70.162,
-            "sum_sdk_call_ms": 67.072,
+            "task_ms": 46.549,
+            "sum_sdk_call_ms": 42.978,
             "sdk_call_count": 4,
             "http": {
               "requests": 4,
@@ -3419,7 +3422,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=100",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=100",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1983,
@@ -3428,7 +3431,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 369,
@@ -3437,7 +3440,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1419,
@@ -3468,21 +3471,21 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=100",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=100",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1983
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 369
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1419
@@ -3507,12 +3510,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "detach_tasks",
                   "limit": 100
                 },
                 "is_error": false,
-                "duration_ms": 6.849,
+                "duration_ms": 6.579,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1983,
@@ -3525,13 +3528,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "start_line": 6081,
                   "end_line": 6088
                 },
                 "is_error": false,
-                "duration_ms": 11.903,
+                "duration_ms": 4.392,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 369,
@@ -3544,13 +3547,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 9455,
                   "character": 12
                 },
                 "is_error": false,
-                "duration_ms": 16.038,
+                "duration_ms": 5.486,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1419,
@@ -3563,7 +3566,7 @@
               {
                 "name": "openxref_context",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "items": [
                     {
                       "kind": "file",
@@ -3580,7 +3583,7 @@
                   ]
                 },
                 "is_error": false,
-                "duration_ms": 32.282,
+                "duration_ms": 26.521,
                 "http_requests": 1,
                 "http_request_body_bytes": 196,
                 "http_response_body_bytes": 2392,
@@ -3600,7 +3603,7 @@
           "status": "success",
           "classification": "l0_search_and_context_batch",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "search": {
               "q": "detach_tasks",
               "limit": 100,
@@ -3735,7 +3738,7 @@
                       "\t\tif (cfs_rq_is_idle(group_cfs_rq(se)))"
                     ],
                     "path": "kernel/sched/fair.c",
-                    "snapshot_id": "gen-1798172038233",
+                    "snapshot_id": "gen-1798173928811",
                     "start_line": 6081,
                     "total_lines": 13684
                   }
@@ -3750,7 +3753,7 @@
                     "primary_symbol_id": 3176,
                     "refs_endpoint": "/api/v1/refs",
                     "refs_for": 3176,
-                    "snapshot_id": "gen-1798172038233",
+                    "snapshot_id": "gen-1798173928811",
                     "status": "resolved",
                     "targets": [
                       {
@@ -3844,8 +3847,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 65.78,
-            "sum_sdk_call_ms": 62.894,
+            "task_ms": 24.209,
+            "sum_sdk_call_ms": 21.148,
             "sdk_call_count": 4,
             "http": {
               "requests": 4,
@@ -3854,7 +3857,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=100",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=100",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1983,
@@ -3863,7 +3866,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 369,
@@ -3872,7 +3875,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 1419,
@@ -3903,21 +3906,21 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=100",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=100",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1983
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=6081&end_line=6088",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 369
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=9455&character=12",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 1419
@@ -3942,12 +3945,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "detach_tasks",
                   "limit": 100
                 },
                 "is_error": false,
-                "duration_ms": 28.217,
+                "duration_ms": 6.611,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1983,
@@ -3960,13 +3963,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "start_line": 6081,
                   "end_line": 6088
                 },
                 "is_error": false,
-                "duration_ms": 13.498,
+                "duration_ms": 4.104,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 369,
@@ -3979,13 +3982,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 9455,
                   "character": 12
                 },
                 "is_error": false,
-                "duration_ms": 15.783,
+                "duration_ms": 4.821,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 1419,
@@ -3998,7 +4001,7 @@
               {
                 "name": "openxref_context",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "items": [
                     {
                       "kind": "file",
@@ -4015,7 +4018,7 @@
                   ]
                 },
                 "is_error": false,
-                "duration_ms": 5.396,
+                "duration_ms": 5.612,
                 "http_requests": 1,
                 "http_request_body_bytes": 196,
                 "http_response_body_bytes": 2392,
@@ -4035,23 +4038,23 @@
       "aggregate": {
         "task_ms": {
           "samples": [
-            50.351,
-            70.162,
-            65.78
+            22.338,
+            46.549,
+            24.209
           ],
-          "min_ms": 50.351,
-          "median_ms": 65.78,
-          "max_ms": 70.162
+          "min_ms": 22.338,
+          "median_ms": 24.209,
+          "max_ms": 46.549
         },
         "sum_sdk_call_ms": {
           "samples": [
-            47.208,
-            67.072,
-            62.894
+            19.629,
+            42.978,
+            21.148
           ],
-          "min_ms": 47.208,
-          "median_ms": 62.894,
-          "max_ms": 67.072
+          "min_ms": 19.629,
+          "median_ms": 21.148,
+          "max_ms": 42.978
         },
         "http_totals_over_repeats": {
           "requests": 12,
@@ -4101,7 +4104,7 @@
           "status": "success",
           "classification": "l1_no_scip_stored_relationships_empty",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "target_symbol": "sugov_update_single_freq",
             "selected_symbol_id": 1624,
             "direction": "outgoing",
@@ -4121,8 +4124,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 47.125,
-            "sum_sdk_call_ms": 45.053,
+            "task_ms": 54.973,
+            "sum_sdk_call_ms": 52.84,
             "sdk_call_count": 3,
             "http": {
               "requests": 3,
@@ -4131,7 +4134,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 225,
@@ -4140,7 +4143,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/relationships?snapshot_id=gen-1798172038233&symbol_id=1624&direction=outgoing&limit=20",
+                  "path": "/api/v1/relationships?snapshot_id=gen-1798173928811&symbol_id=1624&direction=outgoing&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 129,
@@ -4171,14 +4174,14 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 225
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/relationships?snapshot_id=gen-1798172038233&symbol_id=1624&direction=outgoing&limit=20",
+                    "path": "/api/v1/relationships?snapshot_id=gen-1798173928811&symbol_id=1624&direction=outgoing&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 129
@@ -4203,11 +4206,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "sugov_update_single_freq"
                 },
                 "is_error": false,
-                "duration_ms": 26.006,
+                "duration_ms": 16.843,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 225,
@@ -4220,13 +4223,13 @@
               {
                 "name": "openxref_relationships",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "direction": "outgoing",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 15.425,
+                "duration_ms": 31.875,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 129,
@@ -4239,7 +4242,7 @@
               {
                 "name": "openxref_context",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "items": [
                     {
                       "kind": "relationships",
@@ -4250,7 +4253,7 @@
                   ]
                 },
                 "is_error": false,
-                "duration_ms": 3.622,
+                "duration_ms": 4.122,
                 "http_requests": 1,
                 "http_request_body_bytes": 121,
                 "http_response_body_bytes": 692,
@@ -4270,7 +4273,7 @@
           "status": "success",
           "classification": "l1_no_scip_stored_relationships_empty",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "target_symbol": "sugov_update_single_freq",
             "selected_symbol_id": 1624,
             "direction": "outgoing",
@@ -4290,8 +4293,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 44.739,
-            "sum_sdk_call_ms": 42.234,
+            "task_ms": 53.606,
+            "sum_sdk_call_ms": 51.654,
             "sdk_call_count": 3,
             "http": {
               "requests": 3,
@@ -4300,7 +4303,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 225,
@@ -4309,7 +4312,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/relationships?snapshot_id=gen-1798172038233&symbol_id=1624&direction=outgoing&limit=20",
+                  "path": "/api/v1/relationships?snapshot_id=gen-1798173928811&symbol_id=1624&direction=outgoing&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 129,
@@ -4340,14 +4343,14 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 225
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/relationships?snapshot_id=gen-1798172038233&symbol_id=1624&direction=outgoing&limit=20",
+                    "path": "/api/v1/relationships?snapshot_id=gen-1798173928811&symbol_id=1624&direction=outgoing&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 129
@@ -4372,11 +4375,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "sugov_update_single_freq"
                 },
                 "is_error": false,
-                "duration_ms": 6.095,
+                "duration_ms": 20.882,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 225,
@@ -4389,13 +4392,13 @@
               {
                 "name": "openxref_relationships",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "direction": "outgoing",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 20.95,
+                "duration_ms": 14.836,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 129,
@@ -4408,7 +4411,7 @@
               {
                 "name": "openxref_context",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "items": [
                     {
                       "kind": "relationships",
@@ -4419,7 +4422,7 @@
                   ]
                 },
                 "is_error": false,
-                "duration_ms": 15.189,
+                "duration_ms": 15.936,
                 "http_requests": 1,
                 "http_request_body_bytes": 121,
                 "http_response_body_bytes": 692,
@@ -4439,7 +4442,7 @@
           "status": "success",
           "classification": "l1_no_scip_stored_relationships_empty",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "target_symbol": "sugov_update_single_freq",
             "selected_symbol_id": 1624,
             "direction": "outgoing",
@@ -4459,8 +4462,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 48.636,
-            "sum_sdk_call_ms": 46.551,
+            "task_ms": 36.015,
+            "sum_sdk_call_ms": 33.833,
             "sdk_call_count": 3,
             "http": {
               "requests": 3,
@@ -4469,7 +4472,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 225,
@@ -4478,7 +4481,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/relationships?snapshot_id=gen-1798172038233&symbol_id=1624&direction=outgoing&limit=20",
+                  "path": "/api/v1/relationships?snapshot_id=gen-1798173928811&symbol_id=1624&direction=outgoing&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 129,
@@ -4509,14 +4512,14 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=sugov_update_single_freq",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=sugov_update_single_freq",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 225
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/relationships?snapshot_id=gen-1798172038233&symbol_id=1624&direction=outgoing&limit=20",
+                    "path": "/api/v1/relationships?snapshot_id=gen-1798173928811&symbol_id=1624&direction=outgoing&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 129
@@ -4541,11 +4544,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "sugov_update_single_freq"
                 },
                 "is_error": false,
-                "duration_ms": 28.373,
+                "duration_ms": 25.664,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 225,
@@ -4558,13 +4561,13 @@
               {
                 "name": "openxref_relationships",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 1624,
                   "direction": "outgoing",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 14.09,
+                "duration_ms": 3.674,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 129,
@@ -4577,7 +4580,7 @@
               {
                 "name": "openxref_context",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "items": [
                     {
                       "kind": "relationships",
@@ -4588,7 +4591,7 @@
                   ]
                 },
                 "is_error": false,
-                "duration_ms": 4.088,
+                "duration_ms": 4.495,
                 "http_requests": 1,
                 "http_request_body_bytes": 121,
                 "http_response_body_bytes": 692,
@@ -4608,23 +4611,23 @@
       "aggregate": {
         "task_ms": {
           "samples": [
-            47.125,
-            44.739,
-            48.636
+            54.973,
+            53.606,
+            36.015
           ],
-          "min_ms": 44.739,
-          "median_ms": 47.125,
-          "max_ms": 48.636
+          "min_ms": 36.015,
+          "median_ms": 53.606,
+          "max_ms": 54.973
         },
         "sum_sdk_call_ms": {
           "samples": [
-            45.053,
-            42.234,
-            46.551
+            52.84,
+            51.654,
+            33.833
           ],
-          "min_ms": 42.234,
-          "median_ms": 45.053,
-          "max_ms": 46.551
+          "min_ms": 33.833,
+          "median_ms": 51.654,
+          "max_ms": 52.84
         },
         "http_totals_over_repeats": {
           "requests": 9,
@@ -4685,7 +4688,7 @@
           "status": "success",
           "classification": "negative_controls_no_hit_unresolved",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "search": {
               "q": "NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e",
               "limit": 10,
@@ -4712,8 +4715,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 26.381,
-            "sum_sdk_call_ms": 24.588,
+            "task_ms": 39.554,
+            "sum_sdk_call_ms": 37.862,
             "sdk_call_count": 3,
             "http": {
               "requests": 3,
@@ -4722,7 +4725,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 154,
@@ -4731,7 +4734,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 129,
@@ -4740,7 +4743,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 243,
@@ -4762,21 +4765,21 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 154
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 129
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 243
@@ -4794,12 +4797,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e",
                   "limit": 10
                 },
                 "is_error": false,
-                "duration_ms": 15.988,
+                "duration_ms": 3.693,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 154,
@@ -4812,12 +4815,12 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 3.6,
+                "duration_ms": 3.392,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 129,
@@ -4830,13 +4833,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 0,
                   "character": 0
                 },
                 "is_error": false,
-                "duration_ms": 5.0,
+                "duration_ms": 30.777,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 243,
@@ -4856,7 +4859,7 @@
           "status": "success",
           "classification": "negative_controls_no_hit_unresolved",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "search": {
               "q": "NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e",
               "limit": 10,
@@ -4883,8 +4886,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 46.888,
-            "sum_sdk_call_ms": 44.685,
+            "task_ms": 28.278,
+            "sum_sdk_call_ms": 26.261,
             "sdk_call_count": 3,
             "http": {
               "requests": 3,
@@ -4893,7 +4896,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 154,
@@ -4902,7 +4905,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 129,
@@ -4911,7 +4914,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 243,
@@ -4933,21 +4936,21 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 154
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 129
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 243
@@ -4965,12 +4968,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e",
                   "limit": 10
                 },
                 "is_error": false,
-                "duration_ms": 4.132,
+                "duration_ms": 3.916,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 154,
@@ -4983,12 +4986,12 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 23.384,
+                "duration_ms": 3.308,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 129,
@@ -5001,13 +5004,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 0,
                   "character": 0
                 },
                 "is_error": false,
-                "duration_ms": 17.169,
+                "duration_ms": 19.037,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 243,
@@ -5027,7 +5030,7 @@
           "status": "success",
           "classification": "negative_controls_no_hit_unresolved",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "search": {
               "q": "NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e",
               "limit": 10,
@@ -5054,8 +5057,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 31.677,
-            "sum_sdk_call_ms": 29.922,
+            "task_ms": 34.888,
+            "sum_sdk_call_ms": 32.979,
             "sdk_call_count": 3,
             "http": {
               "requests": 3,
@@ -5064,7 +5067,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 154,
@@ -5073,7 +5076,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 129,
@@ -5082,7 +5085,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 243,
@@ -5104,21 +5107,21 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e&limit=10",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 154
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 129
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=0&character=0",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 243
@@ -5136,12 +5139,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e",
                   "limit": 10
                 },
                 "is_error": false,
-                "duration_ms": 3.565,
+                "duration_ms": 3.132,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 154,
@@ -5154,12 +5157,12 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 2.706,
+                "duration_ms": 24.669,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 129,
@@ -5172,13 +5175,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 0,
                   "character": 0
                 },
                 "is_error": false,
-                "duration_ms": 23.651,
+                "duration_ms": 5.178,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 243,
@@ -5198,23 +5201,23 @@
       "aggregate": {
         "task_ms": {
           "samples": [
-            26.381,
-            46.888,
-            31.677
+            39.554,
+            28.278,
+            34.888
           ],
-          "min_ms": 26.381,
-          "median_ms": 31.677,
-          "max_ms": 46.888
+          "min_ms": 28.278,
+          "median_ms": 34.888,
+          "max_ms": 39.554
         },
         "sum_sdk_call_ms": {
           "samples": [
-            24.588,
-            44.685,
-            29.922
+            37.862,
+            26.261,
+            32.979
           ],
-          "min_ms": 24.588,
-          "median_ms": 29.922,
-          "max_ms": 44.685
+          "min_ms": 26.261,
+          "median_ms": 32.979,
+          "max_ms": 37.862
         },
         "http_totals_over_repeats": {
           "requests": 9,
@@ -5338,11 +5341,12 @@
           "status": "partial",
           "classification": "partial_declaration_definition_l1_gap",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "auto_selected": false,
             "candidate_count": 2,
             "locations": [
               {
+                "symbol_id": 3724,
                 "path": "kernel/sched/pelt.c",
                 "raw_line1": 306,
                 "raw_col1": 5,
@@ -5353,6 +5357,7 @@
                 "end_byte": 8683
               },
               {
+                "symbol_id": 3756,
                 "path": "kernel/sched/pelt.h",
                 "raw_line1": 5,
                 "raw_col1": 5,
@@ -5412,8 +5417,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 63.457,
-            "sum_sdk_call_ms": 59.848,
+            "task_ms": 63.351,
+            "sum_sdk_call_ms": 59.218,
             "sdk_call_count": 6,
             "http": {
               "requests": 6,
@@ -5422,7 +5427,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=__update_load_avg_se",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=__update_load_avg_se",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 326,
@@ -5431,7 +5436,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3724",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3724",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 323,
@@ -5440,7 +5445,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3724&limit=20",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3724&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 286,
@@ -5449,7 +5454,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3756",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3756",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 318,
@@ -5458,7 +5463,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3756&limit=20",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3756&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 947,
@@ -5467,7 +5472,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 964,
@@ -5489,42 +5494,42 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=__update_load_avg_se",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=__update_load_avg_se",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 326
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3724",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3724",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 323
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3724&limit=20",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3724&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 286
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3756",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3756",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 318
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3756&limit=20",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3756&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 947
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 964
@@ -5542,11 +5547,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "__update_load_avg_se"
                 },
                 "is_error": false,
-                "duration_ms": 4.104,
+                "duration_ms": 3.629,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 326,
@@ -5559,11 +5564,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3724
                 },
                 "is_error": false,
-                "duration_ms": 3.176,
+                "duration_ms": 3.794,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 323,
@@ -5576,12 +5581,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3724,
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 21.594,
+                "duration_ms": 15.621,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 286,
@@ -5594,11 +5599,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3756
                 },
                 "is_error": false,
-                "duration_ms": 3.736,
+                "duration_ms": 14.611,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 318,
@@ -5611,12 +5616,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3756,
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 11.621,
+                "duration_ms": 15.619,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 947,
@@ -5629,13 +5634,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 4833,
                   "character": 2
                 },
                 "is_error": false,
-                "duration_ms": 15.617,
+                "duration_ms": 5.944,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 964,
@@ -5655,11 +5660,12 @@
           "status": "partial",
           "classification": "partial_declaration_definition_l1_gap",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "auto_selected": false,
             "candidate_count": 2,
             "locations": [
               {
+                "symbol_id": 3724,
                 "path": "kernel/sched/pelt.c",
                 "raw_line1": 306,
                 "raw_col1": 5,
@@ -5670,6 +5676,7 @@
                 "end_byte": 8683
               },
               {
+                "symbol_id": 3756,
                 "path": "kernel/sched/pelt.h",
                 "raw_line1": 5,
                 "raw_col1": 5,
@@ -5729,8 +5736,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 94.05,
-            "sum_sdk_call_ms": 89.195,
+            "task_ms": 65.998,
+            "sum_sdk_call_ms": 61.765,
             "sdk_call_count": 6,
             "http": {
               "requests": 6,
@@ -5739,7 +5746,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=__update_load_avg_se",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=__update_load_avg_se",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 326,
@@ -5748,7 +5755,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3724",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3724",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 323,
@@ -5757,7 +5764,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3724&limit=20",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3724&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 286,
@@ -5766,7 +5773,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3756",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3756",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 318,
@@ -5775,7 +5782,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3756&limit=20",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3756&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 947,
@@ -5784,7 +5791,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 964,
@@ -5806,42 +5813,42 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=__update_load_avg_se",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=__update_load_avg_se",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 326
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3724",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3724",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 323
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3724&limit=20",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3724&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 286
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3756",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3756",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 318
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3756&limit=20",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3756&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 947
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 964
@@ -5859,11 +5866,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "__update_load_avg_se"
                 },
                 "is_error": false,
-                "duration_ms": 27.733,
+                "duration_ms": 24.092,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 326,
@@ -5876,11 +5883,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3724
                 },
                 "is_error": false,
-                "duration_ms": 15.27,
+                "duration_ms": 3.957,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 323,
@@ -5893,12 +5900,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3724,
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 15.131,
+                "duration_ms": 3.359,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 286,
@@ -5911,11 +5918,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3756
                 },
                 "is_error": false,
-                "duration_ms": 15.095,
+                "duration_ms": 20.831,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 318,
@@ -5928,12 +5935,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3756,
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 4.948,
+                "duration_ms": 4.192,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 947,
@@ -5946,13 +5953,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 4833,
                   "character": 2
                 },
                 "is_error": false,
-                "duration_ms": 11.018,
+                "duration_ms": 5.334,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 964,
@@ -5972,11 +5979,12 @@
           "status": "partial",
           "classification": "partial_declaration_definition_l1_gap",
           "observed": {
-            "pin": "gen-1798172038233",
+            "pin": "gen-1798173928811",
             "auto_selected": false,
             "candidate_count": 2,
             "locations": [
               {
+                "symbol_id": 3724,
                 "path": "kernel/sched/pelt.c",
                 "raw_line1": 306,
                 "raw_col1": 5,
@@ -5987,6 +5995,7 @@
                 "end_byte": 8683
               },
               {
+                "symbol_id": 3756,
                 "path": "kernel/sched/pelt.h",
                 "raw_line1": 5,
                 "raw_col1": 5,
@@ -6046,8 +6055,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 68.751,
-            "sum_sdk_call_ms": 65.055,
+            "task_ms": 78.401,
+            "sum_sdk_call_ms": 74.395,
             "sdk_call_count": 6,
             "http": {
               "requests": 6,
@@ -6056,7 +6065,7 @@
               "exchanges": [
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=__update_load_avg_se",
+                  "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=__update_load_avg_se",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 326,
@@ -6065,7 +6074,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3724",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3724",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 323,
@@ -6074,7 +6083,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3724&limit=20",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3724&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 286,
@@ -6083,7 +6092,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3756",
+                  "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3756",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 318,
@@ -6092,7 +6101,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3756&limit=20",
+                  "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3756&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 947,
@@ -6101,7 +6110,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
+                  "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 964,
@@ -6123,42 +6132,42 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798172038233&prefix=__update_load_avg_se",
+                    "path": "/api/v1/symbols/name-prefix?snapshot_id=gen-1798173928811&prefix=__update_load_avg_se",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 326
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3724",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3724",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 323
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3724&limit=20",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3724&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 286
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798172038233&symbol_id=3756",
+                    "path": "/api/v1/symbols/location?snapshot_id=gen-1798173928811&symbol_id=3756",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 318
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/refs?snapshot_id=gen-1798172038233&symbol_id=3756&limit=20",
+                    "path": "/api/v1/refs?snapshot_id=gen-1798173928811&symbol_id=3756&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 947
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/xref?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
+                    "path": "/api/v1/xref?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&line=4833&character=2",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 964
@@ -6176,11 +6185,11 @@
               {
                 "name": "openxref_symbols_prefix",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "prefix": "__update_load_avg_se"
                 },
                 "is_error": false,
-                "duration_ms": 13.525,
+                "duration_ms": 11.638,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 326,
@@ -6193,11 +6202,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3724
                 },
                 "is_error": false,
-                "duration_ms": 15.794,
+                "duration_ms": 15.195,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 323,
@@ -6210,12 +6219,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3724,
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 3.609,
+                "duration_ms": 15.561,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 286,
@@ -6228,11 +6237,11 @@
               {
                 "name": "openxref_symbols_location",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3756
                 },
                 "is_error": false,
-                "duration_ms": 3.143,
+                "duration_ms": 3.437,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 318,
@@ -6245,12 +6254,12 @@
               {
                 "name": "openxref_refs",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "symbol_id": 3756,
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 23.807,
+                "duration_ms": 3.608,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 947,
@@ -6263,13 +6272,13 @@
               {
                 "name": "openxref_xref",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "line": 4833,
                   "character": 2
                 },
                 "is_error": false,
-                "duration_ms": 5.177,
+                "duration_ms": 24.956,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 964,
@@ -6289,23 +6298,23 @@
       "aggregate": {
         "task_ms": {
           "samples": [
-            63.457,
-            94.05,
-            68.751
+            63.351,
+            65.998,
+            78.401
           ],
-          "min_ms": 63.457,
-          "median_ms": 68.751,
-          "max_ms": 94.05
+          "min_ms": 63.351,
+          "median_ms": 65.998,
+          "max_ms": 78.401
         },
         "sum_sdk_call_ms": {
           "samples": [
-            59.848,
-            89.195,
-            65.055
+            59.218,
+            61.765,
+            74.395
           ],
-          "min_ms": 59.848,
-          "median_ms": 65.055,
-          "max_ms": 89.195
+          "min_ms": 59.218,
+          "median_ms": 61.765,
+          "max_ms": 74.395
         },
         "http_totals_over_repeats": {
           "requests": 18,
@@ -6479,8 +6488,8 @@
           "status": "success",
           "classification": "negative_controls_generation_isolation",
           "observed": {
-            "pin_a": "gen-1798172038233",
-            "pin_b": "gen-1798172040419",
+            "pin_a": "gen-1798173928811",
+            "pin_b": "gen-1798173930921",
             "wrong_pin_calls": [
               {
                 "tool": "openxref_search",
@@ -6548,8 +6557,8 @@
               "retryable": false
             },
             "generation_b": {
-              "pin_a": "gen-1798172038233",
-              "pin_b": "gen-1798172040419",
+              "pin_a": "gen-1798173928811",
+              "pin_b": "gen-1798173930921",
               "pins_differ": true,
               "search": {
                 "q": "pick_next_rt_entity",
@@ -6617,8 +6626,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 156.032,
-            "sum_sdk_call_ms": 149.646,
+            "task_ms": 105.696,
+            "sum_sdk_call_ms": 98.98,
             "sdk_call_count": 11,
             "http": {
               "requests": 11,
@@ -6645,7 +6654,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 434,
@@ -6654,7 +6663,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 154,
@@ -6663,7 +6672,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
                   "request_body_bytes": 0,
                   "status": 404,
                   "response_body_bytes": 105,
@@ -6672,7 +6681,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=pick_next_rt_entity&limit=20",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=pick_next_rt_entity&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 154,
@@ -6681,7 +6690,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Frt.c",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Frt.c",
                   "request_body_bytes": 0,
                   "status": 404,
                   "response_body_bytes": 82,
@@ -6690,7 +6699,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
                   "request_body_bytes": 0,
                   "status": 409,
                   "response_body_bytes": 128,
@@ -6699,7 +6708,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172040419&q=pick_next_rt_entity&limit=20",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173930921&q=pick_next_rt_entity&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 671,
@@ -6708,7 +6717,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 606,
@@ -6717,7 +6726,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=10",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=10",
                   "request_body_bytes": 0,
                   "status": 409,
                   "response_body_bytes": 128,
@@ -6753,42 +6762,42 @@
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 434
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 154
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
                     "status": 404,
                     "request_body_bytes": 0,
                     "response_body_bytes": 105
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=pick_next_rt_entity&limit=20",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=pick_next_rt_entity&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 154
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Frt.c",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Frt.c",
                     "status": 404,
                     "request_body_bytes": 0,
                     "response_body_bytes": 82
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
                     "status": 409,
                     "request_body_bytes": 0,
                     "response_body_bytes": 128
@@ -6802,21 +6811,21 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172040419&q=pick_next_rt_entity&limit=20",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173930921&q=pick_next_rt_entity&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 671
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 606
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=10",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=10",
                     "status": 409,
                     "request_body_bytes": 0,
                     "response_body_bytes": 128
@@ -6833,7 +6842,7 @@
                   "limit": 10
                 },
                 "is_error": true,
-                "duration_ms": 3.191,
+                "duration_ms": 13.453,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 158,
@@ -6851,7 +6860,7 @@
                   "limit": 1
                 },
                 "is_error": true,
-                "duration_ms": 20.608,
+                "duration_ms": 14.857,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 158,
@@ -6864,13 +6873,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "start_line": 13670,
                   "end_line": 13684
                 },
                 "is_error": false,
-                "duration_ms": 3.777,
+                "duration_ms": 3.831,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 434,
@@ -6883,12 +6892,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "DIRTY_LIVE_ONLY_MCP_BENCH_51d7",
                   "limit": 10
                 },
                 "is_error": false,
-                "duration_ms": 11.122,
+                "duration_ms": 11.374,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 154,
@@ -6901,11 +6910,11 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/dirty_live_only_mcp_bench.c"
                 },
                 "is_error": true,
-                "duration_ms": 15.441,
+                "duration_ms": 14.965,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 105,
@@ -6918,12 +6927,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "pick_next_rt_entity",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 31.904,
+                "duration_ms": 3.941,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 154,
@@ -6936,11 +6945,11 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/rt.c"
                 },
                 "is_error": true,
-                "duration_ms": 29.184,
+                "duration_ms": 10.705,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 82,
@@ -6953,13 +6962,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172040419",
+                  "snapshot_id": "gen-1798173930921",
                   "path": "kernel/sched/fair.c",
                   "start_line": 0,
                   "end_line": 5
                 },
                 "is_error": true,
-                "duration_ms": 3.727,
+                "duration_ms": 15.279,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 128,
@@ -6972,12 +6981,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172040419",
+                  "snapshot_id": "gen-1798173930921",
                   "q": "pick_next_rt_entity",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 4.174,
+                "duration_ms": 4.673,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 671,
@@ -6990,13 +6999,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172040419",
+                  "snapshot_id": "gen-1798173930921",
                   "path": "kernel/sched/rt.c",
                   "start_line": 1698,
                   "end_line": 1714
                 },
                 "is_error": false,
-                "duration_ms": 23.423,
+                "duration_ms": 3.288,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 606,
@@ -7009,12 +7018,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "detach_tasks",
                   "limit": 10
                 },
                 "is_error": true,
-                "duration_ms": 3.095,
+                "duration_ms": 2.614,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 128,
@@ -7034,8 +7043,8 @@
           "status": "success",
           "classification": "negative_controls_generation_isolation",
           "observed": {
-            "pin_a": "gen-1798172038233",
-            "pin_b": "gen-1798172040419",
+            "pin_a": "gen-1798173928811",
+            "pin_b": "gen-1798173930921",
             "wrong_pin_calls": [
               {
                 "tool": "openxref_search",
@@ -7103,8 +7112,8 @@
               "retryable": false
             },
             "generation_b": {
-              "pin_a": "gen-1798172038233",
-              "pin_b": "gen-1798172040419",
+              "pin_a": "gen-1798173928811",
+              "pin_b": "gen-1798173930921",
               "pins_differ": true,
               "search": {
                 "q": "pick_next_rt_entity",
@@ -7172,8 +7181,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 158.419,
-            "sum_sdk_call_ms": 149.408,
+            "task_ms": 115.504,
+            "sum_sdk_call_ms": 108.739,
             "sdk_call_count": 11,
             "http": {
               "requests": 11,
@@ -7200,7 +7209,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 434,
@@ -7209,7 +7218,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 154,
@@ -7218,7 +7227,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
                   "request_body_bytes": 0,
                   "status": 404,
                   "response_body_bytes": 105,
@@ -7227,7 +7236,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=pick_next_rt_entity&limit=20",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=pick_next_rt_entity&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 154,
@@ -7236,7 +7245,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Frt.c",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Frt.c",
                   "request_body_bytes": 0,
                   "status": 404,
                   "response_body_bytes": 82,
@@ -7245,7 +7254,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
                   "request_body_bytes": 0,
                   "status": 409,
                   "response_body_bytes": 128,
@@ -7254,7 +7263,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172040419&q=pick_next_rt_entity&limit=20",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173930921&q=pick_next_rt_entity&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 671,
@@ -7263,7 +7272,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 606,
@@ -7272,7 +7281,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=10",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=10",
                   "request_body_bytes": 0,
                   "status": 409,
                   "response_body_bytes": 128,
@@ -7308,42 +7317,42 @@
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 434
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 154
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
                     "status": 404,
                     "request_body_bytes": 0,
                     "response_body_bytes": 105
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=pick_next_rt_entity&limit=20",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=pick_next_rt_entity&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 154
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Frt.c",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Frt.c",
                     "status": 404,
                     "request_body_bytes": 0,
                     "response_body_bytes": 82
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
                     "status": 409,
                     "request_body_bytes": 0,
                     "response_body_bytes": 128
@@ -7357,21 +7366,21 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172040419&q=pick_next_rt_entity&limit=20",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173930921&q=pick_next_rt_entity&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 671
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 606
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=10",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=10",
                     "status": 409,
                     "request_body_bytes": 0,
                     "response_body_bytes": 128
@@ -7388,7 +7397,7 @@
                   "limit": 10
                 },
                 "is_error": true,
-                "duration_ms": 27.33,
+                "duration_ms": 24.229,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 158,
@@ -7406,7 +7415,7 @@
                   "limit": 1
                 },
                 "is_error": true,
-                "duration_ms": 3.341,
+                "duration_ms": 14.329,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 158,
@@ -7419,13 +7428,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "start_line": 13670,
                   "end_line": 13684
                 },
                 "is_error": false,
-                "duration_ms": 27.773,
+                "duration_ms": 4.58,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 434,
@@ -7438,12 +7447,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "DIRTY_LIVE_ONLY_MCP_BENCH_51d7",
                   "limit": 10
                 },
                 "is_error": false,
-                "duration_ms": 13.602,
+                "duration_ms": 3.486,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 154,
@@ -7456,11 +7465,11 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/dirty_live_only_mcp_bench.c"
                 },
                 "is_error": true,
-                "duration_ms": 15.505,
+                "duration_ms": 5.235,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 105,
@@ -7473,12 +7482,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "pick_next_rt_entity",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 14.551,
+                "duration_ms": 16.168,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 154,
@@ -7491,11 +7500,11 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/rt.c"
                 },
                 "is_error": true,
-                "duration_ms": 3.558,
+                "duration_ms": 3.149,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 82,
@@ -7508,13 +7517,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172040419",
+                  "snapshot_id": "gen-1798173930921",
                   "path": "kernel/sched/fair.c",
                   "start_line": 0,
                   "end_line": 5
                 },
                 "is_error": true,
-                "duration_ms": 25.903,
+                "duration_ms": 26.493,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 128,
@@ -7527,12 +7536,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172040419",
+                  "snapshot_id": "gen-1798173930921",
                   "q": "pick_next_rt_entity",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 4.738,
+                "duration_ms": 5.058,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 671,
@@ -7545,13 +7554,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172040419",
+                  "snapshot_id": "gen-1798173930921",
                   "path": "kernel/sched/rt.c",
                   "start_line": 1698,
                   "end_line": 1714
                 },
                 "is_error": false,
-                "duration_ms": 9.642,
+                "duration_ms": 3.276,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 606,
@@ -7564,12 +7573,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "detach_tasks",
                   "limit": 10
                 },
                 "is_error": true,
-                "duration_ms": 3.465,
+                "duration_ms": 2.736,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 128,
@@ -7589,8 +7598,8 @@
           "status": "success",
           "classification": "negative_controls_generation_isolation",
           "observed": {
-            "pin_a": "gen-1798172038233",
-            "pin_b": "gen-1798172040419",
+            "pin_a": "gen-1798173928811",
+            "pin_b": "gen-1798173930921",
             "wrong_pin_calls": [
               {
                 "tool": "openxref_search",
@@ -7658,8 +7667,8 @@
               "retryable": false
             },
             "generation_b": {
-              "pin_a": "gen-1798172038233",
-              "pin_b": "gen-1798172040419",
+              "pin_a": "gen-1798173928811",
+              "pin_b": "gen-1798173930921",
               "pins_differ": true,
               "search": {
                 "q": "pick_next_rt_entity",
@@ -7727,8 +7736,8 @@
             "http_parity_ok": true
           },
           "metrics": {
-            "task_ms": 92.075,
-            "sum_sdk_call_ms": 85.737,
+            "task_ms": 42.437,
+            "sum_sdk_call_ms": 36.531,
             "sdk_call_count": 11,
             "http": {
               "requests": 11,
@@ -7755,7 +7764,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 434,
@@ -7764,7 +7773,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 154,
@@ -7773,7 +7782,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
                   "request_body_bytes": 0,
                   "status": 404,
                   "response_body_bytes": 105,
@@ -7782,7 +7791,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=pick_next_rt_entity&limit=20",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=pick_next_rt_entity&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 154,
@@ -7791,7 +7800,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Frt.c",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Frt.c",
                   "request_body_bytes": 0,
                   "status": 404,
                   "response_body_bytes": 82,
@@ -7800,7 +7809,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
                   "request_body_bytes": 0,
                   "status": 409,
                   "response_body_bytes": 128,
@@ -7809,7 +7818,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172040419&q=pick_next_rt_entity&limit=20",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173930921&q=pick_next_rt_entity&limit=20",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 671,
@@ -7818,7 +7827,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
+                  "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
                   "request_body_bytes": 0,
                   "status": 200,
                   "response_body_bytes": 606,
@@ -7827,7 +7836,7 @@
                 },
                 {
                   "method": "GET",
-                  "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=10",
+                  "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=10",
                   "request_body_bytes": 0,
                   "status": 409,
                   "response_body_bytes": 128,
@@ -7863,42 +7872,42 @@
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Ffair.c&start_line=13670&end_line=13684",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 434
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=DIRTY_LIVE_ONLY_MCP_BENCH_51d7&limit=10",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 154
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Fdirty_live_only_mcp_bench.c",
                     "status": 404,
                     "request_body_bytes": 0,
                     "response_body_bytes": 105
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=pick_next_rt_entity&limit=20",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=pick_next_rt_entity&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 154
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172038233&path=kernel%2Fsched%2Frt.c",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173928811&path=kernel%2Fsched%2Frt.c",
                     "status": 404,
                     "request_body_bytes": 0,
                     "response_body_bytes": 82
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Ffair.c&start_line=0&end_line=5",
                     "status": 409,
                     "request_body_bytes": 0,
                     "response_body_bytes": 128
@@ -7912,21 +7921,21 @@
                 "exchanges": [
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172040419&q=pick_next_rt_entity&limit=20",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173930921&q=pick_next_rt_entity&limit=20",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 671
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/file?snapshot_id=gen-1798172040419&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
+                    "path": "/api/v1/file?snapshot_id=gen-1798173930921&path=kernel%2Fsched%2Frt.c&start_line=1698&end_line=1714",
                     "status": 200,
                     "request_body_bytes": 0,
                     "response_body_bytes": 606
                   },
                   {
                     "method": "GET",
-                    "path": "/api/v1/search?snapshot_id=gen-1798172038233&q=detach_tasks&limit=10",
+                    "path": "/api/v1/search?snapshot_id=gen-1798173928811&q=detach_tasks&limit=10",
                     "status": 409,
                     "request_body_bytes": 0,
                     "response_body_bytes": 128
@@ -7943,7 +7952,7 @@
                   "limit": 10
                 },
                 "is_error": true,
-                "duration_ms": 24.736,
+                "duration_ms": 3.349,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 158,
@@ -7961,7 +7970,7 @@
                   "limit": 1
                 },
                 "is_error": true,
-                "duration_ms": 2.896,
+                "duration_ms": 2.626,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 158,
@@ -7974,13 +7983,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/fair.c",
                   "start_line": 13670,
                   "end_line": 13684
                 },
                 "is_error": false,
-                "duration_ms": 3.568,
+                "duration_ms": 3.563,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 434,
@@ -7993,12 +8002,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "DIRTY_LIVE_ONLY_MCP_BENCH_51d7",
                   "limit": 10
                 },
                 "is_error": false,
-                "duration_ms": 3.258,
+                "duration_ms": 3.122,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 154,
@@ -8011,11 +8020,11 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/dirty_live_only_mcp_bench.c"
                 },
                 "is_error": true,
-                "duration_ms": 19.483,
+                "duration_ms": 3.727,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 105,
@@ -8028,12 +8037,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "pick_next_rt_entity",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 16.035,
+                "duration_ms": 3.963,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 154,
@@ -8046,11 +8055,11 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "path": "kernel/sched/rt.c"
                 },
                 "is_error": true,
-                "duration_ms": 2.968,
+                "duration_ms": 2.781,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 82,
@@ -8063,13 +8072,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172040419",
+                  "snapshot_id": "gen-1798173930921",
                   "path": "kernel/sched/fair.c",
                   "start_line": 0,
                   "end_line": 5
                 },
                 "is_error": true,
-                "duration_ms": 2.885,
+                "duration_ms": 2.859,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 128,
@@ -8082,12 +8091,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172040419",
+                  "snapshot_id": "gen-1798173930921",
                   "q": "pick_next_rt_entity",
                   "limit": 20
                 },
                 "is_error": false,
-                "duration_ms": 3.839,
+                "duration_ms": 4.391,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 671,
@@ -8100,13 +8109,13 @@
               {
                 "name": "openxref_file",
                 "arguments": {
-                  "snapshot_id": "gen-1798172040419",
+                  "snapshot_id": "gen-1798173930921",
                   "path": "kernel/sched/rt.c",
                   "start_line": 1698,
                   "end_line": 1714
                 },
                 "is_error": false,
-                "duration_ms": 3.359,
+                "duration_ms": 3.211,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 606,
@@ -8119,12 +8128,12 @@
               {
                 "name": "openxref_search",
                 "arguments": {
-                  "snapshot_id": "gen-1798172038233",
+                  "snapshot_id": "gen-1798173928811",
                   "q": "detach_tasks",
                   "limit": 10
                 },
                 "is_error": true,
-                "duration_ms": 2.71,
+                "duration_ms": 2.939,
                 "http_requests": 1,
                 "http_request_body_bytes": 0,
                 "http_response_body_bytes": 128,
@@ -8144,23 +8153,23 @@
       "aggregate": {
         "task_ms": {
           "samples": [
-            156.032,
-            158.419,
-            92.075
+            105.696,
+            115.504,
+            42.437
           ],
-          "min_ms": 92.075,
-          "median_ms": 156.032,
-          "max_ms": 158.419
+          "min_ms": 42.437,
+          "median_ms": 105.696,
+          "max_ms": 115.504
         },
         "sum_sdk_call_ms": {
           "samples": [
-            149.646,
-            149.408,
-            85.737
+            98.98,
+            108.739,
+            36.531
           ],
-          "min_ms": 85.737,
-          "median_ms": 149.408,
-          "max_ms": 149.646
+          "min_ms": 36.531,
+          "median_ms": 98.98,
+          "max_ms": 108.739
         },
         "http_totals_over_repeats": {
           "requests": 33,
@@ -8239,7 +8248,7 @@
       "dirty_label": "false",
       "index_format": 22
     },
-    "repo_head": "aac461b72ff3366e0fcfc72d4d7d2625fde369ad"
+    "repo_head": "12441f6ff0f7e4fd3e47c216ec4cf1705b57dcaa"
   },
   "sdk": {
     "distribution": "mcp",
@@ -8330,8 +8339,8 @@
     }
   },
   "index": {
-    "pin_a": "gen-1798172038233",
-    "pin_b": "gen-1798172040419",
+    "pin_a": "gen-1798173928811",
+    "pin_b": "gen-1798173930921",
     "pins_differ": true,
     "index_format": 22,
     "task_manifest_schema": "openxref-mcp-real-project-workflow-tasks-v1",
@@ -8386,156 +8395,156 @@
     "per_task_task_ms": {
       "prefix_location_file_refs_chain": {
         "samples": [
-          95.93,
-          53.296,
-          52.465
+          53.382,
+          80.935,
+          80.804
         ],
-        "min_ms": 52.465,
-        "median_ms": 53.296,
-        "max_ms": 95.93
+        "min_ms": 53.382,
+        "median_ms": 80.804,
+        "max_ms": 80.935
       },
       "ambiguous_conditional_definitions": {
         "samples": [
-          18.8,
-          34.543,
-          65.664
+          77.667,
+          28.441,
+          50.771
         ],
-        "min_ms": 18.8,
-        "median_ms": 34.543,
-        "max_ms": 65.664
+        "min_ms": 28.441,
+        "median_ms": 50.771,
+        "max_ms": 77.667
       },
       "full_text_search_and_context_batch": {
         "samples": [
-          50.351,
-          70.162,
-          65.78
+          22.338,
+          46.549,
+          24.209
         ],
-        "min_ms": 50.351,
-        "median_ms": 65.78,
-        "max_ms": 70.162
+        "min_ms": 22.338,
+        "median_ms": 24.209,
+        "max_ms": 46.549
       },
       "stored_relationships_l1_absence": {
         "samples": [
-          47.125,
-          44.739,
-          48.636
+          54.973,
+          53.606,
+          36.015
         ],
-        "min_ms": 44.739,
-        "median_ms": 47.125,
-        "max_ms": 48.636
+        "min_ms": 36.015,
+        "median_ms": 53.606,
+        "max_ms": 54.973
       },
       "no_hit_unresolved_and_prefix_empty": {
         "samples": [
-          26.381,
-          46.888,
-          31.677
+          39.554,
+          28.278,
+          34.888
         ],
-        "min_ms": 26.381,
-        "median_ms": 31.677,
-        "max_ms": 46.888
+        "min_ms": 28.278,
+        "median_ms": 34.888,
+        "max_ms": 39.554
       },
       "declaration_definition_l1_gap": {
         "samples": [
-          63.457,
-          94.05,
-          68.751
+          63.351,
+          65.998,
+          78.401
         ],
-        "min_ms": 63.457,
-        "median_ms": 68.751,
-        "max_ms": 94.05
+        "min_ms": 63.351,
+        "median_ms": 65.998,
+        "max_ms": 78.401
       },
       "wrong_pin_dirty_and_generation_isolation": {
         "samples": [
-          156.032,
-          158.419,
-          92.075
+          105.696,
+          115.504,
+          42.437
         ],
-        "min_ms": 92.075,
-        "median_ms": 156.032,
-        "max_ms": 158.419
+        "min_ms": 42.437,
+        "median_ms": 105.696,
+        "max_ms": 115.504
       }
     },
     "per_task_sum_sdk_call_ms": {
       "prefix_location_file_refs_chain": {
         "samples": [
-          91.306,
-          48.605,
-          47.955
+          48.882,
+          76.497,
+          76.388
         ],
-        "min_ms": 47.955,
-        "median_ms": 48.605,
-        "max_ms": 91.306
+        "min_ms": 48.882,
+        "median_ms": 76.388,
+        "max_ms": 76.497
       },
       "ambiguous_conditional_definitions": {
         "samples": [
-          16.588,
-          31.38,
-          62.717
+          74.757,
+          26.072,
+          48.102
         ],
-        "min_ms": 16.588,
-        "median_ms": 31.38,
-        "max_ms": 62.717
+        "min_ms": 26.072,
+        "median_ms": 48.102,
+        "max_ms": 74.757
       },
       "full_text_search_and_context_batch": {
         "samples": [
-          47.208,
-          67.072,
-          62.894
+          19.629,
+          42.978,
+          21.148
         ],
-        "min_ms": 47.208,
-        "median_ms": 62.894,
-        "max_ms": 67.072
+        "min_ms": 19.629,
+        "median_ms": 21.148,
+        "max_ms": 42.978
       },
       "stored_relationships_l1_absence": {
         "samples": [
-          45.053,
-          42.234,
-          46.551
+          52.84,
+          51.654,
+          33.833
         ],
-        "min_ms": 42.234,
-        "median_ms": 45.053,
-        "max_ms": 46.551
+        "min_ms": 33.833,
+        "median_ms": 51.654,
+        "max_ms": 52.84
       },
       "no_hit_unresolved_and_prefix_empty": {
         "samples": [
-          24.588,
-          44.685,
-          29.922
+          37.862,
+          26.261,
+          32.979
         ],
-        "min_ms": 24.588,
-        "median_ms": 29.922,
-        "max_ms": 44.685
+        "min_ms": 26.261,
+        "median_ms": 32.979,
+        "max_ms": 37.862
       },
       "declaration_definition_l1_gap": {
         "samples": [
-          59.848,
-          89.195,
-          65.055
+          59.218,
+          61.765,
+          74.395
         ],
-        "min_ms": 59.848,
-        "median_ms": 65.055,
-        "max_ms": 89.195
+        "min_ms": 59.218,
+        "median_ms": 61.765,
+        "max_ms": 74.395
       },
       "wrong_pin_dirty_and_generation_isolation": {
         "samples": [
-          149.646,
-          149.408,
-          85.737
+          98.98,
+          108.739,
+          36.531
         ],
-        "min_ms": 85.737,
-        "median_ms": 149.408,
-        "max_ms": 149.646
+        "min_ms": 36.531,
+        "median_ms": 98.98,
+        "max_ms": 108.739
       }
     },
     "repeat_total_task_ms": {
       "samples": [
-        458.076,
-        502.097,
-        425.048
+        416.961,
+        419.311,
+        347.525
       ],
-      "min_ms": 425.048,
-      "median_ms": 458.076,
-      "max_ms": 502.097
+      "min_ms": 347.525,
+      "median_ms": 416.961,
+      "max_ms": 419.311
     },
     "timing_definition": "task_ms is wall time from the first official SDK stdio tool call through completion of the task's last in-task tool response, including official SDK/stdio transport overhead, loopback proxy HTTP, and in-process Python validation between calls; excludes direct HTTP validation traffic, server/index/capture startup, truth-manifest checks, and warmup. sum_sdk_call_ms is the sum of per-call SDK call_tool durations. Diagnostic only, not production SLO."
   },

@@ -17,6 +17,7 @@ import json
 import math
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -379,6 +380,26 @@ def route_of(exchange: dict[str, Any]) -> tuple[str, str]:
     return (str(method), path.split("?", 1)[0])
 
 
+def validate_exchange_matches_arguments(exchange: dict[str, Any], arguments: dict[str, Any], label: str, index: int) -> None:
+    method = exchange.get("method")
+    path = exchange.get("path")
+    parsed = urllib.parse.urlsplit(path)
+    if method == "GET":
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        require(all(len(values) == 1 for values in query.values()), "evidence_mismatch", f"{label}: GET exchange[{index}] has duplicate/ambiguous query params", path)
+        actual = {key: values[0] for key, values in query.items()}
+        expected = {
+            key: ("true" if value is True else "false" if value is False else str(value))
+            for key, value in arguments.items()
+        }
+        require(actual == expected, "evidence_mismatch", f"{label}: recorded GET exchange[{index}] query does not match SDK call arguments", {"actual": actual, "expected": expected})
+    elif method == "POST":
+        require(parsed.path == "/api/v1/context", "http_route_mismatch", f"{label}: unexpected POST route for exchange[{index}]", parsed.path)
+        require("snapshot_id" in arguments and isinstance(arguments.get("items"), list), "evidence_mismatch", f"{label}: POST context exchange[{index}] arguments missing snapshot_id/items", arguments)
+    else:
+        raise VerifyError("http_route_mismatch", f"{label}: unsupported method for exchange[{index}]", method)
+
+
 def validate_route_sequence(
     exchanges: list[dict[str, Any]],
     expected_routes: list[tuple[str, str]],
@@ -445,12 +466,19 @@ def validate_metrics(metrics: Any, task_id: str, label: str, repeat: dict[str, A
     sum_call_duration = 0.0
     for i, raw in enumerate(sdk_calls):
         c = require_dict(raw, "count_mismatch", f"{label}.sdk_calls[{i}]")
+        ex = http["exchanges"][i]
         require(c.get("name") in TOOL_NAMES, "evidence_mismatch", f"{label}: unknown SDK tool name", c.get("name"))
         require(isinstance(c.get("arguments"), dict), "evidence_mismatch", f"{label}: SDK call arguments missing")
+        require("snapshot_id" in c["arguments"], "pin_mismatch", f"{label}: SDK call[{i}] {c.get('name')} missing explicit snapshot_id")
+        validate_exchange_matches_arguments(ex, c["arguments"], f"{label}.http", i)
         require(isinstance(c.get("is_error"), bool), "evidence_mismatch", f"{label}: is_error must be bool")
         require(require_int(c.get("http_requests"), "count_mismatch", "call http_requests", minimum=0) == 1, "count_mismatch", f"{label}: each SDK tool call must issue exactly one HTTP request", c)
-        sum_call_http_req += require_int(c.get("http_request_body_bytes"), "bytes_mismatch", "call http_request_body_bytes", minimum=0)
-        sum_call_http_resp += require_int(c.get("http_response_body_bytes"), "bytes_mismatch", "call http_response_body_bytes", minimum=0)
+        call_req_bytes = require_int(c.get("http_request_body_bytes"), "bytes_mismatch", "call http_request_body_bytes", minimum=0)
+        call_resp_bytes = require_int(c.get("http_response_body_bytes"), "bytes_mismatch", "call http_response_body_bytes", minimum=0)
+        require(call_req_bytes == ex["request_body_bytes"] and call_resp_bytes == ex["response_body_bytes"], "bytes_mismatch", f"{label}: SDK call[{i}] HTTP bytes do not match its unique recorded exchange", {"call": {"request": call_req_bytes, "response": call_resp_bytes}, "exchange": {"request": ex["request_body_bytes"], "response": ex["response_body_bytes"]}})
+        require(require_int(c.get("effective_data_bytes"), "bytes_mismatch", "call effective_data_bytes", minimum=0) == ex["response_body_bytes"], "bytes_mismatch", f"{label}: SDK call[{i}] effective_data_bytes does not match its recorded HTTP response body", {"call": c.get("effective_data_bytes"), "exchange": ex["response_body_bytes"]})
+        sum_call_http_req += call_req_bytes
+        sum_call_http_resp += call_resp_bytes
         call_proto_req = require_int(c.get("protocol_request_bytes"), "bytes_mismatch", "call protocol_request_bytes", minimum=0)
         call_proto_resp = require_int(c.get("protocol_response_bytes"), "bytes_mismatch", "call protocol_response_bytes", minimum=0)
         require(call_proto_req > 0 and call_proto_resp > 0, "bytes_mismatch", f"{label}: per-call protocol bytes must be positive", c)
@@ -472,6 +500,21 @@ def validate_metrics(metrics: Any, task_id: str, label: str, repeat: dict[str, A
     require(va["requests"] == EXPECTED_VALIDATION_REQUESTS[task_id]["a"] and vb["requests"] == EXPECTED_VALIDATION_REQUESTS[task_id]["b"], "http_count_mismatch", f"{label}: direct HTTP validation count mismatch", {"expected": EXPECTED_VALIDATION_REQUESTS[task_id], "actual": {"a": va["requests"], "b": vb["requests"]}})
     validate_route_sequence(va["exchanges"], VALIDATION_ROUTES[task_id]["a"], VALIDATION_STATUSES[task_id]["a"], f"{label}.validation_http.a")
     validate_route_sequence(vb["exchanges"], VALIDATION_ROUTES[task_id]["b"], VALIDATION_STATUSES[task_id]["b"], f"{label}.validation_http.b")
+    direct_offset = 0
+    for side, direct_exchanges in (("a", va["exchanges"]), ("b", vb["exchanges"])):
+        for index, direct_ex in enumerate(direct_exchanges):
+            call_index = direct_offset + index
+            require(call_index < len(sdk_calls), "count_mismatch", f"{label}: direct validation has more exchanges than SDK calls")
+            call = sdk_calls[call_index]
+            validate_exchange_matches_arguments(direct_ex, call["arguments"], f"{label}.validation_http.{side}", index)
+            require(
+                direct_ex["request_body_bytes"] == call["http_request_body_bytes"] and direct_ex["response_body_bytes"] == call["http_response_body_bytes"],
+                "bytes_mismatch",
+                f"{label}: direct validation exchange[{side}:{index}] body bytes do not match SDK call[{call_index}]",
+                {"direct": direct_ex, "call": {"request": call["http_request_body_bytes"], "response": call["http_response_body_bytes"]}},
+            )
+        direct_offset += len(direct_exchanges)
+    require(direct_offset == len(sdk_calls), "count_mismatch", f"{label}: direct validation exchange count must mirror SDK calls one-to-one")
     require(va["requests"] > 0, "http_count_mismatch", f"{label}: expected direct HTTP validation on A")
     return {
         "task_ms": task_ms,
@@ -501,6 +544,10 @@ def validate_all_pin_args(calls: list[dict[str, Any]], pin: str, label: str, all
         require(args["snapshot_id"] in allowed, "pin_mismatch", f"{label}: SDK call {i} {call.get('name')} arguments snapshot_id mismatch", args.get("snapshot_id"))
 
 
+def require_call_arguments(call: dict[str, Any], expected: dict[str, Any], label: str, index: int) -> None:
+    require(call.get("arguments") == expected, "evidence_mismatch", f"{label}: SDK call[{index}] {call.get('name')} arguments mismatch", {"expected": expected, "actual": call.get("arguments")})
+
+
 def validate_w1(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: str, calls: list[dict[str, Any]]) -> None:
     require(obs.get("pin") == pin_a, "pin_mismatch", "W1 observed pin mismatch")
     require(obs.get("auto_selected") is False, "evidence_mismatch", "W1 auto_selected must be false")
@@ -523,6 +570,7 @@ def validate_w1(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: s
     tp1, tp2 = truth["refs"]["page1"], truth["refs"]["page2"]
     for key in ("complete", "evidence_complete", "next_offset", "next_cursor_present", "returned_references"):
         require(p1.get(key) == tp1[key], "evidence_mismatch", f"W1 refs.page1.{key} mismatch")
+    require(isinstance(p1.get("next_cursor"), str) and len(p1["next_cursor"]) > 0, "evidence_mismatch", "W1 refs.page1.next_cursor must record the actual non-empty cursor", p1)
     for key in ("complete", "evidence_complete", "next_cursor", "next_offset", "returned_references"):
         require(p2.get(key) == tp2[key], "evidence_mismatch", f"W1 refs.page2.{key} mismatch")
     expected_refs = [expected_ref_from_truth(r) for r in truth["refs"]["refs"]]
@@ -552,11 +600,18 @@ def validate_w1(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: s
     require(sdk_call_names(calls) == ["openxref_symbols_prefix", "openxref_symbols_location", "openxref_file", "openxref_refs", "openxref_refs", "openxref_refs", "openxref_context"], "evidence_mismatch", "W1 SDK call sequence mismatch", sdk_call_names(calls))
     require(all(not c["is_error"] for c in calls), "evidence_mismatch", "W1 unexpected SDK error")
     validate_all_pin_args(calls, pin_a, "W1")
-    require(calls[3]["arguments"].get("cursor") is None, "evidence_mismatch", "W1 refs page1 must not include a cursor")
-    cursor = calls[4]["arguments"].get("cursor")
-    require(isinstance(cursor, str) and len(cursor) > 0 and calls[4]["arguments"].get("symbol_id") == obs["selected_symbol_id"] and calls[4]["arguments"].get("limit") == 1, "evidence_mismatch", "W1 refs page2 cursor reuse mismatch")
-    require(calls[5]["arguments"].get("symbol_id") == obs["selected_symbol_id"] and calls[5]["arguments"].get("limit") == tcb["refs_limit"] and calls[5]["arguments"].get("cursor") is None, "evidence_mismatch", "W1 standalone refs limit=20 arguments mismatch", calls[5]["arguments"])
-    require(calls[6]["arguments"].get("items") == expected_cb_items, "evidence_mismatch", "W1 context call items mismatch", calls[6]["arguments"])
+    selected_id = obs["selected_symbol_id"]
+    expected_calls = [
+        {"snapshot_id": pin_a, "prefix": truth["prefix"]},
+        {"snapshot_id": pin_a, "symbol_id": selected_id},
+        {"snapshot_id": pin_a, "path": tloc["path"], "start_line": tfw["requested_start_line"], "end_line": tfw["requested_end_line"]},
+        {"snapshot_id": pin_a, "symbol_id": selected_id, "limit": 1},
+        {"snapshot_id": pin_a, "symbol_id": selected_id, "limit": 1, "cursor": p1["next_cursor"]},
+        {"snapshot_id": pin_a, "symbol_id": selected_id, "limit": tcb["refs_limit"]},
+        {"snapshot_id": pin_a, "items": expected_cb_items},
+    ]
+    for index, expected_args in enumerate(expected_calls):
+        require_call_arguments(calls[index], expected_args, "W1", index)
 
 
 def validate_w2(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: str, calls: list[dict[str, Any]]) -> None:
@@ -577,6 +632,17 @@ def validate_w2(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: s
     require(sdk_call_names(calls) == ["openxref_symbols_prefix", "openxref_symbols_location", "openxref_symbols_location", "openxref_xref"], "evidence_mismatch", "W2 SDK call sequence mismatch", sdk_call_names(calls))
     require(all(not c["is_error"] for c in calls), "evidence_mismatch", "W2 unexpected SDK error")
     validate_all_pin_args(calls, pin_a, "W2")
+    require_call_arguments(calls[0], {"snapshot_id": pin_a, "prefix": truth["prefix"]}, "W2", 0)
+    observed_loc_ids = []
+    for index, loc in enumerate(got_locs):
+        sid = require_int(loc.get("symbol_id"), "evidence_mismatch", f"W2 locations[{index}].symbol_id", minimum=1)
+        observed_loc_ids.append(sid)
+    require(len(set(observed_loc_ids)) == 2, "evidence_mismatch", "W2 observed location symbol_ids must be distinct", observed_loc_ids)
+    for index in (1, 2):
+        args = calls[index].get("arguments")
+        require(isinstance(args, dict) and set(args.keys()) == {"snapshot_id", "symbol_id"} and args.get("snapshot_id") == pin_a and args.get("symbol_id") in observed_loc_ids, "evidence_mismatch", f"W2 SDK call[{index}] location arguments mismatch", args)
+    require(calls[1]["arguments"]["symbol_id"] != calls[2]["arguments"]["symbol_id"], "evidence_mismatch", "W2 location calls must target two distinct selected symbol_ids")
+    require_call_arguments(calls[3], {"snapshot_id": pin_a, "path": tx["path"], "line": tx["line0"], "character": tx["character"]}, "W2", 3)
 
 
 def validate_w3(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: str, calls: list[dict[str, Any]]) -> None:
@@ -612,7 +678,14 @@ def validate_w3(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: s
     require(sdk_call_names(calls) == ["openxref_search", "openxref_file", "openxref_xref", "openxref_context"], "evidence_mismatch", "W3 SDK call sequence mismatch", sdk_call_names(calls))
     require(all(not c["is_error"] for c in calls), "evidence_mismatch", "W3 unexpected SDK error")
     validate_all_pin_args(calls, pin_a, "W3")
-    require(len(calls[3]["arguments"].get("items", [])) == 2, "evidence_mismatch", "W3 context batch items mismatch")
+    expected_calls = [
+        {"snapshot_id": pin_a, "q": ts["q"], "limit": ts["limit"]},
+        {"snapshot_id": pin_a, "path": tc["items"][0]["path"], "start_line": tc["items"][0]["start_line"], "end_line": tc["items"][0]["end_line"]},
+        {"snapshot_id": pin_a, "path": tc["items"][1]["path"], "line": tc["items"][1]["line"], "character": tc["items"][1]["character"]},
+        {"snapshot_id": pin_a, "items": expected_inputs},
+    ]
+    for index, expected_args in enumerate(expected_calls):
+        require_call_arguments(calls[index], expected_args, "W3", index)
 
 
 def validate_w4(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: str, calls: list[dict[str, Any]]) -> None:
@@ -626,7 +699,10 @@ def validate_w4(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: s
     require(sdk_call_names(calls) == ["openxref_symbols_prefix", "openxref_relationships", "openxref_context"], "evidence_mismatch", "W4 SDK call sequence mismatch", sdk_call_names(calls))
     require(all(not c["is_error"] for c in calls), "evidence_mismatch", "W4 unexpected SDK error")
     validate_all_pin_args(calls, pin_a, "W4")
-    require(calls[2]["arguments"].get("items", [{}])[0].get("kind") == "relationships", "evidence_mismatch", "W4 context item kind mismatch")
+    selected_id = obs["selected_symbol_id"]
+    require_call_arguments(calls[0], {"snapshot_id": pin_a, "prefix": truth["target_symbol"]}, "W4", 0)
+    require_call_arguments(calls[1], {"snapshot_id": pin_a, "symbol_id": selected_id, "direction": truth["direction"], "limit": truth["limit"]}, "W4", 1)
+    require_call_arguments(calls[2], {"snapshot_id": pin_a, "items": [{"kind": "relationships", "symbol_id": selected_id, "direction": truth["direction"], "limit": truth["limit"]}]}, "W4", 2)
 
 
 def validate_w5(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: str, calls: list[dict[str, Any]]) -> None:
@@ -642,6 +718,9 @@ def validate_w5(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: s
     require(sdk_call_names(calls) == ["openxref_search", "openxref_symbols_prefix", "openxref_xref"], "evidence_mismatch", "W5 SDK call sequence mismatch", sdk_call_names(calls))
     require(all(not c["is_error"] for c in calls), "evidence_mismatch", "W5 unexpected SDK error")
     validate_all_pin_args(calls, pin_a, "W5")
+    require_call_arguments(calls[0], {"snapshot_id": pin_a, "q": truth["search"]["q"], "limit": truth["search"]["limit"]}, "W5", 0)
+    require_call_arguments(calls[1], {"snapshot_id": pin_a, "prefix": truth["prefix"]["prefix"], "limit": truth["prefix"]["limit"]}, "W5", 1)
+    require_call_arguments(calls[2], {"snapshot_id": pin_a, "path": tx["path"], "line": tx["line0"], "character": tx["character"]}, "W5", 2)
 
 
 def validate_w6(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: str, calls: list[dict[str, Any]]) -> None:
@@ -666,9 +745,28 @@ def validate_w6(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: s
     require(target.get("path") == tt["path"] and target.get("start_line") == tt["start_line0"] and target.get("start_character") == tt["start_character"] and target.get("end_line") == tt["end_line0"] and target.get("end_character") == tt["end_character"] and target.get("start_byte") == tt["start_byte"] and target.get("end_byte") == tt["end_byte"] and target.get("role") == tt["role"] and target.get("origins") == tt["origins"], "evidence_mismatch", "W6 xref target mismatch", target)
     require(obs.get("classification") == "partial_declaration_definition_l1_gap", "evidence_mismatch", "W6 partial classification missing")
     require(obs.get("http_parity_ok") is True, "evidence_mismatch", "W6 HTTP parity flag missing")
-    require(sorted(sdk_call_names(calls)) == sorted(["openxref_symbols_prefix", "openxref_symbols_location", "openxref_symbols_location", "openxref_refs", "openxref_refs", "openxref_xref"]), "evidence_mismatch", "W6 SDK call set mismatch", sdk_call_names(calls))
+    require(sdk_call_names(calls) == ["openxref_symbols_prefix", "openxref_symbols_location", "openxref_refs", "openxref_symbols_location", "openxref_refs", "openxref_xref"], "evidence_mismatch", "W6 SDK call sequence mismatch", sdk_call_names(calls))
     require(all(not c["is_error"] for c in calls), "evidence_mismatch", "W6 unexpected SDK error")
     validate_all_pin_args(calls, pin_a, "W6")
+    require_call_arguments(calls[0], {"snapshot_id": pin_a, "prefix": truth["prefix"]}, "W6", 0)
+    loc_by_sid = {}
+    for index, loc in enumerate(got):
+        sid = require_int(loc.get("symbol_id"), "evidence_mismatch", f"W6 locations[{index}].symbol_id", minimum=1)
+        require(sid not in loc_by_sid, "evidence_mismatch", "W6 duplicate location symbol_id", sid)
+        loc_by_sid[sid] = loc
+    require(len(loc_by_sid) == 2, "evidence_mismatch", "W6 observed location symbol_ids must be two distinct entries", sorted(loc_by_sid))
+    refs_call_pairs = [(1, 2), (3, 4)]
+    used_sids = []
+    for loc_index, refs_index in refs_call_pairs:
+        loc_args = calls[loc_index].get("arguments")
+        require(isinstance(loc_args, dict) and set(loc_args.keys()) == {"snapshot_id", "symbol_id"} and loc_args.get("snapshot_id") == pin_a and loc_args.get("symbol_id") in loc_by_sid, "evidence_mismatch", f"W6 SDK call[{loc_index}] location arguments mismatch", loc_args)
+        sid = loc_args["symbol_id"]
+        used_sids.append(sid)
+        refs_args = calls[refs_index].get("arguments")
+        require(isinstance(refs_args, dict) and set(refs_args.keys()) == {"snapshot_id", "symbol_id", "limit"} and refs_args.get("snapshot_id") == pin_a and refs_args.get("symbol_id") == sid and refs_args.get("limit") == 20, "evidence_mismatch", f"W6 SDK call[{refs_index}] refs arguments mismatch", refs_args)
+    require(len(set(used_sids)) == 2, "evidence_mismatch", "W6 location calls must target two distinct selected symbol_ids", used_sids)
+    require(set(refs.keys()) == {loc_by_sid[sid]["role"] for sid in used_sids}, "evidence_mismatch", "W6 refs_by_role keys must match observed location roles", list(refs.keys()))
+    require_call_arguments(calls[5], {"snapshot_id": pin_a, "path": tx["path"], "line": tx["line0"], "character": tx["character"]}, "W6", 5)
 
 
 def validate_w7(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: str, calls: list[dict[str, Any]]) -> None:
@@ -720,6 +818,21 @@ def validate_w7(obs: dict[str, Any], truth: dict[str, Any], pin_a: str, pin_b: s
         require("snapshot_id" in c["arguments"], "pin_mismatch", "W7 SDK call missing explicit snapshot_id", c["name"])
     expected_pins = {pin_a, pin_b, truth["wrong_pin"]}
     validate_all_pin_args(calls, pin_a, "W7", allow_pins=expected_pins)
+    expected_calls = [
+        truth["wrong_pin_calls"][0]["arguments"],
+        truth["wrong_pin_calls"][1]["arguments"],
+        {"snapshot_id": pin_a, "path": "kernel/sched/fair.c", "start_line": tdfw["requested_start_line"], "end_line": tdfw["requested_end_line"]},
+        {"snapshot_id": pin_a, "q": truth["dirty_search"]["q"], "limit": truth["dirty_search"]["limit"]},
+        {"snapshot_id": pin_a, "path": truth["dirty_untracked_path"]},
+        {"snapshot_id": pin_a, "q": tgb["search"]["q"], "limit": tgb["search"]["limit"]},
+        {"snapshot_id": pin_a, "path": tgb["extra_real_file"]["path"]},
+        {"snapshot_id": pin_b, "path": "kernel/sched/fair.c", "start_line": 0, "end_line": 5},
+        {"snapshot_id": pin_b, "q": tgb["search"]["q"], "limit": tgb["search"]["limit"]},
+        {"snapshot_id": pin_b, "path": tgb["file_window"]["path"], "start_line": tgb["file_window"]["start_line"], "end_line": tgb["file_window"]["end_line"]},
+        {"snapshot_id": pin_a, "q": "detach_tasks", "limit": 10},
+    ]
+    for index, expected_args in enumerate(expected_calls):
+        require_call_arguments(calls[index], expected_args, "W7", index)
     # Wrong-pin calls on A are exactly the two frozen wrong-pin calls with 409 metadata.
     wrong_pin_sdk = [c for c in calls if c["arguments"].get("snapshot_id") == truth["wrong_pin"]]
     require(len(wrong_pin_sdk) == 2 and all(c["is_error"] and c["http_status"] == 409 and c["error_code"] == "snapshot_mismatch" for c in wrong_pin_sdk), "evidence_mismatch", "W7 wrong-pin SDK calls mismatch", wrong_pin_sdk)
